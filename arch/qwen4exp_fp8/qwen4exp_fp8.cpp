@@ -2443,7 +2443,8 @@ RAD_ARCH_PLUGIN_CLAIMS(qwen4exp_fp8, "0.1.0",
                        "gated residual four streams wide and 512 routed experts, from a dense bf16 "
                        "checkpoint or GGUF split",
                        { "qwen4exp", "",              0,                         0 },
-                       { "qwen4exp", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
+                       { "qwen4exp", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "qwen4exp", "gguf_ftype_17", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
                                       const int32_t* used_max_h) {
     return qwen4exp_fp8::pass_key(c, batch, used_max_h);
