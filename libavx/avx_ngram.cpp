@@ -540,7 +540,10 @@ struct ReadRing {
     ~ReadRing() { shut(); }
 
     /* Reads the aligned span holding each row of `r[0, count)` (count <= entries) into `bounce`,
-     * one span per `stride` bytes, submitting and waiting in one call. Short reads fail. */
+     * one span per `stride` bytes, submitting and waiting in one call. A read that stops short of
+     * the row's last byte fails. One may stop short of the span's end: a table that ends its file
+     * (a GGUF's tensor, --ngram-table) has its last rows in a span that runs past the end of the
+     * file, and a direct read returns what the file holds. */
     int read_spans(const TableFile& tf, const SpanRead* r, unsigned count, long long n,
                    long long stride, uint8_t* bounce) {
         const long long A = tf.align;
@@ -548,11 +551,15 @@ struct ReadRing {
             for (unsigned i = 0; i < count; ++i) {
                 const long long a   = (long long)r[i].key & ~(A - 1);
                 const long long len = (((long long)r[i].key + n + A - 1) & ~(A - 1)) - a;
+                const long long need = (long long)r[i].key + n - a;
                 uint8_t* dst = bounce + (size_t)i * stride;
                 for (long long off = 0; off < len;) {
                     const ssize_t got = ::pread(tf.fd, dst + off, (size_t)(len - off),
                                                 (off_t)(a + off));
-                    if (got <= 0) return RAD_E_IO;
+                    if (got <= 0) {
+                        if (off >= need) break;
+                        return RAD_E_IO;
+                    }
                     off += got;
                 }
             }
@@ -570,7 +577,7 @@ struct ReadRing {
             s->off       = (uint64_t)a;
             s->addr      = (uint64_t)(uintptr_t)(bounce + (size_t)i * stride);
             s->len       = (unsigned)(e - a);
-            s->user_data = (uint64_t)(e - a);
+            s->user_data = (uint64_t)((long long)r[i].key + n - a);   /* the bytes the row needs */
             sq_array[idx] = idx;
             ++tail;
         }
@@ -586,7 +593,7 @@ struct ReadRing {
             const unsigned tl = __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE);
             for (; h != tl; ++h, ++got) {
                 const io_uring_cqe& c = cqes[h & *cq_mask];
-                if (c.res < 0 || (uint64_t)c.res != c.user_data) status = RAD_E_IO;
+                if (c.res < 0 || (uint64_t)c.res < c.user_data) status = RAD_E_IO;
             }
             __atomic_store_n(cq_head, h, __ATOMIC_RELEASE);
         }
@@ -1026,11 +1033,12 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             const SpanRead& r = reads[i];
             const long long a   = (long long)r.key & ~(A - 1);
             const long long len = (((long long)r.key + n + A - 1) & ~(A - 1)) - a;
+            const long long need = (long long)r.key + n - a;   /* see read_spans */
             bool ok = true;
             for (long long off = 0; off < len;) {
                 const ssize_t got = ::pread(tf.fd, bounce + off, (size_t)(len - off),
                                             (off_t)(a + off));
-                if (got <= 0) { ok = false; break; }
+                if (got <= 0) { ok = off >= need; break; }
                 off += got;
             }
             if (!ok) { status = RAD_E_IO; break; }
@@ -1099,8 +1107,10 @@ int stream_publish(const TableFile& tf, RowCache& rc, ReadRing& rr, Gather& g,
             freebuf.push_back(buf);
             const SpanRead& r = reads[i];
             const long long a = (long long)r.key & ~(A - 1);
-            const long long e = ((long long)r.key + n + A - 1) & ~(A - 1);
-            if (c.res < 0 || (long long)c.res != e - a) { status = RAD_E_IO; continue; }
+            if (c.res < 0 || (long long)c.res < (long long)r.key + n - a) {   /* see read_spans */
+                status = RAD_E_IO;
+                continue;
+            }
             const uint8_t* row =
                 bounce + (size_t)buf * (size_t)stride + (r.key & (uint64_t)(A - 1));
             std::memcpy(rc.data + (size_t)r.slot * (size_t)n, row, (size_t)n);
