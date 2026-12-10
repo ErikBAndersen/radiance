@@ -23,7 +23,9 @@
  * The 51.2 GB table cannot be staged onto a card, so `embed_lookup_q` reads it where
  * --ngram-placement put it: a host gather over the container's mmap or a locked RAM copy
  * (libavx/avx_ngram.cpp), a device kernel reading a pinned copy over the link, or a card's own
- * copy. The result reaches the card through the host arena, 5 KB per token at decode. Hence:
+ * copy. The result reaches the card through the host arena, 5 KB per token at decode. A table
+ * served from a GGUF of its own (--ngram-table) in one of llama.cpp's block types is read as its
+ * planes instead, held in locked RAM, by `embed_lookup_planes` on the host. Hence:
  *
  *   The table is a weight operand: the planner places an op on the host only when all its weight
  *   operands are Site::Host, judged from the table's placement.
@@ -101,6 +103,10 @@ struct PleLayer {
     rad_weight w_table = 0, w_scale = 0, w_mult = 0, w_vsz = 0, w_off = 0;
     /* The table is plain bf16 as shipped (no scale weight) rather than E4M3. */
     bool       table_bf16 = false;
+    /* Or a GGUF's blocks as their affine planes (--ngram-table FILE): the values one scale covers,
+     * 0 for the other two forms, and the codebook a type such as IQ4_NL carries (0 for none). */
+    int64_t    table_group = 0;
+    rad_weight w_book = 0;
     rad_weight w_nk = 0, w_nq = 0, w_nc = 0, w_conv = 0;
     /* The two projections of the gathered embedding, each in the encoding its container stores:
      * plain bf16 as the checkpoint ships them, or rotated int8 (or a narrower rotated form), which
@@ -212,11 +218,42 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
     /* Or the checkpoint's own bf16 table (102 GB) when the container holds it as shipped: the same
      * op with no scale (an absent scale means 1), still a host gather over the mapping. */
     RadEncoding te{};
-    table_bf16 = weight_enc(b, tn, &te) && rad_enc_is(&te, "plain") && te.n_planes == 1 &&
+    const bool known = weight_enc(b, tn, &te);
+    table_bf16 = known && rad_enc_is(&te, "plain") && te.n_planes == 1 &&
                  te.plane[0].dtype == RAD_BF16;
+    /* Or a GGUF's own blocks as their affine planes (--ngram-table with a Q8_0, IQ4_NL or Q4_0
+     * table, the planes rad-convert's GGUF import writes): codes, a scale per group of a row and an
+     * optional codebook. No gather reads llama.cpp's blocks where they lie, so the engine holds
+     * them unpacked in RAM, and embed_lookup_planes reads those planes in place, as deepseek41
+     * reads its Engram table. A scale over a whole row or the whole table is the E4M3 form. */
+    const RadEncPlane* tsc = known ? rad_enc_plane(&te, "scale") : nullptr;
     if (table_bf16) {
         w_table = decl_w(b, tn, RAD_BF16, {c.rows, HD}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE,
                          grp_model());
+    } else if (tsc && tsc->block[0] == 1 && tsc->block[1] > 0) {
+        const RadEncPlane* cp = rad_enc_plane(&te, "codes");
+        const RadEncPlane* bp = rad_enc_plane(&te, "table");
+        const int64_t G = tsc->block[1];
+        if (!rad_enc_is(&te, "affine") || te.transform[0] || !cp || cp->block[0] != 1 ||
+            cp->block[1] != 1 || HD % G || te.n_planes != 2 + (bp ? 1 : 0)) {
+            char en[256];
+            rad_enc_format(&te, en, sizeof en);
+            fprintf(stderr, "radiance: ple: the n-gram table is %s; it is read as bf16, as E4M3 "
+                            "codes under one scale, or as codes with one scale per group of a row "
+                            "and an optional codebook\n", en);
+            return RAD_E_DTYPE;
+        }
+        table_group = G;
+        w_table = decl_view(b, tn, nullptr, "codes", cp->dtype, {c.rows, HD},
+                            RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+        w_scale = decl_view(b, nm.f("blk.%d.ple_ngram.scale", layer), tn, "scale", tsc->dtype,
+                            {c.rows, HD / G}, RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
+        if (bp) {
+            w_book = decl_view(b, nm.f("blk.%d.ple_ngram.table", layer), tn, "table", bp->dtype,
+                               {bp->extent[0], bp->extent[1]}, RAD_ACCESS_PER_TOKEN,
+                               RAD_SHARD_NONE, grp_model());
+            if (!w_book) return RAD_E_INVAL;
+        }
     } else {
         w_table = decl_view(b, tn, nullptr, "codes", RAD_F8E4M3, {c.rows, HD},
                             RAD_ACCESS_VOCAB, RAD_SHARD_NONE, grp_model());
@@ -352,7 +389,17 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
 
     /* M is T * heads: the gather fetches one table row per head per token, and the band resolves
      * on that count. */
-    {
+    if (table_group > 0) {
+        /* The planes form: codes, scales and the codebook if there is one, read in place. No
+         * `ahead` operand: rows in RAM have no reads to start early. */
+        const rad_weight wt[3] = { w_table, w_scale, w_book };
+        op_gather = rw(b, RAD_OP(b, "embed_lookup_planes",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * c.heads), RAD_INT("n_embd", HD),
+                                     RAD_INT("n_vocab", c.rows), RAD_INT("group", table_group),
+                                     RAD_STR("dtype", g.dtype)),
+                          wt, w_book ? 3 : 2),
+                      {b_ids}, {b_emb});
+    } else {
         const rad_weight wt[2] = { w_table, w_scale };   /* a bf16 table has no scale plane */
         op_gather = rw(b, RAD_OP(b, "embed_lookup_q",
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * c.heads), RAD_INT("n_embd", HD),
@@ -367,8 +414,9 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
      * gathers those rows through the same row source, which for a table on a drive reads them
      * into its row cache; the verify step's gather then waits for the last proposal's rows
      * only. All three ops or none: without a drafter, or where no library hashes the hint,
-     * nothing is declared and the verify step reads every row itself, as before. */
-    if (g.max_spec > 0 && rad_op_declared(b, "ngram_hint")) {
+     * nothing is declared and the verify step reads every row itself, as before. The planes form
+     * is held in RAM, which has no reads to warm, so it declares none either. */
+    if (g.max_spec > 0 && table_group == 0 && rad_op_declared(b, "ngram_hint")) {
         const int64_t ctx = c.ngram - 1;
         b_tail = decl_b(b, nm.f("ple_hint_tail"), RAD_I32, {g.max_seqs, 2 * ctx}, RAD_BUF_PERSIST);
         RadBufDecl hi{};
@@ -573,10 +621,15 @@ inline void PleLayer::step(RadCtx* c_, const RadBatch* batch) const {
      * T * heads. The trailing operand is the following prompt's ids, which the gather's reader
      * prefetches for the next step. */
     const int64_t A = P > 0 ? ahead_rows(batch) : 0;
-    RAD_ISSUE_N(c_, op_gather, T * c.heads,
-                brows(b_ids, T), RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),
-                brows(b_emb, T),
-                A > 0 ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
+    if (table_group > 0)
+        RAD_ISSUE_N(c_, op_gather, T * c.heads,
+                    brows(b_ids, T), RAD_W(w_table), RAD_W(w_scale),
+                    w_book ? RAD_W(w_book) : RAD_NONE, brows(b_emb, T));
+    else
+        RAD_ISSUE_N(c_, op_gather, T * c.heads,
+                    brows(b_ids, T), RAD_W(w_table), table_bf16 ? RAD_NONE : RAD_W(w_scale),
+                    brows(b_emb, T),
+                    A > 0 ? brow_slice(b_ids, T, A, c.heads) : RAD_NONE);
 
     RAD_ISSUE_N(c_, op_embd,  T, brows(b_emb, T), brows(b_embd, T));
     key.step(c_, a_embd, b_k, T, 0, T);

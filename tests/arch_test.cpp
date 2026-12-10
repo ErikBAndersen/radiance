@@ -2087,6 +2087,112 @@ TEST(the_ple_projections_take_their_containers_encoding) {
     }
 }
 
+/* --ngram-table with one of llama.cpp's block types: the table is that type's planes (codes, an f16
+ * scale a 32 of a row, IQ4_NL's 16-entry codebook), gathered by embed_lookup_planes over a view of
+ * each plane and issued with them in the schema's order; no hint ops, since a table held in RAM has
+ * no reads to warm. Unknown, bf16 and E4M3 tables still declare embed_lookup_q as before. */
+TEST(the_ple_gathers_a_gguf_block_table_by_its_planes) {
+    using namespace rad::arch;
+    RadEncoding q8{}, nl{};
+    rad_enc_clear(&q8);
+    rad_enc_copy_str(q8.scheme, "affine");
+    rad_enc_add_plane(&q8, "codes", RAD_I8, 1, 1);
+    rad_enc_add_plane(&q8, "scale", RAD_F16, 1, 32);
+    rad_enc_clear(&nl);
+    rad_enc_copy_str(nl.scheme, "affine");
+    rad_enc_add_plane(&nl, "codes", RAD_U4, 1, 1);
+    rad_enc_add_table(&nl, "table", RAD_I8, 1, 16);
+    rad_enc_add_plane(&nl, "scale", RAD_F16, 1, 32);
+    for (const bool book : { false, true }) {
+        RadBuilder b;
+        b.encs = { { "ple_ngram", book ? nl : q8 } };
+        PleLayer ple;
+        PleLayer::Config pc{};
+        declare_test_ple(b, ple, pc, /*max_spec=*/3, /*embed_dim=*/128);   /* head_dim 32 */
+        CHECK(!ple.table_bf16);
+        CHECK_EQ(ple.table_group, (int64_t)32);
+        CHECK_EQ(count_op(b, "embed_lookup_planes"), 1);
+        CHECK_EQ(count_op(b, "embed_lookup_q"), 0);
+        CHECK_EQ(count_op(b, "ngram_hint"), 0);
+        const RecOp* g = find_op(b, "embed_lookup_planes");
+        REQUIRE(g != nullptr);
+        CHECK_EQ(pint(g, "group"), 32ll);
+        CHECK_EQ(pint(g, "n_embd"), 32ll);
+        CHECK_EQ(pint(g, "n_vocab"), (long long)pc.rows);
+        REQUIRE_EQ(g->w.size(), (size_t)(book ? 3 : 2));
+        CHECK_EQ(g->w[0], ple.w_table);
+        CHECK_EQ(g->w[1], ple.w_scale);
+        if (book) CHECK_EQ(g->w[2], ple.w_book);
+        const RecWeight* codes = find_w(b, "blk.0.ple_ngram.weight");
+        const RecWeight* scale = find_w(b, "blk.0.ple_ngram.scale");
+        REQUIRE(codes != nullptr && scale != nullptr);
+        CHECK_EQ(codes->d.dtype, (uint32_t)(book ? RAD_U4 : RAD_I8));
+        CHECK_EQ(codes->d.shape[0], pc.rows);
+        CHECK_EQ(codes->d.shape[1], (int64_t)32);
+        CHECK_EQ(std::string(codes->d.planes), std::string("codes"));
+        CHECK_EQ(scale->d.dtype, (uint32_t)RAD_F16);
+        CHECK_EQ(scale->d.shape[0], pc.rows);
+        CHECK_EQ(scale->d.shape[1], (int64_t)1);
+        CHECK_EQ(scale->d.access, (int)RAD_ACCESS_VOCAB);
+        const RecWeight* tab = find_w(b, "blk.0.ple_ngram.table");
+        CHECK_EQ(tab != nullptr, book);
+        if (tab) {
+            CHECK_EQ(tab->d.dtype, (uint32_t)RAD_I8);
+            CHECK_EQ(tab->d.shape[0], (int64_t)1);
+            CHECK_EQ(tab->d.shape[1], (int64_t)16);
+        }
+
+        /* A decode step issues it once, tokens, codes, scale, codebook (or none), rows. */
+        static const int32_t tok[4] = { 1, 2, 3, 4 };
+        static const int32_t cu[2]  = { 0, 4 };
+        static const int32_t ctxl[1] = { 40 };
+        static const int32_t nacc[1] = { 2 };
+        static int32_t tk_idx[1] = { 5 }, cv_idx[1] = { 1 };
+        RadKVGroupBatch kv[2]{};
+        kv[0].group = ple.kv_tok;  kv[0].state_index = tk_idx;
+        kv[1].group = ple.kv_conv; kv[1].state_index = cv_idx;
+        RadBatch dec{};
+        dec.phase = RAD_PHASE_DECODE;
+        dec.n_tok = 4; dec.n_seq = 1; dec.n_seq_decode = 1; dec.n_tok_decode = 4;
+        dec.token_ids = tok; dec.cu_seqlens = cu; dec.ctx_lens = ctxl; dec.num_accepted = nacc;
+        dec.n_kv_groups = 2; dec.kv = kv;
+        RadCtx c{ .b = &b, .batch = &dec };
+        ple.ids(&c, &dec);
+        ple.step(&c, &dec);
+        CHECK_EQ(count_issued(issued_ops(b, c), "embed_lookup_planes"), 1);
+        for (const RecIssue& is : c.issues) {
+            if (is.op != ple.op_gather) continue;
+            REQUIRE_EQ(is.opd.size(), (size_t)5);
+            CHECK_EQ(is.n, (int64_t)(4 * pc.heads));
+            CHECK(is.opd[1].kind == RAD_OPK_WEIGHT && is.opd[1].handle == ple.w_table);
+            CHECK(is.opd[2].kind == RAD_OPK_WEIGHT && is.opd[2].handle == ple.w_scale);
+            if (book) CHECK(is.opd[3].kind == RAD_OPK_WEIGHT && is.opd[3].handle == ple.w_book);
+            else      CHECK(is.opd[3].kind == RAD_OPK_NONE);
+        }
+    }
+    /* The forms the container holds: embed_lookup_q, one weight for bf16, two otherwise. */
+    for (const int form : { 0, 1, 2 }) {
+        RadBuilder b;
+        if (form == 1) b.encs = { { "ple_ngram", rad_enc_plain(RAD_BF16) } };
+        if (form == 2) {
+            RadEncoding e4{};
+            rad_enc_clear(&e4);
+            rad_enc_copy_str(e4.scheme, "affine");
+            rad_enc_add_plane(&e4, "codes", RAD_F8E4M3, 1, 1);
+            rad_enc_add_plane(&e4, "scale", RAD_BF16, 0, 0);
+            b.encs = { { "ple_ngram", e4 } };
+        }
+        PleLayer ple;
+        PleLayer::Config pc{};
+        declare_test_ple(b, ple, pc, /*max_spec=*/3, /*embed_dim=*/128);
+        CHECK_EQ(ple.table_group, (int64_t)0);
+        CHECK_EQ(count_op(b, "embed_lookup_planes"), 0);
+        const RecOp* g = find_op(b, "embed_lookup_q");
+        REQUIRE(g != nullptr);
+        CHECK_EQ(g->w.size(), (size_t)(form == 1 ? 1 : 2));
+    }
+}
+
 TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     RadModelMeta meta = qwen4exp_meta();
     RadBuildCtx build = qwen4exp_ctx(0, 1, 64, 2, 0, 65536);
