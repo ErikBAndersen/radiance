@@ -36,6 +36,7 @@
 #include "runtime/rank_barrier.h"
 #include "text/tokenizer.h"
 #include "format/radfile.h"
+#include "format/ngram_table.h"
 #include "format/table_copy.h"
 #include "format/table_share.h"
 #include "lora/adapter.h"
@@ -472,8 +473,19 @@ private:
      * planes. Null when none is given (open_weight_sidecar). */
     std::unique_ptr<RadFile> side_;
     int open_weight_sidecar();
-    /* The source rad_weight_encoding answers from: container entries (or a sidecar's in their
-     * place) or checkpoint tensors. */
+    /* --ngram-table FILE: a GGUF whose one tensor stands in for the container's entry of its
+     * shape, an n-gram table (format/ngram_table.h): declare sees the file's encoding, the load
+     * publishes the file's bytes, read in place or held in locked memory (hold_ngram_table). Null
+     * when none is given (open_ngram_table). */
+    std::unique_ptr<NgramTable> ngt_;
+    int open_ngram_table();
+    /* After declare: refused unless every weight declared over the entry it stands in for is an
+     * n-gram table (planner.h ngram_table_source_check). */
+    int check_ngram_table() const;
+    /* At load, before any rank publishes it: the table's planes, once for every rank. */
+    int hold_ngram_table();
+    /* The source rad_weight_encoding answers from: container entries (or a sidecar's, or an
+     * --ngram-table file's, in their place) or checkpoint tensors. */
     WeightSourceFn sources() const;
 
     /* --expert-stats FILE (place/xstats.h); null without the flag. */

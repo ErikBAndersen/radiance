@@ -770,6 +770,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--expert-stats", { "/s/experts.json" } },
         { "--expert-profile", { "/p.json" } }, { "--expert-pin-top", { "0.2" } },
         { "--expert-split", { "104,88,104,88" } }, { "--weight-sidecar", { "/s.rad" } },
+        { "--ngram-table", { "/t.gguf" } },
         { "--draft-expert-placement", { "host" } },
         { "--kld-record", { "/r", "--kld-corpus", "/c.jsonl" } }, { "--kld-ref", { "/r" } },
         { "--kld-corpus", { "/c.jsonl", "--kld-record", "/r" } },
@@ -1329,6 +1330,32 @@ TEST(the_ngram_table_takes_a_directory_for_its_own_file_on_disk) {
     CHECK_EQ(parse({ "--ngram-placement", "disk=/mnt/optane", "--ngram-placement", "disk" }, &s),
              RAD_OK);
     CHECK(s.ngram_disk_dir.empty());
+}
+
+/* --ngram-table names the table's own GGUF (empty: the container's). With it, ram=DIR and disk=DIR
+ * are refused: their files are named by the container's table, which the file replaces; plain ram
+ * and disk, and auto, stand. */
+TEST(the_ngram_table_file_is_a_path_and_refuses_the_container_table_files) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK(d.ngram_table.empty());
+    Config c;
+    CHECK_EQ(parse({ "--ngram-table", "/m/engram-Q8_0.gguf" }, &c), RAD_OK);
+    CHECK_EQ(c.ngram_table, std::string("/m/engram-Q8_0.gguf"));
+    CHECK(c.ngram_placement == TablePlacement::Auto);
+    for (const char* ok : { "auto", "ram", "disk", "vram" })
+        CHECK_EQ(parse_fresh({ "--ngram-table", "/t.gguf", "--ngram-placement", ok }), RAD_OK);
+    for (const char* bad : { "ram=/dev/shm", "disk=/mnt/optane" }) {
+        int st = RAD_OK;
+        const std::string log = stderr_of([&] {
+            st = parse_fresh({ "--ngram-table", "/t.gguf", "--ngram-placement", bad });
+        });
+        CHECK_EQ(st, RAD_E_INVAL);
+        CHECK(has(log, "--ngram-table /t.gguf"));
+        CHECK(has(log, "which --ngram-table replaces"));
+        /* the same placement without the table file stands */
+        CHECK_EQ(parse_fresh({ "--ngram-placement", bad }), RAD_OK);
+    }
 }
 
 /* --draft-window takes exactly two names; the default is kDraftWindowDefault, which the help text
