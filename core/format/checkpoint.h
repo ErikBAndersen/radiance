@@ -154,7 +154,8 @@ public:
     int add_draft(const std::string& dir, const std::string& prefix);
     /* Merge one more safetensors file, its tensor names kept: a release that ships its networks
      * as separate single files (ComfyUI's split_files: a diffusion model, a text encoder and a
-     * VAE). A name already present is refused. */
+     * VAE). Beside a GGUF, one more GGUF's tensors (a split's other file, or Qwen4-35B-A3B's
+     * engram table published on its own). A name already present is refused. */
     int add_file(const std::string& path);
     /* Every tensor whose name starts with `from` renamed to start with `to` instead: a release
      * saved from the bare model (transformers' Qwen3_5Model writes `language_model.*`) read under
@@ -297,6 +298,8 @@ private:
     int add_torch_files();
     int add_onnx_files();
     int open_gguf(const std::string& path);
+    /* `g`'s tensors into the namespace, row-major, pointing into its mapping. */
+    int add_gguf_tensors(const GgufFile& g, const std::string& path);
     void detect_import();
     /* Inkling 2 stores each expert's gate and up rows interleaved (row 2i gate, 2i+1 up); the
      * engine reads [gate; up]. Permutes w13 and its scale rows, owned, before anything reads them. */
@@ -327,6 +330,8 @@ private:
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
     GgufFile    gguf_;
+    /* GGUFs add_file merged beside gguf_: their tensors point into these mappings. */
+    std::vector<std::unique_ptr<GgufFile>> extra_gguf_;
     MetaOwn     meta_;
     std::vector<std::unique_ptr<SafeTensorsFile>> shards_;
     std::vector<std::unique_ptr<SafeTensorsFile>> lora_files_;

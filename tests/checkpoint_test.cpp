@@ -6171,3 +6171,60 @@ TEST(a_qwen4exp_gguf_leaves_its_mtp_block_out_of_the_trunk) {
     CHECK_EQ(n_layers({ { "qwen4exp.nextn_predict_layers", 4, 4, {} } }, &rc), (int64_t)-1);
     CHECK_EQ(rc, (int)RAD_E_FORMAT);
 }
+
+/* A GGUF added beside a GGUF (rad-convert --add) joins its tensors to the namespace: a split's
+ * second file, or Qwen4-35B-A3B's engram file, whose only tensor is the n-gram table. llama.cpp
+ * states no padding divisor for that table, so the reader takes it from the table's rows (the
+ * hash's 300 + 301 rows padded to 1024 is 512), whichever file the table is in. A table no padding
+ * of the hash gives, a file that is not a GGUF and a tensor already present are refused. */
+TEST(a_gguf_added_beside_a_gguf_joins_its_namespace_and_states_the_table_divisor) {
+    const std::string dir = fresh_dir();
+    const std::vector<GKv> ple = {
+        { "qwen4exp.ple.layers", 9, 0, {}, { 1 } },
+        { "qwen4exp.ple.layer_multipliers", 9, 0, {}, { 3, 5, 7 } },
+        { "qwen4exp.ple.head_vocab_sizes", 9, 0, {}, { 300, 301 } },
+        { "qwen4exp.ple.head_offsets", 9, 0, {}, { 0, 300 } },
+    };
+    auto table = [](int64_t rows) {
+        return GTensor{ "per_layer_token_embd.weight", 0, { 4, (uint64_t)rows },
+                        std::vector<uint8_t>((size_t)(rows * 16), 0) };
+    };
+    auto divisor = [](const Checkpoint& ck) {
+        const char* d = ck.meta().get("qwen4exp.make_ngram_vocab_size_divisible_by");
+        return d ? std::string(d) : std::string();
+    };
+    write_gguf(dir + "/part1.gguf", qwen4exp_kvs(2, ple), {});
+    write_gguf(dir + "/table.gguf_file", {}, { table(1024) });
+    write_gguf(dir + "/other.gguf_file", {}, { table(1000) });
+    write_gguf(dir + "/both.gguf", qwen4exp_kvs(2, ple), { table(1024) });
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/part1.gguf"), RAD_OK);
+        CHECK(ck.find("per_layer_token_embd.weight") == nullptr);
+        CHECK_EQ(divisor(ck), std::string("128"));
+        REQUIRE_EQ(ck.add_file(dir + "/table.gguf_file"), RAD_OK);
+        const SrcTensor* t = ck.find("per_layer_token_embd.weight");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->shape[0], (int64_t)1024);
+        CHECK_EQ(t->shape[1], (int64_t)4);
+        CHECK_EQ(divisor(ck), std::string("512"));
+        /* The same tensor again. */
+        CHECK_EQ(ck.add_file(dir + "/table.gguf_file"), (int)RAD_E_INVAL);
+    }
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/part1.gguf"), RAD_OK);
+        CHECK_EQ(ck.add_file(dir + "/other.gguf_file"), (int)RAD_E_FORMAT);
+    }
+    {
+        std::ofstream(dir + "/junk.gguf_file") << "not a gguf";
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/part1.gguf"), RAD_OK);
+        CHECK_EQ(ck.add_file(dir + "/junk.gguf_file"), (int)RAD_E_FORMAT);
+    }
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/both.gguf"), RAD_OK);
+        CHECK_EQ(divisor(ck), std::string("512"));
+    }
+}
