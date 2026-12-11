@@ -655,6 +655,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                ? (int64_t)g.rank * (mc.n_expert / g.world) : 0;
         {
             MoeQ::Src ps{};
+            /* A llama.cpp K-quant mix keeps some layers' ups at another type than their gates
+             * (Q5_K_M: Q8_0 ups beside Q5_K gates in its first layers); those are served apart. */
+            mc.ggml_gu_apart_ok = m.gguf ? 1 : 0;
             if (m.gguf) {
                 ps.experts_gate = nm.ckpt("blk.0.ffn_gate_exps.weight");
                 ps.experts_up   = nm.ckpt("blk.0.ffn_up_exps.weight");
