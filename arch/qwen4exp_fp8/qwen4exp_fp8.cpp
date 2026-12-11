@@ -156,15 +156,31 @@ struct Layer {
     rad_op       op_pf_router = 0;
     /* The same at a verify step's workgroup count (kPrefetchBlocksVerify), from kVerifyRows rows. */
     rad_op       op_pf_router_v = 0;
+    /* Which of llama.cpp's fused tensors a GGUF spells for this layer (gguf_spells): [q|k|v|z] as
+     * attn_qkv_gate, [beta|alpha] as ssm_beta_alpha, and each connection's [down|inject] as
+     * hc_{attn,ffn}_down_inject. False for the separate spellings and for a container. */
+    bool         gg_qkvz = false, gg_ba = false, gg_attn_di = false, gg_ffn_di = false;
 };
 
 /* A per-layer source name: the checkpoint's Hugging Face spelling under the layer prefix `pre`,
  * or llama.cpp's `blk.<l>.*` spelling for the release GGUF. The suffixes are the part after the
- * prefix; the GGUF reader already presents each split shard's tensor directory as one. */
+ * prefix; the GGUF reader presents a split's other file, added beside the first, as one directory
+ * with it. */
 static const char* src_l(Names& nm, bool gguf, const char* pre, long long l,
                          const char* hf_suffix, const char* gg_suffix) {
     return gguf ? nm.ckpt("blk.%lld.%s", l, gg_suffix)
                 : nm.ckpt("%s.%lld.%s", pre, l, hf_suffix);
+}
+
+/* Whether the GGUF spells `tensor`. llama.cpp writes the projections that read one input as one
+ * weight in newer files and apart in older ones, and the name map must name what is there. Asked
+ * through a probe map, as MoeQ's expert sources are: a container holds its weights under the
+ * declared names and neither spelling, so there the answer is false and the maps it chooses
+ * between are not read. Once per tensor: a name is mapped once. */
+static bool gguf_spells(RadBuilder* b, Names& nm, const char* tensor) {
+    const char* probe = nm.f("probe.%s", tensor);
+    RadEncoding e{};
+    return map_copy(b, probe, nm.ckpt("%s", tensor)) == RAD_OK && weight_enc(b, probe, &e);
 }
 
 struct Model {
@@ -895,18 +911,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * when the trunk's linears are int8 (LinearQ::i8), so it must be known first. The probe maps
      * the weight through the layer's own LinearQ, which then does not map it again. */
     m.layers.resize((size_t)g.n_layer);
+    if (m.gguf)
+        for (int64_t l = 0; l < g.n_layer; ++l) {
+            Layer& lay = m.layers[(size_t)l];
+            const long long ll = (long long)l;
+            lay.gg_attn_di = gguf_spells(b, nm, nm.f("blk.%lld.hc_attn_down_inject.weight", ll));
+            lay.gg_ffn_di  = gguf_spells(b, nm, nm.f("blk.%lld.hc_ffn_down_inject.weight", ll));
+            if (is_full_attention(l, interval)) continue;
+            lay.gg_qkvz = gguf_spells(b, nm, nm.f("blk.%lld.attn_qkv_gate.weight", ll));
+            lay.gg_ba   = gguf_spells(b, nm, nm.f("blk.%lld.ssm_beta_alpha.weight", ll));
+        }
     {
         const char* pre0 = "model.language_model.layers";
         for (int64_t l = 0; l < g.n_layer; ++l) {
             if (is_full_attention(l, interval)) continue;
-            RAD_ARCH_TRY(m.layers[(size_t)l].gdn.in.probe(
-                b, nm, g, nm.f("blk.%lld.ssm_inz", (long long)l),
-                { m.gguf ? nm.ckpt("blk.%lld.attn_qkv.weight", (long long)l)
-                         : nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight", pre0,
-                                   (long long)l),
-                  m.gguf ? nm.ckpt("blk.%lld.attn_gate.weight", (long long)l)
-                         : nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight", pre0,
-                                   (long long)l) }));
+            if (m.layers[(size_t)l].gg_qkvz)
+                RAD_ARCH_TRY(m.layers[(size_t)l].gdn.in.probe(
+                    b, nm, g, nm.f("blk.%lld.ssm_inz", (long long)l),
+                    { nm.ckpt("blk.%lld.attn_qkv_gate.weight", (long long)l) }));
+            else
+                RAD_ARCH_TRY(m.layers[(size_t)l].gdn.in.probe(
+                    b, nm, g, nm.f("blk.%lld.ssm_inz", (long long)l),
+                    { m.gguf ? nm.ckpt("blk.%lld.attn_qkv.weight", (long long)l)
+                             : nm.ckpt("%s.%lld.linear_attn.in_proj_qkv.weight", pre0,
+                                       (long long)l),
+                      m.gguf ? nm.ckpt("blk.%lld.attn_gate.weight", (long long)l)
+                             : nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight", pre0,
+                                       (long long)l) }));
             m.trunk_i8 = m.layers[(size_t)l].gdn.in.probed_i8;
             /* Stored rotated (i8a8h: int8 codes or a narrower form on their grid, /fwht128): its
              * readers take had_quant_act_i8g's codes, one scale a 128 of K as the connections
@@ -1379,6 +1410,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         mixs.inject_w = src_l(nm, m.gguf, pre, (long long)l,
                               "attn_hyper_connection.block_inject_weight.weight",
                               "hc_attn_inject.weight");
+        if (lay.gg_attn_di)
+            mixs.down_inject = nm.ckpt("blk.%lld.hc_attn_down_inject.weight", (long long)l);
         RAD_ARCH_TRY(lay.hc_mix.declare(b, nm, g, nm.f("blk.%lld.attn_hc", (long long)l),
                                         m.hccfg, hw, mixs));
         /* The previous layer's feed-forward write folded into this read (hc_write_read) at decode
@@ -1489,6 +1522,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 "linear_attn.norm.weight", "ssm_norm.weight");
             gs.out      = src_l(nm, m.gguf, pre, (long long)l,
                                 "linear_attn.out_proj.weight", "ssm_out.weight");
+            /* A newer GGUF's fused spellings, which the reader regrouped as it does the separate
+             * ones (core/format/checkpoint.cpp, qwen4exp_layouts). */
+            if (lay.gg_qkvz) gs.in_qkvz = nm.ckpt("blk.%lld.attn_qkv_gate.weight", (long long)l);
+            if (lay.gg_ba)   gs.in_ba   = nm.ckpt("blk.%lld.ssm_beta_alpha.weight", (long long)l);
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_state));
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_conv));
             lay.gdn.ar_out_take = lay.hc_mix.ar_take();
@@ -1508,6 +1545,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ffns.inject_w = src_l(nm, m.gguf, pre, (long long)l,
                               "mlp_hyper_connection.block_inject_weight.weight",
                               "hc_ffn_inject.weight");
+        if (lay.gg_ffn_di)
+            ffns.down_inject = nm.ckpt("blk.%lld.hc_ffn_down_inject.weight", (long long)l);
         /* The rotated expert plane's input codes come out of this read, beside the plain ones
          * the shared arm takes, so the routed arm declares no quantiser of its own. */
         HyperConn::Config fcfg = m.hccfg;
