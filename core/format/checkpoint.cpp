@@ -402,6 +402,22 @@ std::string quant_descriptor(const MetaOwn& m) {
     return q;
 }
 
+/* The divisor a qwen4exp n-gram table of `rows` rows was padded to. The reference pads the hashed
+ * vocabulary (the last head's offset plus its size) up to a multiple of
+ * make_ngram_vocab_size_divisible_by, 512 for Qwen4-35B-A3B, which llama.cpp's GGUF does not carry:
+ * the smallest power of two from 128 that pads the total to exactly `rows`. 0 when none does, or
+ * the file has no hash arrays. */
+static int64_t qwen4exp_table_divisor(const GgufFile& g, int64_t rows) {
+    std::vector<int64_t> vsz, off;
+    if (!g.get_i64s("qwen4exp.ple.head_vocab_sizes", &vsz) ||
+        !g.get_i64s("qwen4exp.ple.head_offsets", &off) || vsz.empty() || vsz.size() != off.size())
+        return 0;
+    const int64_t total = off.back() + vsz.back();
+    for (int64_t d = 128; d <= ((int64_t)1 << 20); d *= 2)
+        if (total > 0 && (total + d - 1) / d * d == rows) return d;
+    return 0;
+}
+
 int meta_from_gguf(GgufFile& g, MetaOwn* out) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
@@ -601,8 +617,14 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         alias_i("ple.conv_kernel", "qwen4exp.ple_conv_kernel_size");
         /* The hash's table is padded to the divisor the container states; the first head's
          * vocabulary size is the base the prime search starts from. The plugin derives the row
-         * count, so check the source table against the stated divisor here. */
-        const int64_t ngram_div = gi("make_ngram_vocab_size_divisible_by", 128);
+         * count, so check the source table against the stated divisor here. llama.cpp's file
+         * states none; its table's row count implies it (qwen4exp_table_divisor), and 128 stands
+         * where the table is in another file (Checkpoint::add_file derives it there). */
+        int64_t ngram_div = gi("make_ngram_vocab_size_divisible_by", 0);
+        if (const GgufTensor* table = g.tensor("per_layer_token_embd.weight");
+            ngram_div == 0 && table && table->n_dims >= 2)
+            ngram_div = qwen4exp_table_divisor(g, (int64_t)table->ne[1]);
+        if (ngram_div == 0) ngram_div = 128;
         int64_t ngram_base = gi("ngram_vocab_size_base", 0);
         if (ngram_base <= 0) {
             if (const GgufKV* vs = g.find("qwen4exp.ple.head_vocab_sizes"))
@@ -752,25 +774,43 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
 
 /* ================================================================== the checkpoint */
 
-int Checkpoint::open_gguf(const std::string& path) {
-    RAD_TRY(gguf_.open(path.c_str()));
-    kind_ = Gguf;
-    for (const GgufTensor& t : gguf_.tensors()) {
+int Checkpoint::add_gguf_tensors(const GgufFile& g, const std::string& path) {
+    for (const GgufTensor& t : g.tensors()) {
         SrcTensor s;
         s.name  = t.name;
         s.ggml  = t.ggml_type;
         s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
         /* GGUF is fastest-first; everything from here on is row-major. */
         for (int d = (int)t.n_dims - 1; d >= 0; --d) s.shape.push_back(t.ne[d]);
-        s.data  = gguf_.tensor_data(t);
+        s.data  = g.tensor_data(t);
         s.bytes = (int64_t)t.bytes;
         if (!s.data) {
             RAD_ERR("%s: '%s' has no readable extent", path.c_str(), t.name.c_str());
             return RAD_E_FORMAT;
         }
+        if (index_.count(s.name)) {
+            RAD_ERR("%s: '%s' is already in %s", path.c_str(), t.name.c_str(), path_.c_str());
+            return RAD_E_INVAL;
+        }
         index_.emplace(s.name, tensors_.size());
         tensors_.push_back(std::move(s));
     }
+    return RAD_OK;
+}
+
+int Checkpoint::open_gguf(const std::string& path) {
+    RAD_TRY(gguf_.open(path.c_str()));
+    kind_ = Gguf;
+    RAD_TRY(add_gguf_tensors(gguf_, path));
+    /* A split's first file alone (llama.cpp's gguf-split): Qwen4-35B-A3B's second part is the
+     * n-gram table by itself, often fetched apart or not at all. Said here, since a weight read
+     * from it is otherwise reported only as a tensor this file does not have. */
+    if (int64_t parts = 0, total = 0;
+        gguf_.get_i64("split.count", &parts) && parts > 1 &&
+        gguf_.get_i64("split.tensors.count", &total) && total > (int64_t)gguf_.tensors().size())
+        RAD_WARN("%s is one file of a %lld-file GGUF split and holds %zu of its %lld tensors; the "
+                 "others are read only from a file added beside it", path.c_str(), (long long)parts,
+                 gguf_.tensors().size(), (long long)total);
     RAD_TRY(meta_from_gguf(gguf_, &meta_));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
@@ -3878,8 +3918,40 @@ int Checkpoint::add_lora(const std::string& path, double strength,
 }
 
 int Checkpoint::add_file(const std::string& path) {
+    /* Beside a GGUF, another GGUF: a split's other file, or a tensor published on its own (the
+     * engram files beside Qwen4-35B-A3B's release hold only per_layer_token_embd.weight, the table
+     * a split's second file would). Its tensors join by name; its metadata describes no model and
+     * is not read, so the model is the first file's. Told apart by content, not name, since those
+     * files are named `.gguf_file`. */
+    if (kind_ == Gguf) {
+        extra_gguf_.push_back(std::make_unique<GgufFile>());
+        GgufFile& g = *extra_gguf_.back();
+        if (g.open(path.c_str()) < 0) {
+            RAD_ERR("%s is added to the GGUF %s, and is not a GGUF itself", path.c_str(),
+                    path_.c_str());
+            return RAD_E_FORMAT;
+        }
+        RAD_TRY(add_gguf_tensors(g, path));
+        /* The n-gram table from a file of its own: the divisor its rows imply, as meta_from_gguf
+         * takes it from a table in the first file. One that no padding of the hash's vocabulary
+         * gives is another model's table. */
+        if (const GgufTensor* table = g.tensor("per_layer_token_embd.weight");
+            meta_.arch == "qwen4exp" && table && table->n_dims >= 2 &&
+            !gguf_.find("qwen4exp.make_ngram_vocab_size_divisible_by")) {
+            const int64_t d = qwen4exp_table_divisor(gguf_, (int64_t)table->ne[1]);
+            if (d == 0) {
+                RAD_ERR("%s: per_layer_token_embd.weight has %lld rows, which is no padding of the "
+                        "n-gram hash's vocabulary in %s", path.c_str(), (long long)table->ne[1],
+                        path_.c_str());
+                return RAD_E_FORMAT;
+            }
+            meta_.set("qwen4exp.make_ngram_vocab_size_divisible_by", fmt("%lld", (long long)d));
+        }
+        meta_.finish();
+        return RAD_OK;
+    }
     if (kind_ != SafeT) {
-        RAD_ERR("%s is merged into a safetensors checkpoint's namespace; %s is not one",
+        RAD_ERR("%s is merged into a safetensors or GGUF checkpoint's namespace; %s is neither",
                 path.c_str(), path_.c_str());
         return RAD_E_UNSUPPORTED;
     }
