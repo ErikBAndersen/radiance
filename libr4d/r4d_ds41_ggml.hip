@@ -3709,14 +3709,17 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     if (x_pitch < 0) return R4D_NO(RAD_E_SHAPE);
     const long long Mb = r4d_geti_or(a, "M", 0);
     if (M <= 0 || M > 0x7fffffffLL || (Mb > 0 && M > Mb)) return R4D_NO(RAD_E_SHAPE);
-    if (y->rank != 2 || y->dtype != (logits ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16) ||
-        y->shape[1] != N || y->shape[0] < M || !gg_inner1(y))
-        return R4D_NO(RAD_E_SHAPE);
+    /* y likewise, [rows..., N]: Qwen4's gated attention writes its [T, heads, 2 * head_dim] query and gate. */
+    long long My = 0, y_row = 1;
+    for (uint32_t i = 1; i < y->rank; ++i) y_row *= y->shape[i];
+    const long long y_pitch = y->dtype == (logits ? (uint32_t)RAD_F32 : (uint32_t)RAD_BF16) && y->rank >= 2 &&
+                              y_row == N ? r4d_rows_pitch(y, N, &My) : -1;
+    if (y_pitch < 0 || My < M) return R4D_NO(RAD_E_SHAPE);
     int ty = 0;
     long long w_ld = 0;
     const int rc = gg_weight2(w, gt, N, K, &ty, &w_ld);
     if (rc != RAD_OK) return rc;
-    const long long x_ld = M > 1 ? x_pitch : K, y_ld = M > 1 ? y->stride[0] : N;
+    const long long x_ld = M > 1 ? x_pitch : K, y_ld = M > 1 ? y_pitch : N;
     const int x_al = gg_al16(x->data, x_ld) ? 1 : 0;
     const long long tb = gg_r16(gg_tab_bytes(ty));
     /* The row's `chain` parameter (RadKernelChainFn): the decode band's kernels in their chained forms. */
