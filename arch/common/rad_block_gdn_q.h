@@ -100,6 +100,12 @@ struct GdnQ {
         const char* dt_bias  = nullptr;
         const char* out_norm = nullptr;
         const char* out      = nullptr;   /* fp8 */
+        /* llama.cpp's fused forms, in place of the pairs above when set (a qwen4exp GGUF):
+         * `in_qkvz` is [q|k|v|z] in one tensor, the rows in_qkv and in_z join to, and `in_ba` is
+         * [beta|alpha], whose halves ssm_ab takes in the other order. Row views of the one
+         * tensor, so its blocks are read as they are stored. */
+        const char* in_qkvz  = nullptr;
+        const char* in_ba    = nullptr;
     };
 
     Geom        g{};
@@ -225,6 +231,14 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     const int64_t v_dim    = cfg.v_dim();
     const int64_t conv_dim = cfg.conv_dim();
     const int64_t ab_dim   = cfg.ab_dim();
+    /* The packed bf16 form joins a|b into the in projection, which the fused sources' row order
+     * does not give; nothing declares both. */
+    if (bf16_pack && (s.in_qkvz || s.in_ba)) {
+        fprintf(stderr, "radiance: the delta net's packed bf16 projection reads the separate "
+                        "in_proj_qkv, in_proj_a, in_proj_b and in_proj_z, not llama.cpp's fused "
+                        "tensors\n");
+        return RAD_E_INVAL;
+    }
 
     if (bf16_pack) {
         const int64_t in_dim = cfg.in_dim();
@@ -327,8 +341,16 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
         w_norm = decl_w(b, nm.f("blk.%d.attn_norm.weight", l), RAD_F32, {g.n_embd},
                         RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     }
-    /* Maps before weights: weight encodings are looked up through the map. */
-    RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ssm_ab.weight", l),     { s.in_a, s.in_b }, 0));
+    /* Maps before weights: weight encodings are looked up through the map. [beta|alpha] is read
+     * as rows alpha then beta, the model's whole value-head count each (the row shard below
+     * takes this rank's from both). */
+    if (s.in_ba) {
+        const int64_t hva = cfg.n_head_v_all > 0 ? cfg.n_head_v_all : cfg.n_head_v * g.world;
+        RAD_ARCH_TRY(map_rows(b, nm.f("blk.%d.ssm_ab.weight", l),
+                              { { s.in_ba, (int)hva, hva }, { s.in_ba, 0, hva } }));
+    } else {
+        RAD_ARCH_TRY(map_concat(b, nm.f("blk.%d.ssm_ab.weight", l), { s.in_a, s.in_b }, 0));
+    }
     RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_conv1d.weight", l), s.conv1d));
     RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_a_log", l),         s.a_log));
     RAD_ARCH_TRY(map_copy  (b, nm.f("blk.%d.ssm_dt.bias", l),       s.dt_bias));
@@ -362,10 +384,16 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
      * the split-K threshold.
      *
      * The four row parts are required so rank r owns its slice of each of q, k, v and z; one
-     * contiguous cut would give rank 0 all of q and k. */
-    RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.ssm_inz", l), conv_dim + v_dim, g.n_embd,
-                            RAD_SHARD_ROW, grp_layer(l), { s.in_qkv, s.in_z }, w.h, w.in.x, 0,
-                            { cfg.k_dim(), cfg.k_dim(), cfg.v_dim(), cfg.v_dim() }, 0, 0));
+     * contiguous cut would give rank 0 all of q and k. A fused [q|k|v|z] source is those rows
+     * already, so it is the weight whole. */
+    if (s.in_qkvz)
+        RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.ssm_inz", l), conv_dim + v_dim, g.n_embd,
+                                RAD_SHARD_ROW, grp_layer(l), { s.in_qkvz }, w.h, w.in.x, 0,
+                                { cfg.k_dim(), cfg.k_dim(), cfg.v_dim(), cfg.v_dim() }, 0, 0));
+    else
+        RAD_ARCH_TRY(in.declare(b, nm, g, nm.f("blk.%d.ssm_inz", l), conv_dim + v_dim, g.n_embd,
+                                RAD_SHARD_ROW, grp_layer(l), { s.in_qkv, s.in_z }, w.h, w.in.x, 0,
+                                { cfg.k_dim(), cfg.k_dim(), cfg.v_dim(), cfg.v_dim() }, 0, 0));
     if (cfg.uneven()) {
         /* This rank's heads of each part, in container rows: q and k by K head, v and z by V head.
          * The scale plane of a row shard has the same rows (its blocks run along K). */
