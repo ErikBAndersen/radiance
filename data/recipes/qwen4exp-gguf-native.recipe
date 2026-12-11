@@ -1,0 +1,27 @@
+# qwen4exp-gguf-native.recipe -- a llama.cpp Qwen4 GGUF (arch qwen4exp: Qwen4-35B-A3B and its
+# fine-tunes) repacked as it is. No rule names a block tensor, so every one is imported as its
+# type's planes, bit for bit, and served by the ggml kernels (gemm_nt_ggml, moe_gemm_ggml,
+# embed_lookup_ggml, logits_gemm_ggml); float tensors are kept as stored. The reader regroups the
+# delta net's value heads from llama.cpp's tiled order (whole rows and blocks moved, nothing
+# requantised) and derives A_log from ssm_a as log(-ssm_a), within about one f32 ulp of the
+# checkpoint's A_log.
+#
+#   rad-convert Qwen4-35B-A3B-Unbound-Q5_K_M-00001-of-00002.gguf \
+#       --add Qwen4-35B-A3B-engram-Q8_0.gguf_file \
+#       --recipe data/recipes/qwen4exp-gguf-native.recipe --max-ctx 262144 -o model.rad
+#
+# --add supplies the n-gram table when the split's second file is not at hand (the engram files
+# hold only per_layer_token_embd.weight); --ngram-table at serve time may replace it. --max-ctx
+# bounds the QSA score plane declare sizes, which the GGUF's 1M context would overrun; the
+# container does not record it.
+#
+# The one lossy step: the connections' mixing matrices and inject weights are Q8_0 in the file and
+# hc_read reads bf16 or E4M3 rows, so they are widened to bf16 here (rounded where a Q8_0 value
+# needs more than bf16's 8 mantissa bits). output_hc_* are bf16 already and unchanged.
+*_hc_down.weight          cast  dtype=bf16
+*_hc_up.weight            cast  dtype=bf16
+*_hc_inject.weight        cast  dtype=bf16
+
+# The PLE convolution is F16 in the file and read as bf16; every value of Unbound v1.2's is
+# bf16-exact, so the cast loses nothing there.
+blk.*.ple_conv.weight     cast  dtype=bf16
