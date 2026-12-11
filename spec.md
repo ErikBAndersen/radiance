@@ -722,9 +722,10 @@ would a container's: block FP8, MXFP4 trunk weights, M2XFP4 and ParoQuant are re
   `fp4_e2m1*e8m0[1x32]`, byte for byte;
 - GGUF `F32`, `F16` and `BF16`.
 
-A GGUF `Q8_0`, `Q4_K` or `Q6_K` tensor is not trivial, because its blocks interleave what the planes
-of §4.1 hold apart. `rad-convert` imports it without a recipe as those planes, bit for bit, and the
-loader refuses it with that hint. Other GGUF block types are dequantised for a recipe or refused.
+A GGUF `Q8_0`, `Q4_K`, `Q5_K` or `Q6_K` tensor is not trivial, because its blocks interleave what
+the planes of §4.1 hold apart. `rad-convert` imports it without a recipe as those planes, bit for
+bit, and the loader refuses it with that hint. Other GGUF block types are dequantised for a recipe
+or refused.
 
 **A torch.save file beside the safetensors is read as data** (`core/format/torch_zip.h`), for a
 model part that ships only that way (Fish Audio drama-3's `codec.pth`): its tensors join the

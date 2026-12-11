@@ -2513,8 +2513,8 @@ TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
 
 namespace {
 
-/* `rows` x `cols` blocks of Q4_K (type 12) or Q6_K (type 14) with arbitrary quants and scales and
- * finite f16 super-scales: random bits there would make NaNs, which equal nothing. */
+/* `rows` x `cols` blocks of Q4_K (type 12), Q5_K (13) or Q6_K (14) with arbitrary quants and scales
+ * and finite f16 super-scales: random bits there would make NaNs, which equal nothing. */
 GTensor k_blocks(const char* name, uint32_t type, int64_t rows, int64_t cols, uint32_t seed) {
     GTensor t{ name, type, { (uint64_t)cols, (uint64_t)rows }, {} };
     uint32_t x = seed;
@@ -2531,10 +2531,10 @@ GTensor k_blocks(const char* name, uint32_t type, int64_t rows, int64_t cols, ui
     };
     for (int64_t b = 0; b < rows * cols / 256; ++b) {
         const float d = 0.0625f * (float)(1 + (b + seed) % 7);
-        if (type == 12) {
+        if (type == 12 || type == 13) {
             push16(d);
             push16(d / 2);
-            fill(12 + 128);
+            fill(type == 12 ? 12 + 128 : 12 + 32 + 128);   /* Q5_K: qh's fifth bits too */
         } else {
             fill(128 + 64 + 16);
             push16(d);
@@ -2588,8 +2588,8 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     const GTensor q51 = legacy_blocks("t.q5_1", 7, &w51);
     const GTensor g = k_blocks("g", 12, 2, 512, 1), u = k_blocks("u", 12, 3, 512, 2);
     const GTensor s = k_blocks("s", 12, 2, 256, 3), k6 = k_blocks("k6", 14, 2, 256, 4);
-    const GTensor q5{ "t.q5_k", 13, { 256, 1 }, std::vector<uint8_t>(176, 0) };
-    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q5 });
+    const GTensor q40{ "t.q4_0", 2, { 32, 1 }, std::vector<uint8_t>(18, 0) };
+    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q40 });
     Checkpoint ck;
     REQUIRE_EQ(ck.open(path), RAD_OK);
     Program prog;
@@ -2599,7 +2599,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     prog.name_map.push_back(map("k6", RAD_MAP_COPY, { "k6" }));
     prog.name_map.push_back(map("mix", RAD_MAP_CONCAT, { "s", "k6" }));
     prog.name_map.push_back(map("across", RAD_MAP_CONCAT, { "g", "s" }, {}, 1));
-    prog.name_map.push_back(map("t.q5_k", RAD_MAP_COPY, { "t.q5_k" }));
+    prog.name_map.push_back(map("t.q4_0", RAD_MAP_COPY, { "t.q4_0" }));
     prog.name_map.push_back(map("t.q5_1", RAD_MAP_COPY, { "t.q5_1" }));
     std::string why;
 
@@ -2700,7 +2700,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(ckpt_resolve(ck, prog, "across", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "joined along a column"));
-        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q5_k", false, &w, &why), RAD_OK);
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q4_0", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "GGUF"));
     }
@@ -5943,4 +5943,102 @@ TEST(an_ngram_table_file_is_refused_unless_it_is_one_served_table_of_one_entrys_
     CHECK_EQ(open(dir + "/two_of.gguf", &why), RAD_E_INVAL);
     CHECK(has(why, "2 entries"));
     CHECK(has(why, "'a.weight', 'b.weight'"));
+}
+
+/* ================================================================== llama.cpp's Qwen4 GGUF */
+
+/* Q5_K, a Q5_K_M file's routed experts, is imported as its planes like Q4_K and Q6_K: they decode
+ * to the block definition, and the pack the device kernels relayout with gives back the file's
+ * blocks byte for byte, so the container holds the experts bit for bit. */
+TEST(a_gguf_q5_k_tensor_is_imported_as_its_planes_and_packs_back) {
+    const std::string path = fresh_dir() + "/q5k.gguf";
+    const int64_t R = 3, C = 512;
+    const GTensor q5 = k_blocks("q5", 13, R, C, 9);
+    REQUIRE_EQ(q5.bytes.size(), (size_t)(R * C / 256 * 176));
+    write_gguf(path, llama_kvs(17), { q5 });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("q5", RAD_MAP_COPY, { "q5" }));
+    CkptWeight w;
+    std::string why;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "q5", false, &w, &why), RAD_OK);
+    CHECK(w.imported && w.ggml_blocks && !w.trivial);
+    const RadEncoding want = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q5_K);
+    CHECK(rad_enc_equal(&w.enc, &want));
+    check_planes_decode_by_definition(w);
+    std::vector<std::vector<uint8_t>> planes;
+    std::vector<float> f;
+    read_planes(w, &planes, &f);
+    const lq::ggml::PackFn pack = lq::ggml::pack_of(13);
+    REQUIRE(pack != nullptr);
+    std::vector<uint8_t> back((size_t)(C / 256 * 176));
+    int bad = 0;
+    for (int64_t r = 0; r < R; ++r) {
+        std::vector<const uint8_t*> row((size_t)w.enc.n_planes, nullptr);
+        for (int k = 0; k < w.enc.n_planes; ++k) {
+            int64_t pr = 0, pc = 0;
+            rad_enc_plane_dims(&w.enc.plane[k], 1, C, &pr, &pc);
+            row[(size_t)k] = planes[(size_t)k].data() + r * rad_enc_row_bytes(w.enc.plane[k].dtype, pc);
+        }
+        pack(row.data(), C / 256, back.data());
+        bad += std::memcmp(back.data(), q5.bytes.data() + r * (int64_t)back.size(), back.size()) != 0;
+    }
+    CHECK_EQ(bad, 0);
+}
+
+/* Rows of a GGUF block tensor are a row piece of the same blocks (RAD_MAP_ROWS): llama.cpp's fused
+ * hc_*_down_inject is taken apart into the down rows and the inject rows, and ssm_beta_alpha's two
+ * halves are read in the other order. Each piece's planes are exactly those rows of the whole
+ * tensor's, in Q8_0 and in a K-quant; rows past the tensor are refused. */
+TEST(rows_of_a_gguf_block_tensor_are_a_row_piece_of_its_blocks) {
+    const std::string path = fresh_dir() + "/rows.gguf";
+    const int64_t R = 6, C = 64;
+    std::vector<float> unused;
+    GTensor di = legacy_blocks("di", 8, &unused);                 /* 8 Q8_0 blocks */
+    di.ne = { (uint64_t)C, (uint64_t)(di.bytes.size() / 34 * 32 / C) };
+    REQUIRE_EQ((int64_t)di.ne[1], (int64_t)4);
+    GTensor k5 = k_blocks("k5", 13, R, 256, 4);
+    write_gguf(path, llama_kvs(17), { di, k5 });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("di", RAD_MAP_COPY, { "di" }));
+    prog.name_map.push_back(ranged("down", RAD_MAP_ROWS, { "di" }, { 0 }, { 3 }));
+    prog.name_map.push_back(ranged("inject", RAD_MAP_ROWS, { "di" }, { 3 }, { 1 }));
+    prog.name_map.push_back(ranged("swap", RAD_MAP_ROWS, { "di", "di" }, { 2, 0 }, { 2, 2 }));
+    prog.name_map.push_back(map("k5", RAD_MAP_COPY, { "k5" }));
+    prog.name_map.push_back(ranged("k5mid", RAD_MAP_ROWS, { "k5" }, { 2 }, { 3 }));
+    prog.name_map.push_back(ranged("past", RAD_MAP_ROWS, { "di" }, { 3 }, { 2 }));
+    std::string why;
+    /* `piece`'s planes against the rows `from` lists of `whole`'s, plane by plane. */
+    auto same_rows = [&](const char* whole, const char* piece, std::vector<int64_t> from) {
+        CkptWeight a, p;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, whole, false, &a, &why), RAD_OK);
+        REQUIRE_EQ(ckpt_resolve(ck, prog, piece, false, &p, &why), RAD_OK);
+        CHECK(p.imported && p.ggml_blocks && !p.trivial);
+        CHECK(rad_enc_equal(&a.enc, &p.enc));
+        CHECK_EQ(p.rows, (int64_t)from.size());
+        CHECK_EQ(p.cols, a.cols);
+        std::vector<std::vector<uint8_t>> pa, pp;
+        std::vector<float> fa, fp;
+        read_planes(a, &pa, &fa);
+        read_planes(p, &pp, &fp);
+        int bad = 0;
+        for (int k = 0; k < a.enc.n_planes; ++k) {
+            if (a.enc.plane[k].kind == RAD_PLANE_TABLE) continue;
+            int64_t pr = 0, pc = 0;
+            rad_enc_plane_dims(&a.enc.plane[k], 1, a.cols, &pr, &pc);
+            const int64_t rb = rad_enc_row_bytes(a.enc.plane[k].dtype, pc);
+            for (size_t r = 0; r < from.size(); ++r)
+                bad += std::memcmp(pp[(size_t)k].data() + (int64_t)r * rb,
+                                   pa[(size_t)k].data() + from[r] * rb, (size_t)rb) != 0;
+        }
+        CHECK_EQ(bad, 0);
+    };
+    same_rows("di", "down", { 0, 1, 2 });
+    same_rows("di", "inject", { 3 });
+    same_rows("di", "swap", { 2, 3, 0, 1 });
+    same_rows("k5", "k5mid", { 2, 3, 4 });
+    expect_resolve_fail(ck, prog, "past", nullptr, RAD_E_SHAPE);
 }

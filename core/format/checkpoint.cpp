@@ -3949,8 +3949,12 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
 }
 
 const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, const char* declared) {
-    if (st.shape.empty() || st.rad_dtype == RAD_DT_INVALID || st.gptq_bits || st.ct_group ||
-        st.pbits) {
+    /* A GGUF block type is rows too: a block never crosses a row (ne[0] is whole blocks), so a
+     * row is bytes / rows and a run of rows is a byte range -- llama.cpp's fused attn_qkv_gate
+     * and hc_*_down_inject are taken apart this way, block for block. */
+    const bool blocks = st.rad_dtype == RAD_DT_INVALID && st.ggml && gguf_dtype(st.ggml);
+    if (st.shape.empty() || (st.rad_dtype == RAD_DT_INVALID && !blocks) || st.gptq_bits ||
+        st.ct_group || st.pbits) {
         RAD_ERR("'%s' asks for rows of '%s', which is not a plainly stored tensor of rows",
                 declared, st.name.c_str());
         return nullptr;
@@ -4357,10 +4361,12 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
     return RAD_OK;
 }
 
+/* The block types rad-convert imports as their planes when no rule requantises them. Q5_K is the
+ * routed experts of a Q5_K_M file, which gemm_nt_ggml / moe_gemm_ggml serve as they are. */
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
     if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
-        ggml_type != lq::ggml::GGML_TYPE_Q6_K && ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS &&
-        ggml_type != lq::ggml::GGML_TYPE_Q5_1)
+        ggml_type != lq::ggml::GGML_TYPE_Q5_K && ggml_type != lq::ggml::GGML_TYPE_Q6_K &&
+        ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS && ggml_type != lq::ggml::GGML_TYPE_Q5_1)
         return false;
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
     if (!pk) return false;
