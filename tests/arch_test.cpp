@@ -2340,6 +2340,180 @@ TEST(qwen4_moe_35b_a3b_declares_at_tp1_tp2_tp4_and_keys_gqa8) {
     }
 }
 
+/* Qwen4-35B-A3B from llama.cpp's Q5_K_M GGUF (gguf_source), served from its blocks as stored:
+ *   - the embedding and the head are Q8_0, read by embed_lookup_ggml and logits_gemm_ggml at their
+ *     codes' dtype, with no plain lookup or head beside them;
+ *   - the fused spellings map whole or as row views: ssm_inz is attn_qkv_gate itself, ssm_ab is
+ *     ssm_beta_alpha's alpha rows then its beta rows, and each connection's down and inject are
+ *     rows [0, 256) and [256, 260) of hc_*_down_inject;
+ *   - layer 0 keeps its ups Q8_0 beside Q5_K gates, so its gate and up are tables of their own
+ *     (slots 0 and 1, down 2), each read by a moe_gemm_ggml at its type, and act_mul's silu(gate) *
+ *     up feeds the down GEMM; layers whose two types agree keep the fused gate_up.
+ * A decode step issues layer 0's gate, up and product in that order and lints clean. */
+TEST(a_qwen4exp_gguf_serves_its_llama_cpp_blocks_as_stored) {
+    static const char* keys[] = {
+        "gguf_source", "hc_count", "hc_lowrank", "full_attention_interval",
+        "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "output_gate_type", "num_experts", "num_experts_per_tok",
+        "shared_expert_intermediate_size", "ple_layer_ids", "ple_embed_dim",
+        "ngram_size", "heads_per_ngram", "eos_token_id", "split_ngram_parts",
+        "ple_conv_kernel_size", "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by", "indexer_budget",
+        "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+        "rope_parameters.mrope_interleaved", "rope_parameters.mrope_section",
+    };
+    static const char* vals[] = {
+        "1", "4", "256", "4",
+        "0.25", "16", "32",
+        "128", "128", "4",
+        "sigmoid", "256", "8",
+        "512", "2", "2048",
+        "3", "8", "248044", "1",
+        "4", "10000000",
+        "512", "2048",
+        "4", "4", "128",
+        "true", "11 11 10",
+    };
+    RadModelMeta meta{};
+    meta.arch_id     = "qwen4exp";
+    meta.name        = "test-qwen4-35b-a3b-gguf";
+    meta.quant       = "gguf_ftype_17";
+    meta.n_layers    = 4;
+    meta.n_embd      = 2048;
+    meta.n_head      = 16;
+    meta.n_head_kv   = 2;
+    meta.head_dim    = 256;
+    meta.n_ff        = 512;
+    meta.n_vocab     = 248320;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps     = 1e-6f;
+    meta.rope_theta  = 1e7f;
+    meta.rope_scale  = 1.0f;
+    meta.n_kv        = (int)(sizeof(keys) / sizeof(keys[0]));
+    meta.kv_key      = keys;
+    meta.kv_val      = vals;
+
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    const RadEncoding q5 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q5_K);
+    RadBuilder b;
+    /* First key a name contains wins: layer 0's ups before every other layer's. */
+    b.encs = {
+        { "blk.0.ffn_up_exps", q8 },      { "ffn_up_exps", q5 },        { "ffn_gate_exps", q5 },
+        { "ffn_gate_up_exps", q5 },       { "ffn_down_exps", q8 },
+        { "attn_qkv_gate", q8 },          { "down_inject", q8 },
+        { "ssm_beta_alpha", rad_enc_plain(RAD_F32) },
+        { "ssm_inz", q8 },                { "ssm_out", q8 },            { "attn_qg", q8 },
+        { "attn_k.", q8 },                { "attn_v.", q8 },            { "attn_output", q8 },
+        { "ffn_gate_up_shexp", q8 },      { "ffn_down_shexp", q8 },
+        { "ple_key", q8 },                { "ple_value", q8 },          { "ple_ngram", q8 },
+        { "token_embd", q8 },             { "output.weight", q8 },
+    };
+    RadBuildCtx build = build_ctx(0, 1);
+    build.max_tok = 64; build.max_seqs = 2; build.max_spec = 0; build.max_ctx = 65536;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &build), RAD_OK);
+
+    /* The vocabulary edges. */
+    CHECK_EQ(count_op(b, "embed_lookup"), 0);
+    CHECK_EQ(count_op(b, "logits_gemm"), 0);
+    REQUIRE_EQ(count_op(b, "embed_lookup_ggml"), 1);
+    REQUIRE_EQ(count_op(b, "logits_gemm_ggml"), 1);
+    CHECK_EQ(pstr(find_op(b, "embed_lookup_ggml"), "type"), std::string("q8_0"));
+    CHECK_EQ(pstr(find_op(b, "logits_gemm_ggml"), "type"), std::string("q8_0"));
+    for (const char* n : { "token_embd.weight", "output.weight" }) {
+        const RecWeight* w = find_w(b, n);
+        REQUIRE(w != nullptr);
+        CHECK_EQ(w->d.dtype, (uint32_t)RAD_I8);
+    }
+
+    /* The fused spellings' maps. */
+    auto rows_map = [&](const char* declared, std::vector<std::string> src,
+                        std::vector<int> first, std::vector<int64_t> rows) {
+        const RecMap* m = find_map(b, declared);
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->mode, (int)RAD_MAP_ROWS);
+        CHECK(m->src == src);
+        CHECK(m->src_index == first);
+        CHECK(m->src_rows == rows);
+    };
+    {
+        const RecMap* m = find_map(b, "blk.0.ssm_inz.weight");
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->mode, (int)RAD_MAP_COPY);
+        CHECK(m->src == std::vector<std::string>{ "blk.0.attn_qkv_gate.weight" });
+    }
+    rows_map("blk.0.ssm_ab.weight", { "blk.0.ssm_beta_alpha.weight", "blk.0.ssm_beta_alpha.weight" },
+             { 32, 0 }, { 32, 32 });
+    rows_map("blk.0.attn_hc_down.weight", { "blk.0.hc_attn_down_inject.weight" }, { 0 }, { 256 });
+    rows_map("blk.0.attn_hc_inject.weight", { "blk.0.hc_attn_down_inject.weight" }, { 256 }, { 4 });
+    rows_map("blk.3.ffn_hc_down.weight", { "blk.3.hc_ffn_down_inject.weight" }, { 0 }, { 256 });
+    rows_map("blk.3.ffn_hc_inject.weight", { "blk.3.hc_ffn_down_inject.weight" }, { 256 }, { 4 });
+
+    /* Layer 0 apart, the others fused. */
+    int gate = 0, up = 0, fused0 = 0;
+    for (const RecWeight& w : b.weights) {
+        if (w.name.rfind("blk.0.ffn_gate_exps.", 0) == 0) {
+            ++gate;
+            CHECK_EQ(w.d.dtype, (uint32_t)RAD_U5);
+            CHECK_EQ(w.d.shape[0], (int64_t)512);
+            CHECK_EQ(w.d.group.slot, 0);
+        } else if (w.name.rfind("blk.0.ffn_up_exps.", 0) == 0) {
+            ++up;
+            CHECK_EQ(w.d.dtype, (uint32_t)RAD_I8);
+            CHECK_EQ(w.d.shape[0], (int64_t)512);
+            CHECK_EQ(w.d.group.slot, 1);
+        } else if (w.name.rfind("blk.0.ffn_down_exps.", 0) == 0) {
+            CHECK_EQ(w.d.group.slot, 2);
+        } else if (w.name.rfind("blk.0.ffn_gate_up_exps.", 0) == 0) {
+            ++fused0;
+        }
+    }
+    CHECK_EQ(gate, 256);
+    CHECK_EQ(up, 256);
+    CHECK_EQ(fused0, 0);
+    {
+        const RecWeight* w = find_w(b, "blk.1.ffn_gate_up_exps.7.weight");
+        REQUIRE(w != nullptr);
+        CHECK_EQ(w->d.shape[0], (int64_t)1024);
+        CHECK_EQ(w->d.dtype, (uint32_t)RAD_U5);
+        CHECK(find_w(b, "blk.1.ffn_gate_exps.7.weight") == nullptr);
+        CHECK_EQ(find_w(b, "blk.1.ffn_down_exps.7.weight")->d.group.slot, 1);
+    }
+    std::map<std::string, int> moe;
+    for (const RecOp& o : b.ops)
+        if (o.op == "moe_gemm_ggml")
+            moe[pstr(&o, "type") + " N=" + std::to_string(pint(&o, "N"))] += 1;
+    CHECK_EQ(moe["q5_K N=512"], 1);     /* layer 0's gates */
+    CHECK_EQ(moe["q8_0 N=512"], 1);     /* layer 0's ups */
+    CHECK_EQ(moe["q5_K N=1024"], 3);    /* layers 1-3's gate_up */
+    CHECK_EQ(moe["q8_0 N=2048"], 4);    /* every down */
+    CHECK_EQ(moe.size(), (size_t)4);
+    const qwen4exp_fp8::Layer& l0 = qwen4exp_fp8::g_model[0].layers[0];
+    REQUIRE(l0.mlp.gu_apart);
+    CHECK(!qwen4exp_fp8::g_model[0].layers[1].mlp.gu_apart);
+    const RecOp* act = b.op_of(l0.mlp.op_act);
+    REQUIRE(act != nullptr);
+    CHECK_EQ(act->op, std::string("act_mul"));
+    CHECK_EQ(pstr(act, "act"), std::string("silu"));
+    CHECK_EQ(pint(act, "n"), 512ll);
+    CHECK(act->writes == std::vector<rad_buf>{ l0.mlp.w.eff.x });
+
+    /* A decode step: layer 0's gate, up and product, in order, over the step's routed rows. */
+    auto k = kit(b, { 1 }, {});
+    auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+    CHECK_PASSES(b, v);
+    std::vector<size_t> at;
+    for (size_t i = 0; i < v[0]->issues.size(); ++i) {
+        const rad_op o = v[0]->issues[i].op;
+        if (o == l0.mlp.op_gu || o == l0.mlp.op_up || o == l0.mlp.op_act) at.push_back(i);
+    }
+    REQUIRE_EQ(at.size(), (size_t)3);
+    CHECK_EQ(v[0]->issues[at[0]].op, l0.mlp.op_gu);
+    CHECK_EQ(v[0]->issues[at[1]].op, l0.mlp.op_up);
+    CHECK_EQ(v[0]->issues[at[2]].op, l0.mlp.op_act);
+    CHECK_EQ(v[0]->issues[at[2]].n, (int64_t)8);   /* one token at top 8 */
+}
+
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
     std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
