@@ -299,6 +299,11 @@ struct Model {
     std::vector<Layer> layers;
 
     rad_weight w_tok = 0, w_lm_head = 0;
+    /* The GGUF block type the embedding and the head are stored in (ggml_type_of: "q8_0" in a
+     * llama.cpp file), read by embed_lookup_ggml and logits_gemm_ggml; null for every other
+     * encoding. */
+    const char* tok_ggml = nullptr;
+    const char* head_ggml = nullptr;
     rad_op op_embed = 0, op_embed_ar = 0, op_rope_cs = 0;
     rad_op op_gather_h = 0, op_gather = 0, op_logits = 0;
     /* The indexer's within-step buffers store_keys touches are excluded from sharing (declare),
@@ -1240,8 +1245,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               m.gguf ? nm.ckpt("output.weight") : nm.ckpt("lm_head.weight"),
                               m.gguf ? nm.ckpt("token_embd.weight")
                                      : nm.ckpt("model.language_model.embed_tokens.weight")));
-    m.w_tok = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    /* A GGUF's own blocks (both are Q8_0 in a llama.cpp file) are read as they are stored, by the
+     * ggml gather and head (embed_lookup_ggml, logits_gemm_ggml), as deepseek41 reads its own,
+     * rather than widened to bf16 by a recipe: the same bytes llama.cpp reads, at half the bytes
+     * of bf16. Every other encoding is declared as before. A block's values run along n_embd, so
+     * a row is whole blocks and the vocabulary's row split is unchanged. */
+    RadEncoding tok_enc{}, head_enc{};
+    int64_t tok_blk = 0, head_blk = 0;
+    if (weight_enc(b, nm.f("token_embd.weight"), &tok_enc))
+        m.tok_ggml = ggml_type_of(tok_enc, &tok_blk);
+    if (weight_enc(b, nm.f("output.weight"), &head_enc))
+        m.head_ggml = ggml_type_of(head_enc, &head_blk);
+    if ((m.tok_ggml && g.n_embd % tok_blk) || (m.head_ggml && g.n_embd % head_blk)) {
+        fprintf(stderr, "radiance: qwen4exp: the embedding or head is GGUF %s, whose blocks do "
+                        "not divide n_embd %lld\n", m.tok_ggml ? m.tok_ggml : m.head_ggml,
+                (long long)g.n_embd);
+        return RAD_E_SHAPE;
+    }
+    m.w_tok = decl_w(b, nm.f("token_embd.weight"),
+                     m.tok_ggml ? ggml_codes_dtype(tok_enc) : (uint32_t)RAD_BF16,
+                     {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.w_lm_head = decl_w(b, nm.f("output.weight"),
                          weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
                          {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
@@ -1254,12 +1277,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(rad_weight_shard_span(b, m.w_lm_head, g.vocab_off, g.vocab_off + g.n_vocab));
     }
 
-    m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                       RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
-                                  RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                  RAD_INT("vocab_offset", g.vocab_off)),
-                       RAD_WEIGHTS(m.w_tok)),
-                   {}, {m.a_x.x});
+    if (m.tok_ggml)
+        m.op_embed = rw(b, RAD_OP(b, "embed_lookup_ggml",
+                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
+                                      RAD_INT("n_vocab", g.n_vocab), RAD_STR("type", m.tok_ggml),
+                                      RAD_STR("dtype", g.dtype),
+                                      RAD_INT("vocab_offset", g.vocab_off)),
+                           RAD_WEIGHTS(m.w_tok)),
+                       {}, {m.a_x.x});
+    else
+        m.op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                           RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n_embd", g.n_embd),
+                                      RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                      RAD_INT("vocab_offset", g.vocab_off)),
+                           RAD_WEIGHTS(m.w_tok)),
+                       {}, {m.a_x.x});
     /* The encoder's rows overwrite the lookup before its reduction (see MediaRows). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, T, g.n_embd, m.a_x.x));
@@ -1732,12 +1764,20 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                         RAD_NOWEIGHTS),
                     {m.a_x.x}, {m.b_hout});
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
-                                   RAD_STR("dtype", g.dtype)),
-                        RAD_WEIGHTS(m.w_lm_head)),
-                    {m.b_hout}, {m.b_logits});
+    if (m.head_ggml)
+        m.op_logits = rw(b, RAD_OP(b, "logits_gemm_ggml",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                       RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
+                                       RAD_STR("type", m.head_ggml), RAD_STR("dtype", g.dtype)),
+                            RAD_WEIGHTS(m.w_lm_head)),
+                        {m.b_hout}, {m.b_logits});
+    else
+        m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                       RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
+                                       RAD_STR("dtype", g.dtype)),
+                            RAD_WEIGHTS(m.w_lm_head)),
+                        {m.b_hout}, {m.b_logits});
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h).
