@@ -5565,8 +5565,9 @@ int Checkpoint::qwen4exp_layouts() {
      * head k*R + r (R = Hv / Hk). The kernels pair value head hv with key head hv / R, the
      * release's grouped order, and nothing downstream reorders, so every value-indexed tensor is
      * regrouped here (before A_log is derived from ssm_a below): the value rows of attn_qkv and
-     * ssm_conv1d, the rows of attn_gate, ssm_alpha, ssm_beta, ssm_a and ssm_dt.bias, and the
-     * columns of ssm_out. A row is whole blocks in any ggml type, so the row moves are byte
+     * ssm_conv1d, the rows of attn_gate, ssm_alpha, ssm_beta, ssm_a and ssm_dt.bias (or the same
+     * rows of the fused attn_qkv_gate and ssm_beta_alpha), and the columns of ssm_out. A row is
+     * whole blocks in any ggml type, so the row moves are byte
      * moves; ssm_out's columns move only where a head's columns are whole blocks (Q8_0 and the
      * other 32-wide types at a 128-wide head), and a type whose block spans heads is refused
      * rather than re-quantised. */
@@ -5614,17 +5615,21 @@ int Checkpoint::qwen4exp_layouts() {
                 auto it = index_.find(name);
                 return it == index_.end() ? nullptr : &tensors_[it->second];
             };
-            /* The value rows: the last `inner` rows of a [rows, ...] tensor (all of them for the
-             * gate and the per-head vectors, where `inner` is hv rows of one value each). */
-            auto rows = [&](SrcTensor& t, int64_t vrows) -> int {
+            /* The value rows [first, first + vrows) of a [rows, ...] tensor; `rows` takes the last
+             * `vrows` (all of them for the gate and the per-head vectors, where `inner` is hv rows
+             * of one value each). */
+            auto rows_at = [&](SrcTensor& t, int64_t first, int64_t vrows) -> int {
                 const int64_t n = t.shape.empty() ? 0 : t.shape[0];
-                if (n < vrows || n <= 0 || t.bytes % n) {
-                    RAD_ERR("%s: %lld rows, but %lld value rows were expected", t.name.c_str(),
-                            (long long)n, (long long)vrows);
+                if (first < 0 || n < first + vrows || n <= 0 || t.bytes % n) {
+                    RAD_ERR("%s: %lld rows, but %lld value rows were expected from row %lld",
+                            t.name.c_str(), (long long)n, (long long)vrows, (long long)first);
                     return RAD_E_FORMAT;
                 }
                 const int64_t rb = t.bytes / n;
-                return regroup(t, 1, t.bytes, (n - vrows) * rb, vrows / hv * rb);
+                return regroup(t, 1, t.bytes, first * rb, vrows / hv * rb);
+            };
+            auto rows = [&](SrcTensor& t, int64_t vrows) -> int {
+                return rows_at(t, (t.shape.empty() ? 0 : t.shape[0]) - vrows, vrows);
             };
             for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
                 const std::string p = fmt("blk.%lld.", (long long)l);
@@ -5634,6 +5639,28 @@ int Checkpoint::qwen4exp_layouts() {
                     if (SrcTensor* t = tensor(p + n)) RAD_TRY(rows(*t, inner));
                 for (const char* n : { "ssm_alpha.weight", "ssm_beta.weight", "ssm_a", "ssm_dt.bias" })
                     if (SrcTensor* t = tensor(p + n)) RAD_TRY(rows(*t, hv));
+                /* Newer files write the projections that read one input as one weight
+                 * (llama.cpp's conversion/qwen4exp.py, _SHARED_INPUT_MERGES), rows joined with
+                 * each part tiled as the separate tensor is: attn_qkv_gate is [q|k|v|z], so its
+                 * value rows are the inner before the last inner and the gate the last, and
+                 * ssm_beta_alpha is [beta|alpha], hv rows each. */
+                SrcTensor* qkvz = tensor(p + "attn_qkv_gate.weight");
+                SrcTensor* ba   = tensor(p + "ssm_beta_alpha.weight");
+                if (qkvz) {
+                    const int64_t n = qkvz->shape.empty() ? 0 : qkvz->shape[0];
+                    RAD_TRY(rows_at(*qkvz, n - 2 * inner, inner));
+                    RAD_TRY(rows_at(*qkvz, n - inner, inner));
+                }
+                if (ba) {
+                    if (ba->shape.empty() || ba->shape[0] != 2 * hv) {
+                        RAD_ERR("%s has %lld rows; [beta|alpha] is %lld", ba->name.c_str(),
+                                (long long)(ba->shape.empty() ? 0 : ba->shape[0]),
+                                (long long)(2 * hv));
+                        return RAD_E_FORMAT;
+                    }
+                    RAD_TRY(rows_at(*ba, 0, hv));
+                    RAD_TRY(rows_at(*ba, hv, hv));
+                }
                 /* ssm_out [n_embd, inner]: each row's head h is its columns [h*dv, (h+1)*dv). */
                 const GgufDtype* gd = out->rad_dtype != RAD_DT_INVALID ? nullptr
                                                                         : gguf_dtype(out->ggml);
@@ -5651,6 +5678,23 @@ int Checkpoint::qwen4exp_layouts() {
                 }
                 const int64_t head = gd ? dv / gd->blck * (int64_t)gd->block_bytes : dv * eb;
                 RAD_TRY(regroup(*out, n, out->bytes / n, 0, head));
+                /* Exactly one form of each: a layer that spells neither (or both) would reach the
+                 * kernels with tiled value heads where they pair grouped ones, wrong in every head
+                 * with no error anywhere, so it is refused here rather than skipped. */
+                const bool qkv = tensor(p + "attn_qkv.weight"), z = tensor(p + "attn_gate.weight");
+                const bool a = tensor(p + "ssm_alpha.weight"), b = tensor(p + "ssm_beta.weight");
+                if ((qkvz ? qkv || z : !(qkv && z)) || (ba ? a || b : !(a && b))) {
+                    std::string have;
+                    for (const char* n : { "attn_qkv", "attn_gate", "attn_qkv_gate", "ssm_alpha",
+                                           "ssm_beta", "ssm_beta_alpha" })
+                        if (tensor(p + n + ".weight")) have += std::string(have.empty() ? "" : ", ") + n;
+                    RAD_ERR("qwen4exp: layer %lld's delta-net projections are neither llama.cpp's "
+                            "separate attn_qkv, attn_gate, ssm_alpha and ssm_beta nor its fused "
+                            "attn_qkv_gate and ssm_beta_alpha (it has %s), so their value heads "
+                            "cannot be regrouped from llama.cpp's tiled order",
+                            (long long)l, have.empty() ? "none of them" : have.c_str());
+                    return RAD_E_FORMAT;
+                }
             }
         }
     }

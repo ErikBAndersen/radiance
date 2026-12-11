@@ -6042,3 +6042,114 @@ TEST(rows_of_a_gguf_block_tensor_are_a_row_piece_of_its_blocks) {
     same_rows("k5", "k5mid", { 2, 3, 4 });
     expect_resolve_fail(ck, prog, "past", nullptr, RAD_E_SHAPE);
 }
+
+namespace {
+
+/* A qwen4exp GGUF's header, enough for the reader: one linear layer at Hk = 2, Hv = 6, 32-wide
+ * heads, and `more` after. */
+std::vector<GKv> qwen4exp_kvs(int64_t blocks, std::vector<GKv> more = {}) {
+    std::vector<GKv> kvs = {
+        { "general.architecture", 8, 0, { "qwen4exp" } },
+        { "qwen4exp.block_count", 4, (double)blocks, {} },
+        { "qwen4exp.embedding_length", 4, 64, {} },
+        { "qwen4exp.vocab_size", 4, 4, {} },
+        { "qwen4exp.ssm.group_count", 4, 2, {} },
+        { "qwen4exp.ssm.time_step_rank", 4, 6, {} },
+        { "qwen4exp.ssm.inner_size", 4, 192, {} },
+        { "qwen4exp.ssm.state_size", 4, 32, {} },
+        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4, 1, 4 } },
+    };
+    kvs.insert(kvs.end(), more.begin(), more.end());
+    return kvs;
+}
+
+}  /* namespace */
+
+/* Newer llama.cpp files fuse the delta net's projections: attn_qkv_gate is [q|k|v|z] and
+ * ssm_beta_alpha [beta|alpha], each part tiled as the separate tensors are. The reader regroups
+ * the value rows and the gate rows of the one, and both halves of the other, exactly as it does the
+ * separate tensors (GGUF head (h % R) * Hk + h / R lands at grouped head h), and leaves q and k
+ * alone. A layer that spells neither form, both, or a [beta|alpha] of another height is refused:
+ * read as is, its value heads would be paired wrongly with no error anywhere. */
+TEST(a_qwen4exp_gguf_regroups_its_fused_delta_net_tensors) {
+    const int64_t hk = 2, hv = 6, R = 3, dk = 32, dv = 32, H = 64;
+    const int64_t inner = hv * dv, conv = 2 * hk * dk + inner;
+    auto fill = [](GTensor* t, size_t n, uint32_t seed) {
+        t->bytes.resize(n);
+        for (size_t i = 0; i < n; ++i) t->bytes[i] = (uint8_t)(i * 131u + seed * 17u + (i >> 8));
+    };
+    auto q8 = [&](const std::string& name, int64_t rows, int64_t cols, uint32_t seed) {
+        GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+        fill(&t, (size_t)(rows * cols / 32 * 34), seed);
+        return t;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> ne, uint32_t seed) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        fill(&t, n * 4, seed);
+        return t;
+    };
+    auto layer = [&](bool qkvz, bool qkv, bool z, bool ba, bool ab, int64_t ba_rows) {
+        std::vector<GTensor> ts = { q8("blk.0.ssm_out.weight", H, inner, 3),
+                                    f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6) };
+        if (qkvz) ts.push_back(q8("blk.0.attn_qkv_gate.weight", conv + inner, H, 1));
+        if (qkv)  ts.push_back(q8("blk.0.attn_qkv.weight", conv, H, 11));
+        if (z)    ts.push_back(q8("blk.0.attn_gate.weight", inner, H, 12));
+        if (ba)   ts.push_back(f32("blk.0.ssm_beta_alpha.weight", { (uint64_t)H, (uint64_t)ba_rows }, 4));
+        if (ab) {
+            ts.push_back(f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 13));
+            ts.push_back(f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 14));
+        }
+        return ts;
+    };
+    const std::vector<GKv> kvs = qwen4exp_kvs(1);
+    const std::string dir = fresh_dir();
+    const std::vector<GTensor> ts = layer(true, false, false, true, false, 2 * hv);
+    write_gguf(dir + "/fused.gguf", kvs, ts);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir + "/fused.gguf"), RAD_OK);
+
+    /* The source with each (base, unit) region's hv units regrouped, against what the reader
+     * holds; and the reader moved something. */
+    auto check = [&](const char* name, std::vector<std::pair<int64_t, int64_t>> regions) {
+        const GTensor* gp = nullptr;
+        for (const GTensor& t : ts) if (t.name == name) gp = &t;
+        REQUIRE(gp != nullptr);
+        const SrcTensor* t = ck.find(name);
+        REQUIRE(t != nullptr);
+        REQUIRE_EQ(t->bytes, (int64_t)gp->bytes.size());
+        std::vector<uint8_t> want = gp->bytes;
+        for (const auto& [base, unit] : regions)
+            for (int64_t h = 0; h < hv; ++h) {
+                const int64_t p = (h % R) * hk + h / R;
+                std::memcpy(want.data() + base + h * unit, gp->bytes.data() + base + p * unit,
+                            (size_t)unit);
+            }
+        CHECK(std::memcmp(t->data, want.data(), want.size()) == 0);
+        CHECK(std::memcmp(t->data, gp->bytes.data(), gp->bytes.size()) != 0);
+    };
+    const int64_t q8row = H / 32 * 34;
+    check("blk.0.attn_qkv_gate.weight", { { 2 * hk * dk * q8row, dv * q8row },
+                                          { conv * q8row, dv * q8row } });
+    check("blk.0.ssm_beta_alpha.weight", { { 0, H * 4 }, { hv * H * 4, H * 4 } });
+    check("blk.0.ssm_conv1d.weight", { { 2 * hk * dk * 16, dv * 16 } });
+
+    /* Neither form of the in projection, both forms, no form of a|b, and a [beta|alpha] of the
+     * wrong height. */
+    const struct { const char* what; bool qkvz, qkv, z, ba, ab; int64_t ba_rows; } bad[] = {
+        { "qkv without its gate", false, true, false, false, true, 2 * hv },
+        { "fused and separate", true, true, true, true, false, 2 * hv },
+        { "no beta and alpha", true, false, false, false, false, 2 * hv },
+        { "beta_alpha of 3 hv", true, false, false, true, false, 3 * hv },
+    };
+    for (const auto& c : bad) {
+        const std::string p = dir + "/bad.gguf";
+        write_gguf(p, kvs, layer(c.qkvz, c.qkv, c.z, c.ba, c.ab, c.ba_rows));
+        Checkpoint b;
+        if (b.open(p) != RAD_E_FORMAT) {
+            fprintf(stderr, "    %s was not refused\n", c.what);
+            CHECK(false);
+        }
+    }
+}
