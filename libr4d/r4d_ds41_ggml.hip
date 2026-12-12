@@ -3982,8 +3982,11 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.n_expert = (int)ne; A.top_k = (int)top_k; A.a_sorted = a_sorted ? 1 : 0; A.AR = (int)AR;
     A.x_al = gg_al16(A_->data, x_ld) ? 1 : 0;
     A.tab_bytes = (int)tb;
-    /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them): 16 MT-row tiles. */
-    if (A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS) && K % (2 * kWmS) == 0) {
+    /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them) and the K-quants and q8_0 (a llama.cpp
+     * Q5_K_M / Q6_K / Q8_0 MoE): 16 MT-row tiles. gg_launch_wm_t builds the MoE form for all six; at prefill the
+     * scalar f32 tiled kernel below made the q5_K experts' GEMM 9-12x slower a call than IQR's on an R9700. */
+    const bool wm_ty = ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS || ty == GG_Q8_0 || ty == GG_Q6_K || ty == GG_Q5_K;
+    if (A.x_al && wm_ty && K % (2 * kWmS) == 0) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
         if (gy > 65535 || gx > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
