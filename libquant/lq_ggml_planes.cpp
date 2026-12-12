@@ -529,6 +529,16 @@ void pack_q8_0(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+/* q4_0's codes are q - 8 in four bits (unpack_q4_0's q ^ 8), its scale the second plane. */
+void pack_q4_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q4_0* b = (block_q4_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int j = 0; j < 16; ++j)
+            b[i].qs[j] = (uint8_t)((nib(row[0], 32 * i + j) ^ 8) | (nib(row[0], 32 * i + j + 16) ^ 8) << 4);
+        b[i].d = get16(row[1], i);
+    }
+}
+
 void pack_iq4_nl(const uint8_t* const* row, int64_t nb, void* v) {
     block_iq4_nl* b = (block_iq4_nl*)v;
     for (int64_t i = 0; i < nb; ++i) {
@@ -655,6 +665,7 @@ const PackEntry kPacks[] = {
     { GGML_TYPE_Q5_K,    pack_q5_K },
     { GGML_TYPE_Q6_K,    pack_q6_K },
     { GGML_TYPE_IQ4_NL,  pack_iq4_nl },
+    { GGML_TYPE_Q4_0,    pack_q4_0 },
     { GGML_TYPE_IQ2_XXS, pack_iq2_xxs },
     { GGML_TYPE_IQ3_XXS, pack_iq3_xxs },
     { GGML_TYPE_IQ1_S,   pack_iq1_s },
