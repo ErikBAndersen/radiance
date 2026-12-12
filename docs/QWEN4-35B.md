@@ -95,8 +95,8 @@ rather than mean KL alone. Measured per band of four layers, expert sensitivity 
 
 A current llama.cpp Qwen4 GGUF (arch `qwen4exp`: Qwen4-35B-A3B and its fine-tunes) repacks into a
 container without requantisation. The [native recipe](../data/recipes/qwen4exp-gguf-native.recipe)
-has no rule that names a block tensor. Every q8_0, q5_K and q6_K weight is imported as its type's
-planes, bit for bit, and served by the ggml kernels. Experts whose gate and up are different block
+has no rule that names a block tensor. Every q8_0, q5_K, q6_K and q4_0 weight is imported as its
+type's planes, bit for bit, and served by the ggml kernels. Experts whose gate and up are different block
 types, which are layers 0–9 in the Q5_K_M files, are served as two weights. The GGUF's own n-gram
 table is used, or another one through `--add`:
 
@@ -108,9 +108,15 @@ build/bin/rad-convert Qwen4-35B-A3B-Q5_K_M-00001-of-00002.gguf \
 
 `--max-ctx` bounds the QSA score plane. Without it, declare sizes the plane for the GGUF's 1M
 context and refuses it. One step is lossy: the hyper-connection mixing matrices and inject weights
-are q8_0 in the file and are widened to bf16, at a relative error of about 1.5e-3. Not yet
-covered: q4_K (so Q4_K_M files) and the MTP block (layer 40), which the trunk leaves out, so the
-container serves without speculation.
+(q8_0 in the trunk, q4_0 in the MTP block) and the MTP head's two entry matrices (the halves of
+its q4_0 `nextn.eh_proj`) are widened to bf16, at a mean relative error of about 1.5e-3 and 8e-4.
+Not yet covered: q4_K, so Q4_K_M files.
+
+The file's MTP block (layer 40, q4_0 in these files) is the container's draft head, served from its
+blocks as the trunk is. On one R9700 with fine-tune B, bf16 KV and one sequence, decode goes from
+96–98 tok/s without speculation to 128–130 with `num-speculative-tokens: 2` (67% of drafted tokens
+accepted) and 118–121 with 3; prefill is unchanged at about 6,300 tok/s. Greedy output is the same
+with and without speculation.
 
 We compared the same files on one R9700: two Q5_K_M fine-tunes with the Q8_0 n-gram table, full-precision
 KV on both engines, no speculation, raw `/v1/completions` on identical input IDs, and the top-20
