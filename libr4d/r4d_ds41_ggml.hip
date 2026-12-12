@@ -672,8 +672,9 @@ __constant__ __attribute__((aligned(16))) float kGgIq4nlValues[16] = { -127.0f, 
 /* ================================================================== loads and conversions */
 
 /* The block types and the float logical form. Block offsets are only 2-byte aligned for every type
- * but Q5_K (176-byte blocks), so those types read 16-bit words; Q5_K reads dwords. */
-enum : int { GG_Q8_0 = 0, GG_Q5_K, GG_Q6_K, GG_IQ4_NL, GG_IQ2_XXS, GG_IQ1_S, GG_IQ3_XXS, GG_Q4_0, GG_F32, GG_NTYPES };
+ * but Q5_K and Q4_K (176- and 144-byte blocks), so those types read 16-bit words; Q5_K and Q4_K read
+ * dwords. */
+enum : int { GG_Q8_0 = 0, GG_Q5_K, GG_Q6_K, GG_IQ4_NL, GG_IQ2_XXS, GG_IQ1_S, GG_IQ3_XXS, GG_Q4_0, GG_Q4_K, GG_F32, GG_NTYPES };
 
 typedef __attribute__((address_space(1))) const uint32_t* gg_gu32;
 typedef __attribute__((address_space(1))) const r4d_u32x4* gg_gu128;
@@ -776,6 +777,41 @@ template <> struct Gg<GG_Q5_K> {
             const uint32_t q = HI ? (qlb >> 4) : (qlb & 0xFu);
             const uint32_t hb = (gg_byte(r[4 + t / 4], t % 4) >> hs) & 1u;
             w[t] = d1 * (float)(int)(q + (hb << 4)) - m1;
+        }
+    }
+};
+
+/* Q4_K: d, dmin, scales[12], qs[128]: Q5_K without qh. Chunk j of 64: d1 = d * sc, m1 = dmin * m
+ * from scale_min_k4(2j + hi); y = d1 * nibble - m1. Units and groups as Q5_K's. */
+template <> struct Gg<GG_Q4_K> {
+    static constexpr int QK = 256, BB = 144, UPB = 8, NR = 8, TB = 0;
+    __device__ static __forceinline__ void load(const uint8_t* b, int u, uint32_t* r) {
+        const int jp = u >> 2, l0 = 8 * (u & 3);
+        r[0] = gg_d32(b);
+        r[1] = gg_d32(b + 4);
+        r[2] = gg_d32(b + 8);
+        r[3] = gg_d32(b + 12);
+        r[4] = gg_d32(b + 16 + 64 * jp + l0);
+        r[5] = gg_d32(b + 20 + 64 * jp + l0);
+        r[6] = gg_d32(b + 48 + 64 * jp + l0);
+        r[7] = gg_d32(b + 52 + 64 * jp + l0);
+    }
+    __device__ static __forceinline__ int goff(int u, int g) {
+        return 128 * (u >> 2) + 64 * (g >> 1) + 32 * (g & 1) + 8 * (u & 3);
+    }
+    template <int G>
+    __device__ static __forceinline__ void dec(const uint32_t* r, int u, const void*, float* w) {
+        constexpr int JL = G >> 1, HI = G & 1;
+        const int jp = u >> 2;
+        const float d = gg_h2f(r[0] & 0xffffu), dmin = gg_h2f(r[0] >> 16);
+        const uint32_t qa = gg_byte(r[1], G), qb = gg_byte(r[2], G), qc = gg_byte(r[3], G);
+        const uint32_t sc = jp ? ((qc & 0xFu) | ((qa >> 6) << 4)) : (qa & 63u);
+        const uint32_t mn = jp ? ((qc >> 4) | ((qb >> 6) << 4)) : (qb & 63u);
+        const float d1 = d * (float)sc, m1 = dmin * (float)mn;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t qlb = gg_byte(r[4 + 2 * JL + t / 4], t % 4);
+            w[t] = d1 * (float)(HI ? (qlb >> 4) : (qlb & 0xFu)) - m1;
         }
     }
 };
@@ -3064,6 +3100,68 @@ template <> struct Wq<GG_Q5_K> : WqBase {
     __device__ static __forceinline__ void table(uint8_t*) {}
 };
 
+/* Q4_K: Q5_K's walk with no qh: the WMMA sees 128 + q4, and the same one fma on the staged group
+ * sum takes the min term and the offset. */
+template <> struct Wq<GG_Q4_K> : WqBase {
+    static constexpr int RAW = 12, SPG = 2, TB = 0, XG = 32, MINS = 1, ROLL = 1, GUARD = 1, PIPE = 0;
+    static constexpr uint32_t EARLY = 0x000fu;   /* d / dmin and scales (0..3) */
+    static constexpr float XGK = 1.0f;
+    __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
+    /* ql pair i (chunk 2c + (i >> 1), l-half i & 1), d / dmin and scales. */
+    __device__ static __forceinline__ void lql(const uint8_t* b, int c, int h, int i, uint32_t* r) {
+        const gg_u32x2 q = *(gg_gu64a2)(const void*)(b + 16 + 32 * (2 * c + (i >> 1)) + 16 * (i & 1) + 8 * h);
+        r[4 + 2 * i] = q.x;
+        r[5 + 2 * i] = q.y;
+    }
+    __device__ static __forceinline__ void lsc(const uint8_t* b, uint32_t* r) {
+        r[0] = gg_d32(b);
+        r[1] = gg_d32(b + 4);
+        r[2] = gg_d32(b + 8);
+        r[3] = gg_d32(b + 12);
+    }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int h, uint32_t* r) {
+        const uint8_t* b = row + (long long)(s >> 1) * 144;
+        const int c = s & 1;
+        lsc(b, r);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) lql(b, c, h, i, r);
+    }
+    /* As Q5_K's: ql pairs 0 / 1 after steps 2 / 3, 2 / 3 after 6 / 7. */
+    template <int J>
+    __device__ static __forceinline__ void reload(const uint8_t* row, int s, int h, uint32_t* r) {
+        const uint8_t* b = row + (long long)(s >> 1) * 144;
+        const int c = s & 1;
+        if constexpr (J == 2 || J == 3) lql(b, c, h, J - 2, r);
+        if constexpr (J >= 6) lql(b, c, h, J - 4, r);
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int g, int s) {
+        const uint32_t qa = gg_byte(r[1], g), qc = gg_byte(r[3], g);
+        const uint32_t sc = (s & 1) ? ((qc & 0xFu) | ((qa >> 6) << 4)) : (qa & 63u);
+        return gg_wm_fin(gg_h2f(r[0] & 0xffffu)) * (float)sc;
+    }
+    __device__ static __forceinline__ float mins(const uint32_t* r, int g, int s) {
+        const uint32_t qb = gg_byte(r[2], g), qc = gg_byte(r[3], g);
+        const uint32_t mn = (s & 1) ? ((qc >> 4) | ((qb >> 6) << 4)) : (qb & 63u);
+        return -(128.0f * scale(r, g, s) + gg_wm_fin(gg_h2f(r[0] >> 16)) * (float)mn);
+    }
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t* r, int, const Pf&, int) {
+        constexpr int G = J >> 1, JL = G >> 1, HI = G & 1, LH = J & 1;
+        constexpr int QL = 4 + 2 * (2 * JL + LH);
+        r4d_u32x4 b;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t u = (r[QL + w] >> (4 * HI)) & 0x0F0F0F0Fu;
+            uint32_t p[2];
+            gg_wm_u128(u, p);
+            b[2 * w] = p[0];
+            b[2 * w + 1] = p[1];
+        }
+        return b;
+    }
+    __device__ static __forceinline__ void table(uint8_t*) {}
+};
+
 template <int T, int MT, bool MOE, typename OT>
 __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
     using W = Wq<T>;
@@ -3489,6 +3587,7 @@ constexpr GgType kGgTypes[] = {
     { "q6_K", GG_Q6_K, 256, 210, 0 },      { "iq4_nl", GG_IQ4_NL, 32, 18, 64 },
     { "iq2_xxs", GG_IQ2_XXS, 256, 66, 2048 }, { "iq1_s", GG_IQ1_S, 256, 50, 16384 },
     { "iq3_xxs", GG_IQ3_XXS, 256, 98, 1024 }, { "q4_0", GG_Q4_0, 32, 18, 0 },
+    { "q4_K", GG_Q4_K, 256, 144, 0 },
 };
 const GgType* gg_type(const char* s) {
     if (!s) return nullptr;
@@ -3571,6 +3670,7 @@ int gg_launch_gemv(RadStream s, int ty, int rpw, bool moe, bool f32out, const Gg
     case GG_IQ1_S: return GG_CALL_GEMV(GG_IQ1_S);
     case GG_IQ3_XXS: return GG_CALL_GEMV(GG_IQ3_XXS);
     case GG_Q4_0: return GG_CALL_GEMV(GG_Q4_0);
+    case GG_Q4_K: return GG_CALL_GEMV(GG_Q4_K);
     case GG_F32: return GG_CALL_GEMV(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3635,6 +3735,7 @@ int gg_launch_md(RadStream s, int ty, int UK, int xmx, const GgMdArgs& A, unsign
     case GG_IQ1_S: return GG_CALL_MD(GG_IQ1_S);
     case GG_IQ3_XXS: return GG_CALL_MD(GG_IQ3_XXS);
     case GG_Q4_0: return GG_CALL_MD(GG_Q4_0);
+    case GG_Q4_K: return GG_CALL_MD(GG_Q4_K);
     case GG_F32: return GG_CALL_MD(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3666,6 +3767,7 @@ int gg_launch_tiled(RadStream s, int ty, int bm, bool moe, bool f32out, const Gg
     case GG_IQ1_S: return GG_CALL_TILED(GG_IQ1_S);
     case GG_IQ3_XXS: return GG_CALL_TILED(GG_IQ3_XXS);
     case GG_Q4_0: return GG_CALL_TILED(GG_Q4_0);
+    case GG_Q4_K: return GG_CALL_TILED(GG_Q4_K);
     case GG_F32: return GG_CALL_TILED(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3699,6 +3801,7 @@ int gg_launch_wm(RadStream s, int ty, bool moe, bool f32out, const GgTiledArgs& 
     case GG_Q5_K: return gg_launch_wm_t<GG_Q5_K>(moe, f32out, s, A, grid);
     case GG_IQ3_XXS: return gg_launch_wm_t<GG_IQ3_XXS>(moe, f32out, s, A, grid);
     case GG_Q4_0: return gg_launch_wm_t<GG_Q4_0>(moe, f32out, s, A, grid);
+    case GG_Q4_K: return gg_launch_wm_t<GG_Q4_K>(moe, f32out, s, A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
     }
 }
@@ -3719,6 +3822,7 @@ int gg_launch_embed(RadStream s, int ty, const int32_t* tok, const uint8_t* w, l
     case GG_IQ1_S: return GG_CALL_EMBED(GG_IQ1_S);
     case GG_IQ3_XXS: return GG_CALL_EMBED(GG_IQ3_XXS);
     case GG_Q4_0: return GG_CALL_EMBED(GG_Q4_0);
+    case GG_Q4_K: return GG_CALL_EMBED(GG_Q4_K);
     case GG_F32: return GG_CALL_EMBED(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3733,7 +3837,7 @@ int gg_weight2(const RadTensor* w, const GgType* gt, long long N, long long K, i
     const long long rb = K / gt->qk * gt->bb;
     if (w->dtype == RAD_U8) {
         if (w->shape[1] != rb && w->shape[1] != K) return R4D_NO(RAD_E_SHAPE);
-        if (gt->t == GG_Q5_K && ((uintptr_t)w->data & 3u)) return R4D_NO(RAD_E_STRIDE);
+        if ((gt->t == GG_Q5_K || gt->t == GG_Q4_K) && ((uintptr_t)w->data & 3u)) return R4D_NO(RAD_E_STRIDE);
         if ((uintptr_t)w->data & 1u) return R4D_NO(RAD_E_STRIDE);
         *ty = gt->t;
         *ld = rb;
@@ -3883,7 +3987,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
         ty = gt->t;
         w_ld = rb;
         w_es = N * rb;
-        if (!table && ((uintptr_t)W->data & (gt->t == GG_Q5_K ? 3u : 1u))) return R4D_NO(RAD_E_STRIDE);
+        if (!table && ((uintptr_t)W->data & ((gt->t == GG_Q5_K || gt->t == GG_Q4_K) ? 3u : 1u))) return R4D_NO(RAD_E_STRIDE);
     } else if (W->dtype == RAD_F32) {
         if (W->shape[2] != K || W->stride[2] != 1) return R4D_NO(RAD_E_SHAPE);
         ty = GG_F32;
@@ -4048,11 +4152,11 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.x_al = gg_al16(A_->data, x_ld) ? 1 : 0;
     A.tab_bytes = (int)tb;
     /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them), the K-quants, q8_0 and q4_0 (a
-     * llama.cpp Q5_K_M / Q6_K / Q8_0 MoE, and the Q4_0 MTP block those files carry): 16 MT-row tiles.
-     * gg_launch_wm_t builds the MoE form for all seven; at prefill the scalar f32 tiled kernel below made the
-     * q5_K experts' GEMM 9-12x slower a call than IQR's on an R9700. */
+     * llama.cpp Q4_K_M / Q5_K_M / Q6_K / Q8_0 MoE, and the Q4_0 MTP block those files carry): 16 MT-row
+     * tiles. gg_launch_wm_t builds the MoE form for all eight; at prefill the scalar f32 tiled kernel below
+     * made the q5_K experts' GEMM 9-12x slower a call than IQR's on an R9700. */
     const bool wm_ty = ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS || ty == GG_Q8_0 || ty == GG_Q6_K ||
-                       ty == GG_Q5_K || ty == GG_Q4_0;
+                       ty == GG_Q5_K || ty == GG_Q4_0 || ty == GG_Q4_K;
     if (A.x_al && wm_ty && K % (2 * kWmS) == 0) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
@@ -4101,7 +4205,7 @@ extern "C" int r4d_rad_embed_lookup_ggml(const RadArgs* a, RadStream s) {
     long long w_ld = 0;
     if (w->dtype == RAD_U8) {
         if (w->shape[1] != rb && w->shape[1] != E) return R4D_NO(RAD_E_SHAPE);
-        if ((uintptr_t)w->data & (gt->t == GG_Q5_K ? 3u : 1u)) return R4D_NO(RAD_E_STRIDE);
+        if ((uintptr_t)w->data & ((gt->t == GG_Q5_K || gt->t == GG_Q4_K) ? 3u : 1u)) return R4D_NO(RAD_E_STRIDE);
         ty = gt->t;
         w_ld = rb;
     } else if (w->dtype == RAD_F32) {

@@ -227,6 +227,7 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         { "q6_K", 14, { 208 } },
         { "q5_K", 13, { 0, 2 } },
         { "q4_0", 2,  { 0 } },
+        { "q4_K", 12, { 0, 2 } },   /* a Q4_K_M file's experts */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
