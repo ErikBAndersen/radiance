@@ -534,9 +534,10 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         m.n_ff = gi("expert_feed_forward_length", m.n_ff);
         out->kv("gguf_source", "1");
         /* llama.cpp's converter counts the MTP block in block_count: `nextn_predict_layers` blocks
-         * after the trunk (blk.40 of Qwen4-35B-A3B's 41). The plugin serves no MTP head from a
-         * GGUF (no mtp_num_hidden_layers is spelled here), so the trunk is the blocks before it;
-         * counted in, the MTP block would be read as one more trunk layer. */
+         * after the trunk (blk.40 of Qwen4-35B-A3B's 41). The trunk is the blocks before it (counted
+         * in, the MTP block would be read as one more trunk layer), and the count is spelled as the
+         * checkpoint's mtp_num_hidden_layers, from which the plugin declares its MTP head over
+         * blk.<n_layers> when the deployment speculates. */
         if (const int64_t nextn = gi("nextn_predict_layers", 0); nextn != 0) {
             if (nextn < 0 || nextn >= m.n_layers) {
                 RAD_ERR("qwen4exp: nextn_predict_layers %lld leaves no trunk of block_count %lld",
@@ -544,6 +545,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
                 return RAD_E_FORMAT;
             }
             m.n_layers -= nextn;
+            out->kv("mtp_num_hidden_layers", fmt("%lld", (long long)nextn));
         }
 
         /* The plugin reads the checkpoint's Hugging Face config names; llama.cpp spells the same

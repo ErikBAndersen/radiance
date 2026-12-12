@@ -6174,18 +6174,24 @@ TEST(a_qwen4exp_gguf_regroups_its_fused_delta_net_tensors) {
 
 /* llama.cpp counts the MTP block in block_count (nextn_predict_layers after the trunk: blk.40 of
  * Qwen4-35B-A3B's 41). The reader states the trunk alone, so the plugin does not read the MTP
- * block as one more trunk layer; a count that leaves no trunk is refused. */
+ * block as one more trunk layer, and spells the count as mtp_num_hidden_layers, from which the
+ * plugin declares its head; a count that leaves no trunk is refused. */
 TEST(a_qwen4exp_gguf_leaves_its_mtp_block_out_of_the_trunk) {
     const std::string dir = fresh_dir();
+    std::string mtp;
     auto n_layers = [&](std::vector<GKv> more, int* rc) {
         write_gguf(dir + "/n.gguf", qwen4exp_kvs(4, std::move(more)), {});
         Checkpoint ck;
         *rc = ck.open(dir + "/n.gguf");
+        const char* v = *rc == RAD_OK ? ck.meta().get("mtp_num_hidden_layers") : nullptr;
+        mtp = v ? v : "";
         return *rc == RAD_OK ? ck.meta().m.n_layers : (int64_t)-1;
     };
     int rc = 0;
     CHECK_EQ(n_layers({}, &rc), (int64_t)4);
+    CHECK_EQ(mtp, std::string(""));
     CHECK_EQ(n_layers({ { "qwen4exp.nextn_predict_layers", 4, 1, {} } }, &rc), (int64_t)3);
+    CHECK_EQ(mtp, std::string("1"));
     CHECK_EQ(n_layers({ { "qwen4exp.nextn_predict_layers", 4, 4, {} } }, &rc), (int64_t)-1);
     CHECK_EQ(rc, (int)RAD_E_FORMAT);
 }

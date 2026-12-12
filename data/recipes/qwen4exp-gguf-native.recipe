@@ -15,12 +15,15 @@
 # bounds the QSA score plane declare sizes, which the GGUF's 1M context would overrun; the
 # container does not record it.
 #
-# The one lossy step: the connections' mixing matrices and inject weights are Q8_0 in the file and
-# hc_read reads bf16 or E4M3 rows, so they are widened to bf16 here (rounded where a Q8_0 value
-# needs more than bf16's 8 mantissa bits). output_hc_* are bf16 already and unchanged.
+# The one lossy step: the connections' mixing matrices and inject weights are Q8_0 in the file
+# (Q4_0 in the MTP block, whose head mixer is mtp.output_hc_*) and hc_read reads bf16 or E4M3 rows,
+# so they are widened to bf16 here (rounded where a value needs more than bf16's 8 mantissa bits).
+# The trunk's output_hc_* are bf16 already and unchanged. The MTP head's entry reads its two
+# matrices as bf16 rows too: they are the halves of the block's Q4_0 nextn.eh_proj, widened alike.
 *_hc_down.weight          cast  dtype=bf16
 *_hc_up.weight            cast  dtype=bf16
 *_hc_inject.weight        cast  dtype=bf16
+mtp.fc_*.weight           cast  dtype=bf16
 
 # The PLE convolution is F16 in the file and read as bf16; every value of Unbound v1.2's is
 # bf16-exact, so the cast loses nothing there.

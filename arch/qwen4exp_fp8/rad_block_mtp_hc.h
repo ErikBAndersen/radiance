@@ -121,6 +121,10 @@ struct MtpHcBlock {
     struct Src {
         const char* fc_hidden          = nullptr;
         const char* fc_embedding       = nullptr;
+        /* Or llama.cpp's one entry matrix, `nextn.eh_proj` [n_embd, 2 * n_embd]: its columns
+         * [0, n_embd) are fc_embedding and [n_embd, 2 n_embd) fc_hidden (conversion/qwen4exp.py
+         * concatenates them in that order along K). Each half is mapped as its own weight. */
+        const char* fc_eh              = nullptr;
         const char* pre_norm_hidden    = nullptr;
         const char* pre_norm_embedding = nullptr;
         HyperConn::Src    hc_attn{}, hc_mlp{}, hc_mix{};
@@ -166,6 +170,13 @@ struct MtpHcBlock {
 
     bool       media = false;
 
+    /* A GGUF trunk's token table and lm_head as llama.cpp's blocks (their GGUF types, from
+     * rad_ggml.h's ggml_type_of): the head's lookup and logits then read them through
+     * embed_lookup_ggml and logits_gemm_ggml, as the trunk's do. Set before declare; null for a
+     * float or IQR trunk. */
+    const char* tok_ggml = nullptr;
+    const char* lm_ggml  = nullptr;
+
     MediaRows  mrows{};
     rad_op op_dsel = 0, op_dback = 0;
     rad_op op_logits = 0;
@@ -206,8 +217,19 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     const char* nfe = nm.f("mtp.fc_embedding.weight");
     RAD_ARCH_TRY(map_copy(b, nph, src.pre_norm_hidden));
     RAD_ARCH_TRY(map_copy(b, npe, src.pre_norm_embedding));
-    RAD_ARCH_TRY(map_copy(b, nfh, src.fc_hidden));
-    RAD_ARCH_TRY(map_copy(b, nfe, src.fc_embedding));
+    if (src.fc_eh) {
+        for (int half = 0; half < 2; ++half) {
+            RadNameMap mp = map_base(half ? nfh : nfe, RAD_MAP_COLS);
+            mp.n_src = 1;
+            mp.src[0] = src.fc_eh;
+            mp.src_index[0] = half * g.n_embd;
+            mp.src_rows[0] = g.n_embd;
+            RAD_ARCH_TRY(rad_decl_name_map(b, &mp));
+        }
+    } else {
+        RAD_ARCH_TRY(map_copy(b, nfh, src.fc_hidden));
+        RAD_ARCH_TRY(map_copy(b, nfe, src.fc_embedding));
+    }
     /* The entry matrices are bf16 or E4M3 rows with a per-group scale (OPS.md's `fc` on
      * mtp_enter), declared over all planes at the codes' dtype; both must match. */
     const uint32_t fdt = weight_codes_dtype(b, nfh, RAD_BF16);
@@ -233,12 +255,21 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
                                   RAD_STR("dtype", g.dtype)),
                        RAD_NOWEIGHTS),
                    {w.src}, {w.hin});
-    op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
-                                RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                RAD_INT("vocab_offset", g.vocab_off)),
-                     RAD_WEIGHTS(w_tok)),
-                 {}, {w.e});
+    if (tok_ggml)
+        op_embed = rw(b, RAD_OP(b, "embed_lookup_ggml",
+                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                                    RAD_INT("n_vocab", g.n_vocab), RAD_STR("type", tok_ggml),
+                                    RAD_STR("dtype", g.dtype),
+                                    RAD_INT("vocab_offset", g.vocab_off)),
+                         RAD_WEIGHTS(w_tok)),
+                     {}, {w.e});
+    else
+        op_embed = rw(b, RAD_OP(b, "embed_lookup",
+                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                                    RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                                    RAD_INT("vocab_offset", g.vocab_off)),
+                         RAD_WEIGHTS(w_tok)),
+                     {}, {w.e});
     if (media) RAD_ARCH_TRY(mrows.declare(b, rows, g.n_embd, w.e));
     /* The trunk's table is vocab-sharded, so the lookup is partial and needs an exact
      * all-reduce. */
@@ -335,12 +366,20 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
 
     /* The trunk's lm_head over the head's hidden state, banded at the logits buffer's extent (one
      * row per drafting sequence). */
-    op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                 RAD_INT("n_vocab", g.n_vocab),
-                                 RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                      RAD_WEIGHTS(w_lm)),
-                  {w.hout}, {w.logits});
+    if (lm_ggml)
+        op_logits = rw(b, RAD_OP(b, "logits_gemm_ggml",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                     RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
+                                     RAD_STR("type", lm_ggml), RAD_STR("dtype", g.dtype)),
+                          RAD_WEIGHTS(w_lm)),
+                      {w.hout}, {w.logits});
+    else
+        op_logits = rw(b, RAD_OP(b, "logits_gemm",
+                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                     RAD_INT("n_vocab", g.n_vocab),
+                                     RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
+                          RAD_WEIGHTS(w_lm)),
+                      {w.hout}, {w.logits});
     if (!op_carry || !op_logits) return RAD_E_INVAL;
 
     /* ---- The 2-bit draft head (rationale in rad_block_mtp_q.h): fewer bytes per draft round,

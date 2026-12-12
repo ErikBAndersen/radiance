@@ -1805,7 +1805,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.b_mtp_hout = decl_b(b, nm.f("mtp_hout"), g.act_dtype, {g.max_logit_rows, g.n_embd});
         /* The 2-bit draft head, when the model holds one: asked once here, since the answer
          * decides the head's buffers and the block reads it back from them. */
-        if (mtp_draft_head_q2(b, MtpHcBlock::head_name(nm), nm.ckpt("lm_head.weight"))) {
+        if (mtp_draft_head_q2(b, MtpHcBlock::head_name(nm),
+                              nm.ckpt(m.gguf ? "output.weight" : "lm_head.weight"))) {
             const int64_t dmpad = ((g.max_logit_rows + 15) / 16) * 16;
             m.b_mtp_dq   = decl_b(b, nm.f("mtp_dq"),   RAD_I8,  {g.max_logit_rows, g.n_embd});
             m.b_mtp_ds   = decl_b(b, nm.f("mtp_ds"),   RAD_F32, {g.max_logit_rows, 1});
@@ -1879,49 +1880,93 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         tw.qsa  = m.qsaw;
 
         MtpHcBlock::Src ts{};
-        ts.fc_hidden          = nm.ckpt("%s.fc_hidden.weight", mpre);
-        ts.fc_embedding       = nm.ckpt("%s.fc_embedding.weight", mpre);
-        ts.pre_norm_hidden    = nm.ckpt("%s.pre_fc_norm_hidden.weight", mpre);
-        ts.pre_norm_embedding = nm.ckpt("%s.pre_fc_norm_embedding.weight", mpre);
+        if (m.gguf) {
+            /* llama.cpp's spelling: the head is block n_layer (blk.40 of Qwen4-35B-A3B), a trunk
+             * full-attention layer's tensors plus nextn.* for the entry and the head's mixer. */
+            const long long L = (long long)g.n_layer;
+            ts.fc_eh              = nm.ckpt("blk.%lld.nextn.eh_proj.weight", L);
+            ts.pre_norm_hidden    = nm.ckpt("blk.%lld.nextn.hnorm.weight", L);
+            ts.pre_norm_embedding = nm.ckpt("blk.%lld.nextn.enorm.weight", L);
+            for (int k = 0; k < 2; ++k) {
+                HyperConn::Src& hs = k ? ts.hc_mlp : ts.hc_attn;
+                const char* part = k ? "ffn" : "attn";
+                hs.norm  = nm.ckpt("blk.%lld.hc_%s_norm.weight", L, part);
+                hs.mix_up = nm.ckpt("blk.%lld.hc_%s_up.weight", L, part);
+                const char* di = nm.f("blk.%lld.hc_%s_down_inject.weight", L, part);
+                if (gguf_spells(b, nm, di)) {
+                    hs.down_inject = nm.ckpt("blk.%lld.hc_%s_down_inject.weight", L, part);
+                } else {
+                    hs.mix_down = nm.ckpt("blk.%lld.hc_%s_down.weight", L, part);
+                    hs.inject_w = nm.ckpt("blk.%lld.hc_%s_inject.weight", L, part);
+                }
+            }
+            ts.hc_mix.norm     = nm.ckpt("blk.%lld.nextn.hc_head_norm.weight", L);
+            ts.hc_mix.mix_down = nm.ckpt("blk.%lld.nextn.hc_head_down.weight", L);
+            ts.hc_mix.mix_up   = nm.ckpt("blk.%lld.nextn.hc_head_up.weight", L);
 
-        ts.hc_attn.norm     = nm.ckpt("%s.layers.0.attn_hyper_connection.hc_norm.weight", mpre);
-        ts.hc_attn.mix_down = nm.ckpt("%s.layers.0.attn_hyper_connection."
-                                      "input_mix_weight_down.weight", mpre);
-        ts.hc_attn.mix_up   = nm.ckpt("%s.layers.0.attn_hyper_connection."
-                                      "input_mix_weight_up.weight", mpre);
-        ts.hc_attn.inject_w = nm.ckpt("%s.layers.0.attn_hyper_connection."
-                                      "block_inject_weight.weight", mpre);
-        ts.hc_mlp.norm      = nm.ckpt("%s.layers.0.mlp_hyper_connection.hc_norm.weight", mpre);
-        ts.hc_mlp.mix_down  = nm.ckpt("%s.layers.0.mlp_hyper_connection."
-                                      "input_mix_weight_down.weight", mpre);
-        ts.hc_mlp.mix_up    = nm.ckpt("%s.layers.0.mlp_hyper_connection."
-                                      "input_mix_weight_up.weight", mpre);
-        ts.hc_mlp.inject_w  = nm.ckpt("%s.layers.0.mlp_hyper_connection."
-                                      "block_inject_weight.weight", mpre);
-        /* The head's own mixer has no `block_inject_weight`, like the trunk's 97th connection:
-         * nothing follows it to write back into. */
-        ts.hc_mix.norm      = nm.ckpt("%s.hyper_connection_mixer.hc_norm.weight", mpre);
-        ts.hc_mix.mix_down  = nm.ckpt("%s.hyper_connection_mixer.input_mix_weight_down.weight",
-                                      mpre);
-        ts.hc_mix.mix_up    = nm.ckpt("%s.hyper_connection_mixer.input_mix_weight_up.weight", mpre);
+            ts.attn.qg     = nm.ckpt("blk.%lld.attn_q.weight", L);
+            ts.attn.k      = nm.ckpt("blk.%lld.attn_k.weight", L);
+            ts.attn.v      = nm.ckpt("blk.%lld.attn_v.weight", L);
+            ts.attn.q_norm = nm.ckpt("blk.%lld.attn_q_norm.weight", L);
+            ts.attn.k_norm = nm.ckpt("blk.%lld.attn_k_norm.weight", L);
+            ts.attn.o      = nm.ckpt("blk.%lld.attn_output.weight", L);
 
-        ts.attn.qg     = nm.ckpt("%s.layers.0.self_attn.q_proj.weight", mpre);
-        ts.attn.k      = nm.ckpt("%s.layers.0.self_attn.k_proj.weight", mpre);
-        ts.attn.v      = nm.ckpt("%s.layers.0.self_attn.v_proj.weight", mpre);
-        ts.attn.q_norm = nm.ckpt("%s.layers.0.self_attn.q_norm.weight", mpre);
-        ts.attn.k_norm = nm.ckpt("%s.layers.0.self_attn.k_norm.weight", mpre);
-        ts.attn.o      = nm.ckpt("%s.layers.0.self_attn.o_proj.weight", mpre);
+            ts.mlp.router       = nm.ckpt("blk.%lld.ffn_gate_inp.weight", L);
+            ts.mlp.experts_gate = nm.ckpt("blk.%lld.ffn_gate_exps.weight", L);
+            ts.mlp.experts_up   = nm.ckpt("blk.%lld.ffn_up_exps.weight", L);
+            ts.mlp.experts_down = nm.ckpt("blk.%lld.ffn_down_exps.weight", L);
+            if (m.moecfg.n_ff_shared > 0) {
+                ts.mlp.shared_mlp_gate = nm.ckpt("blk.%lld.ffn_gate_shexp.weight", L);
+                ts.mlp.shared_mlp_up   = nm.ckpt("blk.%lld.ffn_up_shexp.weight", L);
+                ts.mlp.shared_mlp_down = nm.ckpt("blk.%lld.ffn_down_shexp.weight", L);
+                ts.mlp.shared_gate     = nm.ckpt("blk.%lld.ffn_gate_inp_shexp.weight", L);
+            }
+        } else {
+            ts.fc_hidden          = nm.ckpt("%s.fc_hidden.weight", mpre);
+            ts.fc_embedding       = nm.ckpt("%s.fc_embedding.weight", mpre);
+            ts.pre_norm_hidden    = nm.ckpt("%s.pre_fc_norm_hidden.weight", mpre);
+            ts.pre_norm_embedding = nm.ckpt("%s.pre_fc_norm_embedding.weight", mpre);
 
+            ts.hc_attn.norm     = nm.ckpt("%s.layers.0.attn_hyper_connection.hc_norm.weight", mpre);
+            ts.hc_attn.mix_down = nm.ckpt("%s.layers.0.attn_hyper_connection."
+                                          "input_mix_weight_down.weight", mpre);
+            ts.hc_attn.mix_up   = nm.ckpt("%s.layers.0.attn_hyper_connection."
+                                          "input_mix_weight_up.weight", mpre);
+            ts.hc_attn.inject_w = nm.ckpt("%s.layers.0.attn_hyper_connection."
+                                          "block_inject_weight.weight", mpre);
+            ts.hc_mlp.norm      = nm.ckpt("%s.layers.0.mlp_hyper_connection.hc_norm.weight", mpre);
+            ts.hc_mlp.mix_down  = nm.ckpt("%s.layers.0.mlp_hyper_connection."
+                                          "input_mix_weight_down.weight", mpre);
+            ts.hc_mlp.mix_up    = nm.ckpt("%s.layers.0.mlp_hyper_connection."
+                                          "input_mix_weight_up.weight", mpre);
+            ts.hc_mlp.inject_w  = nm.ckpt("%s.layers.0.mlp_hyper_connection."
+                                          "block_inject_weight.weight", mpre);
+            /* The head's own mixer has no `block_inject_weight`, like the trunk's 97th connection:
+             * nothing follows it to write back into. */
+            ts.hc_mix.norm      = nm.ckpt("%s.hyper_connection_mixer.hc_norm.weight", mpre);
+            ts.hc_mix.mix_down  = nm.ckpt("%s.hyper_connection_mixer.input_mix_weight_down.weight",
+                                          mpre);
+            ts.hc_mix.mix_up    = nm.ckpt("%s.hyper_connection_mixer.input_mix_weight_up.weight",
+                                          mpre);
+
+            ts.attn.qg     = nm.ckpt("%s.layers.0.self_attn.q_proj.weight", mpre);
+            ts.attn.k      = nm.ckpt("%s.layers.0.self_attn.k_proj.weight", mpre);
+            ts.attn.v      = nm.ckpt("%s.layers.0.self_attn.v_proj.weight", mpre);
+            ts.attn.q_norm = nm.ckpt("%s.layers.0.self_attn.q_norm.weight", mpre);
+            ts.attn.k_norm = nm.ckpt("%s.layers.0.self_attn.k_norm.weight", mpre);
+            ts.attn.o      = nm.ckpt("%s.layers.0.self_attn.o_proj.weight", mpre);
+
+            ts.mlp.router          = nm.ckpt("%s.layers.0.mlp.gate.weight", mpre);
+            RAD_ARCH_TRY(moe_expert_sources(b, nm, "mtp", nm.ckpt("%s.layers.0.mlp.experts", mpre),
+                                            &ts.mlp));
+            if (m.moecfg.n_ff_shared > 0) {
+                ts.mlp.shared      = nm.ckpt("%s.layers.0.mlp.shared_expert", mpre);
+                ts.mlp.shared_gate = nm.ckpt("%s.layers.0.mlp.shared_expert_gate.weight", mpre);
+            }
+        }
         ts.mlp.cfg             = m.moecfg;
         ts.mlp.cfg.calib       = m.moecfg.calib && calib_layer_on((int)g.n_layer) &&
                                  calib_ctx_layer(ctx, g.n_layer);
-        ts.mlp.router          = nm.ckpt("%s.layers.0.mlp.gate.weight", mpre);
-        RAD_ARCH_TRY(moe_expert_sources(b, nm, "mtp", nm.ckpt("%s.layers.0.mlp.experts", mpre),
-                                        &ts.mlp));
-        if (m.moecfg.n_ff_shared > 0) {
-            ts.mlp.shared      = nm.ckpt("%s.layers.0.mlp.shared_expert", mpre);
-            ts.mlp.shared_gate = nm.ckpt("%s.layers.0.mlp.shared_expert_gate.weight", mpre);
-        }
 
         /* Set before declare(), as for the trunk: `attn_paged` declares `sel` and `seqused` as
          * reads, which must precede the op. */
@@ -1942,14 +1987,26 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             m.mtp.attn.qsa_exact_host = true;
             ts.qsa         = m.qsacfg;
             ts.qsa.mode    = m.mtp.attn.mode;
-            ts.qsa.qk_proj = nm.ckpt("%s.layers.0.self_attn.indexer.index_qk_proj.weight", mpre);
-            ts.qsa.q_norm  = nm.ckpt("%s.layers.0.self_attn.indexer.q_layernorm.weight", mpre);
-            ts.qsa.k_norm  = nm.ckpt("%s.layers.0.self_attn.indexer.k_layernorm.weight", mpre);
+            if (m.gguf) {
+                /* Apart in llama.cpp's file, as for the trunk's layers. */
+                const long long L = (long long)g.n_layer;
+                ts.qsa.qk_proj = nm.ckpt("blk.%lld.indexer.q_proj.weight", L);
+                ts.qsa.k_proj  = nm.ckpt("blk.%lld.indexer.k_proj.weight", L);
+                ts.qsa.q_norm  = nm.ckpt("blk.%lld.indexer.q_norm.weight", L);
+                ts.qsa.k_norm  = nm.ckpt("blk.%lld.indexer.k_norm.weight", L);
+            } else {
+                ts.qsa.qk_proj = nm.ckpt("%s.layers.0.self_attn.indexer.index_qk_proj.weight",
+                                         mpre);
+                ts.qsa.q_norm  = nm.ckpt("%s.layers.0.self_attn.indexer.q_layernorm.weight", mpre);
+                ts.qsa.k_norm  = nm.ckpt("%s.layers.0.self_attn.indexer.k_layernorm.weight", mpre);
+            }
             ts.qsa.kv_attn  = m.kv_full;
             ts.qsa.emit_sel = m.mtp.attn.qsa_sel != 0;
         }
 
         m.mtp.media = m.media;
+        m.mtp.tok_ggml = m.tok_ggml;
+        m.mtp.lm_ggml  = m.head_ggml;
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)g.n_layer, m.kv_full, &m.kv_qsa_bkey, m.n_rot,
                                    m.w_tok, m.w_lm_head, m.hccfg, g.max_spec, tw, ts));
         /* A head pass refills the rope table ahead of the head's ops (step), while the carry

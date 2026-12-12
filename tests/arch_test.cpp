@@ -2514,6 +2514,131 @@ TEST(a_qwen4exp_gguf_serves_its_llama_cpp_blocks_as_stored) {
     CHECK_EQ(v[0]->issues[at[2]].n, (int64_t)8);   /* one token at top 8 */
 }
 
+/* The MTP block of llama.cpp's Qwen4 GGUF (blk.<n_layer>, Q4_0 in the Q4_K_M and Q5_K_M files) as the
+ * draft head, when the reader spells mtp_num_hidden_layers and the deployment speculates:
+ *   - the entry's two matrices are columns [0, n_embd) and [n_embd, 2 n_embd) of nextn.eh_proj
+ *     (fc_embedding, then fc_hidden), its norms nextn.enorm and nextn.hnorm;
+ *   - the head's connections are rows of its hc_*_down_inject like a trunk layer's, its mixer
+ *     nextn.hc_head_*, its attention and indexer the full-attention layer's spellings;
+ *   - its projections and experts are read as stored: gemm_nt_ggml and moe_gemm_ggml at q4_0.
+ * A decode step lints clean. */
+TEST(a_qwen4exp_gguf_serves_its_mtp_block_as_the_draft_head) {
+    static const char* keys[] = {
+        "gguf_source", "hc_count", "hc_lowrank", "full_attention_interval",
+        "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "output_gate_type", "num_experts", "num_experts_per_tok",
+        "shared_expert_intermediate_size", "ple_layer_ids", "ple_embed_dim",
+        "ngram_size", "heads_per_ngram", "eos_token_id", "split_ngram_parts",
+        "ple_conv_kernel_size", "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by", "indexer_budget",
+        "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+        "rope_parameters.mrope_interleaved", "rope_parameters.mrope_section",
+        "mtp_num_hidden_layers",
+    };
+    static const char* vals[] = {
+        "1", "4", "256", "4",
+        "0.25", "16", "32",
+        "128", "128", "4",
+        "sigmoid", "256", "8",
+        "512", "2", "2048",
+        "3", "8", "248044", "1",
+        "4", "10000000",
+        "512", "2048",
+        "4", "4", "128",
+        "true", "11 11 10",
+        "1",
+    };
+    RadModelMeta meta{};
+    meta.arch_id     = "qwen4exp";
+    meta.name        = "test-qwen4-35b-a3b-gguf-mtp";
+    meta.quant       = "gguf_ftype_17";
+    meta.n_layers    = 4;
+    meta.n_embd      = 2048;
+    meta.n_head      = 16;
+    meta.n_head_kv   = 2;
+    meta.head_dim    = 256;
+    meta.n_ff        = 512;
+    meta.n_vocab     = 248320;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps     = 1e-6f;
+    meta.rope_theta  = 1e7f;
+    meta.rope_scale  = 1.0f;
+    meta.n_kv        = (int)(sizeof(keys) / sizeof(keys[0]));
+    meta.kv_key      = keys;
+    meta.kv_val      = vals;
+
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    const RadEncoding q5 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q5_K);
+    const RadEncoding q4 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q4_0);
+    RadBuilder b;
+    /* First key a name contains wins: the head's (blk.4's) before the trunk's. */
+    b.encs = {
+        { "blk.4.ffn_gate_up_exps", q4 }, { "blk.4.ffn_gate_exps", q4 }, { "blk.4.ffn_up_exps", q4 },
+        { "blk.4.ffn_down_exps", q4 },    { "blk.4.ffn_gate_up_shexp", q4 },
+        { "blk.4.ffn_down_shexp", q4 },   { "blk.4.attn_qg", q4 },      { "blk.4.attn_k.", q4 },
+        { "blk.4.attn_v.", q4 },          { "blk.4.attn_output", q4 },
+        { "ffn_gate_up_exps", q5 },       { "ffn_gate_exps", q5 },      { "ffn_up_exps", q5 },
+        { "ffn_down_exps", q8 },
+        { "attn_qkv_gate", q8 },          { "down_inject", q8 },
+        { "ssm_beta_alpha", rad_enc_plain(RAD_F32) },
+        { "ssm_inz", q8 },                { "ssm_out", q8 },            { "attn_qg", q8 },
+        { "attn_k.", q8 },                { "attn_v.", q8 },            { "attn_output", q8 },
+        { "ffn_gate_up_shexp", q8 },      { "ffn_down_shexp", q8 },
+        { "ple_key", q8 },                { "ple_value", q8 },          { "ple_ngram", q8 },
+        { "token_embd", q8 },             { "output.weight", q8 },
+    };
+    RadBuildCtx build = build_ctx(0, 1);
+    build.max_tok = 64; build.max_seqs = 2; build.max_spec = 2; build.max_ctx = 65536;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &build), RAD_OK);
+    REQUIRE(qwen4exp_fp8::g_model[0].have_mtp);
+
+    auto map_is = [&](const char* declared, int mode, std::vector<std::string> src,
+                      std::vector<int> first = {}, std::vector<int64_t> rows = {}) {
+        const RecMap* m = find_map(b, declared);
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->mode, mode);
+        CHECK(m->src == src);
+        if (!first.empty()) CHECK(m->src_index == first);
+        if (!rows.empty()) CHECK(m->src_rows == rows);
+    };
+    /* The entry. */
+    map_is("mtp.fc_embedding.weight", RAD_MAP_COLS, { "blk.4.nextn.eh_proj.weight" }, { 0 }, { 2048 });
+    map_is("mtp.fc_hidden.weight", RAD_MAP_COLS, { "blk.4.nextn.eh_proj.weight" }, { 2048 }, { 2048 });
+    map_is("mtp.pre_fc_norm_hidden.weight", RAD_MAP_COPY, { "blk.4.nextn.hnorm.weight" });
+    map_is("mtp.pre_fc_norm_embedding.weight", RAD_MAP_COPY, { "blk.4.nextn.enorm.weight" });
+    /* The connections and the mixer. */
+    map_is("mtp.attn_hc_down.weight", RAD_MAP_ROWS, { "blk.4.hc_attn_down_inject.weight" }, { 0 },
+           { 256 });
+    map_is("mtp.ffn_hc_inject.weight", RAD_MAP_ROWS, { "blk.4.hc_ffn_down_inject.weight" }, { 256 },
+           { 4 });
+    map_is("mtp.attn_hc_up.weight", RAD_MAP_COPY, { "blk.4.hc_attn_up.weight" });
+    map_is("mtp.output_hc_down.weight", RAD_MAP_COPY, { "blk.4.nextn.hc_head_down.weight" });
+    map_is("mtp.output_hc_up.weight", RAD_MAP_COPY, { "blk.4.nextn.hc_head_up.weight" });
+    map_is("mtp.output_hc_norm.weight", RAD_MAP_COPY, { "blk.4.nextn.hc_head_norm.weight" });
+    /* The attention, read as stored. */
+    map_is("blk.4.attn_qg.weight", RAD_MAP_COPY, { "blk.4.attn_q.weight" });
+    map_is("blk.4.attn_output.weight", RAD_MAP_COPY, { "blk.4.attn_output.weight" });
+
+    std::map<std::string, int> moe, gemm;
+    for (const RecOp& o : b.ops) {
+        if (o.op == "moe_gemm_ggml") moe[pstr(&o, "type")] += 1;
+        if (o.op == "gemm_nt_ggml") gemm[pstr(&o, "type")] += 1;
+    }
+    CHECK_EQ(moe["q4_0"], 2);           /* the head's gate_up and down */
+    CHECK(gemm["q4_0"] >= 4);           /* its qg, k, v and output, and its shared expert's */
+    /* The head's own lookup and logits read the trunk's Q8_0 table and head as stored, as the
+     * trunk's do: no plain lookup or head anywhere. */
+    CHECK_EQ(count_op(b, "embed_lookup"), 0);
+    CHECK_EQ(count_op(b, "logits_gemm"), 0);
+    CHECK_EQ(count_op(b, "embed_lookup_ggml"), 2);
+    CHECK_EQ(count_op(b, "logits_gemm_ggml"), 2);
+
+    auto k = kit(b, { 1 }, {});
+    auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+    CHECK_PASSES(b, v);
+}
+
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
     std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
