@@ -673,7 +673,7 @@ __constant__ __attribute__((aligned(16))) float kGgIq4nlValues[16] = { -127.0f, 
 
 /* The block types and the float logical form. Block offsets are only 2-byte aligned for every type
  * but Q5_K (176-byte blocks), so those types read 16-bit words; Q5_K reads dwords. */
-enum : int { GG_Q8_0 = 0, GG_Q5_K, GG_Q6_K, GG_IQ4_NL, GG_IQ2_XXS, GG_IQ1_S, GG_IQ3_XXS, GG_F32, GG_NTYPES };
+enum : int { GG_Q8_0 = 0, GG_Q5_K, GG_Q6_K, GG_IQ4_NL, GG_IQ2_XXS, GG_IQ1_S, GG_IQ3_XXS, GG_Q4_0, GG_F32, GG_NTYPES };
 
 typedef __attribute__((address_space(1))) const uint32_t* gg_gu32;
 typedef __attribute__((address_space(1))) const r4d_u32x4* gg_gu128;
@@ -832,6 +832,27 @@ template <> struct Gg<GG_IQ4_NL> {
         for (int t = 0; t < 8; ++t) {
             const uint32_t by = gg_byte(r[1 + 2 * (G & 1) + t / 4], t % 4);
             w[t] = d * kv[G >= 2 ? (by >> 4) : (by & 0xFu)];
+        }
+    }
+};
+
+/* Q4_0: d, qs[16]. y[j] = d * ((qs[j] & 15) - 8), y[j + 16] = d * ((qs[j] >> 4) - 8): IQ4_NL's
+ * layout with a linear value in place of the table's. */
+template <> struct Gg<GG_Q4_0> {
+    static constexpr int QK = 32, BB = 18, UPB = 1, NR = 5, TB = 0;
+    __device__ static __forceinline__ void load(const uint8_t* b, int, uint32_t* r) {
+        r[0] = gg_u16(b);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) r[1 + i] = gg_d32a2(b + 2 + 4 * i);
+    }
+    __device__ static __forceinline__ int goff(int, int g) { return 8 * g; }
+    template <int G>
+    __device__ static __forceinline__ void dec(const uint32_t* r, int, const void*, float* w) {
+        const float d = gg_h2f(r[0]);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t by = gg_byte(r[1 + 2 * (G & 1) + t / 4], t % 4);
+            w[t] = d * (float)((int)(G >= 2 ? (by >> 4) : (by & 0xFu)) - 8);
         }
     }
 };
@@ -2858,6 +2879,45 @@ template <> struct Wq<GG_Q8_0> : WqBase {
     __device__ static __forceinline__ void table(uint8_t*) {}
 };
 
+/* Q4_0. Q8_0's walk over half the bytes: slab s is blocks 4s .. 4s + 3, K step J is block J >> 1,
+ * values 16 (J & 1) + 8h, which are the low (J even) or high (J odd) nibbles of the same eight
+ * bytes qs[8h .. 8h + 7]. The values q - 8 are exact in bf16. */
+template <> struct Wq<GG_Q4_0> : WqBase {
+    static constexpr int RAW = 12, SPG = 2, TB = 0, ROLL = 1;
+    static constexpr uint32_t EARLY = 0;
+    __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
+    __device__ static __forceinline__ void load1(const uint8_t* row, int s, int h, int i, uint32_t* r) {
+        const uint8_t* b = row + (long long)(4 * s + i) * 18;
+        r[3 * i] = gg_u16(b);
+        const gg_u32x2 q = *(gg_gu64a2)(const void*)(b + 2 + 8 * h);
+        r[3 * i + 1] = q.x;
+        r[3 * i + 2] = q.y;
+    }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int h, uint32_t* r) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) load1(row, s, h, i, r);
+    }
+    /* Block i's words after its last step, 2i + 1. */
+    template <int J>
+    __device__ static __forceinline__ void reload(const uint8_t* row, int s, int h, uint32_t* r) {
+        if constexpr (J & 1) load1(row, s, h, J >> 1, r);
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) { return gg_wm_fin(gg_h2f(r[3 * q])); }
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t* r, int, const Pf&, int) {
+        constexpr int B0 = 3 * (J >> 1) + 1, SH = 4 * (J & 1);
+        r4d_u32x4 b;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t q = r[B0 + w] >> SH;
+            b[2 * w] = gg_wm_pk((float)((int)(q & 15u) - 8), (float)((int)((q >> 8) & 15u) - 8));
+            b[2 * w + 1] = gg_wm_pk((float)((int)((q >> 16) & 15u) - 8), (float)((int)((q >> 24) & 15u) - 8));
+        }
+        return b;
+    }
+    __device__ static __forceinline__ void table(uint8_t*) {}
+};
+
 /* Q6_K. Slab s is half c = s & 1 of block s >> 1; K step J is the 16-value group J (quarter
  * q = J >> 1, l = 16 (J & 1) + 8h + t), scale sc[8c + J]. The WMMA sees 128 + q6 (bf16 0x43 | q6,
  * one v_perm_b32 a pair) and each chain starts at -160 (sum x) over the group: the sum is
@@ -3428,7 +3488,7 @@ constexpr GgType kGgTypes[] = {
     { "q8_0", GG_Q8_0, 32, 34, 0 },        { "q5_K", GG_Q5_K, 256, 176, 0 },
     { "q6_K", GG_Q6_K, 256, 210, 0 },      { "iq4_nl", GG_IQ4_NL, 32, 18, 64 },
     { "iq2_xxs", GG_IQ2_XXS, 256, 66, 2048 }, { "iq1_s", GG_IQ1_S, 256, 50, 16384 },
-    { "iq3_xxs", GG_IQ3_XXS, 256, 98, 1024 },
+    { "iq3_xxs", GG_IQ3_XXS, 256, 98, 1024 }, { "q4_0", GG_Q4_0, 32, 18, 0 },
 };
 const GgType* gg_type(const char* s) {
     if (!s) return nullptr;
@@ -3510,6 +3570,7 @@ int gg_launch_gemv(RadStream s, int ty, int rpw, bool moe, bool f32out, const Gg
     case GG_IQ2_XXS: return GG_CALL_GEMV(GG_IQ2_XXS);
     case GG_IQ1_S: return GG_CALL_GEMV(GG_IQ1_S);
     case GG_IQ3_XXS: return GG_CALL_GEMV(GG_IQ3_XXS);
+    case GG_Q4_0: return GG_CALL_GEMV(GG_Q4_0);
     case GG_F32: return GG_CALL_GEMV(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3573,6 +3634,7 @@ int gg_launch_md(RadStream s, int ty, int UK, int xmx, const GgMdArgs& A, unsign
     case GG_IQ2_XXS: return GG_CALL_MD(GG_IQ2_XXS);
     case GG_IQ1_S: return GG_CALL_MD(GG_IQ1_S);
     case GG_IQ3_XXS: return GG_CALL_MD(GG_IQ3_XXS);
+    case GG_Q4_0: return GG_CALL_MD(GG_Q4_0);
     case GG_F32: return GG_CALL_MD(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3603,6 +3665,7 @@ int gg_launch_tiled(RadStream s, int ty, int bm, bool moe, bool f32out, const Gg
     case GG_IQ2_XXS: return GG_CALL_TILED(GG_IQ2_XXS);
     case GG_IQ1_S: return GG_CALL_TILED(GG_IQ1_S);
     case GG_IQ3_XXS: return GG_CALL_TILED(GG_IQ3_XXS);
+    case GG_Q4_0: return GG_CALL_TILED(GG_Q4_0);
     case GG_F32: return GG_CALL_TILED(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3635,6 +3698,7 @@ int gg_launch_wm(RadStream s, int ty, bool moe, bool f32out, const GgTiledArgs& 
     case GG_Q6_K: return gg_launch_wm_t<GG_Q6_K>(moe, f32out, s, A, grid);
     case GG_Q5_K: return gg_launch_wm_t<GG_Q5_K>(moe, f32out, s, A, grid);
     case GG_IQ3_XXS: return gg_launch_wm_t<GG_IQ3_XXS>(moe, f32out, s, A, grid);
+    case GG_Q4_0: return gg_launch_wm_t<GG_Q4_0>(moe, f32out, s, A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
     }
 }
@@ -3654,6 +3718,7 @@ int gg_launch_embed(RadStream s, int ty, const int32_t* tok, const uint8_t* w, l
     case GG_IQ2_XXS: return GG_CALL_EMBED(GG_IQ2_XXS);
     case GG_IQ1_S: return GG_CALL_EMBED(GG_IQ1_S);
     case GG_IQ3_XXS: return GG_CALL_EMBED(GG_IQ3_XXS);
+    case GG_Q4_0: return GG_CALL_EMBED(GG_Q4_0);
     case GG_F32: return GG_CALL_EMBED(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3982,10 +4047,12 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.n_expert = (int)ne; A.top_k = (int)top_k; A.a_sorted = a_sorted ? 1 : 0; A.AR = (int)AR;
     A.x_al = gg_al16(A_->data, x_ld) ? 1 : 0;
     A.tab_bytes = (int)tb;
-    /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them) and the K-quants and q8_0 (a llama.cpp
-     * Q5_K_M / Q6_K / Q8_0 MoE): 16 MT-row tiles. gg_launch_wm_t builds the MoE form for all six; at prefill the
-     * scalar f32 tiled kernel below made the q5_K experts' GEMM 9-12x slower a call than IQR's on an R9700. */
-    const bool wm_ty = ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS || ty == GG_Q8_0 || ty == GG_Q6_K || ty == GG_Q5_K;
+    /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them), the K-quants, q8_0 and q4_0 (a
+     * llama.cpp Q5_K_M / Q6_K / Q8_0 MoE, and the Q4_0 MTP block those files carry): 16 MT-row tiles.
+     * gg_launch_wm_t builds the MoE form for all seven; at prefill the scalar f32 tiled kernel below made the
+     * q5_K experts' GEMM 9-12x slower a call than IQR's on an R9700. */
+    const bool wm_ty = ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS || ty == GG_Q8_0 || ty == GG_Q6_K ||
+                       ty == GG_Q5_K || ty == GG_Q4_0;
     if (A.x_al && wm_ty && K % (2 * kWmS) == 0) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
