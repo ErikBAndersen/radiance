@@ -95,9 +95,9 @@ rather than mean KL alone. Measured per band of four layers, expert sensitivity 
 
 A current llama.cpp Qwen4 GGUF (arch `qwen4exp`: Qwen4-35B-A3B and its fine-tunes) repacks into a
 container without requantisation. The [native recipe](../data/recipes/qwen4exp-gguf-native.recipe)
-has no rule that names a block tensor. Every q8_0, q5_K, q6_K and q4_0 weight is imported as its
-type's planes, bit for bit, and served by the ggml kernels. Experts whose gate and up are different block
-types, which are layers 0–9 in the Q5_K_M files, are served as two weights. The GGUF's own n-gram
+has no rule that names a block tensor. Every q8_0, q4_K, q5_K, q6_K and q4_0 weight is imported as
+its type's planes, bit for bit, and served by the ggml kernels. Experts whose gate and up are different
+block types, which are layers 0–9 in the Q4_K_M and Q5_K_M files, are served as two weights. The GGUF's own n-gram
 table is used, or another one through `--add`:
 
 ```sh
@@ -110,7 +110,8 @@ build/bin/rad-convert Qwen4-35B-A3B-Q5_K_M-00001-of-00002.gguf \
 context and refuses it. One step is lossy: the hyper-connection mixing matrices and inject weights
 (q8_0 in the trunk, q4_0 in the MTP block) and the MTP head's two entry matrices (the halves of
 its q4_0 `nextn.eh_proj`) are widened to bf16, at a mean relative error of about 1.5e-3 and 8e-4.
-Not yet covered: q4_K, so Q4_K_M files.
+A Q4_K_M file (q4_K experts, with q6_K ups and some q6_K downs, around a q8_0 trunk) repacks the
+same way, into 42.2 GiB of weights against Q5_K_M's 46.5 GiB.
 
 The file's MTP block (layer 40, q4_0 in these files) is the container's draft head, served from its
 blocks as the trunk is. On one R9700 with fine-tune B, bf16 KV and one sequence, decode goes from
@@ -128,10 +129,16 @@ llama.cpp's HIP and Vulkan backends agree with each other:
 | llama.cpp HIP vs llama.cpp Vulkan (the floor) | 35/40 | 0.0137 | 0.0251 |
 | Radiance vs llama.cpp HIP, fine-tune A | 35/40 | 0.0163 | 0.0380 |
 | Radiance vs llama.cpp HIP, fine-tune B | 37/40 | 0.0132 | 0.0216 |
+| Radiance vs llama.cpp HIP, fine-tune B, Q4_K_M | 34/40 | 0.0134 | 0.0450 |
 
 For fine-tune A, the per-token NLL over 5,000 positions of five documents was 1.7073 on Radiance,
 1.7036 on llama.cpp HIP and 1.7042 on Vulkan. The paired difference from HIP was +0.0038 ± 0.0062
 (95%).
+
+The Q4_K_M row compares Radiance with llama.cpp on fine-tune B's Q4_K_M file. For scale, llama.cpp's
+own Q4_K_M and Q5_K_M of that fine-tune differ by a median KL of 0.0271. The Q4_K_M container decodes at
+about 100 tok/s without speculation and 136 with `num-speculative-tokens: 2` (69% of drafts accepted),
+and prefills at about 6,300 tok/s.
 
 ## Calibrated community builds
 
