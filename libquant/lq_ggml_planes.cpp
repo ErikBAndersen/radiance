@@ -583,6 +583,28 @@ void pack_q5_K(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+/* q4_K: q5_K without the fifth bit; its codes a nibble row (unpack_q4_K's put_nibbles). */
+void pack_q4_K(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q4_K* b = (block_q4_K*)v;
+    BitsIn s(row[1]), m(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_q4_K& x = b[i];
+        std::memset(x.qs, 0, sizeof x.qs);
+        std::memset(x.scales, 0, sizeof x.scales);
+        for (int k = 0; k < QK_K; ++k) {
+            const uint32_t q = nib(row[0], (int64_t)QK_K * i + k);
+            uint8_t& lo = x.qs[32 * (k / 64) + k % 32];
+            lo |= (uint8_t)((k % 64) < 32 ? q : q << 4);
+        }
+        for (int j = 0; j < QK_K / 32; ++j) {
+            const uint32_t sc = s.get(6), mn = m.get(6);
+            k4_put_scale_min(j, sc, mn, x.scales);
+        }
+        x.d = get16(row[2], i);
+        x.dmin = get16(row[4], i);
+    }
+}
+
 void pack_q6_K(const uint8_t* const* row, int64_t nb, void* v) {
     block_q6_K* b = (block_q6_K*)v;
     BitsIn c(row[0]);
@@ -663,6 +685,7 @@ struct PackEntry { ggml_type type; PackFn fn; };
 const PackEntry kPacks[] = {
     { GGML_TYPE_Q8_0,    pack_q8_0 },
     { GGML_TYPE_Q5_K,    pack_q5_K },
+    { GGML_TYPE_Q4_K,    pack_q4_K },
     { GGML_TYPE_Q6_K,    pack_q6_K },
     { GGML_TYPE_IQ4_NL,  pack_iq4_nl },
     { GGML_TYPE_Q4_0,    pack_q4_0 },
