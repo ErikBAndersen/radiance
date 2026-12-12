@@ -91,6 +91,42 @@ already reach a mean KL of 0.137, so compare quants by median, tail, top-1 or st
 rather than mean KL alone. Measured per band of four layers, expert sensitivity differs by less than
 4×, so uniform widths beat whole-bit mixed allocations at the same size.
 
+## A llama.cpp GGUF as it is
+
+A current llama.cpp Qwen4 GGUF (arch `qwen4exp`: Qwen4-35B-A3B and its fine-tunes) repacks into a
+container without requantisation. The [native recipe](../data/recipes/qwen4exp-gguf-native.recipe)
+has no rule that names a block tensor. Every q8_0, q5_K and q6_K weight is imported as its type's
+planes, bit for bit, and served by the ggml kernels. Experts whose gate and up are different block
+types, which are layers 0–9 in the Q5_K_M files, are served as two weights. The GGUF's own n-gram
+table is used, or another one through `--add`:
+
+```sh
+build/bin/rad-convert Qwen4-35B-A3B-Q5_K_M-00001-of-00002.gguf \
+    --add Qwen4-35B-A3B-engram-Q8_0.gguf_file \
+    --recipe data/recipes/qwen4exp-gguf-native.recipe --max-ctx 262144 -o qwen4-35b-a3b-q5km.rad
+```
+
+`--max-ctx` bounds the QSA score plane. Without it, declare sizes the plane for the GGUF's 1M
+context and refuses it. One step is lossy: the hyper-connection mixing matrices and inject weights
+are q8_0 in the file and are widened to bf16, at a relative error of about 1.5e-3. Not yet
+covered: q4_K (so Q4_K_M files) and the MTP block (layer 40), which the trunk leaves out, so the
+container serves without speculation.
+
+We compared the same files on one R9700: two Q5_K_M fine-tunes with the Q8_0 n-gram table, full-precision
+KV on both engines, no speculation, raw `/v1/completions` on identical input IDs, and the top-20
+logprobs at 40 passages. Radiance agrees with llama.cpp's HIP backend about as closely as
+llama.cpp's HIP and Vulkan backends agree with each other:
+
+| Pair | Top-1 matches | Median KL | Mean KL |
+|---|---:|---:|---:|
+| llama.cpp HIP vs llama.cpp Vulkan (the floor) | 35/40 | 0.0137 | 0.0251 |
+| Radiance vs llama.cpp HIP, fine-tune A | 35/40 | 0.0163 | 0.0380 |
+| Radiance vs llama.cpp HIP, fine-tune B | 37/40 | 0.0132 | 0.0216 |
+
+For fine-tune A, the per-token NLL over 5,000 positions of five documents was 1.7073 on Radiance,
+1.7036 on llama.cpp HIP and 1.7042 on Vulkan. The paired difference from HIP was +0.0038 ± 0.0062
+(95%).
+
 ## Calibrated community builds
 
 GPTQ-calibrated containers built with this pipeline, with the MTP block and vision encoder kept:
