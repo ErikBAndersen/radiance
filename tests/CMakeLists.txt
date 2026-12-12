@@ -83,7 +83,7 @@ set(RAD_GROUPED_TESTS
 # `gpu` (never as host-skipping `fast;unit` entries).
 set(RAD_TESTS_GPU_ONLY
     spechub_device_test r4d_swiglu_rows_device_test nemotron35_device_test
-    r4d_ggml_wmma_device_test r4d_bf16_capacity_test glm_device_test
+    r4d_ggml_wmma_device_test r4d_ggml_wm_device_test r4d_bf16_capacity_test glm_device_test
     quant_ggml_gpu_test quant_tcq_gpu_test)
 
 # kbench_mutant_test runs rad-kbench itself against known-bad kernel libraries and exports core
@@ -1272,6 +1272,20 @@ if(TARGET r4d_ggml_wmma_device_test)
     add_test(NAME r4d_ggml_wmma_device_test_card_moe_live COMMAND r4d_ggml_wmma_device_test)
     set_tests_properties(r4d_ggml_wmma_device_test_card_moe_live PROPERTIES LABELS "gpu"
       SKIP_RETURN_CODE 77 ENVIRONMENT "${RAD_TEST_CARD_ENV};RAD_TEST_CPU_BUDGET=0;RADIANCE_R4D_MOE_LIVE=1" TIMEOUT 600)
+  endif()
+endif()
+
+# The ggml rows past their decode bands, where the WMMA kernel serves them (gg_wm_kernel): random llama.cpp
+# blocks of each type it reads that way, held to a double reference over libquant's dequantiser (rad_core
+# compiles libquant/lq_ggml_*.cpp; the test needs only the headers).
+if(TARGET r4d_ggml_wm_device_test)
+  set_target_properties(r4d_ggml_wm_device_test PROPERTIES ENABLE_EXPORTS ON)
+  target_include_directories(r4d_ggml_wm_device_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
+  if(TARGET libr4d)
+    add_dependencies(r4d_ggml_wm_device_test libr4d)
+    add_test(NAME r4d_ggml_wm_device_test_card COMMAND r4d_ggml_wm_device_test)
+    set_tests_properties(r4d_ggml_wm_device_test_card PROPERTIES LABELS "gpu"
+      SKIP_RETURN_CODE 77 ENVIRONMENT "${RAD_TEST_CARD_ENV};RAD_TEST_CPU_BUDGET=0" TIMEOUT 600)
   endif()
 endif()
 
