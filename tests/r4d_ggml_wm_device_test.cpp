@@ -1,0 +1,239 @@
+// r4d_ggml_wm_device_test.cpp -- gemm_nt_ggml and moe_gemm_ggml past the decode bands, where libr4d serves
+// them with its WMMA kernel (gg_wm_kernel), over each block type that kernel reads, on the actual card.
+//
+// Random llama.cpp blocks of each type (their f16 scales held to positive normals) at K = 512: two slabs a
+// block for the 256-value types, four 32-value blocks a slab for the others. The dense GEMM runs at M = 64
+// (past its 48-row decode band), the grouped one at 160 tokens at top 2, 320 sorted rows (past its 288), one
+// slot dropped. Every output is held to a double reference over libquant's dequantiser (llama.cpp's
+// formulas): a misread block layout moves a row by a sizable share of its l1 norm, while the bound allows the
+// WMMA's f32 sums over offset codes. The grouped rows are also compared with the dense GEMM's row for their
+// token and expert, and the count that agree bit for bit is reported. Ordinary host CTest skips this; the
+// explicit card entry is the hardware gate. No model weights required.
+#include "rad_test.h"
+#include "rad_abi.h"
+#include "rad_device.h"
+#include "rad_plugin.h"
+#include "plugin_loader.h"
+#include "rad_dev_buf.h"
+#include "lq_ggml_dequant.h"
+#include "lq_ggml_planes.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#define ENSURE_OK(expr)                                                                       \
+    do { const int rc_ = (expr);                                                              \
+         if (rc_ != RAD_OK) throw std::runtime_error(#expr " = " + std::to_string(rc_)); } while (0)
+
+namespace {
+
+/* A block type and where its f16 fields sit in a block (the rest of a block is codes and integer
+ * scales, every bit pattern of which is a valid block). */
+struct Ty {
+    const char* name;
+    uint32_t type;
+    std::vector<size_t> f16_at;
+};
+
+/* One weight [N, K] in the stored form (blocks row after row) and its values by the dequantiser. */
+struct Wt {
+    int N = 0, K = 0;
+    long long rb = 0;
+    std::vector<uint8_t> w;
+    std::vector<float> v;
+    Wt(const Ty& ty, int N_, int K_, unsigned seed) : N(N_), K(K_) {
+        const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty.type);
+        const lq::ggml::DequantFn dq = lq::ggml::dequant_of(ty.type);
+        if (!k || !dq) throw std::runtime_error(std::string("no block definition for ") + ty.name);
+        const int qk = (int)k->block, bb = (int)k->block_bytes;
+        rb = (long long)(K / qk) * bb;
+        w.resize((size_t)rb * N);
+        std::mt19937 g(seed);
+        for (auto& b : w) b = (uint8_t)(g() & 0xffu);
+        for (int n = 0; n < N; ++n)
+            for (int b = 0; b < K / qk; ++b)
+                for (size_t at : ty.f16_at) {   /* a positive normal f16, 2^-8 .. 2^-7 */
+                    uint8_t* p = &w[(size_t)n * rb + (size_t)b * bb + at];
+                    const uint16_t d = (uint16_t)(0x1c00u + g() % 0x0800u);
+                    p[0] = (uint8_t)(d & 0xffu);
+                    p[1] = (uint8_t)(d >> 8);
+                }
+        v.resize((size_t)N * K);
+        for (int n = 0; n < N; ++n) dq(&w[(size_t)n * rb], &v[(size_t)n * K], K);
+    }
+};
+
+using Dev = RadDevPool;
+
+std::vector<uint16_t> acts(int M, int K, unsigned seed) {
+    std::mt19937 g(seed);
+    std::uniform_real_distribution<float> u(-1.f, 1.f);
+    std::vector<uint16_t> x((size_t)M * K);
+    for (auto& v : x) v = rad_f32_to_bf16(u(g));
+    return x;
+}
+
+/* y[m, n] against sum_k x[m, k] w[n, k] in double. The WMMA kernel sums x times the offset codes
+ * (128 + q for the K-quants) in f32 and applies the scales and mins per group, so its error is a few
+ * hundred f32 ulps of the row's l1 norm at most; 32 K eps l1 allows that, and a misread block (a wrong
+ * nibble, scale or min across a group) moves the row by more. Returns the worst |y - r| / l1. */
+double held(const Wt& W, const std::vector<uint16_t>& x, int xrow, const uint16_t* y, const char* what) {
+    const double eps32 = 1.1982616e-7, outr = 0.008;
+    double worst = 0;
+    for (int n = 0; n < W.N; ++n) {
+        double r = 0, l1 = 0;
+        for (int k = 0; k < W.K; ++k) {
+            const double t = (double)W.v[(size_t)n * W.K + k] * rad_bf16_to_f32(x[(size_t)xrow * W.K + k]);
+            r += t;
+            l1 += std::fabs(t);
+        }
+        const double g = rad_bf16_to_f32(y[n]);
+        CHECK(std::isfinite(g));
+        if (!std::isfinite(g)) continue;
+        worst = std::max(worst, std::fabs(g - r) / (l1 + 1e-30));
+        const bool ok = std::fabs(g - r) <= 32.0 * eps32 * W.K * l1 + outr * std::fmax(std::fabs(g), std::fabs(r)) + 1e-30;
+        if (!ok) fprintf(stderr, "    %s row %d col %d: got %.6g, want %.6g (l1 %.4g)\n", what, xrow, n, g, r, l1);
+        CHECK(ok);
+    }
+    return worst;
+}
+
+/* gemm_nt_ggml at M rows (bf16 out). */
+std::vector<uint16_t> gemm(const RadKernelInfo* kg, const Ty& ty, const Wt& W, const std::vector<uint16_t>& x, int M,
+                           RadStream s) {
+    Dev d;
+    void* dw = d.put(W.w.data(), W.w.size(), s);
+    void* dx = d.put(x.data(), (size_t)M * W.K * 2, s);
+    void* dy = d.put(nullptr, (size_t)M * W.N * 2, s);
+    RadTensor t[3] = { rad_tensor_2d(dx, RAD_BF16, M, W.K), rad_tensor_2d(dw, RAD_U8, W.N, W.rb),
+                       rad_tensor_2d(dy, RAD_BF16, M, W.N) };
+    std::vector<RadParam> p = { RAD_STR("type", ty.name), RAD_INT("M", M), RAD_INT("N", W.N), RAD_INT("K", W.K),
+                                RAD_STR("dtype", "bf16") };
+    RadArgs a{};
+    a.t = t;
+    a.n_t = 3;
+    a.p = p.data();
+    a.n_p = p.size();
+    ENSURE_OK(kg->launch(&a, s));
+    std::vector<uint16_t> y((size_t)M * W.N);
+    ENSURE_OK(rad_memcpy_async(y.data(), dy, y.size() * 2, s));
+    ENSURE_OK(rad_stream_sync(s));
+    return y;
+}
+
+void dense(const RadKernelInfo* kg, const Ty& ty, RadStream s) {
+    const int M = 64, N = 296, K = 512;   /* N: a whole 256-row block and a partial one */
+    const Wt W(ty, N, K, 0x51u + ty.type);
+    const auto x = acts(M, K, 0x61u + ty.type);
+    const auto y = gemm(kg, ty, W, x, M, s);
+    double worst = 0;
+    for (int m = 0; m < M; ++m) worst = std::max(worst, held(W, x, m, &y[(size_t)m * N], "gemm"));
+    fprintf(stderr, "    gemm %s M=%d N=%d K=%d: worst |y - ref| / l1 = %.3g\n", ty.name, M, N, K, worst);
+}
+
+/* moe_gemm_ggml over ne experts, tok tokens at top 2 (token order), slot `dropped` cut: every routed row
+ * held to the reference for its token and expert, the dropped row zeros. */
+void grouped(const RadKernelInfo* km, const RadKernelInfo* kg, const Ty& ty, RadStream s) {
+    const int ne = 8, N = 296, K = 512, tok = 160, top_k = 2, T = tok * top_k, dropped = 3;
+    const auto x = acts(tok, K, 0x71u + ty.type);
+    std::mt19937 g(9 + ty.type);
+    std::vector<std::vector<int>> by(ne);
+    for (int t = 0; t < tok; ++t) {
+        std::vector<int> p(ne);
+        for (int i = 0; i < ne; ++i) p[i] = i;
+        std::shuffle(p.begin(), p.end(), g);
+        for (int j = 0; j < top_k; ++j) by[p[j]].push_back(t * top_k + j);
+    }
+    std::vector<int32_t> sorted, off(ne + 1, 0);
+    for (int e = 0; e < ne; ++e) {
+        off[e] = (int32_t)sorted.size();
+        for (int f : by[e]) sorted.push_back(f);
+    }
+    off[ne] = (int32_t)sorted.size();
+    const auto routed = sorted;
+    sorted[dropped] = -1;
+    std::vector<Wt> ex;
+    std::vector<uint8_t> all;
+    for (int e = 0; e < ne; ++e) {
+        ex.emplace_back(ty, N, K, 0x900u + 16u * ty.type + (unsigned)e);
+        all.insert(all.end(), ex.back().w.begin(), ex.back().w.end());
+    }
+    const long long rb = ex[0].rb;
+    Dev d;
+    void* dw = d.put(all.data(), all.size(), s);
+    void* dx = d.put(x.data(), x.size() * 2, s);
+    void* dso = d.put(sorted.data(), sorted.size() * 4, s);
+    void* dof = d.put(off.data(), off.size() * 4, s);
+    void* dy = d.put(nullptr, (size_t)T * N * 2, s);
+    RadTensor W{};
+    W.data = dw;
+    W.dtype = RAD_U8;
+    W.rank = 3;
+    W.shape[0] = ne; W.shape[1] = N; W.shape[2] = rb;
+    W.stride[0] = N * rb; W.stride[1] = rb; W.stride[2] = 1;
+    RadTensor so{}, of{};
+    so.data = dso; so.dtype = RAD_I32; so.rank = 1; so.shape[0] = T; so.stride[0] = 1;
+    of.data = dof; of.dtype = RAD_I32; of.rank = 1; of.shape[0] = ne + 1; of.stride[0] = 1;
+    RadTensor t[5] = { rad_tensor_2d(dx, RAD_BF16, tok, K), W, so, of, rad_tensor_2d(dy, RAD_BF16, T, N) };
+    std::vector<RadParam> p = { RAD_STR("type", ty.name), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_INT("n_expert", ne), RAD_INT("top_k", top_k),
+                                RAD_STR("a_order", "token"), RAD_STR("dtype", "bf16") };
+    RadArgs a{};
+    a.t = t;
+    a.n_t = 5;
+    a.p = p.data();
+    a.n_p = p.size();
+    REQUIRE_OK(km->launch(&a, s));
+    std::vector<uint16_t> y((size_t)T * N);
+    REQUIRE_OK(rad_memcpy_async(y.data(), dy, y.size() * 2, s));
+    REQUIRE_OK(rad_stream_sync(s));
+    double worst = 0;
+    int rows = 0, same = 0;
+    for (int e = 0; e < ne; ++e) {
+        if (off[e + 1] == off[e]) continue;
+        const auto ge = gemm(kg, ty, ex[e], x, tok, s);   /* 160 rows: the dense WMMA kernel too */
+        for (int i = off[e]; i < off[e + 1]; ++i) {
+            const uint16_t* yr = &y[(size_t)i * N];
+            if (i == dropped) {
+                CHECK(std::all_of(yr, yr + N, [](uint16_t v) { return v == 0; }));
+                continue;
+            }
+            const int tk = routed[i] / top_k;
+            worst = std::max(worst, held(ex[e], x, tk, yr, "moe"));
+            same += std::memcmp(yr, &ge[(size_t)tk * N], (size_t)N * 2) == 0;
+            ++rows;
+        }
+    }
+    fprintf(stderr, "    moe %s N=%d K=%d, %d experts, %d sorted rows: worst |y - ref| / l1 = %.3g; %d of %d rows "
+                    "equal the dense GEMM's bit for bit\n", ty.name, N, K, ne, T, worst, same, rows);
+}
+
+}  // namespace
+
+TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    RadStreamGuard s;
+    /* The types a llama.cpp K-quant file's weights take (a Qwen4 Q5_K_M's experts are q5_K, with q8_0
+     * ups and q6_K downs in places). */
+    const Ty types[] = {
+        { "q8_0", 8,  { 0 } },
+        { "q6_K", 14, { 208 } },
+        { "q5_K", 13, { 0, 2 } },
+    };
+    for (const Ty& ty : types) {
+        const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
+        auto* kg = lib.row_or_throw(k256 ? "gemm_nt_ggml_qk256_tiled" : "gemm_nt_ggml_qk32_tiled");
+        auto* km = lib.row_or_throw(k256 ? "moe_gemm_ggml_qk256_tiled" : "moe_gemm_ggml_qk32_tiled");
+        dense(kg, ty, s);
+        grouped(km, kg, ty, s);
+    }
+}
+
+RAD_TEST_MAIN()
