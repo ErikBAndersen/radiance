@@ -42,6 +42,8 @@ Packs a `.gguf`, `.safetensors`, `index.json`, or Hugging Face checkpoint direct
 rad-convert <input> -o <model.rad> [options]
 ```
 
+The checkpoint's own sampling travels with it: a Hugging Face directory's `generation_config.json`, or a GGUF's `general.sampling.*` (temp, top_k, top_p and min_p; any other key is named as not applied), becomes the container's `generation.*` metadata, the default for a request that sends no sampler fields. The server's `--generation-config`, a `<model>.generation.json` beside the container, and `--temp` / `--top-k` / `--top-p` / `--min-p` override it.
+
 **Common flags:**
 - `--recipe FILE` — Quantisation recipe file (see syntax below).
 - `--quant 'PATTERN=QUANTISER:k=v,...'` — Inline rule prepended ahead of `--recipe` (repeatable).

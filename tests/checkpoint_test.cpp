@@ -3089,6 +3089,89 @@ TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
     CHECK_EQ(ck.meta().get("router_scaling_factor") != nullptr, true);
 }
 
+namespace rad {
+struct GenSampling;
+/* core/engine_priv.h: the order the engine takes a request's default sampling in. */
+SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool container,
+                                         const Config& cfg, GenSampling* stated,
+                                         std::string* source);
+}  /* namespace rad */
+
+/* A GGUF's general.sampling.* (llama.cpp's spelling of generation_config.json) becomes the
+ * generation.* metadata a converted checkpoint carries, so a request that sends no sampler fields
+ * is served the model's own sampling; a sidecar and the flags still override it. A key with no
+ * generation.* field is named as not applied. */
+TEST(a_gguf_states_its_sampling_as_a_checkpoint_does) {
+    const std::string dir = fresh_dir();
+    std::vector<GKv> kvs = llama_kvs(-1);
+    kvs.push_back({ "general.sampling.temp", 6, 1.0, {} });
+    kvs.push_back({ "general.sampling.top_k", 5, 20, {} });
+    kvs.push_back({ "general.sampling.top_p", 6, 0.95, {} });
+    kvs.push_back({ "general.sampling.penalty_repeat", 6, 1.05, {} });
+    kvs.push_back({ "general.sampling.mirostat", 5, 0, {} });
+    REQUIRE(write_gguf(dir + "/m.gguf", kvs, {}));
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    Checkpoint ck;
+    int rc = -1;
+    const std::string log = stderr_of([&] { rc = ck.open(dir + "/m.gguf"); });
+    REQUIRE_EQ(rc, RAD_OK);
+    auto gen = [](const Checkpoint& c, const char* k) {
+        const char* v = c.meta().get(std::string("generation.") + k);
+        return v ? std::string(v) : std::string("(none)");
+    };
+    CHECK_EQ(gen(ck, "temperature"), std::string("1"));
+    CHECK_EQ(gen(ck, "top_k"), std::string("20"));
+    CHECK_EQ(gen(ck, "top_p"), std::string("0.95"));
+    CHECK_EQ(gen(ck, "min_p"), std::string("(none)"));
+    CHECK(log.find(dir + "/m.gguf: sampling defaults from its general.sampling.*: temperature 1, "
+                   "top_k 20, top_p 0.95") != std::string::npos);
+    CHECK(log.find("general.sampling.penalty_repeat = 1.05 is not applied") != std::string::npos);
+    CHECK(log.find("general.sampling.mirostat = 0 is not applied") != std::string::npos);
+
+    /* The engine's resolution, unchanged: the GGUF's values, then a sidecar used whole, then a
+     * flag field by field. */
+    Config cfg;
+    cfg.model = dir + "/m.gguf";
+    SamplingParams sp;
+    const std::string line = stderr_of([&] {
+        sp = resolve_sampling_defaults(ck.meta().m, false, cfg, nullptr, nullptr); });
+    CHECK_NEAR(sp.temp, 1.0, 1e-6);
+    CHECK_EQ(sp.top_k, 20);
+    CHECK_NEAR(sp.top_p, 0.95, 1e-6);
+    CHECK_NEAR(sp.min_p, 0.0, 1e-6);
+    CHECK(line.find("temperature 1.00, top_k 20, top_p 0.95, min_p 0.00 (from the checkpoint)") !=
+          std::string::npos);
+    write_file(dir + "/m.generation.json", R"({"top_k": 40})");
+    cfg.sample_temp = 0.6f;
+    stderr_of([&] { sp = resolve_sampling_defaults(ck.meta().m, false, cfg, nullptr, nullptr); });
+    CHECK_NEAR(sp.temp, 0.6, 1e-6);
+    CHECK_EQ(sp.top_k, 40);
+    CHECK_NEAR(sp.top_p, 1.0, 1e-6);
+
+    /* None stated, none carried. llama.cpp's temp <= 0 (greedy) and top_k <= 0 (off) are this
+     * sampler's 0; a value that is not a number is named, not taken. */
+    REQUIRE(write_gguf(dir + "/plain.gguf", llama_kvs(-1), {}));
+    Checkpoint plain;
+    REQUIRE_EQ(plain.open(dir + "/plain.gguf"), RAD_OK);
+    for (const char* k : { "temperature", "top_k", "top_p", "min_p" })
+        CHECK_EQ(gen(plain, k), std::string("(none)"));
+    std::vector<GKv> odd = llama_kvs(-1);
+    odd.push_back({ "general.sampling.temp", 6, -1.0, {} });
+    odd.push_back({ "general.sampling.top_k", 5, -1, {} });
+    odd.push_back({ "general.sampling.min_p", 8, 0, { "0.05" } });
+    REQUIRE(write_gguf(dir + "/odd.gguf", odd, {}));
+    Checkpoint oc;
+    const std::string olog = stderr_of([&] { rc = oc.open(dir + "/odd.gguf"); });
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(gen(oc, "temperature"), std::string("0"));
+    CHECK_EQ(gen(oc, "top_k"), std::string("0"));
+    CHECK_EQ(gen(oc, "min_p"), std::string("(none)"));
+    CHECK(olog.find("general.sampling.min_p = 0.05 is not applied: not a number") !=
+          std::string::npos);
+    log_set_level(was);
+}
+
 /* ================================================================== a diffusers pipeline
  *
  * model_index.json and one folder per component read as one checkpoint: the text encoder's
