@@ -548,6 +548,28 @@ void pack_iq4_nl(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+/* iq4_xs: eight iq4_nl sub-blocks' nibbles; sub-block ib's 6-bit scale ls (the plane holds
+ * ls - 32) back into nibble ib % 2 of scales_l[ib / 2] and bits 2 ib of scales_h. */
+void pack_iq4_xs(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq4_xs* b = (block_iq4_xs*)v;
+    BitsIn s(row[2]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_iq4_xs& x = b[i];
+        uint32_t sh = 0;
+        std::memset(x.scales_l, 0, sizeof x.scales_l);
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            const int64_t k0 = (int64_t)QK_K * i + 32 * ib;
+            for (int j = 0; j < 16; ++j)
+                x.qs[16 * ib + j] = (uint8_t)(nib(row[0], k0 + j) | nib(row[0], k0 + j + 16) << 4);
+            const uint32_t ls = (s.get(6) + 32u) & 63u;
+            x.scales_l[ib / 2] |= (uint8_t)((ls & 15u) << 4 * (ib % 2));
+            sh |= (ls >> 4) << 2 * ib;
+        }
+        x.scales_h = (uint16_t)sh;
+        x.d = get16(row[3], i);
+    }
+}
+
 /* get_scale_min_k4 run backwards: sub-block j's 6-bit scale and min into the 12 scale bytes. */
 inline void k4_put_scale_min(int j, uint32_t d, uint32_t m, uint8_t* q) {
     if (j < 4) {
@@ -688,6 +710,7 @@ const PackEntry kPacks[] = {
     { GGML_TYPE_Q4_K,    pack_q4_K },
     { GGML_TYPE_Q6_K,    pack_q6_K },
     { GGML_TYPE_IQ4_NL,  pack_iq4_nl },
+    { GGML_TYPE_IQ4_XS,  pack_iq4_xs },
     { GGML_TYPE_Q4_0,    pack_q4_0 },
     { GGML_TYPE_IQ2_XXS, pack_iq2_xxs },
     { GGML_TYPE_IQ3_XXS, pack_iq3_xxs },
