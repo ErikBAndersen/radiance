@@ -2789,6 +2789,8 @@ TEST(op_vocabulary) {
         "softmax",
         "quant_act_i8", "quant_act_i8g", "quant_act_fp8", "quant_cols_fp8", "had_quant_act_i8",
         "had_quant_act_i8g",
+        /* prism-ml's Walsh-Hadamard basis on an activation (a GGUF linear stored rotated). */
+        "had_rotate",
         "gram_accum",
         /* The fused fp8 forms. A host run needs every op covered, so these keep a host-backend run
          * from failing with "site 'host' is unavailable for this band". */
@@ -5643,6 +5645,137 @@ TEST(op_gated_had_quant_i8_situ) {
     const double v = 4.0 * std::tanh(1.0 / 4.0) * sig * 25.0 * std::tanh(2.0 / 25.0);
     CHECK_EQ(q.iat(0), 127LL);
     CHECK_NEAR(s.at(0), v / 127.0, 1e-6);
+}
+
+/* had_rotate is prism-ml's Walsh-Hadamard basis on an activation (abi/rad_encoding.h "hadN"; the
+ * Ternary Bonsai GGUFs): forward y = x . D . H / sqrt(b), inverse y = x . H / sqrt(b) . D, held to
+ * the explicit matrices in f64 -- D = diag(signs), H[r][c] = (-1)^popcount(r & c), as llama.cpp's
+ * load_tensors_hadamard builds it -- at both blocks the files use (512 v2, 1024 v1), three groups a
+ * row, the input pitched. The f32 butterflies and the one bf16 rounding keep each output within a
+ * bf16 step of the f64 value. Forward then inverse returns the input to within the two roundings;
+ * in place gives the out-of-place bits; without signs D is the identity; and a folded weight
+ * W_f = W . D . H against the rotated input gives W x, the identity a rotated linear rests on. */
+TEST(had_rotate_is_the_explicit_signed_hadamard_in_both_directions) {
+    for (const int64_t blk : { (int64_t)512, (int64_t)1024 }) {
+        const int64_t G = 3, n = G * blk, M = 4, P = n + 64;
+        uint32_t seed = 0x4ad00000u + (uint32_t)blk;
+        auto unit = [&] { return (double)(int32_t)(lcg32(seed) >> 8) / (double)(1 << 23); };
+        T x(RAD_BF16, {M, P});
+        x.t.shape[1] = n;                                      /* rows P apart */
+        for (int64_t r = 0; r < M; ++r)
+            for (int64_t c = 0; c < n; ++c)
+                x.set(r * P + c, (float)(2.0 * unit() + (c % 97 == 0 ? 8.0 : 0.0)));
+        T sg(RAD_I8, {1, n});
+        std::vector<double> sd((size_t)n);
+        for (int64_t c = 0; c < n; ++c) {
+            sd[(size_t)c] = (lcg32(seed) >> 31) ? -1.0 : 1.0;
+            sg.set(c, (float)sd[(size_t)c]);
+        }
+        std::vector<double> H((size_t)(blk * blk));
+        for (int64_t r = 0; r < blk; ++r)
+            for (int64_t c = 0; c < blk; ++c)
+                H[(size_t)(r * blk + c)] =
+                    (__builtin_popcountll((unsigned long long)(r & c)) & 1 ? -1.0 : 1.0) /
+                    std::sqrt((double)blk);
+        auto xin = [&](int64_t r, int64_t c) { return (double)x.at(r * P + c); };
+        /* row r of x . D . H (inv false) or x . H . D (inv true), signs or none */
+        auto ref = [&](int64_t r, bool inv, bool signs, std::vector<double>* out) {
+            out->assign((size_t)n, 0.0);
+            for (int64_t g = 0; g < n; g += blk)
+                for (int64_t c = 0; c < blk; ++c) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < blk; ++k)
+                        acc += xin(r, g + k) * (signs && !inv ? sd[(size_t)(g + k)] : 1.0) *
+                               H[(size_t)(k * blk + c)];
+                    (*out)[(size_t)(g + c)] = acc * (signs && inv ? sd[(size_t)(g + c)] : 1.0);
+                }
+        };
+        for (const int inv : { 0, 1 })
+            for (const bool signs : { true, false }) {
+                T y(RAD_BF16, {M, n});
+                A a;
+                a.t(x);
+                if (signs) a.t(sg); else a.tnull();
+                a.t(y).i("M", M).i("n", n).i("block", blk).i("inverse", inv).s("dtype", "bf16");
+                REQUIRE_EQ(run("had_rotate", a), RAD_OK);
+                int bad = 0;
+                std::vector<double> want;
+                for (int64_t r = 0; r < M; ++r) {
+                    ref(r, inv != 0, signs, &want);
+                    for (int64_t c = 0; c < n; ++c) {
+                        const double w = want[(size_t)c], got = y.at(r * n + c);
+                        bad += !(std::fabs(got - w) <= std::fabs(w) / 128.0 + 1e-4);
+                    }
+                }
+                if (bad) std::fprintf(stderr, "    block %lld inverse %d signs %d: %d off\n",
+                                      (long long)blk, inv, (int)signs, bad);
+                CHECK_EQ(bad, 0);
+            }
+
+        /* forward, then inverse into the same buffer in place: x again */
+        T y(RAD_BF16, {M, n});
+        REQUIRE_EQ(run("had_rotate", A().t(x).t(sg).t(y).i("M", M).i("n", n).i("block", blk)
+                                         .s("dtype", "bf16")), RAD_OK);
+        T z(RAD_BF16, {M, n});
+        std::memcpy(z.t.data, y.t.data, (size_t)(M * n * 2));
+        REQUIRE_EQ(run("had_rotate", A().t(z).t(sg).t(z).i("M", M).i("n", n).i("block", blk)
+                                         .i("inverse", 1).s("dtype", "bf16")), RAD_OK);
+        double worst = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            double ss = 0.0;
+            for (int64_t c = 0; c < n; ++c) ss += xin(r, c) * xin(r, c);
+            const double rms = std::sqrt(ss / (double)n);
+            for (int64_t c = 0; c < n; ++c)
+                worst = std::max(worst, std::fabs((double)z.at(r * n + c) - xin(r, c)) / rms);
+        }
+        CHECK(worst < 0.02);
+        /* the same inverse out of place: the in-place bits */
+        T z2(RAD_BF16, {M, n});
+        REQUIRE_EQ(run("had_rotate", A().t(y).t(sg).t(z2).i("M", M).i("n", n).i("block", blk)
+                                         .i("inverse", 1).s("dtype", "bf16")), RAD_OK);
+        CHECK_EQ(std::memcmp(z.t.data, z2.t.data, (size_t)(M * n * 2)), 0);
+
+        /* W_f = W . D . H (f64) against the rotated input y gives W x */
+        const int64_t N = 3;
+        std::vector<double> W((size_t)(N * n)), Wf((size_t)(N * n), 0.0);
+        for (double& v : W) v = unit();
+        for (int64_t o = 0; o < N; ++o)
+            for (int64_t g = 0; g < n; g += blk)
+                for (int64_t c = 0; c < blk; ++c) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < blk; ++k)
+                        acc += W[(size_t)(o * n + g + k)] * sd[(size_t)(g + k)] *
+                               H[(size_t)(k * blk + c)];
+                    Wf[(size_t)(o * n + g + c)] = acc;
+                }
+        for (int64_t r = 0; r < M; ++r)
+            for (int64_t o = 0; o < N; ++o) {
+                double plain = 0.0, folded = 0.0, mag = 0.0;
+                for (int64_t c = 0; c < n; ++c) {
+                    plain += W[(size_t)(o * n + c)] * xin(r, c);
+                    folded += Wf[(size_t)(o * n + c)] * (double)y.at(r * n + c);
+                    mag += std::fabs(W[(size_t)(o * n + c)] * xin(r, c));
+                }
+                CHECK(std::fabs(plain - folded) <= mag / 256.0);
+            }
+    }
+
+    /* the shapes and parameters it refuses */
+    T x(RAD_BF16, {2, 1024}), y(RAD_BF16, {2, 1024}), s1(RAD_I8, {1, 512});
+    T tall(RAD_BF16, {3, 1024});
+    auto go = [&](T& out, T* sg, int64_t n, int64_t blk, int64_t inv) {
+        A a;
+        a.t(x);
+        if (sg) a.t(*sg); else a.tnull();
+        a.t(out).i("M", 2).i("n", n).i("block", blk).i("inverse", inv).s("dtype", "bf16");
+        return run("had_rotate", a);
+    };
+    CHECK_EQ(go(y, nullptr, 1024, 512, 0), RAD_OK);
+    CHECK_EQ(go(y, nullptr, 1024, 384, 0), RAD_E_SHAPE);    /* not a power of two */
+    CHECK_EQ(go(y, nullptr, 1024, 2048, 0), RAD_E_SHAPE);   /* wider than the row */
+    CHECK_EQ(go(y, nullptr, 1024, 512, 2), RAD_E_INVAL);
+    CHECK_EQ(go(y, &s1, 1024, 512, 0), RAD_E_SHAPE);        /* a sign a column */
+    CHECK_EQ(go(tall, nullptr, 1024, 512, 0), RAD_E_SHAPE); /* more rows out than in */
 }
 
 TEST(op_dequant) {
@@ -14167,6 +14300,8 @@ std::vector<Geo> geometries() {
         G("quant_cols_fp8", "M", 3, a.i("M", R).i("n", 32).s("dtype", "f32")),
         G("had_quant_act_i8g", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("had_quant_act_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
+        G("had_rotate", "M", 3, a.i("M", R).i("n", 32).i("block", 16).i("inverse", 1)
+                                .s("dtype", "f32")),
         G("rmsnorm_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).d("eps", 1e-6).i("group", 16)
                                           .s("dtype", "f32")),
         G("gated_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),

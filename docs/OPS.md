@@ -134,6 +134,7 @@ Activation quantisers, FWHT/block rotations, and KV/state packing (see `docs/IQR
 | `gelu_mul_quant_i8` | `M` `n` `dtype` | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `gelu_mul_quant_i8g` | `M` `n` `dtype` | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `dequant_w4` | `N` `K` `group` `dtype` `twos` | `wq`w, `ws`w → `y` |
+| `had_rotate` | `M`(range) `n` `block` `inverse`/opt `dtype` | `x`, `signs`w? → `y` (each row's `block`-wide groups by the orthonormal Walsh-Hadamard transform, the signs before it, or with `inverse` 1 after it: the input of a linear stored in a Hadamard basis, encoding transform `hadN`, and a row looked up from a table stored so; `y` may be `x`) |
 
 ## GEMM
 
