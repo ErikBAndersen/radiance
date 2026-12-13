@@ -2639,6 +2639,23 @@ GTensor k_blocks(const char* name, uint32_t type, int64_t rows, int64_t cols, ui
     return t;
 }
 
+/* `rows` x `cols` blocks of Q2_0 (type 42, 64 values in 18 bytes) or Q1_0 (41, 128 in 18), every
+ * code bit random -- Q2_0's code 3 (+2) included -- under a finite f16 d. */
+GTensor bonsai_blocks(const char* name, uint32_t type, int64_t rows, int64_t cols, uint32_t seed) {
+    GTensor t{ name, type, { (uint64_t)cols, (uint64_t)rows }, {} };
+    uint32_t x = seed;
+    for (int64_t b = 0; b < rows * cols / (type == 42 ? 64 : 128); ++b) {
+        const uint16_t h = h16(0.03125f * (float)(1 + (b + seed) % 9));
+        t.bytes.push_back((uint8_t)h);
+        t.bytes.push_back((uint8_t)(h >> 8));
+        for (int i = 0; i < 16; ++i) {
+            x = x * 1664525u + 1013904223u;
+            t.bytes.push_back((uint8_t)(x >> 24));
+        }
+    }
+    return t;
+}
+
 /* Every plane of `w` through ckpt_plane_rows, and the weight those planes decode to. */
 void read_planes(const CkptWeight& w, std::vector<std::vector<uint8_t>>* planes,
                  std::vector<float>* values) {
@@ -2688,7 +2705,9 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     const GTensor q41{ "t.q4_1", 3, { 32, 1 }, std::vector<uint8_t>(20, 0) };
     const GTensor nl = legacy_blocks("t.iq4_nl", 20, &w4nl);
     const GTensor x4 = k_blocks("t.iq4_xs", 23, 3, 512, 7);
-    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q40, q41, nl, x4 });
+    const GTensor b2 = bonsai_blocks("t.q2_0", 42, 3, 256, 8);
+    const GTensor b1 = bonsai_blocks("t.q1_0", 41, 2, 384, 9);
+    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q40, q41, nl, x4, b2, b1 });
     Checkpoint ck;
     REQUIRE_EQ(ck.open(path), RAD_OK);
     Program prog;
@@ -2703,6 +2722,8 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     prog.name_map.push_back(map("t.q5_1", RAD_MAP_COPY, { "t.q5_1" }));
     prog.name_map.push_back(map("t.iq4_nl", RAD_MAP_COPY, { "t.iq4_nl" }));
     prog.name_map.push_back(map("t.iq4_xs", RAD_MAP_COPY, { "t.iq4_xs" }));
+    prog.name_map.push_back(map("t.q2_0", RAD_MAP_COPY, { "t.q2_0" }));
+    prog.name_map.push_back(map("t.q1_0", RAD_MAP_COPY, { "t.q1_0" }));
     std::string why;
 
     /* Q8_0: the codes plane is each block's quants and the scale plane its d, byte for byte. */
@@ -2833,6 +2854,46 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
             pack(row, nb, back.data() + r * nb * 136);
         }
         CHECK(back == x4.bytes);
+    }
+
+    /* Q2_0 and Q1_0 (Prism's Ternary Bonsai and Bonsai linears): the codes as they are in two bits
+     * (one), the levels {-1, 0, 1, 2} ({-1, +1}) and d. The planes decode to llama.cpp's
+     * dequantize_row_q2_0 (q1_0) and, packed back a row at a time as the loader relayouts them for
+     * gemm_nt_ggml, are the file's own blocks, bit for bit -- code 3 (+2) included, which Prism's
+     * files never write. */
+    for (const GTensor* bt : { &b2, &b1 }) {
+        const bool two = bt->type == 42;
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, bt->name.c_str(), false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        CHECK(has(w.why, two ? "q2_0" : "q1_0"));
+        CHECK_EQ(w.rows, (int64_t)bt->ne[1]);
+        CHECK_EQ(w.cols, (int64_t)bt->ne[0]);
+        REQUIRE(rad_enc_valid(&w.enc));
+        REQUIRE_EQ(w.enc.n_planes, 3);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)(two ? RAD_U2 : RAD_U1));
+        CHECK_EQ(w.enc.plane[1].kind, (uint32_t)RAD_PLANE_TABLE);
+        CHECK_EQ(w.enc.plane[2].block[1], (int64_t)(two ? 64 : 128));
+        check_planes_decode_by_definition(w);
+        std::vector<std::vector<uint8_t>> planes;
+        std::vector<float> f, want((size_t)(w.rows * w.cols));
+        read_planes(w, &planes, &f);
+        lq::ggml::dequant_of(bt->type)(bt->bytes.data(), want.data(), w.rows * w.cols);
+        int differ = 0;
+        for (size_t i = 0; i < want.size(); ++i) differ += f[i] != want[i];
+        CHECK_EQ(differ, 0);
+        static const int8_t l2[4] = { -1, 0, 1, 2 }, l1[2] = { -1, 1 };
+        REQUIRE_EQ(planes[1].size(), (size_t)(two ? 4 : 2));
+        CHECK_EQ(std::memcmp(planes[1].data(), two ? l2 : l1, two ? 4 : 2), 0);
+        const lq::ggml::PackFn pack = lq::ggml::pack_of(bt->type);
+        REQUIRE(pack != nullptr);
+        const int64_t qk = two ? 64 : 128, nb = w.cols / qk, cb = w.cols / (two ? 4 : 8);
+        std::vector<uint8_t> back(bt->bytes.size(), 0xA5);
+        for (int64_t r = 0; r < w.rows; ++r) {
+            const uint8_t* row[3] = { planes[0].data() + r * cb, nullptr, planes[2].data() + r * nb * 2 };
+            pack(row, nb, back.data() + r * nb * 18);
+        }
+        CHECK(back == bt->bytes);
     }
 
     /* Q4_K, gate and up joined along rows: the planes decode to the block definition, and a
