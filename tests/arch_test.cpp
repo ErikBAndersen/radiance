@@ -2775,7 +2775,7 @@ TEST(a_qwen4exp_gguf_serves_iq4_xs_experts_as_stored) {
     RadModelMeta meta{};
     meta.arch_id     = "qwen4exp";
     meta.name        = "test-qwen4-35b-a3b-gguf-quasar-q4km";
-    meta.quant       = "gguf_ftype_15";
+    meta.quant       = "gguf_ftype_7";   /* QUASAR-QAT's files say Q8_0 */
     meta.n_layers    = 4;
     meta.n_embd      = 2048;
     meta.n_head      = 16;
