@@ -113,6 +113,14 @@ its q4_0 `nextn.eh_proj`) are widened to bf16, at a mean relative error of about
 A Q4_K_M file (q4_K experts, with q6_K ups and some q6_K downs, around a q8_0 trunk) repacks the
 same way, into 42.2 GiB of weights against Q5_K_M's 46.5 GiB.
 
+llama.cpp stores the delta net's value heads in a tiled order, which the reader regroups into the
+order the kernels read by moving whole rows and blocks. Where a layer's `ssm_out` is q4_K, q5_K
+or q6_K (lmstudio's and mradermacher's Q4_K_M to Q6_K files, for example; Unsloth's keep it q8_0)
+its columns cannot be moved that way, since each 256-value block spans two 128-wide heads. The
+reader keeps such a tensor as stored under the name `ssm_tiled_out`, and the delta net puts the
+gated norm's output into the file's order (`unit_transpose`, one small copy per layer and step)
+before the projection. The weight stays bit for bit, and no recipe rule is needed for it.
+
 The file's MTP block (layer 40, q4_0 in these files) is the container's draft head, served from its
 blocks as the trunk is. On one R9700 with fine-tune B, bf16 KV and one sequence, decode goes from
 96–98 tok/s without speculation to 128–130 with `num-speculative-tokens: 2` (67% of drafted tokens
