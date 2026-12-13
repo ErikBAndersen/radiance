@@ -29,6 +29,7 @@
 #include "../text/gguf.h"
 
 #include <deque>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -139,6 +140,23 @@ int meta_merge_config_json(const std::string& dir, const std::string& prefix, Me
 int meta_from_gguf(GgufFile& g, MetaOwn* out);
 
 /* ================================================================== the checkpoint */
+/* prism-ml's Walsh-Hadamard basis, as a GGUF's prism.hadamard.* metadata states it (the Ternary
+ * Bonsai releases; llama.cpp's load_hparams_hadamard, src/llama-model.cpp): which tensors are
+ * stored W . D . H, the rotation's block, and the +-1 signs D for each input width. Read and checked
+ * once (Checkpoint::hadamard); the importer gives each such tensor the "hadN" transform and its
+ * sign table (abi/rad_encoding.h). */
+struct HadamardMeta {
+    int64_t version = 0;                 /* 1 (an output head of its own) or 2 (tied_output) */
+    int64_t block = 0;                   /* the rotation's width, a power of two */
+    bool    tied_output = false;         /* v2: token_embd is the head as well */
+    bool    gdn_v_grouped = false;       /* ssm_out's input columns in grouped head order */
+    bool    explicit_signs = false;      /* sign_mode explicit; identity has no table */
+    /* Every tensor stored rotated -> whether it is a lookup table (inverse_weight_names). */
+    std::unordered_map<std::string, bool> tensors;
+    /* Input width -> its signs (explicit mode). */
+    std::map<int64_t, std::vector<int8_t>> signs;
+};
+
 class Checkpoint {
 public:
     Checkpoint() = default;
@@ -204,6 +222,13 @@ public:
     const std::string& tok_dir() const { return tok_dir_.empty() ? dir_ : tok_dir_; }
     MetaOwn&           meta() { return meta_; }
     const MetaOwn&     meta() const { return meta_; }
+    /* A GGUF's prism.hadamard metadata, read and checked on first use as llama.cpp checks it
+     * (version against tied_output, the transform, axis and sign mode, each sign width a multiple
+     * of the block and every sign +-1, each named tensor present and its width a multiple of the
+     * block with a sign vector of that width). RAD_OK with `*out` null for a checkpoint that has
+     * none; the refusal, with `why`, for metadata that does not check (every later call gives the
+     * same answer). */
+    int hadamard(const HadamardMeta** out, std::string* why);
 
     /* Sub-tensor `index` along dim 0 of a stacked (rank >= 2) tensor, as a view owned here and
      * valid for the checkpoint's life. Null, with the reason logged, if there is no such slice. */
@@ -369,6 +394,11 @@ private:
     /* The per-tensor form's refusal, when the file's groups name a form this reader does not take
      * for an expert stack (its message goes to import_why_). */
     bool detect_per_tensor();
+    /* hadamard()'s answer, read once: 1 not yet read, else its status and reason. */
+    int read_hadamard();
+    int         had_rc_ = 1;
+    std::string had_why_;
+    std::unique_ptr<HadamardMeta> had_;
 };
 
 /* ================================================================== logical weights */
@@ -421,6 +451,11 @@ struct CkptWeight {
     /* GGUF Q8_0, Q4_K or Q6_K blocks (also `imported`): ckpt_plane_rows splits each row's blocks
      * into the planes of `enc` (lq_ggml_planes.h), and ckpt_rows_f32 dequantises them. */
     bool        ggml_blocks = false;
+    /* GGUF blocks stored in prism-ml's Walsh-Hadamard basis (also `ggml_blocks`): `enc` carries
+     * the "hadN" transform and, in explicit sign mode, the TABLE "t.signs" these are the row of
+     * (ckpt_plane_rows). Null for every other weight. ckpt_rows_f32 refuses such a weight. */
+    const std::vector<int8_t>* had_signs = nullptr;
+    bool        had = false;
     /* A weight-normalised tensor (RAD_MAP_WNORM): `pieces` is its direction v alone, and every
      * element of v with first index i reads times wnorm_scale[i] = g_i / ||v_i||. Not trivial
      * (the values change), so a recipe rule stores it. */
