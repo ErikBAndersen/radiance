@@ -11869,6 +11869,233 @@ TEST(qwen35_fp8_int4_steps_lint_clean_with_its_mtp_head) {
     lint_qwen35_fp8_family(qwen35_fp8_int4_declare, qwen35_fp8::step, mk.meta(), 3, false, 0);
 }
 
+namespace {
+
+/* Ternary-Bonsai-2-2B as the reader publishes its GGUF (arch qwen35, gguf_source, file type 41),
+ * cut to its first four blocks: three delta nets and layer 3's attention. 16 key and 16 value
+ * heads of 128 (R = 1), 8 / 2 attention heads of 256, n_ff 6144, no output.weight. */
+MetaKV q35gguf_2b_meta() {
+    RadModelMeta m{};
+    m.arch_id     = "qwen35";
+    m.name        = "test-ternary-bonsai-2-2b";
+    m.quant       = "gguf_ftype_41";
+    m.n_layers    = 4;
+    m.n_embd      = 2048;
+    m.n_head      = 8;
+    m.n_head_kv   = 2;
+    m.head_dim    = 256;
+    m.n_ff        = 6144;
+    m.n_vocab     = 248320;
+    m.n_ctx_train = 262144;
+    m.rms_eps     = 1e-6f;
+    m.rope_theta  = 1e7f;
+    m.rope_scale  = 1.0f;
+    MetaKV k(m);
+    k.set("gguf_source", "1")
+     .set("qwen35.full_attention_interval", "4")
+     .set("qwen35.rope.dimension_count", "64")
+     .set("qwen35.ssm.state_size", "128")
+     .set("qwen35.ssm.group_count", "16")
+     .set("qwen35.ssm.time_step_rank", "16")
+     .set("qwen35.ssm.inner_size", "2048")
+     .set("qwen35.ssm.conv_kernel", "4")
+     .set("qwen35.ssm.value_head_dim", "128")
+     .set("rope_parameters.mrope_section", "11 11 10")
+     .set("rope_parameters.mrope_interleaved", "1");
+    return k;
+}
+
+/* Every linear's, and the token table's, declared name as a GGUF block type's planes. */
+std::vector<std::pair<std::string, RadEncoding>> q35gguf_encs(lq::ggml::ggml_type t) {
+    const RadEncoding e = lq::ggml::encoding_of(t);
+    std::vector<std::pair<std::string, RadEncoding>> v;
+    for (const char* k : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                           "ffn_gate_up.weight", "ffn_down.weight", "token_embd.weight",
+                           "output.weight" })
+        v.emplace_back(k, e);
+    return v;
+}
+
+}  /* namespace */
+
+/* A qwen35 GGUF in Ternary-Bonsai-2-2B's layout, served from its blocks as stored by qwen35_fp8:
+ *   - llama.cpp's names: the delta net's in projection is attn_qkv's rows then attn_gate's, its
+ *     a|b ssm_alpha then ssm_beta, A_log the reader's ssm_a_log; the attention's q|gate is attn_q;
+ *     the norms attn_norm and post_attention_norm, every one read with no `1 +` (wadd 0), since
+ *     llama.cpp's converter has added it;
+ *   - the head is the token table (no output.weight), both read as blocks by embed_lookup_ggml
+ *     and logits_gemm_ggml, with no plain lookup or head beside them, and every linear is a
+ *     gemm_nt_ggml;
+ *   - decode, prefill and mixed steps lint clean at one and two ranks.
+ * Q8_0 stands in for the file's Q2_0, whose planes come with libquant's q2_0. */
+TEST(a_qwen35_gguf_in_the_bonsai_2b_layout_serves_its_blocks_as_stored) {
+    MetaKV mk = q35gguf_2b_meta();
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            b.encs = q35gguf_encs(lq::ggml::GGML_TYPE_Q8_0);
+            RadBuildCtx ctx = build_ctx(rank, world);
+            REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+            if (rank == 0 && world == 1) {
+                CHECK_EQ(count_op(b, "embed_lookup"), 0);
+                CHECK_EQ(count_op(b, "logits_gemm"), 0);
+                REQUIRE_EQ(count_op(b, "embed_lookup_ggml"), 1);
+                REQUIRE_EQ(count_op(b, "logits_gemm_ggml"), 1);
+                CHECK_EQ(pstr(find_op(b, "embed_lookup_ggml"), "type"), std::string("q8_0"));
+                CHECK_EQ(pstr(find_op(b, "logits_gemm_ggml"), "type"), std::string("q8_0"));
+                for (const char* n : { "token_embd.weight", "output.weight" }) {
+                    const RecWeight* w = find_w(b, n);
+                    REQUIRE(w != nullptr);
+                    CHECK_EQ(w->d.dtype, (uint32_t)RAD_I8);
+                }
+                /* Three delta nets (qkv|z, out), one attention (q|gate, k, v, o), four
+                 * feed-forwards (gate|up, down); every one a q8_0 gemm_nt_ggml. */
+                int gg = 0;
+                for (const RecOp& o : b.ops)
+                    if (o.op == "gemm_nt_ggml") {
+                        ++gg;
+                        CHECK_EQ(pstr(&o, "type"), std::string("q8_0"));
+                    }
+                CHECK_EQ(gg, 3 * 2 + 4 + 4 * 2);
+                CHECK_EQ(count_op(b, "gemm_nt_q"), 0);
+                int wadd = 0;
+                for (const RecOp& o : b.ops)
+                    for (const RecParam& p : o.p)
+                        if (p.key == "wadd" || p.key == "wadd_qk") {
+                            ++wadd;
+                            CHECK_EQ(p.dval, 0.0);
+                        }
+                CHECK(wadd > 0);
+
+                auto srcs = [&](const char* declared) {
+                    const RecMap* m = find_map(b, declared);
+                    return m ? join(m->src) : std::string("(none)");
+                };
+                CHECK_EQ(srcs("token_embd.weight"), std::string("token_embd.weight"));
+                CHECK_EQ(srcs("output.weight"), std::string("output.weight token_embd.weight"));
+                CHECK_EQ(srcs("output_norm.weight"), std::string("output_norm.weight"));
+                CHECK_EQ(srcs("blk.0.ssm_inz.weight"),
+                         std::string("blk.0.attn_qkv.weight blk.0.attn_gate.weight"));
+                CHECK_EQ(srcs("blk.0.ssm_ab.weight"),
+                         std::string("blk.0.ssm_alpha.weight blk.0.ssm_beta.weight"));
+                CHECK_EQ(srcs("blk.0.ssm_a_log"), std::string("blk.0.ssm_a_log"));
+                CHECK_EQ(srcs("blk.0.ssm_conv1d.weight"), std::string("blk.0.ssm_conv1d.weight"));
+                CHECK_EQ(srcs("blk.0.ssm_out.weight"), std::string("blk.0.ssm_out.weight"));
+                CHECK_EQ(srcs("blk.0.attn_norm.weight"), std::string("blk.0.attn_norm.weight"));
+                CHECK_EQ(srcs("blk.3.attn_qg.weight"), std::string("blk.3.attn_q.weight"));
+                CHECK_EQ(srcs("blk.3.attn_output.weight"), std::string("blk.3.attn_output.weight"));
+                CHECK_EQ(srcs("blk.3.ffn_gate_up.weight"),
+                         std::string("blk.3.ffn_gate.weight blk.3.ffn_up.weight"));
+                bool post = false;
+                for (const RecMap& m : b.maps)
+                    post = post || join(m.src) == "blk.2.post_attention_norm.weight";
+                CHECK(post);
+                for (const RecMap& m : b.maps)
+                    CHECK(join(m.src).find("model.language_model") == std::string::npos);
+            }
+            const auto dec = kit(b, { 1, 1, 1, 1 }, {});
+            const auto pre = kit(b, {}, { 32, 32 });
+            const auto mix = kit(b, { 1, 1 }, { 6 });
+            for (const Kit* k : { dec.get(), pre.get(), mix.get() }) {
+                const auto v = run_passes(b, qwen35_fp8::step, { k }, rank, world);
+                CHECK_PASSES(b, v);
+            }
+        }
+}
+
+/* Bonsai's linears are folded into a Walsh-Hadamard basis (prism.hadamard) and its two vocabulary
+ * edges are not linears LinearQ rotates: the token table's rows are stored rotated and the head is
+ * that table, rotated. The reader names both edges' blocks; until the rotation op is in the tree
+ * the plugin refuses such a file by name, edge by edge, rather than serve it unrotated. */
+TEST(a_qwen35_gguf_with_a_hadamard_folded_vocabulary_is_refused_until_it_can_be_rotated) {
+    for (const char* key : { "hadamard_embd_block", "hadamard_head_block" }) {
+        MetaKV mk = q35gguf_2b_meta();
+        mk.set(key, "512");
+        RadBuilder b;
+        b.encs = q35gguf_encs(lq::ggml::GGML_TYPE_Q8_0);
+        RadBuildCtx ctx = build_ctx();
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = qwen35_fp8::declare(&b, mk.meta(), &ctx); });
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+        CHECK(err.find("Walsh-Hadamard") != std::string::npos);
+    }
+}
+
+/* A stock Qwen3.5-27B GGUF's layout (and Bonsai 2.5 27B's trunk): 16 key and 48 value heads (R =
+ * 3), an untied head, an MTP block after the trunk, and llama.cpp's other spellings:
+ *   - layer 0 in a newer file's fused attn_qkv_gate and ssm_beta_alpha, read whole and as alpha's
+ *     rows then beta's;
+ *   - layer 1's ssm_out a q4_K the reader kept in llama.cpp's tiled order (ssm_tiled_out), read
+ *     behind a unit_transpose of the gated norm's output;
+ *   - the head q6_K beside a q8_0 token table;
+ *   - no MTP head from the GGUF: the probe offers no draft depth and a speculating deployment
+ *     declares none.
+ * A decode step lints clean. */
+TEST(a_qwen35_gguf_in_the_27b_layout_reads_llama_cpps_fused_and_tiled_spellings) {
+    MetaKV mk(qwen35_meta());
+    mk.m.quant = "gguf_ftype_15";
+    mk.set("gguf_source", "1")
+      .set("qwen35.nextn_predict_layers", "1")
+      .set("qwen35.ssm.value_head_dim", "128")
+      .set("rope_parameters.mrope_section", "11 11 10")
+      .set("rope_parameters.mrope_interleaved", "1");
+    RadArchProbe pb{};
+    CHECK_OK(qwen35_fp8::probe(mk.meta(), &pb));
+    CHECK_EQ(pb.draft_depth, 0);
+
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    const RadEncoding q4k = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q4_K);
+    const RadEncoding q6k = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q6_K);
+    RadBuilder b;
+    /* First key a name contains wins: layer 0's fused spellings and layer 1's tiled out (each
+     * also as the reader's probe of it) before the generic names. */
+    b.encs = { { "blk.0.attn_qkv_gate", q8 }, { "blk.0.ssm_beta_alpha", rad_enc_plain(RAD_F32) },
+               { "blk.1.ssm_tiled_out", q4k }, { "output.weight", q6k } };
+    for (auto& e : q35gguf_encs(lq::ggml::GGML_TYPE_Q8_0))
+        if (e.first != "output.weight") b.encs.push_back(e);
+    b.encs.insert(b.encs.begin() + 3, { "attn_output.weight", q8 });
+    RadBuildCtx ctx = spec_ctx(0, 1, 3);
+    REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+
+    {
+        const RecMap* m = find_map(b, "blk.0.ssm_inz.weight");
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->mode, (int)RAD_MAP_COPY);
+        CHECK(m->src == std::vector<std::string>{ "blk.0.attn_qkv_gate.weight" });
+        const RecMap* ab = find_map(b, "blk.0.ssm_ab.weight");
+        REQUIRE(ab != nullptr);
+        CHECK_EQ(ab->mode, (int)RAD_MAP_ROWS);
+        CHECK(ab->src_index == std::vector<int>({ 48, 0 }));
+        CHECK(ab->src_rows == std::vector<int64_t>({ 48, 48 }));
+        const RecMap* in1 = find_map(b, "blk.1.ssm_inz.weight");
+        REQUIRE(in1 != nullptr);
+        CHECK_EQ(join(in1->src), std::string("blk.1.attn_qkv.weight blk.1.attn_gate.weight"));
+    }
+    REQUIRE_EQ(count_op(b, "unit_transpose"), 1);
+    const RecOp* ut = find_op(b, "unit_transpose");
+    CHECK_EQ(pint(ut, "n"), 128ll);
+    CHECK_EQ(pint(ut, "outer"), 16ll);
+    CHECK_EQ(pint(ut, "inner"), 3ll);
+    const RecWeight* tw = find_w(b, "blk.1.ssm_tiled_out.weight");
+    REQUIRE(tw != nullptr);
+    CHECK(find_w(b, "blk.1.ssm_out.weight") == nullptr);
+    CHECK(find_w(b, "blk.0.ssm_out.weight") != nullptr);
+    CHECK_EQ(pstr(find_op(b, "logits_gemm_ggml"), "type"), std::string("q6_K"));
+    CHECK_EQ(pstr(find_op(b, "embed_lookup_ggml"), "type"), std::string("q8_0"));
+    {
+        const RecMap* hm = find_map(b, "output.weight");
+        REQUIRE(hm != nullptr);
+        CHECK_EQ(hm->src.front(), std::string("output.weight"));
+    }
+    CHECK(find_b(b, "mtp_h") == nullptr);
+    CHECK(b.drafter_name.empty());
+
+    auto k = kit(b, { 1 }, {});
+    auto v = run_passes(b, qwen35_fp8::step, { k.get() });
+    CHECK_PASSES(b, v);
+}
+
 /* The head is a serial drafter at the deployment's depth, declared after the trunk's lm_head:
  * the planner reads declaration order as liveness, and the head's passes run after the trunk. */
 TEST(qwen35_fp8_declares_its_mtp_head_after_the_trunk) {
