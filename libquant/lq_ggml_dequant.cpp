@@ -110,6 +110,32 @@ void dq_q8_0(const void* v, float* y, int64_t k) {
     }
 }
 
+/* llama.cpp 1f48d0c2d's dequantize_row_q1_0 and dequantize_row_q2_0. */
+void dq_q1_0(const void* v, float* y, int64_t k) {
+    const block_q1_0* x = (const block_q1_0*)v;
+    const int64_t nb = k / QK1_0;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = f16_to_f32(x[i].d);
+        const float neg_d = -d;
+        for (int j = 0; j < QK1_0; ++j) {
+            const uint8_t bit = (x[i].qs[j / 8] >> (j % 8)) & 1;
+            y[i * QK1_0 + j] = bit ? d : neg_d;
+        }
+    }
+}
+
+void dq_q2_0(const void* v, float* y, int64_t k) {
+    const block_q2_0* x = (const block_q2_0*)v;
+    const int64_t nb = k / QK2_0;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = f16_to_f32(x[i].d);
+        for (int j = 0; j < QK2_0; ++j) {
+            const uint8_t q = (x[i].qs[j / 4] >> ((j % 4) * 2)) & 0x03;
+            y[i * QK2_0 + j] = ((int)q - 1) * d;   /* 00 = -1, 01 = 0, 10 = +1, 11 = +2 */
+        }
+    }
+}
+
 void dq_q4_K(const void* v, float* y, int64_t k) {
     const block_q4_K* x = (const block_q4_K*)v;
     const int64_t nb = k / QK_K;
@@ -302,6 +328,8 @@ const Entry kDequant[] = {
     { GGML_TYPE_IQ2_XXS, dq_iq2_xxs },
     { GGML_TYPE_IQ3_XXS, dq_iq3_xxs },
     { GGML_TYPE_IQ1_S,   dq_iq1_s },
+    { GGML_TYPE_Q2_0,    dq_q2_0 },
+    { GGML_TYPE_Q1_0,    dq_q1_0 },
 };
 
 }  /* namespace */

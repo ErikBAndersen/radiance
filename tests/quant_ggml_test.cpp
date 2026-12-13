@@ -230,16 +230,17 @@ float iq4_xs_value(const uint8_t* row, int64_t k) {
     return dl * (float)kv[j < 16 ? qb & 15 : qb >> 4];
 }
 
-/* The rows' planes packed back into native blocks, `rb` bytes a row (the loader's relayout). */
-std::vector<uint8_t> pack_rows(const Quantised& q, int64_t R, int64_t C, int64_t rb) {
-    const lq::ggml::PackFn pack = lq::ggml::pack_of(lq::ggml::GGML_TYPE_IQ4_XS);
+/* The rows' planes packed back into native blocks of `type`, `rb` bytes a row (the loader's
+ * relayout). */
+std::vector<uint8_t> pack_rows(uint32_t type, const Quantised& q, int64_t R, int64_t C, int64_t rb) {
+    const lq::ggml::PackFn pack = lq::ggml::pack_of(type);
     std::vector<uint8_t> out((size_t)(R * rb), 0xA5);
     for (int64_t r = 0; r < R; ++r) {
         std::vector<const uint8_t*> row((size_t)q.enc.n_planes, nullptr);
         for (int i = 0; i < q.enc.n_planes; ++i)
             if (q.enc.plane[i].kind != RAD_PLANE_TABLE)
                 row[(size_t)i] = q.planes[(size_t)i].data() + r * rad_enc_plane_bytes(&q.enc.plane[i], 1, C);
-        pack(row.data(), C / 256, out.data() + r * rb);
+        pack(row.data(), C / lq::ggml::plane_kind(type)->block, out.data() + r * rb);
     }
     return out;
 }
@@ -307,7 +308,7 @@ TEST(iq4_xs_blocks_read_natively_as_llama_cpp_defines_them) {
     }
     lq::ggml::write_shared(GGML_TYPE_IQ4_XS, q.enc, all.data());
     CHECK_EQ(bits_differ(decode(q, R, C), want), (int64_t)0);
-    CHECK(pack_rows(q, R, C, rb) == blocks);
+    CHECK(pack_rows(GGML_TYPE_IQ4_XS, q, R, C, rb) == blocks);
 
     /* llama.cpp's own quantiser (this port), with and without an imatrix: its planes, packed as
      * the loader packs them, are blocks whose dequantised values are the planes' decode, bit for
@@ -317,7 +318,7 @@ TEST(iq4_xs_blocks_read_natively_as_llama_cpp_defines_them) {
     for (const float* im : { (const float*)nullptr, imp.data() }) {
         Quantised z = quantise_ggml("iq4_xs", R, C, w, im);
         REQUIRE_EQ(z.status, RAD_OK);
-        const std::vector<uint8_t> zb = pack_rows(z, R, C, rb);
+        const std::vector<uint8_t> zb = pack_rows(GGML_TYPE_IQ4_XS, z, R, C, rb);
         std::vector<float> zd((size_t)(R * C)), zw((size_t)(R * C));
         for (int64_t r = 0; r < R; ++r) {
             dq(zb.data() + r * rb, zd.data() + r * C, C);
@@ -327,6 +328,143 @@ TEST(iq4_xs_blocks_read_natively_as_llama_cpp_defines_them) {
         CHECK_EQ(bits_differ(zd, zw), (int64_t)0);
         CHECK(rel_err(w, zd) < 0.25);   /* not noise: a misplaced plane decodes to ~1 */
     }
+}
+
+namespace {
+
+/* Value k of a Q2_0 row, restated from ggml-common.h's block_q2_0 (d f16, qs[16]; 64 values) and
+ * dequantize_row_q2_0: q is bits 2 (j % 4) of qs[j / 4], j = k % 64, and the value (q - 1) d. */
+float q2_0_value(const uint8_t* row, int64_t k) {
+    const uint8_t* b = row + 18 * (k / 64);
+    const int j = (int)(k % 64), q = (b[2 + j / 4] >> (2 * (j % 4))) & 3;
+    return (float)(q - 1) * rad_f16_to_f32((uint16_t)(b[0] | b[1] << 8));
+}
+
+/* Value k of a Q1_0 row, restated from block_q1_0 (d f16, qs[16]; 128 values) and
+ * dequantize_row_q1_0: d where bit j % 8 of qs[j / 8] is set, -d where it is not, j = k % 128. */
+float q1_0_value(const uint8_t* row, int64_t k) {
+    const uint8_t* b = row + 18 * (k / 128);
+    const int j = (int)(k % 128);
+    const float d = rad_f16_to_f32((uint16_t)(b[0] | b[1] << 8));
+    return ((b[2 + j / 8] >> (j % 8)) & 1) ? d : -d;
+}
+
+/* Blocks of `type` (`rb` bytes a row) unpacked into a Quantised's planes, as the importer does. */
+Quantised unpack_rows(uint32_t type, const std::vector<uint8_t>& blocks, int64_t R, int64_t C,
+                      int64_t rb) {
+    const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(type);
+    Quantised q;
+    q.enc = lq::ggml::encoding_of(k->type);
+    std::vector<void*> all;
+    for (int i = 0; i < q.enc.n_planes; ++i) {
+        q.planes.emplace_back((size_t)rad_enc_plane_bytes(&q.enc.plane[i], R, C), 0);
+        all.push_back(q.planes.back().data());
+    }
+    for (int64_t r = 0; r < R; ++r) {
+        std::vector<uint8_t*> row((size_t)q.enc.n_planes, nullptr);
+        for (int i = 0; i < q.enc.n_planes; ++i)
+            if (q.enc.plane[i].kind != RAD_PLANE_TABLE)
+                row[(size_t)i] = q.planes[(size_t)i].data() + r * rad_enc_plane_bytes(&q.enc.plane[i], 1, C);
+        k->unpack(blocks.data() + r * rb, C / k->block, row.data());
+    }
+    lq::ggml::write_shared(k->type, q.enc, all.data());
+    return q;
+}
+
+}  /* namespace */
+
+TEST(q2_0_and_q1_0_blocks_read_natively_as_llama_cpp_defines_them) {
+    NEED_LIBQUANT();
+    /* Q2_0 and Q1_0 are Prism's Bonsai files (Ternary Bonsai: Q2_0 linears; Bonsai: Q1_0), which
+     * gemm_nt_ggml reads as stored. Random blocks -- every code, Q2_0's +2 included -- each d a
+     * finite f16: the dequantiser gives the definition's values, the planes the blocks unpack to
+     * decode to the same bits, and packing those planes gives the blocks back. */
+    struct Ty {
+        uint32_t type;
+        int64_t block;
+        const char* enc;
+        std::vector<int8_t> levels;
+        float (*value)(const uint8_t*, int64_t);
+    };
+    const Ty types[] = {
+        { lq::ggml::GGML_TYPE_Q2_0, 64, "affine:codes=u2[1x1],table=i8{1x4},scale=f16[1x64]",
+          { -1, 0, 1, 2 }, q2_0_value },
+        { lq::ggml::GGML_TYPE_Q1_0, 128, "affine:codes=u1[1x1],table=i8{1x2},scale=f16[1x128]",
+          { -1, 1 }, q1_0_value },
+    };
+    uint64_t seed = 0x51325F305F42534Bull;
+    auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
+    for (const Ty& ty : types) {
+        const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty.type);
+        const lq::ggml::DequantFn dq = lq::ggml::dequant_of(ty.type);
+        REQUIRE(k != nullptr);
+        REQUIRE(dq != nullptr);
+        REQUIRE(lq::ggml::pack_of(ty.type) != nullptr);
+        REQUIRE_EQ(k->block, ty.block);
+        REQUIRE_EQ(k->block_bytes, (size_t)18);
+        const int64_t R = 3, C = 512, rb = C / ty.block * 18;
+        std::vector<uint8_t> blocks((size_t)(R * rb));
+        for (uint8_t& b : blocks) b = (uint8_t)rnd();
+        for (int64_t i = 0; i < R * C / ty.block; ++i) {
+            const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((5u + rnd() % 20u) << 10) | (rnd() & 0x3FFu));
+            blocks[(size_t)(18 * i)] = (uint8_t)h;
+            blocks[(size_t)(18 * i + 1)] = (uint8_t)(h >> 8);
+        }
+        std::vector<float> want((size_t)(R * C)), got((size_t)(R * C));
+        for (int64_t r = 0; r < R; ++r) {
+            for (int64_t c = 0; c < C; ++c) want[(size_t)(r * C + c)] = ty.value(blocks.data() + r * rb, c);
+            dq(blocks.data() + r * rb, got.data() + r * C, C);
+        }
+        CHECK_EQ(bits_differ(got, want), (int64_t)0);
+
+        const Quantised q = unpack_rows(ty.type, blocks, R, C, rb);
+        CHECK(rad_enc_valid(&q.enc));
+        CHECK_EQ(enc_name(q.enc), std::string(ty.enc));
+        REQUIRE_EQ(q.planes[1].size(), ty.levels.size());
+        CHECK(std::memcmp(q.planes[1].data(), ty.levels.data(), ty.levels.size()) == 0);
+        CHECK_EQ(bits_differ(decode(q, R, C), want), (int64_t)0);
+        CHECK(pack_rows(ty.type, q, R, C, rb) == blocks);
+    }
+
+    /* A ternary weight as Prism's files hold it: one f16 scale a 128 values (both 64-blocks of a
+     * Q2_0 pair share it) and values -s, 0, s. quantize_row_q2_0_ref, restated (d = the block's
+     * largest |w|, q = round(w / d) + 1 clamped to 0..3), writes only codes 0..2 for it, and the
+     * blocks dequantise to the weight exactly, through the planes too. */
+    const int64_t R = 2, C = 1024, rb = C / 64 * 18;
+    std::vector<float> w((size_t)(R * C));
+    std::vector<uint8_t> blocks((size_t)(R * rb), 0);
+    for (int64_t g = 0; g < R * C / 128; ++g) {
+        const uint16_t h = (uint16_t)(((10u + rnd() % 8u) << 10) | (rnd() & 0x3FFu));
+        const float s = rad_f16_to_f32(h);
+        for (int64_t j = 0; j < 128; ++j) w[(size_t)(128 * g + j)] = s * (float)((int)(rnd() % 3) - 1);
+        w[(size_t)(128 * g)] = s;   /* each 64 holds the scale itself, as a trained block does */
+        w[(size_t)(128 * g + 64)] = -s;
+    }
+    int codes[4] = { 0, 0, 0, 0 };
+    for (int64_t r = 0; r < R; ++r)
+        for (int64_t b = 0; b < C / 64; ++b) {
+            const float* x = w.data() + r * C + 64 * b;
+            uint8_t* o = blocks.data() + r * rb + 18 * b;
+            float amax = 0.0f;
+            for (int j = 0; j < 64; ++j) amax = std::max(amax, std::fabs(x[j]));
+            const float id = amax > 0.0f ? 1.0f / amax : 0.0f;
+            const uint16_t dh = rad_f32_to_f16(amax);
+            o[0] = (uint8_t)dh;
+            o[1] = (uint8_t)(dh >> 8);
+            for (int j = 0; j < 64; ++j) {
+                const int qv = std::min(3, std::max(0, (int)std::round(x[j] * id) + 1));
+                ++codes[qv];
+                o[2 + j / 4] |= (uint8_t)(qv << (2 * (j % 4)));
+            }
+        }
+    CHECK_EQ(codes[3], 0);
+    CHECK(codes[0] > 0 && codes[1] > 0 && codes[2] > 0);
+    std::vector<float> got((size_t)(R * C));
+    for (int64_t r = 0; r < R; ++r)
+        lq::ggml::dequant_of(lq::ggml::GGML_TYPE_Q2_0)(blocks.data() + r * rb, got.data() + r * C, C);
+    CHECK_EQ(bits_differ(got, w), (int64_t)0);
+    CHECK_EQ(bits_differ(decode(unpack_rows(lq::ggml::GGML_TYPE_Q2_0, blocks, R, C, rb), R, C), w),
+             (int64_t)0);
 }
 
 TEST(quantisation_is_deterministic_and_rows_are_independent) {

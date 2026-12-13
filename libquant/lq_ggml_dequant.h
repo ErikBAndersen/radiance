@@ -15,7 +15,7 @@ namespace lq::ggml {
 typedef void (*DequantFn)(const void* blocks, float* y, int64_t k);
 
 /* Null for a type without a dequantiser (supported: q4_0, q4_1, q5_0, q5_1, q8_0, q4_K, q5_K,
- * q6_K, iq4_nl, iq4_xs, iq2_xxs, iq3_xxs, iq1_s). */
+ * q6_K, iq4_nl, iq4_xs, iq2_xxs, iq3_xxs, iq1_s, q2_0, q1_0). */
 DequantFn dequant_of(uint32_t type);
 
 /* IEEE half -> float, exactly (subnormals, infinities and NaN included). */
