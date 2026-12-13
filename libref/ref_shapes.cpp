@@ -1166,6 +1166,12 @@ SHAPE_FN(scatter_rows) {
     return Opd().t(D, { M, n }).idx_u({ M }, 4 * M).t(D, { 4 * M, n })
         .finish("scatter_rows", operand, out);
 }
+SHAPE_FN(unit_transpose) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), O = G("outer"), I = G("inner");
+    if (M <= 0 || n <= 0 || O <= 0 || I <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, O * I * n }).t(D, { M, O * I * n }).finish("unit_transpose", operand, out);
+}
 /* PLE's gate. `v` is the one narrow operand (n wide against hc*n): a single value row gated
  * differently into each of the hc streams. */
 SHAPE_FN(ple_gate) {

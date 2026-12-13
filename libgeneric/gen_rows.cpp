@@ -1639,6 +1639,12 @@ ROW_DEV_NOTUNE("gather_rows_u8", "gather_rows", "elem",
     "i32 indices, u8 rows",
     GEN_PRIO_ONLY, cU8Row4, gen_rad_gather_rows_u8, nullptr, nullptr, nullptr, gen_shape_gather_rows_u8),
 
+ROW_DEV_NOTUNE("unit_transpose_bf16", "unit_transpose", "elem",
+    "y[m, j, i, :] = x[m, i, j, :] over each row's [outer, inner] grid of n-wide units, a thread an element",
+    "any M; source and destination row pitches are read off the operands",
+    "bf16",
+    GEN_PRIO_ONLY, cAttnUmt5, gen_rad_unit_transpose),
+
 ROW_DEV_NOTUNE("scatter_rows_u8", "scatter_rows", "elem",
     "x[idx[i], :] = v[i, :] over opaque bytes, one workgroup a row, 4 bytes a thread",
     "n a multiple of 4; distinct indices; the destination pitch is read off the operand",

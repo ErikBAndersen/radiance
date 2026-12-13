@@ -384,6 +384,7 @@ Short causal convolution, recurrent/chunked delta-net state update and checkpoin
 | `gdn_recurrent_update_tree` | as `gdn_recurrent_update` | as `gdn_recurrent_update`; `spec_parent` |
 | `gdn_conv_recurrent_update_tree` | as `gdn_conv_recurrent_update` | as `gdn_conv_recurrent_update`; `spec_parent` |
 | `gdn_gated_rmsnorm` | `M`(range) `channels` `eps`:f64 `act`:str | `x`, `z`, `w`w → `o` |
+| `unit_transpose` | `M`(range) `n` `outer` `inner` `dtype` | `x` → `y` (each row an [outer, inner] grid of n-wide units, written as its [inner, outer] transpose, a copy: the gated norm's output from the grouped head order to llama.cpp's tiled one, in front of a GGUF's ssm_out whose blocks span heads) |
 
 ## Collectives
 

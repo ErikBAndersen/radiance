@@ -58,6 +58,10 @@ std::vector<Case> build_cases() {
         add("scale",         { HI("M", 6), HI("n", 645), HS("dtype", dt) }, EB(6, 645, w, 2));
         add("softmax",     { HI("M", 6), HI("n", 645), HS("dtype", dt) }, EB(6, 645, w, 2));
         add("gather_rows", { HI("M", 6), HI("n", 640), HS("dtype", dt) }, EB(6, 640, w, 2));
+        add("unit_transpose", { HI("M", 6), HI("n", 128), HI("outer", 16), HI("inner", 2),
+                                HS("dtype", dt) }, EB(6, 4096, w, 2));
+        add("unit_transpose", { HI("M", 5), HI("n", 3), HI("outer", 5), HI("inner", 7),
+                                HS("dtype", dt) }, EB(5, 105, w, 2));
         for (const char* act : { "silu", "gelu", "gelu_tanh", "sigmoid", "quick_gelu", "relu" })
             add("act_mul", { HI("M", 6), HI("n", 645), HS("act", act), HS("dtype", dt) },
                 EB(6, 645, w, 3));

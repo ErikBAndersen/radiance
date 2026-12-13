@@ -1169,6 +1169,106 @@ TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
     }
 }
 
+/* unit_transpose puts a delta net's gated-norm output into llama.cpp's tiled head order: each
+ * row's [key head, head of the group] grid of heads as [head of the group, key head], a copy, bit
+ * for bit in bf16. An ssm_out the reader keeps in that order (one whose blocks span heads, a
+ * K-quant at a 128-wide head; core/format/checkpoint.cpp) then gives the release's projection:
+ * gemm_nt_ggml over the reordered rows and the file's blocks equals gemm_nt_ggml over the grouped
+ * rows and the same weight with its columns regrouped -- for Q8_0, whose blocks the reader moves,
+ * the regrouped bytes; for Q4_K, which it cannot regroup, the dequantised weight's columns. Every
+ * value is a multiple of 1/16 small enough that each sum is exact in f32, so the two summation
+ * orders give the same bits. Hk = 4, R = 2, 128-wide heads, as Qwen4-35B-A3B's at one eighth. */
+TEST(unit_transpose_feeds_an_ssm_out_kept_in_llama_cpp_head_order) {
+    {
+        const int64_t M = 3, n = 5, O = 4, I = 3, W = n * O * I;
+        T x(RAD_BF16, {M, W}), y(RAD_BF16, {M, W});
+        for (int64_t i = 0; i < M * W; ++i) x.set(i, 0.37f * (float)(i % 251) - 40.0f);
+        REQUIRE_EQ(run("unit_transpose", A().t(x).t(y).i("M", M).i("n", n).i("outer", O)
+                                             .i("inner", I).s("dtype", "bf16")), RAD_OK);
+        const uint16_t* xs = (const uint16_t*)x.t.data;
+        const uint16_t* ys = (const uint16_t*)y.t.data;
+        int bad = 0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t i = 0; i < O; ++i)
+                for (int64_t j = 0; j < I; ++j)
+                    for (int64_t c = 0; c < n; ++c)
+                        bad += ys[m * W + (j * O + i) * n + c] != xs[m * W + (i * I + j) * n + c];
+        CHECK_EQ(bad, 0);
+        T tall(RAD_BF16, {M + 1, W});
+        CHECK(run("unit_transpose", A().t(x).t(tall).i("M", M + 1).i("n", n).i("outer", O)
+                                        .i("inner", I).s("dtype", "bf16")) < 0);
+    }
+
+    const int64_t Hk = 4, R = 2, dv = 128, Hv = Hk * R, K = Hv * dv, M = 3, N = 5;
+    /* file (tiled) head p holds the release's grouped head (p % Hk) R + p / Hk */
+    auto grouped = [&](int64_t p) { return (p % Hk) * R + p / Hk; };
+    uint32_t seed = 0x5eed1234u;
+    T o(RAD_F32, {M, K}), ot(RAD_F32, {M, K});
+    for (int64_t i = 0; i < M * K; ++i) o.set(i, (float)((int)(lcg32(seed) >> 24) % 17 - 8));
+    REQUIRE_EQ(run("unit_transpose", A().t(o).t(ot).i("M", M).i("n", dv).i("outer", Hk)
+                                         .i("inner", R).s("dtype", "f32")), RAD_OK);
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t p = 0; p < Hv; ++p)
+            for (int64_t c = 0; c < dv; ++c)
+                REQUIRE_EQ(ot.at(m * K + p * dv + c), o.at(m * K + grouped(p) * dv + c));
+
+    const uint16_t d16 = 0x2C00;                                /* 1/16 in f16 */
+    for (const uint32_t type : { 8u, 12u }) {
+        const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(type);
+        REQUIRE(k != nullptr);
+        const int64_t nb = K / k->block, rb = nb * (int64_t)k->block_bytes;
+        std::vector<uint8_t> file((size_t)(N * rb));
+        for (uint8_t& b : file) b = (uint8_t)(lcg32(seed) >> 24);
+        for (int64_t i = 0; i < N * nb; ++i) {
+            uint8_t* blk = file.data() + i * (int64_t)k->block_bytes;
+            if (type == 8) {
+                std::memcpy(blk + offsetof(lq::ggml::block_q8_0, d), &d16, 2);
+            } else {
+                std::memcpy(blk + offsetof(lq::ggml::block_q4_K, d), &d16, 2);
+                std::memcpy(blk + offsetof(lq::ggml::block_q4_K, dmin), &d16, 2);
+            }
+        }
+        std::vector<float> deq((size_t)(N * K));
+        for (int64_t r = 0; r < N; ++r)
+            lq::ggml::dequant_of(type)(file.data() + r * rb, deq.data() + r * K, K);
+        /* The release's weight: the file's columns regrouped, as the dequantised logical form. */
+        T wg(RAD_F32, {N, K});
+        for (int64_t r = 0; r < N; ++r)
+            for (int64_t p = 0; p < Hv; ++p)
+                for (int64_t c = 0; c < dv; ++c)
+                    wg.set(r * K + grouped(p) * dv + c, deq[(size_t)(r * K + p * dv + c)]);
+        T wf(RAD_U8, {N, rb}); wf.raw(file);
+        T y_tiled(RAD_F32, {M, N}), y_grouped(RAD_F32, {M, N});
+        REQUIRE_EQ(run("gemm_nt_ggml", A().t(ot).t(wf).t(y_tiled).i("M", M).i("N", N).i("K", K)
+                                          .s("type", k->name).s("dtype", "f32")), RAD_OK);
+        REQUIRE_EQ(run("gemm_nt_ggml", A().t(o).t(wg).t(y_grouped).i("M", M).i("N", N).i("K", K)
+                                          .s("type", k->name).s("dtype", "f32")), RAD_OK);
+        int bad = 0, nonzero = 0;
+        for (int64_t i = 0; i < M * N; ++i) {
+            bad += y_tiled.at(i) != y_grouped.at(i);
+            nonzero += y_tiled.at(i) != 0.0f;
+        }
+        CHECK_EQ(bad, 0);
+        CHECK(nonzero > 0);
+        if (type == 8) {
+            /* Q8_0's 32-wide blocks are whole heads: the reader's regroup, blocks moved as bytes,
+             * read over the grouped rows gives the same bits too. */
+            const int64_t hb = dv / k->block * (int64_t)k->block_bytes;
+            std::vector<uint8_t> moved(file.size());
+            for (int64_t r = 0; r < N; ++r)
+                for (int64_t p = 0; p < Hv; ++p)
+                    std::memcpy(moved.data() + r * rb + grouped(p) * hb,
+                                file.data() + r * rb + p * hb, (size_t)hb);
+            T wm(RAD_U8, {N, rb}); wm.raw(moved);
+            T y_moved(RAD_F32, {M, N});
+            REQUIRE_EQ(run("gemm_nt_ggml", A().t(o).t(wm).t(y_moved).i("M", M).i("N", N)
+                                              .i("K", K).s("type", k->name).s("dtype", "f32")),
+                       RAD_OK);
+            for (int64_t i = 0; i < M * N; ++i) CHECK_EQ(y_moved.at(i), y_tiled.at(i));
+        }
+    }
+}
+
 /* moe_gemm_ggml over native blocks of every type it reads: real routing from moe_scatter (one slot
  * then dropped), both activation orders, and the float logical form. Each live row must equal the
  * f32 index-order dot of its activation row with its expert's dequantised weight row, bit for bit;
@@ -2717,6 +2817,8 @@ TEST(op_vocabulary) {
         "row_topk_merge", "pair_argmax", "logit_rerank",
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
+        /* A GGUF's gated-norm output into llama.cpp's head order, for an ssm_out kept in it. */
+        "unit_transpose",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
         "all_reduce", "all_gather",
         "embed_lookup", "logits_gemm",
@@ -14046,6 +14148,8 @@ std::vector<Geo> geometries() {
         G("softmax", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("gather_rows", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("scatter_rows", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
+        G("unit_transpose", "M", 3, a.i("M", R).i("n", 4).i("outer", 3).i("inner", 2)
+                                    .s("dtype", "f32")),
         G("ple_gate", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("eps", 1e-6).s("dtype", "f32")),
         G("ple_conv", "M", 6, a.i("M", R).i("n", 8).i("width", 3).i("dilation", 2).s("dtype", "f32")),
         G("ple_conv_bias", "M", 6, a.i("M", R).i("n", 8).i("width", 4).i("dilation", 1)

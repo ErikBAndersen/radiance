@@ -1001,6 +1001,38 @@ static int gather_scatter_rows(const RadArgs* a, bool scatter) {
 AVX_KERNEL(gather_rows)  { return gather_scatter_rows(a, false); }
 AVX_KERNEL(scatter_rows) { return gather_scatter_rows(a, true); }
 
+/* y[m, j, i, :] = x[m, i, j, :] over each row's [outer, inner] grid of n-wide units
+ * (libref/ref_elementwise.cpp): a delta net's value heads from grouped to llama.cpp's tiled order.
+ * A unit at a time, bytewise where both sides are one whole-byte dtype. */
+AVX_KERNEL(unit_transpose) {
+    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *X = &a->t[0], *Y = &a->t[1];
+    const int64_t n = p_int(a, "n", 0), O = p_int(a, "outer", 0), I = p_int(a, "inner", 0);
+    if (n <= 0 || O <= 0 || I <= 0) return RAD_E_SHAPE;
+    const int64_t W = n * O * I;
+    const int64_t rows = rows_of(Y, W);
+    if (rows <= 0 || rows_of(X, W) < rows) return RAD_E_SHAPE;
+    const bool same = X->dtype == Y->dtype && dense_row(X) && dense_row(Y) &&
+                      rad_dtype_bits(X->dtype) % 8 == 0;
+    const size_t unitb = same ? (size_t)((rad_dtype_bits(X->dtype) * n) / 8) : 0;
+    const int64_t xs = laststride(X), ys = laststride(Y);
+    AVX_PARALLEL_FOR_IF(rows * W >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < rows; ++m) {
+        const int64_t xb = rowoff(X, m, W), yb = rowoff(Y, m, W);
+        float* s = same ? nullptr : scratch_f32((size_t)n);
+        for (int64_t j = 0; j < I; ++j)
+            for (int64_t i = 0; i < O; ++i) {
+                const int64_t xo = xb + (i * I + j) * n * xs, yo = yb + (j * O + i) * n * ys;
+                if (same)
+                    std::memcpy((void*)byte_at(Y->data, Y->dtype, yo),
+                                byte_at(X->data, X->dtype, xo), unitb);
+                else
+                    out_row(Y, yo, n, in_row(X, xo, n, s));
+            }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ cast */
 /* Reads the tensors' own dtypes. `from`/`to` exist in the schema for the selector; a mismatch with
  * the tensors is a caller bug (as in libref).

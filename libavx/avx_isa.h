@@ -109,7 +109,7 @@ int         avx_par_force(int threads);
     X(attn_res_mix)         X(situ_mul)             X(grid_embed_hw)                              \
     X(mul)                  X(silu_mul)             X(gelu_mul)             X(gelu)               \
     X(silu)                 X(sigmoid)              X(logit_softcap)        X(gather_rows)        \
-    X(scatter_rows)         X(ngram_ids)            X(ple_conv_bias)                              \
+    X(scatter_rows)         X(ngram_ids)            X(ple_conv_bias)        X(unit_transpose)     \
     X(ple_gate)             X(ple_conv)             X(cast)                 X(softmax)            \
     X(l2_clip)              X(scale_rows)           X(scale)                X(fill)                 X(act_mul)            \
     X(seg_mean_bf16_sum) \

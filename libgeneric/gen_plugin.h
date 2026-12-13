@@ -368,6 +368,7 @@ int gen_rad_embed_lookup_q(const RadArgs* a, RadStream s);
 int gen_rad_gather_rows(const RadArgs* a, RadStream s);
 int gen_rad_gather_rows_u8(const RadArgs* a, RadStream s);
 int gen_rad_scatter_rows_u8(const RadArgs* a, RadStream s);
+int gen_rad_unit_transpose(const RadArgs* a, RadStream s);
 int gen_rad_scatter_rows_bf16(const RadArgs* a, RadStream s);
 int gen_rad_softmax2(const RadArgs* a, RadStream s);
 int gen_rad_softmax(const RadArgs* a, RadStream s);

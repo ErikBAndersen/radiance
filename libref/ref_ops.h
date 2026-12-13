@@ -151,6 +151,7 @@ REF_OP_DECL(ref_scale);
 REF_OP_DECL(ref_fill);
 REF_OP_DECL(ref_gather_rows);
 REF_OP_DECL(ref_scatter_rows);
+REF_OP_DECL(ref_unit_transpose);
 REF_OP_DECL(ref_ngram_ids);
 REF_OP_DECL(ref_ple_gate);
 REF_OP_DECL(ref_ple_conv);

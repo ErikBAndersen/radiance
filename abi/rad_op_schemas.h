@@ -342,6 +342,7 @@ static const RadParamSpec kRadSp_299[] = { RAD_SP_I("M"), RAD_SP_I("frame"), RAD
 static const RadParamSpec kRadSp_300[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("stream"), RAD_SP_F("min_std"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_302[] = { RAD_SP_I("M"), RAD_SP_I("n_fft") };
 static const RadParamSpec kRadSp_301[] = { RAD_SP_I("M"), RAD_SP_I("head_dim"), RAD_SP_I("n_head"), RAD_SP_I("rot"), RAD_SP_S("mode"), RAD_SP_S("dtype"), RAD_SP_FO("scale"), RAD_SP_I("max_seqlen") };
+static const RadParamSpec kRadSp_303[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("outer"), RAD_SP_I("inner"), RAD_SP_S("dtype") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -1108,6 +1109,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "timestep_embed_f64", RAD_SCH_ARR(kRadSp_226), RAD_SCH_ARR(kRadSo_255), "sinusoidal embedding of unscaled timesteps, with f64 frequencies and trigonometry, f32 output." },
     { "to_rgba8", RAD_SCH_ARR(kRadSp_31), RAD_SCH_ARR(kRadSo_2), "decoded pixels in [-1, 1] to bytes as diffusers' postprocess makes them: round(clamp(bf16(bf16(clamp(x) / 2) + 0.5), 0, 1) * 255), u8 out." },
     { "token_map", RAD_SCH_ARR(kRadSp_204), RAD_SCH_ARR(kRadSo_256), "mapped[m] = table[ids[m]], -1 for an id outside [0, n_vocab): ids through an id table." },
+    { "unit_transpose", RAD_SCH_ARR(kRadSp_303), RAD_SCH_ARR(kRadSo_2), "each row of x an [outer, inner] grid of n-wide units, y the same row as its [inner, outer] transpose: y[m, j, i, :] = x[m, i, j, :], a copy. A delta net's value heads from the grouped order (outer the key heads, inner the value heads of each) to llama.cpp's tiled one, in front of a GGUF's ssm_out whose blocks span heads." },
     { "vha_postmix", RAD_SCH_ARR(kRadSp_227), RAD_SCH_ARR(kRadSo_257), "ERNIE-5.5 low-rank value-head post-attention mixing: out[m, i, d] = sum_j bf16(I[i, j] + v[i] . u[j]) * x[m, j, d] accumulated in f32." },
     { "vha_postmix_finish", RAD_SCH_ARR(kRadSp_227), RAD_SCH_ARR(kRadSo_289), "Second half of the head-range value-head mix: out[m, i, d] = x[m, i, d] + sum_r v[i, r] * part[m, r, d] in f32 over the all-reduced f32 partial." },
     { "vha_postmix_partial", RAD_SCH_ARR(kRadSp_227), RAD_SCH_ARR(kRadSo_288), "First half of the head-range value-head mix: part[m, r, d] = sum_j u[j, r] * x[m, j, d] in f32 over this rank's heads." },
