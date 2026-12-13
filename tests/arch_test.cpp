@@ -2741,6 +2741,148 @@ TEST(a_qwen4exp_gguf_reads_an_iq4_nl_token_table_as_stored) {
     CHECK_PASSES(b, v);
 }
 
+/* QUASAR-QAT's Q4_K_M of Qwen4-35B-A3B (and Unsloth's UD-Q4_K_M) keeps most experts' gates and ups
+ * IQ4_XS, with Q4_K and Q5_K downs and here and there a Q4_K gate beside an IQ4_XS up. The IQ4_XS
+ * experts are read as stored: a layer whose gate and up are both IQ4_XS keeps its fused gate_up, read
+ * by one moe_gemm_ggml at iq4_xs over the u4 codes; a layer with a Q4_K gate and an IQ4_XS up
+ * serves them apart (slots 0 and 1, down 2), each by a moe_gemm_ggml at its own type, act_mul's
+ * silu(gate) * up feeding the down GEMM. A decode step and a prefill pass lint clean. */
+TEST(a_qwen4exp_gguf_serves_iq4_xs_experts_as_stored) {
+    static const char* keys[] = {
+        "gguf_source", "hc_count", "hc_lowrank", "full_attention_interval",
+        "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "output_gate_type", "num_experts", "num_experts_per_tok",
+        "shared_expert_intermediate_size", "ple_layer_ids", "ple_embed_dim",
+        "ngram_size", "heads_per_ngram", "eos_token_id", "split_ngram_parts",
+        "ple_conv_kernel_size", "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by", "indexer_budget",
+        "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+        "rope_parameters.mrope_interleaved", "rope_parameters.mrope_section",
+    };
+    static const char* vals[] = {
+        "1", "4", "256", "4",
+        "0.25", "16", "32",
+        "128", "128", "4",
+        "sigmoid", "256", "8",
+        "512", "2", "2048",
+        "3", "8", "248044", "1",
+        "4", "10000000",
+        "512", "2048",
+        "4", "4", "128",
+        "true", "11 11 10",
+    };
+    RadModelMeta meta{};
+    meta.arch_id     = "qwen4exp";
+    meta.name        = "test-qwen4-35b-a3b-gguf-quasar-q4km";
+    meta.quant       = "gguf_ftype_15";
+    meta.n_layers    = 4;
+    meta.n_embd      = 2048;
+    meta.n_head      = 16;
+    meta.n_head_kv   = 2;
+    meta.head_dim    = 256;
+    meta.n_ff        = 512;
+    meta.n_vocab     = 248320;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps     = 1e-6f;
+    meta.rope_theta  = 1e7f;
+    meta.rope_scale  = 1.0f;
+    meta.n_kv        = (int)(sizeof(keys) / sizeof(keys[0]));
+    meta.kv_key      = keys;
+    meta.kv_val      = vals;
+
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    const RadEncoding q4k = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q4_K);
+    const RadEncoding q6 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q6_K);
+    const RadEncoding xs = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_IQ4_XS);
+    RadBuilder b;
+    /* First key a name contains wins: layer 1's gates before every other layer's. */
+    b.encs = {
+        { "blk.1.ffn_gate_exps", q4k },   { "ffn_gate_exps", xs },      { "ffn_up_exps", xs },
+        { "ffn_gate_up_exps", xs },       { "ffn_down_exps", q4k },
+        { "attn_qkv_gate", q8 },          { "down_inject", q8 },
+        { "ssm_beta_alpha", rad_enc_plain(RAD_F32) },
+        { "ssm_inz", q8 },                { "ssm_out", q8 },            { "attn_qg", q8 },
+        { "attn_k.", q8 },                { "attn_v.", q8 },            { "attn_output", q8 },
+        { "ffn_gate_up_shexp", q8 },      { "ffn_down_shexp", q8 },
+        { "ple_key", q8 },                { "ple_value", q8 },          { "ple_ngram", q8 },
+        { "token_embd", q6 },             { "output.weight", q6 },
+    };
+    RadBuildCtx build = build_ctx(0, 1);
+    build.max_tok = 64; build.max_seqs = 2; build.max_spec = 0; build.max_ctx = 65536;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &build), RAD_OK);
+
+    /* Layer 1 apart (a q4_K gate, an iq4_xs up), the others fused at iq4_xs. */
+    int gate = 0, up = 0, fused1 = 0;
+    for (const RecWeight& w : b.weights) {
+        if (w.name.rfind("blk.1.ffn_gate_exps.", 0) == 0) {
+            ++gate;
+            CHECK_EQ(w.d.dtype, (uint32_t)RAD_U4);
+            CHECK_EQ(w.d.shape[0], (int64_t)512);
+            CHECK_EQ(w.d.group.slot, 0);
+        } else if (w.name.rfind("blk.1.ffn_up_exps.", 0) == 0) {
+            ++up;
+            CHECK_EQ(w.d.dtype, (uint32_t)RAD_U4);
+            CHECK_EQ(w.d.shape[0], (int64_t)512);
+            CHECK_EQ(w.d.group.slot, 1);
+        } else if (w.name.rfind("blk.1.ffn_down_exps.", 0) == 0) {
+            CHECK_EQ(w.d.group.slot, 2);
+        } else if (w.name.rfind("blk.1.ffn_gate_up_exps.", 0) == 0) {
+            ++fused1;
+        }
+    }
+    CHECK_EQ(gate, 256);
+    CHECK_EQ(up, 256);
+    CHECK_EQ(fused1, 0);
+    for (const char* n : { "blk.0.ffn_gate_up_exps.7.weight", "blk.3.ffn_gate_up_exps.255.weight" }) {
+        const RecWeight* w = find_w(b, n);
+        REQUIRE(w != nullptr);
+        CHECK_EQ(w->d.shape[0], (int64_t)1024);
+        CHECK_EQ(w->d.dtype, (uint32_t)RAD_U4);
+    }
+    CHECK(find_w(b, "blk.0.ffn_gate_exps.7.weight") == nullptr);
+    std::map<std::string, int> moe;
+    for (const RecOp& o : b.ops)
+        if (o.op == "moe_gemm_ggml")
+            moe[pstr(&o, "type") + " N=" + std::to_string(pint(&o, "N"))] += 1;
+    CHECK_EQ(moe["iq4_xs N=1024"], 3);   /* layers 0, 2 and 3's gate_up */
+    CHECK_EQ(moe["q4_K N=512"], 1);      /* layer 1's gates */
+    CHECK_EQ(moe["iq4_xs N=512"], 1);    /* layer 1's ups */
+    CHECK_EQ(moe["q4_K N=2048"], 4);     /* every down */
+    CHECK_EQ(moe.size(), (size_t)4);
+    const qwen4exp_fp8::Layer& l1 = qwen4exp_fp8::g_model[0].layers[1];
+    REQUIRE(l1.mlp.gu_apart);
+    CHECK(!qwen4exp_fp8::g_model[0].layers[0].mlp.gu_apart);
+    CHECK(!qwen4exp_fp8::g_model[0].layers[2].mlp.gu_apart);
+    const RecOp* gu = b.op_of(l1.mlp.op_gu);
+    const RecOp* upo = b.op_of(l1.mlp.op_up);
+    REQUIRE(gu != nullptr);
+    REQUIRE(upo != nullptr);
+    CHECK_EQ(pstr(gu, "type"), std::string("q4_K"));
+    CHECK_EQ(pstr(upo, "type"), std::string("iq4_xs"));
+    const RecOp* act = b.op_of(l1.mlp.op_act);
+    REQUIRE(act != nullptr);
+    CHECK_EQ(act->op, std::string("act_mul"));
+    CHECK_EQ(pstr(act, "act"), std::string("silu"));
+
+    /* A decode step (layer 1's gate, up and product in order) and a prefill pass. */
+    auto k = kit(b, { 1 }, {});
+    auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+    CHECK_PASSES(b, v);
+    std::vector<size_t> at;
+    for (size_t i = 0; i < v[0]->issues.size(); ++i) {
+        const rad_op o = v[0]->issues[i].op;
+        if (o == l1.mlp.op_gu || o == l1.mlp.op_up || o == l1.mlp.op_act) at.push_back(i);
+    }
+    REQUIRE_EQ(at.size(), (size_t)3);
+    CHECK_EQ(v[0]->issues[at[0]].op, l1.mlp.op_gu);
+    CHECK_EQ(v[0]->issues[at[1]].op, l1.mlp.op_up);
+    CHECK_EQ(v[0]->issues[at[2]].op, l1.mlp.op_act);
+    auto kp = kit(b, {}, { 64 }, 100);
+    auto vp = run_passes(b, qwen4exp_fp8::step, { kp.get() });
+    CHECK_PASSES(b, vp);
+}
+
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
     std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
