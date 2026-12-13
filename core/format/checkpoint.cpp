@@ -3,6 +3,7 @@
 #include "lq_ggml_dequant.h"
 #include "lq_ggml_planes.h"
 #include "rad_plugin.h"
+#include "../gen_config.h"
 #include "../rad_internal.h"
 
 #include "util/json.h"
@@ -197,6 +198,11 @@ static int meta_merge_generation_config(const std::string& dir, MetaOwn* out) {
         return RAD_OK;
     }
     flatten_json(j, "generation", out);
+    /* Read once as the engine will, for its warnings: a field no sampler setting reads, or a
+     * value out of range, is named where the file is read, not only when it is served. */
+    GenSampling unused;
+    gen_sampling_parse(j.dump(-1, ' ', false, Json::error_handler_t::replace), path.c_str(),
+                       &unused);
     return RAD_OK;
 }
 
