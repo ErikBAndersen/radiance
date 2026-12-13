@@ -30,6 +30,19 @@
  * `o` is [tokens, value heads, head width] because libr4d's chunk-scan and recurrent kernels need
  * rank 3. The quantiser reads dim 0 as rows and the rest as the row (as r4d_row_pitch does and
  * the GEMM's K requires); one row per head would put scales on a grid the GEMM does not read.
+ *
+ * ============================== AN OUT PROJECTION IN llama.cpp's HEAD ORDER ==============================
+ *
+ * The kernels pair value head h with key head h / R (R value heads a key head): the release's
+ * grouped order, which a llama.cpp GGUF's tensors are regrouped into when they are read
+ * (core/format/checkpoint.cpp, qwen4exp_layouts). ssm_out's columns cannot be where a block of
+ * its type spans two heads (a K-quant's or IQ4_XS's 256 values at a 128-wide head): heads p and
+ * p + 1 of the file's tiled order are the release's k R + r and (k + 1) R + r, never neighbours,
+ * and a block cannot be cut into heads and packed again exactly. The reader keeps such a tensor
+ * as it is under the name ssm_tiled_out (Src::out_tiled), and the projection reads the gated
+ * norm's output put into that order: each row's [key head, head of the group] grid of heads
+ * transposed to [head of the group, key head] (`unit_transpose`, into Wire::o_tiled). One launch
+ * over T x v_dim values in front of the GEMM; the weight is the file's blocks bit for bit.
  */
 #ifndef RAD_BLOCK_GDN_Q_H
 #define RAD_BLOCK_GDN_Q_H
@@ -87,6 +100,9 @@ struct GdnQ {
         rad_buf beta = 0;   /* [max_tok, n_head_v] */
         rad_buf kkt  = 0;   /* [max_tok, n_head_v, chunk] */
         ActQ  o{};        /* [max_tok, n_head_v, head_v] rank 3, see the header */
+        /* [max_tok, v_dim] `o` in llama.cpp's tiled head order, which an out projection read
+         * from Src::out_tiled takes (see the header); 0 where none is. */
+        rad_buf o_tiled = 0;
     };
 
     struct Src {
@@ -106,6 +122,9 @@ struct GdnQ {
          * tensor, so its blocks are read as they are stored. */
         const char* in_qkvz  = nullptr;
         const char* in_ba    = nullptr;
+        /* llama.cpp's ssm_out kept in its tiled head order (the reader's ssm_tiled_out), in place
+         * of `out`: the projection then reads `Wire::o_tiled` (see the header). */
+        const char* out_tiled = nullptr;
     };
 
     Geom        g{};
@@ -130,6 +149,10 @@ struct GdnQ {
     LinearQ  in{}, out{};
     NormQuant nq_h{};
     QuantAct   q_o{};
+    /* Src::out_tiled: `o` put into llama.cpp's head order (`unit_transpose`), and the out
+     * projection's input, its bf16 plane `o_tiled` alone. 0 and empty otherwise. */
+    rad_op     op_tile = 0;
+    ActQ       o_t{};
 
     rad_op op_ab = 0;
     rad_op op_conv_prep = 0, op_kkt = 0, op_scan = 0, op_gnorm = 0;   /* prefill */
@@ -178,6 +201,9 @@ struct GdnQ {
      * trailing add, which would read the delta before the reduction. */
     void step(RadCtx* c, const RadBatch* batch, bool own_ar = true,
               ArPieces* pieces = nullptr) const;
+    /* The out projection over rows [r0, r0 + rows) of a step of T, through `o_t` when the weight
+     * is in llama.cpp's head order (op_tile). */
+    void out_step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const;
     /* Whether step() with `own_ar` false runs the whole block a piece at a time over `pieces`
      * (its piece path), asked by a caller that must know before it commits to a schedule. */
     bool takes_pieces(const RadBatch* batch, const ArPieces* pieces) const {
@@ -233,10 +259,10 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     const int64_t ab_dim   = cfg.ab_dim();
     /* The packed bf16 form joins a|b into the in projection, which the fused sources' row order
      * does not give; nothing declares both. */
-    if (bf16_pack && (s.in_qkvz || s.in_ba)) {
+    if (bf16_pack && (s.in_qkvz || s.in_ba || s.out_tiled)) {
         fprintf(stderr, "radiance: the delta net's packed bf16 projection reads the separate "
-                        "in_proj_qkv, in_proj_a, in_proj_b and in_proj_z, not llama.cpp's fused "
-                        "tensors\n");
+                        "in_proj_qkv, in_proj_a, in_proj_b and in_proj_z and the release's "
+                        "out_proj, not llama.cpp's fused or tiled tensors\n");
         return RAD_E_INVAL;
     }
 
@@ -540,13 +566,51 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
     }
 
     RAD_ARCH_TRY(q_o.declare(b, g, w.o, v_dim));
-    /* qwen4exp_lora: linear_attn.out_proj is a LoRA module kind. The plain bf16 view is
-     * taken only when a runtime adapter targets this source (see the gated attn block). */
-    out.plain_bf16_view = s.out && rad_lora_source_targeted(b, s.out);
-    RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
-                             RAD_SHARD_COL, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
-                             cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
-                             cfg.uneven() ? cfg.v_first * cfg.head_v + v_dim : 0));
+    /* An out projection in llama.cpp's head order (see the header). All of its columns on one
+     * rank: a rank's heads are R runs of its file's columns, which one column span cannot name.
+     * An adapter's columns would be in the release's order, so none may target it. */
+    if (s.out_tiled) {
+        const int64_t R = cfg.n_head_v / cfg.n_head_k;
+        const char* why = s.out ? "it names ssm_out as well"
+                          : !w.o_tiled ? "the model declared no buffer for the reordered input"
+                          : g.world > 1 || cfg.uneven() ? "it is split across ranks"
+                          : rad_lora_source_targeted(b, s.out_tiled) ? "an adapter targets it"
+                          : !rad_op_declared(b, "unit_transpose")
+                              ? "no kernel library declares unit_transpose" : nullptr;
+        if (why) {
+            fprintf(stderr, "radiance: layer %d's out projection is in llama.cpp's tiled head "
+                            "order (%s), which this deployment cannot serve: %s\n", l,
+                    s.out_tiled, why);
+            return RAD_E_UNSUPPORTED;
+        }
+        op_tile = rw(b, RAD_OP(b, "unit_transpose",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", cfg.head_v),
+                                    RAD_INT("outer", cfg.n_head_k), RAD_INT("inner", R),
+                                    RAD_STR("dtype", g.dtype)),
+                         RAD_NOWEIGHTS), {w.o.x}, {w.o_tiled});
+        if (!op_tile) return RAD_E_INVAL;
+        o_t = ActQ{};
+        o_t.x = w.o_tiled;
+        RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_tiled_out", l), g.n_embd, v_dim,
+                                 RAD_SHARD_COL, grp_layer(l), { s.out_tiled }, o_t, w.h.x, 0, {}));
+        /* Only a GEMM over the bf16 plane reads `o_t`: the codes the epilogues write are in the
+         * grouped order. */
+        if (!out.ggml && !out.bf16) {
+            fprintf(stderr, "radiance: layer %d's out projection %s is stored in a form that "
+                            "reads codes, which are written in the grouped head order; a "
+                            "projection in llama.cpp's order must be llama.cpp's blocks or bf16\n",
+                    l, s.out_tiled);
+            return RAD_E_UNSUPPORTED;
+        }
+    } else {
+        /* qwen4exp_lora: linear_attn.out_proj is a LoRA module kind. The plain bf16 view is
+         * taken only when a runtime adapter targets this source (see the gated attn block). */
+        out.plain_bf16_view = s.out && rad_lora_source_targeted(b, s.out);
+        RAD_ARCH_TRY(out.declare(b, nm, g, nm.f("blk.%d.ssm_out", l), g.n_embd, v_dim,
+                                 RAD_SHARD_COL, grp_layer(l), { s.out }, w.o, w.h.x, 0, {},
+                                 cfg.uneven() ? cfg.v_first * cfg.head_v : 0,
+                                 cfg.uneven() ? cfg.v_first * cfg.head_v + v_dim : 0));
+    }
 
     if (g.world > 1)
         op_ar = decl_all_reduce(b, g, w.h.x);
@@ -562,6 +626,17 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                     RAD_NOWEIGHTS),
                 {w.x, w.h.x}, {w.x});
     return RAD_OK;
+}
+
+inline void GdnQ::out_step(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
+    if (!op_tile) {
+        out.step(c, w.o, w.h.x, T, r0, rows);
+        return;
+    }
+    const int64_t v_dim = cfg.v_dim();
+    RAD_ISSUE_N(c, op_tile, rows, brow_slice(w.o.x, r0, rows, v_dim),
+                brow_slice(w.o_tiled, r0, rows, v_dim));
+    out.step(c, o_t, w.h.x, T, r0, rows);
 }
 
 inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
@@ -683,7 +758,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                         bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
                         RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
             q_o.step(c, T, r0, n);
-            out.step(c, w.o, w.h.x, T, r0, n);
+            out_step(c, T, r0, n);
             if (p == 0) pieces->hand(r0, n);
         }
         return;
@@ -868,7 +943,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                             bcol_at(w.in.x, r0, in_w, conv_dim, v_dim, n),
                             RAD_W(w_out_norm), brow_slice(w.o.x, r0, n, v_dim));
                 q_o.step(c, T, r0, n);
-                out.step(c, w.o, w.h.x, T, r0, n);
+                out_step(c, T, r0, n);
                 if (r0 + n < T) pieces->hand(r0, n);
             }
             return;
@@ -885,7 +960,7 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
         q_o.step(c, T, DT, PT);
     }
 
-    out.step(c, w.o, w.h.x, T);
+    out_step(c, T, 0, T);
     if (own_ar && op_ar && !ar_taken(g, T, ar_out, ar_out_take))
         RAD_ISSUE_N(c, op_ar, T * g.n_embd, brows(w.h.x, T), RAD_NONE);
     if (op_add) RAD_ISSUE(c, op_add, brows(w.x, T), brows(w.h.x, T), brows(w.x, T));

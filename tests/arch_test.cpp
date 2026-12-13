@@ -2741,6 +2741,153 @@ TEST(a_qwen4exp_gguf_reads_an_iq4_nl_token_table_as_stored) {
     CHECK_PASSES(b, v);
 }
 
+/* llama.cpp's Q4_K_M .. Q6_K files of Qwen4-35B-A3B (lmstudio's, mradermacher's, LeanQwen's) keep
+ * ssm_out in a K-quant, whose 256-value blocks span two 128-wide value heads, so the reader keeps
+ * it in llama.cpp's tiled head order as ssm_tiled_out (core/format/checkpoint.cpp). The delta net
+ * then puts the gated norm's output into that order -- unit_transpose over 16 key heads of 2 value
+ * heads of 128, gdn_o into gdn_o_tiled -- and the out projection is gemm_nt_ggml at q4_K over
+ * gdn_o_tiled, the file's blocks as stored. A layer whose ssm_out is Q8_0 (blk.2 here, as a file
+ * mixing types by layer has) keeps the grouped path: no transposition, ssm_out over gdn_o.
+ * Decode, prefill and mixed steps lint clean. */
+TEST(a_qwen4exp_gguf_reads_a_k_quant_ssm_out_in_llama_cpp_head_order) {
+    static const char* keys[] = {
+        "gguf_source", "hc_count", "hc_lowrank", "full_attention_interval",
+        "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "output_gate_type", "num_experts", "num_experts_per_tok",
+        "shared_expert_intermediate_size", "ple_layer_ids", "ple_embed_dim",
+        "ngram_size", "heads_per_ngram", "eos_token_id", "split_ngram_parts",
+        "ple_conv_kernel_size", "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by", "indexer_budget",
+        "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+        "rope_parameters.mrope_interleaved", "rope_parameters.mrope_section",
+    };
+    static const char* vals[] = {
+        "1", "4", "256", "4",
+        "0.25", "16", "32",
+        "128", "128", "4",
+        "sigmoid", "256", "8",
+        "512", "2", "2048",
+        "3", "8", "248044", "1",
+        "4", "10000000",
+        "512", "2048",
+        "4", "4", "128",
+        "true", "11 11 10",
+    };
+    RadModelMeta meta{};
+    meta.arch_id     = "qwen4exp";
+    meta.name        = "test-qwen4-35b-a3b-gguf-q4km-tiled-out";
+    meta.quant       = "gguf_ftype_15";
+    meta.n_layers    = 4;
+    meta.n_embd      = 2048;
+    meta.n_head      = 16;
+    meta.n_head_kv   = 2;
+    meta.head_dim    = 256;
+    meta.n_ff        = 512;
+    meta.n_vocab     = 248320;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps     = 1e-6f;
+    meta.rope_theta  = 1e7f;
+    meta.rope_scale  = 1.0f;
+    meta.n_kv        = (int)(sizeof(keys) / sizeof(keys[0]));
+    meta.kv_key      = keys;
+    meta.kv_val      = vals;
+
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    const RadEncoding q4k = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q4_K);
+    const RadEncoding q6 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q6_K);
+    RadBuilder b;
+    b.encs = {
+        { "ffn_gate_up_exps", q4k },          { "ffn_gate_exps", q4k },     { "ffn_up_exps", q4k },
+        { "ffn_down_exps", q6 },
+        { "attn_qkv_gate", q8 },              { "down_inject", q8 },
+        { "ssm_beta_alpha", rad_enc_plain(RAD_F32) },
+        { "blk.0.ssm_tiled_out", q4k },       { "blk.1.ssm_tiled_out", q4k },
+        { "ssm_inz", q8 },                    { "ssm_out", q8 },            { "attn_qg", q8 },
+        { "attn_k.", q8 },                    { "attn_v.", q8 },            { "attn_output", q8 },
+        { "ffn_gate_up_shexp", q8 },          { "ffn_down_shexp", q8 },
+        { "ple_key", q8 },                    { "ple_value", q8 },          { "ple_ngram", q8 },
+        { "token_embd", q8 },                 { "output.weight", q6 },
+    };
+    RadBuildCtx build = build_ctx(0, 1);
+    build.max_tok = 64; build.max_seqs = 2; build.max_ctx = 65536;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &build), RAD_OK);
+
+    auto buf = [&](rad_buf h) -> std::string {
+        return h > 0 && h <= b.bufs.size() ? b.bufs[h - 1].name : std::string("?");
+    };
+    REQUIRE_EQ(count_op(b, "unit_transpose"), 2);
+    for (const RecOp& o : b.ops) {
+        if (o.op != "unit_transpose") continue;
+        CHECK_EQ(pint(&o, "n"), 128ll);
+        CHECK_EQ(pint(&o, "outer"), 16ll);
+        CHECK_EQ(pint(&o, "inner"), 2ll);
+        CHECK_EQ(pstr(&o, "dtype"), std::string("bf16"));
+        REQUIRE_EQ(o.reads.size(), (size_t)1);
+        REQUIRE_EQ(o.writes.size(), (size_t)1);
+        CHECK_EQ(buf(o.reads[0]), std::string("gdn_o"));
+        CHECK_EQ(buf(o.writes[0]), std::string("gdn_o_tiled"));
+    }
+    /* The projections: the two tiled layers' q4_K over gdn_o_tiled, blk.2's Q8_0 over gdn_o. */
+    int tiled = 0, grouped = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op != "gemm_nt_ggml" || o.w.empty() || o.reads.empty()) continue;
+        const std::string& wn = b.weights[o.w[0] - 1].name;
+        if (wn.find("ssm_tiled_out") != std::string::npos) {
+            ++tiled;
+            CHECK_EQ(pstr(&o, "type"), std::string("q4_K"));
+            CHECK_EQ(pint(&o, "K"), 4096ll);
+            CHECK_EQ(buf(o.reads[0]), std::string("gdn_o_tiled"));
+        } else if (wn.find("ssm_out") != std::string::npos) {
+            ++grouped;
+            CHECK_EQ(wn, std::string("blk.2.ssm_out.weight"));
+            CHECK_EQ(pstr(&o, "type"), std::string("q8_0"));
+            CHECK_EQ(buf(o.reads[0]), std::string("gdn_o"));
+        }
+    }
+    CHECK_EQ(tiled, 2);
+    CHECK_EQ(grouped, 1);
+    for (int l = 0; l < 3; ++l) {
+        const std::string t = "blk." + std::to_string(l) + ".ssm_tiled_out.weight";
+        const std::string g = "blk." + std::to_string(l) + ".ssm_out.weight";
+        CHECK_EQ(find_w(b, t) != nullptr, l < 2);
+        CHECK_EQ(find_w(b, g) != nullptr, l == 2);
+    }
+    const RecWeight* w0 = find_w(b, "blk.0.ssm_tiled_out.weight");
+    REQUIRE(w0 != nullptr);
+    CHECK_EQ(w0->d.dtype, rad_enc_plane(&q4k, "codes")->dtype);
+    CHECK_EQ(w0->d.shape[0], (int64_t)2048);
+    CHECK_EQ(w0->d.shape[1], (int64_t)4096);
+
+    auto dk = kit(b, { 1 }, {});
+    auto dv = run_passes(b, qwen4exp_fp8::step, { dk.get() });
+    CHECK_PASSES(b, dv);
+    auto pk = kit(b, {}, { 8 });
+    auto pv = run_passes(b, qwen4exp_fp8::step, { pk.get() });
+    CHECK_PASSES(b, pv);
+    auto mk = kit(b, { 1 }, { 6 }, 12);
+    auto mv = run_passes(b, qwen4exp_fp8::step, { mk.get() });
+    CHECK_PASSES(b, mv);
+    /* Each tiled projection is issued right behind its layer's transposition, over the same
+     * rows. */
+    for (const auto* v : { &dv, &pv, &mv }) {
+        const RadCtx& c = *(*v)[0];
+        int tiles = 0, behind = 0;
+        for (size_t i = 0; i < c.issues.size(); ++i) {
+            const RecOp* o = b.op_of(c.issues[i].op);
+            if (!o) continue;
+            tiles += o->op == "unit_transpose";
+            if (o->op != "gemm_nt_ggml" || o->w.empty() ||
+                b.weights[o->w[0] - 1].name.find("ssm_tiled_out") == std::string::npos)
+                continue;
+            const RecOp* p = i > 0 ? b.op_of(c.issues[i - 1].op) : nullptr;
+            behind += p && p->op == "unit_transpose" && c.issues[i - 1].n == c.issues[i].n;
+        }
+        CHECK_EQ(tiles, 2);
+        CHECK_EQ(behind, 2);
+    }
+}
+
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
     std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);

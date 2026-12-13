@@ -82,6 +82,7 @@
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -160,6 +161,10 @@ struct Layer {
      * attn_qkv_gate, [beta|alpha] as ssm_beta_alpha, and each connection's [down|inject] as
      * hc_{attn,ffn}_down_inject. False for the separate spellings and for a container. */
     bool         gg_qkvz = false, gg_ba = false, gg_attn_di = false, gg_ffn_di = false;
+    /* The layer's ssm_out is in llama.cpp's tiled head order, as the reader keeps a GGUF's whose
+     * blocks span value heads (ssm_tiled_out; rad_block_gdn_q.h). From the GGUF or from a
+     * container converted from one, which holds it under the same name. */
+    bool         gg_out_tiled = false;
 };
 
 /* A per-layer source name: the checkpoint's Hugging Face spelling under the layer prefix `pre`,
@@ -235,6 +240,8 @@ struct Model {
     /* the delta net's */
     ActQ  a_in{}, a_go{};
     rad_buf b_ab = 0, b_gq = 0, b_gk = 0, b_gv = 0, b_gdec = 0, b_beta = 0, b_kkt = 0;
+    /* a_go in llama.cpp's head order, for the layers whose ssm_out is (Layer::gg_out_tiled) */
+    rad_buf b_go_tiled = 0;
 
     /* the routed feed-forward's */
     rad_buf b_rlogits = 0, b_eids = 0, b_ew = 0, b_sorted = 0, b_eoff = 0, b_ecnt = 0;
@@ -928,6 +935,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             if (is_full_attention(l, interval)) continue;
             lay.gg_qkvz = gguf_spells(b, nm, nm.f("blk.%lld.attn_qkv_gate.weight", ll));
             lay.gg_ba   = gguf_spells(b, nm, nm.f("blk.%lld.ssm_beta_alpha.weight", ll));
+            const char* tiled = nm.f("blk.%lld.ssm_tiled_out.weight", ll);
+            RadEncoding te{};
+            lay.gg_out_tiled = gguf_spells(b, nm, tiled) || weight_enc(b, tiled, &te);
         }
     {
         const char* pre0 = "model.language_model.layers";
@@ -1141,6 +1151,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_beta = decl_b(b, nm.f("gdn_beta"), RAD_F32,  {T, m.gcfg.n_head_v});
     m.b_kkt  = decl_b(b, nm.f("gdn_kkt"),  RAD_BF16, {T, m.gcfg.n_head_v, m.gcfg.chunk});
     m.a_go.x = decl_b(b, nm.f("gdn_o"),    g.act_dtype, {T, m.gcfg.n_head_v, m.gcfg.head_v});
+    if (std::any_of(m.layers.begin(), m.layers.end(),
+                    [](const Layer& lay) { return lay.gg_out_tiled; }))
+        m.b_go_tiled = decl_b(b, nm.f("gdn_o_tiled"), g.act_dtype, {T, v_dim});
     RAD_ARCH_TRY(m.a_go.declare_qs(b, nm, g, "gdn_o", v_dim, 0, m.trunk_i8));
     /* The delta net's output epilogue also writes its int8 codes; its prefill quantiser is the
      * int8 one. */
@@ -1340,6 +1353,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     gw.x = m.b_h; gw.h = m.a_x; gw.in = m.a_in; gw.ab = m.b_ab;
     gw.q = m.b_gq; gw.k = m.b_gk; gw.v = m.b_gv;
     gw.gdec = m.b_gdec; gw.beta = m.b_beta; gw.kkt = m.b_kkt; gw.o = m.a_go;
+    gw.o_tiled = m.b_go_tiled;
 
     MoeQ::Wire mw{};
     mw.x = m.b_h; mw.h = m.a_x; mw.hr = m.a_hr;
@@ -1555,8 +1569,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                 "linear_attn.dt_bias", "ssm_dt.bias");
             gs.out_norm = src_l(nm, m.gguf, pre, (long long)l,
                                 "linear_attn.norm.weight", "ssm_norm.weight");
-            gs.out      = src_l(nm, m.gguf, pre, (long long)l,
-                                "linear_attn.out_proj.weight", "ssm_out.weight");
+            if (lay.gg_out_tiled)
+                gs.out_tiled = nm.ckpt("blk.%lld.ssm_tiled_out.weight", (long long)l);
+            else
+                gs.out   = src_l(nm, m.gguf, pre, (long long)l,
+                                 "linear_attn.out_proj.weight", "ssm_out.weight");
             /* A newer GGUF's fused spellings, which the reader regrouped as it does the separate
              * ones (core/format/checkpoint.cpp, qwen4exp_layouts). */
             if (lay.gg_qkvz) gs.in_qkvz = nm.ckpt("blk.%lld.attn_qkv_gate.weight", (long long)l);
@@ -1645,6 +1662,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long) l), g, l, ctx->cvec,
                                       proj_on, m.b_h, m.hccfg.hc, 0, row_gates));
 
+        if (m.calib.records(l) && lay.gg_out_tiled) {
+            fprintf(stderr, "radiance: qwen4exp: layer %lld's ssm_out is in llama.cpp's head "
+                            "order, and a calibration records its input in the grouped one\n",
+                    (long long)l);
+            return RAD_E_UNSUPPORTED;
+        }
         if (m.calib.records(l)) {
             /* Named by the container's weights, which is how a quantiser asks for a Hessian. */
             const ActQ& ao = lay.full ? m.a_attn : m.a_go;
