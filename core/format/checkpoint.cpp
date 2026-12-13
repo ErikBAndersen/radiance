@@ -777,6 +777,18 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
 /* ================================================================== the checkpoint */
 
 int Checkpoint::add_gguf_tensors(const GgufFile& g, const std::string& path) {
+    /* An n-gram table published on its own (an added GGUF whose one tensor is
+     * per_layer_token_embd.weight, as Qwen4-35B-A3B's engram files are) takes the place of the
+     * table the first file carries, as llama.cpp's loader lets an external PLE file do. Some
+     * quantisers keep the table in part 1 in a type the importer does not read (LeanQwen-35B-A3B's
+     * Q4_K_M holds it as Q5_0). Only the first file's own table is replaced: one an earlier added
+     * file brought, and any other name already present, is refused. */
+    const bool table_alone = &g != &gguf_ && g.tensors().size() == 1 &&
+                             g.tensors().front().name == "per_layer_token_embd.weight";
+    auto type_name = [](uint32_t ggml) {
+        const GgufDtype* d = gguf_dtype(ggml);
+        return d ? std::string(d->name) : fmt("ggml type %u", ggml);
+    };
     for (const GgufTensor& t : g.tensors()) {
         SrcTensor s;
         s.name  = t.name;
@@ -790,9 +802,23 @@ int Checkpoint::add_gguf_tensors(const GgufFile& g, const std::string& path) {
             RAD_ERR("%s: '%s' has no readable extent", path.c_str(), t.name.c_str());
             return RAD_E_FORMAT;
         }
-        if (index_.count(s.name)) {
-            RAD_ERR("%s: '%s' is already in %s", path.c_str(), t.name.c_str(), path_.c_str());
-            return RAD_E_INVAL;
+        if (auto it = index_.find(s.name); it != index_.end()) {
+            SrcTensor& had = tensors_[it->second];
+            const GgufTensor* own = gguf_.tensor(s.name);
+            if (!table_alone || !own || had.data != gguf_.tensor_data(*own)) {
+                std::string where = path_;
+                for (const auto& e : extra_gguf_)
+                    if (const GgufTensor* et = e.get() == &g ? nullptr : e->tensor(s.name);
+                        et && e->tensor_data(*et) == had.data)
+                        where = e->path();
+                RAD_ERR("%s: '%s' is already in %s", path.c_str(), t.name.c_str(), where.c_str());
+                return RAD_E_INVAL;
+            }
+            RAD_INFO("%s: '%s' (%s) replaces the one %s holds (%s)", path.c_str(),
+                     t.name.c_str(), type_name(s.ggml).c_str(), path_.c_str(),
+                     type_name(had.ggml).c_str());
+            had = std::move(s);
+            continue;
         }
         index_.emplace(s.name, tensors_.size());
         tensors_.push_back(std::move(s));
@@ -3923,8 +3949,9 @@ int Checkpoint::add_file(const std::string& path) {
     /* Beside a GGUF, another GGUF: a split's other file, or a tensor published on its own (the
      * engram files beside Qwen4-35B-A3B's release hold only per_layer_token_embd.weight, the table
      * a split's second file would). Its tensors join by name; its metadata describes no model and
-     * is not read, so the model is the first file's. Told apart by content, not name, since those
-     * files are named `.gguf_file`. */
+     * is not read, so the model is the first file's. Such a table also replaces one the first file
+     * holds (add_gguf_tensors). Told apart by content, not name, since those files are named
+     * `.gguf_file`. */
     if (kind_ == Gguf) {
         extra_gguf_.push_back(std::make_unique<GgufFile>());
         GgufFile& g = *extra_gguf_.back();
@@ -3935,8 +3962,8 @@ int Checkpoint::add_file(const std::string& path) {
         }
         RAD_TRY(add_gguf_tensors(g, path));
         /* The n-gram table from a file of its own: the divisor its rows imply, as meta_from_gguf
-         * takes it from a table in the first file. One that no padding of the hash's vocabulary
-         * gives is another model's table. */
+         * takes it from a table in the first file (and in place of that one's, when it replaced
+         * it). One that no padding of the hash's vocabulary gives is another model's table. */
         if (const GgufTensor* table = g.tensor("per_layer_token_embd.weight");
             meta_.arch == "qwen4exp" && table && table->n_dims >= 2 &&
             !gguf_.find("qwen4exp.make_ngram_vocab_size_divisible_by")) {

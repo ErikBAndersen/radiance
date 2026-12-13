@@ -6416,3 +6416,73 @@ TEST(a_gguf_added_beside_a_gguf_joins_its_namespace_and_states_the_table_divisor
         CHECK_EQ(divisor(ck), std::string("512"));
     }
 }
+
+/* A table added beside a GGUF that holds its own takes that one's place, as llama.cpp's loader
+ * lets an external PLE file do: LeanQwen-35B-A3B's Q4_K_M keeps its table as Q5_0, which the
+ * importer does not read, and the release's Q8_0 table is used instead. The log names both files
+ * and types, and the divisor follows the added table's rows (640 is the hash's 601 rows padded to
+ * 128, 1024 to 512). Only a file that holds the table alone replaces, and only the first file's
+ * table: a second table after it, a file with more than the table, and any other name already
+ * present are refused, the error naming the file that holds it. */
+TEST(a_table_added_beside_a_gguf_that_holds_one_takes_its_place) {
+    const std::string dir = fresh_dir();
+    const std::vector<GKv> ple = {
+        { "qwen4exp.ple.layers", 9, 0, {}, { 1 } },
+        { "qwen4exp.ple.layer_multipliers", 9, 0, {}, { 3, 5, 7 } },
+        { "qwen4exp.ple.head_vocab_sizes", 9, 0, {}, { 300, 301 } },
+        { "qwen4exp.ple.head_offsets", 9, 0, {}, { 0, 300 } },
+    };
+    /* Rows of 32 values: 22 bytes a row in Q5_0, 34 in Q8_0. */
+    auto table = [](uint32_t type, size_t row_bytes, int64_t rows, uint8_t fill) {
+        return GTensor{ "per_layer_token_embd.weight", type, { 32, (uint64_t)rows },
+                        std::vector<uint8_t>((size_t)rows * row_bytes, fill) };
+    };
+    const GTensor embd{ "token_embd.weight", 0, { 64, 4 }, std::vector<uint8_t>(64 * 4 * 4, 0) };
+    auto divisor = [](const Checkpoint& ck) {
+        const char* d = ck.meta().get("qwen4exp.make_ngram_vocab_size_divisible_by");
+        return d ? std::string(d) : std::string();
+    };
+    write_gguf(dir + "/lean.gguf", qwen4exp_kvs(2, ple), { embd, table(6, 22, 640, 0x55) });
+    write_gguf(dir + "/q8.gguf_file", {}, { table(8, 34, 1024, 0x77) });
+    write_gguf(dir + "/q8b.gguf_file", {}, { table(8, 34, 1024, 0x99) });
+    write_gguf(dir + "/more.gguf_file", {}, { table(8, 34, 1024, 0x77), embd });
+    write_gguf(dir + "/embd.gguf_file", {}, { embd });
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/lean.gguf"), RAD_OK);
+        const SrcTensor* t = ck.find("per_layer_token_embd.weight");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->ggml, 6u);
+        CHECK_EQ(divisor(ck), std::string("128"));
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + "/q8.gguf_file"); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(log.find(dir + "/q8.gguf_file: 'per_layer_token_embd.weight' (q8_0) replaces the "
+                       "one " + dir + "/lean.gguf holds (q5_0)") != std::string::npos);
+        t = ck.find("per_layer_token_embd.weight");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->ggml, 8u);
+        CHECK_EQ(t->shape[0], (int64_t)1024);
+        CHECK_EQ(t->shape[1], (int64_t)32);
+        CHECK_EQ(t->bytes, (int64_t)(1024 * 34));
+        CHECK_EQ(((const uint8_t*)t->data)[0], 0x77);
+        CHECK_EQ(divisor(ck), std::string("512"));
+        CHECK(ck.find("token_embd.weight") != nullptr);
+        /* A second table: the first added file's is not the GGUF's own. */
+        const std::string again = stderr_of([&] { rc = ck.add_file(dir + "/q8b.gguf_file"); });
+        CHECK_EQ(rc, (int)RAD_E_INVAL);
+        CHECK(again.find("is already in " + dir + "/q8.gguf_file") != std::string::npos);
+        CHECK_EQ(((const uint8_t*)ck.find("per_layer_token_embd.weight")->data)[0], 0x77);
+    }
+    for (const char* f : { "/more.gguf_file", "/embd.gguf_file" }) {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/lean.gguf"), RAD_OK);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + f); });
+        CHECK_EQ(rc, (int)RAD_E_INVAL);
+        CHECK(log.find("is already in " + dir + "/lean.gguf") != std::string::npos);
+    }
+    log_set_level(was);
+}

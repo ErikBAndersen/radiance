@@ -155,7 +155,8 @@ public:
     /* Merge one more safetensors file, its tensor names kept: a release that ships its networks
      * as separate single files (ComfyUI's split_files: a diffusion model, a text encoder and a
      * VAE). Beside a GGUF, one more GGUF's tensors (a split's other file, or Qwen4-35B-A3B's
-     * engram table published on its own). A name already present is refused. */
+     * engram table published on its own). A name already present is refused, except that a GGUF
+     * holding the n-gram table alone replaces the table the first GGUF holds, and says so. */
     int add_file(const std::string& path);
     /* Every tensor whose name starts with `from` renamed to start with `to` instead: a release
      * saved from the bare model (transformers' Qwen3_5Model writes `language_model.*`) read under
