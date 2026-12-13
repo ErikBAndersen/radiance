@@ -221,13 +221,15 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
     lib.open_named_or_throw("libr4d", false);
     RadStreamGuard s;
     /* The types a llama.cpp K-quant file's weights take (a Qwen4 Q5_K_M's experts are q5_K, with q8_0
-     * ups and q6_K downs in places), and q4_0, its MTP block's. */
+     * ups and q6_K downs in places; some Q4_K_M files' gates and ups are iq4_xs), and q4_0, its MTP
+     * block's. */
     const Ty types[] = {
         { "q8_0", 8,  { 0 } },
         { "q6_K", 14, { 208 } },
         { "q5_K", 13, { 0, 2 } },
         { "q4_0", 2,  { 0 } },
         { "q4_K", 12, { 0, 2 } },   /* a Q4_K_M file's experts */
+        { "iq4_xs", 23, { 0 } },    /* QUASAR's and Unsloth's Q4_K_M: most gates and ups */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
