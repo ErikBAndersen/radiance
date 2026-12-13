@@ -2240,10 +2240,13 @@ using ggufw::write_gguf;
 
 uint16_t h16(float v) { return rad_f32_to_f16(v); }
 
-/* Eight blocks of 32 (a [4, 64] tensor) of one legacy type, built from the format's definition:
- * block b has scale d_b and minimum m_b, and its element j the code q(b, j). `want` gets the
- * values the definition gives. */
+/* Eight blocks of 32 (a [4, 64] tensor) of one legacy type, or IQ4_NL (Q4_0's bytes, its values
+ * through llama.cpp's kvalues_iq4nl), built from the format's definition: block b has scale d_b
+ * and minimum m_b, and its element j the code q(b, j). `want` gets the values the definition
+ * gives. */
 GTensor legacy_blocks(const char* name, uint32_t type, std::vector<float>* want) {
+    static const int8_t kvalues_iq4nl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
+                                              1,    13,   25,  38,  53,  69,  89,  113 };
     GTensor t{ name, type, { 64, 4 }, {} };
     want->assign(4 * 64, 0.0f);
     for (int b = 0; b < 8; ++b) {
@@ -2263,12 +2266,14 @@ GTensor legacy_blocks(const char* name, uint32_t type, std::vector<float>* want)
                 }
                 break;
             }
-            case 2: case 3: {                                  /* Q4_0: d (q - 8); Q4_1: d q + m */
+            case 2: case 3: case 20: {          /* Q4_0: d (q - 8); Q4_1: d q + m; IQ4_NL: d kv[q] */
                 push16(dh);
                 if (type == 3) push16(mh);
                 for (int j = 0; j < 16; ++j) blk.push_back((uint8_t)(q(j, 4) | (q(j + 16, 4) << 4)));
                 for (int j = 0; j < 32; ++j)
-                    out[j] = type == 2 ? d * (float)(q(j, 4) - 8) : d * (float)q(j, 4) + m;
+                    out[j] = type == 2   ? d * (float)(q(j, 4) - 8)
+                             : type == 3 ? d * (float)q(j, 4) + m
+                                         : d * (float)kvalues_iq4nl[q(j, 4)];
                 break;
             }
             default: {                                         /* Q5_0: d (q - 16); Q5_1: d q + m */
@@ -2583,14 +2588,15 @@ void check_planes_decode_by_definition(const CkptWeight& w) {
 
 TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     const std::string path = fresh_dir() + "/m.gguf";
-    std::vector<float> w8, w51, w40;
+    std::vector<float> w8, w51, w40, w4nl;
     const GTensor q8 = legacy_blocks("t.q8_0", 8, &w8);
     const GTensor q51 = legacy_blocks("t.q5_1", 7, &w51);
     const GTensor g = k_blocks("g", 12, 2, 512, 1), u = k_blocks("u", 12, 3, 512, 2);
     const GTensor s = k_blocks("s", 12, 2, 256, 3), k6 = k_blocks("k6", 14, 2, 256, 4);
     const GTensor q40 = legacy_blocks("t.q4_0", 2, &w40);
     const GTensor q41{ "t.q4_1", 3, { 32, 1 }, std::vector<uint8_t>(20, 0) };
-    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q40, q41 });
+    const GTensor nl = legacy_blocks("t.iq4_nl", 20, &w4nl);
+    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q40, q41, nl });
     Checkpoint ck;
     REQUIRE_EQ(ck.open(path), RAD_OK);
     Program prog;
@@ -2603,6 +2609,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     prog.name_map.push_back(map("t.q4_0", RAD_MAP_COPY, { "t.q4_0" }));
     prog.name_map.push_back(map("t.q4_1", RAD_MAP_COPY, { "t.q4_1" }));
     prog.name_map.push_back(map("t.q5_1", RAD_MAP_COPY, { "t.q5_1" }));
+    prog.name_map.push_back(map("t.iq4_nl", RAD_MAP_COPY, { "t.iq4_nl" }));
     std::string why;
 
     /* Q8_0: the codes plane is each block's quants and the scale plane its d, byte for byte. */
@@ -2663,6 +2670,38 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         int differ = 0;
         for (size_t i = 0; i < w40.size(); ++i) differ += f[i] != w40[i];
         CHECK_EQ(differ, 0);
+    }
+
+    /* IQ4_NL (the token table of Unsloth's UD-Q4_K_XL): the codes in four bits, llama.cpp's table
+     * and d. Packed back a row at a time, as the loader relayouts them for embed_lookup_ggml, the
+     * planes are the file's own blocks, bit for bit. */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.iq4_nl", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        CHECK(has(w.why, "iq4_nl"));
+        REQUIRE(rad_enc_valid(&w.enc));
+        REQUIRE_EQ(w.enc.n_planes, 3);
+        CHECK_EQ(w.enc.plane[1].kind, (uint32_t)RAD_PLANE_TABLE);
+        check_planes_decode_by_definition(w);
+        std::vector<std::vector<uint8_t>> planes;
+        std::vector<float> f;
+        read_planes(w, &planes, &f);
+        int differ = 0;
+        for (size_t i = 0; i < w4nl.size(); ++i) differ += f[i] != w4nl[i];
+        CHECK_EQ(differ, 0);
+        REQUIRE_EQ(planes[1].size(), (size_t)16);
+        CHECK_EQ(std::memcmp(planes[1].data(), lq::ggml::kvalues_iq4nl, 16), 0);
+        const lq::ggml::PackFn pack = lq::ggml::pack_of(20);
+        REQUIRE(pack != nullptr);
+        const int64_t nb = w.cols / 32;
+        std::vector<uint8_t> back(nl.bytes.size(), 0xA5);
+        for (int64_t r = 0; r < w.rows; ++r) {
+            const uint8_t* row[3] = { planes[0].data() + r * (w.cols / 2), nullptr,
+                                      planes[2].data() + r * nb * 2 };
+            pack(row, nb, back.data() + r * nb * 18);
+        }
+        CHECK(back == nl.bytes);
     }
 
     /* Q4_K, gate and up joined along rows: the planes decode to the block definition, and a
