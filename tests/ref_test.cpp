@@ -1124,6 +1124,8 @@ TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
         { "iq1_s",   19, { offsetof(lq::ggml::block_iq1_s, d) } },
         { "iq3_xxs", 18, { offsetof(lq::ggml::block_iq3_xxs, d) } },
         { "iq4_xs",  23, { offsetof(lq::ggml::block_iq4_xs, d) } },
+        { "q2_0",    42, { offsetof(lq::ggml::block_q2_0, d) } },    /* Prism's Ternary Bonsai */
+        { "q1_0",    41, { offsetof(lq::ggml::block_q1_0, d) } },    /* Prism's Bonsai */
     };
     uint64_t seed = 0x2545F4914F6CDD1Dull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
@@ -1285,6 +1287,8 @@ TEST(moe_gemm_ggml_routes_rows_to_native_block_experts) {
         { "q4_0",    2,  { offsetof(lq::ggml::block_q4_0, d) } },
         { "q4_K",    12, { offsetof(lq::ggml::block_q4_K, d), offsetof(lq::ggml::block_q4_K, dmin) } },
         { "iq4_xs",  23, { offsetof(lq::ggml::block_iq4_xs, d) } },   /* some Q4_K_M files' gates and ups */
+        { "q2_0",    42, { offsetof(lq::ggml::block_q2_0, d) } },
+        { "q1_0",    41, { offsetof(lq::ggml::block_q1_0, d) } },
     };
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
@@ -1365,53 +1369,63 @@ TEST(moe_gemm_ggml_routes_rows_to_native_block_experts) {
 /* The vocabulary ops over native blocks, in the engine's form (relayouted bytes at the declared
  * shape): logits_gemm_ggml equals gemm_nt_ggml over the same head bit for bit (f32 logits), and
  * embed_lookup_ggml writes each id's dequantised row times `mult`, zeros for padding and for ids
- * outside a vocab-parallel slice, and refuses an id past a whole vocabulary. */
+ * outside a vocab-parallel slice, and refuses an id past a whole vocabulary. q6_K a block a row;
+ * q2_0 and q1_0 (a Bonsai file's head and token table) several. */
 TEST(vocab_ggml_ops_read_native_blocks) {
-    const uint32_t type = 14;                                  /* q6_K */
-    const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(type);
-    REQUIRE(k != nullptr);
+    struct Ty { uint32_t type; size_t d_at; int64_t blocks; };
+    const Ty types[] = {
+        { 14, offsetof(lq::ggml::block_q6_K, d), 1 },   /* q6_K */
+        { 42, offsetof(lq::ggml::block_q2_0, d), 4 },   /* q2_0 */
+        { 41, offsetof(lq::ggml::block_q1_0, d), 2 },   /* q1_0 */
+    };
     uint64_t seed = 0x51AB7E5u;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
-    const int64_t V = 6, E = k->block, M = 4, rb = (int64_t)k->block_bytes;
-    std::vector<uint8_t> blocks((size_t)(V * rb));
-    for (uint8_t& b : blocks) b = (uint8_t)rnd();
-    for (int64_t r = 0; r < V; ++r) {
-        const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((8u + rnd() % 8u) << 10) | (rnd() & 0x3FFu));
-        std::memcpy(blocks.data() + r * rb + offsetof(lq::ggml::block_q6_K, d), &h, 2);
+    for (const Ty& ty : types) {
+        const uint32_t type = ty.type;
+        const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(type);
+        REQUIRE(k != nullptr);
+        const char* name = k->name;
+        const int64_t V = 6, E = ty.blocks * k->block, M = 4, rb = ty.blocks * (int64_t)k->block_bytes;
+        std::vector<uint8_t> blocks((size_t)(V * rb));
+        for (uint8_t& b : blocks) b = (uint8_t)rnd();
+        for (int64_t i = 0; i < V * ty.blocks; ++i) {
+            const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((8u + rnd() % 8u) << 10) | (rnd() & 0x3FFu));
+            std::memcpy(blocks.data() + i * (int64_t)k->block_bytes + ty.d_at, &h, 2);
+        }
+        std::vector<float> deq((size_t)(V * E));
+        for (int64_t r = 0; r < V; ++r) lq::ggml::dequant_of(type)(blocks.data() + r * rb, deq.data() + r * E, E);
+        T w(RAD_U8, {V, rb}); w.raw(blocks); w.t.shape[1] = E; w.t.stride[0] = E;
+        T x(RAD_F32, {M, E});
+        for (int64_t i = 0; i < M * E; ++i) x.set(i, std::cos(0.13f * (float)i));
+        T lg(RAD_F32, {M, V}), y(RAD_F32, {M, V});
+        A a; a.t(x).t(w).t(lg).i("M", M).i("n_vocab", V).i("n_embd", E).s("type", name).s("dtype", "f32");
+        REQUIRE_EQ(run("logits_gemm_ggml", a), RAD_OK);
+        REQUIRE_EQ(run("gemm_nt_ggml", A().t(x).t(w).t(y).i("M", M).i("N", V).i("K", E).s("type", name).s("dtype", "f32")), RAD_OK);
+        for (int64_t i = 0; i < M * V; ++i) CHECK_EQ(lg.at(i), y.at(i));
+        /* the gather: ids 4, -1 (padding), 0, 5 on the whole vocabulary, mult 0.5 */
+        T tok(RAD_I32, {M}); tok.n({4, -1, 0, 5});
+        T e(RAD_F32, {M, E});
+        REQUIRE_EQ(run("embed_lookup_ggml", A().t(tok).t(w).t(e).i("M", M).i("n_embd", E).i("n_vocab", V).s("type", name).s("dtype", "f32").d("mult", 0.5)), RAD_OK);
+        const int64_t ids[] = {4, -1, 0, 5};
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t i = 0; i < E; ++i)
+                CHECK_EQ(e.at(m * E + i), ids[m] < 0 ? 0.0f : deq[(size_t)(ids[m] * E + i)] * 0.5f);
+        /* a slice [3, 6) of a larger vocabulary: id 4 is its row 1, ids 0 and -1 zeros */
+        T e2(RAD_F32, {M, E});
+        A c; c.t(tok).t(w).t(e2).i("M", M).i("n_embd", E).i("n_vocab", 3).i("vocab_offset", 3)
+               .s("type", name).s("dtype", "f32");
+        REQUIRE_EQ(run("embed_lookup_ggml", c, 0, 2), RAD_OK);
+        for (int64_t i = 0; i < E; ++i) {
+            CHECK_EQ(e2.at(0 * E + i), deq[(size_t)(1 * E + i)]);
+            CHECK_EQ(e2.at(1 * E + i), 0.0f);
+            CHECK_EQ(e2.at(2 * E + i), 0.0f);
+            CHECK_EQ(e2.at(3 * E + i), deq[(size_t)(2 * E + i)]);
+        }
+        /* an id past a whole vocabulary fails */
+        T bad(RAD_I32, {M}); bad.n({0, 1, 6, 2});
+        A d; d.t(bad).t(w).t(e).i("M", M).i("n_embd", E).i("n_vocab", V).s("type", name).s("dtype", "f32");
+        CHECK(run("embed_lookup_ggml", d) < 0);
     }
-    std::vector<float> deq((size_t)(V * E));
-    for (int64_t r = 0; r < V; ++r) lq::ggml::dequant_of(type)(blocks.data() + r * rb, deq.data() + r * E, E);
-    T w(RAD_U8, {V, rb}); w.raw(blocks); w.t.shape[1] = E; w.t.stride[0] = E;
-    T x(RAD_F32, {M, E});
-    for (int64_t i = 0; i < M * E; ++i) x.set(i, std::cos(0.13f * (float)i));
-    T lg(RAD_F32, {M, V}), y(RAD_F32, {M, V});
-    A a; a.t(x).t(w).t(lg).i("M", M).i("n_vocab", V).i("n_embd", E).s("type", "q6_K").s("dtype", "f32");
-    REQUIRE_EQ(run("logits_gemm_ggml", a), RAD_OK);
-    REQUIRE_EQ(run("gemm_nt_ggml", A().t(x).t(w).t(y).i("M", M).i("N", V).i("K", E).s("type", "q6_K").s("dtype", "f32")), RAD_OK);
-    for (int64_t i = 0; i < M * V; ++i) CHECK_EQ(lg.at(i), y.at(i));
-    /* the gather: ids 4, -1 (padding), 0, 5 on the whole vocabulary, mult 0.5 */
-    T tok(RAD_I32, {M}); tok.n({4, -1, 0, 5});
-    T e(RAD_F32, {M, E});
-    REQUIRE_EQ(run("embed_lookup_ggml", A().t(tok).t(w).t(e).i("M", M).i("n_embd", E).i("n_vocab", V).s("type", "q6_K").s("dtype", "f32").d("mult", 0.5)), RAD_OK);
-    const int64_t ids[] = {4, -1, 0, 5};
-    for (int64_t m = 0; m < M; ++m)
-        for (int64_t i = 0; i < E; ++i)
-            CHECK_EQ(e.at(m * E + i), ids[m] < 0 ? 0.0f : deq[(size_t)(ids[m] * E + i)] * 0.5f);
-    /* a slice [3, 6) of a larger vocabulary: id 4 is its row 1, ids 0 and -1 zeros */
-    T e2(RAD_F32, {M, E});
-    A c; c.t(tok).t(w).t(e2).i("M", M).i("n_embd", E).i("n_vocab", 3).i("vocab_offset", 3)
-           .s("type", "q6_K").s("dtype", "f32");
-    REQUIRE_EQ(run("embed_lookup_ggml", c, 0, 2), RAD_OK);
-    for (int64_t i = 0; i < E; ++i) {
-        CHECK_EQ(e2.at(0 * E + i), deq[(size_t)(1 * E + i)]);
-        CHECK_EQ(e2.at(1 * E + i), 0.0f);
-        CHECK_EQ(e2.at(2 * E + i), 0.0f);
-        CHECK_EQ(e2.at(3 * E + i), deq[(size_t)(2 * E + i)]);
-    }
-    /* an id past a whole vocabulary fails */
-    T bad(RAD_I32, {M}); bad.n({0, 1, 6, 2});
-    A d; d.t(bad).t(w).t(e).i("M", M).i("n_embd", E).i("n_vocab", V).s("type", "q6_K").s("dtype", "f32");
-    CHECK(run("embed_lookup_ggml", d) < 0);
 }
 
 /* embed_lookup_planes over the planes libquant imports a GGUF table as (llama.cpp's blocks

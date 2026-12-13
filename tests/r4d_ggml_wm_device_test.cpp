@@ -7,8 +7,10 @@
 // slot dropped. Every output is held to a double reference over libquant's dequantiser (llama.cpp's
 // formulas): a misread block layout moves a row by a sizable share of its l1 norm, while the bound allows the
 // WMMA's f32 sums over offset codes. The grouped rows are also compared with the dense GEMM's row for their
-// token and expert, and the count that agree bit for bit is reported. A second test runs the same blocks
-// inside the decode bands (M = 4, 16 sorted rows), where the types are read by their block decoders.
+// token and expert, and the count that agree bit for bit is reported. q2_0 and q1_0 (Prism's Bonsai files)
+// have no WMMA form: past the bands the tiled kernel reads them, held to the same reference. A second test
+// runs the same blocks inside the decode bands (M = 4, 16 sorted rows), where the types are read by their
+// block decoders.
 // Ordinary host CTest skips this; the explicit card entry is the hardware gate. No model weights required.
 #include "rad_test.h"
 #include "rad_abi.h"
@@ -231,6 +233,8 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         { "q4_0", 2,  { 0 } },
         { "q4_K", 12, { 0, 2 } },   /* a Q4_K_M file's experts */
         { "iq4_xs", 23, { 0 } },    /* QUASAR's and Unsloth's Q4_K_M: most gates and ups */
+        { "q2_0", 42, { 0 } },      /* Ternary Bonsai: the tiled kernel, no WMMA form */
+        { "q1_0", 41, { 0 } },      /* Bonsai: likewise */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
@@ -253,6 +257,7 @@ TEST(ggml_device_rows_in_the_decode_bands_match_the_dequant) {
     const Ty types[] = {
         { "q8_0", 8,  { 0 } },  { "q6_K", 14, { 208 } }, { "q5_K", 13, { 0, 2 } },
         { "q4_0", 2,  { 0 } },  { "q4_K", 12, { 0, 2 } }, { "iq4_xs", 23, { 0 } },
+        { "q2_0", 42, { 0 } },  { "q1_0", 41, { 0 } },    /* Prism's Bonsai files */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
