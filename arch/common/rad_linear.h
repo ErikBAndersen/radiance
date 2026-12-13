@@ -26,6 +26,7 @@
 
 #include "rad_arch.h"
 #include "rad_ggml.h"
+#include "rad_had.h"
 
 #include <cstring>
 #include <vector>
@@ -1045,6 +1046,10 @@ struct LinearQ {
      * activation like `bf16`: the type's name, and the values one block covers along K. */
     const char* ggml = nullptr;
     int64_t    ggml_block = 0;
+    /* With `ggml`: a weight stored in prism-ml's Walsh-Hadamard basis (encoding "hadN",
+     * rad_had.h). Its input is rotated by `had` into a buffer of its own before the GEMM, which
+     * reads the type's planes as they are; op 0 for a weight that is not rotated. */
+    HadRotate  had;
     /* Symmetric INT4/INT8 with F16 group scales, like the dense Gemma W4A8 grid.
      * Its WMMA activation order and one F32 scale per row differ from i8a8h. */
     bool       row_i8 = false;
@@ -1510,8 +1515,10 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
     viewed = view;
     probed_i8 = !view && known && (linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_wnh(enc));
     probed_g8 = known ? linear_w8h_group(enc) : (int64_t)RAD_SCALE_GROUP;
-    /* llama.cpp's blocks are read against the bf16 plane, as a bf16 weight is. */
-    const bool blocks = known && ggml_type_of(enc);
+    /* llama.cpp's blocks are read against the bf16 plane, as a bf16 weight is; so are they when
+     * stored in a Walsh-Hadamard basis, which had_rotate reads from that plane. */
+    int64_t had_n = 0;
+    const bool blocks = known && ggml_type_of(enc, nullptr, &had_n);
     reads_x = g.w_bf16 || plain || view || probed_i8 || blocks ||
               (known && (linear_is_w4(enc) || linear_is_row_i8(enc)));
     return RAD_OK;
@@ -1608,8 +1615,15 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
      * relayouted into llama.cpp's native blocks at load (docs/OPS.md). Ahead of the bf16 branch,
      * since a bf16 model (g.w_bf16) imported from a GGUF ships its linears this way. A block's
      * values run along K, so row parts and row slices apply as for bf16; a column slice (and this
-     * rank's K) must be whole blocks. */
-    ggml = known ? ggml_type_of(enc, &ggml_block) : nullptr;
+     * rank's K) must be whole blocks.
+     *
+     * Stored in prism-ml's Walsh-Hadamard basis ("hadN", rad_had.h): the same GEMM over the type's
+     * planes (a view without the sign table), reading `a.x` rotated by had_rotate -- the signs,
+     * then the normalised transform -- into a buffer of this linear's own, so the block that
+     * declares it needs no change. */
+    int64_t had_n = 0;
+    ggml = known ? ggml_type_of(enc, &ggml_block, &had_n) : nullptr;
+    had = HadRotate{};
     if (ggml) {
         if (stored) {
             fprintf(stderr, "radiance: '%s' views '%s', which only a block-fp8 linear may\n", wn,
@@ -1628,17 +1642,27 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
                     (long long)K, col ? " from a slice that cuts a block" : "");
             return RAD_E_INVAL;
         }
+        if (had_n > 0)
+            RAD_ARCH_TRY(had_refuse(b, g, wn, had_n, src,
+                                    a_full_k > K || (shard == RAD_SHARD_COL && g.world > 1)));
         RowParts rp;
         RAD_ARCH_TRY(rp.set(row_parts, 1, 1, base, "rows"));
-        w = decl_w_n(b, wn, ggml_codes_dtype(enc), { N, K }, access, shard, grp, 0, rp.w, rp.n);
+        w = had_n > 0 ? decl_view(b, wn, nullptr, had_type_planes(nm, enc), ggml_codes_dtype(enc),
+                                  { N, K }, access, shard, grp, rp.w, rp.n)
+                      : decl_w_n(b, wn, ggml_codes_dtype(enc), { N, K }, access, shard, grp, 0,
+                                 rp.w, rp.n);
         if (!w) return RAD_E_INVAL;
         if (span_hi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, w, span_lo, span_hi));
+        const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
+        if (had_n > 0)
+            RAD_ARCH_TRY(had.declare(b, nm, g, nm.f("%s.had_x", base), wn, enc, K, hi, false,
+                                     access, grp, a.x));
         op = rw(b, RAD_OP(b, "gemm_nt_ggml",
-                   RAD_PARAMS(RAD_RANGE("M", lo, max_rows > 0 ? max_rows : g.max_tok),
+                   RAD_PARAMS(RAD_RANGE("M", lo, hi),
                               RAD_INT("N", N), RAD_INT("K", K), RAD_STR("type", ggml),
                               RAD_STR("dtype", g.dtype)),
                    RAD_WEIGHTS(w)),
-               { a.x }, { y });
+               { had.op ? had.y : a.x }, { y });
         return op ? RAD_OK : RAD_E_INVAL;
     }
 
@@ -2049,6 +2073,13 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
         RAD_ISSUE_N(c, op, rows, brow_slice(row_q, 0, rows, K),
                     brow_slice(row_scale, 0, rows, 1), RAD_W(w), RAD_W(ws),
                     brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
+        return;
+    }
+    if (ggml && had.op) {
+        /* the rotated rows start at their buffer's first row: they live only until the GEMM */
+        had.step(c, a.x, r0, rows);
+        RAD_ISSUE_N(c, op, rows, brow_slice(had.y, 0, rows, K), RAD_W(w),
+                    brow_slice(y, yr, rows, N));
         return;
     }
     if (bf16 || ggml) {
