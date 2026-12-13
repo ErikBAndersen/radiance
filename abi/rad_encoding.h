@@ -83,6 +83,19 @@
  *              of group g as one matrix, element j * 128 + i the output j for the unit input e_i,
  *              composed exactly (f64) and rounded to f16. It is stored because a kernel that
  *              applies the rotation as a matrix must not compute one at load (rad_abi.h).
+ *   "hadN"     T = D . H_N / sqrt(N): D = diag(t.signs) when TABLE "t.signs" i8 [1 x cols] is
+ *              present (+-1 a column; without it D = I), then the orthonormal Sylvester Hadamard
+ *              block-diagonally over groups of N columns (N a power of two dividing cols) --
+ *              prism-ml's Walsh-Hadamard basis, llama.cpp's prism.hadamard (W_f = W . D . H).
+ *              Nothing is folded into a scale: the planes are the file's as they are. Decoding is
+ *              w = v . H_N / sqrt(N) . D (H_N symmetric, D its own inverse); a linear rotates its
+ *              activation, x . D . H_N / sqrt(N) -- the signs first, then the normalised transform
+ *              (docs/OPS.md `had_rotate`) -- and reads the planes as they are; a row looked up from
+ *              a table stored so is rotated back (`had_rotate` with `inverse`). One transform
+ *              serves both uses: a lookup table whose rows are h . D . H (llama.cpp's
+ *              inverse_weight_names) is the same v = w . T, so a tied head reads it as a linear.
+ *              An engine that does not know the name refuses the weight (rad_enc_valid), rather
+ *              than reading rotated values as plain ones.
  *
  * Pure C, header-only, like the rest of abi/.
  */
@@ -115,7 +128,7 @@ typedef struct RadEncPlane {
 
 typedef struct RadEncoding {
     char        scheme[RAD_ENC_STR];      /* "plain" | "affine" | a quantiser's own */
-    char        transform[RAD_ENC_STR];   /* "" | "fwhtN" | "perm" | "givens" */
+    char        transform[RAD_ENC_STR];   /* "" | "fwhtN" | "perm" | "givens" | "hadN" */
     int32_t     n_planes;
     int32_t     reserved;
     RadEncPlane plane[RAD_ENC_MAX_PLANES];
@@ -238,6 +251,32 @@ static inline int64_t rad_enc_fwht(const RadEncoding* e) {
     if (!memchr(e->transform, '\0', RAD_ENC_STR)) return -1;
     if (!rad_enc_parse_pos_ll(e->transform + 4, &n) || n < 2 || (n & (n - 1)) != 0) return -1;
     return (int64_t)n;
+}
+
+/* The block N of a "hadN" transform, 0 when the transform is not one, -1 when it is malformed. */
+static inline int64_t rad_enc_had(const RadEncoding* e) {
+    long long n = 0;
+    if (!e || strncmp(e->transform, "had", 3) != 0) return 0;
+    if (!memchr(e->transform, '\0', RAD_ENC_STR)) return -1;
+    if (!rad_enc_parse_pos_ll(e->transform + 3, &n) || n < 2 || (n & (n - 1)) != 0) return -1;
+    return (int64_t)n;
+}
+
+/* `e` with its transform taken off: the name cleared and the transform's tables (the "t." planes)
+ * dropped, every other plane kept in its order. The planes a kernel reads as they are, for one
+ * that leaves the transform to its activation: the GGUF block GEMMs read a "hadN" weight's planes
+ * as their type's (rad_ggml.h ggml_type_of, the ggml layouts' checks) while `had_rotate` rotates
+ * the input. A transform's tables come after the planes they transform, so the kept planes keep
+ * their indices. */
+static inline RadEncoding rad_enc_untransformed(const RadEncoding* e) {
+    RadEncoding o;
+    int i;
+    rad_enc_clear(&o);
+    if (!e) return o;
+    memcpy(o.scheme, e->scheme, RAD_ENC_STR);
+    for (i = 0; i < e->n_planes && i < RAD_ENC_MAX_PLANES; ++i)
+        if (strncmp(e->plane[i].role, "t.", 2) != 0) o.plane[o.n_planes++] = e->plane[i];
+    return o;
 }
 
 /* The number of independently rotated row parts of a "givens" weight: the width of its "t.part"
@@ -368,6 +407,17 @@ static inline int rad_enc_valid(const RadEncoding* e) {
     t = e->transform;
     if (!t[0]) return 1;
     if (!strncmp(t, "fwht", 4)) return rad_enc_fwht(e) > 0;
+    if (!strncmp(t, "had", 3)) {
+        /* its one table, the signs, after every plane it transforms */
+        const int is = rad_enc_find(e, "t.signs");
+        if (rad_enc_had(e) <= 0) return 0;
+        for (i = 0; i < e->n_planes; ++i)
+            if (!strncmp(e->plane[i].role, "t.", 2) && i != is) return 0;
+        if (is >= 0 && (is != e->n_planes - 1 || e->plane[is].kind != RAD_PLANE_TABLE ||
+                        e->plane[is].dtype != RAD_I8 || e->plane[is].extent[0] != 1))
+            return 0;
+        return 1;
+    }
     if (!strcmp(t, "perm")) return rad_enc_find(e, "t.perm") > 0;
     if (!strcmp(t, "givens")) {
         const int ip = rad_enc_find(e, "t.pairs"), ia = rad_enc_find(e, "t.angle");

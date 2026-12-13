@@ -447,6 +447,81 @@ TEST(a_givens_transform_with_channel_scales_inverts) {
     for (int k = 0; k < K; ++k) CHECK(std::fabs(out[k] - w[k]) < 1e-5f);
 }
 
+/* "hadN", prism-ml's Walsh-Hadamard basis: valid with its one table, the i8 signs [1 x cols], as
+ * the last plane, or with none (sign mode identity); refused by an engine that does not know it
+ * (the name is all it would see) and malformed in every other spelling. The planes without the
+ * transform are the type's own, in their order. Decoding undoes it: w = v . H / sqrt(N) . D, so a
+ * row stored as v = w . D . H / sqrt(N) (built here in f64, the way the Bonsai files fold their
+ * weights) comes back to w. */
+TEST(a_hadamard_basis_with_its_signs_decodes_back_to_the_weight) {
+    RadEncoding e = rad_enc_affine(RAD_I8, RAD_F16, 1, 32);
+    rad_enc_copy_str(e.transform, "had8");
+    CHECK(rad_enc_valid(&e));                               /* identity signs */
+    CHECK_EQ(rad_enc_had(&e), (int64_t)8);
+    CHECK_EQ(enc_name(e), std::string("i8*f16[1x32]/had8"));
+    rad_enc_add_table(&e, "t.signs", RAD_I8, 1, 64);
+    CHECK(rad_enc_valid(&e));
+    const RadEncoding bare = rad_enc_untransformed(&e);
+    const RadEncoding want = rad_enc_affine(RAD_I8, RAD_F16, 1, 32);
+    CHECK(rad_enc_equal(&bare, &want));
+
+    RadEncoding x = e;
+    rad_enc_copy_str(x.transform, "had96");                 /* not a power of two */
+    CHECK(!rad_enc_valid(&x));
+    CHECK_EQ(rad_enc_had(&x), (int64_t)-1);
+    x = e;
+    x.plane[2].dtype = RAD_F32;                             /* signs are i8 */
+    CHECK(!rad_enc_valid(&x));
+    x = e;
+    x.plane[2].extent[0] = 2;                               /* one row */
+    CHECK(!rad_enc_valid(&x));
+    x = rad_enc_affine(RAD_I8, RAD_F16, 1, 32);
+    rad_enc_add_table(&x, "t.signs", RAD_I8, 1, 64);
+    rad_enc_add_plane(&x, "zero", RAD_U8, 1, 32);           /* the table comes last */
+    rad_enc_copy_str(x.transform, "had8");
+    CHECK(!rad_enc_valid(&x));
+    x = e;
+    rad_enc_add_table(&x, "t.perm", RAD_I32, 1, 64);        /* a table of another transform */
+    CHECK(!rad_enc_valid(&x));
+    x = rad_enc_plain(RAD_BF16);
+    rad_enc_copy_str(x.transform, "had8");                  /* a plain weight has no transform */
+    CHECK(!rad_enc_valid(&x));
+
+    /* two rows of 16 columns, two groups of 8: v = w . D . H8 / sqrt(8), stored exactly as f32 */
+    const int K = 16, N = 8;
+    float w[2][16], vq[2][16];
+    int8_t sg[16];
+    for (int c = 0; c < K; ++c) sg[c] = (c * 7 + 3) % 5 < 2 ? -1 : 1;
+    for (int r = 0; r < 2; ++r)
+        for (int c = 0; c < K; ++c) w[r][c] = 0.25f * (float)((r * 31 + c * 13) % 17 - 8);
+    for (int r = 0; r < 2; ++r)
+        for (int g = 0; g < K; g += N)
+            for (int c = 0; c < N; ++c) {
+                double acc = 0.0;
+                for (int k = 0; k < N; ++k)
+                    acc += (double)w[r][g + k] * sg[g + k] *
+                           ((__builtin_popcount((unsigned)(k & c)) & 1) ? -1.0 : 1.0);
+                vq[r][g + c] = (float)(acc / std::sqrt((double)N));
+            }
+    RadEncoding f = unit_affine();
+    rad_enc_add_table(&f, "t.signs", RAD_I8, 1, K);
+    rad_enc_copy_str(f.transform, "had8");
+    REQUIRE(rad_enc_valid(&f));
+    const float one = 1.0f;
+    const void* planes[3] = { vq, &one, sg };
+    EncodedView v;
+    enc_view(f, 2, K, planes, &v);
+    float out[2][16];
+    REQUIRE_EQ(enc_decode_rows(v, 0, 2, &out[0][0]), RAD_OK);
+    for (int r = 0; r < 2; ++r)
+        for (int c = 0; c < K; ++c) CHECK(std::fabs(out[r][c] - w[r][c]) < 1e-5f);
+    /* a group wider than the row */
+    rad_enc_copy_str(f.transform, "had32");
+    enc_view(f, 2, K, planes, &v);
+    std::string why;
+    CHECK_EQ(enc_decode_rows(v, 0, 2, &out[0][0], &why), RAD_E_SHAPE);
+}
+
 TEST(a_givens_weight_with_two_parts_undoes_each_rows_own_rotation) {
     /* Two rows over 4 columns, each its own part (row 0 ends part 0, row 1 ends part 1). The
      * tables stack part-major, t.scale has one row per part, and row r decodes with its part's. */
