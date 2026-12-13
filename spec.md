@@ -616,6 +616,7 @@ which people, logs and `rad-info` read; kernels read the struct:
 | `m2xfp4:codes=fp4_e2m1[1x1],scale=e8m0[1x32],meta=u8[1x32]` | M2XFP: MXFP4 with a metadata byte a group |
 | codes `u4`, `scale u6[1x32] . f16[1x256]`, `min u6[1x32] . f16[1x256]` | llama.cpp's Q4_K |
 | codes `u4`, `table i8{1x16}`, two scale levels | IQ4_XS |
+| codes `u2` into `table i8{1x4}` (-1, 0, 1, 2), `scale f16[1x64]` | Q2_0 (Prism's Ternary Bonsai); Q1_0 is `u1` into `{-1, +1}` under `f16[1x128]` |
 | codes `u8[1x8]` into `grid u8{256x8}`, `signs`, two scale levels | IQ2_XXS |
 | codes `u4` scaled, `scale f16[0x1]` beside the group scale | AWQ's column scale, unfolded |
 | `perm` with `t.perm i32{1xK}` | GPTQ's act-order |
@@ -722,10 +723,12 @@ would a container's: block FP8, MXFP4 trunk weights, M2XFP4 and ParoQuant are re
   `fp4_e2m1*e8m0[1x32]`, byte for byte;
 - GGUF `F32`, `F16` and `BF16`.
 
-A GGUF `Q8_0`, `Q4_K`, `Q5_K` or `Q6_K` tensor is not trivial, because its blocks interleave what
-the planes of §4.1 hold apart. `rad-convert` imports it without a recipe as those planes, bit for
-bit, and the loader refuses it with that hint. Other GGUF block types are dequantised for a recipe
-or refused.
+A GGUF `Q8_0`, `Q4_K`, `Q5_K` or `Q6_K` tensor (and `Q4_0`, `Q5_1`, `IQ4_NL`, `IQ4_XS`, `IQ2_XXS`,
+`Q2_0`, `Q1_0`) is not trivial, because its blocks interleave what the planes of §4.1 hold apart.
+`rad-convert` imports it without a recipe as those planes, bit for bit, and the loader refuses it
+with that hint. Other GGUF block types are dequantised for a recipe or refused. GGUF type 42 is
+upstream ggml's `Q2_0` and 43 its `F8_E4M3`; the llama.cpp checkout this reader started from
+(06938ac12) used 42-44 for local types, and a file it wrote is told apart by its tensors' sizes.
 
 **A torch.save file beside the safetensors is read as data** (`core/format/torch_zip.h`), for a
 model part that ships only that way (Fish Audio drama-3's `codec.pth`): its tensors join the

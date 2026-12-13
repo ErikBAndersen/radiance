@@ -18,17 +18,17 @@
  *         row's 32-value units (lane = unit mod 32), each unit decoded into registers and dotted
  *         with every activation row, the activation chunk staged once a block in LDS as f32. A
  *         wave butterfly closes each sum. Up to 8 activation rows a pass, 16 in two.
- *   WMMA  (above the decode bands; every block type but iq4_nl): gg_wm_kernel, RDNA4's
- *         v_wmma_f32_16x16x16_bf16 on bf16-exact unscaled grid values with each scale group's f32
- *         scale applied once to the group's f32 partial (see its section): libref's weight values,
- *         another summation order.
- *   tiled (the rest: the float form, IQ4_NL, K not a multiple of 128): 128 x 128 output tiles, the
- *         weight tile dequantised into LDS once a 32-value slab and reused by 128 activation rows,
- *         the next slab's raw blocks prefetched into registers; f32 multiply-add on 8 x 8 register
- *         tiles.
- * A unit is 32 values of one block in four groups of 8 consecutive values; for the K-quants its
- * groups follow llama.cpp's own bit layout (Q6_K: one l-range of 8 over the four quarter planes of
- * a half), so every byte a lane loads is used once.
+ *   WMMA  (above the decode bands; the block types with a Wq<T>, gg_wm_type): gg_wm_kernel,
+ *         RDNA4's v_wmma_f32_16x16x16_bf16 on bf16-exact unscaled grid values with each scale
+ *         group's f32 scale applied once to the group's f32 partial (see its section): libref's
+ *         weight values, another summation order.
+ *   tiled (the rest: the float form, IQ4_NL, Q2_0, Q1_0, K not a multiple of 128): 128 x 128
+ *         output tiles, the weight tile dequantised into LDS once a 32-value slab and reused by 128
+ *         activation rows, the next slab's raw blocks prefetched into registers; f32 multiply-add
+ *         on 8 x 8 register tiles.
+ * A unit is 32 values of one block (Q2_0's half block, Q1_0's quarter) in four groups of 8
+ * consecutive values; for the K-quants its groups follow llama.cpp's own bit layout (Q6_K: one
+ * l-range of 8 over the four quarter planes of a half), so every byte a lane loads is used once.
  *
  * Block formats and the I-quant grids follow ggml (ggml-common.h, ggml-quants.c) and llama.cpp's
  * ggml-cuda mmvq/mmq (MIT, the ggml authors), used as a design reference; the grid tables below
@@ -675,7 +675,8 @@ __constant__ __attribute__((aligned(16))) float kGgIq4nlValues[16] = { -127.0f, 
  * but Q5_K, Q4_K and IQ4_XS (176-, 144- and 136-byte blocks), so those types read 16-bit words; Q5_K,
  * Q4_K and IQ4_XS read dwords (gg_dw). */
 enum : int {
-    GG_Q8_0 = 0, GG_Q5_K, GG_Q6_K, GG_IQ4_NL, GG_IQ2_XXS, GG_IQ1_S, GG_IQ3_XXS, GG_Q4_0, GG_Q4_K, GG_IQ4_XS, GG_F32, GG_NTYPES
+    GG_Q8_0 = 0, GG_Q5_K, GG_Q6_K, GG_IQ4_NL, GG_IQ2_XXS, GG_IQ1_S, GG_IQ3_XXS, GG_Q4_0, GG_Q4_K, GG_IQ4_XS,
+    GG_Q2_0, GG_Q1_0, GG_F32, GG_NTYPES
 };
 /* The types whose blocks are read as dwords: their weight must be 4-byte aligned. */
 constexpr bool gg_dw(int t) { return t == GG_Q5_K || t == GG_Q4_K || t == GG_IQ4_XS; }
@@ -894,6 +895,46 @@ template <> struct Gg<GG_Q4_0> {
             const uint32_t by = gg_byte(r[1 + 2 * (G & 1) + t / 4], t % 4);
             w[t] = d * (float)((int)(G >= 2 ? (by >> 4) : (by & 0xFu)) - 8);
         }
+    }
+};
+
+/* Q2_0: d, qs[16] (64 values). y[j] = (c - 1) * d, c = (qs[j / 4] >> 2 (j % 4)) & 3: Prism's Ternary
+ * Bonsai (its files use codes 0..2; 3, +2, is read too). A unit is half a block, its eight qs bytes
+ * two words; group G is bytes 2G and 2G + 1. 18-byte blocks, read as 16-bit words. */
+template <> struct Gg<GG_Q2_0> {
+    static constexpr int QK = 64, BB = 18, UPB = 2, NR = 3, TB = 0;
+    __device__ static __forceinline__ void load(const uint8_t* b, int u, uint32_t* r) {
+        r[0] = gg_u16(b);
+        r[1] = gg_d32a2(b + 2 + 8 * u);
+        r[2] = gg_d32a2(b + 6 + 8 * u);
+    }
+    __device__ static __forceinline__ int goff(int u, int g) { return 32 * u + 8 * g; }
+    template <int G>
+    __device__ static __forceinline__ void dec(const uint32_t* r, int, const void*, float* w) {
+        const float d = gg_h2f(r[0]);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t q = (gg_byte(r[1 + (G >> 1)], 2 * (G & 1) + t / 4) >> (2 * (t % 4))) & 3u;
+            w[t] = (float)((int)q - 1) * d;
+        }
+    }
+};
+
+/* Q1_0: d, qs[16] (128 values). y[j] = bit j % 8 of qs[j / 8] ? d : -d: Prism's Bonsai. A unit is a
+ * quarter block, its four qs bytes one word; group G is byte G. */
+template <> struct Gg<GG_Q1_0> {
+    static constexpr int QK = 128, BB = 18, UPB = 4, NR = 2, TB = 0;
+    __device__ static __forceinline__ void load(const uint8_t* b, int u, uint32_t* r) {
+        r[0] = gg_u16(b);
+        r[1] = gg_d32a2(b + 2 + 4 * u);
+    }
+    __device__ static __forceinline__ int goff(int u, int g) { return 32 * u + 8 * g; }
+    template <int G>
+    __device__ static __forceinline__ void dec(const uint32_t* r, int, const void*, float* w) {
+        const float d = gg_h2f(r[0]), nd = -d;
+        const uint32_t by = gg_byte(r[1], G);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) w[t] = ((by >> t) & 1u) ? d : nd;
     }
 };
 
@@ -3683,6 +3724,7 @@ constexpr GgType kGgTypes[] = {
     { "iq2_xxs", GG_IQ2_XXS, 256, 66, 2048 }, { "iq1_s", GG_IQ1_S, 256, 50, 16384 },
     { "iq3_xxs", GG_IQ3_XXS, 256, 98, 1024 }, { "q4_0", GG_Q4_0, 32, 18, 0 },
     { "q4_K", GG_Q4_K, 256, 144, 0 },      { "iq4_xs", GG_IQ4_XS, 256, 136, 64 },
+    { "q2_0", GG_Q2_0, 64, 18, 0 },        { "q1_0", GG_Q1_0, 128, 18, 0 },
 };
 const GgType* gg_type(const char* s) {
     if (!s) return nullptr;
@@ -3768,6 +3810,8 @@ int gg_launch_gemv(RadStream s, int ty, int rpw, bool moe, bool f32out, const Gg
     case GG_Q4_0: return GG_CALL_GEMV(GG_Q4_0);
     case GG_Q4_K: return GG_CALL_GEMV(GG_Q4_K);
     case GG_IQ4_XS: return GG_CALL_GEMV(GG_IQ4_XS);
+    case GG_Q2_0: return GG_CALL_GEMV(GG_Q2_0);
+    case GG_Q1_0: return GG_CALL_GEMV(GG_Q1_0);
     case GG_F32: return GG_CALL_GEMV(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3834,6 +3878,8 @@ int gg_launch_md(RadStream s, int ty, int UK, int xmx, const GgMdArgs& A, unsign
     case GG_Q4_0: return GG_CALL_MD(GG_Q4_0);
     case GG_Q4_K: return GG_CALL_MD(GG_Q4_K);
     case GG_IQ4_XS: return GG_CALL_MD(GG_IQ4_XS);
+    case GG_Q2_0: return GG_CALL_MD(GG_Q2_0);
+    case GG_Q1_0: return GG_CALL_MD(GG_Q1_0);
     case GG_F32: return GG_CALL_MD(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3867,6 +3913,8 @@ int gg_launch_tiled(RadStream s, int ty, int bm, bool moe, bool f32out, const Gg
     case GG_Q4_0: return GG_CALL_TILED(GG_Q4_0);
     case GG_Q4_K: return GG_CALL_TILED(GG_Q4_K);
     case GG_IQ4_XS: return GG_CALL_TILED(GG_IQ4_XS);
+    case GG_Q2_0: return GG_CALL_TILED(GG_Q2_0);
+    case GG_Q1_0: return GG_CALL_TILED(GG_Q1_0);
     case GG_F32: return GG_CALL_TILED(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3889,6 +3937,14 @@ int gg_launch_wm_t(bool moe, bool f32out, RadStream s, const GgTiledArgs& A, dim
     if (moe) return R4D_EMIT(s, (gg_wm_kernel<T, MT, true, uint16_t>), grid, dim3(256), lds, A);
     if (f32out) return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, float>), grid, dim3(256), lds, A);
     return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, uint16_t>), grid, dim3(256), lds, A);
+}
+
+/* The types with a Wq<T> (the WMMA kernel's B-fragment decoder): the only ones gg_launch_wm takes, so
+ * both GEMMs ask this before choosing it. IQ4_NL, Q2_0, Q1_0 and the float form have none and stay on the
+ * tiled kernel at every M past the decode bands. */
+constexpr bool gg_wm_type(int ty) {
+    return ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS || ty == GG_Q8_0 || ty == GG_Q6_K ||
+           ty == GG_Q5_K || ty == GG_Q4_0 || ty == GG_Q4_K || ty == GG_IQ4_XS;
 }
 
 int gg_launch_wm(RadStream s, int ty, bool moe, bool f32out, const GgTiledArgs& A, dim3 grid) {
@@ -3924,6 +3980,8 @@ int gg_launch_embed(RadStream s, int ty, const int32_t* tok, const uint8_t* w, l
     case GG_Q4_0: return GG_CALL_EMBED(GG_Q4_0);
     case GG_Q4_K: return GG_CALL_EMBED(GG_Q4_K);
     case GG_IQ4_XS: return GG_CALL_EMBED(GG_IQ4_XS);
+    case GG_Q2_0: return GG_CALL_EMBED(GG_Q2_0);
+    case GG_Q1_0: return GG_CALL_EMBED(GG_Q1_0);
     case GG_F32: return GG_CALL_EMBED(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -4040,8 +4098,9 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     A.y = y->data; A.y_ld = y_ld;
     A.M = (int)M; A.N = (int)N; A.K = (int)K;
     A.x_al = x_al; A.tab_bytes = (int)tb;
-    /* The WMMA kernel (factored scales) for every block type but iq4_nl and the float form. */
-    if (x_al && ty != GG_F32 && ty != GG_IQ4_NL && K % (2 * kWmS) == 0 && (N + kWmBN - 1) / kWmBN <= 65535) {
+    /* The WMMA kernel (factored scales) for the block types with a Wq<T> (not iq4_nl, q2_0, q1_0 or the
+     * float form). */
+    if (x_al && gg_wm_type(ty) && K % (2 * kWmS) == 0 && (N + kWmBN - 1) / kWmBN <= 65535) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (M + bmw - 1) / bmw, gyw = (N + kWmBN - 1) / kWmBN;
         return gg_launch_wm(s, ty, false, logits, A, dim3((unsigned)gx, (unsigned)gyw));
@@ -4172,7 +4231,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
         long long xb = room > 0 ? room / ((bf ? 2 : 4) * K) : 0;
         if (xb > T) xb = T;
         /* The I-quants' chunk buffers (md_step_stg): RPW rows of 4 blocks a wave, 16 waves. */
-        const long long uk_ = K / gt->qk * (gt->qk == 256 ? 8 : 1);
+        const long long uk_ = K / 32;                     /* 32-value units a row */
         const bool iq = ty == GG_IQ1_S || ty == GG_IQ2_XXS;
         const long long rwave = iq ? (uk_ <= 160 ? 4 : 2) * ((4 * gt->bb + 15) / 16 * 16) : 0;
         const long long rbytes = rwave * 16;
@@ -4205,8 +4264,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
             const int per_cu = (int)(65536 / lds);
             const long long gq = (long long)gg_cu_count() * (per_cu < 1 ? 1 : per_cu);
             const unsigned grid = (unsigned)(gq < 1 ? 1 : gq);
-            const int UK = (int)(K / gt->qk * (gt->qk == 256 ? 8 : 1));
-            const int ukf = ty == GG_F32 ? (int)(K / 32) : UK;
+            const int ukf = (int)(K / 32);                  /* 32-value units a row, any type */
             const int xmx = bf ? kMdXM : 1;
             return gg_launch_md(s, ty, ukf, xmx, A, grid, lds, chain);
         }
@@ -4257,9 +4315,7 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
      * Q4_0 MTP block those files carry): 16 MT-row tiles. gg_launch_wm_t builds the MoE form for all nine;
      * at prefill the scalar f32 tiled kernel below made the q5_K experts' GEMM 9-12x slower a call than
      * IQR's on an R9700. */
-    const bool wm_ty = ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS || ty == GG_Q8_0 || ty == GG_Q6_K ||
-                       ty == GG_Q5_K || ty == GG_Q4_0 || ty == GG_Q4_K || ty == GG_IQ4_XS;
-    if (A.x_al && wm_ty && K % (2 * kWmS) == 0) {
+    if (A.x_al && gg_wm_type(ty) && K % (2 * kWmS) == 0) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
         if (gy > 65535 || gx > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);

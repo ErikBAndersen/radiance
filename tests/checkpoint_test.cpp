@@ -12,6 +12,7 @@
 #include "format/encoding.h"
 #include "format/ngram_table.h"
 #include "format/recipe.h"
+#include "text/gguf.h"
 #include "../libquant/lq_ggml_planes.h"
 #include "../libquant/lq_ggml_dequant.h"
 #include "rad_plugin.h"
@@ -2391,6 +2392,92 @@ TEST(a_gguf_iq2_xxs_tensor_imports_and_decodes_as_llama_cpp) {
     CHECK_EQ(bad, 0);
 }
 
+/* GGUF type 42 is upstream ggml's Q2_0 (64 values in 18 bytes; Prism's Ternary Bonsai files) and 43
+ * its F8_E4M3, where the llama.cpp checkout this reader was first written against (06938ac12) used
+ * 42..44 for three types of its own: rad4_q8, rad4_q4 and rad4_q4k. The reader reads a file in the
+ * numbering its tensors' sizes fit -- each tensor's bytes run to the next one's offset, less under
+ * an alignment of padding -- so a Q2_0 file reads as Q2_0 and a file of the old types still reads,
+ * renumbered so that nothing takes a rad4_q8 tensor for a Q2_0 one; a file both numberings fit, or
+ * neither, or whose tensors disagree, is refused by name. */
+TEST(gguf_types_42_to_44_are_read_in_the_numbering_their_sizes_fit) {
+    const std::string dir = fresh_dir();
+    auto bytes = [](size_t n, uint8_t seed) {
+        std::vector<uint8_t> b(n);
+        for (size_t i = 0; i < n; ++i) b[i] = (uint8_t)(seed + 37 * i);
+        return b;
+    };
+    const GTensor norm{ "t.norm", 0, { 4 }, bytes(16, 1) };
+    /* Q2_0 [3, 128]: 6 blocks, 108 bytes (rad4_q8 would be 408). An F8_E4M3 [1, 32] alone could be
+     * either (32 bytes, or rad4_q4's 20 padded to 32); beside the Q2_0 it is upstream's too. */
+    const GTensor q20{ "t.q2_0", 42, { 128, 3 }, bytes(108, 2) };
+    const GTensor f8{ "t.f8", 43, { 32, 1 }, bytes(32, 3) };
+    {
+        const std::string path = dir + "/up.gguf";
+        REQUIRE(write_gguf(path, {}, { q20, f8, norm }));
+        GgufFile g;
+        REQUIRE_EQ(g.open(path.c_str()), RAD_OK);
+        const GgufTensor* t = g.tensor("t.q2_0");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->ggml_type, 42u);
+        REQUIRE(gguf_dtype(t->ggml_type) != nullptr);
+        CHECK_EQ(std::string(gguf_dtype(t->ggml_type)->name), std::string("q2_0"));
+        CHECK_EQ(t->bytes, (uint64_t)108);
+        CHECK_EQ(std::memcmp(g.tensor_data(*t), q20.bytes.data(), 108), 0);
+        const GgufTensor* e = g.tensor("t.f8");
+        REQUIRE(e != nullptr);
+        CHECK_EQ(e->ggml_type, 43u);
+        CHECK_EQ(std::string(gguf_dtype(e->ggml_type)->name), std::string("f8_e4m3"));
+        CHECK_EQ(e->bytes, (uint64_t)32);
+        const GgufTensor* n = g.tensor("t.norm");
+        REQUIRE(n != nullptr);
+        CHECK_EQ(std::memcmp(g.tensor_data(*n), norm.bytes.data(), 16), 0);
+    }
+    /* The checkout's own: rad4_q8 [2, 64] (136 bytes; Q2_0 would be 36), rad4_q4 [1, 64] (40),
+     * rad4_q4k [1, 256] (144; upstream has no 44). */
+    const GTensor r8{ "t.r8", 42, { 64, 2 }, bytes(136, 4) };
+    const GTensor r4{ "t.r4", 43, { 64, 1 }, bytes(40, 5) };
+    const GTensor r4k{ "t.r4k", 44, { 256, 1 }, bytes(144, 6) };
+    {
+        const std::string path = dir + "/old.gguf";
+        REQUIRE(write_gguf(path, {}, { r8, r4, r4k, norm }));
+        GgufFile g;
+        REQUIRE_EQ(g.open(path.c_str()), RAD_OK);
+        const char* want[][2] = { { "t.r8", "rad4_q8" }, { "t.r4", "rad4_q4" }, { "t.r4k", "rad4_q4k" } };
+        const GTensor* src[] = { &r8, &r4, &r4k };
+        for (int i = 0; i < 3; ++i) {
+            const GgufTensor* t = g.tensor(want[i][0]);
+            REQUIRE(t != nullptr);
+            CHECK(t->ggml_type != 42u && t->ggml_type != 43u && t->ggml_type != 44u);
+            REQUIRE(gguf_dtype(t->ggml_type) != nullptr);
+            CHECK_EQ(std::string(gguf_dtype(t->ggml_type)->name), std::string(want[i][1]));
+            CHECK_EQ(t->bytes, (uint64_t)src[i]->bytes.size());
+            CHECK_EQ(std::memcmp(g.tensor_data(*t), src[i]->bytes.data(), src[i]->bytes.size()), 0);
+            CHECK(lq::ggml::plane_kind(t->ggml_type) == nullptr);   /* not a ggml block type */
+        }
+        CHECK_EQ(std::memcmp(g.tensor_data(*g.tensor("t.norm")), norm.bytes.data(), 16), 0);
+    }
+    /* Refused: only the ambiguous F8_E4M3 [1, 32]; a type-42 [1, 64] of 64 bytes (Q2_0's 18 leave
+     * more than an alignment of padding, rad4_q8's 68 do not fit); a Q2_0 beside a rad4_q8. */
+    struct Bad { const char* file; std::vector<GTensor> ts; const char* says; };
+    const Bad bad[] = {
+        { "both.gguf", { f8, norm }, "refusing to guess" },
+        { "neither.gguf", { GTensor{ "t.odd", 42, { 64, 1 }, bytes(64, 7) }, norm },
+          "'t.odd' of type 42 (1 x 64) fits neither upstream ggml's q2_0 nor the 06938ac12 "
+          "checkout's rad4_q8" },
+        { "mixed.gguf", { q20, r8 }, "'t.q2_0' fits only upstream ggml's numbering" },
+    };
+    for (const Bad& b : bad) {
+        const std::string path = dir + "/" + b.file;
+        REQUIRE(write_gguf(path, {}, b.ts));
+        GgufFile g;
+        LogErrors errs;
+        CHECK_EQ(g.open(path.c_str()), RAD_E_FORMAT);
+        CHECK(!g.is_open());
+        CHECK(has(errs.text(), b.says));
+        if (!has(errs.text(), b.says)) std::fprintf(stderr, "    %s: %s\n", b.file, errs.text().c_str());
+    }
+}
+
 TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
     const std::string dir = fresh_dir();
     const std::string path = dir + "/m.gguf";
@@ -2553,6 +2640,23 @@ GTensor k_blocks(const char* name, uint32_t type, int64_t rows, int64_t cols, ui
     return t;
 }
 
+/* `rows` x `cols` blocks of Q2_0 (type 42, 64 values in 18 bytes) or Q1_0 (41, 128 in 18), every
+ * code bit random -- Q2_0's code 3 (+2) included -- under a finite f16 d. */
+GTensor bonsai_blocks(const char* name, uint32_t type, int64_t rows, int64_t cols, uint32_t seed) {
+    GTensor t{ name, type, { (uint64_t)cols, (uint64_t)rows }, {} };
+    uint32_t x = seed;
+    for (int64_t b = 0; b < rows * cols / (type == 42 ? 64 : 128); ++b) {
+        const uint16_t h = h16(0.03125f * (float)(1 + (b + seed) % 9));
+        t.bytes.push_back((uint8_t)h);
+        t.bytes.push_back((uint8_t)(h >> 8));
+        for (int i = 0; i < 16; ++i) {
+            x = x * 1664525u + 1013904223u;
+            t.bytes.push_back((uint8_t)(x >> 24));
+        }
+    }
+    return t;
+}
+
 /* Every plane of `w` through ckpt_plane_rows, and the weight those planes decode to. */
 void read_planes(const CkptWeight& w, std::vector<std::vector<uint8_t>>* planes,
                  std::vector<float>* values) {
@@ -2602,7 +2706,9 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     const GTensor q41{ "t.q4_1", 3, { 32, 1 }, std::vector<uint8_t>(20, 0) };
     const GTensor nl = legacy_blocks("t.iq4_nl", 20, &w4nl);
     const GTensor x4 = k_blocks("t.iq4_xs", 23, 3, 512, 7);
-    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q40, q41, nl, x4 });
+    const GTensor b2 = bonsai_blocks("t.q2_0", 42, 3, 256, 8);
+    const GTensor b1 = bonsai_blocks("t.q1_0", 41, 2, 384, 9);
+    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q40, q41, nl, x4, b2, b1 });
     Checkpoint ck;
     REQUIRE_EQ(ck.open(path), RAD_OK);
     Program prog;
@@ -2617,6 +2723,8 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     prog.name_map.push_back(map("t.q5_1", RAD_MAP_COPY, { "t.q5_1" }));
     prog.name_map.push_back(map("t.iq4_nl", RAD_MAP_COPY, { "t.iq4_nl" }));
     prog.name_map.push_back(map("t.iq4_xs", RAD_MAP_COPY, { "t.iq4_xs" }));
+    prog.name_map.push_back(map("t.q2_0", RAD_MAP_COPY, { "t.q2_0" }));
+    prog.name_map.push_back(map("t.q1_0", RAD_MAP_COPY, { "t.q1_0" }));
     std::string why;
 
     /* Q8_0: the codes plane is each block's quants and the scale plane its d, byte for byte. */
@@ -2747,6 +2855,46 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
             pack(row, nb, back.data() + r * nb * 136);
         }
         CHECK(back == x4.bytes);
+    }
+
+    /* Q2_0 and Q1_0 (Prism's Ternary Bonsai and Bonsai linears): the codes as they are in two bits
+     * (one), the levels {-1, 0, 1, 2} ({-1, +1}) and d. The planes decode to llama.cpp's
+     * dequantize_row_q2_0 (q1_0) and, packed back a row at a time as the loader relayouts them for
+     * gemm_nt_ggml, are the file's own blocks, bit for bit -- code 3 (+2) included, which Prism's
+     * files never write. */
+    for (const GTensor* bt : { &b2, &b1 }) {
+        const bool two = bt->type == 42;
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, bt->name.c_str(), false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        CHECK(has(w.why, two ? "q2_0" : "q1_0"));
+        CHECK_EQ(w.rows, (int64_t)bt->ne[1]);
+        CHECK_EQ(w.cols, (int64_t)bt->ne[0]);
+        REQUIRE(rad_enc_valid(&w.enc));
+        REQUIRE_EQ(w.enc.n_planes, 3);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)(two ? RAD_U2 : RAD_U1));
+        CHECK_EQ(w.enc.plane[1].kind, (uint32_t)RAD_PLANE_TABLE);
+        CHECK_EQ(w.enc.plane[2].block[1], (int64_t)(two ? 64 : 128));
+        check_planes_decode_by_definition(w);
+        std::vector<std::vector<uint8_t>> planes;
+        std::vector<float> f, want((size_t)(w.rows * w.cols));
+        read_planes(w, &planes, &f);
+        lq::ggml::dequant_of(bt->type)(bt->bytes.data(), want.data(), w.rows * w.cols);
+        int differ = 0;
+        for (size_t i = 0; i < want.size(); ++i) differ += f[i] != want[i];
+        CHECK_EQ(differ, 0);
+        static const int8_t l2[4] = { -1, 0, 1, 2 }, l1[2] = { -1, 1 };
+        REQUIRE_EQ(planes[1].size(), (size_t)(two ? 4 : 2));
+        CHECK_EQ(std::memcmp(planes[1].data(), two ? l2 : l1, two ? 4 : 2), 0);
+        const lq::ggml::PackFn pack = lq::ggml::pack_of(bt->type);
+        REQUIRE(pack != nullptr);
+        const int64_t qk = two ? 64 : 128, nb = w.cols / qk, cb = w.cols / (two ? 4 : 8);
+        std::vector<uint8_t> back(bt->bytes.size(), 0xA5);
+        for (int64_t r = 0; r < w.rows; ++r) {
+            const uint8_t* row[3] = { planes[0].data() + r * cb, nullptr, planes[2].data() + r * nb * 2 };
+            pack(row, nb, back.data() + r * nb * 18);
+        }
+        CHECK(back == bt->bytes);
     }
 
     /* Q4_K, gate and up joined along rows: the planes decode to the block definition, and a
@@ -4604,7 +4752,7 @@ TEST(raon_mhc_fuses_the_release_selectors_into_the_plugin_triple) {
 TEST(ggml_pack_inverts_unpack_for_every_block) {
     const uint32_t types[] = { 8 /* q8_0 */, 13 /* q5_K */, 14 /* q6_K */, 20 /* iq4_nl */,
                                16 /* iq2_xxs */, 19 /* iq1_s */, 18 /* iq3_xxs */, 2 /* q4_0 */,
-                               12 /* q4_K */, 23 /* iq4_xs */ };
+                               12 /* q4_K */, 23 /* iq4_xs */, 42 /* q2_0 */, 41 /* q1_0 */ };
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (uint32_t ty : types) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty);
@@ -4691,6 +4839,8 @@ TEST(ggml_native_dequant_equals_the_plane_decode) {
         { 19, { offsetof(lq::ggml::block_iq1_s, d) } },
         { 18, { offsetof(lq::ggml::block_iq3_xxs, d) } },
         { 23, { offsetof(lq::ggml::block_iq4_xs, d) } },
+        { 42, { offsetof(lq::ggml::block_q2_0, d) } },
+        { 41, { offsetof(lq::ggml::block_q1_0, d) } },
     };
     uint64_t seed = 0xD1B54A32D192ED03ull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };

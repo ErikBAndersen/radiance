@@ -4767,13 +4767,14 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
  * routed experts of a Q5_K_M file and Q4_0 its MTP block, which gemm_nt_ggml / moe_gemm_ggml serve
  * as they are; IQ4_NL the token table of Unsloth's UD-Q4_K_XL, which embed_lookup_ggml reads; IQ4_XS
  * the expert gates and ups of several Q4_K_M files (Unsloth's UD-Q4_K_M among them) and some files'
- * ssm_out. */
+ * ssm_out; Q2_0 and Q1_0 the linears of Prism's Ternary Bonsai and Bonsai files. */
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
     if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
         ggml_type != lq::ggml::GGML_TYPE_Q4_0 && ggml_type != lq::ggml::GGML_TYPE_IQ4_NL &&
         ggml_type != lq::ggml::GGML_TYPE_IQ4_XS &&
         ggml_type != lq::ggml::GGML_TYPE_Q5_K && ggml_type != lq::ggml::GGML_TYPE_Q6_K &&
-        ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS && ggml_type != lq::ggml::GGML_TYPE_Q5_1)
+        ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS && ggml_type != lq::ggml::GGML_TYPE_Q5_1 &&
+        ggml_type != lq::ggml::GGML_TYPE_Q2_0 && ggml_type != lq::ggml::GGML_TYPE_Q1_0)
         return false;
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
     if (!pk) return false;

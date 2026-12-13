@@ -30,12 +30,16 @@
  *            zero bf16 [1x32] = -delta
  *   iq1_m    codes u11 [1x8]; grid i8 {2048x8}; scale u4 [1x16] = 2ls+1; scale.1 f16 [1x256] = d
  *            (assembled from the scale words' top nibbles); zero bf16 [1x8] = -delta
+ *   q2_0     codes u2 = q; table i8 {1x4} = {-1, 0, 1, 2}; scale f16 [1x64] = d
+ *   q1_0     codes u1 = the bit; table i8 {1x2} = {-1, +1}; scale f16 [1x128] = d
  *
  * Each line is llama.cpp's dequantize_row_<type> rewritten in the affine order (q = code | grid |
  * table, negated by its sign, less its zero, times every scale level, less every min level):
- * q4_1's `q*d + m` is `q*d - (-m)`, iq1's `dl*(grid + delta)` is `(grid - (-delta))*scale*d`, and
- * the IQ2/IQ3 `d*(0.5 + ls)*0.25` is `(2ls+1)*d/8`. Nothing is rounded: every plane holds a block
- * value exactly, so the planes convert back to the same GGUF blocks.
+ * q4_1's `q*d + m` is `q*d - (-m)`, iq1's `dl*(grid + delta)` is `(grid - (-delta))*scale*d`, the
+ * IQ2/IQ3 `d*(0.5 + ls)*0.25` is `(2ls+1)*d/8`, q2_0's `(q - 1)*d` is `table[q]*d` and q1_0's
+ * `bit ? d : -d` is `table[bit]*d` (q2_0's table keeps the code for +2, which Prism's ternary files
+ * never write, so any block comes back). Nothing is rounded: every plane holds a block value
+ * exactly, so the planes convert back to the same GGUF blocks.
  *
  * The 1/8 and 1/4 are a per-tensor level, not folded into d. d/8 in f16 is exact only while it
  * stays normal (d >= 2^-11), and an IQ2 d is about a super-block's largest value over 155. On
@@ -334,6 +338,24 @@ void unpack_iq4_xs(const void* v, int64_t nb, uint8_t* const* row) {
     s.flush();
 }
 
+/* q2_0 and q1_0: value j's two bits (one bit) are where the u2 (u1) plane keeps element j, so a
+ * block's codes are its qs bytes as they are. */
+void unpack_q2_0(const void* v, int64_t nb, uint8_t* const* row) {
+    const block_q2_0* b = (const block_q2_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        std::memcpy(row[0] + (QK2_0 / 4) * i, b[i].qs, QK2_0 / 4);
+        put16(row[2], i, b[i].d);
+    }
+}
+
+void unpack_q1_0(const void* v, int64_t nb, uint8_t* const* row) {
+    const block_q1_0* b = (const block_q1_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        std::memcpy(row[0] + (QK1_0 / 8) * i, b[i].qs, QK1_0 / 8);
+        put16(row[2], i, b[i].d);
+    }
+}
+
 /* IQ2 and IQ3: a sign byte covers eight values, bit j for value j. That is the u1 plane's own
  * order, so a group of eight's signs is one byte of it. */
 void unpack_iq2_xxs(const void* v, int64_t nb, uint8_t* const* row) {
@@ -570,6 +592,22 @@ void pack_iq4_xs(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+void pack_q2_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q2_0* b = (block_q2_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        std::memcpy(b[i].qs, row[0] + (QK2_0 / 4) * i, QK2_0 / 4);
+        b[i].d = get16(row[2], i);
+    }
+}
+
+void pack_q1_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q1_0* b = (block_q1_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        std::memcpy(b[i].qs, row[0] + (QK1_0 / 8) * i, QK1_0 / 8);
+        b[i].d = get16(row[2], i);
+    }
+}
+
 /* get_scale_min_k4 run backwards: sub-block j's 6-bit scale and min into the 12 scale bytes. */
 inline void k4_put_scale_min(int j, uint32_t d, uint32_t m, uint8_t* q) {
     if (j < 4) {
@@ -715,7 +753,13 @@ const PackEntry kPacks[] = {
     { GGML_TYPE_IQ2_XXS, pack_iq2_xxs },
     { GGML_TYPE_IQ3_XXS, pack_iq3_xxs },
     { GGML_TYPE_IQ1_S,   pack_iq1_s },
+    { GGML_TYPE_Q2_0,    pack_q2_0 },
+    { GGML_TYPE_Q1_0,    pack_q1_0 },
 };
+
+/* q2_0's and q1_0's levels: the values their codes stand for, before d. */
+const int8_t kQ2_0Levels[4] = { -1, 0, 1, 2 };
+const int8_t kQ1_0Levels[2] = { -1, 1 };
 
 }  /* namespace */
 
@@ -741,6 +785,8 @@ const PlaneKind kPlaneKinds[] = {
     { "iq3_s",   GGML_TYPE_IQ3_S,   QK_K,   sizeof(block_iq3_s),   unpack_iq3_s },
     { "iq1_s",   GGML_TYPE_IQ1_S,   QK_K,   sizeof(block_iq1_s),   unpack_iq1_s },
     { "iq1_m",   GGML_TYPE_IQ1_M,   QK_K,   sizeof(block_iq1_m),   unpack_iq1_m },
+    { "q2_0",    GGML_TYPE_Q2_0,    QK2_0,  sizeof(block_q2_0),    unpack_q2_0 },
+    { "q1_0",    GGML_TYPE_Q1_0,    QK1_0,  sizeof(block_q1_0),    unpack_q1_0 },
 };
 
 PackFn pack_of(uint32_t type) {
@@ -846,19 +892,30 @@ RadEncoding encoding_of(ggml_type t) {
             plane("scale.1", RAD_F16, 256);
             plane("zero", RAD_BF16, t == GGML_TYPE_IQ1_S ? 32 : 8);
             break;
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q1_0: {
+            const bool two = t == GGML_TYPE_Q2_0;
+            plane("codes", two ? RAD_U2 : RAD_U1, 1);
+            rad_enc_add_table(&e, "table", RAD_I8, 1, two ? 4 : 2);
+            plane("scale", RAD_F16, two ? QK2_0 : QK1_0);
+            break;
+        }
     }
     return e;
 }
 
-/* The planes all rows share (a codebook, IQ4's levels, IQ2/IQ3's 1/8 or 1/4). Every call writes
- * them in full, because rad-convert decodes each call's rows as soon as they are written. */
+/* The planes all rows share (a codebook, IQ4's, q2_0's or q1_0's levels, IQ2/IQ3's 1/8 or 1/4).
+ * Every call writes them in full, because rad-convert decodes each call's rows as soon as they are
+ * written. */
 void write_shared(ggml_type t, const RadEncoding& e, void* const* planes) {
     for (int i = 0; i < e.n_planes; ++i) {
         const RadEncPlane& p = e.plane[i];
         uint8_t* out = (uint8_t*)planes[i];
         if (!out) continue;
         if (!std::strcmp(p.role, "table")) {
-            std::memcpy(out, kvalues_iq4nl, 16);
+            if (t == GGML_TYPE_Q2_0) std::memcpy(out, kQ2_0Levels, sizeof kQ2_0Levels);
+            else if (t == GGML_TYPE_Q1_0) std::memcpy(out, kQ1_0Levels, sizeof kQ1_0Levels);
+            else std::memcpy(out, kvalues_iq4nl, 16);
         } else if (!std::strcmp(p.role, "grid")) {
             switch (t) {
                 case GGML_TYPE_IQ2_XXS: fill_grid(out, iq2xxs_grid, 256); break;
