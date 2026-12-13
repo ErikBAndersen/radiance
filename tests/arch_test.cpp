@@ -2639,6 +2639,108 @@ TEST(a_qwen4exp_gguf_serves_its_mtp_block_as_the_draft_head) {
     CHECK_PASSES(b, v);
 }
 
+/* Unsloth's UD-Q4_K_XL of Qwen4-35B-A3B keeps its token table IQ4_NL (its head Q6_K, a Q8_0 trunk,
+ * Q4_K gates and ups, Q5_K downs and MTP block). The table is read as stored: the trunk's lookup
+ * and the draft head's are embed_lookup_ggml at iq4_nl over the table's u4 codes, the logits
+ * logits_gemm_ggml at q6_K, and a decode step lints clean. */
+TEST(a_qwen4exp_gguf_reads_an_iq4_nl_token_table_as_stored) {
+    static const char* keys[] = {
+        "gguf_source", "hc_count", "hc_lowrank", "full_attention_interval",
+        "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "output_gate_type", "num_experts", "num_experts_per_tok",
+        "shared_expert_intermediate_size", "ple_layer_ids", "ple_embed_dim",
+        "ngram_size", "heads_per_ngram", "eos_token_id", "split_ngram_parts",
+        "ple_conv_kernel_size", "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by", "indexer_budget",
+        "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+        "rope_parameters.mrope_interleaved", "rope_parameters.mrope_section",
+        "mtp_num_hidden_layers",
+    };
+    static const char* vals[] = {
+        "1", "4", "256", "4",
+        "0.25", "16", "32",
+        "128", "128", "4",
+        "sigmoid", "256", "8",
+        "512", "2", "2048",
+        "3", "8", "248044", "1",
+        "4", "10000000",
+        "512", "2048",
+        "4", "4", "128",
+        "true", "11 11 10",
+        "1",
+    };
+    RadModelMeta meta{};
+    meta.arch_id     = "qwen4exp";
+    meta.name        = "test-qwen4-35b-a3b-gguf-ud-q4kxl";
+    meta.quant       = "gguf_ftype_15";
+    meta.n_layers    = 4;
+    meta.n_embd      = 2048;
+    meta.n_head      = 16;
+    meta.n_head_kv   = 2;
+    meta.head_dim    = 256;
+    meta.n_ff        = 512;
+    meta.n_vocab     = 248320;
+    meta.n_ctx_train = 1048576;
+    meta.rms_eps     = 1e-6f;
+    meta.rope_theta  = 1e7f;
+    meta.rope_scale  = 1.0f;
+    meta.n_kv        = (int)(sizeof(keys) / sizeof(keys[0]));
+    meta.kv_key      = keys;
+    meta.kv_val      = vals;
+
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    const RadEncoding q4k = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q4_K);
+    const RadEncoding q5 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q5_K);
+    const RadEncoding q6 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q6_K);
+    const RadEncoding nl = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_IQ4_NL);
+    RadBuilder b;
+    /* First key a name contains wins: the head's (blk.4's) before the trunk's. */
+    b.encs = {
+        { "blk.4.ffn_gate_up_exps", q5 }, { "blk.4.ffn_gate_exps", q5 }, { "blk.4.ffn_up_exps", q5 },
+        { "blk.4.ffn_down_exps", q5 },    { "blk.4.ffn_gate_up_shexp", q5 },
+        { "blk.4.ffn_down_shexp", q5 },   { "blk.4.attn_qg", q5 },      { "blk.4.attn_k.", q5 },
+        { "blk.4.attn_v.", q5 },          { "blk.4.attn_output", q5 },
+        { "ffn_gate_up_exps", q4k },      { "ffn_gate_exps", q4k },     { "ffn_up_exps", q4k },
+        { "ffn_down_exps", q5 },
+        { "attn_qkv_gate", q8 },          { "down_inject", q8 },
+        { "ssm_beta_alpha", rad_enc_plain(RAD_F32) },
+        { "ssm_inz", q8 },                { "ssm_out", q8 },            { "attn_qg", q8 },
+        { "attn_k.", q8 },                { "attn_v.", q8 },            { "attn_output", q8 },
+        { "ffn_gate_up_shexp", q8 },      { "ffn_down_shexp", q8 },
+        { "ple_key", q8 },                { "ple_value", q8 },          { "ple_ngram", q8 },
+        { "token_embd", nl },             { "output.weight", q6 },
+    };
+    RadBuildCtx build = build_ctx(0, 1);
+    build.max_tok = 64; build.max_seqs = 2; build.max_spec = 2; build.max_ctx = 65536;
+    REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &build), RAD_OK);
+    REQUIRE(qwen4exp_fp8::g_model[0].have_mtp);
+
+    CHECK_EQ(count_op(b, "embed_lookup"), 0);
+    CHECK_EQ(count_op(b, "logits_gemm"), 0);
+    REQUIRE_EQ(count_op(b, "embed_lookup_ggml"), 2);
+    REQUIRE_EQ(count_op(b, "logits_gemm_ggml"), 2);
+    for (const RecOp& o : b.ops) {
+        if (o.op == "embed_lookup_ggml") {
+            CHECK_EQ(pstr(&o, "type"), std::string("iq4_nl"));
+            CHECK_EQ(pint(&o, "n_embd"), 2048ll);
+        }
+        if (o.op == "logits_gemm_ggml") CHECK_EQ(pstr(&o, "type"), std::string("q6_K"));
+    }
+    const RecWeight* tok = find_w(b, "token_embd.weight");
+    REQUIRE(tok != nullptr);
+    CHECK_EQ(tok->d.dtype, (uint32_t)RAD_U4);
+    CHECK_EQ(tok->d.shape[0], (int64_t)248320);
+    CHECK_EQ(tok->d.shape[1], (int64_t)2048);
+    const RecWeight* head = find_w(b, "output.weight");
+    REQUIRE(head != nullptr);
+    CHECK_EQ(head->d.dtype, (uint32_t)RAD_I6);
+
+    auto k = kit(b, { 1 }, {});
+    auto v = run_passes(b, qwen4exp_fp8::step, { k.get() });
+    CHECK_PASSES(b, v);
+}
+
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
     std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
