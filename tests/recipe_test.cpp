@@ -980,6 +980,30 @@ TEST(the_qwen4exp_gguf_native_recipe_casts_the_indexer_and_names_no_block_tensor
         expect(n, "<no rule>");
 }
 
+/* The native recipe for a llama.cpp Qwen3.5 GGUF (qwen35-gguf-native; prism-ml's Ternary Bonsai
+ * among them) names no block tensor, so each is imported as its type's planes, in a delta-net
+ * layer, an attention layer and the vocabulary edges alike; it casts the delta net's a|b, which the
+ * plugin reads as bf16 and a stock file quantises. */
+TEST(the_qwen35_gguf_native_recipe_casts_ssm_ab_and_names_no_block_tensor) {
+    Recipe r;
+    REQUIRE(load_shipped("qwen35-gguf-native.recipe", &r));
+    auto expect = [&](const std::string& name, const std::string& wanted) {
+        const RecipeRule* m = r.match(name);
+        const std::string actual = m ? m->quantizer + ":" + m->options_text() : "<no rule>";
+        CHECK_EQ("native " + name + ": " + actual, "native " + name + ": " + wanted);
+    };
+    for (int l : { 0, 3, 23, 62, 63 }) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        expect(b + "ssm_ab.weight", "cast:dtype=bf16");
+        for (const char* n : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                               "ssm_tiled_out.weight", "ssm_conv1d.weight", "ffn_gate_up.weight",
+                               "ffn_down.weight" })
+            expect(b + n, "<no rule>");
+    }
+    for (const char* n : { "token_embd.weight", "output.weight" }) expect(n, "<no rule>");
+}
+
 /* The Raon-1-mini DFlash2 container (data/recipes/raon-1-mini-df2-i8.recipe): the trunk is the
  * full-iq8r recipe's rotated int8, the drafter's linears the same rotated grid, with an int8 draft
  * head. The trunk's head stays where the parent recipe keeps it, and the selector, the convolution
