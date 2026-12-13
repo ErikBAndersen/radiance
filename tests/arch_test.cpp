@@ -12004,21 +12004,107 @@ TEST(a_qwen35_gguf_in_the_bonsai_2b_layout_serves_its_blocks_as_stored) {
         }
 }
 
-/* Bonsai's linears are folded into a Walsh-Hadamard basis (prism.hadamard) and its two vocabulary
- * edges are not linears LinearQ rotates: the token table's rows are stored rotated and the head is
- * that table, rotated. The reader names both edges' blocks; until the rotation op is in the tree
- * the plugin refuses such a file by name, edge by edge, rather than serve it unrotated. */
-TEST(a_qwen35_gguf_with_a_hadamard_folded_vocabulary_is_refused_until_it_can_be_rotated) {
-    for (const char* key : { "hadamard_embd_block", "hadamard_head_block" }) {
-        MetaKV mk = q35gguf_2b_meta();
-        mk.set(key, "512");
-        RadBuilder b;
-        b.encs = q35gguf_encs(lq::ggml::GGML_TYPE_Q8_0);
-        RadBuildCtx ctx = build_ctx();
+/* Ternary-Bonsai-2-2B as the importer gives it (prism.hadamard, version 2): every trunk linear and
+ * the token table are GGUF blocks under "had512" with their sign table, and the head is that table.
+ * Each linear rotates its input before its GEMM (rad_had.h); the plugin rotates the two vocabulary
+ * edges: the looked-up rows back in place in `x` (had_rotate inverse), and the hidden rows forward
+ * into a buffer of their own, which logits_gemm_ggml reads. Both tables are declared as their type's
+ * planes, each rotation's signs as a view of the weight's table. Steps lint clean and issue the
+ * inverse right after the lookup and the head's rotation right before the logits. Refused: two
+ * ranks (no tensor-parallel slice of a rotation), and a container whose header says the edges are
+ * rotated while the weights carry no transform (converted without it). */
+TEST(a_qwen35_gguf_in_a_hadamard_basis_rotates_its_vocabulary_edges) {
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    auto had = [&](int64_t K) {
+        RadEncoding e = q8;
+        rad_enc_copy_str(e.transform, "had512");
+        rad_enc_add_table(&e, "t.signs", RAD_I8, 1, K);
+        return e;
+    };
+    std::vector<std::pair<std::string, RadEncoding>> rotated = { { "ffn_down.weight", had(6144) } };
+    for (auto& e : q35gguf_encs(lq::ggml::GGML_TYPE_Q8_0))
+        if (e.first != "ffn_down.weight") rotated.emplace_back(e.first, had(2048));
+    MetaKV mk = q35gguf_2b_meta();
+    mk.set("hadamard_embd_block", "512").set("hadamard_head_block", "512");
+
+    RadBuilder b;
+    b.encs = rotated;
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(qwen35_fp8::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const qwen35_fp8::Model& m = qwen35_fp8::g_model[0];
+    REQUIRE(m.had_in.op != 0 && m.had_out.op != 0);
+    const RecOp* inv = b.op_of(m.had_in.op);
+    const RecOp* fwd = b.op_of(m.had_out.op);
+    CHECK_EQ(pint(inv, "inverse"), 1LL);
+    CHECK_EQ(pint(fwd, "inverse"), 0LL);
+    for (const RecOp* o : { inv, fwd }) {
+        CHECK_EQ(pint(o, "n"), 2048LL);
+        CHECK_EQ(pint(o, "block"), 512LL);
+    }
+    CHECK(inv->reads == std::vector<rad_buf>{ m.b_x });
+    CHECK(inv->writes == std::vector<rad_buf>{ m.b_x });
+    CHECK(fwd->reads == std::vector<rad_buf>{ m.b_hout });
+    CHECK(fwd->writes == std::vector<rad_buf>{ m.had_out.y });
+    CHECK(m.had_out.y != m.b_hout);
+    const RecOp* lg = find_op(b, "logits_gemm_ggml");
+    REQUIRE(lg != nullptr);
+    CHECK(lg->reads == std::vector<rad_buf>{ m.had_out.y });
+    /* The tables as their type's planes; the rotations' signs as views of their tables. */
+    for (const char* n : { "token_embd.weight", "output.weight" }) {
+        const RecWeight* w = find_w(b, n);
+        REQUIRE(w != nullptr && w->d.planes != nullptr);
+        CHECK(std::string(w->d.planes).find("t.signs") == std::string::npos);
+    }
+    for (const RecOp* o : { inv, fwd }) {
+        REQUIRE_EQ(o->w.size(), (size_t)1);
+        const RecWeight& sw = b.weights[o->w[0] - 1];
+        REQUIRE(sw.d.planes != nullptr && sw.d.source != nullptr);
+        CHECK_EQ(std::string(sw.d.planes), std::string("t.signs"));
+    }
+    CHECK_EQ(std::string(b.weights[inv->w[0] - 1].d.source), std::string("token_embd.weight"));
+    CHECK_EQ(std::string(b.weights[fwd->w[0] - 1].d.source), std::string("output.weight"));
+    /* The two edges and every linear: three delta nets (qkv|z, out), one attention (q|gate, k, v,
+     * o), four feed-forwards (gate|up, down). */
+    CHECK_EQ(count_op(b, "had_rotate"), 2 + 3 * 2 + 4 + 4 * 2);
+
+    const auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    const auto pre = kit(b, {}, { 32, 32 });
+    const auto mix = kit(b, { 1, 1 }, { 6 });
+    for (const Kit* k : { dec.get(), pre.get(), mix.get() }) {
+        const auto v = run_passes(b, qwen35_fp8::step, { k });
+        CHECK_PASSES(b, v);
+        const auto& is = v[0]->issues;
+        size_t at_embed = is.size(), at_inv = is.size(), at_fwd = is.size(), at_lg = is.size();
+        for (size_t i = 0; i < is.size(); ++i) {
+            if (is[i].op == m.op_embed) at_embed = i;
+            if (is[i].op == m.had_in.op) at_inv = i;
+            if (is[i].op == m.had_out.op) at_fwd = i;
+            if (is[i].op == m.op_logits) at_lg = i;
+        }
+        CHECK(at_embed < is.size() && at_inv == at_embed + 1);
+        CHECK(at_lg < is.size() && at_fwd + 1 == at_lg);
+    }
+
+    {   /* Two ranks. */
+        RadBuilder b2;
+        b2.encs = rotated;
+        RadBuildCtx c2 = build_ctx(0, 2);
         int rc = RAD_OK;
-        const std::string err = stderr_of([&] { rc = qwen35_fp8::declare(&b, mk.meta(), &ctx); });
+        const std::string err = stderr_of([&] { rc = qwen35_fp8::declare(&b2, mk.meta(), &c2); });
         CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
         CHECK(err.find("Walsh-Hadamard") != std::string::npos);
+    }
+    for (const char* key : { "hadamard_embd_block", "hadamard_head_block" }) {
+        /* Said rotated by the header, stored without the transform. */
+        MetaKV said = q35gguf_2b_meta();
+        said.set(key, "512");
+        RadBuilder b3;
+        b3.encs = q35gguf_encs(lq::ggml::GGML_TYPE_Q8_0);
+        RadBuildCtx c3 = build_ctx();
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = qwen35_fp8::declare(&b3, said.meta(), &c3); });
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+        CHECK(err.find("no transform") != std::string::npos);
     }
 }
 

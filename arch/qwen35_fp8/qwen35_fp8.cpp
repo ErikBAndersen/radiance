@@ -261,8 +261,11 @@ struct Model {
     const char* head_ggml = nullptr;
     /* A Hadamard-folded GGUF's vocabulary edges (prism.hadamard; the reader's hadamard_embd_block
      * and hadamard_head_block): the block of the rotation after the token lookup and of the one
-     * before the head, 0 where the edge is not rotated (vocab_had_*). */
-    int64_t had_embd = 0, had_head = 0;
+     * before the head, 0 where the edge is not rotated (vocab_had_*), and the two rotations
+     * (rad_had.h): the lookup's inverse in place in `x`, the head's input into had_out.y, which
+     * the ggml head reads (h_out itself where the head is not rotated). */
+    int64_t   had_embd = 0, had_head = 0;
+    HadRotate had_in{}, had_out{};
     /* A vocabulary-weighted head (logits_gemm_vocab): its width classes' codes, scales and rows'
      * vocabulary ids, and this rank's rows of each. */
     enum { MAX_VCLS = 4 };
@@ -327,36 +330,45 @@ static bool layer_is_full(const Model& m, int64_t l, int64_t interval) {
 
 /* ---- The two vocabulary edges of a Hadamard-folded GGUF (prism.hadamard: prism-ml's Ternary
  * Bonsai). Neither is a linear whose transform LinearQ reads: the token table's rows are stored
- * rotated, so a looked-up row h = s (.) H z must be rotated back (signs after the normalised
- * block-WHT, along n_embd), and a rotated head (the tied token table, or a folded output.weight)
- * reads H (s (.) x), its input rotated forward. These four functions are where those rotations go:
- * the declares after op_embed and before op_logits, the steps after every token lookup and before
- * every head GEMM. The rotation op is not in this tree yet, so a file that needs either edge is
- * refused here by name rather than served unrotated; the steps then issue nothing. */
-static int vocab_had_declare_embd(RadBuilder* b, Model& m) {
-    (void)b;
-    if (!m.had_embd) return RAD_OK;
-    fprintf(stderr, "radiance: qwen35: this GGUF's token table is stored in a Walsh-Hadamard basis "
-                    "(prism.hadamard, blocks of %lld): each looked-up row must be rotated back, "
-                    "and this build has no rotation op to do it with\n", (long long)m.had_embd);
+ * rotated, so a looked-up row is rotated back (had_rotate's inverse, in place in `x`), and a
+ * rotated head (the tied token table, or a folded output.weight) reads its input rotated forward,
+ * from a buffer of its own (rad_had.h). Each is found from the weight's encoding ("hadN"); the
+ * reader's statement of the same edge (hadamard_embd_block, hadamard_head_block) must agree, so a
+ * container converted without the transform is refused rather than served unrotated. */
+static int vocab_had_check(const char* what, int64_t said, const RadEncoding& e) {
+    const int64_t n = had_block_of(e);
+    if (said == n) return RAD_OK;
+    if (said && !n)
+        fprintf(stderr, "radiance: qwen35: the GGUF says its %s is stored in a Walsh-Hadamard "
+                        "basis (blocks of %lld), and the weight carries no transform; convert the "
+                        "file again with a build that imports prism.hadamard\n", what,
+                        (long long)said);
+    else
+        fprintf(stderr, "radiance: qwen35: the %s is stored under had%lld, and the GGUF says "
+                        "blocks of %lld\n", what, (long long)n, (long long)said);
     return RAD_E_UNSUPPORTED;
 }
-[[maybe_unused]] static int vocab_had_declare_head(RadBuilder* b, Model& m) {
-    (void)b;
-    if (!m.had_head) return RAD_OK;
-    fprintf(stderr, "radiance: qwen35: this GGUF's head is folded into a Walsh-Hadamard basis "
-                    "(prism.hadamard, blocks of %lld): its input must be rotated forward, and "
-                    "this build has no rotation op to do it with\n", (long long)m.had_head);
-    return RAD_E_UNSUPPORTED;
+static int vocab_had_declare_embd(RadBuilder* b, Model& m, const RadEncoding& te) {
+    RAD_ARCH_TRY(vocab_had_check("token table", m.had_embd, te));
+    return had_embed_declare(b, m.nm, m.g, m.nm.f("token_embd.weight"), te, m.g.max_tok, m.b_x,
+                             &m.had_in);
+}
+[[maybe_unused]] static int vocab_had_declare_head(RadBuilder* b, Model& m,
+                                                   const RadEncoding& he) {
+    RAD_ARCH_TRY(vocab_had_check("head", m.had_head, he));
+    return had_head_declare(b, m.nm, m.g, m.nm.f("output.weight"), he, m.g.max_logit_rows,
+                            m.b_hout, &m.had_out);
 }
 /* After the token lookup into `x`'s first T rows. */
 static void vocab_had_step_embd(RadCtx* c, const Model& m, int64_t T) {
-    (void)c; (void)m; (void)T;
+    had_embed_step(c, m.had_in, m.b_x, T);
 }
 /* Before the head, over `h_out`'s first n rows. */
 [[maybe_unused]] static void vocab_had_step_head(RadCtx* c, const Model& m, int64_t n) {
-    (void)c; (void)m; (void)n;
+    had_head_step(c, m.had_out, m.b_hout, n);
 }
+/* What the head reads: the rotated rows where it is rotated, else `h_out`. */
+static rad_buf head_input(const Model& m) { return m.had_out.y ? m.had_out.y : m.b_hout; }
 
 #if !QWEN35_MOE
 /* The narrowest step the pipelined prefill takes, and its first piece: half the step rounded up
@@ -1024,6 +1036,8 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * below sums the ranks into x.
      *
      * The name maps come first, since they are how the checkpoint is queried for each weight. */
+    /* The token table's and the head's encodings, for their rotations (vocab_had_*). */
+    RadEncoding tok_enc{}, head_enc{};
     /* A GGUF spells them llama.cpp's way; a tied one (the 2B and smaller) has no output.weight. */
     const char* tok_src = m.gguf ? nm.ckpt("token_embd.weight")
                                  : nm.ckpt("model.language_model.embed_tokens.weight");
@@ -1056,17 +1070,20 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         /* A GGUF's own blocks are read as they are stored, by the ggml gather (embed_lookup_ggml),
          * as qwen4exp_fp8 reads its own: a block's values run along n_embd, so a row is whole
          * blocks and the vocabulary's row split is unchanged. */
-        int64_t blk = 0;
-        m.tok_ggml = known ? ggml_type_of(te, &blk) : nullptr;
+        int64_t blk = 0, had = 0;
+        m.tok_ggml = known ? ggml_type_of(te, &blk, &had) : nullptr;
+        tok_enc = te;
         if (m.tok_ggml && g.n_embd % blk) {
             fprintf(stderr, "radiance: qwen35: the token table is GGUF %s, whose blocks do not "
                             "divide n_embd %lld\n", m.tok_ggml, (long long)g.n_embd);
             return RAD_E_SHAPE;
         }
         const bool q = known && !rad_enc_is(&te, "plain");
+        /* A rotated table's type planes alone (had_decl_vocab): its sign table is the rotation's. */
         m.w_tok = m.tok_ggml
-                      ? decl_w(b, nm.f("token_embd.weight"), ggml_codes_dtype(te),
-                               {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model())
+                      ? had_decl_vocab(b, nm, nm.f("token_embd.weight"), te, ggml_codes_dtype(te),
+                                       {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                       grp_model())
                   : q ? decl_view(b, nm.f("token_embd.weight"), nullptr, nullptr, te.plane[0].dtype,
                                   {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model())
                       : decl_w(b, nm.f("token_embd.weight"), RAD_BF16, {g.n_vocab, g.n_embd},
@@ -1116,18 +1133,21 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         if (rad_weight_encoding(b, hn, &he, hs, nullptr) == RAD_OK) {
             if (const char* gone = linear_retired(he)) return linear_refuse_retired(hn, gone);
             /* A GGUF's head (or the tied token table) as its blocks, by logits_gemm_ggml. */
-            int64_t hb = 0;
-            m.head_ggml = ggml_type_of(he, &hb);
+            int64_t hb = 0, had = 0;
+            m.head_ggml = ggml_type_of(he, &hb, &had);
+            head_enc = he;
             if (m.head_ggml && g.n_embd % hb) {
                 fprintf(stderr, "radiance: qwen35: the head is GGUF %s, whose blocks do not "
                                 "divide n_embd %lld\n", m.head_ggml, (long long)g.n_embd);
                 return RAD_E_SHAPE;
             }
         }
-        /* Row-sharded with the vocabulary: g.n_vocab is this rank's share (rad_arch.h). */
-        m.w_lm_head = decl_w(b, nm.f("output.weight"),
-                             weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
-                             {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        /* Row-sharded with the vocabulary: g.n_vocab is this rank's share (rad_arch.h). A
+         * rotated head (or the tied rotated table) is its type planes alone (had_decl_vocab). */
+        m.w_lm_head = had_decl_vocab(b, nm, nm.f("output.weight"), he,
+                                     weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
+                                     {g.n_vocab, g.n_embd}, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                     grp_model());
     }
 #endif
 
@@ -1145,7 +1165,11 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                  RAD_WEIGHTS(m.w_tok)),
              {}, {m.b_x});
     /* A Hadamard-folded token table's rows rotated back, before anything else reads `x`. */
-    RAD_ARCH_TRY(vocab_had_declare_embd(b, m));
+    RAD_ARCH_TRY(vocab_had_declare_embd(b, m, tok_enc));
+    /* The context's own refusals for a model stored rotated (a calibration run, more than one
+     * rank), which no single weight sees. */
+    if (m.had_embd || m.had_head || had_block_of(tok_enc) || had_block_of(head_enc))
+        RAD_ARCH_TRY(had_refuse_build(ctx, "this qwen35 GGUF"));
     /* The encoder's rows overwrite the lookup before its reduction, which layer 0's norm folds
      * in at two ranks, so this is the only place for them (see MediaRows). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
@@ -1589,7 +1613,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                          {m.a_h.x}, {m.b_hout});
 
         /* A Hadamard-folded head's input rotated forward, between the gather and the GEMM. */
-        RAD_ARCH_TRY(vocab_had_declare_head(b, m));
+        RAD_ARCH_TRY(vocab_had_declare_head(b, m, head_enc));
         m.op_logits = m.n_vcls
             ? rw(b, RAD_OP(b, "logits_gemm_vocab",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
@@ -1607,7 +1631,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                                 RAD_INT("n_embd", g.n_embd), RAD_STR("type", m.head_ggml),
                                 RAD_STR("dtype", g.dtype)),
                      RAD_WEIGHTS(m.w_lm_head)),
-                 {m.b_hout}, {m.b_logits})
+                 {head_input(m)}, {m.b_logits})
             : rw(b, RAD_OP(b, "logits_gemm",
                      RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
                                 RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
@@ -1824,7 +1848,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 /* The lm_head over the gathered rows: the one weight, or a vocabulary-weighted head's classes. */
 static void issue_logits(RadCtx* c, const Model& m, int n) {
     if (!m.n_vcls) {
-        RAD_ISSUE_N(c, m.op_logits, n, brows(m.b_hout, n), RAD_W(m.w_lm_head),
+        RAD_ISSUE_N(c, m.op_logits, n, brows(head_input(m), n), RAD_W(m.w_lm_head),
                     brows(m.b_logits, n));
         return;
     }

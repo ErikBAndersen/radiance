@@ -50,8 +50,11 @@ rotated by signs and H, a transform its encoding carries. Two more things follow
 - **The vocabulary edges.** The token table's rows are stored rotated (`inverse_weight_names`), so
   each looked-up row is rotated back. The head is rotated where the file folds `output.weight`
   (version 1, the 27B) or ties it to the rotated token table (version 2, the 2B), and its input is
-  rotated forward. The reader names both edges and their block. Until a kernel library declares
-  that rotation, the plugin refuses such a file by name.
+  rotated forward. The plugin issues both as `had_rotate` launches, the inverse in place after
+  the lookup and the forward one into a buffer the head reads. The reader names both edges and
+  their block, and a container whose weights do not carry the transform it names is refused
+  rather than served unrotated. A model stored rotated is served at one rank, without a
+  calibration run.
 - **`ssm_out`.** A folded weight's columns cannot be moved, so the converter leaves a folded
   `ssm_out` in the release's grouped order and says so (`gdn_v_grouped`). The reader keeps it as
   stored, and regroups the rows of the layer's other tensors as usual, since the rotation runs
