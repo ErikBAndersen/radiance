@@ -13,9 +13,10 @@
 #       --recipe data/recipes/qwen4exp-gguf-native.recipe --max-ctx 262144 -o model.rad
 #
 # --add supplies the n-gram table when the split's second file is not at hand (the engram files
-# hold only per_layer_token_embd.weight); --ngram-table at serve time may replace it. --max-ctx
-# bounds the QSA score plane declare sizes, which the GGUF's 1M context would overrun; the
-# container does not record it.
+# hold only per_layer_token_embd.weight), and replaces a table the file holds (LeanQwen-35B-A3B's
+# Q4_K_M keeps its own as Q5_0, which the reader does not import); --ngram-table at serve time may
+# replace it. --max-ctx bounds the QSA score plane declare sizes, which the GGUF's 1M context would
+# overrun; the container does not record it.
 #
 # The one lossy step: the connections' mixing matrices and inject weights are Q8_0 in the file
 # (Q4_0 in the MTP block, whose head mixer is mtp.output_hc_*) and hc_read reads bf16 or E4M3 rows,

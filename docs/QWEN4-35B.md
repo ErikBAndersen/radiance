@@ -98,7 +98,9 @@ container without requantisation. The [native recipe](../data/recipes/qwen4exp-g
 has no rule that names a block tensor. Every q8_0, q4_K, q5_K, q6_K and q4_0 weight is imported as
 its type's planes, bit for bit, and served by the ggml kernels. Experts whose gate and up are different
 block types, which are layers 0–9 in the Q4_K_M and Q5_K_M files, are served as two weights. The GGUF's own n-gram
-table is used, or another one through `--add`:
+table is used, or another one through `--add`. An added table replaces one the file holds, as llama.cpp's
+loader does for an external table; the log names both. Some files keep their table in a type the reader
+does not import (LeanQwen-35B-A3B's Q4_K_M holds it as Q5_0), and are repacked with the release's own table this way:
 
 ```sh
 build/bin/rad-convert Qwen4-35B-A3B-Q5_K_M-00001-of-00002.gguf \

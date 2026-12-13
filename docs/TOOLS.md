@@ -48,7 +48,7 @@ rad-convert <input> -o <model.rad> [options]
 - `--expert-stats FILE` — Ranks the model's experts for `rank:` recipe rules (below) from a `radiance-expert-stats` JSON (the file `--expert-stats` serves at runtime): its `decode` counts summed per expert over layers, rank 1 the busiest. Required when any rule names a rank.
 - `--list-quantizers` — Print all loaded quantisers and their options.
 - `--draft-model DIR` — Bundle a separate drafter repo (e.g. DFlash2) under `draft.`.
-- `--add FILE` — Merge additional `.safetensors` files (e.g. separate VAE / text encoder). Beside a GGUF, another GGUF: a split's other file, or a table published on its own (Qwen4-35B-A3B's engram file holds only `per_layer_token_embd.weight`).
+- `--add FILE` — Merge additional `.safetensors` files (e.g. separate VAE / text encoder). Beside a GGUF, another GGUF: a split's other file, or a table published on its own (Qwen4-35B-A3B's engram file holds only `per_layer_token_embd.weight`). Such a table replaces one the GGUF holds, and the log names both; any other name already present is refused.
 - `--tokenizer F` / `--tokenizer2 F` / `--chat-template F` — Bake tokenizer(s) or override chat template.
 - `--imatrix F` — Apply llama.cpp importance matrix for weighting and expert popularity profile.
 - `--set K=V` — Set metadata key seen by declare and written into container (repeatable).
