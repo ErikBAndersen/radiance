@@ -7,8 +7,9 @@
 // slot dropped. Every output is held to a double reference over libquant's dequantiser (llama.cpp's
 // formulas): a misread block layout moves a row by a sizable share of its l1 norm, while the bound allows the
 // WMMA's f32 sums over offset codes. The grouped rows are also compared with the dense GEMM's row for their
-// token and expert, and the count that agree bit for bit is reported. Ordinary host CTest skips this; the
-// explicit card entry is the hardware gate. No model weights required.
+// token and expert, and the count that agree bit for bit is reported. A second test runs the same blocks
+// inside the decode bands (M = 4, 16 sorted rows), where the types are read by their block decoders.
+// Ordinary host CTest skips this; the explicit card entry is the hardware gate. No model weights required.
 #include "rad_test.h"
 #include "rad_abi.h"
 #include "rad_device.h"
@@ -126,8 +127,8 @@ std::vector<uint16_t> gemm(const RadKernelInfo* kg, const Ty& ty, const Wt& W, c
     return y;
 }
 
-void dense(const RadKernelInfo* kg, const Ty& ty, RadStream s) {
-    const int M = 64, N = 296, K = 512;   /* N: a whole 256-row block and a partial one */
+void dense(const RadKernelInfo* kg, const Ty& ty, RadStream s, int M = 64) {
+    const int N = 296, K = 512;   /* N: a whole 256-row block and a partial one */
     const Wt W(ty, N, K, 0x51u + ty.type);
     const auto x = acts(M, K, 0x61u + ty.type);
     const auto y = gemm(kg, ty, W, x, M, s);
@@ -138,8 +139,8 @@ void dense(const RadKernelInfo* kg, const Ty& ty, RadStream s) {
 
 /* moe_gemm_ggml over ne experts, tok tokens at top 2 (token order), slot `dropped` cut: every routed row
  * held to the reference for its token and expert, the dropped row zeros. */
-void grouped(const RadKernelInfo* km, const RadKernelInfo* kg, const Ty& ty, RadStream s) {
-    const int ne = 8, N = 296, K = 512, tok = 160, top_k = 2, T = tok * top_k, dropped = 3;
+void grouped(const RadKernelInfo* km, const RadKernelInfo* kg, const Ty& ty, RadStream s, int tok = 160) {
+    const int ne = 8, N = 296, K = 512, top_k = 2, T = tok * top_k, dropped = 3;
     const auto x = acts(tok, K, 0x71u + ty.type);
     std::mt19937 g(9 + ty.type);
     std::vector<std::vector<int>> by(ne);
@@ -196,7 +197,7 @@ void grouped(const RadKernelInfo* km, const RadKernelInfo* kg, const Ty& ty, Rad
     int rows = 0, same = 0;
     for (int e = 0; e < ne; ++e) {
         if (off[e + 1] == off[e]) continue;
-        const auto ge = gemm(kg, ty, ex[e], x, tok, s);   /* 160 rows: the dense WMMA kernel too */
+        const auto ge = gemm(kg, ty, ex[e], x, tok, s);   /* past the band (160 rows) the dense WMMA kernel too */
         for (int i = off[e]; i < off[e + 1]; ++i) {
             const uint16_t* yr = &y[(size_t)i * N];
             if (i == dropped) {
@@ -221,13 +222,15 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
     lib.open_named_or_throw("libr4d", false);
     RadStreamGuard s;
     /* The types a llama.cpp K-quant file's weights take (a Qwen4 Q5_K_M's experts are q5_K, with q8_0
-     * ups and q6_K downs in places), and q4_0, its MTP block's. */
+     * ups and q6_K downs in places; some Q4_K_M files' gates and ups are iq4_xs), and q4_0, its MTP
+     * block's. */
     const Ty types[] = {
         { "q8_0", 8,  { 0 } },
         { "q6_K", 14, { 208 } },
         { "q5_K", 13, { 0, 2 } },
         { "q4_0", 2,  { 0 } },
         { "q4_K", 12, { 0, 2 } },   /* a Q4_K_M file's experts */
+        { "iq4_xs", 23, { 0 } },    /* QUASAR's and Unsloth's Q4_K_M: most gates and ups */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
@@ -235,6 +238,28 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         auto* km = lib.row_or_throw(k256 ? "moe_gemm_ggml_qk256_tiled" : "moe_gemm_ggml_qk32_tiled");
         dense(kg, ty, s);
         grouped(km, kg, ty, s);
+    }
+}
+
+/* The same blocks inside the decode bands, where every type is read by its block decoder (Gg<T>: the
+ * gemv kernel, the grouped GEMM's decode kernel, or the multi-row and bf16 WMMA forms for the types they
+ * take): the dense GEMM at M = 4, the grouped one at 8 tokens at top 2 (16 sorted rows), held to the same
+ * reference. */
+TEST(ggml_device_rows_in_the_decode_bands_match_the_dequant) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    RadStreamGuard s;
+    const Ty types[] = {
+        { "q8_0", 8,  { 0 } },  { "q6_K", 14, { 208 } }, { "q5_K", 13, { 0, 2 } },
+        { "q4_0", 2,  { 0 } },  { "q4_K", 12, { 0, 2 } }, { "iq4_xs", 23, { 0 } },
+    };
+    for (const Ty& ty : types) {
+        const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
+        auto* kg = lib.row_or_throw(k256 ? "gemm_nt_ggml_qk256_gemv" : "gemm_nt_ggml_qk32_gemv");
+        auto* km = lib.row_or_throw(k256 ? "moe_gemm_ggml_qk256_gemv" : "moe_gemm_ggml_qk32_gemv");
+        dense(kg, ty, s, 4);
+        grouped(km, kg, ty, s, 8);
     }
 }
 

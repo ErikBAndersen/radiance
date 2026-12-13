@@ -2600,11 +2600,15 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_PROBE(qwen4exp_fp8)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
+/* A GGUF's general.file_type names only its quantiser's base type; each weight is served by the
+ * encoding it is stored in. 15 and 17 are llama.cpp's Q4_K_M and Q5_K_M; QUASAR-QAT's files
+ * (Q4_K_M among them, iq4_xs and q4_K experts around a q8_0 trunk) say 7, Q8_0. */
 RAD_ARCH_PLUGIN_CLAIMS(qwen4exp_fp8, "0.1.0",
                        "Qwen4-Exp (Qwen3.8-Flash-Next): hybrid Gated DeltaNet / gated attention, a "
                        "gated residual four streams wide and 512 routed experts, from a dense bf16 "
                        "checkpoint or GGUF split",
                        { "qwen4exp", "",              0,                         0 },
+                       { "qwen4exp", "gguf_ftype_7",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
                        { "qwen4exp", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
                        { "qwen4exp", "gguf_ftype_17", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,

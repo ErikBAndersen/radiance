@@ -10,6 +10,8 @@
  * The error bounds carry margin and catch a wrong plane layout, which decodes to noise.
  */
 #include "quant_fixture.h"
+#include "lq_ggml_dequant.h"
+#include "lq_ggml_planes.h"
 #include "lq_ggml_port.h"
 
 #include <cstdint>
@@ -207,6 +209,124 @@ TEST(q8_0_is_round_to_nearest_against_amax_over_127) {
             }
         }
     CHECK_EQ(off, 0);
+}
+
+namespace {
+
+/* Value k of an IQ4_XS row, restated from ggml-common.h's block_iq4_xs (d f16, scales_h u16,
+ * scales_l[4], qs[128]) and dequantize_row_iq4_xs: sub-block ib = (k % 256) / 32 has the 6-bit
+ * scale ls = (scales_l[ib / 2] >> 4 (ib % 2)) & 15 | ((scales_h >> 2 ib) & 3) << 4, and its value
+ * j is (d (ls - 32)) kvalues_iq4nl[q], q the low nibble of qs[16 ib + j] for j < 16 and the high
+ * nibble of qs[16 ib + j - 16] after. */
+float iq4_xs_value(const uint8_t* row, int64_t k) {
+    static const int8_t kv[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
+                                   1,    13,   25,  38,  53,  69,  89,  113 };
+    const uint8_t* b = row + 136 * (k / 256);
+    const int ib = (int)(k % 256) / 32, j = (int)(k % 32);
+    const uint16_t dh = (uint16_t)(b[0] | b[1] << 8), sh = (uint16_t)(b[2] | b[3] << 8);
+    const int ls = ((b[4 + ib / 2] >> 4 * (ib % 2)) & 15) | (((sh >> 2 * ib) & 3) << 4);
+    const uint8_t qb = b[8 + 16 * ib + j % 16];
+    const float dl = rad_f16_to_f32(dh) * (float)(ls - 32);
+    return dl * (float)kv[j < 16 ? qb & 15 : qb >> 4];
+}
+
+/* The rows' planes packed back into native blocks, `rb` bytes a row (the loader's relayout). */
+std::vector<uint8_t> pack_rows(const Quantised& q, int64_t R, int64_t C, int64_t rb) {
+    const lq::ggml::PackFn pack = lq::ggml::pack_of(lq::ggml::GGML_TYPE_IQ4_XS);
+    std::vector<uint8_t> out((size_t)(R * rb), 0xA5);
+    for (int64_t r = 0; r < R; ++r) {
+        std::vector<const uint8_t*> row((size_t)q.enc.n_planes, nullptr);
+        for (int i = 0; i < q.enc.n_planes; ++i)
+            if (q.enc.plane[i].kind != RAD_PLANE_TABLE)
+                row[(size_t)i] = q.planes[(size_t)i].data() + r * rad_enc_plane_bytes(&q.enc.plane[i], 1, C);
+        pack(row.data(), C / 256, out.data() + r * rb);
+    }
+    return out;
+}
+
+int64_t bits_differ(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size()) return -1;
+    int64_t n = 0;
+    for (size_t i = 0; i < a.size(); ++i) n += std::memcmp(&a[i], &b[i], 4) != 0;
+    return n;
+}
+
+}  /* namespace */
+
+TEST(iq4_xs_blocks_read_natively_as_llama_cpp_defines_them) {
+    NEED_LIBQUANT();
+    /* IQ4_XS is the expert gates and ups of several Q4_K_M files (QUASAR's, Unsloth's UD-Q4_K_M),
+     * which gemm_nt_ggml and moe_gemm_ggml read as stored: the loader packs the container's planes
+     * into llama.cpp's blocks and libquant's dequantiser is the reference their kernels are held to.
+     * Random blocks, each d a finite f16: the dequantiser gives the definition's values, the
+     * planes the blocks unpack to decode to the same bits, and packing those planes gives the
+     * blocks back. */
+    using lq::ggml::GGML_TYPE_IQ4_XS;
+    const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(GGML_TYPE_IQ4_XS);
+    const lq::ggml::DequantFn dq = lq::ggml::dequant_of(GGML_TYPE_IQ4_XS);
+    REQUIRE(k != nullptr);
+    REQUIRE(dq != nullptr);
+    REQUIRE(lq::ggml::pack_of(GGML_TYPE_IQ4_XS) != nullptr);
+    REQUIRE_EQ(k->block, (int64_t)256);
+    REQUIRE_EQ(k->block_bytes, (size_t)136);
+    const int64_t R = 3, C = 1024, rb = C / 256 * 136;
+    uint64_t seed = 0x49513458535F4B4Dull;
+    auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
+    std::vector<uint8_t> blocks((size_t)(R * rb));
+    for (uint8_t& b : blocks) b = (uint8_t)rnd();
+    for (int64_t i = 0; i < R * C / 256; ++i) {
+        const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((5u + rnd() % 20u) << 10) | (rnd() & 0x3FFu));
+        blocks[(size_t)(136 * i)] = (uint8_t)h;
+        blocks[(size_t)(136 * i + 1)] = (uint8_t)(h >> 8);
+    }
+    std::vector<float> want((size_t)(R * C)), got((size_t)(R * C));
+    for (int64_t r = 0; r < R; ++r) {
+        for (int64_t c = 0; c < C; ++c) want[(size_t)(r * C + c)] = iq4_xs_value(blocks.data() + r * rb, c);
+        dq(blocks.data() + r * rb, got.data() + r * C, C);
+    }
+    CHECK_EQ(bits_differ(got, want), (int64_t)0);
+
+    Quantised q;
+    q.enc = lq::ggml::encoding_of(GGML_TYPE_IQ4_XS);
+    CHECK_EQ(enc_name(q.enc), std::string("affine:codes=u4[1x1],table=i8{1x16},scale=i6[1x32],"
+                                          "scale.1=f16[1x256]"));
+    std::vector<void*> all;
+    for (int i = 0; i < q.enc.n_planes; ++i) {
+        const int64_t per_row = rad_enc_plane_bytes(&q.enc.plane[i], 1, C);
+        if (q.enc.plane[i].kind != RAD_PLANE_TABLE)
+            REQUIRE_EQ(rad_enc_plane_bytes(&q.enc.plane[i], R, C), R * per_row);   /* rows whole bytes */
+        q.planes.emplace_back((size_t)rad_enc_plane_bytes(&q.enc.plane[i], R, C), 0);
+        all.push_back(q.planes.back().data());
+    }
+    for (int64_t r = 0; r < R; ++r) {
+        std::vector<uint8_t*> row((size_t)q.enc.n_planes, nullptr);
+        for (int i = 0; i < q.enc.n_planes; ++i)
+            if (q.enc.plane[i].kind != RAD_PLANE_TABLE)
+                row[(size_t)i] = q.planes[(size_t)i].data() + r * rad_enc_plane_bytes(&q.enc.plane[i], 1, C);
+        k->unpack(blocks.data() + r * rb, C / 256, row.data());
+    }
+    lq::ggml::write_shared(GGML_TYPE_IQ4_XS, q.enc, all.data());
+    CHECK_EQ(bits_differ(decode(q, R, C), want), (int64_t)0);
+    CHECK(pack_rows(q, R, C, rb) == blocks);
+
+    /* llama.cpp's own quantiser (this port), with and without an imatrix: its planes, packed as
+     * the loader packs them, are blocks whose dequantised values are the planes' decode, bit for
+     * bit, and the definition's. */
+    const std::vector<float> w = draw(R * C, 0x1a4, 8.0f);
+    const std::vector<float> imp = importance(C, 0x1a5);
+    for (const float* im : { (const float*)nullptr, imp.data() }) {
+        Quantised z = quantise_ggml("iq4_xs", R, C, w, im);
+        REQUIRE_EQ(z.status, RAD_OK);
+        const std::vector<uint8_t> zb = pack_rows(z, R, C, rb);
+        std::vector<float> zd((size_t)(R * C)), zw((size_t)(R * C));
+        for (int64_t r = 0; r < R; ++r) {
+            dq(zb.data() + r * rb, zd.data() + r * C, C);
+            for (int64_t c = 0; c < C; ++c) zw[(size_t)(r * C + c)] = iq4_xs_value(zb.data() + r * rb, c);
+        }
+        CHECK_EQ(bits_differ(zd, decode(z, R, C)), (int64_t)0);
+        CHECK_EQ(bits_differ(zd, zw), (int64_t)0);
+        CHECK(rel_err(w, zd) < 0.25);   /* not noise: a misplaced plane decodes to ~1 */
+    }
 }
 
 TEST(quantisation_is_deterministic_and_rows_are_independent) {
