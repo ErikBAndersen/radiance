@@ -5657,8 +5657,10 @@ int Checkpoint::qwen4exp_layouts() {
      * rows of the fused attn_qkv_gate and ssm_beta_alpha), and the columns of ssm_out. A row is
      * whole blocks in any ggml type, so the row moves are byte
      * moves; ssm_out's columns move only where a head's columns are whole blocks (Q8_0 and the
-     * other 32-wide types at a 128-wide head), and a type whose block spans heads is refused
-     * rather than re-quantised. */
+     * other 32-wide types at a 128-wide head). A type whose block spans heads (a K-quant's or
+     * IQ4_XS's 256 values over two 128-wide heads) is neither moved nor re-quantised: it stays in
+     * the tiled order under the name ssm_tiled_out, and the plugin puts the gated norm's output
+     * in that order in front of the projection (rad_block_gdn_q.h, `unit_transpose`). */
     {
         if (meta_.m.n_layers < 1 || meta_.m.n_layers > 4096) {
             RAD_ERR("qwen4exp: block_count %lld is out of range (1..4096)",
@@ -5756,16 +5758,32 @@ int Checkpoint::qwen4exp_layouts() {
                                        ? (int64_t)rad_dtype_bits(out->rad_dtype) / 8 : 0;
                 const int64_t n = out->shape.size() == 2 ? out->shape[0] : 0;
                 if (n <= 0 || out->shape[1] != inner || (!gd && eb <= 0) ||
-                    (gd && (gd->blck <= 0 || dv % gd->blck))) {
-                    RAD_ERR("%s is %s; its value heads (%lld columns each) are not whole blocks, so "
-                            "regrouping them from llama.cpp's tiled order would need a "
-                            "re-quantisation, which rad-convert does not do",
-                            out->name.c_str(), gd ? gd->name : "an unexpected shape",
-                            (long long)dv);
+                    (gd && (gd->blck <= 0 || inner % gd->blck))) {
+                    RAD_ERR("%s is %s; its rows are not whole blocks of %lld value heads of %lld "
+                            "columns", out->name.c_str(), gd ? gd->name : "an unexpected shape",
+                            (long long)hv, (long long)dv);
                     return RAD_E_FORMAT;
                 }
-                const int64_t head = gd ? dv / gd->blck * (int64_t)gd->block_bytes : dv * eb;
-                RAD_TRY(regroup(*out, n, out->bytes / n, 0, head));
+                if (gd && dv % gd->blck) {
+                    /* A block spans value heads, so a head's columns cannot be moved as bytes. The
+                     * file's blocks are kept as they are, in the tiled order, under a name of their
+                     * own: whatever reads a tensor named ssm_out takes its columns as grouped (the
+                     * plugin's grouped path, an engine without this reader), and finds none here
+                     * rather than reading the heads crossed. */
+                    const std::string tiled = p + "ssm_tiled_out.weight";
+                    if (index_.count(tiled)) {
+                        RAD_ERR("qwen4exp: layer %lld spells both ssm_out and %s", (long long)l,
+                                tiled.c_str());
+                        return RAD_E_FORMAT;
+                    }
+                    const size_t at = index_.at(out->name);
+                    index_.erase(out->name);
+                    out->name = tiled;
+                    index_.emplace(tiled, at);
+                } else {
+                    const int64_t head = gd ? dv / gd->blck * (int64_t)gd->block_bytes : dv * eb;
+                    RAD_TRY(regroup(*out, n, out->bytes / n, 0, head));
+                }
                 /* Exactly one form of each: a layer that spells neither (or both) would reach the
                  * kernels with tiled value heads where they pair grouped ones, wrong in every head
                  * with no error anywhere, so it is refused here rather than skipped. */
