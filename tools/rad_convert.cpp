@@ -22,6 +22,7 @@
 #include "format/imatrix.h"
 #include "format/quantise.h"
 #include "format/recipe.h"
+#include "build/rad_build.h"
 #include "place/xstats.h"
 #include "plugin/registry.h"
 #include "text/tokenizer.h"
@@ -737,6 +738,9 @@ int main(int argc, char** argv) {
                           file_exists(in + "/rl_agent_config.json") &&
                           file_exists(in + "/encoder/config.json");
     if (laya_dir) ck.set_meta_dir(in + "/encoder");
+    /* The metadata keys the plugin reads, for the report of a GGUF's unread keys below. */
+    static std::set<std::string> meta_reads;
+    meta_record_reads(&meta_reads);
     if (ck.open(in) < 0) return 1;
     if (laya_dir) ck.meta().arch = "laya";
     for (const std::string& f : add_files) {
@@ -1831,6 +1835,17 @@ int main(int argc, char** argv) {
             w.abort();
             return 1;
         }
+    }
+    /* Every key of a GGUF is read by the reader, read by the plugin from the copy the reader
+     * passes on, or named here, so a key the conversion has no use for is seen rather than
+     * dropped unnoticed. (A key outside tokenizer.* is still kept in the container as stored.) */
+    meta_record_reads(nullptr);
+    if (ck.is_gguf()) {
+        size_t n = 0;
+        const std::string unread = ck.gguf().unread_summary(meta_reads, &n);
+        if (n)
+            RAD_INFO("%s: %zu metadata key(s) read by neither the reader nor the plugin: %s",
+                     in.c_str(), n, log_sanitize(unread).c_str());
     }
 
     /* ---------------------------------------------------------------- expert profile */

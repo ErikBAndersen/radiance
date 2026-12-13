@@ -3210,6 +3210,11 @@ int Builder::finish() {
     return status_;
 }
 
+static std::atomic<std::set<std::string>*> g_meta_reads{ nullptr };
+static std::mutex g_meta_reads_mu;
+
+void meta_record_reads(std::set<std::string>* into) { g_meta_reads.store(into); }
+
 }  /* namespace rad */
 
 /* ================================================================== the C surface */
@@ -3484,7 +3489,13 @@ void rad_note(RadBuilder* b, const char* f, ...) {
 static const char* meta_lookup(const RadModelMeta* m, const char* key) {
     if (!m || !key || !m->kv_key || !m->kv_val) return nullptr;
     for (int i = 0; i < m->n_kv; ++i)
-        if (m->kv_key[i] && !std::strcmp(m->kv_key[i], key)) return m->kv_val[i];
+        if (m->kv_key[i] && !std::strcmp(m->kv_key[i], key)) {
+            if (std::set<std::string>* r = rad::g_meta_reads.load(std::memory_order_relaxed)) {
+                std::lock_guard<std::mutex> lk(rad::g_meta_reads_mu);
+                r->insert(key);
+            }
+            return m->kv_val[i];
+        }
     return nullptr;
 }
 

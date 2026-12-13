@@ -8,6 +8,7 @@
  */
 #include "rad_test.h"
 #include "gguf_writer.h"
+#include "build/rad_build.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "format/recipe.h"
@@ -21,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <set>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -3104,6 +3106,40 @@ TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
     CHECK_EQ(std::string(sk.meta().get("qk_norm")), std::string("1"));
     CHECK_EQ(std::string(sk.meta().get("moe_router_enable_expert_bias")), std::string("1"));
     CHECK_EQ(std::string(sk.meta().get("first_k_dense_replace")), std::string("1"));
+}
+
+/* rad-convert names the GGUF keys nothing read: not looked up by the reader, and not found by a
+ * plugin's rad_meta_get* in the copy the reader passes on. Grouped by prefix, in file order. */
+TEST(a_gguf_names_the_keys_nothing_read) {
+    const std::string dir = fresh_dir();
+    std::vector<GKv> kvs = llama_kvs(-1);
+    kvs.push_back({ "general.license", 8, 0, { "apache-2.0" } });
+    kvs.push_back({ "general.tags", 9, 0, { "text-generation", "moe" } });
+    kvs.push_back({ "quantize.imatrix.file", 8, 0, { "imatrix.gguf" } });
+    kvs.push_back({ "general.sampling.mirostat", 5, 2, {} });
+    kvs.push_back({ "loose", 8, 0, { "x" } });
+    REQUIRE(write_gguf(dir + "/m.gguf", kvs, {}));
+    Checkpoint ck;
+    int rc = -1;
+    stderr_of([&] { rc = ck.open(dir + "/m.gguf"); });
+    REQUIRE_EQ(rc, RAD_OK);
+    std::set<std::string> reads;
+    meta_record_reads(&reads);
+    CHECK_EQ(std::string(rad_meta_gets(&ck.meta().m, "general.license", "")),
+             std::string("apache-2.0"));
+    CHECK(rad_meta_gets(&ck.meta().m, "no.such.key", nullptr) == nullptr);
+    meta_record_reads(nullptr);
+    rad_meta_gets(&ck.meta().m, "general.tags", nullptr);   /* not recorded */
+    CHECK(reads == std::set<std::string>{ "general.license" });
+    size_t n = 0;
+    CHECK_EQ(ck.gguf().unread_summary(reads, &n),
+             std::string("general: tags; quantize.imatrix: file; general.sampling: mirostat; "
+                         "loose"));
+    CHECK_EQ(n, (size_t)4);
+    CHECK_EQ(ck.gguf().unread_summary({}, &n),
+             std::string("general: license, tags; quantize.imatrix: file; "
+                         "general.sampling: mirostat; loose"));
+    CHECK_EQ(n, (size_t)5);
 }
 
 /* ================================================================== a diffusers pipeline
