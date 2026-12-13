@@ -684,6 +684,85 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
             out->kv("ple_layer_ids", s);
         }
     }
+    if (a == "qwen35") {
+        /* Qwen3.5 / 3.6 / 3.8 dense from llama.cpp's GGUF (conversion/qwen.py, Qwen3_5TextModel),
+         * prism-ml's Ternary Bonsai 2 and 2.5 among them, served by qwen35_fp8 from its blocks as
+         * stored. The plugin reads the qwen35.* keys as they are (ssm.group_count, time_step_rank,
+         * state_size, conv_kernel, rope.dimension_count, full_attention_interval) and takes the
+         * marker for llama.cpp's tensor names. */
+        out->kv("gguf_source", "1");
+        /* The MTP block, as for qwen4exp: counted in block_count after the trunk (blk.64 of
+         * Bonsai 2.5 27B's 65), spelled as the checkpoint's mtp_num_hidden_layers. */
+        if (const int64_t nextn = gi("nextn_predict_layers", 0); nextn != 0) {
+            if (nextn < 0 || nextn >= m.n_layers) {
+                RAD_ERR("qwen35: nextn_predict_layers %lld leaves no trunk of block_count %lld",
+                        (long long)nextn, (long long)m.n_layers);
+                return RAD_E_FORMAT;
+            }
+            m.n_layers -= nextn;
+            out->kv("mtp_num_hidden_layers", fmt("%lld", (long long)nextn));
+        }
+        /* The delta net: llama.cpp's loader makes a value head ssm.state_size wide (ssm_norm,
+         * ssm_out) and its graph ssm.inner_size / time_step_rank, so a file it loads has the two
+         * equal. The GGUF has no value_head_dim key; the plugin's falls back to the same quotient,
+         * stated here so nothing derives it twice. */
+        {
+            const int64_t hk = gi("ssm.group_count", 0), hv = gi("ssm.time_step_rank", 0);
+            const int64_t dk = gi("ssm.state_size", 0), inner = gi("ssm.inner_size", 0);
+            if (hk <= 0 || hv <= 0 || dk <= 0 || hv > 4096 || hv % hk || inner != hv * dk) {
+                RAD_ERR("qwen35: ssm.group_count %lld, time_step_rank %lld, state_size %lld and "
+                        "inner_size %lld do not describe whole value heads of state_size over "
+                        "whole key groups", (long long)hk, (long long)hv, (long long)dk,
+                        (long long)inner);
+                return RAD_E_FORMAT;
+            }
+            out->kv("qwen35.ssm.value_head_dim", fmt("%lld", (long long)dk));
+        }
+        /* M-RoPE: Qwen3.5's rotary is always interleaved (llama.cpp's _Qwen35MRopeMixin writes
+         * the sections, [11, 11, 10, 0] by default); the last section is zero padding. */
+        if (const GgufKV* ds = g.find("qwen35.rope.dimension_sections");
+            ds && ds->i.size() >= 3) {
+            std::string s;
+            int kept = 0;
+            for (const int64_t v : ds->i) {
+                if (v <= 0) continue;
+                if (kept == 3) break;
+                s += fmt("%s%lld", kept ? " " : "", (long long)v);
+                ++kept;
+            }
+            if (kept == 3) {
+                out->kv("rope_parameters.mrope_section", s);
+                out->kv("rope_parameters.mrope_interleaved", "1");
+            }
+        }
+        /* prism-ml's Hadamard-folded files (llama.cpp a9d27ac69): the two vocabulary edges the
+         * plugin rotates itself, since neither is a linear whose transform it reads. The token
+         * table's rows are stored rotated (inverse_weight_names), so a looked-up row is rotated
+         * back; the head is rotated where the file folds output.weight (version 1) or ties it to
+         * the rotated token table (version 2, tied_output), and its input is then rotated
+         * forward. Each key holds the block size. */
+        if (int64_t ver = 0; g.get_i64("prism.hadamard.version", &ver)) {
+            int64_t blk = 0, tied = 0;
+            g.get_i64("prism.hadamard.block_size", &blk);
+            g.get_i64("prism.hadamard.tied_output", &tied);
+            std::vector<std::string> inv, rot;
+            g.get_strs("prism.hadamard.inverse_weight_names", &inv);
+            g.get_strs("prism.hadamard.weight_names", &rot);
+            auto has = [](const std::vector<std::string>& v, const char* n) {
+                return std::find(v.begin(), v.end(), n) != v.end();
+            };
+            const bool embd = has(inv, "token_embd.weight");
+            if (blk <= 0 || (embd && !tied && !g.tensor("output.weight"))) {
+                RAD_ERR("qwen35: prism.hadamard.block_size is %lld%s", (long long)blk,
+                        blk > 0 ? ", and the head is the rotated token table without "
+                                  "tied_output (llama.cpp refuses the same file)" : "");
+                return RAD_E_FORMAT;
+            }
+            if (embd) out->kv("hadamard_embd_block", fmt("%lld", (long long)blk));
+            if ((tied && embd) || has(rot, "output.weight"))
+                out->kv("hadamard_head_block", fmt("%lld", (long long)blk));
+        }
+    }
     if (a == "bailingmoe3") {
         /* Ling 3.0 (the arch alias above): the release GGUF spells the family's keys
          * bailingmoe3.*, and the plugin (arch/bailing_hybrid) reads them as the checkpoint's
@@ -842,6 +921,7 @@ int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(meta_from_gguf(gguf_, &meta_));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
+    if (meta_.arch == "qwen35") RAD_TRY(qwen35_layouts());
     return RAD_OK;
 }
 
@@ -5677,7 +5757,39 @@ int Checkpoint::bailingmoe3_layouts() {
     return RAD_OK;
 }
 
-int Checkpoint::qwen4exp_layouts() {
+int Checkpoint::qwen4exp_layouts() { return delta_net_layouts("qwen4exp"); }
+
+/* Qwen3.5 / 3.6 / 3.8 dense from llama.cpp's GGUF, prism-ml's Ternary Bonsai 2 and 2.5 among them:
+ * the same delta net as Qwen4-Exp's, written by the same converter class
+ * (_LinearAttentionVReorderBase), so the same value-head regroup and A_log. Two more checks:
+ *   - the converter's per-layer schedule (`recurrent_layers`, when it wrote one) against the
+ *     interval rule the plugin builds the trunk by; a file whose layers disagree would run some
+ *     attention layers as delta nets;
+ *   - prism-ml's Hadamard-folded ssm_out (delta_net_layouts). */
+int Checkpoint::qwen35_layouts() {
+    if (const GgufKV* rl = gguf_.find("qwen35.attention.recurrent_layers"); rl && rl->is_array) {
+        int64_t interval = 4;
+        gguf_.get_i64("qwen35.full_attention_interval", &interval);
+        if (interval <= 0 || (int64_t)rl->i.size() < meta_.m.n_layers) {
+            RAD_ERR("qwen35: recurrent_layers names %zu layers and full_attention_interval is "
+                    "%lld for a trunk of %lld", rl->i.size(), (long long)interval,
+                    (long long)meta_.m.n_layers);
+            return RAD_E_FORMAT;
+        }
+        for (int64_t l = 0; l < meta_.m.n_layers; ++l)
+            if ((rl->i[(size_t)l] != 0) != ((l + 1) % interval != 0)) {
+                RAD_ERR("qwen35: recurrent_layers makes layer %lld %s and full_attention_interval "
+                        "%lld makes it %s; the plugin builds the layers by the interval",
+                        (long long)l, rl->i[(size_t)l] ? "a delta net" : "full attention",
+                        (long long)interval, rl->i[(size_t)l] ? "full attention" : "a delta net");
+                return RAD_E_UNSUPPORTED;
+            }
+    }
+    return delta_net_layouts("qwen35");
+}
+
+int Checkpoint::delta_net_layouts(const std::string& arch) {
+    const char* an = arch.c_str();
     /* The delta net's value heads. llama.cpp's converter stores them in ggml's tiled order, so that
      * ggml_repeat pairs value head p with key head p % Hk: GGUF head r*Hk + k is the release's
      * head k*R + r (R = Hv / Hk). The kernels pair value head hv with key head hv / R, the
@@ -5690,23 +5802,39 @@ int Checkpoint::qwen4exp_layouts() {
      * other 32-wide types at a 128-wide head). A type whose block spans heads (a K-quant's or
      * IQ4_XS's 256 values over two 128-wide heads) is neither moved nor re-quantised: it stays in
      * the tiled order under the name ssm_tiled_out, and the plugin puts the gated norm's output
-     * in that order in front of the projection (rad_block_gdn_q.h, `unit_transpose`). */
+     * in that order in front of the projection (rad_block_gdn_q.h, `unit_transpose`).
+     *
+     * prism-ml's Hadamard-folded files (prism.hadamard.*, llama.cpp a9d27ac69) store a rotated
+     * weight as W.D.H: its columns are mixed within each block, so no column of one can be moved.
+     * The converter leaves a rotated ssm_out in the release's grouped order and says so
+     * (prism.hadamard.gdn_v_grouped; llama.cpp permutes the activation into it instead), which is
+     * the order the kernels pair, so such an ssm_out is kept as it is. A rotated ssm_out at R > 1
+     * the file does not call grouped would be tiled under the rotation, which nothing here undoes:
+     * refused. The rotation is along the input, so the rows of every other value-indexed tensor,
+     * rotated or not, are regrouped as usual. */
     {
         if (meta_.m.n_layers < 1 || meta_.m.n_layers > 4096) {
-            RAD_ERR("qwen4exp: block_count %lld is out of range (1..4096)",
+            RAD_ERR("%s: block_count %lld is out of range (1..4096)", an,
                     (long long)meta_.m.n_layers);
             return RAD_E_FORMAT;
         }
         int64_t hk = 0, hv = 0, inner = 0;
-        const bool have = gguf_.get_i64("qwen4exp.ssm.group_count", &hk) &&
-                          gguf_.get_i64("qwen4exp.ssm.time_step_rank", &hv) &&
-                          gguf_.get_i64("qwen4exp.ssm.inner_size", &inner);
+        const bool have = gguf_.get_i64(arch + ".ssm.group_count", &hk) &&
+                          gguf_.get_i64(arch + ".ssm.time_step_rank", &hv) &&
+                          gguf_.get_i64(arch + ".ssm.inner_size", &inner);
         if (have && (hk <= 0 || hv <= 0 || hv > 4096 || hv % hk || inner <= 0 || inner % hv)) {
-            RAD_ERR("qwen4exp: ssm.group_count %lld, time_step_rank %lld and inner_size %lld do "
-                    "not describe whole value heads over whole key groups", (long long)hk,
+            RAD_ERR("%s: ssm.group_count %lld, time_step_rank %lld and inner_size %lld do "
+                    "not describe whole value heads over whole key groups", an, (long long)hk,
                     (long long)hv, (long long)inner);
             return RAD_E_FORMAT;
         }
+        std::vector<std::string> rotated;
+        gguf_.get_strs("prism.hadamard.weight_names", &rotated);
+        int64_t v_grouped = 0;
+        gguf_.get_i64("prism.hadamard.gdn_v_grouped", &v_grouped);
+        auto is_rotated = [&](const std::string& name) {
+            return std::find(rotated.begin(), rotated.end(), name) != rotated.end();
+        };
         if (have && hv > hk) {
             const int64_t R = hv / hk, dv = inner / hv;
             std::vector<int64_t> P((size_t)hv);           /* GGUF head p -> grouped head P[p] */
@@ -5794,7 +5922,17 @@ int Checkpoint::qwen4exp_layouts() {
                             (long long)hv, (long long)dv);
                     return RAD_E_FORMAT;
                 }
-                if (gd && dv % gd->blck) {
+                if (is_rotated(out->name)) {
+                    /* Folded: in the grouped order already where the file says so, and kept. */
+                    if (!v_grouped) {
+                        RAD_ERR("%s: %s is Hadamard-folded (prism.hadamard.weight_names) and the "
+                                "file does not say its value heads are grouped "
+                                "(prism.hadamard.gdn_v_grouped); a folded weight's columns cannot "
+                                "be regrouped from llama.cpp's tiled order", an,
+                                out->name.c_str());
+                        return RAD_E_UNSUPPORTED;
+                    }
+                } else if (gd && dv % gd->blck) {
                     /* A block spans value heads, so a head's columns cannot be moved as bytes. The
                      * file's blocks are kept as they are, in the tiled order, under a name of their
                      * own: whatever reads a tensor named ssm_out takes its columns as grouped (the
@@ -5802,7 +5940,7 @@ int Checkpoint::qwen4exp_layouts() {
                      * rather than reading the heads crossed. */
                     const std::string tiled = p + "ssm_tiled_out.weight";
                     if (index_.count(tiled)) {
-                        RAD_ERR("qwen4exp: layer %lld spells both ssm_out and %s", (long long)l,
+                        RAD_ERR("%s: layer %lld spells both ssm_out and %s", an, (long long)l,
                                 tiled.c_str());
                         return RAD_E_FORMAT;
                     }
@@ -5824,11 +5962,11 @@ int Checkpoint::qwen4exp_layouts() {
                     for (const char* n : { "attn_qkv", "attn_gate", "attn_qkv_gate", "ssm_alpha",
                                            "ssm_beta", "ssm_beta_alpha" })
                         if (tensor(p + n + ".weight")) have += std::string(have.empty() ? "" : ", ") + n;
-                    RAD_ERR("qwen4exp: layer %lld's delta-net projections are neither llama.cpp's "
+                    RAD_ERR("%s: layer %lld's delta-net projections are neither llama.cpp's "
                             "separate attn_qkv, attn_gate, ssm_alpha and ssm_beta nor its fused "
                             "attn_qkv_gate and ssm_beta_alpha (it has %s), so their value heads "
                             "cannot be regrouped from llama.cpp's tiled order",
-                            (long long)l, have.empty() ? "none of them" : have.c_str());
+                            an, (long long)l, have.empty() ? "none of them" : have.c_str());
                     return RAD_E_FORMAT;
                 }
             }
@@ -5839,8 +5977,8 @@ int Checkpoint::qwen4exp_layouts() {
      * ngram wide), per-head vocabulary sizes (i64, heads wide) and their prefix-sum offsets. The
      * plugin declares them as int64 weights because the hash kernel reads them as weights, so
      * synthesize the tensors here. They are a few hundred bytes and are written into the container
-     * like any other plane. A GGUF without them (a stripped conversion, or a test fixture) simply
-     * has no PLE layer; the delta net's A_log below is still recovered. */
+     * like any other plane. A GGUF without them (a stripped conversion, a test fixture, any qwen35
+     * file) simply has no PLE layer; the delta net's A_log below is still recovered. */
     std::vector<int64_t> layers, mult, vsz, off;
     if (gguf_.get_i64s("qwen4exp.ple.layers", &layers)) {
         if (!gguf_.get_i64s("qwen4exp.ple.layer_multipliers", &mult) ||

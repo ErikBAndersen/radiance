@@ -317,6 +317,13 @@ private:
      * multipliers, the per-head vocabulary sizes and their prefix-sum offsets. The plugin reads
      * them as int64 weights, so this adds the three small tensors under the names it declares. */
     int qwen4exp_layouts();
+    /* A Qwen3.5 / 3.6 / 3.8 dense GGUF's (prism-ml's Ternary Bonsai among them): the delta net as
+     * Qwen4-Exp's, after the file's layer schedule is checked against the interval rule. */
+    int qwen35_layouts();
+    /* Both: the value-indexed tensors regrouped from llama.cpp's tiled order (a Hadamard-folded
+     * ssm_out the file calls grouped kept as it is), A_log derived from ssm_a, under `arch`'s
+     * ssm.* keys. */
+    int delta_net_layouts(const std::string& arch);
     /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
      * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
      * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the

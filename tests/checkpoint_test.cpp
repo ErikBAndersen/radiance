@@ -6405,6 +6405,278 @@ TEST(a_qwen4exp_gguf_leaves_its_mtp_block_out_of_the_trunk) {
     CHECK_EQ(rc, (int)RAD_E_FORMAT);
 }
 
+namespace {
+
+/* A qwen35 GGUF's header as llama.cpp's converter writes Qwen3.5 (prism-ml's Ternary Bonsai 2 and
+ * 2.5 among them): `blocks` blocks, Hk key heads and Hv value heads 32 wide, n_embd 64, and `more`
+ * after. */
+std::vector<GKv> qwen35_kvs(int64_t blocks, int64_t hk, int64_t hv, std::vector<GKv> more = {}) {
+    std::vector<GKv> kvs = {
+        { "general.architecture", 8, 0, { "qwen35" } },
+        { "general.file_type", 4, 41, {} },
+        { "qwen35.block_count", 4, (double)blocks, {} },
+        { "qwen35.embedding_length", 4, 64, {} },
+        { "qwen35.vocab_size", 4, 4, {} },
+        { "qwen35.attention.head_count", 4, 2, {} },
+        { "qwen35.attention.head_count_kv", 4, 1, {} },
+        { "qwen35.attention.key_length", 4, 32, {} },
+        { "qwen35.feed_forward_length", 4, 128, {} },
+        { "qwen35.ssm.group_count", 4, (double)hk, {} },
+        { "qwen35.ssm.time_step_rank", 4, (double)hv, {} },
+        { "qwen35.ssm.inner_size", 4, (double)(hv * 32), {} },
+        { "qwen35.ssm.state_size", 4, 32, {} },
+        { "qwen35.ssm.conv_kernel", 4, 4, {} },
+        { "qwen35.full_attention_interval", 4, 4, {} },
+        { "qwen35.rope.dimension_count", 4, 16, {} },
+        { "qwen35.rope.dimension_sections", 9, 0, {}, { 11, 11, 10, 0 } },
+    };
+    kvs.insert(kvs.end(), more.begin(), more.end());
+    return kvs;
+}
+
+/* prism-ml's Hadamard metadata (llama.cpp a9d27ac69), as the 2B (version 2, a tied head, blocks
+ * of 512) or the 27B (version 1, a folded output.weight, blocks of 1024, gdn_v_grouped) writes it,
+ * with `folded` as its weight_names. */
+std::vector<GKv> prism_kvs(int version, std::vector<std::string> folded, bool v_grouped) {
+    std::vector<GKv> kvs = {
+        { "prism.hadamard.version", 4, (double)version, {} },
+        { "prism.hadamard.block_size", 4, version == 2 ? 512.0 : 1024.0, {} },
+        { "prism.hadamard.transform", 8, 0, { "normalized-sylvester-walsh-hadamard" } },
+        { "prism.hadamard.weight_names", 9, 0, std::move(folded) },
+        { "prism.hadamard.inverse_weight_names", 9, 0, { "token_embd.weight" } },
+    };
+    if (version == 2) kvs.push_back({ "prism.hadamard.tied_output", 7, 1, {} });
+    if (v_grouped) kvs.push_back({ "prism.hadamard.gdn_v_grouped", 7, 1, {} });
+    return kvs;
+}
+
+/* Layer 0 of a qwen35 GGUF as a delta net, 32-wide heads: Q8_0 linears, F32 vectors (the Bonsai
+ * files' alpha and beta are F32), every byte distinct, and ssm_a = -exp(A_log) at A_log = log(1 +
+ * GGUF head). */
+std::vector<GTensor> qwen35_gdn_layer(int64_t hk, int64_t hv) {
+    const int64_t H = 64, inner = hv * 32, conv = 2 * hk * 32 + inner;
+    auto fill = [](GTensor* t, size_t n, uint32_t seed) {
+        t->bytes.resize(n);
+        for (size_t i = 0; i < n; ++i) t->bytes[i] = (uint8_t)(i * 131u + seed * 17u + (i >> 8));
+    };
+    auto q8 = [&](const std::string& name, int64_t rows, int64_t cols, uint32_t seed) {
+        GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+        fill(&t, (size_t)(rows * cols / 32 * 34), seed);
+        return t;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> ne, uint32_t seed) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        fill(&t, n * 4, seed);
+        return t;
+    };
+    std::vector<GTensor> ts = {
+        q8("blk.0.attn_qkv.weight", conv, H, 1),
+        q8("blk.0.attn_gate.weight", inner, H, 2),
+        q8("blk.0.ssm_out.weight", H, inner, 3),
+        f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 4),
+        f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 5),
+        f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6),
+        f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, 7),
+        f32("blk.0.ssm_a", { (uint64_t)hv }, 8),
+    };
+    for (int64_t i = 0; i < hv; ++i) {
+        const float v = -1.0f - (float)i;
+        std::memcpy(ts.back().bytes.data() + i * 4, &v, 4);
+    }
+    return ts;
+}
+
+}  /* namespace */
+
+/* llama.cpp's Qwen3.5 GGUF (arch qwen35) is read as the architecture qwen35_fp8 serves from its
+ * blocks: gguf_source marks llama.cpp's names, the file type is the selection key, the value head
+ * width the GGUF does not state is stated, and the M-RoPE sections are the interleaved rotary's.
+ * The MTP block after the trunk (Bonsai 2.5 27B's blk.64) is left out of it. A Hadamard-folded
+ * file's two vocabulary edges are named with their block: the 2B's token table rotated back after
+ * the lookup and tied as its head (version 2), the 27B's folded output.weight. Refused: a delta net
+ * whose value heads are not state_size wide (llama.cpp's loader could not load it either), an MTP
+ * count that leaves no trunk, and a rotated token table as the head without tied_output. */
+TEST(a_qwen35_gguf_is_read_as_llama_cpps_qwen35) {
+    const std::string dir = fresh_dir();
+    auto open = [&](const std::vector<GKv>& kvs, const std::vector<GTensor>& ts, Checkpoint* ck) {
+        write_gguf(dir + "/q35.gguf", kvs, ts);
+        return ck->open(dir + "/q35.gguf");
+    };
+    auto get = [](const Checkpoint& ck, const char* k) {
+        const char* v = ck.meta().get(k);
+        return std::string(v ? v : "");
+    };
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(open(qwen35_kvs(4, 2, 2), {}, &ck), RAD_OK);
+        CHECK_EQ(ck.meta().arch, std::string("qwen35"));
+        CHECK_EQ(ck.meta().quant, std::string("gguf_ftype_41"));
+        CHECK_EQ(ck.meta().m.n_layers, (int64_t)4);
+        CHECK_EQ(get(ck, "gguf_source"), std::string("1"));
+        CHECK_EQ(get(ck, "qwen35.ssm.value_head_dim"), std::string("32"));
+        CHECK_EQ(get(ck, "rope_parameters.mrope_section"), std::string("11 11 10"));
+        CHECK_EQ(get(ck, "rope_parameters.mrope_interleaved"), std::string("1"));
+        CHECK_EQ(get(ck, "mtp_num_hidden_layers"), std::string(""));
+        CHECK_EQ(get(ck, "hadamard_embd_block"), std::string(""));
+        CHECK_EQ(get(ck, "hadamard_head_block"), std::string(""));
+    }
+    {   /* The 2B: version 2, the head tied to the rotated token table. */
+        Checkpoint ck;
+        REQUIRE_EQ(open(qwen35_kvs(4, 2, 2, prism_kvs(2, { "blk.0.ffn_up.weight" }, false)), {},
+                        &ck), RAD_OK);
+        CHECK_EQ(get(ck, "hadamard_embd_block"), std::string("512"));
+        CHECK_EQ(get(ck, "hadamard_head_block"), std::string("512"));
+    }
+    /* The 27B: version 1, its own folded output.weight, an MTP block after the trunk. */
+    GTensor head{ "output.weight", 0, { 64, 4 }, std::vector<uint8_t>(64 * 4 * 4, 0) };
+    {
+        std::vector<GKv> more = prism_kvs(1, { "output.weight", "blk.0.ffn_up.weight" }, true);
+        more.push_back({ "qwen35.nextn_predict_layers", 4, 1, {} });
+        Checkpoint ck;
+        REQUIRE_EQ(open(qwen35_kvs(5, 2, 6, more), { head }, &ck), RAD_OK);
+        CHECK_EQ(ck.meta().m.n_layers, (int64_t)4);
+        CHECK_EQ(get(ck, "mtp_num_hidden_layers"), std::string("1"));
+        CHECK_EQ(get(ck, "hadamard_embd_block"), std::string("1024"));
+        CHECK_EQ(get(ck, "hadamard_head_block"), std::string("1024"));
+    }
+    {   /* Version 1 without output.weight: the head would be the rotated token table untied. */
+        Checkpoint ck;
+        CHECK_EQ(open(qwen35_kvs(4, 2, 6, prism_kvs(1, { "blk.0.ffn_up.weight" }, true)), {}, &ck),
+                 (int)RAD_E_FORMAT);
+    }
+    {   /* Value heads of 48 where state_size is 32. */
+        std::vector<GKv> kvs = qwen35_kvs(4, 2, 6);
+        for (GKv& kv : kvs) if (kv.key == "qwen35.ssm.inner_size") kv.num = 6 * 48;
+        Checkpoint ck;
+        CHECK_EQ(open(kvs, {}, &ck), (int)RAD_E_FORMAT);
+    }
+    {
+        Checkpoint ck;
+        CHECK_EQ(open(qwen35_kvs(4, 2, 6, { { "qwen35.nextn_predict_layers", 4, 4, {} } }), {}, &ck),
+                 (int)RAD_E_FORMAT);
+    }
+}
+
+/* Bonsai 2.5 27B's delta net, cut to Hk = 2 and Hv = 6 (R = 3, its ratio), 32-wide heads. A stock
+ * file's value heads are regrouped exactly as Qwen4-Exp's (the same converter class), ssm_out's
+ * columns included. A Hadamard-folded ssm_out cannot have a column moved; prism's converter leaves
+ * it in the release's grouped order and says so (gdn_v_grouped), so it is kept byte for byte while
+ * the rows of the layer's other value-indexed tensors, folded ones included (the rotation is
+ * along the input), are regrouped as before and A_log comes from the regrouped ssm_a. The
+ * grouping is the folded weight's own: an unfolded ssm_out beside the flag is regrouped. A folded
+ * ssm_out the file does not call grouped is refused. */
+TEST(a_qwen35_gguf_keeps_a_grouped_hadamard_folded_ssm_out_and_regroups_the_rest) {
+    const int64_t hk = 2, hv = 6, R = 3, dk = 32, dv = 32, H = 64;
+    const int64_t inner = hv * dv;
+    std::vector<GTensor> ts = qwen35_gdn_layer(hk, hv);
+    /* Version 1 folds a head of its own. */
+    ts.push_back({ "output.weight", 0, { (uint64_t)H, 4 }, std::vector<uint8_t>(H * 4 * 4, 0) });
+    const std::string dir = fresh_dir();
+    /* `name` as the reader holds it: its `outer` stretches `pitch` apart, each with hv units of
+     * `unit` bytes from `base`, regrouped (or not). */
+    auto check = [&](const Checkpoint& ck, const char* name, bool moved, int64_t outer,
+                     int64_t pitch, int64_t base, int64_t unit) {
+        const GTensor* gp = nullptr;
+        for (const GTensor& t : ts) if (t.name == name) gp = &t;
+        REQUIRE(gp != nullptr);
+        const GTensor& g = *gp;
+        const SrcTensor* t = ck.find(name);
+        REQUIRE(t != nullptr);
+        REQUIRE_EQ(t->bytes, (int64_t)g.bytes.size());
+        std::vector<uint8_t> want = g.bytes;
+        if (moved)
+            for (int64_t o = 0; o < outer; ++o)
+                for (int64_t h = 0; h < hv; ++h) {
+                    const int64_t p = (h % R) * hk + h / R;
+                    std::memcpy(want.data() + o * pitch + base + h * unit,
+                                g.bytes.data() + o * pitch + base + p * unit, (size_t)unit);
+                }
+        CHECK(std::memcmp(t->data, want.data(), want.size()) == 0);
+    };
+    const int64_t q8row = H / 32 * 34;
+    auto check_rest = [&](const Checkpoint& ck) {
+        check(ck, "blk.0.attn_qkv.weight", true, 1, 0, 2 * hk * dk * q8row, dv * q8row);
+        check(ck, "blk.0.attn_gate.weight", true, 1, 0, 0, dv * q8row);
+        check(ck, "blk.0.ssm_alpha.weight", true, 1, 0, 0, H * 4);
+        check(ck, "blk.0.ssm_beta.weight", true, 1, 0, 0, H * 4);
+        check(ck, "blk.0.ssm_conv1d.weight", true, 1, 0, 2 * hk * dk * 16, dv * 16);
+        check(ck, "blk.0.ssm_dt.bias", true, 1, 0, 0, 4);
+        const SrcTensor* al = ck.find("blk.0.ssm_a_log");
+        REQUIRE(al != nullptr);
+        for (int64_t h = 0; h < hv; ++h)
+            CHECK_EQ(((const float*)al->data)[h], std::log(1.0f + (float)((h % R) * hk + h / R)));
+    };
+    const std::vector<std::string> folded = { "blk.0.attn_qkv.weight", "blk.0.attn_gate.weight",
+                                              "blk.0.ssm_out.weight" };
+    const struct { const char* what; bool prism, out_folded, v_grouped; int rc; bool out_moved; } cs[] = {
+        { "a stock file", false, false, false, RAD_OK, true },
+        { "folded, grouped", true, true, true, RAD_OK, false },
+        { "unfolded ssm_out beside the flag", true, false, true, RAD_OK, true },
+        { "folded, not said grouped", true, true, false, RAD_E_UNSUPPORTED, false },
+    };
+    for (const auto& c : cs) {
+        std::vector<std::string> names = folded;
+        if (!c.out_folded) names.pop_back();
+        const std::string p = dir + "/q35-vheads.gguf";
+        write_gguf(p, qwen35_kvs(1, hk, hv, c.prism ? prism_kvs(1, names, c.v_grouped)
+                                                    : std::vector<GKv>{}), ts);
+        Checkpoint ck;
+        const int rc = ck.open(p);
+        if (rc != c.rc) {
+            fprintf(stderr, "    %s: open gave %d\n", c.what, rc);
+            CHECK(false);
+            continue;
+        }
+        if (rc != RAD_OK) continue;
+        check_rest(ck);
+        check(ck, "blk.0.ssm_out.weight", c.out_moved, H, inner / 32 * 34, 0, dv / 32 * 34);
+        CHECK(ck.find("blk.0.ssm_tiled_out.weight") == nullptr);
+    }
+}
+
+/* The 2B's delta net has as many value heads as key heads (R = 1): llama.cpp's tiled order is the
+ * grouped one, so nothing moves, a folded ssm_out needs no gdn_v_grouped, and A_log is still
+ * derived from ssm_a. */
+TEST(a_qwen35_gguf_at_one_value_head_a_key_group_moves_nothing) {
+    const int64_t hv = 2;
+    const std::vector<GTensor> ts = qwen35_gdn_layer(2, hv);
+    const std::string p = fresh_dir() + "/q35-r1.gguf";
+    write_gguf(p, qwen35_kvs(1, 2, hv, prism_kvs(2, { "blk.0.attn_qkv.weight",
+                                                      "blk.0.ssm_out.weight" }, false)), ts);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(p), RAD_OK);
+    for (const GTensor& g : ts) {
+        const SrcTensor* t = ck.find(g.name);
+        REQUIRE(t != nullptr);
+        REQUIRE_EQ(t->bytes, (int64_t)g.bytes.size());
+        CHECK(std::memcmp(t->data, g.bytes.data(), g.bytes.size()) == 0);
+    }
+    const SrcTensor* al = ck.find("blk.0.ssm_a_log");
+    REQUIRE(al != nullptr);
+    for (int64_t h = 0; h < hv; ++h)
+        CHECK_EQ(((const float*)al->data)[h], std::log(1.0f + (float)h));
+}
+
+/* The converter writes the per-layer schedule (recurrent_layers) where the release's config has
+ * layer_types. The plugin builds the trunk by full_attention_interval, so a schedule that
+ * disagrees is refused; one that agrees, past the trunk too (an MTP block is not recurrent), is
+ * read. */
+TEST(a_qwen35_gguf_whose_layer_schedule_disagrees_with_its_interval_is_refused) {
+    const std::string p = fresh_dir() + "/q35-sched.gguf";
+    auto open = [&](std::vector<int64_t> recurrent, int64_t nextn) {
+        std::vector<GKv> more = { { "qwen35.attention.recurrent_layers", 9, 0, {}, recurrent } };
+        if (nextn) more.push_back({ "qwen35.nextn_predict_layers", 4, (double)nextn, {} });
+        write_gguf(p, qwen35_kvs((int64_t)recurrent.size(), 2, 2, more), {});
+        Checkpoint ck;
+        return ck.open(p);
+    };
+    CHECK_EQ(open({ 1, 1, 1, 0, 1, 1, 1, 0 }, 0), (int)RAD_OK);
+    CHECK_EQ(open({ 1, 1, 1, 0, 0 }, 1), (int)RAD_OK);
+    CHECK_EQ(open({ 1, 0, 1, 1 }, 0), (int)RAD_E_UNSUPPORTED);
+}
+
 /* A GGUF added beside a GGUF (rad-convert --add) joins its tensors to the namespace: a split's
  * second file, or Qwen4-35B-A3B's engram file, whose only tensor is the n-gram table. llama.cpp
  * states no padding divisor for that table, so the reader takes it from the table's rows (the
