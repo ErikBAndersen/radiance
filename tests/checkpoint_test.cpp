@@ -23,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -2804,6 +2805,357 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q4_1", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "GGUF"));
+    }
+}
+
+/* ================================================================== prism-ml's Walsh-Hadamard basis
+ *
+ * A GGUF's prism.hadamard metadata (the Ternary Bonsai releases; llama.cpp's load_hparams_hadamard)
+ * names the tensors stored W . D . H. The importer gives each the "hadN" transform and its input
+ * width's signs as the TABLE "t.signs", driven by the metadata alone, not by any architecture's
+ * names. Q8_0 tensors stand in for the files' Q2_0 here, and a 32-wide rotation for 512. */
+namespace {
+
+/* Q8_0 blocks of a [rows, cols] tensor: block b of row r scales codes (r 7 + b 3 + j 5 + salt) % 9 - 4
+ * by (1 + (b + salt) % 4) / 16. */
+GTensor q8_tensor(const char* name, int64_t rows, int64_t cols, int salt) {
+    GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t b = 0; b < cols / 32; ++b) {
+            const uint16_t d = h16(0.0625f * (float)(1 + (b + salt) % 4));
+            t.bytes.push_back((uint8_t)d);
+            t.bytes.push_back((uint8_t)(d >> 8));
+            for (int j = 0; j < 32; ++j)
+                t.bytes.push_back((uint8_t)(int8_t)((r * 7 + b * 3 + j * 5 + salt) % 9 - 4));
+        }
+    return t;
+}
+
+GTensor f32_tensor(const char* name, int64_t rows, int64_t cols) {
+    GTensor t{ name, 0, { (uint64_t)cols, (uint64_t)rows }, {} };
+    for (int64_t i = 0; i < rows * cols; ++i) {
+        const float v = 0.125f * (float)(i % 13 - 6);
+        const uint8_t* b = (const uint8_t*)&v;
+        t.bytes.insert(t.bytes.end(), b, b + 4);
+    }
+    return t;
+}
+
+/* The signs of a width: a fixed pattern of +-1, different for each width. */
+std::vector<int32_t> prism_signs(int64_t width) {
+    std::vector<int32_t> v((size_t)width);
+    for (int64_t c = 0; c < width; ++c) v[(size_t)c] = (c * 5 + width / 32) % 3 == 0 ? -1 : 1;
+    return v;
+}
+
+/* prism.hadamard's keys as the Bonsai files spell them, each a field a case can change. */
+struct Prism {
+    int64_t version = 1;
+    bool    tied = false;
+    int64_t block = 32;
+    std::string transform = "normalized-sylvester-walsh-hadamard";
+    std::string axis = "input-last-dimension";
+    std::string sign_mode = "explicit";
+    std::vector<std::string> names, inverse;
+    std::vector<int32_t> widths, values;
+    bool    grouped = false;
+
+    void signs_for(std::initializer_list<int64_t> ws) {
+        widths.clear();
+        values.clear();
+        for (const int64_t w : ws) {
+            widths.push_back((int32_t)w);
+            const std::vector<int32_t> s = prism_signs(w);
+            values.insert(values.end(), s.begin(), s.end());
+        }
+    }
+    std::vector<GKv> kvs() const {
+        std::vector<GKv> k = llama_kvs(7);
+        const std::string P = "prism.hadamard.";
+        if (version) k.push_back({ P + "version", 4, (double)version, {} });
+        k.push_back({ P + "tied_output", 7, tied ? 1.0 : 0.0, {} });
+        k.push_back({ P + "block_size", 4, (double)block, {} });
+        k.push_back({ P + "transform", 8, 0, { transform } });
+        k.push_back({ P + "axis", 8, 0, { axis } });
+        k.push_back({ P + "sign_mode", 8, 0, { sign_mode } });
+        k.push_back({ P + "weight_names", 9, 0, names });
+        GKv w{ P + "sign_widths", 9, 0, {} }, v{ P + "sign_values", 9, 0, {} };
+        w.i32s = widths;
+        v.i32s = values;
+        if (sign_mode == "explicit") {
+            k.push_back(w);
+            k.push_back(v);
+        }
+        if (!inverse.empty()) k.push_back({ P + "inverse_weight_names", 9, 0, inverse });
+        if (grouped) k.push_back({ P + "gdn_v_grouped", 7, 1.0, {} });
+        return k;
+    }
+};
+
+std::vector<uint8_t> sign_bytes(int64_t width) {
+    std::vector<uint8_t> b;
+    for (const int32_t v : prism_signs(width)) b.push_back((uint8_t)(int8_t)v);
+    return b;
+}
+
+}  /* namespace */
+
+/* Each listed tensor keeps its blocks as its type's planes, byte for byte the planes the same bytes
+ * import to unlisted, under "had32" with its width's signs as the last plane; those planes decode
+ * (w = v . H / sqrt(32) . D) to the weight the file folded. A row join of listed tensors carries
+ * the one table, and a lookup table listed as inverse (token_embd) takes the same transform, since
+ * its rows are stored as the same v = w . T. Refused: a join of listed and unlisted rows, a listed
+ * tensor that is not GGUF blocks, a weight derived from a listed tensor, and any recipe rule that
+ * reads the values (ckpt_rows_f32: a cast; ckpt_import_form). */
+TEST(a_prism_hadamard_gguf_gives_each_listed_tensor_its_transform_and_signs) {
+    const std::string path = fresh_dir() + "/bonsai.gguf";
+    Prism pr;
+    pr.names = { "output.weight", "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight",
+                 "blk.0.ffn_down.weight", "blk.0.f32rot.weight" };
+    pr.inverse = { "token_embd.weight" };
+    pr.signs_for({ 64, 128 });
+    const GTensor gate = q8_tensor("blk.0.ffn_gate.weight", 4, 64, 1);
+    GTensor twin = gate;
+    twin.name = "blk.0.twin.weight";
+    write_gguf(path, pr.kvs(),
+               { gate, twin, q8_tensor("blk.0.ffn_up.weight", 4, 64, 2),
+                 q8_tensor("blk.0.ffn_down.weight", 4, 128, 3),
+                 q8_tensor("blk.0.plain.weight", 4, 64, 4), q8_tensor("token_embd.weight", 6, 64, 5),
+                 q8_tensor("output.weight", 6, 64, 6), f32_tensor("blk.0.ssm_alpha.weight", 2, 64),
+                 f32_tensor("blk.0.f32rot.weight", 2, 64) });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    const HadamardMeta* hm = nullptr;
+    std::string why;
+    REQUIRE_EQ(ck.hadamard(&hm, &why), RAD_OK);
+    REQUIRE(hm != nullptr);
+    CHECK_EQ(hm->version, (int64_t)1);
+    CHECK_EQ(hm->block, (int64_t)32);
+    CHECK(hm->explicit_signs && !hm->tied_output);
+    CHECK_EQ(hm->tensors.size(), (size_t)6);
+    CHECK(hm->tensors.at("token_embd.weight") && !hm->tensors.at("output.weight"));
+
+    Program prog;
+    prog.name_map.push_back(map("gate", RAD_MAP_COPY, { "blk.0.ffn_gate.weight" }));
+    prog.name_map.push_back(map("twin", RAD_MAP_COPY, { "blk.0.twin.weight" }));
+    prog.name_map.push_back(map("gu", RAD_MAP_CONCAT, { "blk.0.ffn_gate.weight",
+                                                         "blk.0.ffn_up.weight" }));
+    prog.name_map.push_back(map("mix", RAD_MAP_CONCAT, { "blk.0.ffn_gate.weight",
+                                                          "blk.0.plain.weight" }));
+    prog.name_map.push_back(map("down", RAD_MAP_COPY, { "blk.0.ffn_down.weight" }));
+    prog.name_map.push_back(map("tok", RAD_MAP_COPY, { "token_embd.weight" }));
+    prog.name_map.push_back(map("head", RAD_MAP_COPY, { "output.weight" }));
+    prog.name_map.push_back(map("alpha", RAD_MAP_COPY, { "blk.0.ssm_alpha.weight" }));
+    prog.name_map.push_back(map("f32rot", RAD_MAP_COPY, { "blk.0.f32rot.weight" }));
+    prog.name_map.push_back(map("tgate", RAD_MAP_TRANSPOSE, { "blk.0.ffn_gate.weight" }));
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+
+    auto rotated = [&](const char* name, int64_t width, CkptWeight* w) {
+        REQUIRE_EQ(ckpt_resolve(ck, prog, name, false, w, &why), RAD_OK);
+        CHECK(w->imported && w->ggml_blocks && w->had && !w->trivial);
+        CHECK(has(w->why, "Walsh-Hadamard"));
+        REQUIRE(rad_enc_valid(&w->enc));
+        CHECK_EQ(std::string(w->enc.transform), std::string("had32"));
+        REQUIRE_EQ(w->enc.n_planes, q8.n_planes + 1);
+        const RadEncPlane& sp = w->enc.plane[q8.n_planes];
+        CHECK_EQ(std::string(sp.role), std::string("t.signs"));
+        CHECK(sp.kind == RAD_PLANE_TABLE && sp.dtype == RAD_I8 && sp.extent[0] == 1 &&
+              sp.extent[1] == width);
+        const RadEncoding bare = rad_enc_untransformed(&w->enc);
+        CHECK(rad_enc_equal(&bare, &q8));
+        std::vector<uint8_t> sg((size_t)width);
+        REQUIRE_EQ(ckpt_plane_rows(*w, q8.n_planes, 0, 1, sg.data(), &why), RAD_OK);
+        CHECK(sg == sign_bytes(width));
+    };
+
+    /* the planes are the unlisted twin's, and decode to the folded weight's true values */
+    {
+        CkptWeight w, t;
+        rotated("gate", 64, &w);
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "twin", false, &t, &why), RAD_OK);
+        CHECK(!t.had && !t.enc.transform[0]);
+        std::vector<std::vector<uint8_t>> pw, pt;
+        std::vector<float> fw, ft;
+        read_planes(w, &pw, &fw);
+        read_planes(t, &pt, &ft);
+        for (int k = 0; k < q8.n_planes; ++k) CHECK(pw[(size_t)k] == pt[(size_t)k]);
+        const std::vector<int32_t> s64 = prism_signs(64);
+        int bad = 0;
+        for (int64_t r = 0; r < 4; ++r)
+            for (int64_t g = 0; g < 64; g += 32)
+                for (int64_t c = 0; c < 32; ++c) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < 32; ++k)
+                        acc += (double)ft[(size_t)(r * 64 + g + k)] *
+                               ((__builtin_popcountll((unsigned long long)(k & c)) & 1) ? -1.0
+                                                                                        : 1.0);
+                    const double want = acc / std::sqrt(32.0) * s64[(size_t)(g + c)];
+                    bad += !(std::fabs(fw[(size_t)(r * 64 + g + c)] - want) <=
+                             1e-5 * (1.0 + std::fabs(want)));
+                }
+        CHECK_EQ(bad, 0);
+        /* a recipe rule reads no values from it: not a cast, not an import */
+        std::vector<float> f(64);
+        CHECK_EQ(ckpt_rows_f32(w, 0, 1, f.data(), &why), RAD_E_UNSUPPORTED);
+        CHECK(has(why, "Walsh-Hadamard"));
+        ImportForm form;
+        form.scale = RAD_BF16;
+        CHECK(ckpt_import_form(&w, form, &why) < 0);
+    }
+    /* gate|up: one weight, one table */
+    {
+        CkptWeight w;
+        rotated("gu", 64, &w);
+        CHECK_EQ(w.rows, (int64_t)8);
+    }
+    /* down, 128 wide: its own width's signs; the token table and the head: the same transform */
+    {
+        CkptWeight w;
+        rotated("down", 128, &w);
+        CkptWeight t;
+        rotated("tok", 64, &t);
+        CkptWeight h;
+        rotated("head", 64, &h);
+    }
+    /* unlisted: as before */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "alpha", false, &w, &why), RAD_OK);
+        CHECK(w.trivial && !w.had && !w.enc.transform[0]);
+    }
+    /* refused: listed rows joined with unlisted ones, a listed float tensor, a derived weight */
+    {
+        CkptWeight w;
+        CHECK_EQ(ckpt_resolve(ck, prog, "mix", false, &w, &why), RAD_E_UNSUPPORTED);
+        CHECK(has(why, "one transform"));
+        CHECK_EQ(ckpt_resolve(ck, prog, "f32rot", false, &w, &why), RAD_E_UNSUPPORTED);
+        CHECK(has(why, "only GGUF blocks"));
+        CHECK_EQ(ckpt_resolve(ck, prog, "tgate", false, &w, &why), RAD_E_UNSUPPORTED);
+        CHECK(has(why, "Walsh-Hadamard"));
+    }
+}
+
+/* Version 2 (tied_output) in sign mode identity: the token table, listed as inverse, is also the
+ * head; with no signs the transform has no table. */
+TEST(a_tied_prism_hadamard_gguf_with_identity_signs_has_no_sign_table) {
+    const std::string path = fresh_dir() + "/bonsai2.gguf";
+    Prism pr;
+    pr.version = 2;
+    pr.tied = true;
+    pr.sign_mode = "identity";
+    pr.names = { "blk.0.ffn_gate.weight" };
+    pr.inverse = { "token_embd.weight" };
+    write_gguf(path, pr.kvs(), { q8_tensor("blk.0.ffn_gate.weight", 4, 64, 1),
+                                 q8_tensor("token_embd.weight", 6, 64, 5) });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("gate", RAD_MAP_COPY, { "blk.0.ffn_gate.weight" }));
+    prog.name_map.push_back(map("tok", RAD_MAP_COPY, { "token_embd.weight" }));
+    std::string why;
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    for (const char* n : { "gate", "tok" }) {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, n, false, &w, &why), RAD_OK);
+        CHECK(w.had && !w.had_signs);
+        CHECK_EQ(std::string(w.enc.transform), std::string("had32"));
+        CHECK_EQ(w.enc.n_planes, q8.n_planes);
+        REQUIRE(rad_enc_valid(&w.enc));
+        const RadEncoding bare = rad_enc_untransformed(&w.enc);
+        CHECK(rad_enc_equal(&bare, &q8));
+    }
+}
+
+/* The metadata is checked as llama.cpp's load_hparams_hadamard and load_tensors_hadamard check it,
+ * and a file that fails is refused at its first weight, whichever weight that is. Also refused: a
+ * file naming rotated tensors with no version (llama.cpp would serve them as plain ones). */
+TEST(prism_hadamard_metadata_is_checked_as_llama_cpp_checks_it) {
+    const std::string dir = fresh_dir();
+    struct Case {
+        const char* what;
+        std::function<void(Prism&, std::vector<GTensor>&)> change;
+        const char* needle;
+    };
+    auto drop = [](std::vector<GTensor>& ts, const char* name) {
+        for (size_t i = 0; i < ts.size(); ++i)
+            if (ts[i].name == name) ts.erase(ts.begin() + (long)i);
+    };
+    const std::vector<Case> cases = {
+        { "version 3", [](Prism& p, auto&) { p.version = 3; }, "unsupported version" },
+        { "version 2 untied", [](Prism& p, auto&) { p.version = 2; }, "requires tied_output" },
+        { "version 1 tied", [](Prism& p, auto&) { p.tied = true; }, "requires tied_output" },
+        { "tied beside an output.weight",
+          [](Prism& p, auto&) { p.version = 2; p.tied = true; }, "output.weight to be absent" },
+        { "block 48", [](Prism& p, auto&) { p.block = 48; }, "invalid block_size" },
+        { "another transform", [](Prism& p, auto&) { p.transform = "hadamard"; },
+          "unsupported transform" },
+        { "another axis", [](Prism& p, auto&) { p.axis = "output-first-dimension"; },
+          "unsupported axis" },
+        { "another sign mode", [](Prism& p, auto&) { p.sign_mode = "random"; },
+          "unsupported sign_mode" },
+        { "no weights", [](Prism& p, auto&) { p.names.clear(); }, "weight_names is empty" },
+        { "explicit, no widths", [](Prism& p, auto&) { p.widths.clear(); p.values.clear(); },
+          "sign_widths is empty" },
+        { "a width off the block", [](Prism& p, auto&) { p.widths = { 48 }; p.values.resize(48); },
+          "invalid sign width" },
+        { "a sign of 2", [](Prism& p, auto&) { p.values[5] = 2; }, "+/-1" },
+        { "a sign too many", [](Prism& p, auto&) { p.values.push_back(1); }, "length mismatch" },
+        { "a width twice", [](Prism& p, auto&) { p.signs_for({ 64, 64 }); },
+          "duplicate sign width" },
+        { "a name not in the file",
+          [](Prism& p, auto&) { p.names.push_back("blk.9.ffn_up.weight"); }, "weight not found" },
+        { "a weight twice", [](Prism& p, auto&) { p.names.push_back(p.names[0]); },
+          "duplicate weight" },
+        { "an inverse that is not the token table",
+          [](Prism& p, auto&) { p.inverse = { "output.weight" }; },
+          "not a verified inverse-after-lookup table" },
+        { "a weight both ways", [](Prism& p, auto&) { p.names.push_back("token_embd.weight"); },
+          "duplicate" },
+        { "a width the block does not divide",
+          [](Prism& p, auto&) { p.names.push_back("blk.0.odd.weight"); },
+          "does not divide input dimension 48" },
+        { "a width with no signs",
+          [](Prism& p, auto&) { p.names.push_back("blk.0.ffn_down.weight"); },
+          "no sign vector for width 128" },
+        { "names without a version", [](Prism& p, auto&) { p.version = 0; },
+          "without a version" },
+        { "tied without a version", [](Prism& p, auto&) { p.version = 0; p.tied = true; },
+          "tied_output requires version 2" },
+        { "tied without a latent table",
+          [&](Prism& p, std::vector<GTensor>& ts) {
+              p.version = 2; p.tied = true; p.inverse.clear(); drop(ts, "output.weight");
+          }, "requires a latent token embedding" },
+        { "a latent table and no head",
+          [&](Prism&, std::vector<GTensor>& ts) { drop(ts, "output.weight"); },
+          "requires version 2 and tied_output" },
+    };
+    int n = 0;
+    for (const Case& c : cases) {
+        Prism pr;
+        pr.names = { "blk.0.ffn_gate.weight" };
+        pr.inverse = { "token_embd.weight" };
+        pr.signs_for({ 64 });
+        std::vector<GTensor> ts = { q8_tensor("blk.0.ffn_gate.weight", 4, 64, 1),
+                                    q8_tensor("blk.0.plain.weight", 4, 64, 2),
+                                    q8_tensor("blk.0.ffn_down.weight", 4, 128, 3),
+                                    q8_tensor("token_embd.weight", 6, 64, 4),
+                                    q8_tensor("output.weight", 6, 64, 5),
+                                    f32_tensor("blk.0.odd.weight", 2, 48) };
+        c.change(pr, ts);
+        const std::string path = dir + "/case" + std::to_string(n++) + ".gguf";
+        write_gguf(path, pr.kvs(), ts);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(path), RAD_OK);
+        Program prog;
+        prog.name_map.push_back(map("plain", RAD_MAP_COPY, { "blk.0.plain.weight" }));
+        CkptWeight w;
+        std::string why;
+        const int rc = ckpt_resolve(ck, prog, "plain", false, &w, &why);
+        if (rc != RAD_E_FORMAT || !has(why, c.needle))
+            std::fprintf(stderr, "    %s: rc %d, '%s'\n", c.what, rc, why.c_str());
+        CHECK_EQ(rc, (int)RAD_E_FORMAT);
+        CHECK(has(why, c.needle));
+        CHECK(has(why, "prism.hadamard"));
     }
 }
 

@@ -21228,3 +21228,189 @@ TEST(ideogram46_serves_iq8r_linears_on_int8_activations) {
             ideo_run_passes(b, rank, world);
         }
 }
+
+/* ================================================================== prism-ml's Walsh-Hadamard basis
+ *
+ * A GGUF linear stored in that basis (q8_0 planes under "had512" with their t.signs table, as the
+ * importer writes a Ternary Bonsai tensor) declares had_rotate over its input into a buffer of its
+ * own, then the same gemm_nt_ggml it declares for an unrotated weight over that buffer: the GEMM's
+ * weight a view of the type's planes alone (the layouts' checks see the type), the rotation's signs
+ * a view of the weight's table, and the step issues the rotation first. Refused with a reason: two
+ * ranks, a runtime LoRA adapter on it, a column-sliced input. The vocabulary helpers: the token
+ * table's inverse in place after its lookup, the head's rotation into a buffer of its own, nothing
+ * for tables that are not rotated. */
+TEST(a_gguf_linear_in_a_hadamard_basis_rotates_its_input_before_the_gemm) {
+    using namespace rad::arch;
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    auto had_enc = [&](int64_t K) {
+        RadEncoding e = q8;
+        rad_enc_copy_str(e.transform, "had512");
+        rad_enc_add_table(&e, "t.signs", RAD_I8, 1, K);
+        return e;
+    };
+    const RadEncoding had = had_enc(2048);
+    REQUIRE(rad_enc_valid(&had));
+    std::string roles;
+    for (int i = 0; i < q8.n_planes; ++i) roles += (i ? "," : "") + std::string(q8.plane[i].role);
+    const RadModelMeta meta = qwen35_meta();
+
+    {
+        RadBuilder b;
+        b.encs = { { "rot", had }, { "plain", q8 } };
+        RadBuildCtx ctx = build_ctx();
+        Geom g{};
+        REQUIRE_EQ(geom_from(g, &meta, &ctx, "bf16", RAD_BF16), (int)RAD_OK);
+        Names nm("");
+        ActQ act{};
+        act.x = decl_b(&b, "input", RAD_BF16, { g.max_tok, 2048 });
+        const rad_buf out = decl_b(&b, "output", RAD_BF16, { g.max_tok, 512 });
+        LinearQ lin;
+        REQUIRE_EQ(lin.probe(&b, nm, g, "blk.0.rot", { "rot.weight" }), (int)RAD_OK);
+        CHECK(lin.reads_x);
+        REQUIRE_EQ(lin.declare(&b, nm, g, "blk.0.rot", 512, 2048, RAD_SHARD_ROW, grp_model(),
+                               { "rot.weight" }, act, out), (int)RAD_OK);
+        REQUIRE(lin.ggml != nullptr);
+        CHECK_EQ(std::string(lin.ggml), std::string("q8_0"));
+        REQUIRE(lin.had.op != 0 && lin.op != 0);
+        CHECK(lin.had.op < lin.op);                         /* declared before the GEMM */
+        const RecOp* hr = b.op_of(lin.had.op);
+        const RecOp* gm = b.op_of(lin.op);
+        CHECK_EQ(hr->op, std::string("had_rotate"));
+        CHECK_EQ(gm->op, std::string("gemm_nt_ggml"));
+        CHECK_EQ(pint(hr, "n"), 2048LL);
+        CHECK_EQ(pint(hr, "block"), 512LL);
+        CHECK_EQ(pint(hr, "inverse"), 0LL);
+        CHECK_EQ(pstr(hr, "dtype"), std::string("bf16"));
+        CHECK(hr->reads == std::vector<rad_buf>{ act.x });
+        CHECK(hr->writes == std::vector<rad_buf>{ lin.had.y });
+        CHECK(gm->reads == std::vector<rad_buf>{ lin.had.y });
+        CHECK(gm->writes == std::vector<rad_buf>{ out });
+        CHECK(lin.had.y != act.x);
+        REQUIRE_EQ(gm->w.size(), (size_t)1);
+        REQUIRE_EQ(hr->w.size(), (size_t)1);
+        const RecWeight& gw = b.weights[gm->w[0] - 1];
+        const RecWeight& sw = b.weights[hr->w[0] - 1];
+        REQUIRE(gw.d.planes != nullptr && sw.d.planes != nullptr && sw.d.source != nullptr);
+        CHECK_EQ(std::string(gw.d.planes), roles);
+        CHECK_EQ(gw.name, std::string("blk.0.rot.weight"));
+        CHECK_EQ(std::string(sw.d.planes), std::string("t.signs"));
+        CHECK_EQ(std::string(sw.d.source), gw.name);
+        CHECK_EQ(sw.d.dtype, (uint32_t)RAD_I8);
+        CHECK(sw.d.rank == 2 && sw.d.shape[0] == 1 && sw.d.shape[1] == 2048);
+
+        RadCtx c;
+        c.b = &b;
+        lin.step(&c, act, out, 5);
+        REQUIRE_EQ(c.issues.size(), (size_t)2);
+        CHECK_EQ(c.issues[0].op, lin.had.op);
+        CHECK_EQ(c.issues[1].op, lin.op);
+        REQUIRE_EQ(c.issues[0].opd.size(), (size_t)3);
+        CHECK_EQ(c.issues[0].opd[0].handle, (uint32_t)act.x);
+        CHECK_EQ(c.issues[0].opd[1].handle, (uint32_t)hr->w[0]);
+        CHECK_EQ(c.issues[0].opd[2].handle, (uint32_t)lin.had.y);
+        CHECK_EQ(c.issues[0].opd[2].rows, (int64_t)5);
+        CHECK_EQ(c.issues[1].opd[0].handle, (uint32_t)lin.had.y);
+        CHECK_EQ(c.issues[1].opd[0].rows, (int64_t)5);
+
+        /* the same planes unrotated: no rotation, the GEMM over the input */
+        LinearQ pl;
+        REQUIRE_EQ(pl.declare(&b, nm, g, "blk.0.plain", 512, 2048, RAD_SHARD_ROW, grp_model(),
+                              { "plain.weight" }, act, out), (int)RAD_OK);
+        CHECK(pl.had.op == 0);
+        CHECK(b.op_of(pl.op)->reads == std::vector<rad_buf>{ act.x });
+
+        /* a column slice of a wider row */
+        LinearQ cs;
+        cs.a_full_k = 4096;
+        CHECK_EQ(cs.declare(&b, nm, g, "blk.1.rot", 512, 2048, RAD_SHARD_ROW, grp_model(),
+                            { "rot.weight" }, act, out), (int)RAD_E_UNSUPPORTED);
+    }
+    /* two ranks */
+    {
+        RadBuilder b;
+        b.encs = { { "rot", had } };
+        RadBuildCtx ctx = build_ctx(0, 2);
+        Geom g{};
+        REQUIRE_EQ(geom_from(g, &meta, &ctx, "bf16", RAD_BF16), (int)RAD_OK);
+        Names nm("");
+        ActQ act{};
+        act.x = decl_b(&b, "input", RAD_BF16, { g.max_tok, 2048 });
+        const rad_buf out = decl_b(&b, "output", RAD_BF16, { g.max_tok, 256 });
+        LinearQ lin;
+        CHECK_EQ(lin.declare(&b, nm, g, "blk.0.rot", 256, 2048, RAD_SHARD_ROW, grp_model(),
+                             { "rot.weight" }, act, out), (int)RAD_E_UNSUPPORTED);
+        CHECK_EQ(count_op(b, "had_rotate"), 0);
+    }
+    /* a runtime LoRA adapter on it */
+    {
+        RadBuilder b;
+        b.encs = { { "rot", had } };
+        b.lora_targets = { "up_proj" };
+        RadBuildCtx ctx = build_ctx();
+        Geom g{};
+        REQUIRE_EQ(geom_from(g, &meta, &ctx, "bf16", RAD_BF16), (int)RAD_OK);
+        Names nm("");
+        ActQ act{};
+        act.x = decl_b(&b, "input", RAD_BF16, { g.max_tok, 2048 });
+        const rad_buf out = decl_b(&b, "output", RAD_BF16, { g.max_tok, 512 });
+        LinearQ lin;
+        CHECK_EQ(lin.declare(&b, nm, g, "blk.0.rot", 512, 2048, RAD_SHARD_ROW, grp_model(),
+                             { "model.layers.0.mlp.up_proj.weight" }, act, out),
+                 (int)RAD_E_UNSUPPORTED);
+    }
+    /* the vocabulary edges: a rotated token table (n_embd 5120, ten 512-wide groups) */
+    {
+        const RadEncoding tab = had_enc(5120);
+        REQUIRE(rad_enc_valid(&tab));
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        Geom g{};
+        REQUIRE_EQ(geom_from(g, &meta, &ctx, "bf16", RAD_BF16), (int)RAD_OK);
+        Names nm("");
+        const rad_weight w = had_decl_vocab(&b, nm, "token_embd.weight", tab, RAD_BF16,
+                                            { 1000, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW,
+                                            grp_model());
+        REQUIRE(w != 0);
+        REQUIRE(b.weights[w - 1].d.planes != nullptr);
+        CHECK_EQ(std::string(b.weights[w - 1].d.planes), roles);
+        const rad_buf x = decl_b(&b, "x", RAD_BF16, { 64, g.n_embd });
+        const rad_buf hid = decl_b(&b, "hidden", RAD_BF16, { 16, g.n_embd });
+        HadRotate emb, head, none_e, none_h;
+        REQUIRE_EQ(had_embed_declare(&b, nm, g, "token_embd.weight", tab, 64, x, &emb),
+                   (int)RAD_OK);
+        REQUIRE_EQ(had_head_declare(&b, nm, g, "token_embd.weight", tab, 16, hid, &head),
+                   (int)RAD_OK);
+        REQUIRE(emb.op != 0 && head.op != 0);
+        CHECK(emb.inverse && emb.in_place && emb.y == x);
+        CHECK(!head.inverse && !head.in_place && head.y != hid);
+        CHECK_EQ(pint(b.op_of(emb.op), "inverse"), 1LL);
+        CHECK_EQ(pint(b.op_of(head.op), "inverse"), 0LL);
+        CHECK(b.op_of(emb.op)->writes == std::vector<rad_buf>{ x });
+        CHECK(b.op_of(head.op)->reads == std::vector<rad_buf>{ hid });
+        CHECK(emb.signs != 0 && head.signs != 0 && emb.signs != head.signs);
+        RadCtx c;
+        c.b = &b;
+        had_embed_step(&c, emb, x, 7);
+        had_head_step(&c, head, hid, 3);
+        REQUIRE_EQ(c.issues.size(), (size_t)2);
+        CHECK_EQ(c.issues[0].opd[2].handle, (uint32_t)x);
+        CHECK_EQ(c.issues[1].opd[2].handle, (uint32_t)head.y);
+        /* not rotated: nothing, and the head reads the hidden rows as they are */
+        REQUIRE_EQ(had_embed_declare(&b, nm, g, "t2", q8, 64, x, &none_e), (int)RAD_OK);
+        REQUIRE_EQ(had_head_declare(&b, nm, g, "t2", q8, 16, hid, &none_h), (int)RAD_OK);
+        CHECK(none_e.op == 0 && none_h.op == 0 && none_h.y == hid);
+        /* and on two ranks, refused */
+        RadBuildCtx c2 = build_ctx(0, 2);
+        Geom g2{};
+        REQUIRE_EQ(geom_from(g2, &meta, &c2, "bf16", RAD_BF16), (int)RAD_OK);
+        HadRotate r2;
+        CHECK_EQ(had_embed_declare(&b, nm, g2, "token_embd.weight", tab, 64, x, &r2),
+                 (int)RAD_E_UNSUPPORTED);
+        /* the build context: one rank, no calibration run */
+        RadBuildCtx bc = build_ctx();
+        CHECK_EQ(had_refuse_build(&bc, "bonsai"), (int)RAD_OK);
+        bc.calib_dir = "calib-test";
+        CHECK_EQ(had_refuse_build(&bc, "bonsai"), (int)RAD_E_UNSUPPORTED);
+        CHECK_EQ(had_refuse_build(&c2, "bonsai"), (int)RAD_E_UNSUPPORTED);
+    }
+}

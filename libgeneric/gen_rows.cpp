@@ -47,6 +47,9 @@ static const RadConstraint cGdnConvUpdate[] = {
 static const RadConstraint cDequantW4Bf16[] = {
     C_DIV("N", 16), C_DIV("K", 64), C_IN("dtype", "w4"),
 };
+static const RadConstraint cHadRotate[] = {
+    C_IN("block", "128 256 512 1024"), C_DIV("n", 128), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cHadQuantActI8[] = {
     C_DIV("n", 16), C_DIV("n", 128), C_LE("group", 512), C_IN("dtype", "bf16"),
 };
@@ -571,6 +574,13 @@ ROW_DEV_NOTUNE("had_quant_act_i8", "had_quant_act_i8", "quant",
     "K a multiple of 128; rotation width 128/256/512 dividing K; K*4 bytes must fit LDS",
     "bf16 in, int8 out with f32 per-row scale carrying 1/sqrt(had)",
     GEN_PRIO_ONLY, cHadQuantActI8, gen_rad_had_quant_act_i8, nullptr, nullptr, nullptr, gen_shape_had_quant_act_i8, nullptr),
+
+ROW_DEV_NOTUNE("had_rotate_bf16", "had_rotate", "quant",
+    "the orthonormal Walsh-Hadamard rotation of prism-ml's basis, the signs before it (or after "
+    "it, inverse); libref's bits",
+    "any M; block 128/256/512/1024 dividing n; a 32-lane group a (row, block); y may be x",
+    "bf16 x and y (row pitches read off the operands), i8 signs, f32 inside",
+    GEN_PRIO_ONLY, cHadRotate, gen_rad_had_rotate, nullptr, nullptr, nullptr, gen_shape_had_rotate, nullptr),
 
 ROW_DEV_NOTUNE("rmsnorm_had_quant_i8", "rmsnorm_had_quant_i8", "quant",
     "residual add, RMS norm, block Hadamard and per-row int8 quantisation in one pass",

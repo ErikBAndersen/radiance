@@ -382,7 +382,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|l2clip|posemb|r3d_iqr|r3dh_iqr_head)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|l2clip|posemb|r3d_iqr|r3dh_iqr_head|had_rotate)_device_test\\.cpp$")
 foreach(t ${RAD_TESTS})
   get_filename_component(n ${t} NAME_WE)
   if(n IN_LIST RAD_GROUPED_TESTS)
@@ -713,6 +713,23 @@ rad_plugin_device_test(l2clip_device_test HALO_ARGS halo_rad_l2_clip)
 rad_plugin_device_test(posemb_device_test NEEDS_LIBREF
   R4D_ARGS  ${RAD_PLUGIN_OUT}/kernels/libref.so
   HALO_ARGS ${RAD_PLUGIN_OUT}/kernels/libref.so --hw-only)
+
+# had_rotate (prism-ml's Walsh-Hadamard basis) on the card against libref, bit for bit: libr4d's row
+# here, libgeneric's below (libhalo has none and skips).
+rad_plugin_device_test(had_rotate_device_test NEEDS_LIBREF
+  R4D_ARGS  ${RAD_PLUGIN_OUT}/kernels/libref.so
+  HALO_ARGS ${RAD_PLUGIN_OUT}/kernels/libref.so)
+if(TARGET had_rotate_device_test AND TARGET libgeneric)
+  add_dependencies(had_rotate_device_test libgeneric)
+  add_test(NAME had_rotate_device_test_generic_card
+           COMMAND had_rotate_device_test ${RAD_PLUGIN_OUT}/kernels/libgeneric.so
+                   ${RAD_PLUGIN_OUT}/kernels/libref.so)
+  set_tests_properties(had_rotate_device_test_generic_card PROPERTIES
+    LABELS gpu
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
 
 # ================================================================== the device tests on a card
 #

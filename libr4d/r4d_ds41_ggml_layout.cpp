@@ -42,13 +42,17 @@ int64_t gg_pint(const RadParam* p, int n_p, const char* key) {
     return q->kind == RAD_P_INT ? (int64_t)q->ival : 0;
 }
 
-/* The selection must be exactly the type's encoding, every plane in order. */
+/* The selection must be exactly the type's encoding, every plane in order. A weight stored under a
+ * "hadN" transform (prism-ml's Walsh-Hadamard basis) is its type's planes with the rotation left
+ * to the activation (had_rotate), so it is compared with the transform taken off; its sign table
+ * comes after the type's planes and is not selected. */
 int gg_check(const RadParam* p, int n_p, int operand, const RadEncoding* enc, const int* sel,
              int n_planes, const lq::ggml::PlaneKind** out) {
     const lq::ggml::PlaneKind* k = gg_kind_of(p, n_p);
     if (operand != 1 || !k || !enc || !sel) return RAD_E_DTYPE;
     const RadEncoding want = lq::ggml::encoding_of(k->type);
-    if (!rad_enc_equal(enc, &want) || n_planes != want.n_planes) return RAD_E_DTYPE;
+    const RadEncoding bare = rad_enc_had(enc) > 0 ? rad_enc_untransformed(enc) : *enc;
+    if (!rad_enc_equal(&bare, &want) || n_planes != want.n_planes) return RAD_E_DTYPE;
     for (int i = 0; i < n_planes; ++i)
         if (sel[i] != i) return RAD_E_SHAPE;
     *out = k;
@@ -144,6 +148,6 @@ extern "C" int r4d_ds41_ggml_unrelayout(const RadParam* p, int n_p, int operand,
         for (int i = 0; i < n_planes; ++i) row[(size_t)i] = gg_plane_row(enc, planes, i, r);
         k->unpack((const uint8_t*)src + r * rb, nb, row.data());
     }
-    lq::ggml::write_shared(k->type, *enc, all.data());
+    lq::ggml::write_shared(k->type, rad_enc_untransformed(enc), all.data());
     return RAD_OK;
 }

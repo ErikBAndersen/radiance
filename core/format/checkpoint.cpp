@@ -4202,6 +4202,215 @@ bool ckpt_reads_any(const CkptWeight& w, const std::unordered_set<std::string>& 
     return any;
 }
 
+/* ---------------------------------------------------------------- prism-ml's Walsh-Hadamard basis
+ *
+ * The Ternary Bonsai GGUFs store each listed tensor as W_f = W . D . H: D the +-1 signs of its input
+ * width, H the orthonormal Sylvester Hadamard over `block_size` columns (prism.hadamard.*). The
+ * tensor keeps its blocks; the importer gives it the "hadN" transform and its signs as the TABLE
+ * "t.signs" (abi/rad_encoding.h), so a reader rotates its activation (docs/OPS.md had_rotate) and
+ * an engine that does not know the transform refuses the weight. */
+
+int Checkpoint::hadamard(const HadamardMeta** out, std::string* why) {
+    if (had_rc_ == 1) had_rc_ = read_hadamard();
+    *out = had_rc_ == RAD_OK ? had_.get() : nullptr;
+    if (had_rc_ != RAD_OK && why) *why = had_why_;
+    return had_rc_;
+}
+
+/* llama.cpp's load_hparams_hadamard and load_tensors_hadamard (src/llama-model.cpp, a9d27ac69),
+ * check for check, but for two that belong to its graph: the tensor kinds its matmul helpers rotate
+ * and the architectures it verified (here a weight's reader rotates its input or refuses the
+ * transform), and the GDN head geometry of a grouped ssm_out (the architecture's reader checks
+ * it). A file that names rotated tensors without a version, which llama.cpp would serve as plain
+ * ones, is refused. */
+int Checkpoint::read_hadamard() {
+    auto refuse = [&](std::string m) {
+        had_why_ = "prism.hadamard: " + m;
+        return (int)RAD_E_FORMAT;
+    };
+    if (kind_ != Gguf) return RAD_OK;
+    const GgufFile& g = gguf_;
+    const std::string P = "prism.hadamard.";
+    int64_t version = 0, tied = 0, block = 0, grouped = 0;
+    g.get_i64(P + "tied_output", &tied);
+    if (!g.get_i64(P + "version", &version)) {
+        if (tied) return refuse("tied_output requires version 2");
+        for (const char* k : { "block_size", "transform", "axis", "sign_mode", "weight_names",
+                               "sign_widths", "sign_values", "inverse_weight_names" })
+            if (g.find(P + k)) return refuse(std::string(k) + " is set without a version");
+        return RAD_OK;
+    }
+    if (version != 1 && version != 2)
+        return refuse("unsupported version " + std::to_string(version));
+    if ((version == 2) != (tied != 0))
+        return refuse("version 2 requires tied_output=true; version 1 forbids it");
+    if (tied && find("output.weight"))
+        return refuse("tied_output requires output.weight to be absent");
+    std::string transform, axis, sign_mode;
+    std::vector<std::string> names, inverse;
+    if (!g.get_i64(P + "block_size", &block) || block <= 0 || (block & (block - 1)))
+        return refuse("invalid block_size " + std::to_string(block));
+    if (!g.get_str(P + "transform", &transform) ||
+        transform != "normalized-sylvester-walsh-hadamard")
+        return refuse("unsupported transform '" + transform + "'");
+    if (!g.get_str(P + "axis", &axis) || axis != "input-last-dimension")
+        return refuse("unsupported axis '" + axis + "'");
+    if (!g.get_str(P + "sign_mode", &sign_mode) ||
+        (sign_mode != "identity" && sign_mode != "explicit"))
+        return refuse("unsupported sign_mode '" + sign_mode + "'");
+    if (!g.get_strs(P + "weight_names", &names) || names.empty())
+        return refuse("weight_names is empty");
+
+    auto h = std::make_unique<HadamardMeta>();
+    h->version = version;
+    h->block = block;
+    h->tied_output = tied != 0;
+    h->explicit_signs = sign_mode == "explicit";
+    if (h->explicit_signs) {
+        /* One vector a width, back to back in sign_values: an empty table would act as the
+         * identity and change the model. */
+        std::vector<int64_t> widths, values;
+        g.get_i64s(P + "sign_widths", &widths);
+        g.get_i64s(P + "sign_values", &values);
+        if (widths.empty()) return refuse("sign_mode is explicit but sign_widths is empty");
+        size_t off = 0;
+        for (const int64_t w : widths) {
+            if (w <= 0 || w % block || off + (size_t)w > values.size())
+                return refuse("invalid sign width " + std::to_string(w));
+            if (h->signs.count(w)) return refuse("duplicate sign width " + std::to_string(w));
+            std::vector<int8_t>& v = h->signs[w];
+            v.reserve((size_t)w);
+            for (size_t i = off; i < off + (size_t)w; ++i) {
+                if (values[i] != 1 && values[i] != -1) return refuse("sign values must be +/-1");
+                v.push_back((int8_t)values[i]);
+            }
+            off += (size_t)w;
+        }
+        if (off != values.size()) return refuse("sign_values length mismatch");
+    }
+    g.get_i64(P + "gdn_v_grouped", &grouped);
+    h->gdn_v_grouped = grouped != 0;
+    for (const std::string& n : names)
+        if (!h->tensors.emplace(n, false).second) return refuse("duplicate weight " + n);
+    if (g.find(P + "inverse_weight_names") && !g.get_strs(P + "inverse_weight_names", &inverse))
+        return refuse("inverse_weight_names is not a list of tensor names");
+    for (const std::string& n : inverse) {
+        /* llama.cpp applies the inverse only after the token-embedding lookup */
+        if (n != "token_embd.weight")
+            return refuse("'" + n + "' is not a verified inverse-after-lookup table");
+        if (!h->tensors.emplace(n, true).second) return refuse("duplicate inverse weight " + n);
+    }
+    const auto tok = h->tensors.find("token_embd.weight");
+    const bool latent_tok = tok != h->tensors.end() && tok->second;
+    if (h->tied_output && !latent_tok)
+        return refuse("tied_output requires a latent token embedding");
+    if (!h->tied_output && latent_tok && !find("output.weight"))
+        return refuse("a tied Hadamard output requires version 2 and tied_output=true");
+    for (const auto& [n, inv] : h->tensors) {
+        (void)inv;
+        const SrcTensor* t = find(n);
+        if (!t) return refuse("weight not found: " + n);
+        const int64_t w = t->shape.empty() ? 1 : t->shape.back();
+        if (w % block)
+            return refuse("block size " + std::to_string(block) + " does not divide input " +
+                          "dimension " + std::to_string(w) + " for " + n);
+        if (h->explicit_signs && !h->signs.count(w))
+            return refuse("no sign vector for width " + std::to_string(w) + " (" + n + ")");
+    }
+    had_ = std::move(h);
+    return RAD_OK;
+}
+
+namespace {
+
+/* A resolved weight whose GGUF pieces prism.hadamard lists as stored rotated: its encoding takes
+ * the "hadN" transform and, in explicit sign mode, the TABLE "t.signs" of its input width (written
+ * by ckpt_plane_rows). Every piece or none must be listed: rows joined into one weight carry one
+ * transform, and since a sign vector is one a width, every row of a row join has the same table.
+ * Only GGUF block types are read rotated (the Ternary Bonsai files store every listed tensor so);
+ * anything else that reads a listed tensor is refused rather than handed rotated values. */
+int hadamard_attach(Checkpoint& ck, CkptWeight* out, std::string* why) {
+    auto refuse = [&](std::string m) {
+        if (why) *why = std::move(m);
+        return (int)RAD_E_UNSUPPORTED;
+    };
+    if (!ck.is_gguf() || out->pieces.empty()) return RAD_OK;
+    const HadamardMeta* hm = nullptr;
+    const int rc = ck.hadamard(&hm, why);
+    if (rc != RAD_OK || !hm) return rc;
+    size_t n_rot = 0;
+    std::string rot, plain;
+    for (const SrcTensor* p : out->pieces) {
+        const std::string n = p ? ckpt_tensor_of(*p) : std::string();
+        if (hm->tensors.count(n)) {
+            ++n_rot;
+            rot = n;
+        } else {
+            plain = n;
+        }
+    }
+    if (n_rot == 0) return RAD_OK;
+    const std::string basis = "prism-ml's Walsh-Hadamard basis";
+    if (n_rot != out->pieces.size())
+        return refuse("'" + out->name + "' joins '" + rot + "', stored in " + basis + ", with '" +
+                      plain + "', which is not; rows joined into one weight carry one transform");
+    if (!out->ggml_blocks)
+        return refuse("'" + out->name + "' reads '" + rot + "', stored in " + basis +
+                      ", and only GGUF blocks are read in that basis here" +
+                      (out->why.empty() ? std::string() : " (" + out->why + ")"));
+    const int64_t K = out->cols;
+    for (const SrcTensor* p : out->pieces)
+        if (p->shape.empty() || p->shape.back() != K)
+            return refuse("the pieces of '" + out->name + "' differ in width");
+    if (K <= 0 || K % hm->block)
+        return refuse("'" + out->name + "' is " + std::to_string(K) + " wide, which the " +
+                      std::to_string(hm->block) + "-wide rotation does not divide");
+    const std::vector<int8_t>* sg = nullptr;
+    if (hm->explicit_signs) {
+        const auto it = hm->signs.find(K);
+        if (it == hm->signs.end())
+            return refuse("prism.hadamard has no sign vector for '" + out->name + "''s width " +
+                          std::to_string(K));
+        sg = &it->second;
+    }
+    RadEncoding& e = out->enc;
+    char tr[RAD_ENC_STR];
+    std::snprintf(tr, sizeof tr, "had%lld", (long long)hm->block);
+    rad_enc_copy_str(e.transform, tr);
+    if (sg && rad_enc_add_table(&e, "t.signs", RAD_I8, 1, K) < 0)
+        return refuse("'" + out->name + "' has more planes than an encoding holds");
+    if (!rad_enc_valid(&e))
+        return refuse("the Walsh-Hadamard transform of '" + out->name + "' is malformed");
+    out->had = true;
+    out->had_signs = sg;
+    const GgufDtype* gd = gguf_dtype(out->pieces[0]->ggml);
+    out->why = std::string("it is a GGUF ") + (gd ? gd->name : "block") + " tensor in " + basis +
+               " (" + tr + "), which rad-convert imports as its planes" +
+               (sg ? " and sign table" : "") + " -- serve the container it writes";
+    return RAD_OK;
+}
+
+/* A weight the name map derives (a transpose, a pad, a weight norm) from a tensor stored rotated
+ * would compute with rotated values: refused. */
+int hadamard_refuse_derived(Checkpoint& ck, const std::vector<const RadNameMap*>& maps,
+                            const std::string& name, std::string* why) {
+    if (!ck.is_gguf()) return RAD_OK;
+    const HadamardMeta* hm = nullptr;
+    const int rc = ck.hadamard(&hm, why);
+    if (rc != RAD_OK || !hm) return rc;
+    for (const RadNameMap* pm : maps)
+        for (int k = 0; k < pm->n_src; ++k)
+            if (pm->src[k] && hm->tensors.count(pm->src[k])) {
+                if (why)
+                    *why = "'" + name + "' is computed from '" + pm->src[k] + "', which is stored "
+                           "in prism-ml's Walsh-Hadamard basis and is read only as its blocks";
+                return RAD_E_UNSUPPORTED;
+            }
+    return RAD_OK;
+}
+
+}  /* namespace */
+
 namespace {
 
 /* ParoQuant's rotation group: pairs address columns within a group of 128. */
@@ -4649,6 +4858,12 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
     for (const auto& nm : prog.name_map)
         if (nm.declared && name == nm.declared) maps.push_back(&nm);
     if (maps.empty()) return refuse(RAD_E_NOTFOUND, "the name map has no entry for it");
+    /* A GGUF tensor stored in prism-ml's Walsh-Hadamard basis is read only as its blocks under the
+     * transform (hadamard_attach, at the end), never through a derivation. */
+    const int mode = maps.front()->mode;
+    if (mode == RAD_MAP_PAD || mode == RAD_MAP_WNORM || mode == RAD_MAP_TRANSPOSE ||
+        mode == RAD_MAP_EMA || mode == RAD_MAP_TAP || mode == RAD_MAP_COLS || mode == RAD_MAP_MUL)
+        if (const int hr = hadamard_refuse_derived(ck, maps, name, why); hr != RAD_OK) return hr;
     if (maps.front()->mode == RAD_MAP_PAD)
         return resolve_pad(ck, *maps.front(), optional, out, why);
     if (maps.front()->mode == RAD_MAP_WNORM)
@@ -5116,7 +5331,8 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         if (out->trivial) out->enc = rad_enc_plain(dt);
         else out->why = std::string("it is ") + rad_dtype_name(dt);
     }
-    return RAD_OK;
+    /* The GGUF tensors prism.hadamard lists: their blocks under the "hadN" transform. */
+    return hadamard_attach(ck, out, why);
 }
 
 namespace {
@@ -5327,6 +5543,13 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
     if (w.paro)
         return refuse(RAD_E_UNSUPPORTED, "'" + w.name + "' is a ParoQuant weight, stored rotated; "
                                          "it is kept as it is and has no f32 view here");
+    /* Likewise a GGUF tensor in prism-ml's Walsh-Hadamard basis: a rule that reads its values (a
+     * cast, a requantisation) would store rotated values as plain ones. */
+    if (w.had)
+        return refuse(RAD_E_UNSUPPORTED, "'" + w.name + "' is stored in prism-ml's Walsh-Hadamard "
+                                         "basis (" + std::string(w.enc.transform) + "): its "
+                                         "values are rotated, so no recipe rule may cast or "
+                                         "requantise it; it is kept as the file's blocks");
     if (!w.derived.empty()) {
         std::memcpy(out, w.derived.data() + r0 * w.cols, (size_t)(nr * w.cols) * sizeof(float));
         return RAD_OK;
@@ -5477,7 +5700,7 @@ int ckpt_import_form(CkptWeight* w, const ImportForm& f, std::string* why) {
     };
     char en[160];
     rad_enc_format(&w->enc, en, sizeof en);
-    if (w->pieces.empty() || w->paro || w->wnorm || !w->derived.empty())
+    if (w->pieces.empty() || w->paro || w->wnorm || w->had || !w->derived.empty())
         return refuse(RAD_E_FORMAT, "'" + w->name + "' is " + en + ", which the import rule does "
                                     "not re-express");
     if (rad_enc_is(&w->enc, "plain"))
@@ -6444,6 +6667,14 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
     const uint32_t dt = w.enc.plane[k].dtype;
     const int64_t eb = rad_dtype_bits(dt) / 8;
     uint8_t* o = (uint8_t*)dst;
+    if (w.had_signs && !std::strcmp(w.enc.plane[k].role, "t.signs")) {
+        /* prism-ml's signs for this weight's input width: the table's one row, +-1 a column. */
+        if (r0 != 0 || nr != 1 || (int64_t)w.had_signs->size() != w.cols)
+            return refuse(RAD_E_SHAPE, "the sign table of '" + w.name + "' is one row of " +
+                                       std::to_string(w.cols));
+        std::memcpy(o, w.had_signs->data(), w.had_signs->size());
+        return RAD_OK;
+    }
     if (w.paro && w.pieces[0]->pbits && k <= 2) {
         /* Paro int5-bitplane, re-laid one row of the logical [N, K] matrix at a time. The
          * checkpoint packs along N: qweight [K, N/8] holds eight low nibbles per word in AWQ order
