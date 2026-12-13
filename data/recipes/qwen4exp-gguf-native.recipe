@@ -31,3 +31,9 @@ mtp.fc_*.weight           cast  dtype=bf16
 # The PLE convolution is F16 in the file and read as bf16; every value of Unbound v1.2's is
 # bf16-exact, so the cast loses nothing there.
 blk.*.ple_conv.weight     cast  dtype=bf16
+
+# The QSA indexer's q and k projections (indexer.q_proj and k_proj, one qsa_qk) are read as
+# bf16, the only plain form the linears take. Most files keep them BF16, which the cast leaves bit
+# for bit; LeanQwen-35B-A3B's keep them F32, which the linears refuse, so they are narrowed here
+# (exactly for LeanQwen's, whose values are bf16 upcasts: the error report shows 0).
+blk.*.qsa_qk.weight       cast  dtype=bf16

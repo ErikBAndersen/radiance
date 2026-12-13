@@ -4386,6 +4386,21 @@ TEST(a_quantised_flash_next_reads_its_plain_indexer_as_bf16) {
     CHECK_EQ(qk_plain_ops, qk_ops);
 }
 
+/* A plain indexer projection is read as bf16 only: an f32 one, as LeanQwen-35B-A3B's GGUFs keep
+ * indexer.q_proj and k_proj, is refused at declare by name, which is why
+ * qwen4exp-gguf-native.recipe casts qsa_qk to bf16. */
+TEST(a_plain_f32_indexer_is_refused_by_name) {
+    RadModelMeta meta = qwen4exp_meta();
+    RadBuildCtx c = qwen4exp_ctx(0, 1, 2048, 8, 3, 200000);
+    RadBuilder b;
+    b.encs = { { "qsa_qk", rad_enc_plain(RAD_F32) } };
+    int rc = RAD_OK;
+    const std::string log = stderr_of([&] { rc = qwen4exp_fp8::declare(&b, &meta, &c); });
+    CHECK_EQ(rc, (int)RAD_E_DTYPE);
+    CHECK(log.find(".qsa_qk.weight' is f32, which this model's linears do not read") !=
+          std::string::npos);
+}
+
 /* A quantised layer may keep a few experts plain bf16. Layer 1 of a four-bit Flash-Next keeps
  * experts 3 and 10: that layer's sort places them last, its four-bit GEMMs serve the others in
  * slots 0..n-3 with no gap (a layer's experts are consecutive fixed-size units and routing counts
