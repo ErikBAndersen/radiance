@@ -21,6 +21,7 @@
 #include "r4d_common.h"
 #include "r4d_emit.h"
 #include "r4d_fwht.h"
+#include "r4d_had_rotate.h"
 #include "r4d_plugin.h"
 
 #include <climits>
@@ -29,8 +30,8 @@
 
 namespace {
 
-constexpr int kHrThreads = 256;              // eight waves a workgroup
-constexpr int kHrWaves = kHrThreads / 32;
+constexpr int kHrThreads = R4D_HR_THREADS;   // eight waves a workgroup (r4d_had_rotate.h)
+constexpr int kHrWaves = R4D_HR_WAVES;
 
 __device__ __forceinline__ float hr_bf(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
 
@@ -68,57 +69,25 @@ __global__ __launch_bounds__(kHrThreads) void r4d_had_rotate_kernel(
     }
 }
 
-// A row pitch in elements for an [rows..., n] operand whose last dimension is dense, or -1.
-long long hr_pitch(const RadTensor& t, long long n, long long* rows) {
-    if (t.rank < 1 || n <= 0) return -1;
-    const long long nel = (long long)rad_tensor_numel(&t);
-    if (nel % n) return -1;
-    *rows = nel / n;
-    if (t.rank == 1) return t.stride[0] == 1 ? n : -1;
-    if (t.shape[t.rank - 1] != n || t.stride[t.rank - 1] != 1) return -1;
-    if (t.rank == 2) return t.stride[0];
-    long long acc = t.stride[t.rank - 2];
-    for (int i = (int)t.rank - 2; i >= 0; --i) {
-        if (t.shape[i] != 1 && t.stride[i] != acc) return -1;
-        acc *= t.shape[i];
-    }
-    return t.stride[t.rank - 2];
-}
-
 }  // namespace
 
-// Operands: x, signs (optional), y. `block` 128, 256, 512 or 1024 dividing n; x and y bf16 with any
-// row pitch (y may be x), the signs i8 [1, n] or [n], dense.
+// Operands: x, signs (optional), y; which ones it takes, r4d_had_rotate.h (r4d_had_rotate_args).
 extern "C" int r4d_rad_had_rotate(const RadArgs* a, RadStream stream) {
+    R4dHadRotate g;
+    const int ok = r4d_had_rotate_args(a, &g);
+    if (ok != RAD_OK) return ok;
     const RadTensor* x = rad_arg_in(a, 0);
     const RadTensor* sg = rad_arg_in(a, 1);
     const RadTensor* y = rad_arg_in(a, 2);
-    if (!x || !y) return R4D_NO(RAD_E_INVAL);
-    if (x->dtype != RAD_BF16 || y->dtype != RAD_BF16) return R4D_NO(RAD_E_DTYPE);
-    if (sg && sg->dtype != RAD_I8) return R4D_NO(RAD_E_DTYPE);
-    const long long n = r4d_geti_or(a, "n", 0), blk = r4d_geti_or(a, "block", 0);
-    const long long inv = r4d_geti_or(a, "inverse", 0);
-    if (blk != 128 && blk != 256 && blk != 512 && blk != 1024) return R4D_NO(RAD_E_SHAPE);
-    if (n <= 0 || n % blk || n > INT_MAX) return R4D_NO(RAD_E_SHAPE);
-    if (inv != 0 && inv != 1) return R4D_NO(RAD_E_INVAL);
-    long long rx = 0, ry = 0;
-    const long long x_ld = hr_pitch(*x, n, &rx), y_ld = hr_pitch(*y, n, &ry);
-    if (x_ld < 0 || y_ld < 0) return R4D_NO(RAD_E_STRIDE);
-    if (ry <= 0 || rx < ry) return R4D_NO(RAD_E_SHAPE);
-    long long sr = 0;
-    if (sg && (rad_tensor_numel(sg) != n || hr_pitch(*sg, n, &sr) < 0)) return R4D_NO(RAD_E_SHAPE);
-    const int nblk = (int)(n / blk);
-    const long long tasks = ry * nblk;
-    const long long wgs = (tasks + kHrWaves - 1) / kHrWaves;
-    if (wgs > INT_MAX) return R4D_NO(RAD_E_SHAPE);
-    const float scale = (float)(1.0 / std::sqrt((double)blk));
+    const int nblk = (int)(g.n / g.block);
+    const float scale = (float)(1.0 / std::sqrt((double)g.block));
     const int8_t* sp = sg ? (const int8_t*)sg->data : nullptr;
-    const dim3 grid((unsigned)wgs), block(kHrThreads);
+    const dim3 grid((unsigned)g.wgs), block(kHrThreads);
 #define R4D_HR(B)                                                                                  \
-    R4D_EMIT(stream, r4d_had_rotate_kernel<B>, grid, block, 0, (const uint16_t*)x->data, x_ld, sp, \
-             (uint16_t*)y->data, y_ld, nblk, tasks, scale, (int)inv)
+    R4D_EMIT(stream, r4d_had_rotate_kernel<B>, grid, block, 0, (const uint16_t*)x->data, g.x_ld,  \
+             sp, (uint16_t*)y->data, g.y_ld, nblk, g.tasks, scale, g.inverse)
     int rc;
-    switch (blk) {
+    switch (g.block) {
         case 128: rc = R4D_HR(128); break;
         case 256: rc = R4D_HR(256); break;
         case 512: rc = R4D_HR(512); break;

@@ -21728,3 +21728,85 @@ TEST(a_gguf_linear_in_a_hadamard_basis_rotates_its_input_before_the_gemm) {
         CHECK_EQ(had_refuse_build(&c2, "bonsai"), (int)RAD_E_UNSUPPORTED);
     }
 }
+
+/* The card's had_rotate takes every input a rotated linear is issued over (libr4d's own check,
+ * libr4d/r4d_had_rotate.h, over the operands as issue.cpp passes them; arch_fakes.h,
+ * had_rotate_refusal, which the step lint applies to every pass). The gated delta net's out
+ * projection reads its per-head output [max_tok, heads, head_v] whole: Ternary-Bonsai-2-2B's
+ * ssm_out reads gdn_o [T, 16, 128] as [T, 2048], at a decode row, a prefill chunk and a row slice
+ * of one (a prefill in two pieces). The kernel read such rows only when the last axis was the row,
+ * so every step of that model stopped at its first delta net's ssm_out. A row-pitched view of the
+ * same axes reads at its pitch; a column slice of them has no one pitch and is refused. */
+TEST(the_cards_had_rotate_takes_a_per_head_input_as_its_rows) {
+    using namespace rad::arch;
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    RadEncoding had = q8;
+    rad_enc_copy_str(had.transform, "had512");
+    rad_enc_add_table(&had, "t.signs", RAD_I8, 1, 2048);
+    REQUIRE(rad_enc_valid(&had));
+    const RadModelMeta meta = qwen35_meta();
+    RadBuilder b;
+    b.encs = { { "ssm_out", had } };
+    RadBuildCtx ctx = build_ctx();
+    Geom g{};
+    REQUIRE_EQ(geom_from(g, &meta, &ctx, "bf16", RAD_BF16), (int)RAD_OK);
+    Names nm("");
+    ActQ go{};
+    go.x = decl_b(&b, "gdn_o", RAD_BF16, { g.max_tok, 16, 128 });
+    const rad_buf out = decl_b(&b, "h", RAD_BF16, { g.max_tok, 512 });
+    LinearQ lin;
+    REQUIRE_EQ(lin.declare(&b, nm, g, "blk.0.ssm_out", 512, 2048, RAD_SHARD_COL, grp_model(),
+                           { "blk.0.ssm_out.weight" }, go, out), (int)RAD_OK);
+    REQUIRE(lin.had.op != 0);
+    const RecOp* hr = b.op_of(lin.had.op);
+    REQUIRE(hr != nullptr);
+    const struct { int64_t T, r0, rows; } steps[] = { { 1, 0, 1 }, { 76, 0, 76 }, { 76, 32, 44 } };
+    for (const auto& s : steps) {
+        RadCtx c;
+        c.b = &b;
+        lin.step(&c, go, out, s.T, s.r0, s.rows);
+        REQUIRE_EQ(c.issues.size(), (size_t)2);
+        const RecIssue& is = c.issues[0];
+        REQUIRE_EQ(is.op, lin.had.op);
+        CHECK_EQ(had_rotate_refusal(b, *hr, is), std::string());
+        const RadTensor x = issued_tensor(b, is.opd[0]);
+        CHECK(x.rank == 3 && x.shape[0] == s.rows && x.shape[2] == 128);
+        CHECK_EQ(is.opd[0].offset, s.r0 * 2048);
+    }
+
+    /* The rule on its own: a [rows, heads, head_dim] input dense, row-pitched, and column-sliced. */
+    auto check = [](RadTensor x, RadTensor y, R4dHadRotate* gr) {
+        RadTensor ts[3] = { x, RadTensor{}, y };
+        const RadParam ps[] = { RAD_INT("n", 2048), RAD_INT("block", 512), RAD_INT("inverse", 0) };
+        RadArgs a{};
+        a.t = ts;
+        a.n_t = 3;
+        a.p = ps;
+        a.n_p = 3;
+        return r4d_had_rotate_args(&a, gr);
+    };
+    auto tens = [](std::initializer_list<int64_t> sh, std::initializer_list<int64_t> st) {
+        RadTensor t{};
+        t.data = &t;
+        t.dtype = RAD_BF16;
+        t.rank = (uint32_t)sh.size();
+        uint32_t i = 0;
+        for (int64_t v : sh) t.shape[i++] = v;
+        i = 0;
+        for (int64_t v : st) t.stride[i++] = v;
+        return t;
+    };
+    const RadTensor y = tens({ 9, 2048 }, { 2048, 1 });
+    R4dHadRotate gr;
+    REQUIRE_EQ(check(tens({ 9, 16, 128 }, { 2048, 128, 1 }), y, &gr), (int)RAD_OK);
+    CHECK(gr.rows == 9 && gr.x_ld == 2048 && gr.y_ld == 2048);
+    REQUIRE_EQ(check(tens({ 9, 16, 128 }, { 2112, 128, 1 }), y, &gr), (int)RAD_OK);
+    CHECK_EQ(gr.x_ld, 2112LL);
+    REQUIRE_EQ(check(tens({ 9, 16, 128 }, { 2112, 128, 1 }), tens({ 9, 16, 128 }, { 2112, 128, 1 }),
+                     &gr), (int)RAD_OK);
+    CHECK(gr.x_ld == 2112 && gr.y_ld == 2112);
+    REQUIRE_EQ(check(tens({ 9, 1, 2048 }, { 2048, 2048, 1 }), y, &gr), (int)RAD_OK);
+    CHECK_EQ(check(tens({ 9, 16, 128 }, { 4096, 256, 1 }), y, &gr), (int)RAD_E_STRIDE);
+    CHECK_EQ(check(tens({ 9, 2048 }, { 2048, 2 }), y, &gr), (int)RAD_E_STRIDE);
+    CHECK_EQ(check(tens({ 3, 3, 2048 }, { 8192, 2048, 1 }), y, &gr), (int)RAD_E_STRIDE);
+}

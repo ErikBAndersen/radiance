@@ -4920,7 +4920,7 @@ ROW_DEV_NOTUNE("had_quant_act_iq8r", "had_quant_act_i8g", "quant",
 ROW_DEV_NOTUNE("had_rotate_bf16", "had_rotate", "quant",
     "the orthonormal Walsh-Hadamard rotation of prism-ml's basis, the signs before it (or after it, inverse); libref's bits",
     "any M; block 128/256/512/1024 dividing n; a wave a (row, block), r4d_fwht_wave in registers; y may be x",
-    "bf16 x and y (row pitches read off the operands), i8 signs, f32 inside",
+    "bf16 x and y, each [rows..., n] or a per-head [rows, heads, n / heads] at any row pitch (r4d_had_rotate.h), i8 signs, f32 inside",
     R4D_PRIO_ONLY, cHadRotate, r4d_rad_had_rotate, nullptr, nullptr, nullptr, r4d_shape_had_rotate),
 
 ROW_DEV_NOTUNE("dflash_conv_had_quant_i8g_bf16", "dflash_conv_had_quant_i8g", "dflash",
