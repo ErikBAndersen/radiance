@@ -2624,18 +2624,20 @@ TEST(glm5next_probe_guards_enc_merge_overflow) {
 
 /* ==================================================================== a llama.cpp GGUF */
 
-/* A llama.cpp GGUF's container (Unsloth's UD-Q4_K_XL as rad-convert imports it with
- * glm53-gguf-native.recipe): every trunk linear, the embedding and the head Q8_0, the routed
- * experts' gate|up Q4_K and down Q5_K (Q6_K in layer 11), the norms, router and indexer head f32,
- * kv_b and the convolution taps bf16. Longest key first: the fake answers the first key a name
- * contains. */
+/* A llama.cpp GGUF's container as rad-convert imports Unsloth's UD-Q4_K_XL with
+ * glm53-gguf-native.recipe (its --sources listing): every trunk linear, the embedding and the
+ * head Q8_0; the routed experts' gate|up Q4_K but Q5_K in layer 11, their down Q5_K but Q6_K in
+ * layers 11, 12 and 44; the norms, router and indexer head f32, kv_b and the convolution taps
+ * bf16. Most specific key first: the fake answers the first key a name contains. */
 static std::vector<std::pair<std::string, RadEncoding>> glm_gguf_encs() {
     namespace gg = lq::ggml;
     const RadEncoding q8 = gg::encoding_of(gg::GGML_TYPE_Q8_0);
     const RadEncoding q4k = gg::encoding_of(gg::GGML_TYPE_Q4_K);
     const RadEncoding q5k = gg::encoding_of(gg::GGML_TYPE_Q5_K);
     const RadEncoding q6k = gg::encoding_of(gg::GGML_TYPE_Q6_K);
-    return { { "blk.11.ffn_down_exps", q6k },  { "ffn_gate_up_exps", q4k },
+    return { { "blk.11.ffn_down_exps", q6k },  { "blk.12.ffn_down_exps", q6k },
+             { "blk.44.ffn_down_exps", q6k },  { "blk.11.ffn_gate_up_exps", q5k },
+             { "ffn_gate_up_exps", q4k },
              { "ffn_down_exps", q5k },         { "ffn_gate_up_shexp", q8 },
              { "ffn_down_shexp", q8 },         { "ffn_gate_up.weight", q8 },
              { "ffn_down.weight", q8 },        { "attn_q_a.weight", q8 },
@@ -2680,18 +2682,22 @@ TEST(glm53_gguf_serves_llama_cpp_blocks_with_clean_steps) {
         CHECK_EQ(count_op(b, "moe_gemm_q"), 0);
         /* 42 routed layers: gate|up and down each. */
         CHECK_EQ(count_op(b, "moe_gemm_ggml"), 42 * 2);
-        int q8 = 0, q6k = 0;
+        int q8 = 0;
+        std::map<std::string, int> moe;
         for (const auto& o : b.ops)
             if (o.op == "gemm_nt_ggml") {
                 CHECK_EQ(pstr(&o, "type"), std::string("q8_0"));
                 ++q8;
-            } else if (o.op == "moe_gemm_ggml" && pstr(&o, "type") == "q6_K") {
-                ++q6k;
+            } else if (o.op == "moe_gemm_ggml") {
+                ++moe[pstr(&o, "type")];
             }
         /* KDA x 34: qkv, output, beta, forget a/b, gate a/b; MLA x 11: q_a, kv_a, q_b, output,
          * the indexer's query and key|gate; dense x 3: gate|up and down; shared x 42: the same. */
         CHECK_EQ(q8, 34 * 7 + 11 * 6 + 3 * 2 + 42 * 2);
-        CHECK_EQ(q6k, 1);
+        /* gate|up: 41 q4_K, 1 q5_K; down: 39 q5_K, 3 q6_K. */
+        CHECK_EQ(moe["q4_K"], 41);
+        CHECK_EQ(moe["q5_K"], 1 + 39);
+        CHECK_EQ(moe["q6_K"], 3);
         std::vector<std::unique_ptr<Kit>> kits;
         kits.push_back(kit(b, { 1, 1 }, { 200 }, 300));
         kits.push_back(kit(b, {}, { 255 }));
