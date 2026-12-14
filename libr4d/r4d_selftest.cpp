@@ -12511,6 +12511,10 @@ void attn_dense_gqa_cases(const Plugin& pl) {
                                         (long long)std::min<int64_t>(gqa, 8));
             const RadKernelInfo* r = find(pl, row.c_str());
             if (!r) { ok(row.c_str(), false, "row absent"); continue; }
+            /* max_seqlen is a capacity, not a bound on every segment. 173 covers the rows (the
+             * single-pass kernel); 101, the longer segment, and 16, below both, do not (the
+             * covering one). Every row must be written at each. */
+            for (const int64_t msl : { 173, 101, 16 })
             for (const int causal : { 0, 1 }) {
                 const int64_t nkv = 2, nh = nkv * gqa, total = 173;
                 const std::vector<int32_t> cu = { 0, 101, 173 };
@@ -12528,9 +12532,9 @@ void attn_dense_gqa_cases(const Plugin& pl) {
                                            T(dout, RAD_BF16, { total, nh * hd }) },
                                       { PI("M", total), PI("head_dim", hd), PI("gqa", gqa),
                                         PI("causal", causal), PS("dtype", "bf16"),
-                                        PI("max_seqlen", 101) });
-                const std::string nm = fmt("%s gqa %lld causal %d", row.c_str(), (long long)gqa,
-                                           causal);
+                                        PI("max_seqlen", msl) });
+                const std::string nm = fmt("%s gqa %lld causal %d max_seqlen %lld", row.c_str(),
+                                           (long long)gqa, causal, (long long)msl);
                 if (rc != RAD_OK) { ok(nm.c_str(), false, "rc " + std::to_string(rc)); continue; }
                 std::vector<float> want((size_t)(total * nh * hd));
                 for (int e = 0; e < 2; ++e)
