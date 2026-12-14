@@ -85,6 +85,19 @@
  *
  * The group's page grows from 16 layers to 17 (6% more attention KV), only when speculation is
  * declared.
+ *
+ * ============================== A GGUF'S HEAD ==============================
+ *
+ * llama.cpp's GGUF of the model carries the head as block n_layer (nextn.eh_proj, nextn.enorm,
+ * nextn.hnorm, nextn.shared_head_norm and a full-attention layer's tensors) and shares the trunk's
+ * token table and head, which it may store as its own blocks (`tok_ggml`, `lm_ggml`: the lookup and
+ * the logits are then embed_lookup_ggml and logits_gemm_ggml, as the trunk's are). A Hadamard-folded
+ * file (prism.hadamard: Ternary Bonsai 2.5 27B) stores both tables rotated; the head's lookup is
+ * rotated back in place and its logits read its hidden rows rotated forward, as the trunk's edges
+ * are, by rotations of its own over the trunk's sign tables (`tok_had`, `lm_had`: the trunk's,
+ * rad_had.h, HadRotate::declare_as). The block's own linears are read as they are stored
+ * (LinearQ: gemm_nt_ggml, with a rotation where an encoding carries one; prism-ml's file lists
+ * none of blk.64's).
  */
 #ifndef RAD_BLOCK_MTP_Q_H
 #define RAD_BLOCK_MTP_Q_H
@@ -93,6 +106,7 @@
 #include "rad_block_mlp_q.h"
 #include "rad_block_vit.h"
 #include "rad_draft_head.h"
+#include "rad_had.h"
 #include "rad_spechub.h"
 
 namespace rad {
@@ -181,6 +195,14 @@ struct MtpBlockQ {
      * the program has an encoder. */
     bool       media = false;
     MediaRows  mrows{};
+    /* A GGUF's shared vocabulary tables (see the header): set before declare. The type names are
+     * the trunk's (null: a plain table or head), and so are the rotations (null, or one that
+     * declared nothing: the table is not stored rotated). */
+    const char*      tok_ggml = nullptr;
+    const char*      lm_ggml  = nullptr;
+    const HadRotate* tok_had  = nullptr;
+    const HadRotate* lm_had   = nullptr;
+    HadRotate        had_e{}, had_h{};
     rad_op     op_norm = 0, op_dsel = 0, op_dback = 0, op_logits = 0;
     rad_buf    couple_draws = 0, couple_state = 0;
     rad_op     op_couple[RAD_MTP_COUPLE_MAX_ROUNDS] = {};
@@ -264,12 +286,24 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
                                   RAD_STR("dtype", g.dtype)),
                        RAD_NOWEIGHTS),
                    {w.src}, {w.hout});
-    op_embed = rw(b, RAD_OP(b, "embed_lookup",
-                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
-                                RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
-                                RAD_INT("vocab_offset", g.vocab_off)),
-                     RAD_WEIGHTS(w_tok)),
-                 {}, {w.e});
+    op_embed = tok_ggml
+        ? rw(b, RAD_OP(b, "embed_lookup_ggml",
+                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                            RAD_INT("n_vocab", g.n_vocab), RAD_STR("type", tok_ggml),
+                            RAD_STR("dtype", g.dtype), RAD_INT("vocab_offset", g.vocab_off)),
+                 RAD_WEIGHTS(w_tok)),
+             {}, {w.e})
+        : rw(b, RAD_OP(b, "embed_lookup",
+                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                            RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", g.dtype),
+                            RAD_INT("vocab_offset", g.vocab_off)),
+                 RAD_WEIGHTS(w_tok)),
+             {}, {w.e});
+    /* A table stored rotated: the looked-up rows rotated back in place, before an encoder's rows
+     * are written over them (as the trunk orders its own). Nothing is declared for one that is
+     * not. */
+    if (tok_ggml && tok_had)
+        RAD_ARCH_TRY(had_e.declare_as(b, g, *tok_had, nm.f("mtp_e.had_inv"), rows, w.e, w.e));
     if (media) RAD_ARCH_TRY(mrows.declare(b, rows, g.n_embd, w.e));
     /* The trunk's table is vocab-sharded, so the lookup is partial and needs an exact
      * all-reduce. */
@@ -339,7 +373,20 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
 
     /* Only the fallback projects through the target's single lm_head. In particular do not
      * declare an unused logits_gemm with a null weight when the target uses width classes. */
-    if (!q2) {
+    if (!q2 && lm_ggml) {
+        /* A GGUF's head as its blocks; a head stored rotated reads the hidden rows rotated
+         * forward into a buffer of their own, so `hout` stays the next round's input. */
+        if (lm_had)
+            RAD_ARCH_TRY(had_h.declare_as(b, g, *lm_had, nm.f("mtp_hout.had_x"),
+                                          g.max_logit_rows, w.hout));
+        op_logits = rw(b, RAD_OP(b, "logits_gemm_ggml",
+                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                      RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", g.n_embd),
+                                      RAD_STR("type", lm_ggml), RAD_STR("dtype", g.dtype)),
+                           RAD_WEIGHTS(w_lm)),
+                       {had_h.op ? had_h.y : w.hout}, {w.logits});
+        if (!op_logits) return RAD_E_INVAL;
+    } else if (!q2) {
         op_logits = rw(b, RAD_OP(b, "logits_gemm",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
                                       RAD_INT("n_vocab", g.n_vocab),
@@ -441,6 +488,7 @@ inline void MtpBlockQ<Ffn>::step(RadCtx* c, const RadBatch* batch) const {
                     brows(w.hout, batch->n_out));
 
     RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
+    had_e.step(c, w.e, 0, T);
     mrows.step(c, batch, w.e, T);
     if (op_embed_ar)
         RAD_ISSUE_N(c, op_embed_ar, (int64_t)T * g.n_embd, brows(w.e, T), RAD_NONE);
@@ -501,6 +549,9 @@ inline void MtpBlockQ<Ffn>::step(RadCtx* c, const RadBatch* batch) const {
                         praw(batch->seq_ids, RAD_I32, batch->n_seq), brows(couple_draws, L),
                         RAD_B(couple_state));
         }
+    } else if (had_h.op) {
+        had_h.step(c, w.hout, 0, L);
+        RAD_ISSUE_N(c, op_logits, L, brows(had_h.y, L), RAD_W(w_lm), brows(w.logits, L));
     } else {
         RAD_ISSUE_N(c, op_logits, L, brows(w.hout, L), RAD_W(w_lm), brows(w.logits, L));
     }

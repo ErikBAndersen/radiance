@@ -75,8 +75,10 @@
  *
  * prism-ml's Ternary Bonsai 2 / 2.5 are such files, with their linears folded into a
  * Walsh-Hadamard basis (prism.hadamard.*): LinearQ rotates the input of a weight whose encoding
- * carries the transform, and the two vocabulary edges are rotated here (vocab_had_*). The MTP
- * block of a GGUF is not served yet: the trunk runs without speculation. */
+ * carries the transform, and the two vocabulary edges are rotated here (vocab_had_*). A GGUF's MTP
+ * block (blk.<n_layers>, after the trunk: Bonsai 2.5 27B's blk.64) is the draft head when the
+ * deployment speculates, read under llama.cpp's names; it shares the trunk's token table and head,
+ * blocks and rotations included (rad_block_mtp_q.h). */
 #ifndef QWEN35_MOE
 #define QWEN35_MOE 0
 #endif
@@ -317,6 +319,34 @@ static bool layer_is_full(const Model& m, int64_t l, int64_t interval) {
     return gguf ? nm.ckpt("blk.%lld.%s", l, gg_suffix)
                 : nm.ckpt("%s.%lld.%s", pre, l, hf_suffix);
 }
+
+#if !QWEN35_MOE
+/* A GGUF's MTP block, llama.cpp's spelling of the checkpoint's `mtp.*` (conversion/qwen.py): block
+ * `l` after the trunk, a full-attention layer's tensors and a dense feed-forward, nextn.eh_proj for
+ * fc (the normed embedding's columns first, as fc's), nextn.enorm and nextn.hnorm for the two
+ * norms before it and nextn.shared_head_norm for the one before the shared head. Every norm has had
+ * its one added, as the trunk's (wadd 0). */
+static MtpHead::Src gguf_mtp_sources(Names& nm, int64_t l) {
+    const long long L = (long long)l;
+    MtpHead::Src ts{};
+    ts.fc                 = nm.ckpt("blk.%lld.nextn.eh_proj.weight", L);
+    ts.norm               = nm.ckpt("blk.%lld.nextn.shared_head_norm.weight", L);
+    ts.pre_norm_hidden    = nm.ckpt("blk.%lld.nextn.hnorm.weight", L);
+    ts.pre_norm_embedding = nm.ckpt("blk.%lld.nextn.enorm.weight", L);
+    ts.attn.norm   = nm.ckpt("blk.%lld.attn_norm.weight", L);
+    ts.attn.qg     = nm.ckpt("blk.%lld.attn_q.weight", L);
+    ts.attn.k      = nm.ckpt("blk.%lld.attn_k.weight", L);
+    ts.attn.v      = nm.ckpt("blk.%lld.attn_v.weight", L);
+    ts.attn.q_norm = nm.ckpt("blk.%lld.attn_q_norm.weight", L);
+    ts.attn.k_norm = nm.ckpt("blk.%lld.attn_k_norm.weight", L);
+    ts.attn.o      = nm.ckpt("blk.%lld.attn_output.weight", L);
+    ts.mlp.norm    = nm.ckpt("blk.%lld.post_attention_norm.weight", L);
+    ts.mlp.gate    = nm.ckpt("blk.%lld.ffn_gate.weight", L);
+    ts.mlp.up      = nm.ckpt("blk.%lld.ffn_up.weight", L);
+    ts.mlp.down    = nm.ckpt("blk.%lld.ffn_down.weight", L);
+    return ts;
+}
+#endif
 
 /* Whether the GGUF spells `tensor`: llama.cpp's converter writes the delta net's projections that
  * read one input as one weight in newer files and apart in older ones and in Hadamard-folded ones,
@@ -1651,11 +1681,12 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         fprintf(stderr, "radiance: qwen35: MTP draft-head calibration cannot use a DFlash2 drafter\n");
         return RAD_E_UNSUPPORTED;
     }
-    /* Not from a GGUF yet: its MTP block (blk.<n_main>) is spelled llama.cpp's way, and the head
-     * below reads the checkpoint's `mtp.` names. The trunk runs without speculation. */
+    /* A GGUF's MTP block is blk.<n_main>, spelled llama.cpp's way (gguf_mtp_sources). It has no
+     * 2-bit draft head: that is a recipe's re-quantised copy of an HF lm_head, and a GGUF head's
+     * own u2 codes (q2_0) are not its layout, so the rounds read the head as stored. */
     const bool want_mtp = opt.lm_head && nextn > 0 && (g.max_spec > 0 || calib_mtp_layer) &&
-                          !m.n_taps && !m.gguf;
-    const bool draft_q2 = want_mtp &&
+                          !m.n_taps;
+    const bool draft_q2 = want_mtp && !m.gguf &&
         mtp_draft_head_q2(b, nm.f("mtp.draft_head.weight"), nm.ckpt("lm_head.weight"));
     if (calib_mtp_layer && !draft_q2) {
         fprintf(stderr, "radiance: qwen35: MTP draft-head calibration requires a U2 "
@@ -1738,6 +1769,9 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         ts.mlp.up      = nm.ckpt("mtp.layers.0.mlp.up_proj.weight");
         ts.mlp.down    = nm.ckpt("mtp.layers.0.mlp.down_proj.weight");
 #endif
+#if !QWEN35_MOE
+        if (m.gguf) ts = gguf_mtp_sources(nm, m.n_main);
+#endif
         /* Bound as one more layer of the trunk's full-attention group, at absolute index n_main,
          * so a draft round writes its K and V at the slot of the trunk's token for that position.
          * A rejected draft is then overwritten rather than rolled back (rad_block_mtp_q.h). */
@@ -1745,6 +1779,12 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         /* The MTP head shares the trunk's group, so its pages too. */
         if (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R) m.mtp.attn.kv_block = 4;
         m.mtp.media = m.media;
+        /* The trunk's vocabulary edges as the trunk reads them: a GGUF's blocks, rotated where
+         * the file folded them. */
+        m.mtp.tok_ggml = m.tok_ggml;
+        m.mtp.lm_ggml  = m.head_ggml;
+        m.mtp.tok_had  = &m.had_in;
+        m.mtp.lm_had   = &m.had_out;
         RAD_ARCH_TRY(m.mtp.declare(b, nm, g, (int)m.n_main, m.kv_full, m.n_rot, m.w_tok,
                                    m.w_lm_head, final_wadd, tw, ts));
         m.have_mtp = true;
@@ -1819,13 +1859,14 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         rad_note(b, "the container did not state full_attention_interval; assuming %lld, which "
                     "makes layers 3,7,... full attention", (long long)interval);
     if (m.have_mtp)
-        rad_note(b, "MTP head: the first of %lld NextN layer(s) under `mtp.`, as absolute layer "
+        rad_note(b, "MTP head: the first of %lld NextN layer(s) %s, as absolute layer "
                     "%lld of the full-attention KV group",
-                 (long long)nextn, (long long)m.n_main);
+                 (long long)nextn, m.gguf ? "after the GGUF's trunk (blk.N)" : "under `mtp.`",
+                 (long long)m.n_main);
     else if (want_mtp && m.n_vcls)
         rad_note(b, "no native MTP: this split-head container has no independent U2 draft head");
     else if (nextn > 0 && !m.have_df && m.gguf)
-        rad_note(b, "the GGUF's %lld MTP block(s) after the trunk are not served yet: this "
+        rad_note(b, "the GGUF's %lld MTP block(s) after the trunk are not loaded: this "
                     "deployment does not speculate", (long long)nextn);
     else if (nextn > 0 && !m.have_df)
         rad_note(b, "the %lld MTP/NextN layer(s) under `mtp.` are not loaded: this deployment "
@@ -2314,9 +2355,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 #endif
         return RAD_OK;
     }
-    /* A GGUF's MTP block is not declared yet (declare_trunk), so it offers no depth. */
-    if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0 &&
-        meta_int2(meta, "qwen35.gguf_source", "gguf_source", 0) == 0)
+    /* A GGUF's MTP block (blk.<n_layers>) is served as an HF checkpoint's `mtp.` one is. */
+    if (meta_int2(meta, "qwen35.nextn_predict_layers", "mtp_num_hidden_layers", 0) > 0)
 #if QWEN35_MOE
         out->draft_depth = 3;   /* the routed builds are unmeasured */
 #else

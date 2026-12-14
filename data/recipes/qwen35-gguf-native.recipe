@@ -12,8 +12,9 @@
 #       --recipe data/recipes/qwen35-gguf-native.recipe --max-ctx 65536 -o model.rad
 #
 # --max-ctx bounds what declare sizes for the GGUF's 262144-token context; the container does not
-# record it. The file's MTP block (blk.64 of Bonsai 2.5 27B) is not carried yet: the container serves
-# without speculation.
+# record it. The file's MTP block (blk.64 of Bonsai 2.5 27B, Q4_0 linears) is carried as it is stored
+# too, declared at rad-convert's default --max-spec, and is the draft head of a deployment that
+# speculates (num-speculative-tokens); --max-spec 0 leaves it out.
 
 # The delta net's a|b projection is read as bf16, by design (as qwen4exp-gguf-ud-q4kxl.recipe reads
 # it). The Bonsai files keep ssm_alpha and ssm_beta F32, which this narrows to bf16 as the load
