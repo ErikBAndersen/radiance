@@ -418,6 +418,22 @@ static int64_t qwen4exp_table_divisor(const GgufFile& g, int64_t rows) {
     return 0;
 }
 
+/* The keys of `g` nothing on an architecture's path reads, in one info line, so a key a newer
+ * converter writes is seen rather than dropped. `read` lists the keys this reader, the vocabulary
+ * (vocab_from_gguf) and the plugin read; a name starting with '.' is under the architecture's
+ * prefix `a`. */
+static void gguf_note_unread(const GgufFile& g, const std::string& a,
+                             std::initializer_list<const char*> read) {
+    std::set<std::string> known;
+    for (const char* k : read) known.insert(*k == '.' ? a + k : std::string(k));
+    std::string list;
+    size_t n = 0;
+    for (const GgufKV& kv : g.kv())
+        if (!known.count(kv.key)) list += (n++ ? ", " : "") + kv.key;
+    if (n)
+        RAD_INFO("%s: %zu GGUF key(s) not read on this path: %s", a.c_str(), n, list.c_str());
+}
+
 int meta_from_gguf(GgufFile& g, MetaOwn* out) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
@@ -430,6 +446,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
     const std::string a = out->arch;
     if (a == "hy_v3") out->arch = "hyv3";
     if (a == "bailingmoe3") out->arch = "bailinghybrid";
+    if (a == "glm5-next") out->arch = "glm5next";
     auto gi = [&](const char* suffix, int64_t dflt) -> int64_t {
         int64_t v = 0;
         return g.get_i64(a + "." + suffix, &v) ? v : dflt;
@@ -741,6 +758,145 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         g.get_str("bailingmoe3.expert_gating_func", &gating);
         out->kv("score_function", gating);
     }
+    if (a == "glm5-next") {
+        /* GLM-5.3-Flash from llama.cpp's GGUF (conversion/glm.py, Glm5NextModel; the graph is
+         * src/models/glm5-next.cpp), served by arch/glm5next from its blocks. That plugin is
+         * written for the released geometry and reads the release's tensor names and config.json
+         * keys: the reader re-spells the file's tensors under those names (glm5next_layouts) and
+         * the four keys the plugin checks here. Every other fact the plugin and its blocks state
+         * as a constant is checked against the file, and a file that differs is refused by name
+         * rather than served as the release. */
+        out->kv("gguf_source", "1");
+        /* llama.cpp's converter counts the MTP block in block_count (blk.45 of 46), as for
+         * qwen4exp: the trunk is the blocks before it. */
+        const int64_t nextn = gi("nextn_predict_layers", 0);
+        if (nextn < 0 || nextn >= m.n_layers) {
+            RAD_ERR("glm5-next: nextn_predict_layers %lld leaves no trunk of block_count %lld",
+                    (long long)nextn, (long long)m.n_layers);
+            return RAD_E_FORMAT;
+        }
+        m.n_layers -= nextn;
+        out->kv("num_nextn_predict_layers", fmt("%lld", (long long)nextn));
+        out->kv("hc_mult", fmt("%lld", (long long)gi("hyper_connection.count", 0)));
+        out->kv("n_routed_experts", fmt("%lld", (long long)m.n_expert));
+        out->kv("index_topk", fmt("%lld", (long long)gi("attention.indexer.top_k", 0)));
+        /* A number under the architecture's prefix, integer, bool or float alike. */
+        auto num = [&](const char* suffix, double* v) {
+            const GgufKV* kv = g.find(a + "." + suffix);
+            if (!kv || kv->is_array) return false;
+            if (!kv->i.empty()) *v = (double)kv->i.front();
+            else if (!kv->f.empty()) *v = kv->f.front();
+            else return false;
+            return true;
+        };
+        /* The constants: llama.cpp's spelling, the value the plugin is written for, and where it
+         * states it. The epsilons are f32 in the file, hence the relative tolerance. */
+        const struct { const char* key; double want; const char* where; } facts[] = {
+            { "attention.head_count", 64, "GlmTp::kHeads" },
+            { "attention.q_lora_rank", 1536, "the MLA's q_a" },
+            { "attention.kv_lora_rank", 512, "the MLA latent" },
+            { "attention.key_length", 512, "the MLA latent (llama.cpp's absorbed head)" },
+            { "attention.value_length", 512, "the MLA latent (llama.cpp's absorbed head)" },
+            { "attention.key_length_mla", 256, "GlmTp::kMlaDim" },
+            { "attention.value_length_mla", 256, "GlmTp::kMlaDim" },
+            { "rope.dimension_count", 0, "the MLA, which has no rotary" },
+            { "feed_forward_length", 12288, "GlmTp::kDenseFF" },
+            { "leading_dense_block_count", 3, "the dense layers 0..2" },
+            { "expert_feed_forward_length", 2048, "the routed experts' width" },
+            { "expert_shared_feed_forward_length", 2048, "the shared expert's width" },
+            { "expert_used_count", 8, "the router's top_k" },
+            { "expert_shared_count", 1, "one shared expert" },
+            { "expert_group_count", 1, "ungrouped routing" },
+            { "expert_group_used_count", 1, "ungrouped routing" },
+            { "expert_gating_func", 2, "the sigmoid router" },
+            { "expert_weights_norm", 1, "the router's normalised weights" },
+            { "expert_weights_scale", 2.5, "the router's route_scale" },
+            { "ssm.conv_kernel", 4, "KdaState's width" },
+            { "kda.head_dim", 128, "KdaState's dim" },
+            { "kda.gate_lower_bound", -5, "KdaState's lower bound" },
+            { "attention.indexer.head_count", 32, "the DSA indexer" },
+            { "attention.indexer.key_length", 128, "the DSA indexer" },
+            { "attention.indexer.top_k", 2048, "the DSA selection (512 blocks of 4)" },
+            { "attention.indexer.kpool", 4, "the DSA pool ratio" },
+            { "hyper_connection.count", 4, "ManifoldConn's streams" },
+            { "hyper_connection.sinkhorn_iterations", 20, "ManifoldConn's iterations" },
+            { "hyper_connection.epsilon", 1e-6, "ManifoldConn's hc_eps" },
+            { "attention.layer_norm_epsilon", 1e-6, "the indexer's key LayerNorm" } };
+        for (const auto& f : facts) {
+            double v = 0;
+            if (!num(f.key, &v)) {
+                RAD_ERR("glm5-next: the GGUF states no %s.%s; the plugin is written for %g (%s)",
+                        a.c_str(), f.key, f.want, f.where);
+                return RAD_E_FORMAT;
+            }
+            if (std::fabs(v - f.want) > 1e-6 * std::fabs(f.want)) {
+                RAD_ERR("glm5-next: %s.%s is %g; arch/glm5next serves the GLM-5.3-Flash geometry, "
+                        "where it is %g (%s)", a.c_str(), f.key, v, f.want, f.where);
+                return RAD_E_UNSUPPORTED;
+            }
+        }
+        /* The per-layer arrays: one latent KV head at the MLA layers (every fourth, and the MTP
+         * block) and none at the KDA layers, as the plugin lays them out; and one SwiGLU limit
+         * of 10 a block for the routed and the shared experts (the plugin's swiglu_limit, which
+         * it also applies to the dense layers, as llama.cpp's build_ffn does). */
+        if (const GgufKV* kv = g.find(a + ".attention.head_count_kv");
+            !kv || (int64_t)kv->i.size() != m.n_layers + nextn) {
+            RAD_ERR("glm5-next: attention.head_count_kv is not one entry a block (%lld)",
+                    (long long)(m.n_layers + nextn));
+            return RAD_E_FORMAT;
+        } else {
+            for (int64_t l = 0; l < (int64_t)kv->i.size(); ++l)
+                if (kv->i[(size_t)l] != (l >= m.n_layers || l % 4 == 3 ? 1 : 0)) {
+                    RAD_ERR("glm5-next: block %lld has %lld KV heads; the plugin places its MLA "
+                            "layers at every fourth block (l %% 4 == 3) and the MTP block, its "
+                            "KDA layers elsewhere", (long long)l, (long long)kv->i[(size_t)l]);
+                    return RAD_E_UNSUPPORTED;
+                }
+        }
+        for (const char* clamp : { "swiglu_clamp_exp", "swiglu_clamp_shexp" }) {
+            std::vector<float> lim;
+            if (!g.get_f32s(a + "." + clamp, &lim) ||
+                (int64_t)lim.size() != m.n_layers + nextn) {
+                RAD_ERR("glm5-next: %s.%s is not one limit a block", a.c_str(), clamp);
+                return RAD_E_FORMAT;
+            }
+            for (size_t l = 0; l < lim.size(); ++l)
+                if (lim[l] != 10.0f) {
+                    RAD_ERR("glm5-next: %s.%s[%zu] is %g; the plugin clamps SwiGLU at 10",
+                            a.c_str(), clamp, l, (double)lim[l]);
+                    return RAD_E_UNSUPPORTED;
+                }
+        }
+        /* Every key read on this path: the generic dimensions above, the facts checked here, the
+         * vocabulary's own (vocab_from_gguf), and the split's bookkeeping. The rest -- the
+         * quantiser's provenance, the release's sampling defaults, the MTP's index sharing (no
+         * draft head is served from a GGUF) -- are named, not dropped. */
+        gguf_note_unread(g, a, {
+            "general.architecture", "general.name", "general.file_type", "general.alignment",
+            ".block_count", ".context_length", ".embedding_length", ".vocab_size",
+            ".attention.layer_norm_rms_epsilon", ".expert_count", ".nextn_predict_layers",
+            ".attention.head_count_kv", ".swiglu_clamp_exp", ".swiglu_clamp_shexp",
+            ".attention.head_count", ".attention.q_lora_rank", ".attention.kv_lora_rank",
+            ".attention.key_length", ".attention.value_length", ".attention.key_length_mla",
+            ".attention.value_length_mla", ".rope.dimension_count", ".feed_forward_length",
+            ".leading_dense_block_count", ".expert_feed_forward_length",
+            ".expert_shared_feed_forward_length", ".expert_used_count", ".expert_shared_count",
+            ".expert_group_count", ".expert_group_used_count", ".expert_gating_func",
+            ".expert_weights_norm", ".expert_weights_scale", ".ssm.conv_kernel", ".kda.head_dim",
+            ".kda.gate_lower_bound", ".attention.indexer.head_count",
+            ".attention.indexer.key_length", ".attention.indexer.top_k",
+            ".attention.indexer.kpool", ".hyper_connection.count",
+            ".hyper_connection.sinkhorn_iterations", ".hyper_connection.epsilon",
+            ".attention.layer_norm_epsilon",
+            "split.no", "split.count", "split.tensors.count",
+            "tokenizer.ggml.model", "tokenizer.ggml.pre", "tokenizer.ggml.tokens",
+            "tokenizer.ggml.token_type", "tokenizer.ggml.scores", "tokenizer.ggml.merges",
+            "tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id",
+            "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id",
+            "tokenizer.ggml.padding_token_id", "tokenizer.ggml.unknown_token_id",
+            "tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token",
+            "tokenizer.chat_template" });
+    }
 
     /* Everything else, stringified, for the plugin. Arrays are summarised (small integer arrays
      * spelled out); tokenizer keys are skipped, since the vocab has its own section. */
@@ -842,6 +998,7 @@ int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(meta_from_gguf(gguf_, &meta_));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
+    if (meta_.arch == "glm5next") RAD_TRY(glm5next_layouts());
     return RAD_OK;
 }
 
@@ -3976,6 +4133,8 @@ int Checkpoint::add_file(const std::string& path) {
             }
             meta_.set("qwen4exp.make_ngram_vocab_size_divisible_by", fmt("%lld", (long long)d));
         }
+        /* A glm5-next split's other files: their tensors re-spelled and rebuilt as the first's. */
+        if (meta_.arch == "glm5next") RAD_TRY(glm5next_layouts());
         meta_.finish();
         return RAD_OK;
     }
@@ -5901,6 +6060,193 @@ int Checkpoint::qwen4exp_layouts() {
             v = std::log(-v);
         }
         add_f32(fmt("blk.%lld.ssm_a_log", (long long)l), sa->shape, std::move(a));
+    }
+    return RAD_OK;
+}
+
+int Checkpoint::glm5next_layouts() {
+    /* llama.cpp's converter (conversion/glm.py, Glm5NextModel) copies the release's tensors under
+     * llama.cpp's names, apart from three layouts: kv_b_proj split per head into k_b (transposed,
+     * [heads, latent, nope]) and v_b ([heads, v, latent]), A_log stored as ssm_a = -exp(A_log),
+     * and the experts stacked. arch/glm5next reads the release's names, so each tensor the
+     * release spells is re-spelled here under its name (bytes untouched: a block tensor stays its
+     * blocks); kv_b and A_log are rebuilt in f32 from their llama.cpp forms, which keep their own
+     * names; the expert stacks, which the release does not have (it ships a tensor an expert),
+     * keep llama.cpp's names and the plugin slices them. A tensor of no known name is refused by
+     * name. Run once a file, since a split's other files arrive later (add_file): each run takes
+     * the tensors not yet seen and builds what their arrival completes. */
+    const int64_t n_trunk = meta_.m.n_layers;
+    int64_t nextn = 0;
+    if (const char* v = meta_.get("num_nextn_predict_layers")) nextn = std::strtoll(v, nullptr, 10);
+    const int64_t n_block = n_trunk + nextn;
+    if (n_trunk < 1 || n_trunk > 4096 || nextn < 0 || nextn > 16) return RAD_E_FORMAT;
+    static const struct { const char* gguf; const char* rel; } kLayer[] = {
+        { "attn_norm.weight", "input_layernorm.weight" },
+        { "ffn_norm.weight", "post_attention_layernorm.weight" },
+        { "hc_attn_fn.weight", "hc_attn_fn" },
+        { "hc_attn_scale.weight", "hc_attn_scale" },
+        { "hc_attn_base.weight", "hc_attn_base" },
+        { "hc_ffn_fn.weight", "hc_ffn_fn" },
+        { "hc_ffn_scale.weight", "hc_ffn_scale" },
+        { "hc_ffn_base.weight", "hc_ffn_base" },
+        /* KDA */
+        { "attn_q.weight", "self_attn.q_proj.weight" },
+        { "attn_k.weight", "self_attn.k_proj.weight" },
+        { "attn_v.weight", "self_attn.v_proj.weight" },
+        { "attn_output.weight", "self_attn.o_proj.weight" },
+        { "ssm_beta.weight", "self_attn.b_proj.weight" },
+        { "ssm_f_a.weight", "self_attn.f_a_proj.weight" },
+        { "ssm_f_b.weight", "self_attn.f_b_proj.weight" },
+        { "ssm_g_a.weight", "self_attn.g_a_proj.weight" },
+        { "ssm_g_b.weight", "self_attn.g_b_proj.weight" },
+        { "ssm_conv1d_q.weight", "self_attn.q_conv1d.weight" },
+        { "ssm_conv1d_k.weight", "self_attn.k_conv1d.weight" },
+        { "ssm_conv1d_v.weight", "self_attn.v_conv1d.weight" },
+        { "ssm_dt.bias", "self_attn.dt_bias" },
+        { "ssm_norm.weight", "self_attn.o_norm.weight" },
+        /* MLA and the DSA indexer */
+        { "attn_q_a.weight", "self_attn.q_a_proj.weight" },
+        { "attn_q_a_norm.weight", "self_attn.q_a_layernorm.weight" },
+        { "attn_q_b.weight", "self_attn.q_b_proj.weight" },
+        { "attn_kv_a_mqa.weight", "self_attn.kv_a_proj_with_mqa.weight" },
+        { "attn_kv_a_norm.weight", "self_attn.kv_a_layernorm.weight" },
+        { "indexer.attn_k.weight", "self_attn.indexer.wk.weight" },
+        { "indexer.attn_q_b.weight", "self_attn.indexer.wq_b.weight" },
+        { "indexer.k_norm.weight", "self_attn.indexer.k_norm.weight" },
+        { "indexer.k_norm.bias", "self_attn.indexer.k_norm.bias" },
+        { "indexer.proj.weight", "self_attn.indexer.weights_proj.weight" },
+        { "indexer_compressor_gate.weight", "self_attn.indexer.index_kpool_compress_gate" },
+        { "indexer_compressor_ape.weight", "self_attn.indexer.index_kpool_compress_ape" },
+        /* the dense FFN, the router and the shared expert */
+        { "ffn_gate.weight", "mlp.gate_proj.weight" },
+        { "ffn_up.weight", "mlp.up_proj.weight" },
+        { "ffn_down.weight", "mlp.down_proj.weight" },
+        { "ffn_gate_inp.weight", "mlp.gate.weight" },
+        { "exp_probs_b.bias", "mlp.gate.e_score_correction_bias" },
+        { "ffn_gate_shexp.weight", "mlp.shared_experts.gate_proj.weight" },
+        { "ffn_up_shexp.weight", "mlp.shared_experts.up_proj.weight" },
+        { "ffn_down_shexp.weight", "mlp.shared_experts.down_proj.weight" },
+        /* the MTP block's own */
+        { "nextn.eh_proj.weight", "eh_proj.weight" },
+        { "nextn.enorm.weight", "enorm.weight" },
+        { "nextn.hnorm.weight", "hnorm.weight" },
+        { "nextn.shared_head_norm.weight", "shared_head.norm.weight" } };
+    static const char* const kKept[] = { "ffn_gate_exps.weight", "ffn_up_exps.weight",
+                                         "ffn_down_exps.weight", "ssm_a", "attn_k_b.weight",
+                                         "attn_v_b.weight" };
+    static const struct { const char* gguf; const char* rel; } kModel[] = {
+        { "token_embd.weight", "model.language_model.embed_tokens.weight" },
+        { "output.weight", "lm_head.weight" },
+        { "output_norm.weight", "model.language_model.norm.weight" } };
+    auto rename = [&](size_t at, const std::string& to) -> int {
+        SrcTensor& t = tensors_[at];
+        if (index_.count(to)) {
+            RAD_ERR("glm5-next: %s would be read as %s, which the checkpoint already holds",
+                    t.name.c_str(), to.c_str());
+            return RAD_E_FORMAT;
+        }
+        index_.erase(t.name);
+        t.name = to;
+        index_.emplace(to, at);
+        return RAD_OK;
+    };
+    for (size_t at = 0; at < tensors_.size(); ++at) {
+        const std::string n = tensors_[at].name;
+        if (n.starts_with("model.language_model.") || n == "lm_head.weight" ||
+            glm5_derived_.count(n))
+            continue;   /* re-spelled or rebuilt by an earlier run */
+        bool done = false;
+        for (const auto& e : kModel)
+            if (n == e.gguf) {
+                RAD_TRY(rename(at, e.rel));
+                done = true;
+            }
+        long long l = -1;
+        int used = 0;
+        if (!done && std::sscanf(n.c_str(), "blk.%lld.%n", &l, &used) == 1 && used > 0 &&
+            l >= 0 && l < n_block) {
+            const std::string suffix = n.substr((size_t)used);
+            for (const char* k : kKept)
+                if (suffix == k) done = true;
+            for (const auto& e : kLayer)
+                if (!done && suffix == e.gguf) {
+                    RAD_TRY(rename(at, fmt("model.language_model.layers.%lld.%s", l, e.rel)));
+                    done = true;
+                }
+        }
+        if (!done) {
+            RAD_ERR("glm5-next: '%s' is no tensor of llama.cpp's glm5-next layout this reader "
+                    "knows (blocks 0..%lld), so it is refused rather than left unread",
+                    n.c_str(), (long long)(n_block - 1));
+            return RAD_E_FORMAT;
+        }
+    }
+
+    /* Decode a whole source tensor to f32: a block type row by row, a plain one a copy. */
+    auto whole = [&](const SrcTensor* t, std::vector<float>& dst) -> int {
+        const int64_t n = t->numel();
+        dst.resize((size_t)n);
+        return piece_f32(*t, 0, n, dst.data());
+    };
+    auto add = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float>&& v,
+                   std::vector<std::string> from) {
+        SrcTensor s;
+        s.name      = name;
+        s.rad_dtype = RAD_F32;
+        s.shape     = std::move(shape);
+        s.owned     = std::move(v);
+        s.data      = s.owned.data();
+        s.bytes     = (int64_t)(s.owned.size() * sizeof(float));
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+        glm5_derived_[name] = std::move(from);
+    };
+    for (long long l = 0; l < n_block; ++l) {
+        const std::string pre = fmt("model.language_model.layers.%lld.self_attn.", l);
+        /* A_log from llama.cpp's ssm_a = -exp(A_log) (glm.py), as qwen4exp_layouts recovers
+         * its own; within about one f32 ulp of the release's A_log. */
+        const std::string an = fmt("blk.%lld.ssm_a", l);
+        if (const SrcTensor* sa = find(an); sa && !index_.count(pre + "A_log")) {
+            std::vector<float> a;
+            RAD_TRY(whole(sa, a));
+            for (float& v : a) {
+                if (!(v < 0.0f)) {
+                    RAD_ERR("%s holds %g, but llama.cpp stores -exp(A_log) and every entry must be "
+                            "negative", an.c_str(), (double)v);
+                    return RAD_E_FORMAT;
+                }
+                v = std::log(-v);
+            }
+            add(pre + "A_log", sa->shape, std::move(a), { an });
+        }
+        /* kv_b_proj [heads * (nope + v), latent], head h's nope-key rows then its value rows,
+         * from k_b [heads, latent, nope] (each head's block transposed back) and v_b
+         * [heads, v, latent]. Decoded to f32 here; the recipe narrows it to the bf16 the
+         * plugin's mla_project reads, as the release's FP8 kv_b is decoded. */
+        const std::string kn = fmt("blk.%lld.attn_k_b.weight", l);
+        const std::string vn = fmt("blk.%lld.attn_v_b.weight", l);
+        const SrcTensor* k = find(kn);
+        const SrcTensor* v = find(vn);
+        if (!k || !v || index_.count(pre + "kv_b_proj.weight")) continue;
+        if (k->shape.size() != 3 || v->shape.size() != 3 || k->shape[0] != v->shape[0] ||
+            k->shape[1] != v->shape[2] || k->shape[0] < 1 || k->shape[0] > 4096 ||
+            k->shape[1] < 1 || k->shape[1] > 65536 || k->shape[2] < 1 || k->shape[2] > 65536 ||
+            v->shape[1] < 1 || v->shape[1] > 65536) {
+            RAD_ERR("glm5-next: %s and %s are not [heads, latent, nope] and [heads, v, latent]",
+                    kn.c_str(), vn.c_str());
+            return RAD_E_SHAPE;
+        }
+        const int64_t H = k->shape[0], L = k->shape[1], dn = k->shape[2], dv = v->shape[1];
+        std::vector<float> k3, v3, kv((size_t)(H * (dn + dv) * L));
+        RAD_TRY(whole(k, k3));
+        RAD_TRY(whole(v, v3));
+        for (int64_t h = 0; h < H; ++h) {
+            float* out = kv.data() + h * (dn + dv) * L;
+            for (int64_t d = 0; d < dn; ++d)
+                for (int64_t c = 0; c < L; ++c) out[d * L + c] = k3[(size_t)((h * L + c) * dn + d)];
+            std::memcpy(out + dn * L, v3.data() + h * dv * L, (size_t)(dv * L) * sizeof(float));
+        }
+        add(pre + "kv_b_proj.weight", { H * (dn + dv), L }, std::move(kv), { kn, vn });
     }
     return RAD_OK;
 }
