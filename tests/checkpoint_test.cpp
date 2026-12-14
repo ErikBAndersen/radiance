@@ -7095,6 +7095,144 @@ TEST(a_qwen4exp_gguf_leaves_its_mtp_block_out_of_the_trunk) {
 
 namespace {
 
+/* A qwen4exp split at test size as unsloth writes one (llama.cpp's gguf-split
+ * --no-tensor-first-split): p1.gguf the metadata alone (one delta-net layer, Hk = 2, Hv = 6, 32-wide
+ * heads), p2.gguf part of layer 0, p3.gguf the rest of it and token_embd. GGUF head p's ssm_a is
+ * -1 - p. Returns the folder. */
+const int64_t kSplitHk = 2, kSplitHv = 6, kSplitH = 64;
+
+std::vector<GKv> with_ratios(std::vector<GKv> kvs, std::vector<int64_t> r) {
+    for (GKv& kv : kvs)
+        if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = r;
+    return kvs;
+}
+
+GTensor split_f32(const std::string& name, std::vector<uint64_t> ne, std::vector<float> v) {
+    size_t n = 1;
+    for (uint64_t d : ne) n *= (size_t)d;
+    v.resize(n, 0.25f);
+    GTensor t{ name, 0, ne, std::vector<uint8_t>(n * 4) };
+    std::memcpy(t.bytes.data(), v.data(), n * 4);
+    return t;
+}
+
+GTensor split_token_embd() { return split_f32("token_embd.weight", { (uint64_t)kSplitH, 4 }, { 1, 2, 3 }); }
+
+std::string write_metadata_first_split() {
+    const int64_t hk = kSplitHk, hv = kSplitHv, H = kSplitH;
+    const std::string dir = fresh_dir();
+    std::vector<float> a((size_t)hv);
+    for (int64_t p = 0; p < hv; ++p) a[(size_t)p] = -1.0f - (float)p;
+    const std::vector<GTensor> first = {
+        split_f32("blk.0.ssm_a", { (uint64_t)hv }, a),
+        split_f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, {}),
+        split_f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, {}),
+        split_f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, {}),
+    };
+    const std::vector<GTensor> second = {
+        split_f32("blk.0.attn_qkv.weight", { (uint64_t)H, (uint64_t)(2 * hk * 32 + hv * 32) }, {}),
+        split_f32("blk.0.attn_gate.weight", { (uint64_t)H, (uint64_t)(hv * 32) }, {}),
+        split_f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)(2 * hk * 32 + hv * 32) }, {}),
+        split_f32("blk.0.ssm_out.weight", { (uint64_t)(hv * 32), (uint64_t)H }, {}),
+        split_token_embd(),
+    };
+    auto split = [&](int64_t no) {
+        return std::vector<GKv>{ { "split.no", 4, (double)no, {} }, { "split.count", 4, 3, {} },
+                                 { "split.tensors.count", 4, 9, {} } };
+    };
+    write_gguf(dir + "/p1.gguf", with_ratios(qwen4exp_kvs(1, split(0)), { 4 }), {});
+    write_gguf(dir + "/p2.gguf", split(1), first);
+    write_gguf(dir + "/p3.gguf", split(2), second);
+    return dir;
+}
+
+void open_split(Checkpoint& ck, const std::string& dir) {
+    REQUIRE_EQ(ck.open(dir + "/p1.gguf"), RAD_OK);
+    CHECK(ck.find("blk.0.ssm_a_log") == nullptr);
+    REQUIRE_EQ(ck.add_file(dir + "/p2.gguf"), RAD_OK);
+    CHECK(ck.find("blk.0.ssm_a_log") == nullptr);       /* layer 0 is not whole yet */
+    REQUIRE_EQ(ck.add_file(dir + "/p3.gguf"), RAD_OK);
+}
+
+}  /* namespace */
+
+/* A split whose first file holds the metadata alone has its delta net in the other files: the reader
+ * regroups the value heads and derives A_log once the file completing them is added, not over the
+ * first file's nothing (which would leave every layer in llama.cpp's tiled order, unsaid). */
+TEST(a_qwen4exp_split_with_its_layers_in_later_files_is_laid_out_once_whole) {
+    const int64_t hk = kSplitHk, hv = kSplitHv, R = hv / hk;
+    const std::string dir = write_metadata_first_split();
+    Checkpoint ck;
+    open_split(ck, dir);
+    /* Grouped head h is GGUF head (h % R) * Hk + h / R; A_log = log(-ssm_a), once. */
+    const SrcTensor* sa = ck.find("blk.0.ssm_a");
+    const SrcTensor* al = ck.find("blk.0.ssm_a_log");
+    REQUIRE(sa != nullptr);
+    REQUIRE(al != nullptr);
+    int bad = 0;
+    for (int64_t h = 0; h < hv; ++h) {
+        const float want = -1.0f - (float)((h % R) * hk + h / R);
+        bad += ((const float*)sa->data)[h] != want;
+        bad += ((const float*)al->data)[h] != std::log(-want);
+    }
+    CHECK_EQ(bad, 0);
+    CHECK(ck.meta().get("mtp_num_hidden_layers") == nullptr);
+}
+
+/* llama.cpp's MTP-only file (`-md` for --spec-type draft-mtp) added after the model's: its block joins
+ * the namespace, its copies of trunk tensors are checked equal and read from the trunk, and
+ * nextn_predict_layers becomes mtp_num_hidden_layers; its general.* keys are named, not read. A copy
+ * that differs, a key that differs, a trunk layer's tensor and an MTP block counted twice are
+ * refused. */
+TEST(a_qwen4exp_gguf_takes_llama_cpp_mtp_only_file_beside_it) {
+    const int64_t H = kSplitH;
+    const std::string dir = write_metadata_first_split();
+    /* The MTP file: block_count 2, nextn_predict_layers 1, blk.1 and a copy of token_embd. */
+    auto mtp_kvs = [&](std::vector<GKv> more) {
+        more.push_back({ "qwen4exp.nextn_predict_layers", 4, 1, {} });
+        more.push_back({ "general.name", 8, 0, { "Ckpt" } });
+        return with_ratios(qwen4exp_kvs(2, std::move(more)), { 4, 4 });
+    };
+    const GTensor eh = split_f32("blk.1.nextn.eh_proj.weight", { (uint64_t)(2 * H), (uint64_t)H }, {});
+    const GTensor te = split_token_embd();
+    GTensor te_other = te;
+    te_other.bytes[5] ^= 1;
+    write_gguf(dir + "/mtp.gguf", mtp_kvs({ { "tokenizer.chat_template", 8, 0, { "x" } } }),
+               { te, eh });
+    write_gguf(dir + "/mtp-copy.gguf", mtp_kvs({}), { te_other, eh });
+    std::vector<GKv> other = mtp_kvs({});
+    for (GKv& kv : other)
+        if (kv.key == "qwen4exp.ssm.state_size") kv.num = 64;
+    write_gguf(dir + "/mtp-key.gguf", other, { eh });
+    write_gguf(dir + "/mtp-trunk.gguf", mtp_kvs({}),
+               { eh, split_f32("blk.0.nextn.enorm.weight", { (uint64_t)H }, {}) });
+    {
+        Checkpoint ck;
+        open_split(ck, dir);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + "/mtp.gguf"); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(has(log, "general.name"));
+        CHECK(has(log, "token_embd.weight equal the trunk's"));
+        const char* n = ck.meta().get("mtp_num_hidden_layers");
+        CHECK_EQ(std::string(n ? n : ""), std::string("1"));
+        CHECK_EQ(ck.meta().m.n_layers, (int64_t)1);
+        CHECK(ck.find("blk.1.nextn.eh_proj.weight") != nullptr);
+        /* An MTP block counted twice. */
+        CHECK_EQ(ck.add_file(dir + "/mtp.gguf"), (int)RAD_E_INVAL);
+    }
+    for (const char* f : { "/mtp-copy.gguf", "/mtp-key.gguf", "/mtp-trunk.gguf" }) {
+        Checkpoint ck;
+        open_split(ck, dir);
+        if (ck.add_file(dir + f) != RAD_E_FORMAT) {
+            fprintf(stderr, "    %s was not refused\n", f);
+            CHECK(false);
+        }
+    }
+}
+
+namespace {
+
 /* A qwen35 GGUF's header as llama.cpp's converter writes Qwen3.5 (prism-ml's Ternary Bonsai 2 and
  * 2.5 among them): `blocks` blocks, Hk key heads and Hv value heads 32 wide, n_embd 64, and `more`
  * after. */
