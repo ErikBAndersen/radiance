@@ -3258,6 +3258,117 @@ TEST(a_qwen4exp_gguf_reads_a_k_quant_ssm_out_in_llama_cpp_head_order) {
     }
 }
 
+/* Unsloth's Qwen3.8-Flash-Next UD-Q4_K_XL as the reader gives it (four split files and the MTP file
+ * added): 48 layers of 2560 (12 full-attention, 36 delta nets of 16 key and 48 value heads of 128),
+ * 512 experts of 640 at top 10, a 640 shared expert, four connections of rank 320, the QSA indexer,
+ * PLE at layer 1 with an iq4_nl table of 320,001,536 rows of 160, and the MTP block blk.48. llama.cpp's
+ * separate spellings (attn_qkv and attn_gate, ssm_alpha and ssm_beta, hc_*_down and hc_*_inject). The
+ * down experts are q5_1 but in layers 2, 4, 30, 46 and 47 (q8_0), gates and ups q4_K but layer 2's
+ * (q5_K); the MTP block's experts q8_0. Every routed GEMM reads its type as stored (moe_gemm_ggml),
+ * the q5_1 downs at K = 640; decode, prefill and mixed steps lint clean at max_spec 0 (no head) and 2
+ * (the head declared, its experts q8_0). */
+TEST(a_qwen4exp_gguf_at_the_flash_next_geometry_lints_clean) {
+    static const char* keys[] = {
+        "gguf_source", "hc_count", "hc_lowrank", "full_attention_interval",
+        "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "output_gate_type", "num_experts", "num_experts_per_tok",
+        "shared_expert_intermediate_size", "ple_layer_ids", "ple_embed_dim",
+        "ngram_size", "heads_per_ngram", "eos_token_id", "split_ngram_parts",
+        "ple_conv_kernel_size", "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by", "indexer_budget",
+        "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+        "rope_parameters.mrope_interleaved", "rope_parameters.mrope_section",
+        "mtp_num_hidden_layers",
+    };
+    static const char* vals[] = {
+        "1", "4", "320", "4",
+        "0.25", "16", "48",
+        "128", "128", "4",
+        "sigmoid", "512", "10",
+        "640", "2", "2560",
+        "3", "8", "248044", "1",
+        "4", "20000003",
+        "128", "2048",
+        "4", "4", "128",
+        "true", "11 11 10",
+        "1",
+    };
+    RadModelMeta meta{};
+    meta.arch_id     = "qwen4exp";
+    meta.name        = "test-qwen3.8-flash-next-gguf";
+    meta.quant       = "gguf_ftype_15";
+    meta.n_layers    = 48;
+    meta.n_embd      = 2560;
+    meta.n_head      = 24;
+    meta.n_head_kv   = 2;
+    meta.head_dim    = 256;
+    meta.n_ff        = 640;
+    meta.n_vocab     = 248320;
+    meta.n_ctx_train = 262144;
+    meta.rms_eps     = 1e-6f;
+    meta.rope_theta  = 1e7f;
+    meta.rope_scale  = 1.0f;
+    meta.n_kv        = (int)(sizeof(keys) / sizeof(keys[0]));
+    meta.kv_key      = keys;
+    meta.kv_val      = vals;
+
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    const RadEncoding q51 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q5_1);
+    const RadEncoding q4k = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q4_K);
+    const RadEncoding q5k = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q5_K);
+    const RadEncoding nl = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_IQ4_NL);
+    for (const int spec : { 0, 2 }) {
+        RadBuilder b;
+        /* First key a name contains wins: the MTP block's and the odd layers' before the rest. */
+        b.encs = {
+            { "blk.48.ffn_gate_up_exps", q8 }, { "blk.48.ffn_gate_exps", q8 }, { "blk.48.ffn_up_exps", q8 },
+            { "blk.48.ffn_down_exps", q8 },
+            { "blk.2.ffn_gate_up_exps", q5k }, { "blk.2.ffn_gate_exps", q5k }, { "blk.2.ffn_up_exps", q5k },
+            { "blk.2.ffn_down_exps", q8 },     { "blk.4.ffn_down_exps", q8 },  { "blk.30.ffn_down_exps", q8 },
+            { "blk.46.ffn_down_exps", q8 },    { "blk.47.ffn_down_exps", q8 },
+            { "ffn_gate_up_exps", q4k },       { "ffn_gate_exps", q4k },       { "ffn_up_exps", q4k },
+            { "ffn_down_exps", q51 },
+            { "ssm_inz", q8 },                 { "ssm_out", q8 },              { "attn_qg", q8 },
+            { "attn_k.", q8 },                 { "attn_v.", q8 },              { "attn_output", q8 },
+            { "ffn_gate_up_shexp", q8 },       { "ffn_down_shexp", q8 },
+            { "ple_key", q8 },                 { "ple_value", q8 },            { "ple_ngram", nl },
+            { "token_embd", q8 },              { "output.weight", q8 },
+        };
+        RadBuildCtx build = spec_ctx(0, 1, spec);
+        build.max_ctx = 65536;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &build), RAD_OK);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].have_mtp, spec > 0);
+
+        const RecWeight* ple = find_w(b, "blk.1.ple_ngram.weight");
+        REQUIRE(ple != nullptr);
+        CHECK_EQ(ple->d.shape[0], (int64_t)320001536);
+        CHECK_EQ(ple->d.shape[1], (int64_t)160);
+
+        std::map<std::string, int> moe;
+        for (const RecOp& o : b.ops)
+            if (o.op == "moe_gemm_ggml")
+                moe[pstr(&o, "type") + " N=" + std::to_string(pint(&o, "N")) + " K=" + std::to_string(pint(&o, "K"))] += 1;
+        const size_t kinds = moe.size();
+        if (kinds != (size_t)(spec ? 5 : 4))
+            for (const auto& [k, n] : moe) fprintf(stderr, "    moe_gemm_ggml %s: %d\n", k.c_str(), n);
+        CHECK_EQ(kinds, (size_t)(spec ? 5 : 4));
+        CHECK_EQ(moe["q5_1 N=2560 K=640"], 43);              /* the q5_1 downs */
+        CHECK_EQ(moe["q8_0 N=2560 K=640"], 5 + (spec ? 1 : 0));   /* the q8_0 downs (and the head's) */
+        CHECK_EQ(moe["q4_K N=1280 K=2560"], 47);             /* the fused gate_up */
+        CHECK_EQ(moe["q5_K N=1280 K=2560"], 1);              /* layer 2's */
+        CHECK_EQ(moe["q8_0 N=1280 K=2560"], spec ? 1 : 0);   /* the head's */
+
+        const auto dec = kit(b, { 1, 1, 1, 1 }, {});
+        const auto pre = kit(b, {}, { 32, 32 });
+        const auto mix = kit(b, { 1, 1 }, { 6 }, 12);
+        for (const Kit* k : { dec.get(), pre.get(), mix.get() }) {
+            const auto v = run_passes(b, qwen4exp_fp8::step, { k });
+            CHECK_PASSES(b, v);
+        }
+    }
+}
+
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
     std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
