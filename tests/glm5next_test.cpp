@@ -2621,3 +2621,100 @@ TEST(glm5next_probe_guards_enc_merge_overflow) {
         CHECK_EQ(q.enc_merge, 0);
     }
 }
+
+/* ==================================================================== a llama.cpp GGUF */
+
+/* A llama.cpp GGUF's container (Unsloth's UD-Q4_K_XL as rad-convert imports it with
+ * glm53-gguf-native.recipe): every trunk linear, the embedding and the head Q8_0, the routed
+ * experts' gate|up Q4_K and down Q5_K (Q6_K in layer 11), the norms, router and indexer head f32,
+ * kv_b and the convolution taps bf16. Longest key first: the fake answers the first key a name
+ * contains. */
+static std::vector<std::pair<std::string, RadEncoding>> glm_gguf_encs() {
+    namespace gg = lq::ggml;
+    const RadEncoding q8 = gg::encoding_of(gg::GGML_TYPE_Q8_0);
+    const RadEncoding q4k = gg::encoding_of(gg::GGML_TYPE_Q4_K);
+    const RadEncoding q5k = gg::encoding_of(gg::GGML_TYPE_Q5_K);
+    const RadEncoding q6k = gg::encoding_of(gg::GGML_TYPE_Q6_K);
+    return { { "blk.11.ffn_down_exps", q6k },  { "ffn_gate_up_exps", q4k },
+             { "ffn_down_exps", q5k },         { "ffn_gate_up_shexp", q8 },
+             { "ffn_down_shexp", q8 },         { "ffn_gate_up.weight", q8 },
+             { "ffn_down.weight", q8 },        { "attn_q_a.weight", q8 },
+             { "attn_kv_a.weight", q8 },       { "attn_q_b.weight", q8 },
+             { "attn_qkv.weight", q8 },        { "attn_output.weight", q8 },
+             { "attn_beta.weight", q8 },       { "attn_forget_a.weight", q8 },
+             { "attn_forget_b.weight", q8 },   { "attn_gate_a.weight", q8 },
+             { "attn_gate_b.weight", q8 },     { "index_key_gate.weight", q8 },
+             { "index_query.weight", q8 },     { "token_embd.weight", q8 },
+             { "output.weight", q8 } };
+}
+
+/* The GGUF container declares its blocks as stored: gemm_nt_ggml for every trunk linear (KDA's
+ * three low-rank projections apart, not the bf16-only fused one), moe_gemm_ggml at each layer's
+ * own types with whole experts on one rank, embed_lookup_ggml and logits_gemm_ggml; at one rank
+ * and at two, a mixed step (two decode rows beside a 200-row chunk), a 255-row prefill and six
+ * single-row decodes issue every op with every operand written before it is read, and with as
+ * many operands as the loaded schemas declare. A draft head is refused by name: the MTP block
+ * reads a bf16 embedding. */
+TEST(glm53_gguf_serves_llama_cpp_blocks_with_clean_steps) {
+    MetaKV mk(glm_meta());
+    mk.set("gguf_source", "1");
+    const RadModelMeta& meta = *mk.meta();
+    {
+        GlmRig rig = GlmRig::v2(0, 1, 3);
+        rig.b.encs = glm_gguf_encs();
+        CHECK_EQ(glm5next::declare(&rig.b, &meta, &rig.ctx), (int)RAD_E_UNSUPPORTED);
+    }
+    const LoadedSchemas& lib = glm_loaded_schemas();
+    std::set<std::string> wrong;
+    for (const int world : { 1, 2 }) {
+        GlmRig rig = GlmRig::v2(0, world, 0, 512, 8);
+        RadBuilder& b = rig.b;
+        b.encs = glm_gguf_encs();
+        REQUIRE_EQ(glm5next::declare(&b, &meta, &rig.ctx), RAD_OK);
+        CHECK(glm_maps_are_unique(b));
+        CHECK_EQ(count_op(b, "embed_lookup_ggml"), 1);
+        CHECK_EQ(count_op(b, "logits_gemm_ggml"), 1);
+        CHECK_EQ(count_op(b, "embed_lookup"), 0);
+        CHECK_EQ(count_op(b, "logits_gemm"), 0);
+        CHECK_EQ(count_op(b, "gemm_nt_multi"), 0);
+        CHECK_EQ(count_op(b, "moe_gemm_q"), 0);
+        /* 42 routed layers: gate|up and down each. */
+        CHECK_EQ(count_op(b, "moe_gemm_ggml"), 42 * 2);
+        int q8 = 0, q6k = 0;
+        for (const auto& o : b.ops)
+            if (o.op == "gemm_nt_ggml") {
+                CHECK_EQ(pstr(&o, "type"), std::string("q8_0"));
+                ++q8;
+            } else if (o.op == "moe_gemm_ggml" && pstr(&o, "type") == "q6_K") {
+                ++q6k;
+            }
+        /* KDA x 34: qkv, output, beta, forget a/b, gate a/b; MLA x 11: q_a, kv_a, q_b, output,
+         * the indexer's query and key|gate; dense x 3: gate|up and down; shared x 42: the same. */
+        CHECK_EQ(q8, 34 * 7 + 11 * 6 + 3 * 2 + 42 * 2);
+        CHECK_EQ(q6k, 1);
+        std::vector<std::unique_ptr<Kit>> kits;
+        kits.push_back(kit(b, { 1, 1 }, { 200 }, 300));
+        kits.push_back(kit(b, {}, { 255 }));
+        kits.push_back(kit(b, std::vector<int>(6, 1), {}));
+        std::vector<const Kit*> passes;
+        for (const auto& k : kits) passes.push_back(k.get());
+        auto v = run_passes(b, glm5next::step, passes, 0, world);
+        CHECK_PASSES(b, v);
+        if (lib.ops.empty()) continue;
+        for (size_t p = 0; p < v.size(); ++p)
+            for (const RecIssue& issue : v[p]->issues) {
+                const RecOp* op = b.op_of(issue.op);
+                REQUIRE(op);
+                auto it = lib.ops.find(op->op);
+                if (it == lib.ops.end()) continue;
+                const int n = (int)issue.opd.size();
+                if ((n < it->second.n_required || n > it->second.n_operands) &&
+                    wrong.insert(op->op).second)
+                    fprintf(stderr, "    world %d pass %zu: '%s' issued with %d operands; the "
+                                    "schema declares %d (%d required)\n",
+                            world, p, op->op.c_str(), n, it->second.n_operands,
+                            it->second.n_required);
+            }
+    }
+    CHECK(wrong.empty());
+}
