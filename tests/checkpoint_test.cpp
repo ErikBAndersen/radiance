@@ -4936,7 +4936,8 @@ TEST(raon_mhc_fuses_the_release_selectors_into_the_plugin_triple) {
 TEST(ggml_pack_inverts_unpack_for_every_block) {
     const uint32_t types[] = { 8 /* q8_0 */, 13 /* q5_K */, 14 /* q6_K */, 20 /* iq4_nl */,
                                16 /* iq2_xxs */, 19 /* iq1_s */, 18 /* iq3_xxs */, 2 /* q4_0 */,
-                               12 /* q4_K */, 23 /* iq4_xs */, 42 /* q2_0 */, 41 /* q1_0 */ };
+                               12 /* q4_K */, 23 /* iq4_xs */, 42 /* q2_0 */, 41 /* q1_0 */,
+                               7 /* q5_1 */ };
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (uint32_t ty : types) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty);
@@ -5025,6 +5026,7 @@ TEST(ggml_native_dequant_equals_the_plane_decode) {
         { 23, { offsetof(lq::ggml::block_iq4_xs, d) } },
         { 42, { offsetof(lq::ggml::block_q2_0, d) } },
         { 41, { offsetof(lq::ggml::block_q1_0, d) } },
+        { 7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
     };
     uint64_t seed = 0xD1B54A32D192ED03ull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
