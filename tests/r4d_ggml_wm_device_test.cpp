@@ -2,15 +2,15 @@
 // them with its WMMA kernel (gg_wm_kernel), over each block type that kernel reads, on the actual card.
 //
 // Random llama.cpp blocks of each type (their f16 scales held to positive normals) at K = 512: two slabs a
-// block for the 256-value types, four 32-value blocks a slab for the others. The dense GEMM runs at M = 64
-// (past its 48-row decode band), the grouped one at 160 tokens at top 2, 320 sorted rows (past its 288), one
-// slot dropped. Every output is held to a double reference over libquant's dequantiser (llama.cpp's
-// formulas): a misread block layout moves a row by a sizable share of its l1 norm, while the bound allows the
-// WMMA's f32 sums over offset codes. The grouped rows are also compared with the dense GEMM's row for their
-// token and expert, and the count that agree bit for bit is reported. q2_0 and q1_0 (Prism's Bonsai files)
-// have no WMMA form: past the bands the tiled kernel reads them, held to the same reference. A second test
-// runs the same blocks inside the decode bands (M = 4, 16 sorted rows), where the types are read by their
-// block decoders.
+// block for the 256-value types, four 32-value blocks a slab for the others (two of q2_0's 64, one of q1_0's
+// 128). The dense GEMM runs at M = 64 (past its 48-row decode band), the grouped one at 160 tokens at top 2,
+// 320 sorted rows (past its 288), one slot dropped. Every output is held to a double reference over
+// libquant's dequantiser (llama.cpp's formulas): a misread block layout moves a row by a sizable share of its
+// l1 norm, while the bound allows the WMMA's f32 sums over offset codes. The grouped rows are also compared
+// with the dense GEMM's row for their token and expert, and the count that agree bit for bit is reported.
+// q2_0 and q1_0 (Prism's Bonsai files) also run at K = 640, not a multiple of the kernel's 256, where the
+// tiled kernel reads them past the bands. A second test runs the same blocks inside the decode bands (M = 4,
+// 16 sorted rows), where the types are read by their block decoders.
 // Ordinary host CTest skips this; the explicit card entry is the hardware gate. No model weights required.
 #include "rad_test.h"
 #include "rad_abi.h"
@@ -129,8 +129,8 @@ std::vector<uint16_t> gemm(const RadKernelInfo* kg, const Ty& ty, const Wt& W, c
     return y;
 }
 
-void dense(const RadKernelInfo* kg, const Ty& ty, RadStream s, int M = 64) {
-    const int N = 296, K = 512;   /* N: a whole 256-row block and a partial one */
+void dense(const RadKernelInfo* kg, const Ty& ty, RadStream s, int M = 64, int K = 512) {
+    const int N = 296;   /* a whole 256-row block and a partial one */
     const Wt W(ty, N, K, 0x51u + ty.type);
     const auto x = acts(M, K, 0x61u + ty.type);
     const auto y = gemm(kg, ty, W, x, M, s);
@@ -141,8 +141,8 @@ void dense(const RadKernelInfo* kg, const Ty& ty, RadStream s, int M = 64) {
 
 /* moe_gemm_ggml over ne experts, tok tokens at top 2 (token order), slot `dropped` cut: every routed row
  * held to the reference for its token and expert, the dropped row zeros. */
-void grouped(const RadKernelInfo* km, const RadKernelInfo* kg, const Ty& ty, RadStream s, int tok = 160) {
-    const int ne = 8, N = 296, K = 512, top_k = 2, T = tok * top_k, dropped = 3;
+void grouped(const RadKernelInfo* km, const RadKernelInfo* kg, const Ty& ty, RadStream s, int tok = 160, int K = 512) {
+    const int ne = 8, N = 296, top_k = 2, T = tok * top_k, dropped = 3;
     const auto x = acts(tok, K, 0x71u + ty.type);
     std::mt19937 g(9 + ty.type);
     std::vector<std::vector<int>> by(ne);
@@ -233,8 +233,8 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         { "q4_0", 2,  { 0 } },
         { "q4_K", 12, { 0, 2 } },   /* a Q4_K_M file's experts */
         { "iq4_xs", 23, { 0 } },    /* QUASAR's and Unsloth's Q4_K_M: most gates and ups */
-        { "q2_0", 42, { 0 } },      /* Ternary Bonsai: the tiled kernel, no WMMA form */
-        { "q1_0", 41, { 0 } },      /* Bonsai: likewise */
+        { "q2_0", 42, { 0 } },      /* Ternary Bonsai (every code, the unused +2 too) */
+        { "q1_0", 41, { 0 } },      /* Bonsai */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
@@ -242,6 +242,10 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         auto* km = lib.row_or_throw(k256 ? "moe_gemm_ggml_qk256_tiled" : "moe_gemm_ggml_qk32_tiled");
         dense(kg, ty, s);
         grouped(km, kg, ty, s);
+        if (ty.type == 42 || ty.type == 41) {   /* whole blocks of both, not a multiple of 256: the tiled kernel */
+            dense(kg, ty, s, 64, 640);
+            grouped(km, kg, ty, s, 160, 640);
+        }
     }
 }
 
