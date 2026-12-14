@@ -3633,6 +3633,190 @@ TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
     CHECK_EQ(ck.meta().get("router_scaling_factor") != nullptr, true);
 }
 
+namespace {
+
+/* prism-ml's Bonsai-1.7B header (arch qwen3, file type 40: Q1_0) at `blocks` layers, with a
+ * five-token vocabulary, the sampling and size keys nothing on this path reads, and `more`. */
+std::vector<GKv> bonsai17_kvs(int64_t blocks, std::vector<GKv> more = {}) {
+    std::vector<GKv> kvs = {
+        { "general.architecture", 8, 0, { "qwen3" } },
+        { "general.type", 8, 0, { "model" } },
+        { "general.sampling.top_k", 5, 20, {} },
+        { "general.sampling.temp", 6, 0.5, {} },
+        { "general.name", 8, 0, { "Bonsai-1.7B" } },
+        { "general.size_label", 8, 0, { "1.7B" } },
+        { "qwen3.block_count", 4, (double)blocks, {} },
+        { "qwen3.context_length", 4, 32768, {} },
+        { "qwen3.embedding_length", 4, 2048, {} },
+        { "qwen3.feed_forward_length", 4, 6144, {} },
+        { "qwen3.attention.head_count", 4, 16, {} },
+        { "qwen3.attention.head_count_kv", 4, 8, {} },
+        { "qwen3.rope.scaling.type", 8, 0, { "yarn" } },
+        { "qwen3.rope.scaling.factor", 6, 4.0, {} },
+        { "qwen3.rope.scaling.original_context_length", 4, 8192, {} },
+        { "qwen3.rope.freq_base", 6, 1000000.0, {} },
+        { "qwen3.attention.layer_norm_rms_epsilon", 6, 1e-6, {} },
+        { "qwen3.attention.key_length", 4, 128, {} },
+        { "qwen3.attention.value_length", 4, 128, {} },
+        { "tokenizer.ggml.model", 8, 0, { "gpt2" } },
+        { "tokenizer.ggml.pre", 8, 0, { "qwen2" } },
+        { "tokenizer.ggml.tokens", 9, 0, { "a", "b", "c", "<|im_end|>", "<|endoftext|>" } },
+        { "tokenizer.ggml.eos_token_id", 4, 3, {} },
+        { "general.quantization_version", 4, 2, {} },
+        { "general.file_type", 4, 40, {} },
+    };
+    for (GKv& k : more) {
+        bool had = false;
+        for (GKv& e : kvs)
+            if (e.key == k.key) { e = k; had = true; }
+        if (!had) kvs.push_back(std::move(k));
+    }
+    return kvs;
+}
+
+GTensor f32_zeros(const char* name, std::vector<uint64_t> ne) {
+    size_t n = 1;
+    for (uint64_t d : ne) n *= (size_t)d;
+    return GTensor{ name, 0, std::move(ne), std::vector<uint8_t>(n * sizeof(float), 0) };
+}
+
+}  /* namespace */
+
+/* A qwen3 GGUF in Bonsai-1.7B's layout (layer 0 of its 28, the token table cut to five rows): the
+ * selection key and the marker arch/qwen3 reads, the 1.7B's geometry and its static YaRN (factor
+ * 4 over 8192) in the config spelling, and the head tied to the token table where the file has no
+ * output.weight. The keys no code on the path reads are named in one info line. The plugin's
+ * fused q|k|v is the three Q1_0 tensors' rows in order and its tied head the token table, each
+ * packing back to the file's blocks bit for bit. */
+TEST(a_qwen3_gguf_is_read_in_the_bonsai_1_7b_layout_with_a_tied_head) {
+    const std::string dir = fresh_dir();
+    const GTensor q = bonsai_blocks("blk.0.attn_q.weight", 41, 2048, 2048, 1);
+    const GTensor k = bonsai_blocks("blk.0.attn_k.weight", 41, 1024, 2048, 2);
+    const GTensor v = bonsai_blocks("blk.0.attn_v.weight", 41, 1024, 2048, 3);
+    const GTensor tok = bonsai_blocks("token_embd.weight", 41, 5, 2048, 4);
+    const std::vector<GTensor> ts = { tok, f32_zeros("blk.0.attn_norm.weight", { 2048 }), q, k, v,
+                                      f32_zeros("blk.0.attn_q_norm.weight", { 128 }),
+                                      f32_zeros("blk.0.attn_k_norm.weight", { 128 }),
+                                      f32_zeros("output_norm.weight", { 2048 }) };
+    REQUIRE(write_gguf(dir + "/b.gguf", bonsai17_kvs(28), ts));
+    Checkpoint ck;
+    int rc = RAD_E_INVAL;
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    const std::string log = stderr_of([&] { rc = ck.open(dir + "/b.gguf"); });
+    log_set_level(was);
+    REQUIRE_EQ(rc, (int)RAD_OK);
+    const MetaOwn& m = ck.meta();
+    CHECK_EQ(m.arch, std::string("qwen3"));
+    CHECK_EQ(m.quant, std::string("gguf_ftype_40"));
+    CHECK_EQ(m.m.n_layers, (int64_t)28);
+    CHECK_EQ(m.m.n_embd, (int64_t)2048);
+    CHECK_EQ(m.m.n_head, (int64_t)16);
+    CHECK_EQ(m.m.n_head_kv, (int64_t)8);
+    CHECK_EQ(m.m.head_dim, (int64_t)128);
+    CHECK_EQ(m.m.n_ff, (int64_t)6144);
+    CHECK_EQ(m.m.n_vocab, (int64_t)5);
+    CHECK_EQ(m.m.n_ctx_train, (int64_t)32768);
+    CHECK(std::fabs(m.m.rms_eps - 1e-6f) < 1e-12f);
+    CHECK_EQ(m.m.rope_theta, 1e6f);
+    auto kv = [&](const char* key) {
+        const char* s = m.get(key);
+        return std::string(s ? s : "(none)");
+    };
+    CHECK_EQ(kv("gguf_source"), std::string("1"));
+    CHECK_EQ(kv("tie_word_embeddings"), std::string("1"));
+    CHECK_EQ(kv("gguf_fused_qkv"), std::string("0"));
+    CHECK_EQ(kv("rope_scaling.type"), std::string("yarn"));
+    CHECK_EQ(std::strtod(kv("rope_scaling.factor").c_str(), nullptr), 4.0);
+    CHECK_EQ(kv("rope_scaling.original_max_position_embeddings"), std::string("8192"));
+    CHECK_EQ(kv("rope_scaling.beta_fast"), std::string("(none)"));
+    CHECK(has(log, "qwen3: 5 GGUF key(s) not read on this path: general.type, "
+                   "general.sampling.top_k, general.sampling.temp, general.size_label, "
+                   "general.quantization_version"));
+    CHECK(!has(log, "qwen3.block_count"));
+    CHECK(!has(log, "tokenizer.ggml"));
+
+    Program prog;
+    prog.name_map.push_back(map("blk.0.attn_qkv.weight", RAD_MAP_CONCAT,
+                                { "blk.0.attn_q.weight", "blk.0.attn_k.weight",
+                                  "blk.0.attn_v.weight" }));
+    prog.name_map.push_back(map("output.weight", RAD_MAP_COPY, { "token_embd.weight" }));
+    std::string why;
+    struct Join { const char* name; std::vector<const GTensor*> parts; };
+    for (const Join& j : { Join{ "blk.0.attn_qkv.weight", { &q, &k, &v } },
+                           Join{ "output.weight", { &tok } } }) {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, j.name, false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        CHECK_EQ(w.cols, (int64_t)2048);
+        REQUIRE(rad_enc_valid(&w.enc));
+        REQUIRE_EQ(w.enc.n_planes, 3);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_U1);
+        CHECK_EQ(w.enc.plane[2].block[1], (int64_t)128);
+        std::vector<uint8_t> want;
+        for (const GTensor* t : j.parts) want.insert(want.end(), t->bytes.begin(), t->bytes.end());
+        CHECK_EQ(w.rows * 16 * 18, (int64_t)want.size());
+        std::vector<std::vector<uint8_t>> planes;
+        std::vector<float> f;
+        read_planes(w, &planes, &f);
+        const lq::ggml::PackFn pack = lq::ggml::pack_of(41);
+        REQUIRE(pack != nullptr);
+        std::vector<uint8_t> back(want.size(), 0xA5);
+        for (int64_t r = 0; r < w.rows; ++r) {
+            const uint8_t* row[3] = { planes[0].data() + r * 256, nullptr,
+                                      planes[2].data() + r * 16 * 2 };
+            pack(row, 16, back.data() + r * 16 * 18);
+        }
+        CHECK(back == want);
+    }
+
+    /* With output.weight the head is its own. */
+    std::vector<GTensor> untied = ts;
+    untied.push_back(bonsai_blocks("output.weight", 41, 5, 2048, 5));
+    REQUIRE(write_gguf(dir + "/u.gguf", bonsai17_kvs(28), untied));
+    Checkpoint cu;
+    rc = RAD_E_INVAL;
+    stderr_of([&] { rc = cu.open(dir + "/u.gguf"); });
+    REQUIRE_EQ(rc, (int)RAD_OK);
+    CHECK_EQ(std::string(cu.meta().get("tie_word_embeddings")), std::string("0"));
+}
+
+/* What llama.cpp's qwen3 graph would not run as the file states it is refused: keys and values of
+ * two widths, a rotary narrower than the head, an attention bias (which the plugin does not add)
+ * and q|k|v fused in some layers only. */
+TEST(a_qwen3_gguf_llama_cpps_graph_would_not_run_as_stated_is_refused) {
+    const std::string dir = fresh_dir();
+    auto open = [&](std::vector<GKv> more, std::vector<GTensor> ts) {
+        write_gguf(dir + "/r.gguf", bonsai17_kvs(2, std::move(more)), ts);
+        Checkpoint ck;
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = ck.open(dir + "/r.gguf"); });
+        return std::make_pair(rc, err);
+    };
+    auto r = open({}, {});
+    CHECK_EQ(r.first, (int)RAD_OK);
+    r = open({ { "qwen3.attention.value_length", 4, 64, {} } }, {});
+    CHECK_EQ(r.first, (int)RAD_E_FORMAT);
+    CHECK(has(r.second, "value_length 64"));
+    r = open({ { "qwen3.rope.dimension_count", 4, 64, {} } }, {});
+    CHECK_EQ(r.first, (int)RAD_E_FORMAT);
+    CHECK(has(r.second, "rope.dimension_count 64"));
+    r = open({}, { f32_zeros("blk.1.attn_k.bias", { 1024 }) });
+    CHECK_EQ(r.first, (int)RAD_E_UNSUPPORTED);
+    CHECK(has(r.second, "blk.1.attn_k.bias"));
+    /* The converter's --fuse-qkv: every layer one attn_qkv is stated, one layer alone refused. */
+    r = open({}, { f32_zeros("blk.0.attn_qkv.weight", { 8, 4 }) });
+    CHECK_EQ(r.first, (int)RAD_E_UNSUPPORTED);
+    CHECK(has(r.second, "1 of 2 layers"));
+    write_gguf(dir + "/f.gguf", bonsai17_kvs(2), { f32_zeros("blk.0.attn_qkv.weight", { 8, 4 }),
+                                                   f32_zeros("blk.1.attn_qkv.weight", { 8, 4 }) });
+    Checkpoint ck;
+    int rc = RAD_E_INVAL;
+    stderr_of([&] { rc = ck.open(dir + "/f.gguf"); });
+    REQUIRE_EQ(rc, (int)RAD_OK);
+    CHECK_EQ(std::string(ck.meta().get("gguf_fused_qkv")), std::string("1"));
+}
+
 /* ================================================================== a diffusers pipeline
  *
  * model_index.json and one folder per component read as one checkpoint: the text encoder's

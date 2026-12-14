@@ -418,6 +418,22 @@ static int64_t qwen4exp_table_divisor(const GgufFile& g, int64_t rows) {
     return 0;
 }
 
+/* The keys of `g` nothing on an architecture's path reads, in one info line, so a key a newer
+ * converter writes is seen rather than dropped. `read` lists the keys this reader, the vocabulary
+ * (vocab_from_gguf) and the plugin read; a name starting with '.' is under the architecture's
+ * prefix `a`. */
+static void gguf_note_unread(const GgufFile& g, const std::string& a,
+                             std::initializer_list<const char*> read) {
+    std::set<std::string> known;
+    for (const char* k : read) known.insert(*k == '.' ? a + k : std::string(k));
+    std::string list;
+    size_t n = 0;
+    for (const GgufKV& kv : g.kv())
+        if (!known.count(kv.key)) list += (n++ ? ", " : "") + kv.key;
+    if (n)
+        RAD_INFO("%s: %zu GGUF key(s) not read on this path: %s", a.c_str(), n, list.c_str());
+}
+
 int meta_from_gguf(GgufFile& g, MetaOwn* out) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
@@ -819,6 +835,68 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         std::string gating = "sigmoid";
         g.get_str("bailingmoe3.expert_gating_func", &gating);
         out->kv("score_function", gating);
+    }
+    if (a == "qwen3") {
+        /* Qwen3 dense from llama.cpp's GGUF (conversion/qwen.py, Qwen3Model: Qwen2's tensors, no
+         * q/k permutation, plus per-head q/k norms), prism-ml's 1-bit Bonsai (Q1_0) among them,
+         * served by arch/qwen3 from its blocks as stored. llama.cpp's graph (src/models/qwen3.cpp)
+         * rotates the whole head, NeoX-style, with keys and values of one width, and its loader
+         * takes the token table for the head where the file has no output.weight. The reader
+         * states those facts and refuses a file that graph would not run as stated. */
+        out->kv("gguf_source", "1");
+        const int64_t vl = gi("attention.value_length", m.head_dim);
+        const int64_t rot = gi("rope.dimension_count", m.head_dim);
+        if (m.head_dim <= 0 || vl != m.head_dim || rot != m.head_dim) {
+            RAD_ERR("qwen3: key_length %lld, value_length %lld and rope.dimension_count %lld are "
+                    "not one width; llama.cpp's qwen3 graph rotates the whole head and reads keys "
+                    "and values of one width", (long long)m.head_dim, (long long)vl,
+                    (long long)rot);
+            return RAD_E_FORMAT;
+        }
+        out->kv("tie_word_embeddings", g.tensor("output.weight") ? "0" : "1");
+        /* The converter's --fuse-qkv writes each layer's q|k|v as one attn_qkv, which the plugin
+         * then reads whole; a file fused in some layers only is refused by name. */
+        int64_t fused = 0;
+        for (int64_t l = 0; l < m.n_layers; ++l)
+            fused += g.tensor(fmt("blk.%lld.attn_qkv.weight", (long long)l)) != nullptr;
+        if (fused && fused != m.n_layers) {
+            RAD_ERR("qwen3: %lld of %lld layers spell q|k|v as one attn_qkv; the plugin reads "
+                    "every layer one way", (long long)fused, (long long)m.n_layers);
+            return RAD_E_UNSUPPORTED;
+        }
+        out->kv("gguf_fused_qkv", fused ? "1" : "0");
+        /* llama.cpp adds a q, k or v bias a file carries (create_tensor_qkv); the plugin declares
+         * none, so such a file is refused rather than served without them. */
+        for (int64_t l = 0; l < m.n_layers; ++l)
+            for (const char* t : { "attn_q", "attn_k", "attn_v", "attn_qkv" })
+                if (const std::string bn = fmt("blk.%lld.%s.bias", (long long)l, t);
+                    g.tensor(bn)) {
+                    RAD_ERR("qwen3: %s is an attention bias, which this path does not add",
+                            bn.c_str());
+                    return RAD_E_UNSUPPORTED;
+                }
+        /* Every key read on this path: the generic dimensions and rotary scaling above, the two
+         * widths here, the plugin's pooling_type (it refuses an embedding or rerank file), and
+         * the vocabulary's own. The rest are named, not dropped. */
+        gguf_note_unread(g, a, {
+            "general.architecture", "general.name", "general.file_type", "general.alignment",
+            ".block_count", ".embedding_length", ".attention.head_count",
+            ".attention.head_count_kv", ".attention.key_length", ".attention.value_length",
+            ".feed_forward_length", ".context_length", ".expert_count", ".expert_used_count",
+            ".expert_shared_count", ".attention.layer_norm_rms_epsilon", ".rope.freq_base",
+            ".rope.dimension_count", ".rope.scaling.type", ".rope.scaling.factor",
+            ".rope.scale_linear", ".rope.scaling.original_context_length",
+            ".rope.scaling.attn_factor", ".rope.scaling.yarn_attn_factor",
+            ".rope.scaling.yarn_log_multiplier", ".rope.scaling.yarn_ext_factor",
+            ".rope.scaling.yarn_beta_fast", ".rope.scaling.yarn_beta_slow", ".vocab_size",
+            ".pooling_type",
+            "tokenizer.ggml.model", "tokenizer.ggml.pre", "tokenizer.ggml.tokens",
+            "tokenizer.ggml.token_type", "tokenizer.ggml.scores", "tokenizer.ggml.merges",
+            "tokenizer.ggml.bos_token_id", "tokenizer.ggml.eos_token_id",
+            "tokenizer.ggml.eot_token_id", "tokenizer.ggml.padding_token_id",
+            "tokenizer.ggml.unknown_token_id", "tokenizer.ggml.seperator_token_id",
+            "tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token",
+            "tokenizer.chat_template" });
     }
 
     /* Everything else, stringified, for the plugin. Arrays are summarised (small integer arrays
