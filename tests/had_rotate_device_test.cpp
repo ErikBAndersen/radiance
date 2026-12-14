@@ -5,6 +5,11 @@
  *
  * Cases: blocks 128 to 1024 (512 and 1024 are the Ternary Bonsai files'), forward and inverse, with
  * and without signs, a pitched input, in place, and more rows than one workgroup's eight waves hold.
+ * And the input a rotated ssm_out is issued over: the gated delta net's per-head output
+ * [M, heads, head_v] read whole as [M, n] (the 2B's [M, 16, 128], the 27B's [M, 48, 128]), dense,
+ * with its rows pitched, and in place; libref computes those rows from the [M, n] view at the same
+ * pitch. Until libr4d read rows over trailing axes (libr4d/r4d_had_rotate.h), its launch refused
+ * every one of these, and Ternary-Bonsai-2-2B served no step.
  * Build with hipcc; pass the device library's path and libref.so. Exits 77 with no card, or when the
  * library has no had_rotate row (libhalo). */
 #include "rad_abi.h"
@@ -34,6 +39,8 @@ struct Case {
     int64_t     block, n, M, P;   /* P: the input's row pitch, n or more */
     int         inverse;
     bool        signs, inplace;
+    /* Above 0: the card reads x (and y, in place) as [M, heads, n / heads], rows P apart. */
+    int64_t     heads = 0;
 };
 
 uint32_t lcg(uint32_t& s) { return s = s * 1664525u + 1013904223u; }
@@ -69,7 +76,10 @@ int run_case(Fn dev, Fn ref, const Case& c) {
     /* the card */
     Device<uint16_t> dx(xh), dy(std::vector<uint16_t>((size_t)(c.M * c.n), 0xABCD));
     Device<int8_t> ds(sh);
-    const RadTensor xt = tens(dx.p, RAD_BF16, { c.M, c.n }, { c.P, 1 });
+    const int64_t hd = c.heads > 0 ? c.n / c.heads : 0;
+    const RadTensor xt = c.heads > 0
+        ? tens(dx.p, RAD_BF16, { c.M, c.heads, hd }, { c.P, hd, 1 })
+        : tens(dx.p, RAD_BF16, { c.M, c.n }, { c.P, 1 });
     const RadTensor st = c.signs ? tens(ds.p, RAD_I8, { 1, c.n }) : RadTensor{};
     const RadTensor yt = c.inplace ? xt : tens(dy.p, RAD_BF16, { c.M, c.n });
     const int rc = launch(dev, { xt, st, yt }, { ps[0], ps[1], ps[2], ps[3], ps[4] });
@@ -120,6 +130,15 @@ int main(int argc, char** argv) {
         { "block 128, forward, signs", 128, 1024, 33, 1024, 0, true, false },
         { "block 256, inverse, signs", 256, 2048, 17, 2048, 1, true, false },
         { "block 512, 300 rows (a prefill band)", 512, 2048, 300, 2048, 0, true, false },
+        /* a rotated ssm_out's input: the delta net's per-head output read whole */
+        { "block 512, 2B ssm_out: x [76, 16, 128], a prompt", 512, 2048, 76, 2048, 0, true,
+          false, 16 },
+        { "block 512, 2B ssm_out: x [1, 16, 128], a decode row", 512, 2048, 1, 2048, 0, true,
+          false, 16 },
+        { "block 1024, 27B ssm_out: x [9, 48, 128]", 1024, 6144, 9, 6144, 0, true, false, 48 },
+        { "block 512, x [33, 16, 128], rows pitched", 512, 2048, 33, 2112, 0, true, false, 16 },
+        { "block 512, in place over [7, 16, 128], rows pitched", 512, 2048, 7, 2176, 1, true,
+          true, 16 },
     };
     int fails = 0;
     std::printf("had_rotate on the card (%s) against libref:\n", argv[1]);

@@ -5778,6 +5778,67 @@ TEST(had_rotate_is_the_explicit_signed_hadamard_in_both_directions) {
     CHECK_EQ(go(tall, nullptr, 1024, 512, 0), RAD_E_SHAPE); /* more rows out than in */
 }
 
+/* had_rotate over the gated delta net's per-head output read whole, as a rotated ssm_out reads it
+ * (Ternary-Bonsai-2-2B: [T, 16, 128] as [T, 2048]): the trailing axes one row of n, dense or at a
+ * row pitch, in and out, give the bits of the same rows viewed [T, n] at that pitch, which the
+ * card's kernels read alike (libr4d/r4d_had_rotate.h). Before, a pitched one was read as if dense.
+ * A column slice of those axes (no one pitch describes its rows) is refused, not misread. */
+TEST(had_rotate_reads_a_per_head_buffer_as_rows_at_its_pitch) {
+    const int64_t M = 5, H = 16, D = 128, n = H * D;
+    uint32_t seed = 0x6d0e0001u;
+    T sg(RAD_I8, {1, n});
+    for (int64_t c = 0; c < n; ++c) sg.set(c, (lcg32(seed) >> 31) ? -1.0f : 1.0f);
+    auto heads = [&](T& b, int64_t P) {                    /* b's rows as [M, H, D], P apart */
+        RadTensor v = b.t;
+        v.rank = 3;
+        v.shape[0] = M; v.shape[1] = H; v.shape[2] = D;
+        v.stride[0] = P; v.stride[1] = D; v.stride[2] = 1;
+        return v;
+    };
+    for (const int64_t P : { n, n + 64 })
+        for (const int inv : { 0, 1 }) {
+            T x(RAD_BF16, {M, P});
+            for (int64_t i = 0; i < M * P; ++i)
+                x.set(i, (float)(int32_t)(lcg32(seed) >> 8) / (float)(1 << 21));
+            T flat = x;
+            flat.t.data = flat.mem.data();
+            flat.t.shape[1] = n;                           /* [M, n], rows P apart */
+            T want(RAD_BF16, {M, P}), got(RAD_BF16, {M, P});
+            T wv = want;
+            wv.t.data = want.t.data;
+            wv.t.shape[1] = n;
+            A a;
+            a.t(flat).t(sg).t(wv).i("M", M).i("n", n).i("block", 512).i("inverse", inv)
+                .s("dtype", "bf16");
+            REQUIRE_EQ(run("had_rotate", a), RAD_OK);
+            A b;
+            b.ts = { heads(x, P), sg.t, heads(got, P) };
+            b.i("M", M).i("n", n).i("block", 512).i("inverse", inv).s("dtype", "bf16");
+            REQUIRE_EQ(run("had_rotate", b), RAD_OK);
+            CHECK_EQ(std::memcmp(want.t.data, got.t.data, (size_t)(M * P * 2)), 0);
+            /* in place, the per-head view on both sides */
+            T z = x;
+            z.t.data = z.mem.data();
+            A c;
+            c.ts = { heads(z, P), sg.t, heads(z, P) };
+            c.i("M", M).i("n", n).i("block", 512).i("inverse", inv).s("dtype", "bf16");
+            REQUIRE_EQ(run("had_rotate", c), RAD_OK);
+            for (int64_t r = 0; r < M; ++r)
+                CHECK_EQ(std::memcmp((const uint8_t*)z.t.data + r * P * 2,
+                                     (const uint8_t*)want.t.data + r * P * 2, (size_t)(n * 2)), 0);
+        }
+    /* half of each head: rows of 1024 that no single pitch describes */
+    T x(RAD_BF16, {M, n}), y(RAD_BF16, {M, n / 2});
+    RadTensor half = x.t;
+    half.rank = 3;
+    half.shape[0] = M; half.shape[1] = H; half.shape[2] = D / 2;
+    half.stride[0] = n; half.stride[1] = D; half.stride[2] = 1;
+    A a;
+    a.ts = { half, RadTensor{}, y.t };
+    a.i("M", M).i("n", n / 2).i("block", 512).i("inverse", 0).s("dtype", "bf16");
+    CHECK_EQ(run("had_rotate", a), RAD_E_STRIDE);
+}
+
 TEST(op_dequant) {
     T q(RAD_I8, {1, 4}); q.n({1, 2, 3, 4});
     T s(RAD_F32, {1, 2}); s.f({0.5f, 2.0f});

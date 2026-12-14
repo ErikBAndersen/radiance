@@ -60,6 +60,7 @@ using rad_host::laststride;
 using rad_host::offlin;
 using rad_host::rowoff;
 using rad_host::rows_of;
+using rad_host::rows_pitch;
 using rad_host::band_rows;
 using rad_host::grid_block;
 using rad_host::row_stride;
