@@ -173,6 +173,10 @@ int ref_had_rotate(const RadArgs* a, RadStream) {
     const int64_t rows = rows_of(y, n);
     if (rows <= 0 || rows_of(x, n) < rows) return RAD_E_SHAPE;
     if (sg && numel(sg) != n) return RAD_E_SHAPE;
+    /* A row of n spread over trailing axes (a per-head [T, heads, head_dim] buffer read whole) at
+     * its leading axis's pitch, as the card's kernels read it; elsewhere rowoff's rows. */
+    const int64_t xp = rows_pitch(x, n), yp = rows_pitch(y, n);
+    if (xp < 0 || yp < 0) return RAD_E_STRIDE;
     std::vector<float> sv((size_t)n, 1.0f);
     for (int64_t c = 0; sg && c < n; ++c) sv[(size_t)c] = ldt(sg, c * laststride(sg));
     const float scale = (float)(1.0 / std::sqrt((double)blk));
@@ -181,7 +185,7 @@ int ref_had_rotate(const RadArgs* a, RadStream) {
     REF_PAR_FOR(rows * n * 4)
     for (int64_t r = 0; r < rows; ++r) {
         float buf[REF_HAD_MAX];
-        const int64_t xb = rowoff(x, r, n), yb = rowoff(y, r, n);
+        const int64_t xb = xp ? r * xp : rowoff(x, r, n), yb = yp ? r * yp : rowoff(y, r, n);
         for (int64_t b = 0; b < n; b += blk) {
             for (int64_t i = 0; i < blk; ++i) {
                 const float v = ldt(x, xb + (b + i) * xs);

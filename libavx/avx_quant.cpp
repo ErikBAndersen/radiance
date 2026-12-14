@@ -246,6 +246,9 @@ AVX_KERNEL(had_rotate) {
     const int64_t rows = rows_of(y, n);
     if (rows <= 0 || rows_of(x, n) < rows) return RAD_E_SHAPE;
     if (sg && numel(sg) != n) return RAD_E_SHAPE;
+    /* A row of n over trailing axes at its leading axis's pitch, as ref_had_rotate reads it. */
+    const int64_t xp = rows_pitch(x, n), yp = rows_pitch(y, n);
+    if (xp < 0 || yp < 0) return RAD_E_STRIDE;
     std::vector<float> sv;
     if (sg) {
         sv.resize((size_t)n);
@@ -257,7 +260,7 @@ AVX_KERNEL(had_rotate) {
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* buf = scratch_f32((size_t)n);
-        const float* v = in_row(x, rowoff(x, r, n), n, buf);
+        const float* v = in_row(x, xp ? r * xp : rowoff(x, r, n), n, buf);
         if (v != buf) std::memcpy(buf, v, (size_t)n * sizeof(float));
         if (sg && !inv)
             for (int64_t c = 0; c < n; ++c) buf[c] = buf[c] * sv[(size_t)c];
@@ -265,7 +268,7 @@ AVX_KERNEL(had_rotate) {
         scale_row(buf, n, scale);
         if (sg && inv)
             for (int64_t c = 0; c < n; ++c) buf[c] = buf[c] * sv[(size_t)c];
-        out_row(y, rowoff(y, r, n), n, buf);
+        out_row(y, yp ? r * yp : rowoff(y, r, n), n, buf);
     }
     return RAD_OK;
 }
