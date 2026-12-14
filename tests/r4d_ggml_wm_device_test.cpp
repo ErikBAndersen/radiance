@@ -235,6 +235,7 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         { "iq4_xs", 23, { 0 } },    /* QUASAR's and Unsloth's Q4_K_M: most gates and ups */
         { "q2_0", 42, { 0 } },      /* Ternary Bonsai (every code, the unused +2 too) */
         { "q1_0", 41, { 0 } },      /* Bonsai */
+        { "q5_1", 7,  { 0, 2 } },   /* Unsloth's Qwen3.8-Flash-Next UD-Q4_K_XL: most down experts */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
@@ -242,7 +243,9 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         auto* km = lib.row_or_throw(k256 ? "moe_gemm_ggml_qk256_tiled" : "moe_gemm_ggml_qk32_tiled");
         dense(kg, ty, s);
         grouped(km, kg, ty, s);
-        if (ty.type == 42 || ty.type == 41) {   /* whole blocks of both, not a multiple of 256: the tiled kernel */
+        /* Whole blocks, not a multiple of 256: the tiled kernel (q5_1 has no WMMA form; Flash-Next's
+         * down projection is K = 640). */
+        if (ty.type == 42 || ty.type == 41 || ty.type == 7) {
             dense(kg, ty, s, 64, 640);
             grouped(km, kg, ty, s, 160, 640);
         }
@@ -262,6 +265,7 @@ TEST(ggml_device_rows_in_the_decode_bands_match_the_dequant) {
         { "q8_0", 8,  { 0 } },  { "q6_K", 14, { 208 } }, { "q5_K", 13, { 0, 2 } },
         { "q4_0", 2,  { 0 } },  { "q4_K", 12, { 0, 2 } }, { "iq4_xs", 23, { 0 } },
         { "q2_0", 42, { 0 } },  { "q1_0", 41, { 0 } },    /* Prism's Bonsai files */
+        { "q5_1", 7,  { 0, 2 } },                         /* Flash-Next's down experts */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;

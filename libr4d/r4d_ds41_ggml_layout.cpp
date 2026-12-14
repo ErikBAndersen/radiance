@@ -9,7 +9,7 @@
  * back into the planes and writes the shared tables (an IQ grid). The row length is `K` for the
  * GEMMs and `n_embd` for the vocabulary ops. Only the types the kernels decode are served (pack
  * and dequant both written in libquant): q8_0, q5_K, q6_K, iq4_nl, iq2_xxs, iq1_s, iq3_xxs, q4_0,
- * q4_K, iq4_xs, q2_0, q1_0 (r4d_ds41_ggml). */
+ * q4_K, iq4_xs, q2_0, q1_0, q5_1 (r4d_ds41_ggml). */
 #include "r4d_plugin.h"
 
 #include "lq_ggml_dequant.h"
@@ -82,6 +82,7 @@ const char* gg_tag(const lq::ggml::PlaneKind* k) {
         { "iq3_xxs", "ggml_iq3_xxs" }, { "q4_0", "ggml_q4_0" },
         { "q4_K", "ggml_q4_K" },     { "iq4_xs", "ggml_iq4_xs" },
         { "q2_0", "ggml_q2_0" },     { "q1_0", "ggml_q1_0" },
+        { "q5_1", "ggml_q5_1" },
     };
     for (const auto& t : kTags)
         if (!std::strcmp(t[0], k->name)) return t[1];

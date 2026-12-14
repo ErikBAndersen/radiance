@@ -22,7 +22,7 @@
  *         RDNA4's v_wmma_f32_16x16x16_bf16 on bf16-exact unscaled grid values with each scale
  *         group's f32 scale applied once to the group's f32 partial (see its section): libref's
  *         weight values, another summation order.
- *   tiled (the rest: the float form, IQ4_NL, K not a multiple of 256): 128 x 128 output tiles,
+ *   tiled (the rest: the float form, IQ4_NL, Q5_1, K not a multiple of 256): 128 x 128 output tiles,
  *         the weight tile dequantised into LDS once a 32-value slab and reused by 128 activation
  *         rows, the next slab's raw blocks prefetched into registers; f32 multiply-add on 8 x 8
  *         register tiles.
@@ -672,14 +672,14 @@ __constant__ __attribute__((aligned(16))) float kGgIq4nlValues[16] = { -127.0f, 
 /* ================================================================== loads and conversions */
 
 /* The block types and the float logical form. Block offsets are only 2-byte aligned for every type
- * but Q5_K, Q4_K and IQ4_XS (176-, 144- and 136-byte blocks), so those types read 16-bit words; Q5_K,
- * Q4_K and IQ4_XS read dwords (gg_dw). */
+ * but Q5_K, Q4_K, IQ4_XS and Q5_1 (176-, 144-, 136- and 24-byte blocks), so those types read 16-bit
+ * words; Q5_K, Q4_K, IQ4_XS and Q5_1 read dwords (gg_dw). */
 enum : int {
     GG_Q8_0 = 0, GG_Q5_K, GG_Q6_K, GG_IQ4_NL, GG_IQ2_XXS, GG_IQ1_S, GG_IQ3_XXS, GG_Q4_0, GG_Q4_K, GG_IQ4_XS,
-    GG_Q2_0, GG_Q1_0, GG_F32, GG_NTYPES
+    GG_Q2_0, GG_Q1_0, GG_Q5_1, GG_F32, GG_NTYPES
 };
 /* The types whose blocks are read as dwords: their weight must be 4-byte aligned. */
-constexpr bool gg_dw(int t) { return t == GG_Q5_K || t == GG_Q4_K || t == GG_IQ4_XS; }
+constexpr bool gg_dw(int t) { return t == GG_Q5_K || t == GG_Q4_K || t == GG_IQ4_XS || t == GG_Q5_1; }
 
 typedef __attribute__((address_space(1))) const uint32_t* gg_gu32;
 typedef __attribute__((address_space(1))) const r4d_u32x4* gg_gu128;
@@ -894,6 +894,31 @@ template <> struct Gg<GG_Q4_0> {
         for (int t = 0; t < 8; ++t) {
             const uint32_t by = gg_byte(r[1 + 2 * (G & 1) + t / 4], t % 4);
             w[t] = d * (float)((int)(G >= 2 ? (by >> 4) : (by & 0xFu)) - 8);
+        }
+    }
+};
+
+/* Q5_1: d, m, qh (u32), qs[16]. y[j] = d * ((qs[j] & 15) | qh bit j << 4) + m, y[j + 16] =
+ * d * ((qs[j] >> 4) | qh bit (j + 16) << 4) + m: Q4_0's walk over qs with the fifth bit from qh and
+ * a min. Value v of group G (v = 8 G + t) takes qh bit v. 24-byte blocks, read as dwords. No Wq<T>:
+ * above the decode bands the tiled kernel reads it (Qwen3.8-Flash-Next's q5_1 downs have K = 640,
+ * not a multiple of the WMMA kernel's 256, so a WMMA form would not be reached for them). */
+template <> struct Gg<GG_Q5_1> {
+    static constexpr int QK = 32, BB = 24, UPB = 1, NR = 6, TB = 0;
+    __device__ static __forceinline__ void load(const uint8_t* b, int, uint32_t* r) {
+#pragma unroll
+        for (int i = 0; i < 6; ++i) r[i] = gg_d32(b + 4 * i);
+    }
+    __device__ static __forceinline__ int goff(int, int g) { return 8 * g; }
+    template <int G>
+    __device__ static __forceinline__ void dec(const uint32_t* r, int, const void*, float* w) {
+        const float d = gg_h2f(r[0] & 0xffffu), m = gg_h2f(r[0] >> 16);
+        const uint32_t hb = r[1] >> (8 * G);
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t by = gg_byte(r[2 + 2 * (G & 1) + t / 4], t % 4);
+            const uint32_t q = (G >= 2 ? (by >> 4) : (by & 0xFu)) | (((hb >> t) & 1u) << 4);
+            w[t] = d * (float)(int)q + m;
         }
     }
 };
@@ -3815,6 +3840,7 @@ constexpr GgType kGgTypes[] = {
     { "iq3_xxs", GG_IQ3_XXS, 256, 98, 1024 }, { "q4_0", GG_Q4_0, 32, 18, 0 },
     { "q4_K", GG_Q4_K, 256, 144, 0 },      { "iq4_xs", GG_IQ4_XS, 256, 136, 64 },
     { "q2_0", GG_Q2_0, 64, 18, 0 },        { "q1_0", GG_Q1_0, 128, 18, 0 },
+    { "q5_1", GG_Q5_1, 32, 24, 0 },
 };
 const GgType* gg_type(const char* s) {
     if (!s) return nullptr;
@@ -3902,6 +3928,7 @@ int gg_launch_gemv(RadStream s, int ty, int rpw, bool moe, bool f32out, const Gg
     case GG_IQ4_XS: return GG_CALL_GEMV(GG_IQ4_XS);
     case GG_Q2_0: return GG_CALL_GEMV(GG_Q2_0);
     case GG_Q1_0: return GG_CALL_GEMV(GG_Q1_0);
+    case GG_Q5_1: return GG_CALL_GEMV(GG_Q5_1);
     case GG_F32: return GG_CALL_GEMV(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -3970,6 +3997,7 @@ int gg_launch_md(RadStream s, int ty, int UK, int xmx, const GgMdArgs& A, unsign
     case GG_IQ4_XS: return GG_CALL_MD(GG_IQ4_XS);
     case GG_Q2_0: return GG_CALL_MD(GG_Q2_0);
     case GG_Q1_0: return GG_CALL_MD(GG_Q1_0);
+    case GG_Q5_1: return GG_CALL_MD(GG_Q5_1);
     case GG_F32: return GG_CALL_MD(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -4005,6 +4033,7 @@ int gg_launch_tiled(RadStream s, int ty, int bm, bool moe, bool f32out, const Gg
     case GG_IQ4_XS: return GG_CALL_TILED(GG_IQ4_XS);
     case GG_Q2_0: return GG_CALL_TILED(GG_Q2_0);
     case GG_Q1_0: return GG_CALL_TILED(GG_Q1_0);
+    case GG_Q5_1: return GG_CALL_TILED(GG_Q5_1);
     case GG_F32: return GG_CALL_TILED(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -4074,6 +4103,7 @@ int gg_launch_embed(RadStream s, int ty, const int32_t* tok, const uint8_t* w, l
     case GG_IQ4_XS: return GG_CALL_EMBED(GG_IQ4_XS);
     case GG_Q2_0: return GG_CALL_EMBED(GG_Q2_0);
     case GG_Q1_0: return GG_CALL_EMBED(GG_Q1_0);
+    case GG_Q5_1: return GG_CALL_EMBED(GG_Q5_1);
     case GG_F32: return GG_CALL_EMBED(GG_F32);
     default: return R4D_NO(RAD_E_DTYPE);
     }
@@ -4190,7 +4220,8 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     A.y = y->data; A.y_ld = y_ld;
     A.M = (int)M; A.N = (int)N; A.K = (int)K;
     A.x_al = x_al; A.tab_bytes = (int)tb;
-    /* The WMMA kernel (factored scales) for the block types with a Wq<T> (not iq4_nl or the float form). */
+    /* The WMMA kernel (factored scales) for the block types with a Wq<T> (not iq4_nl, q5_1 or the float
+     * form). */
     if (x_al && gg_wm_type(ty) && K % (2 * kWmS) == 0 && (N + kWmBN - 1) / kWmBN <= 65535) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (M + bmw - 1) / bmw, gyw = (N + kWmBN - 1) / kWmBN;
