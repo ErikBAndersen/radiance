@@ -4856,7 +4856,16 @@ SamplingParams resolve_sampling_defaults(const RadModelMeta& meta, bool containe
         auto get = [&meta](const char* field) {
             return rad_meta_gets(&meta, (std::string("generation.") + field).c_str(), nullptr);
         };
-        if (gen_sampling_from_kv(get, &g)) src = container ? "the container" : "the checkpoint";
+        /* Its fields by top-level name, so the ones the sampler does not read are named. */
+        std::vector<std::string> fields;
+        for (int i = 0; i < meta.n_kv; ++i) {
+            const char* k = meta.kv_key[i];
+            if (std::strncmp(k, "generation.", 11) != 0) continue;
+            const std::string f(k + 11, std::strcspn(k + 11, "."));
+            if (std::find(fields.begin(), fields.end(), f) == fields.end()) fields.push_back(f);
+        }
+        if (gen_sampling_from_kv(get, &g, &fields))
+            src = container ? "the container" : "the checkpoint";
     }
 
     SamplingParams sp = g.onto(SamplingParams{});
