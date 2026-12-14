@@ -211,6 +211,7 @@ TEST(usage_counts_each_pictures_tokens_in_every_branch) {
  * prompt shorter than the model's minimum after the fixed prefix is padded with its padding token
  * (an empty prompt is one, and is not turned into " " first). */
 TEST(a_second_tokenizer_and_a_minimum_prompt_reach_the_generator) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     s.img.inf.aux_tokens = true;
     s.img.inf.aux_max_tokens = 4;
@@ -246,6 +247,7 @@ TEST(a_second_tokenizer_and_a_minimum_prompt_reach_the_generator) {
  * after the template's fixed prefix, and a prompt that fills its last window exactly takes no
  * empty one after it. */
 TEST(a_discrete_model_takes_its_sampler_and_reads_the_prompt_in_windows) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     const json flow = s.gen({ { "prompt", "x" }, { "sampler", "euler" } }, 400);
     CHECK_EQ(str_at(flow["error"], "param"), std::string("sampler"));
@@ -282,6 +284,7 @@ TEST(a_discrete_model_takes_its_sampler_and_reads_the_prompt_in_windows) {
  * as RAD_GEN_COND_REBALANCE only on a model that declares it, and is a 400 naming the field on
  * one that does not; `false` is accepted by every model. */
 TEST(rebalance_reaches_a_model_that_declares_it_and_is_refused_by_one_that_does_not) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     const json no = s.gen({ { "prompt", "x" }, { "rebalance", true } }, 400);
     CHECK_EQ(str_at(no["error"], "param"), std::string("rebalance"));
@@ -319,6 +322,7 @@ TEST(rebalance_reaches_a_model_that_declares_it_and_is_refused_by_one_that_does_
  * form. A model whose rebalance declares no presets takes `true` and "legacy" and refuses the
  * others with a 400 naming the field; an unknown name is a 400 everywhere. */
 TEST(rebalance_presets_reach_a_model_that_declares_them) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     const int32_t R = RAD_GEN_COND_REBALANCE, sh = RAD_GEN_COND_REBALANCE_PRESET_SHIFT;
     s.img.inf.cond_opts = RAD_GEN_COND_REBALANCE;
@@ -359,6 +363,7 @@ TEST(rebalance_presets_reach_a_model_that_declares_them) {
  * prompt, handed on as s + 1; `guidance_scale` is the same field as `true_cfg_scale`, 0 turns it
  * off, and naming both is refused. An RGB model refuses a transparent background. */
 TEST(guidance_follows_the_model_cards_terms_and_its_default_negative) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     s.img.inf.cfg_original = true;
     s.img.inf.default_cfg = 4.5;
@@ -1207,6 +1212,7 @@ TEST(multi_ref_multipart_size_auto_uses_last_ref_aspect) {
 }
 
 TEST(null_compression_and_partial_images_do_not_leak_previous_int) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     /* output_compression: 95 followed by partial_images: null must not leak 95 into previews, and
      * n: 2 followed by output_compression: null, partial_images: null must not reject a
@@ -1230,6 +1236,7 @@ TEST(null_compression_and_partial_images_do_not_leak_previous_int) {
 }
 
 TEST(null_image_and_mask_fields_on_generations_are_ignored) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
     Images s;
     const HttpResponse r = s.post("/v1/images/generations",
                                   { { "prompt", "cat" },
