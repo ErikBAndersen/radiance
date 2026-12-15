@@ -8,9 +8,10 @@
 // libquant's dequantiser (llama.cpp's formulas): a misread block layout moves a row by a sizable share of its
 // l1 norm, while the bound allows the WMMA's f32 sums over offset codes. The grouped rows are also compared
 // with the dense GEMM's row for their token and expert, and the count that agree bit for bit is reported.
-// q2_0 and q1_0 (Prism's Bonsai files) also run at K = 640, not a multiple of the kernel's 256, where the
-// tiled kernel reads them past the bands. A second test runs the same blocks inside the decode bands (M = 4,
-// 16 sorted rows), where the types are read by their block decoders.
+// q8_0 and q5_1 also run at K = 640 and K = 128, five slabs and one, which the WMMA kernel takes as an odd
+// count (its last slab alone); q2_0 and q1_0 (Prism's Bonsai files) at K = 640, where the tiled kernel
+// still reads them past the bands. A second test runs the same blocks inside the decode bands (M = 4, 16
+// sorted rows), where the types are read by their block decoders.
 // Ordinary host CTest skips this; the explicit card entry is the hardware gate. No model weights required.
 #include "rad_test.h"
 #include "rad_abi.h"
@@ -243,11 +244,16 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         auto* km = lib.row_or_throw(k256 ? "moe_gemm_ggml_qk256_tiled" : "moe_gemm_ggml_qk32_tiled");
         dense(kg, ty, s);
         grouped(km, kg, ty, s);
-        /* Whole blocks, not a multiple of 256: the tiled kernel (q5_1 has no WMMA form; Flash-Next's
-         * down projection is K = 640). */
-        if (ty.type == 42 || ty.type == 41 || ty.type == 7) {
+        /* Whole blocks, not a multiple of 256: an odd count of 128-value slabs, which the WMMA kernel
+         * takes for q8_0 and q5_1 (Flash-Next's down projections are K = 640; K = 128 is a lone slab),
+         * and the tiled kernel for q2_0 and q1_0. */
+        if (ty.type == 42 || ty.type == 41 || ty.type == 7 || ty.type == 8) {
             dense(kg, ty, s, 64, 640);
             grouped(km, kg, ty, s, 160, 640);
+        }
+        if (ty.type == 7 || ty.type == 8) {
+            dense(kg, ty, s, 64, 128);
+            grouped(km, kg, ty, s, 160, 128);
         }
     }
 }

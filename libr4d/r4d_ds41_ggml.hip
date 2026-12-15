@@ -22,10 +22,10 @@
  *         RDNA4's v_wmma_f32_16x16x16_bf16 on bf16-exact unscaled grid values with each scale
  *         group's f32 scale applied once to the group's f32 partial (see its section): libref's
  *         weight values, another summation order.
- *   tiled (the rest: the float form, IQ4_NL, Q5_1, K not a multiple of 256): 128 x 128 output tiles,
- *         the weight tile dequantised into LDS once a 32-value slab and reused by 128 activation
- *         rows, the next slab's raw blocks prefetched into registers; f32 multiply-add on 8 x 8
- *         register tiles.
+ *   tiled (the rest: the float form, IQ4_NL, K not a multiple of 256 -- of 128 for Q8_0 and Q5_1
+ *         but the logits): 128 x 128 output tiles, the weight tile dequantised into LDS once a
+ *         32-value slab and reused by 128 activation rows, the next slab's raw blocks prefetched
+ *         into registers; f32 multiply-add on 8 x 8 register tiles.
  * A unit is 32 values of one block (Q2_0's half block, Q1_0's quarter) in four groups of 8
  * consecutive values; for the K-quants its groups follow llama.cpp's own bit layout (Q6_K: one
  * l-range of 8 over the four quarter planes of a half), so every byte a lane loads is used once.
@@ -900,9 +900,9 @@ template <> struct Gg<GG_Q4_0> {
 
 /* Q5_1: d, m, qh (u32), qs[16]. y[j] = d * ((qs[j] & 15) | qh bit j << 4) + m, y[j + 16] =
  * d * ((qs[j] >> 4) | qh bit (j + 16) << 4) + m: Q4_0's walk over qs with the fifth bit from qh and
- * a min. Value v of group G (v = 8 G + t) takes qh bit v. 24-byte blocks, read as dwords. No Wq<T>:
- * above the decode bands the tiled kernel reads it (Qwen3.8-Flash-Next's q5_1 downs have K = 640,
- * not a multiple of the WMMA kernel's 256, so a WMMA form would not be reached for them). */
+ * a min. Value v of group G (v = 8 G + t) takes qh bit v. 24-byte blocks, read as dwords. Above the
+ * decode bands the WMMA kernel reads it (Wq<Q5_1>), Qwen3.8-Flash-Next's q5_1 downs at K = 640 as an
+ * odd count of 128-value slabs. */
 template <> struct Gg<GG_Q5_1> {
     static constexpr int QK = 32, BB = 24, UPB = 1, NR = 6, TB = 0;
     __device__ static __forceinline__ void load(const uint8_t* b, int, uint32_t* r) {
@@ -2711,6 +2711,9 @@ __global__ __launch_bounds__(kGgThreads) void gg_tiled_kernel(GgTiledArgs A) {
  *   Q2_0:    q - 1 (-1 .. +2); d once a 64-value block.
  *   Q1_0:    the value's sign negated (-1 for a set bit, +1 for a clear one); -d once a 128-value
  *            block, a slab.
+ *   Q5_1:    q (0..31); d once a 32-value block, and + m (sum x) from the staged rows' group sums.
+ * K is a whole number of 128-value slabs; the kernel runs slabs in pairs (two LDS buffers, two raw
+ * word sets), and for Q8_0 and Q5_1 (gg_wm_odd) an odd count too, its last slab alone (ODD).
  * Fragments (wave32, gfx12): A lane L is row L % 16, B lane L column L % 16, each lane half 8 K
  * values -- which 8 is the kernel's choice as long as A and B agree; here a lane half takes 8
  * consecutive values of one scale group, so a B fragment is one decoded unit group. D lane L is
@@ -3413,7 +3416,67 @@ template <> struct Wq<GG_Q1_0> : WqBase {
     __device__ static __forceinline__ void table(uint8_t*) {}
 };
 
-template <int T, int MT, bool MOE, typename OT>
+/* Q5_1 (Qwen3.8-Flash-Next's down experts): d, m (f16), qh (u32), qs[16], 32 values, y = d q + m with
+ * q = (qs nibble) | qh bit v << 4. Q4_0's walk: slab s is blocks 4s .. 4s + 3, K step J is block J >> 1,
+ * values v = 16 (J & 1) + 8h + t, the low (J even) or high (J odd) nibbles of qs[8h .. 8h + 7], fifth bit
+ * qh bit v. The WMMA sees 128 + q (Q5_K's offset codes, gg_wm_u128), so P = sum x (128 + q) and
+ * y = d P + (m - 128 d) sum x: one fma on the staged 32-value group sum, the block's, takes the min and
+ * the offset together (Q5_K's min term with the sign of m flipped: Q5_1 adds its min). A word's four
+ * qh bits spread to bit 4 of its four bytes by one 24-bit multiply (fields 7 bits apart, no carries).
+ * Q5_K's other choices: a scale group of two steps, every word in one set reloaded after its block's
+ * last step (Q4_0's ROLL), decode in its own step, one loop for every live tile count. */
+template <> struct Wq<GG_Q5_1> : WqBase {
+    static constexpr int RAW = 16, SPG = 2, TB = 0, XG = 32, MINS = 1, ROLL = 1, GUARD = 1, PIPE = 0;
+    static constexpr uint32_t EARLY = 0;
+    static constexpr float XGK = 1.0f;
+    __device__ static __forceinline__ int xoff(int J, int h) { return 16 * J + 8 * h; }
+    /* Block 4s + i: d | m << 16, qh, then the two words of qs[8h .. 8h + 7] (24-byte blocks, 4-aligned). */
+    __device__ static __forceinline__ void load1(const uint8_t* row, int s, int h, int i, uint32_t* r) {
+        const uint8_t* b = row + (long long)(4 * s + i) * 24;
+        const gg_u32x2 dq = *(gg_gu64a2)(const void*)b;
+        const gg_u32x2 q = *(gg_gu64a2)(const void*)(b + 8 + 8 * h);
+        r[4 * i] = dq.x;
+        r[4 * i + 1] = dq.y;
+        r[4 * i + 2] = q.x;
+        r[4 * i + 3] = q.y;
+    }
+    __device__ static __forceinline__ void load(const uint8_t* row, int s, int h, uint32_t* r) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) load1(row, s, h, i, r);
+    }
+    /* Block i's words after its last step, 2i + 1 (its scale and min are read before the reload). */
+    template <int J>
+    __device__ static __forceinline__ void reload(const uint8_t* row, int s, int h, uint32_t* r) {
+        if constexpr (J & 1) load1(row, s, h, J >> 1, r);
+    }
+    __device__ static __forceinline__ float scale(const uint32_t* r, int q, int) { return gg_wm_fin(gg_h2f(r[4 * q] & 0xffffu)); }
+    /* m - 128 d: the min, less the offset the codes carry. An infinite d or m -> NaN. */
+    __device__ static __forceinline__ float mins(const uint32_t* r, int q, int s) {
+        return gg_wm_fin(gg_h2f(r[4 * q] >> 16)) - 128.0f * scale(r, q, s);
+    }
+    template <int J>
+    __device__ static __forceinline__ r4d_u32x4 bfrag(const uint32_t* r, int h, const Pf&, int) {
+        constexpr int B0 = 4 * (J >> 1), SH = 4 * (J & 1);
+        const uint32_t qh = r[B0 + 1] >> (16 * (J & 1) + 8 * h);   /* bit t: value 16 (J & 1) + 8h + t */
+        r4d_u32x4 b;
+#pragma unroll
+        for (int w = 0; w < 2; ++w) {
+            const uint32_t hb = (((qh >> (4 * w)) & 15u) * 0x00204081u) & 0x01010101u;   /* bit i -> bit 8i */
+            const uint32_t u = ((r[B0 + 2 + w] >> SH) & 0x0F0F0F0Fu) | (hb << 4);
+            uint32_t p[2];
+            gg_wm_u128(u, p);
+            b[2 * w] = p[0];
+            b[2 * w + 1] = p[1];
+        }
+        return b;
+    }
+    __device__ static __forceinline__ void table(uint8_t*) {}
+};
+
+/* ODD: K is an odd number of slabs (a multiple of 128, not of 256; gg_wm_odd's block types only). The
+ * slab pairs run as for an even count and the last slab, an even one, runs alone from buffer and raw set
+ * 0; the even-count kernel (ODD false) is the same code as before ODD existed. */
+template <int T, int MT, bool MOE, typename OT, bool ODD = false>
 __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
     using W = Wq<T>;
     using Pf = typename W::Pf;
@@ -3586,7 +3649,8 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
             }
         }
         xstore(0);
-        xload(1);
+        if constexpr (ODD) xload(S > 1 ? 1 : 0);   /* K = 128: no slab 1 to read */
+        else xload(1);
         /* B fragments run a K step ahead: step J computes step J + 1's (step 7 the next slab's step
          * 0) after issuing its own WMMAs, which hide the table reads (issued at the step's start)
          * and give the WMMAs' results time before the scale fmas. */
@@ -3759,9 +3823,22 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
             });
             lds_barrier();
         };
-        for (int s = 0; s < S; s += 2) {   /* S is even (K % 256 == 0) */
-            slab(std::integral_constant<int, 0>{}, s);
-            slab(std::integral_constant<int, 1>{}, s + 1);
+        if constexpr (ODD) {
+            /* S is odd: the pairs, then slab S - 1 alone. It is even, so it reads buffer 0 and raw set
+             * 0, which slab S - 2 (a PB 1 slab) filled with slab S - 1 exactly as it fills them for the
+             * next pair (its step-3 xstore, its sn loads and reloads, its step-7 look-ahead fragments);
+             * its own look-ahead (sn = s, the xload of S - 1, the prefetch) rereads the last slab, as
+             * the last slab of an even count does. With S = 1 there is no pair: slab 0 alone. */
+            for (int s = 0; s + 1 < S; s += 2) {
+                slab(std::integral_constant<int, 0>{}, s);
+                slab(std::integral_constant<int, 1>{}, s + 1);
+            }
+            slab(std::integral_constant<int, 0>{}, S - 1);
+        } else {
+            for (int s = 0; s < S; s += 2) {   /* S is even (K % 256 == 0) */
+                slab(std::integral_constant<int, 0>{}, s);
+                slab(std::integral_constant<int, 1>{}, s + 1);
+            }
         }
         gg_for<MT>([&](auto mc) {
             constexpr int mt = decltype(mc)::value;
@@ -4049,21 +4126,40 @@ constexpr unsigned gg_wm_lds(int bm) {
  * VGPRs) and at 3 runs 3 (1.15x in the uniform-routing bench), but the real serve's skewed routing
  * splits more heavy experts into extra tiles, each re-reading the expert's weights. */
 int gg_wm_mt(int ty) { return ty == GG_IQ1_S ? 4 : 3; }
+/* The block types the WMMA kernel also takes at an odd count of slabs (K a multiple of 128, not of 256;
+ * the ODD kernel), dense with bf16 output and MoE: Qwen3.8-Flash-Next's q5_1 down experts and its q8_0
+ * down and shared-expert down weights, all at K = 640. Every other type, and the f32 (logits) output,
+ * takes whole slab pairs only (the 256-value types always have them). */
+constexpr bool gg_wm_odd(int ty) { return ty == GG_Q8_0 || ty == GG_Q5_1; }
+/* K that gg_launch_wm takes for type ty. */
+constexpr bool gg_wm_k(int ty, long long K, bool f32out) {
+    return K % (2 * kWmS) == 0 || (K % kWmS == 0 && !f32out && gg_wm_odd(ty));
+}
 template <int T>
 int gg_launch_wm_t(bool moe, bool f32out, RadStream s, const GgTiledArgs& A, dim3 grid) {
     constexpr int MT = T == GG_IQ1_S ? 4 : 3;
     const unsigned lds = gg_wm_lds<T>(16 * MT);
+    if (A.K % (2 * kWmS) != 0) {   /* an odd count of slabs: gg_wm_k's types only */
+        if constexpr (gg_wm_odd(T)) {
+            if (A.K % kWmS == 0 && !f32out) {
+                if (moe) return R4D_EMIT(s, (gg_wm_kernel<T, MT, true, uint16_t, true>), grid, dim3(256), lds, A);
+                return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, uint16_t, true>), grid, dim3(256), lds, A);
+            }
+        }
+        return R4D_NO(RAD_E_SHAPE);
+    }
     if (moe) return R4D_EMIT(s, (gg_wm_kernel<T, MT, true, uint16_t>), grid, dim3(256), lds, A);
     if (f32out) return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, float>), grid, dim3(256), lds, A);
     return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, uint16_t>), grid, dim3(256), lds, A);
 }
 
 /* The types with a Wq<T> (the WMMA kernel's B-fragment decoder): the only ones gg_launch_wm takes, so
- * both GEMMs ask this before choosing it. IQ4_NL and the float form have none and stay on the tiled
- * kernel at every M past the decode bands. */
+ * both GEMMs ask this (and gg_wm_k) before choosing it. IQ4_NL and the float form have none and stay on
+ * the tiled kernel at every M past the decode bands. */
 constexpr bool gg_wm_type(int ty) {
     return ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS || ty == GG_Q8_0 || ty == GG_Q6_K ||
-           ty == GG_Q5_K || ty == GG_Q4_0 || ty == GG_Q4_K || ty == GG_IQ4_XS || ty == GG_Q2_0 || ty == GG_Q1_0;
+           ty == GG_Q5_K || ty == GG_Q4_0 || ty == GG_Q4_K || ty == GG_IQ4_XS || ty == GG_Q2_0 || ty == GG_Q1_0 ||
+           ty == GG_Q5_1;
 }
 
 int gg_launch_wm(RadStream s, int ty, bool moe, bool f32out, const GgTiledArgs& A, dim3 grid) {
@@ -4079,6 +4175,7 @@ int gg_launch_wm(RadStream s, int ty, bool moe, bool f32out, const GgTiledArgs& 
     case GG_IQ4_XS: return gg_launch_wm_t<GG_IQ4_XS>(moe, f32out, s, A, grid);
     case GG_Q2_0: return gg_launch_wm_t<GG_Q2_0>(moe, f32out, s, A, grid);
     case GG_Q1_0: return gg_launch_wm_t<GG_Q1_0>(moe, f32out, s, A, grid);
+    case GG_Q5_1: return gg_launch_wm_t<GG_Q5_1>(moe, f32out, s, A, grid);
     default: return R4D_NO(RAD_E_DTYPE);
     }
 }
@@ -4220,9 +4317,9 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     A.y = y->data; A.y_ld = y_ld;
     A.M = (int)M; A.N = (int)N; A.K = (int)K;
     A.x_al = x_al; A.tab_bytes = (int)tb;
-    /* The WMMA kernel (factored scales) for the block types with a Wq<T> (not iq4_nl, q5_1 or the float
-     * form). */
-    if (x_al && gg_wm_type(ty) && K % (2 * kWmS) == 0 && (N + kWmBN - 1) / kWmBN <= 65535) {
+    /* The WMMA kernel (factored scales) for the block types with a Wq<T> (not iq4_nl or the float form), at
+     * whole slab pairs of K, or an odd count of slabs for gg_wm_odd's types (bf16 output). */
+    if (x_al && gg_wm_type(ty) && gg_wm_k(ty, K, logits) && (N + kWmBN - 1) / kWmBN <= 65535) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (M + bmw - 1) / bmw, gyw = (N + kWmBN - 1) / kWmBN;
         return gg_launch_wm(s, ty, false, logits, A, dim3((unsigned)gx, (unsigned)gyw));
@@ -4434,10 +4531,11 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.tab_bytes = (int)tb;
     /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them), the K-quants, q8_0 and q4_0 (a
      * llama.cpp Q4_K_M / Q5_K_M / Q6_K / Q8_0 MoE, the iq4_xs gates and ups some Q4_K_M files keep, and the
-     * Q4_0 MTP block those files carry), and q2_0 and q1_0 (Prism's Bonsai files): 16 MT-row tiles.
-     * gg_launch_wm_t builds the MoE form for all eleven; at prefill the scalar f32 tiled kernel below made
-     * the q5_K experts' GEMM 9-12x slower a call than IQR's on an R9700. */
-    if (A.x_al && gg_wm_type(ty) && K % (2 * kWmS) == 0) {
+     * Q4_0 MTP block those files carry), q2_0 and q1_0 (Prism's Bonsai files), and q5_1 (Flash-Next's
+     * down experts, K = 640: an odd count of slabs, as its q8_0 downs): 16 MT-row tiles. gg_launch_wm_t
+     * builds the MoE form for all twelve; at prefill the scalar f32 tiled kernel below made the q5_K
+     * experts' GEMM 9-12x slower a call than IQR's on an R9700. */
+    if (A.x_al && gg_wm_type(ty) && gg_wm_k(ty, K, false)) {
         const int bmw = 16 * gg_wm_mt(ty);
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
         if (gy > 65535 || gx > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
