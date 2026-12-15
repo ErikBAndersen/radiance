@@ -561,6 +561,26 @@ void pack_q4_0(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+/* q5_0: unpack_q5_0 run backwards. Its codes are q - 16 in five bits, so q is the code with the
+ * top bit flipped; value j's four low bits go to qs[j % 16] (j < 16 low nibble, else high), its
+ * fifth to bit j of qh; d is the scale plane. */
+void pack_q5_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q5_0* b = (block_q5_0*)v;
+    BitsIn c(row[0]);
+    uint8_t q[QK5_0];
+    for (int64_t i = 0; i < nb; ++i) {
+        uint32_t qh = 0;
+        for (int j = 0; j < QK5_0; ++j) {
+            q[j] = (uint8_t)(c.get(5) ^ 16u);
+            qh |= (uint32_t)(q[j] >> 4) << j;
+        }
+        for (int j = 0; j < QK5_0 / 2; ++j)
+            b[i].qs[j] = (uint8_t)((q[j] & 15) | (q[j + QK5_0 / 2] & 15) << 4);
+        for (int k = 0; k < 4; ++k) b[i].qh[k] = (uint8_t)(qh >> (8 * k));
+        b[i].d = get16(row[1], i);
+    }
+}
+
 /* q5_1: unpack_q5_1 run backwards. Value j's four low bits go to qs[j % 16] (j < 16 low nibble,
  * else high), its fifth to bit j of qh; d is the scale plane, m the min plane's negation. */
 void pack_q5_1(const uint8_t* const* row, int64_t nb, void* v) {
@@ -770,6 +790,7 @@ const PackEntry kPacks[] = {
     { GGML_TYPE_IQ4_NL,  pack_iq4_nl },
     { GGML_TYPE_IQ4_XS,  pack_iq4_xs },
     { GGML_TYPE_Q4_0,    pack_q4_0 },
+    { GGML_TYPE_Q5_0,    pack_q5_0 },
     { GGML_TYPE_Q5_1,    pack_q5_1 },
     { GGML_TYPE_IQ2_XXS, pack_iq2_xxs },
     { GGML_TYPE_IQ3_XXS, pack_iq3_xxs },
