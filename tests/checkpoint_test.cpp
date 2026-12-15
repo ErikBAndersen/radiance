@@ -2947,6 +2947,16 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(ckpt_resolve(ck, prog, "mix", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "different block types"));
+        /* Not imported, but still read as values, which a recipe's cast or rtn rule then stores
+         * (Swift 1.5 Flash-Next's ssm_inz: a Q6_K attn_qkv joined with a Q4_K attn_gate): each
+         * piece decoded by its own type, here rows 1-2 across the join. */
+        CHECK_EQ(w.rows, (int64_t)4);
+        CHECK_EQ(w.cols, (int64_t)256);
+        std::vector<float> want((size_t)(4 * 256)), got((size_t)(2 * 256));
+        lq::ggml::dequant_of(12)(s.bytes.data(), want.data(), 2 * 256);
+        lq::ggml::dequant_of(14)(k6.bytes.data(), want.data() + 2 * 256, 2 * 256);
+        REQUIRE_EQ(ckpt_rows_f32(w, 1, 2, got.data(), &why), RAD_OK);
+        CHECK_EQ(std::memcmp(got.data(), want.data() + 256, got.size() * 4), 0);
         REQUIRE_EQ(ckpt_resolve(ck, prog, "across", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "joined along a column"));
