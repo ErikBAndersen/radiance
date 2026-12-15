@@ -1433,14 +1433,15 @@ TEST(vocab_ggml_ops_read_native_blocks) {
 }
 
 /* embed_lookup_planes over the planes libquant imports a GGUF table as (llama.cpp's blocks
- * unpacked: IQ4_NL's u4 codes into a 16-entry table with an f16 scale per 32, Q8_0's i8 codes and
- * Q4_0's i4 codes with no table) gathers each id's row equal to llama.cpp's dequantize_row_<type>
+ * unpacked: IQ4_NL's u4 codes into a 16-entry table with an f16 scale per 32, Q8_0's i8 codes,
+ * Q4_0's i4 codes and Q5_0's i5 codes with no table) gathers each id's row equal to llama.cpp's dequantize_row_<type>
  * of the same blocks, bit for bit; padding and an id past the vocabulary as embed_lookup. */
 TEST(embed_lookup_planes_gathers_imported_ggml_tables_in_place) {
     uint64_t seed = 0xE16A11u;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
     int ran = 0;
-    for (uint32_t type : { 20u /* iq4_nl */, 8u /* q8_0 */, 2u /* q4_0: skipped while it has no native reader */ }) {
+    for (uint32_t type : { 20u /* iq4_nl */, 8u /* q8_0 */, 2u /* q4_0: skipped while it has no native reader */,
+                           6u /* q5_0: Swift 1.5 Flash-Next's Q4_K_M n-gram table */ }) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(type);
         if (!k || !lq::ggml::dequant_of(type)) continue;
         ++ran;

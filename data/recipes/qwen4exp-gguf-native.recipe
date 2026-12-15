@@ -14,7 +14,8 @@
 #
 # --add supplies the n-gram table when the split's second file is not at hand (the engram files
 # hold only per_layer_token_embd.weight), and replaces a table the file holds (LeanQwen-35B-A3B's
-# Q4_K_M keeps its own as Q5_0, which the reader does not import); --ngram-table at serve time may
+# Q4_K_M keeps its own as Q5_0, as Swift 1.5 Flash-Next's Q4_K_M does: llama.cpp's fallback for a
+# Q4_K row of 160, which the reader imports as its planes); --ngram-table at serve time may
 # replace it. --max-ctx bounds the QSA score plane declare sizes, which the GGUF's 1M context would
 # overrun; the container does not record it.
 #

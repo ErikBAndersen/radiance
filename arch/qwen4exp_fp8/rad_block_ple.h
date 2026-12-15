@@ -221,8 +221,8 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
     const bool known = weight_enc(b, tn, &te);
     table_bf16 = known && rad_enc_is(&te, "plain") && te.n_planes == 1 &&
                  te.plane[0].dtype == RAD_BF16;
-    /* Or a GGUF's own blocks as their affine planes (--ngram-table with a Q8_0, IQ4_NL or Q4_0
-     * table, the planes rad-convert's GGUF import writes): codes, a scale per group of a row and an
+    /* Or a GGUF's own blocks as their affine planes (--ngram-table with a Q8_0, IQ4_NL, Q4_0 or
+     * Q5_0 table, the planes rad-convert's GGUF import writes): codes, a scale per group of a row and an
      * optional codebook. No gather reads llama.cpp's blocks where they lie, so the engine holds
      * them unpacked in RAM, and embed_lookup_planes reads those planes in place, as deepseek41
      * reads its Engram table. A scale over a whole row or the whole table is the E4M3 form. */
