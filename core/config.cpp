@@ -1064,6 +1064,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    (default) is 8 intervals where routed experts are read from\n"
                 "                                    host memory and 0 elsewhere; 0 spans every lone prefill",
                 &Config::prefill_span_min, 0, INT64_MAX),
+        opt_auto("--prefill-stage-min", "N",
+                "the smallest lone prefill step, in tokens, that copies\n"
+                "                                    routed layers' pooled experts onto the card ahead of use\n"
+                "                                    rather than reading them over the link in place: auto\n"
+                "                                    (default) is the step that routes ~90% of a layer's experts",
+                &Config::prefill_stage_min, 1, INT64_MAX),
         /* A total, not per sequence: the snapshot store is one pool of N slots
          * (KVManager::set_checkpoint_store). */
         opt_custom("--checkpoint-slots", "N",

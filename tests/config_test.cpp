@@ -538,6 +538,22 @@ TEST(the_span_pass_and_the_span_minimum_need_a_span) {
     CHECK_EQ(parse_fresh({ "--prefill-span-min", "auto" }), RAD_OK);
 }
 
+/* --prefill-stage-min auto|N: auto by default, a positive count or auto, nothing else; it needs no
+ * other option (every expert_tiered model has a stager). */
+TEST(the_stage_minimum_is_auto_or_a_positive_count) {
+    LogGuard lg;
+    Config d;
+    CHECK_EQ(d.prefill_stage_min, -1);
+    Config c;
+    CHECK_EQ(parse({ "--prefill-stage-min", "256" }, &c), RAD_OK);
+    CHECK_EQ(c.prefill_stage_min, 256);
+    CHECK_EQ(parse({ "--prefill-stage-min", "auto" }, &c), RAD_OK);
+    CHECK_EQ(c.prefill_stage_min, -1);
+    CHECK_EQ(parse_fresh({ "--prefill-stage-min", "0" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--prefill-stage-min", "-1" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--prefill-stage-min", "1k" }), RAD_E_INVAL);
+}
+
 /* A budget flag takes a whole number; a typo is refused rather than read as 0 or its prefix. */
 TEST(a_numeric_flag_refuses_what_is_not_a_number) {
     Config c;
@@ -702,6 +718,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--prefill-tail-snapshot", { "off" } },
         { "--prefill-span-first", { "on" } },
         { "--prefill-span-min", { "4096", "--prefill-span", "2" } },
+        { "--prefill-stage-min", { "256" } },
         { "--checkpoint-slots", { "4" } }, { "--checkpoint-dir", { "/tmp/ckpts" } },
         { "--checkpoint-io", { "buffered" } },
         { "--checkpoint-staging-slots", { "8" } },
