@@ -7201,6 +7201,12 @@ TEST(a_qwen4exp_gguf_takes_llama_cpp_mtp_only_file_beside_it) {
     write_gguf(dir + "/mtp.gguf", mtp_kvs({ { "tokenizer.chat_template", 8, 0, { "x" } } }),
                { te, eh });
     write_gguf(dir + "/mtp-copy.gguf", mtp_kvs({}), { te_other, eh });
+    /* The base model's MTP file beside a fine-tune: its copy another type (F16 for the trunk's
+     * F32), and one of another vocabulary (shape). */
+    GTensor te_f16{ "token_embd.weight", 1, te.ne, std::vector<uint8_t>(te.bytes.size() / 2) };
+    write_gguf(dir + "/mtp-type.gguf", mtp_kvs({}), { te_f16, eh });
+    write_gguf(dir + "/mtp-shape.gguf", mtp_kvs({}),
+               { split_f32("token_embd.weight", { (uint64_t)H, 5 }, {}), eh });
     std::vector<GKv> other = mtp_kvs({});
     for (GKv& kv : other)
         if (kv.key == "qwen4exp.ssm.state_size") kv.num = 64;
@@ -7222,11 +7228,39 @@ TEST(a_qwen4exp_gguf_takes_llama_cpp_mtp_only_file_beside_it) {
         /* An MTP block counted twice. */
         CHECK_EQ(ck.add_file(dir + "/mtp.gguf"), (int)RAD_E_INVAL);
     }
-    for (const char* f : { "/mtp-copy.gguf", "/mtp-key.gguf", "/mtp-trunk.gguf" }) {
+    for (const char* f : { "/mtp-copy.gguf", "/mtp-type.gguf", "/mtp-shape.gguf", "/mtp-key.gguf",
+                           "/mtp-trunk.gguf" }) {
         Checkpoint ck;
         open_split(ck, dir);
         if (ck.add_file(dir + f) != RAD_E_FORMAT) {
             fprintf(stderr, "    %s was not refused\n", f);
+            CHECK(false);
+        }
+    }
+    /* --mtp-trunk-copies: a differing copy of the trunk's shape is left out, named, and the
+     * trunk's read; another shape, a differing key and a trunk layer's tensor are still refused. */
+    for (const char* f : { "/mtp-copy.gguf", "/mtp-type.gguf" }) {
+        Checkpoint ck;
+        open_split(ck, dir);
+        ck.set_mtp_trunk_copies(true);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + f); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(has(log, "'token_embd.weight' ("));
+        CHECK(has(log, "the MTP head reads the trunk's"));
+        CHECK(has(log, "differing, the trunk's read in their place: token_embd.weight"));
+        const SrcTensor* t = ck.find("token_embd.weight");
+        REQUIRE(t != nullptr);
+        CHECK(t->bytes == (int64_t)te.bytes.size() && std::memcmp(t->data, te.bytes.data(), te.bytes.size()) == 0);
+        const char* n = ck.meta().get("mtp_num_hidden_layers");
+        CHECK_EQ(std::string(n ? n : ""), std::string("1"));
+    }
+    for (const char* f : { "/mtp-shape.gguf", "/mtp-key.gguf", "/mtp-trunk.gguf" }) {
+        Checkpoint ck;
+        open_split(ck, dir);
+        ck.set_mtp_trunk_copies(true);
+        if (ck.add_file(dir + f) != RAD_E_FORMAT) {
+            fprintf(stderr, "    %s was not refused with --mtp-trunk-copies\n", f);
             CHECK(false);
         }
     }

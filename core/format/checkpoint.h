@@ -179,6 +179,11 @@ public:
      * n-gram table alone replaces the table the first GGUF holds, and says so, and an MTP file's
      * copy of a trunk tensor equal byte for byte is read from the trunk. */
     int add_file(const std::string& path);
+    /* Before add_file(): an MTP file's copy of a trunk tensor (token_embd, output) that is the
+     * trunk's shape but not its bytes -- the MTP file of the base model beside a fine-tune, or one
+     * quantised to another type -- is left out and the head reads the trunk's, each named in a
+     * warning, instead of the file being refused (rad-convert --mtp-trunk-copies). */
+    void set_mtp_trunk_copies(bool on) { mtp_trunk_copies_ = on; }
     /* Every tensor whose name starts with `from` renamed to start with `to` instead: a release
      * saved from the bare model (transformers' Qwen3_5Model writes `language_model.*`) read under
      * the names its full model's checkpoint has (`model.language_model.*`). A name it would land on
@@ -342,6 +347,7 @@ private:
     int gguf_layouts();
     bool delta_net_ready(const std::string& arch) const;
     bool gguf_layouts_pending_ = false;
+    bool mtp_trunk_copies_ = false;
     void detect_import();
     /* Inkling 2 stores each expert's gate and up rows interleaved (row 2i gate, 2i+1 up); the
      * engine reads [gate; up]. Permutes w13 and its scale rows, owned, before anything reads them. */
