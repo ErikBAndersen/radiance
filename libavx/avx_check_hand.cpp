@@ -4729,6 +4729,7 @@ void ds41_cases(std::vector<Hand>& hs) {
         { "iq2_xxs", 256, 66,  { 0 } },
         { "iq1_s",   256, 50,  { 0 } },
         { "q5_1",    32,  24,  { 0, 2 } },
+        { "q5_0",    32,  22,  { 0 } },
     };
     uint64_t seed = 0x2545F4914F6CDD1Dull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };

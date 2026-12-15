@@ -1127,6 +1127,7 @@ TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
         { "q2_0",    42, { offsetof(lq::ggml::block_q2_0, d) } },    /* Prism's Ternary Bonsai */
         { "q1_0",    41, { offsetof(lq::ggml::block_q1_0, d) } },    /* Prism's Bonsai */
         { "q5_1",    7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
+        { "q5_0",    6,  { offsetof(lq::ggml::block_q5_0, d) } },
     };
     uint64_t seed = 0x2545F4914F6CDD1Dull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
@@ -1291,6 +1292,7 @@ TEST(moe_gemm_ggml_routes_rows_to_native_block_experts) {
         { "q2_0",    42, { offsetof(lq::ggml::block_q2_0, d) } },
         { "q1_0",    41, { offsetof(lq::ggml::block_q1_0, d) } },
         { "q5_1",    7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
+        { "q5_0",    6,  { offsetof(lq::ggml::block_q5_0, d) } },
     };
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
