@@ -24,6 +24,7 @@
  * Timing: 3 warm-up calls, then 20 calls each between two events; the median and the minimum a call. It is
  * the op's time on an otherwise idle card, not a claim about a serve step.
  */
+#include <chrono>
 #include "rad_abi.h"
 #include "rad_device.h"
 #include "rad_plugin.h"
@@ -161,23 +162,18 @@ struct Timed { double med = -1, mn = -1; };
 
 template <class F>
 Timed time_calls(F&& call, RadStream s) {
+    /* Host clock around each call + a stream sync: rad_event_elapsed_ms returned 0 for every pair on the AQL
+     * backend (out-20261215-150406), so device events are not used. The sync adds launch latency (tens of us)
+     * to every sample; the comparison between the two libraries carries the same overhead. */
     for (int i = 0; i < 3; ++i) OK(call());
     OK(rad_stream_sync(s));
-    std::vector<RadEvent> ev(21);
-    for (auto& e : ev) OK(rad_event_create(&e));
-    OK(rad_event_record(ev[0], s));
-    for (int i = 0; i < 20; ++i) {
-        OK(call());
-        OK(rad_event_record(ev[i + 1], s));
-    }
-    OK(rad_event_sync(ev[20]));
     std::vector<double> ms(20);
     for (int i = 0; i < 20; ++i) {
-        float t = 0;
-        OK(rad_event_elapsed_ms(ev[i], ev[i + 1], &t));
-        ms[i] = t;
+        const auto t0 = std::chrono::steady_clock::now();
+        OK(call());
+        OK(rad_stream_sync(s));
+        ms[i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
-    for (auto& e : ev) rad_event_destroy(e);
     std::sort(ms.begin(), ms.end());
     return { (ms[9] + ms[10]) / 2, ms[0] };
 }
