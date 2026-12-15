@@ -1311,6 +1311,20 @@ if(TARGET r4d_ggml_wm_device_test)
   endif()
 endif()
 
+# r4d_ggml_wm_ab <libr4d.so> [<baseline libr4d.so>] [case]: moe_gemm_ggml and gemm_nt_ggml at
+# Qwen3.8-Flash-Next's prefill shapes (q5_1 and q8_0 downs at K = 640, q4_K gate/up at K = 2560), each
+# library held to a double reference over libquant's dequantiser, the two compared, and timed. A card
+# bench run by hand, not a ctest entry.
+if(RAD_HIP_FOUND AND TARGET libr4d)
+  add_executable(r4d_ggml_wm_ab r4d_ggml_wm_ab.cpp)
+  target_link_libraries(r4d_ggml_wm_ab PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
+  target_include_directories(r4d_ggml_wm_ab PRIVATE ${CMAKE_SOURCE_DIR}/libquant ${CMAKE_SOURCE_DIR}/core
+                                                    ${CMAKE_SOURCE_DIR}/abi ${CMAKE_BINARY_DIR}/rad_include)
+  set_target_properties(r4d_ggml_wm_ab PROPERTIES ENABLE_EXPORTS ON
+                                                  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  add_dependencies(r4d_ggml_wm_ab libr4d)
+endif()
+
 # Large BF16 GEMMs require real device memory; ordinary host entries skip them.
 if(TARGET r4d_bf16_capacity_test)
   set_target_properties(r4d_bf16_capacity_test PROPERTIES ENABLE_EXPORTS ON)
