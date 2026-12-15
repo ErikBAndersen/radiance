@@ -3369,6 +3369,139 @@ TEST(a_qwen4exp_gguf_at_the_flash_next_geometry_lints_clean) {
     }
 }
 
+/* ukisai's Swift 1.5 Qwen3.8-Flash-Next Q4_K_M (a fine-tune of Flash-Next, three split files) with the
+ * base model's MTP file added, as the reader and rad-convert give it: Flash-Next's geometry with
+ * llama.cpp's Q4_K_M mix, where every row that is not whole 256-value blocks fell back from q4_K to
+ * q5_0 (and from q6_K to q8_0): the down experts are q5_0 but in 24 layers (0-5, every third from 8,
+ * 42-47: q8_0), gates and ups q4_K, the n-gram table q5_0 (i5 codes, a scale per 32), token_embd
+ * q4_K, output q6_K, the shared experts q8_0 or q6_K, ssm_out q8_0 or q4_K (kept in llama.cpp's
+ * tiled order as ssm_tiled_out where its blocks span two value heads), attn_q q4_K or q6_K,
+ * attn_output q5_K. Its delta nets' attn_qkv (q6_K) and attn_gate (q4_K) cannot join as one block
+ * weight, so ssm_inz is the bf16 rad-convert's --quant cast gives (plain here). At max_spec 0 and
+ * 2: every routed GEMM reads its stored type, the q5_0 downs at K = 640; decode, prefill and mixed
+ * steps lint clean. */
+TEST(a_qwen4exp_gguf_at_swift_1_5_flash_next_q4_k_m_lints_clean) {
+    static const char* keys[] = {
+        "gguf_source", "hc_count", "hc_lowrank", "full_attention_interval",
+        "partial_rotary_factor", "linear_num_key_heads", "linear_num_value_heads",
+        "linear_key_head_dim", "linear_value_head_dim", "linear_conv_kernel_dim",
+        "output_gate_type", "num_experts", "num_experts_per_tok",
+        "shared_expert_intermediate_size", "ple_layer_ids", "ple_embed_dim",
+        "ngram_size", "heads_per_ngram", "eos_token_id", "split_ngram_parts",
+        "ple_conv_kernel_size", "ngram_vocab_size_base",
+        "make_ngram_vocab_size_divisible_by", "indexer_budget",
+        "indexer_compress_ratio", "indexer_n_heads", "indexer_head_dim",
+        "rope_parameters.mrope_interleaved", "rope_parameters.mrope_section",
+        "mtp_num_hidden_layers",
+    };
+    static const char* vals[] = {
+        "1", "4", "320", "4",
+        "0.25", "16", "48",
+        "128", "128", "4",
+        "sigmoid", "512", "10",
+        "640", "2", "2560",
+        "3", "8", "248044", "1",
+        "4", "20000003",
+        "128", "2048",
+        "4", "4", "128",
+        "true", "11 11 10",
+        "1",
+    };
+    RadModelMeta meta{};
+    meta.arch_id     = "qwen4exp";
+    meta.name        = "test-swift-1.5-flash-next-q4km";
+    meta.quant       = "gguf_ftype_15";
+    meta.n_layers    = 48;
+    meta.n_embd      = 2560;
+    meta.n_head      = 24;
+    meta.n_head_kv   = 2;
+    meta.head_dim    = 256;
+    meta.n_ff        = 640;
+    meta.n_vocab     = 248320;
+    meta.n_ctx_train = 262144;
+    meta.rms_eps     = 1e-6f;
+    meta.rope_theta  = 1e7f;
+    meta.rope_scale  = 1.0f;
+    meta.n_kv        = (int)(sizeof(keys) / sizeof(keys[0]));
+    meta.kv_key      = keys;
+    meta.kv_val      = vals;
+
+    using namespace lq::ggml;
+    const RadEncoding q8 = encoding_of(GGML_TYPE_Q8_0), q50 = encoding_of(GGML_TYPE_Q5_0);
+    const RadEncoding q4k = encoding_of(GGML_TYPE_Q4_K), q5k = encoding_of(GGML_TYPE_Q5_K);
+    const RadEncoding q6k = encoding_of(GGML_TYPE_Q6_K);
+    /* The q8_0 down layers (Q4_K_M's "more bits" layers), the delta nets whose ssm_out is q4_K,
+     * the full-attention layers whose attn_q is q6_K and the layers whose shared experts are q8_0,
+     * as the three files' headers list them; every other layer's as the general rule below says. */
+    const std::vector<int> down8 = { 0, 1, 2, 3, 4, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38, 41,
+                                     42, 43, 44, 45, 46, 47 };
+    const std::vector<int> out4k = { 5, 6, 9, 10, 13, 14, 17, 18, 21, 22, 25, 26, 29, 30, 33, 34,
+                                     37, 38 };
+    const std::vector<int> q6 = { 3, 15, 27, 39, 43, 47 };
+    std::vector<int> sh8 = { 0, 1, 2, 3, 4, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35, 38, 41,
+                             42, 43, 44, 45, 46, 47 };
+    for (const int spec : { 0, 2 }) {
+        RadBuilder b;
+        /* First key a name contains wins: the MTP block's and the listed layers' before the rest. */
+        b.encs = {
+            { "blk.48.ffn_gate_up_exps", q8 }, { "blk.48.ffn_gate_exps", q8 }, { "blk.48.ffn_up_exps", q8 },
+            { "blk.48.ffn_down_exps", q8 },    { "blk.48.attn_qg", q8 },       { "blk.48.attn_output", q8 },
+            { "blk.48.ffn_gate_up_shexp", q8 },
+        };
+        for (int l : down8) b.encs.push_back({ "blk." + std::to_string(l) + ".ffn_down_exps", q8 });
+        for (int l : out4k) b.encs.push_back({ "blk." + std::to_string(l) + ".ssm_tiled_out", q4k });
+        for (int l : q6) b.encs.push_back({ "blk." + std::to_string(l) + ".attn_qg", q6k });
+        for (int l : sh8) b.encs.push_back({ "blk." + std::to_string(l) + ".ffn_gate_up_shexp", q8 });
+        const std::vector<std::pair<std::string, RadEncoding>> rest = {
+            { "ffn_gate_up_exps", q4k }, { "ffn_gate_exps", q4k }, { "ffn_up_exps", q4k },
+            { "ffn_down_exps", q50 },
+            { "ssm_out", q8 },           { "attn_qg", q4k },       { "attn_k.", q8 },
+            { "attn_v.", q8 },           { "attn_output", q5k },   { "ffn_gate_up_shexp", q6k },
+            { "ffn_down_shexp", q8 },    { "ple_key", q4k },       { "ple_value", q4k },
+            { "ple_ngram", q50 },        { "token_embd", q4k },    { "output.weight", q6k },
+        };
+        b.encs.insert(b.encs.end(), rest.begin(), rest.end());
+        RadBuildCtx build = spec_ctx(0, 1, spec);
+        build.max_ctx = 65536;
+        REQUIRE_EQ(qwen4exp_fp8::declare(&b, &meta, &build), RAD_OK);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].have_mtp, spec > 0);
+
+        const RecWeight* ple = find_w(b, "blk.1.ple_ngram.weight");
+        REQUIRE(ple != nullptr);
+        CHECK_EQ(ple->d.shape[0], (int64_t)320001536);
+        CHECK_EQ(ple->d.shape[1], (int64_t)160);
+        /* The table's codes are q5_0's i5, gathered by embed_lookup_planes. */
+        int gathers = 0;
+        for (const RecOp& o : b.ops)
+            if (o.op == "embed_lookup_planes") ++gathers;
+        CHECK(gathers >= 1);
+        CHECK(find_w(b, "blk.5.ssm_tiled_out.weight") != nullptr);
+        CHECK(find_w(b, "blk.4.ssm_tiled_out.weight") == nullptr);
+        CHECK(find_w(b, "blk.41.ssm_tiled_out.weight") == nullptr);
+
+        std::map<std::string, int> moe;
+        for (const RecOp& o : b.ops)
+            if (o.op == "moe_gemm_ggml")
+                moe[pstr(&o, "type") + " N=" + std::to_string(pint(&o, "N")) + " K=" + std::to_string(pint(&o, "K"))] += 1;
+        const size_t kinds = moe.size();
+        if (kinds != (size_t)(spec ? 4 : 3))
+            for (const auto& [k, n] : moe) fprintf(stderr, "    moe_gemm_ggml %s: %d\n", k.c_str(), n);
+        CHECK_EQ(kinds, (size_t)(spec ? 4 : 3));
+        CHECK_EQ(moe["q5_0 N=2560 K=640"], 24);              /* the q5_0 downs */
+        CHECK_EQ(moe["q8_0 N=2560 K=640"], 24 + (spec ? 1 : 0));  /* the q8_0 downs (and the head's) */
+        CHECK_EQ(moe["q4_K N=1280 K=2560"], 48);             /* the fused gate_up */
+        CHECK_EQ(moe["q8_0 N=1280 K=2560"], spec ? 1 : 0);   /* the head's */
+
+        const auto dec = kit(b, { 1, 1, 1, 1 }, {});
+        const auto pre = kit(b, {}, { 32, 32 });
+        const auto mix = kit(b, { 1, 1 }, { 6 }, 12);
+        for (const Kit* k : { dec.get(), pre.get(), mix.get() }) {
+            const auto v = run_passes(b, qwen4exp_fp8::step, { k });
+            CHECK_PASSES(b, v);
+        }
+    }
+}
+
 TEST(qwen4exp_yarn_reaches_attention_indexer_and_compressed_keys) {
     RadModelMeta meta = qwen4exp_meta();
     std::vector<const char*> keys(meta.kv_key, meta.kv_key + meta.n_kv);
