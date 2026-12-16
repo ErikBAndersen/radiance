@@ -219,6 +219,7 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         if (!widen && !narrow && !hc_quant) {
             char e[256];
             rad_enc_format(&w.enc, e, sizeof e);
+            prog_.dtype_refusals.push_back({ w.source, d->dtype, n });
             return err(RAD_E_DTYPE, "weight '%s' is declared %s, and '%s' holds %s as %s: only an "
                                     "exact widening or narrowing is done at load; anything else "
                                     "is a quantisation, which a recipe does before the container "
@@ -368,6 +369,12 @@ int Builder::lookup_source(const std::string& name, WeightSource* out) {
     if (st == RAD_OK) source_cache_.emplace(name, std::make_pair(st, ws));
     *out = ws;
     return st;
+}
+
+int Builder::dtype_wanted(const char* source, uint32_t dtype) {
+    const std::string n = scoped(source);
+    prog_.dtype_refusals.push_back({ n, dtype, n });
+    return RAD_E_DTYPE;
 }
 
 int Builder::weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
@@ -3210,6 +3217,11 @@ int Builder::finish() {
     return status_;
 }
 
+static std::atomic<std::set<std::string>*> g_meta_reads{ nullptr };
+static std::mutex g_meta_reads_mu;
+
+void meta_record_reads(std::set<std::string>* into) { g_meta_reads.store(into); }
+
 }  /* namespace rad */
 
 /* ================================================================== the C surface */
@@ -3228,6 +3240,11 @@ int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int
                         uint32_t* rank) {
     if (!b) return RAD_E_INVAL;
     return B(b)->weight_encoding(source, out, shape, rank);
+}
+
+int rad_decl_dtype_wanted(RadBuilder* b, const char* source, uint32_t dtype) {
+    if (!b || !source || !*source) return RAD_E_INVAL;
+    return B(b)->dtype_wanted(source, dtype);
 }
 
 rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBufDecl* d) {
@@ -3484,7 +3501,13 @@ void rad_note(RadBuilder* b, const char* f, ...) {
 static const char* meta_lookup(const RadModelMeta* m, const char* key) {
     if (!m || !key || !m->kv_key || !m->kv_val) return nullptr;
     for (int i = 0; i < m->n_kv; ++i)
-        if (m->kv_key[i] && !std::strcmp(m->kv_key[i], key)) return m->kv_val[i];
+        if (m->kv_key[i] && !std::strcmp(m->kv_key[i], key)) {
+            if (std::set<std::string>* r = rad::g_meta_reads.load(std::memory_order_relaxed)) {
+                std::lock_guard<std::mutex> lk(rad::g_meta_reads_mu);
+                r->insert(key);
+            }
+            return m->kv_val[i];
+        }
     return nullptr;
 }
 
