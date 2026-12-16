@@ -107,6 +107,9 @@ struct HyperConn {
         const char* mix_down  = nullptr;   /* input_mix_weight_down.weight,  [lowrank, hc*n_embd] */
         const char* mix_up    = nullptr;   /* input_mix_weight_up.weight,    [hc*n_embd, lowrank] */
         const char* inject_w  = nullptr;   /* block_inject_weight.weight,    [hc, hc*n_embd] */
+        /* llama.cpp's [down|inject] in one tensor, [lowrank + hc, hc*n_embd], in place of
+         * mix_down and inject_w when set (a qwen4exp GGUF): row views of it, block for block. */
+        const char* down_inject = nullptr;
     };
 
     Geom   g{};
@@ -214,14 +217,17 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
                 name, (long long)c.hc, (long long)c.lowrank);
         return RAD_E_INVAL;
     }
-    if (!src.norm || !src.mix_down || !src.mix_up) return RAD_E_INVAL;
+    /* A fused [down|inject] stands for both. */
+    const char* const down_src = src.down_inject ? src.down_inject : src.mix_down;
+    const char* const inj_src  = src.down_inject ? src.down_inject : src.inject_w;
+    if (!src.norm || !down_src || !src.mix_up) return RAD_E_INVAL;
     /* The inject weight and the `inj` buffer must both be present or both absent. */
-    if (c.inject && (!src.inject_w || !w.inj)) {
+    if (c.inject && (!inj_src || !w.inj)) {
         fprintf(stderr, "radiance: %s: inject is on but %s is missing\n", name,
-                src.inject_w ? "the inj buffer" : "block_inject_weight");
+                inj_src ? "the inj buffer" : "block_inject_weight");
         return RAD_E_INVAL;
     }
-    if (!c.inject && (src.inject_w || w.inj)) {
+    if (!c.inject && (src.inject_w || src.down_inject || w.inj)) {
         fprintf(stderr, "radiance: %s: inject is off, so neither block_inject_weight nor an inj "
                         "buffer may be passed\n", name);
         return RAD_E_INVAL;
@@ -253,9 +259,17 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
     const char* un = nm.f("%s_up.weight", name);
     const char* in = nm.f("%s_inject.weight", name);
     RAD_ARCH_TRY(map_copy(b, nn, src.norm));
-    RAD_ARCH_TRY(map_copy(b, dn, src.mix_down));
+    /* The fused tensor's rows [0, lowrank) are the down matrix and the next hc the inject weight
+     * (llama.cpp's conversion/qwen4exp.py writes [down | inject]). */
+    if (src.down_inject)
+        RAD_ARCH_TRY(map_rows(b, dn, { { src.down_inject, 0, c.lowrank } }));
+    else
+        RAD_ARCH_TRY(map_copy(b, dn, src.mix_down));
     RAD_ARCH_TRY(map_copy(b, un, src.mix_up));
-    if (c.inject) RAD_ARCH_TRY(map_copy(b, in, src.inject_w));
+    if (c.inject && src.down_inject)
+        RAD_ARCH_TRY(map_rows(b, in, { { src.down_inject, (int)c.lowrank, c.hc } }));
+    else if (c.inject)
+        RAD_ARCH_TRY(map_copy(b, in, src.inject_w));
 
     /* The mixing matrices are bf16 or E4M3 rows with a per-group scale (lowrank 320 is 2.5 scale
      * blocks, so 128x128 tiles do not fit). Each is declared over all its planes at the codes'
@@ -265,6 +279,8 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
         fprintf(stderr, "radiance: %s: the mixing matrices are %s and %s; a connection reads both "
                         "as bf16 or both as E4M3 rows\n", name,
                 rad_dtype_name(mdt), rad_dtype_name(weight_codes_dtype(b, un, RAD_BF16)));
+        for (const char* m : { dn, un })
+            if (weight_codes_dtype(b, m, RAD_BF16) != RAD_BF16) rad_decl_dtype_wanted(b, m, RAD_BF16);
         return RAD_E_DTYPE;
     }
     /* Optional load-time BF16 -> E4M3 quantisation of the HC mixing matrices: halves the
