@@ -616,7 +616,7 @@ if(TARGET ref_test)
   target_include_directories(ref_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
 endif()
 
-if(TARGET nemotronh_test OR TARGET arch_test)
+if(TARGET nemotronh_test OR TARGET arch_test OR TARGET glm5next_test)
   add_library(rad_test_lq_ggml STATIC
     ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_planes.cpp
     ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_dequant.cpp
@@ -624,7 +624,7 @@ if(TARGET nemotronh_test OR TARGET arch_test)
   target_include_directories(rad_test_lq_ggml PUBLIC
     ${CMAKE_SOURCE_DIR}/libquant ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/core)
 endif()
-foreach(t nemotronh_test arch_test)
+foreach(t nemotronh_test arch_test glm5next_test)
   if(TARGET ${t})
     target_link_libraries(${t} PRIVATE rad_test_lq_ggml)
     target_compile_definitions(${t} PRIVATE RAD_ARCH_HAVE_GGML=1)
