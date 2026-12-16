@@ -1284,19 +1284,27 @@ TEST(a_rule_that_declines_a_gguf_block_tensor_is_an_error) {
     CHECK(!exists(d / "g.rad"));
 }
 
-/* With no recipe, a GGUF block tensor no kernel reads gets a `cast` rule to the dtype its op
- * declares, logged and recorded with the container's recipe; --no-auto-cast refuses the file. */
+/* With no recipe, a GGUF block tensor no kernel reads (here: a norm declared f32, which declare
+ * refuses over Q8_0 blocks) gets a `cast` rule to the dtype its op declares, logged and recorded
+ * with the container's recipe; --no-auto-cast refuses the file. */
 TEST(a_gguf_block_tensor_no_kernel_reads_is_cast_to_its_declared_dtype) {
     World& w = world();
     REQUIRE(w.ok);
     tiny::TempDir d("convert_gguf_cast");
     REQUIRE(write_llama_q8_norm_gguf(w, d / "llama.gguf"));
     std::string log;
-    CHECK_EQ(convert(d / "llama.gguf", { "-o", d / "g.rad" }, &log), 0);
-    CHECK(log.find("auto-cast blk.0.attn_norm.weight -> f32 (1 weight(s)): no kernel reads ") !=
-          std::string::npos);
+    /* The GGUF carries no vocabulary; the tiny model's tokenizer.json stands in. */
+    const std::string tok = w.ckpt + "/tokenizer.json";
+    const int rc = convert(d / "llama.gguf", { "-o", d / "g.rad", "--tokenizer", tok }, &log);
+    if (rc != 0) std::fprintf(stderr, "%s\n", log.c_str());
+    CHECK_EQ(rc, 0);
+    /* Declare refuses a plain f32 norm over Q8_0 blocks; the rule names layer 0, or every
+     * layer's attn_norm when the others are plain floats under one spelling. */
+    CHECK(log.find("auto-cast blk.") != std::string::npos);
+    CHECK(log.find("attn_norm.weight -> f32 (1 weight(s)): no kernel reads ") != std::string::npos);
     CHECK(exists(d / "g.rad"));
-    CHECK(convert(d / "llama.gguf", { "-o", d / "n.rad", "--no-auto-cast" }, &log) != 0);
+    CHECK(convert(d / "llama.gguf", { "-o", d / "n.rad", "--tokenizer", tok, "--no-auto-cast" },
+                  &log) != 0);
     CHECK(log.find("--no-auto-cast") != std::string::npos);
     CHECK(!exists(d / "n.rad"));
 }

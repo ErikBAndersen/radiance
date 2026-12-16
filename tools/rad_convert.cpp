@@ -1095,12 +1095,14 @@ int main(int argc, char** argv) {
     };
     /* A GGUF's blocks that no kernel reads for some op: small tensors the graph reads in bf16 by
      * design (Qwen4-Exp's ssm_ab, the hyper-connection mixers, an MTP fc, ...), the same facts a
-     * GGUF recipe would otherwise spell out per model. Each weight a dead op takes that is imported
-     * as GGUF blocks and that no rule of the caller's names gets a `cast` to the dtype the op
-     * declares it at (f32 or f16 if so, else bf16): one rule per name with its layer number as `*`
-     * when every weight of that spelling is such a weight, else one per name. Returns the rules'
-     * text (empty: nothing to add) and logs each rule. A GGUF's blocks are otherwise written as
-     * stored; --no-auto-cast refuses instead. */
+     * GGUF recipe would otherwise spell out per model. Each weight imported as GGUF blocks that no
+     * rule of the caller's names, and that a dead op takes or declare refused (a plain-dtype
+     * declaration over blocks, Program::dtype_refusals), gets a `cast` to the dtype the op declares
+     * it at (f32 or f16 if so, else bf16): one rule per name with its layer number as `*` when that
+     * spelling covers only such weights (after a refusal, whose declare stopped early: only GGUF
+     * tensors of the refused one's block type, or plain floats), else one per name. Returns the
+     * rules' text (empty: nothing to add) and logs each rule. A GGUF's blocks are otherwise
+     * written as stored; --no-auto-cast refuses instead. */
     auto auto_cast_rules = [&](const Program& p) -> std::string {
         if (!ck.is_gguf()) return {};
         static const std::regex layer_num(R"((^|\.)[0-9]+\.)");
@@ -1109,6 +1111,24 @@ int main(int argc, char** argv) {
         };
         struct Why { std::string dtype, what; };      /* the cast's dtype, "<encoding> for <op>" */
         std::map<std::string, Why> why_of;
+        std::set<std::string> refused;                /* names from p.dtype_refusals */
+        auto dtype_word = [](uint32_t dt) {
+            return std::string(dt == RAD_F32 ? "f32" : dt == RAD_F16 ? "f16" : "bf16");
+        };
+        auto castable = [&](const std::string& source) -> const Logical* {
+            const auto it = logical.find(source);
+            if (it == logical.end()) return nullptr;
+            const Logical& L = it->second;
+            return L.status == RAD_OK && L.src.ggml_blocks && !L.rule && !L.import_rule ? &L
+                                                                                       : nullptr;
+        };
+        for (const Program::DtypeRefusal& r : p.dtype_refusals)
+            if (const Logical* L = castable(r.source)) {
+                why_of.emplace(r.source, Why{ dtype_word(r.dtype),
+                                              enc_name(L->enc) + " where " + r.weight +
+                                                  " is declared " + rad_dtype_name(r.dtype) });
+                refused.insert(r.source);
+            }
         for (size_t i = 1; i < p.ops.size(); ++i) {
             bool any = false;
             for (const Band& bd : p.ops[i].bands)
@@ -1116,14 +1136,10 @@ int main(int argc, char** argv) {
             if (any) continue;
             for (const rad_weight h : p.ops[i].weights) {
                 if (h == 0 || h >= p.weights.size()) continue;
-                const auto it = logical.find(p.weights[h].source);
-                if (it == logical.end()) continue;
-                const Logical& L = it->second;
-                if (L.status != RAD_OK || !L.src.ggml_blocks || L.rule || L.import_rule) continue;
-                const uint32_t dt = p.weights[h].decl.dtype;
-                why_of.emplace(it->first,
-                               Why{ dt == RAD_F32 ? "f32" : dt == RAD_F16 ? "f16" : "bf16",
-                                    enc_name(L.enc) + " for " + p.ops[i].op });
+                if (const Logical* L = castable(p.weights[h].source))
+                    why_of.emplace(p.weights[h].source,
+                                   Why{ dtype_word(p.weights[h].decl.dtype),
+                                        enc_name(L->enc) + " for " + p.ops[i].op });
             }
         }
         if (why_of.empty()) return {};
@@ -1136,10 +1152,22 @@ int main(int argc, char** argv) {
         std::map<std::string, std::vector<std::string>> by_spelling;
         for (const auto& [n, w] : why_of) by_spelling[spelling(n)].push_back(n);
         std::string text;
+        /* After a refusal: every checkpoint tensor of the spelling is a plain float or a GGUF
+         * tensor of the refused one's block type. */
+        auto spelling_is_safe = [&](const std::string& sp, const std::string& n) {
+            const SrcTensor* t0 = ck.find(n);
+            if (!t0) return false;
+            for (const SrcTensor& t : ck.tensors())
+                if (t.rad_dtype == RAD_DT_INVALID && t.ggml != t0->ggml && spelling(t.name) == sp)
+                    return false;
+            return true;
+        };
         for (const auto& [sp, names] : by_spelling) {
-            bool whole = all[sp] == names.size();
+            bool whole = refused.count(names[0]) ? spelling_is_safe(sp, names[0])
+                                                 : all[sp] == names.size();
             for (const std::string& n : names)
-                whole = whole && why_of[n].dtype == why_of[names[0]].dtype;
+                whole = whole && why_of[n].dtype == why_of[names[0]].dtype &&
+                        refused.count(n) == refused.count(names[0]);
             for (size_t i = 0; i < (whole ? 1 : names.size()); ++i) {
                 const std::string pat = whole ? sp : names[i];
                 const Why& w = why_of[names[i]];
@@ -1164,14 +1192,24 @@ int main(int argc, char** argv) {
     for (int pass = 0;; ++pass) {
         prog = Program{};
         dead = 0;
+        bool refusal = false;
         for (size_t k = 0; k < widths.size(); ++k) {
             Program trial;
             ctx.kv_dtype = widths[k];
             if (rad_tools_declare(plugins, meta.m, ctx, &trial, {}, nullptr, provide,
                                   /*instances=*/false) < 0) {
+                /* A plain-dtype declaration over GGUF blocks: cast them and declare again. */
+                if (!no_auto_cast && pass < 16 && !trial.dtype_refusals.empty()) {
+                    prog = std::move(trial);
+                    refusal = true;
+                    break;
+                }
                 if (planning_errors())
                     RAD_ERR("the weights above could not be planned, and declare saw each of "
                             "them as the plain dtype it was declared at -- fix those first");
+                if (no_auto_cast && ck.is_gguf() && !trial.dtype_refusals.empty())
+                    RAD_ERR("(--no-auto-cast: without it, GGUF blocks declared as a plain dtype "
+                            "are cast to it)");
                 return 1;
             }
             const size_t d = dead_ops(trial);
@@ -1181,9 +1219,15 @@ int main(int argc, char** argv) {
             if (k == 0 || d < dead) { prog = std::move(trial); dead = d; }
             if (dead == 0) break;
         }
-        if (!dead || no_auto_cast || pass >= 4) break;
+        if (!refusal && (!dead || no_auto_cast || pass >= 16)) break;
         const std::string cast_text = auto_cast_rules(prog);
-        if (cast_text.empty()) break;
+        if (cast_text.empty()) {
+            if (!refusal) break;
+            planning_errors();
+            RAD_ERR("declare refused the weights above, and none is a GGUF block tensor a cast "
+                    "would serve");
+            return 1;
+        }
         if (std::string why; recipe.add_text(cast_text, "auto-cast (built in)", &why) < 0) {
             RAD_ERR("auto-cast: %s", why.c_str());
             return 1;

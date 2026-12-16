@@ -219,6 +219,7 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
         if (!widen && !narrow && !hc_quant) {
             char e[256];
             rad_enc_format(&w.enc, e, sizeof e);
+            prog_.dtype_refusals.push_back({ w.source, d->dtype, n });
             return err(RAD_E_DTYPE, "weight '%s' is declared %s, and '%s' holds %s as %s: only an "
                                     "exact widening or narrowing is done at load; anything else "
                                     "is a quantisation, which a recipe does before the container "

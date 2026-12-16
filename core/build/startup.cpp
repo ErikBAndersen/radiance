@@ -533,6 +533,7 @@ int rad_tools_declare(const LoadedPlugins& lp, const RadModelMeta& meta, const R
 
     int s = ap->arch_declare(&b, &meta, &ctx);
     if (s < 0) {
+        out->dtype_refusals = b.program().dtype_refusals;
         RAD_ERR("%s: rad_arch_declare returned %s", lp.arch_plugin.c_str(), rad_strerror(s));
         for (const auto& e : b.errors()) RAD_ERR("    %s", e.c_str());
         /* A plugin that needs an op it declared, and finds it resolved to no kernel, returns a
