@@ -46,9 +46,9 @@ set(RAD_SUITE_TEXT_TESTS
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
     trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS
-    checkpoint_test encoding_test format_test gen_config_test gen_lora_test hf_model_test
-    lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test quant_test
-    radfile_keep_test recipe_test torch_zip_test)
+    checkpoint_test encoding_test format_test gen_config_test gen_lora_test ggml_dequant_test
+    hf_model_test lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test
+    quant_test radfile_keep_test recipe_test torch_zip_test)
 set(RAD_SUITE_MISC_TESTS
     clef_test history_test hsdecide_test inkling2_vision_test laya_test mica_test mm_test mtp_couple_plan_test
     projection_test spechub_accept_test spechub_cooperative_test spechub_couple_test
