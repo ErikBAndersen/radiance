@@ -200,6 +200,60 @@ static int meta_merge_generation_config(const std::string& dir, MetaOwn* out) {
     return RAD_OK;
 }
 
+/* ---------------------------------------------------------------- a GGUF's general.sampling.*
+ *
+ * The same defaults as a GGUF carries them: llama.cpp's converter copies generation_config.json
+ * into `general.sampling.*` (gguf-py's Metadata.load), and llama.cpp serves a request that sends
+ * none with them (common_init_sampler_from_model). The four a container's sampling states are
+ * written under their generation_config.json names, so the engine reads them in the same place
+ * and a sidecar or a flag still overrides them. llama.cpp's temp <= 0 is greedy and top_k <= 0 is
+ * off, which this sampler spells 0; any other range check is gen_sampling_parse's. The other keys
+ * (penalties, XTC, mirostat, the sampler order) have no generation.* field, so each is named as
+ * not applied rather than dropped unseen. */
+static void meta_gguf_sampling(const GgufFile& g, MetaOwn* out) {
+    static const std::string kPrefix = "general.sampling.";
+    static const struct { const char* gguf; const char* gen; } kFields[] = {
+        { "temp", "temperature" }, { "top_k", "top_k" }, { "top_p", "top_p" },
+        { "min_p", "min_p" } };
+    auto stated = [](const GgufKV& kv) {
+        return log_sanitize(!kv.s.empty() ? kv.s.front()
+                            : !kv.f.empty() ? fmt("%g", kv.f.front())
+                            : !kv.i.empty() ? fmt("%lld", (long long)kv.i.front()) : "");
+    };
+    std::string took;
+    for (const auto& f : kFields) {
+        const GgufKV* kv = g.find(kPrefix + f.gguf);
+        if (!kv) continue;
+        const bool is_k = !std::strcmp(f.gguf, "top_k");
+        if (kv->is_array || kv->type == GGUF_BOOL || kv->type == GGUF_STR ||
+            (is_k && kv->i.empty())) {
+            RAD_WARN("%s: %s = %s is not applied: not %s", g.path().c_str(), kv->key.c_str(),
+                     stated(*kv).c_str(), is_k ? "an integer" : "a number");
+            continue;
+        }
+        std::string v;
+        if (is_k) v = fmt("%lld", (long long)std::max<int64_t>(kv->i.front(), 0));
+        else {
+            const double x = !kv->f.empty() ? kv->f.front() : (double)kv->i.front();
+            v = fmt("%g", !std::strcmp(f.gguf, "temp") && x < 0.0 ? 0.0 : x);
+        }
+        out->kv(std::string("generation.") + f.gen, v);
+        took += fmt("%s%s %s", took.empty() ? "" : ", ", f.gen, v.c_str());
+    }
+    if (!took.empty())
+        RAD_INFO("%s: sampling defaults from its general.sampling.*: %s (carried as generation.*, "
+                 "as a checkpoint's generation_config.json is)", g.path().c_str(), took.c_str());
+    for (const GgufKV& kv : g.kv()) {
+        if (!kv.key.starts_with(kPrefix)) continue;
+        bool mapped = false;
+        for (const auto& f : kFields) mapped = mapped || kv.key == kPrefix + f.gguf;
+        if (!mapped)
+            RAD_WARN("%s: %s = %s is not applied: a container's sampling defaults are temperature, "
+                     "top_k, top_p and min_p (the server's sampler flags set the others)",
+                     g.path().c_str(), log_sanitize(kv.key).c_str(), stated(kv).c_str());
+    }
+}
+
 /* ---------------------------------------------------------------- the preprocessor configs
  *
  * How images and video become patches, carried into the container like the sampling defaults.
@@ -1055,14 +1109,22 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out) {
         if (v.size() > 240) v.resize(240);
         out->kv(kv.key, v);
     }
+    meta_gguf_sampling(g, out);
 
-    /* The descriptor a safetensors release would carry. A float file type (0 all F32, 1 mostly
-     * F16, 32 mostly BF16) is unquantised and selects the bf16 plugin; any other names its
-     * quantisation, which no plugin serves directly. */
+    /* The descriptor a safetensors release would carry. Any file type names a quantisation as
+     * gguf_ftype_<n>, a float one (0 all F32, 1 mostly F16, 32 mostly BF16) among them, when the
+     * file is one a plugin reads by llama.cpp's names (gguf_source): the plugin that serves an
+     * architecture's GGUF files serves its unquantised ones too, and the quant-less claim of the
+     * same architecture (a safetensors plugin: Qwen3's retrieval one) reads none of them. Any
+     * other file keeps the empty descriptor for a float type. */
     int64_t ftype = 0;
     const bool typed = g.get_i64("general.file_type", &ftype);
-    out->quant = !typed || ftype == 0 || ftype == 1 || ftype == 32
-                     ? std::string() : fmt("gguf_ftype_%lld", (long long)ftype);
+    const bool is_float = !typed || ftype == 0 || ftype == 1 || ftype == 32;
+    const char* gs = out->get("gguf_source");
+    const bool by_gguf_names = gs && std::string(gs) == "1";
+    out->quant = is_float && !by_gguf_names ? std::string()
+               : !typed ? std::string("gguf_ftype_unknown")
+               : fmt("gguf_ftype_%lld", (long long)ftype);
     out->finish();
     return RAD_OK;
 }
