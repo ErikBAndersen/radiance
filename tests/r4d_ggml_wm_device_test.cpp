@@ -238,6 +238,7 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         { "q1_0", 41, { 0 } },      /* Bonsai */
         { "q5_1", 7,  { 0, 2 } },   /* Unsloth's Qwen3.8-Flash-Next UD-Q4_K_XL: most down experts */
         { "q5_0", 6,  { 0 } },      /* Swift 1.5 Flash-Next Q4_K_M: down experts where Q4_K was asked */
+        { "q4_1", 3,  { 0, 2 } },   /* Q4_1 files and the Q4_K_M mixes' small tensors */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
@@ -248,11 +249,11 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         /* Whole blocks, not a multiple of 256: an odd count of 128-value slabs, which the WMMA kernel
          * takes for q8_0 and q5_1 (Flash-Next's down projections are K = 640; K = 128 is a lone slab),
          * and the tiled kernel for q2_0, q1_0 and q5_0 (no WMMA form; Swift 1.5's q5_0 downs). */
-        if (ty.type == 42 || ty.type == 41 || ty.type == 7 || ty.type == 8 || ty.type == 6) {
+        if (ty.type == 42 || ty.type == 41 || ty.type == 7 || ty.type == 8 || ty.type == 6 || ty.type == 3) {
             dense(kg, ty, s, 64, 640);
             grouped(km, kg, ty, s, 160, 640);
         }
-        if (ty.type == 7 || ty.type == 8) {
+        if (ty.type == 7 || ty.type == 8 || ty.type == 3) {
             dense(kg, ty, s, 64, 128);
             grouped(km, kg, ty, s, 160, 128);
         }
@@ -274,6 +275,7 @@ TEST(ggml_device_rows_in_the_decode_bands_match_the_dequant) {
         { "q2_0", 42, { 0 } },  { "q1_0", 41, { 0 } },    /* Prism's Bonsai files */
         { "q5_1", 7,  { 0, 2 } },                         /* Flash-Next's down experts */
         { "q5_0", 6,  { 0 } },                            /* Swift 1.5 Flash-Next's (Q4_K_M) */
+        { "q4_1", 3,  { 0, 2 } },
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
