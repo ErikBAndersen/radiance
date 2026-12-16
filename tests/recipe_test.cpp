@@ -6,6 +6,9 @@
  */
 #include "rad_test.h"
 #include "format/recipe.h"
+#include "format/checkpoint.h"
+#include "gguf_writer.h"
+#include "rad_plugin.h"
 
 #include <cstdlib>
 #include <fstream>
@@ -1138,3 +1141,86 @@ TEST(the_flux2_klein_recipes_decide_the_text_encoder_dit_and_vae) {
 }
 
 RAD_TEST_MAIN()
+
+/* A rule that casts or requantises reads the weight's values (ckpt_rows_f32, what rad-convert hands
+ * the quantiser), and a GGUF tensor stored in prism-ml's Walsh-Hadamard basis (a Ternary Bonsai
+ * file's prism.hadamard.weight_names) has none to give: its blocks hold W . D . H, so a cast would
+ * write the rotated values as a plain weight, which every reader then serves as the weight. The
+ * rule still matches by name -- the recipe knows names, not encodings -- and the cast is refused at
+ * the values; the import rule, which re-expresses the planes, is refused too. The same tensor
+ * unlisted casts as before. */
+TEST(a_cast_of_a_weight_stored_in_a_hadamard_basis_is_refused) {
+    using ggufw::GKv;
+    using ggufw::GTensor;
+    const std::string path = radtest::make_tmp_dir("recipe_had") + "/bonsai.gguf";
+    auto q8 = [](const char* name) {
+        GTensor t{ name, 8, { 64, 2 }, {} };
+        for (int b = 0; b < 4; ++b) {
+            const uint16_t d = rad_f32_to_f16(0.125f);
+            t.bytes.push_back((uint8_t)d);
+            t.bytes.push_back((uint8_t)(d >> 8));
+            for (int j = 0; j < 32; ++j) t.bytes.push_back((uint8_t)(int8_t)((b * 3 + j) % 7 - 3));
+        }
+        return t;
+    };
+    std::vector<GKv> kvs = {
+        { "general.architecture", 8, 0, { "llama" } },
+        { "llama.block_count", 4, 1, {} },
+        { "llama.embedding_length", 4, 64, {} },
+        { "llama.attention.head_count", 4, 2, {} },
+        { "llama.attention.head_count_kv", 4, 2, {} },
+        { "llama.attention.key_length", 4, 32, {} },
+        { "llama.feed_forward_length", 4, 128, {} },
+        { "llama.rope.freq_base", 6, 500000, {} },
+        { "llama.context_length", 4, 4096, {} },
+        { "llama.attention.layer_norm_rms_epsilon", 6, 1.0 / 1024, {} },
+        { "tokenizer.ggml.tokens", 9, 0, { "a", "b", "c" } },
+        { "prism.hadamard.version", 4, 1, {} },
+        { "prism.hadamard.block_size", 4, 32, {} },
+        { "prism.hadamard.transform", 8, 0, { "normalized-sylvester-walsh-hadamard" } },
+        { "prism.hadamard.axis", 8, 0, { "input-last-dimension" } },
+        { "prism.hadamard.sign_mode", 8, 0, { "explicit" } },
+        { "prism.hadamard.weight_names", 9, 0, { "blk.0.ffn_gate.weight" } },
+    };
+    GKv w{ "prism.hadamard.sign_widths", 9, 0, {} }, v{ "prism.hadamard.sign_values", 9, 0, {} };
+    w.i32s = { 64 };
+    for (int c = 0; c < 64; ++c) v.i32s.push_back(c % 3 ? 1 : -1);
+    kvs.push_back(w);
+    kvs.push_back(v);
+    REQUIRE(ggufw::write_gguf(path, kvs, { q8("blk.0.ffn_gate.weight"), q8("blk.0.ffn_up.weight") }));
+
+    Recipe r;
+    std::string why;
+    REQUIRE_EQ(r.add_text("blk.*.ffn_*.weight  cast  dtype=bf16\n", "t.recipe", &why), RAD_OK);
+    for (const char* n : { "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight" }) {
+        const RecipeRule* m = r.match(n);
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->quantizer, std::string("cast"));
+    }
+
+    rad::Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    rad::Program prog;
+    for (const char* n : { "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight" }) {
+        RadNameMap m{};
+        m.declared = n;
+        m.mode = RAD_MAP_COPY;
+        m.n_src = 1;
+        m.src[0] = n;
+        for (int i = 0; i < 8; ++i) m.src_index[i] = -1;
+        prog.name_map.push_back(m);
+    }
+    std::vector<float> f(64);
+    rad::CkptWeight gate, up;
+    REQUIRE_EQ(rad::ckpt_resolve(ck, prog, "blk.0.ffn_gate.weight", false, &gate, &why), RAD_OK);
+    REQUIRE(gate.had);
+    CHECK_EQ(rad::ckpt_rows_f32(gate, 0, 1, f.data(), &why), RAD_E_UNSUPPORTED);
+    CHECK(has(why, "Walsh-Hadamard") && has(why, "cast"));
+    rad::ImportForm form;
+    form.scale = RAD_BF16;
+    CHECK(rad::ckpt_import_form(&gate, form, &why) < 0);
+    REQUIRE_EQ(rad::ckpt_resolve(ck, prog, "blk.0.ffn_up.weight", false, &up, &why), RAD_OK);
+    CHECK(!up.had);
+    CHECK_EQ(rad::ckpt_rows_f32(up, 0, 1, f.data(), &why), RAD_OK);
+    CHECK_EQ(f[1], 0.125f * (float)(1 % 7 - 3));
+}
