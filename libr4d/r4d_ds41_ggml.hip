@@ -42,6 +42,7 @@
 #include "r4d_emit.h"
 #include "r4d_plugin.h"
 #include "r4d_ds41_ggml_mr.h"
+#include "r4d_gg_kdec.h"
 
 #include <cstdint>
 #include <cstring>
@@ -1165,6 +1166,24 @@ __device__ __forceinline__ float gg_h2f(uint32_t h) {
     return e == 0u ? sub : __uint_as_float(nb);
 }
 
+/* gg_h2f for the K-quants' scales: the hardware conversion (exact for every finite half, subnormals too),
+ * with an infinity's or a NaN's bits as gg_h2f gives them (the payload kept as it is). Without a branch:
+ * one conversion and a select. GG_H2F_HW 0 puts the full form back. */
+#ifndef GG_H2F_HW
+#define GG_H2F_HW 1
+#endif
+__device__ __forceinline__ float gg_h2f_k(uint32_t h) {
+#if GG_H2F_HW
+    h &= 0xffffu;
+    const float f = (float)__builtin_bit_cast(_Float16, (unsigned short)h);
+    const uint32_t sp = ((h & 0x8000u) << 16) | 0x7f800000u | ((h & 0x3ffu) << 13);
+    const uint32_t m = (uint32_t)0 - (uint32_t)((h & 0x7c00u) == 0x7c00u);   /* all ones for an infinity or a NaN */
+    return __uint_as_float((sp & m) | (__float_as_uint(f) & ~m));
+#else
+    return gg_h2f(h);
+#endif
+}
+
 /* Rounded once to the output dtype as libref's stt does: bf16 RNE with a NaN kept quiet. */
 __device__ __forceinline__ void gg_put(uint16_t* p, float v) { *p = (uint16_t)(bf16_hi_rne_nan(v) >> 16); }
 __device__ __forceinline__ void gg_put(float* p, float v) { *p = v; }
@@ -1223,23 +1242,24 @@ template <> struct Gg<GG_Q5_K> {
     __device__ static __forceinline__ int goff(int u, int g) {
         return 128 * (u >> 2) + 64 * (g >> 1) + 32 * (g & 1) + 8 * (u & 3);
     }
-    template <int G>
+    template <int G, bool OP = false>
     __device__ static __forceinline__ void dec(const uint32_t* r, int u, const void*, float* w) {
         constexpr int JL = G >> 1, HI = G & 1;
         const int jp = u >> 2;
-        const float d = gg_h2f(r[0] & 0xffffu), dmin = gg_h2f(r[0] >> 16);
-        /* scale_min_k4(is = 4 jp + G): q[G], q[G + 4], q[G + 8] are byte G of r[1], r[2], r[3]. */
-        const uint32_t qa = gg_byte(r[1], G), qb = gg_byte(r[2], G), qc = gg_byte(r[3], G);
-        const uint32_t sc = jp ? ((qc & 0xFu) | ((qa >> 6) << 4)) : (qa & 63u);
-        const uint32_t mn = jp ? ((qc >> 4) | ((qb >> 6) << 4)) : (qb & 63u);
-        const float d1 = d * (float)sc, m1 = dmin * (float)mn;
+        const float d = gg_h2f_k(r[0] & 0xffffu), dmin = gg_h2f_k(r[0] >> 16);
+        /* scale_min_k4(is = 4 jp + G) for the unit's four groups at once: byte G of sc4 / mn4. */
+        uint32_t sc4, mn4;
+        ggkd::sm4<OP>(r[1], r[2], r[3], jp != 0, &sc4, &mn4);
+        const float d1 = d * ggkd::ub<G>(sc4), m1 = dmin * ggkd::ub<G>(mn4);
         const int hs = 4 * jp + G;            /* the qh bit: 2j + hi */
 #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            const uint32_t qlb = gg_byte(r[6 + 2 * JL + t / 4], t % 4);
-            const uint32_t q = HI ? (qlb >> 4) : (qlb & 0xFu);
-            const uint32_t hb = (gg_byte(r[4 + t / 4], t % 4) >> hs) & 1u;
-            w[t] = d1 * (float)(int)(q + (hb << 4)) - m1;
+        for (int tw = 0; tw < 2; ++tw) {
+            /* Four values a word: nibble + 16 qh bit (r[4 + tw] bytes, bit hs), r[6 + 2 JL + tw] the nibbles. */
+            const uint32_t v = ggkd::q5<OP>(ggkd::nib<HI != 0, OP>(r[6 + 2 * JL + tw]), r[4 + tw], hs);
+            w[4 * tw + 0] = d1 * ggkd::ub<0>(v) - m1;
+            w[4 * tw + 1] = d1 * ggkd::ub<1>(v) - m1;
+            w[4 * tw + 2] = d1 * ggkd::ub<2>(v) - m1;
+            w[4 * tw + 3] = d1 * ggkd::ub<3>(v) - m1;
         }
     }
 };
@@ -1299,17 +1319,19 @@ template <> struct Gg<GG_Q6_K> {
     __device__ static __forceinline__ int goff(int u, int g) {
         return 128 * (u >> 2) + 32 * g + 8 * (u & 3);
     }
-    template <int G>
+    template <int G, bool OP = false>
     __device__ static __forceinline__ void dec(const uint32_t* r, int u, const void*, float* w) {
         const int is = (u & 3) >> 1;
         const int sc = gg_sbyte(G < 2 ? r[6] : r[7], 2 * (G & 1) + is);
-        const float ds = gg_h2f(r[8]) * (float)sc;
+        const float ds = gg_h2f_k(r[8]) * (float)sc;
 #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            const uint32_t qlb = gg_byte(r[(G & 1) * 2 + t / 4], t % 4);
-            const uint32_t nib = G >= 2 ? (qlb >> 4) : (qlb & 0xFu);
-            const uint32_t hb = (gg_byte(r[4 + t / 4], t % 4) >> (2 * G)) & 3u;
-            w[t] = ds * (float)((int)(nib | (hb << 4)) - 32);
+        for (int tw = 0; tw < 2; ++tw) {
+            /* Four values a word: nibble | 2 qh bits << 4, minus 32 (exact in f32). */
+            const uint32_t v = ggkd::q6<G, OP>(ggkd::nib<(G >= 2), OP>(r[(G & 1) * 2 + tw]), r[4 + tw]);
+            w[4 * tw + 0] = ds * ggkd::ubm32<0, OP>(v);
+            w[4 * tw + 1] = ds * ggkd::ubm32<1, OP>(v);
+            w[4 * tw + 2] = ds * ggkd::ubm32<2, OP>(v);
+            w[4 * tw + 3] = ds * ggkd::ubm32<3, OP>(v);
         }
     }
 };
