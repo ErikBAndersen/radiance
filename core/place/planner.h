@@ -479,6 +479,12 @@ inline bool is_embedding_table(const Program& prog, rad_weight w) {
 inline bool is_ngram_table(const Program& prog, rad_weight w) {
     return read_only_by(prog, w, "embed_lookup_q") || read_only_by(prog, w, "embed_lookup_planes");
 }
+/* --ngram-table: the weights declared over the container entry `source` that an outside file's
+ * table stands in for must be n-gram tables, model-level and read only by their gathers, and there
+ * must be one: the file's bytes are published on the mapped tier the n-gram placement puts such a
+ * table on, and nowhere else. RAD_OK; RAD_E_NOTFOUND when nothing is declared over it, RAD_E_INVAL
+ * naming the first weight that is not such a table, each with the reason in `why`. */
+int ngram_table_source_check(const Program& prog, const std::string& source, std::string* why);
 
 /* "blk.12.ffn_gate_exps.3.weight" -> "blk.*.ffn_gate_exps.*.weight": the report's per-class
  * grouping key (spec §16). */
