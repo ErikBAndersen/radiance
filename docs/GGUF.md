@@ -18,6 +18,74 @@ cmake -S . -B build -G Ninja -DRAD_GPU_TARGETS='gfx1201'   # or cross-compile fo
 
 `stilldeadcode/radiance` images are upstream and do not read GGUF.
 
+## One command: rad-serve
+
+`tools/rad-serve` runs the whole sequence — convert, write a yaml for one R9700, serve — so the
+common case needs no hand-written file:
+
+```sh
+tools/rad-serve /models/Bonsai-1.7B-Q4_K_M.gguf
+```
+
+It finds rad-convert and radiance in `$RADIANCE_BIN_DIR`, else the repo's `build/bin`, else `PATH`,
+and says which it uses; with a build tree it also sets `RADIANCE_HOME` to its `radiance_home`
+unless one is set already. It converts to `~/.cache/radiance-gguf/NAME.rad` (`--out DIR` to move it)
+only when that container is missing, older than the GGUF, or unfinished beside a journal; the
+conversion log is kept next to it as `NAME.convert.log`, and a failed conversion prints rad-convert's
+`E` lines and exits with its code. NAME, the name the model is served under, is the GGUF's file name
+without a `-00001-of-0000N` split suffix and without `.gguf`, in lower case (`--name` to set it).
+A split is given by its first file; a later part is refused with the first file's name, as
+rad-convert refuses it (section 2). Then it writes `NAME.yaml` and runs
+`radiance --config NAME.yaml`.
+
+Presets for one R9700 (32 GB), printed with their reasons before the server starts. Every one can
+be overridden on the command line:
+
+| yaml key | preset | flag |
+|---|---|---|
+| `tp` | `1` | — (one card) |
+| `kv-cache-dtype` | `i8` | `--kv bf16` |
+| `max-num-seqs` | `4` | `--seqs N` |
+| `max-model-len` | `32768` | `--ctx N` |
+| `server.port` | `8000` | `--port N` |
+
+When the converted container is larger than about 28 GiB, the yaml also gets
+`placement: expert_tiered` with `host-pool-mib` set to the container's size minus 24 GiB, rounded
+up to 1 GiB (`--host-pool-mib N` overrides the pool); the `amdgpu` driver caps total pinned memory,
+so check it against the machine's RAM (section 5). Everything after `--` goes to radiance, for
+example `-- --check` validates the file, and `--dry-run` prints the yaml and the commands without
+converting or serving:
+
+```
+$ tools/rad-serve --dry-run /models/Bonsai-1.7B-Q4_K_M.gguf
+rad-serve: rad-convert /radiance/build/bin/rad-convert (repo build/bin)
+rad-serve: radiance /radiance/build/bin/radiance (repo build/bin)
+rad-serve: RADIANCE_HOME /radiance/build/radiance_home (the build tree's)
+rad-serve: model bonsai-1.7b-q4_k_m (the GGUF's file name, lower case)
+rad-serve: port 8000 (--port to change)
+rad-serve: tp 1 (one R9700)
+rad-serve: kv-cache-dtype i8 (R9700 preset; --kv bf16 to change)
+rad-serve: max-num-seqs 4 (R9700 preset; --seqs to change)
+rad-serve: max-model-len 32768 (--ctx to change)
+rad-serve: model file /home/you/.cache/radiance-gguf/bonsai-1.7b-q4_k_m.rad
+rad-serve: placement auto (the GGUF (an estimate: the container keeps its blocks unchanged) 1.0 GiB,
+under the about-28 GiB mark where an R9700 spills its routed experts to host RAM; --host-pool-mib
+forces expert_tiered)
+--- /home/you/.cache/radiance-gguf/bonsai-1.7b-q4_k_m.yaml (not written: --dry-run)
+server:
+  port: 8000
+models:
+  bonsai-1.7b-q4_k_m:
+    model: /home/you/.cache/radiance-gguf/bonsai-1.7b-q4_k_m.rad
+    tp: 1
+    kv-cache-dtype: i8
+    max-num-seqs: 4
+    max-model-len: 32768
+--- commands
+/radiance/build/bin/rad-convert /models/Bonsai-1.7B-Q4_K_M.gguf -o /home/you/.cache/radiance-gguf/bonsai-1.7b-q4_k_m.rad   # log: /home/you/.cache/radiance-gguf/bonsai-1.7b-q4_k_m.convert.log
+/radiance/build/bin/radiance --config /home/you/.cache/radiance-gguf/bonsai-1.7b-q4_k_m.yaml
+```
+
 ## 1. What works
 
 Block types served on the card with native kernels (GPU-tested, no recipe):

@@ -14,6 +14,8 @@ output on Qwen4).
 
     rad-convert Qwen4-35B-A3B-Q5_K_M-00001-of-00002.gguf -o qwen4-q5km.rad
 
+- Or run `tools/rad-serve MODEL.gguf`: it converts, writes the yaml with R9700 presets, and serves, in one
+  command.
 - A split GGUF is read from its first file; the other parts are found next to it.
 - No recipe: tensors keep their GGUF block type. The plan printed before writing says, per tensor, whether it is
   kept exact, cast (for example a block type a kernel does not read, to bf16) or re-quantised, and the converter
