@@ -255,15 +255,64 @@ __attribute__((target("avx2,fma,avxvnni"))) void dot_any_256(
     }
 }
 
-/* The kernels the host runs (ct_isa()). */
+/* The same on plain AVX2 + FMA (no VNNI: Xeons before Cascade Lake, AMD Zen 1 to 3). Both operands
+ * span the full int8 range, so neither the |w| x sign(a) form (wrong for -128 x -128) nor the biased
+ * u8 form (int16 saturation in maddubs) is exact. Both sides are sign-extended to int16 and
+ * multiplied pairwise with madd, which sums two products (at most 2 * 16384) into an exact int32.
+ * The bias slots are not used. */
+__attribute__((target("avx2,fma"))) void prep_row_avx2(const int8_t* q, int n, int8_t* dst_q) {
+    std::memcpy(dst_q, q, (size_t)n);
+}
+
+template <int R>
+__attribute__((target("avx2,fma"))) inline void dot_rows_avx2(
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq, const float* const* asc,
+    int ash, float* out) {
+    __m256 f[R];
+    for (int r = 0; r < R; ++r) f[r] = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        __m256i wv[8];
+        for (int k = 0; k < 8; ++k)
+            wv[k] = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(w + b * 128 + 16 * k)));
+        const float wsc = rad_bf16_to_f32(ws[b]);
+        for (int r = 0; r < R; ++r) {
+            __m256i acc = _mm256_setzero_si256();
+            for (int k = 0; k < 8; ++k) {
+                const __m256i av = _mm256_cvtepi8_epi16(
+                    _mm_loadu_si128((const __m128i*)(aq[r] + b * 128 + 16 * k)));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(wv[k], av));
+            }
+            f[r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc), _mm256_set1_ps(asc[r][b >> ash] * wsc),
+                                   f[r]);
+        }
+    }
+    for (int r = 0; r < R; ++r) out[r] = hsum_256(f[r]);
+}
+
+__attribute__((target("avx2,fma"))) void dot_any_avx2(
+    const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq, const float* const* asc,
+    int ash, int nr, float* out) {
+    int r = 0;
+    for (; r + 4 <= nr; r += 4) dot_rows_avx2<4>(w, ws, nb, aq + r, asc + r, ash, out + r);
+    switch (nr - r) {
+    case 3: dot_rows_avx2<3>(w, ws, nb, aq + r, asc + r, ash, out + r); break;
+    case 2: dot_rows_avx2<2>(w, ws, nb, aq + r, asc + r, ash, out + r); break;
+    case 1: dot_rows_avx2<1>(w, ws, nb, aq + r, asc + r, ash, out + r); break;
+    default: break;
+    }
+}
+
+/* The kernels the host runs (ct_isa()): 2 AVX-512 VNNI, 1 AVX-VNNI, 3 plain AVX2. */
 inline void prep_sel(int isa, const int8_t* q, int n, int8_t* dst_q, int32_t* bias) {
     if (isa == 2) prep_row(q, n, dst_q, bias);
+    else if (isa == 3) prep_row_avx2(q, n, dst_q);
     else prep_row_256(q, n, dst_q, bias);
 }
 inline void dot_sel(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* aq,
                     const int32_t* const* abias, const float* const* asc, int ash, int nr,
                     float* out) {
     if (isa == 2) dot_any(w, ws, nb, aq, abias, asc, ash, nr, out);
+    else if (isa == 3) dot_any_avx2(w, ws, nb, aq, asc, ash, nr, out);
     else dot_any_256(w, ws, nb, aq, abias, asc, ash, nr, out);
 }
 
@@ -287,12 +336,28 @@ int ct_isa() {
         unsigned a = 0, b = 0, c = 0, d = 0;
         const bool v256 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
                           has_7_1 && __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 4) & 1u);
+        const bool v3 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
         const char* want = std::getenv("RADIANCE_CPU_TAIL_ISA");
         if (want && std::strcmp(want, "avx2") == 0) return v256 ? 1 : 0;
+        if (want && std::strcmp(want, "avx2-plain") == 0) return v3 ? 3 : 0;
         if (want && std::strcmp(want, "avx512") == 0) return v512 ? 2 : 0;
-        return v512 ? 2 : v256 ? 1 : 0;
+        return v512 ? 2 : v256 ? 1 : v3 ? 3 : 0;
     }();
     return isa;
+}
+
+void ct_dot_test(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* a,
+                 const float* const* asc, int nr, float* out) {
+    std::vector<int8_t> q((size_t)nr * nb * 128);
+    std::vector<int32_t> bias((size_t)nr * nb * 16);
+    std::vector<const int8_t*> aq((size_t)nr);
+    std::vector<const int32_t*> ab((size_t)nr);
+    for (int r = 0; r < nr; ++r) {
+        aq[(size_t)r] = q.data() + (size_t)r * nb * 128;
+        ab[(size_t)r] = bias.data() + (size_t)r * nb * 16;
+        prep_sel(isa, a[r], nb * 128, q.data() + (size_t)r * nb * 128, bias.data() + (size_t)r * nb * 16);
+    }
+    dot_sel(isa, w, ws, nb, aq.data(), ab.data(), asc, 0, nr, out);
 }
 
 std::vector<int> ct_parse_cpulist(const std::string& s) {
@@ -672,11 +737,13 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     (void)lo; (void)hi; (void)n;
 #else
     if (ct_isa() == 0) {
-        RAD_WARN("rank %d: cpu tail off: the host has neither AVX-512 VNNI nor AVX-VNNI", rank_);
+        RAD_WARN("rank %d: cpu tail off: the host has no AVX2 + FMA", rank_);
         return;
     }
     RAD_INFO("rank %d: cpu tail: %s kernels", rank_,
-             ct_isa() == 2 ? "AVX-512 VNNI" : "AVX-VNNI (256-bit)");
+             ct_isa() == 2   ? "AVX-512 VNNI"
+             : ct_isa() == 1 ? "AVX-VNNI (256-bit)"
+                             : "AVX2 (no VNNI)");
     auto x = std::make_unique<CtState>();
     x->rank = rank_;
     x->nthr = std::clamp(env_int("RADIANCE_CPU_TAIL_THREADS", 7), 1, 32);
