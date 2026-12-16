@@ -483,42 +483,136 @@ TEST(dead_state_is_isolated_per_engine_group) {
     CHECK_EQ(p1->load(), 0);
 }
 
-TEST(worker_cpu_affinity_handles_nthr_over_8_without_negatives_or_collisions) {
-    /* Default CCD-top placement preserved for nthr <= 8. */
-    for (int id = 0; id < 7; ++id) {
-        CHECK_EQ(ct_worker_cpu(0, 7, id, -1, 32), 1 + id);
-        CHECK_EQ(ct_worker_cpu(1, 7, id, -1, 32), 9 + id);
-    }
-    for (int id = 0; id < 8; ++id) {
-        CHECK_EQ(ct_worker_cpu(0, 8, id, -1, 32), id);
-        CHECK_EQ(ct_worker_cpu(1, 8, id, -1, 32), 8 + id);
-    }
+TEST(worker_cpu_override_base_is_checked_and_default_is_left_to_the_placement) {
+    /* Without RADIANCE_CPU_TAIL_CPU0 this function does not choose (ct_place_cpus does). */
+    CHECK_EQ(ct_worker_cpu(0, 7, 0, -1, 32), -1);
+    CHECK_EQ(ct_worker_cpu(1, 12, 3, -1, 16), -1);
 
-    /* nthr > 8: never negative and strictly disjoint across ranks. */
-    for (int nthr : { 9, 12, 16, 32 }) {
-        std::set<int> seen;
-        for (int rank = 0; rank < 4; ++rank) {
-            for (int id = 0; id < nthr; ++id) {
-                const int cpu = ct_worker_cpu(rank, nthr, id, -1, 256);
-                CHECK(cpu >= 0);
-                CHECK(cpu < 256);
-                CHECK(seen.insert(cpu).second);
-            }
-        }
-    }
-
-    /* Beyond online CPU count: leave unpinned (-1) rather than colliding or passing invalid CPU. */
-    CHECK_EQ(ct_worker_cpu(1, 12, 0, -1, 16), 12);
-    CHECK_EQ(ct_worker_cpu(1, 12, 3, -1, 16), 15);
-    CHECK_EQ(ct_worker_cpu(1, 12, 4, -1, 16), -1);
-
-    /* Explicit RADIANCE_CPU_TAIL_CPU0 base, invalid args, and overflow guard. */
+    /* Explicit base: rank r takes base + r * nthr on; past the online CPU count is unpinned. */
     CHECK_EQ(ct_worker_cpu(0, 12, 0, 4, 64), 4);
     CHECK_EQ(ct_worker_cpu(1, 12, 0, 4, 64), 16);
-    CHECK_EQ(ct_worker_cpu(-1, 7, 0, -1, 32), -1);
-    CHECK_EQ(ct_worker_cpu(0, 0, 0, -1, 32), -1);
-    CHECK_EQ(ct_worker_cpu(0, 7, 7, -1, 32), -1);
+    CHECK_EQ(ct_worker_cpu(1, 12, 3, 4, 20), 19);
+    CHECK_EQ(ct_worker_cpu(1, 12, 4, 4, 20), -1);
+    CHECK_EQ(ct_worker_cpu(-1, 7, 0, 4, 32), -1);
+    CHECK_EQ(ct_worker_cpu(0, 0, 0, 4, 32), -1);
+    CHECK_EQ(ct_worker_cpu(0, 7, 7, 4, 32), -1);
     CHECK_EQ(ct_worker_cpu(1, 8, 0, INT_MAX, 32), -1);
+}
+
+namespace {
+/* A host of `nodes` nodes of `cores` cores each, `smt` threads a core numbered like a dual-socket Xeon's
+ * (thread j of core c is c + j * nodes * cores); node n holds cores n*cores .. n*cores+cores-1 and
+ * their siblings. */
+CtTopo make_topo(int nodes, int cores, int smt) {
+    CtTopo t;
+    const int per = nodes * cores;
+    for (int n = 0; n < nodes; ++n)
+        for (int j = 0; j < smt; ++j)
+            for (int c = 0; c < cores; ++c) {
+                const int cpu = n * cores + c + j * per;
+                t.allowed.push_back(cpu);
+                t.node_cpus.push_back(cpu);
+                t.core[cpu] = n * cores + c;
+            }
+    std::sort(t.allowed.begin(), t.allowed.end());
+    t.node_cpus.clear();
+    return t;
+}
+void set_node(CtTopo& t, int node, int nodes, int cores, int smt) {
+    t.node = node;
+    t.node_cpus.clear();
+    for (int j = 0; j < smt; ++j)
+        for (int c = 0; c < cores; ++c) t.node_cpus.push_back(node * cores + c + j * nodes * cores);
+}
+void restrict_to(CtTopo& t, const std::vector<int>& keep) {
+    std::vector<int> a;
+    for (int c : t.allowed)
+        if (std::find(keep.begin(), keep.end(), c) != keep.end()) a.push_back(c);
+    t.allowed = a;
+}
+bool in_set(const std::vector<int>& v, const std::vector<int>& allowed) {
+    for (int c : v)
+        if (c >= 0 && std::find(allowed.begin(), allowed.end(), c) == allowed.end()) return false;
+    return true;
+}
+}  // namespace
+
+TEST(default_placement_follows_the_cards_node_and_stays_in_the_allowed_set) {
+    std::string how;
+    /* One node, 16 cores x 2 threads (a 9950X: two CCDs, not told apart): the first core stays
+     * free, one thread a core. Rank 0 gets CPUs 1..7 as the old CCD scheme did; rank 1 gets 8..14
+     * (the old scheme's 9..15), because without cache topology the cores are one run. */
+    CtTopo r = make_topo(1, 16, 2);
+    set_node(r, 0, 1, 16, 2);
+    std::vector<int> v = ct_place_cpus(r, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 1 + i);
+    CHECK(how.find("node 0") != std::string::npos);
+    v = ct_place_cpus(r, 1, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 8 + i);
+
+    /* A dual-socket Xeon: 2 x 20 cores, SMT 2 (siblings n and n + 40). The card on node 0. */
+    CtTopo s = make_topo(2, 20, 2);
+    set_node(s, 0, 2, 20, 2);
+    v = ct_place_cpus(s, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 1 + i);
+    /* ... and on node 1: CPUs 21..27, no SMT sibling (60+). */
+    set_node(s, 1, 2, 20, 2);
+    v = ct_place_cpus(s, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 21 + i);
+    CHECK(how.find("node 1") != std::string::npos);
+
+    /* Two ranks on node 1: disjoint slices. */
+    std::vector<int> v2 = ct_place_cpus(s, 1, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v2[(size_t)i], 28 + i);
+    /* A third and fourth still fit on one thread a core (19 cores after the first). */
+    std::set<int> seen;
+    for (int slot = 0; slot < 2; ++slot)
+        for (int c : ct_place_cpus(s, slot, 7, &how)) CHECK(seen.insert(c).second);
+
+    /* A cpuset of node 1 while the card is on node 0: stays inside it, says remote. */
+    CtTopo q = make_topo(2, 20, 2);
+    set_node(q, 0, 2, 20, 2);
+    std::vector<int> keep;
+    for (int c = 20; c < 40; ++c) { keep.push_back(c); keep.push_back(c + 40); }
+    restrict_to(q, keep);
+    v = ct_place_cpus(q, 0, 7, &how);
+    CHECK(in_set(v, q.allowed));
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 21 + i);
+    CHECK(how.find("remote") != std::string::npos);
+
+    /* A cpuset of half of node 0 plus a bit of node 1: node-0 CPUs only. */
+    CtTopo h = make_topo(2, 20, 2);
+    set_node(h, 0, 2, 20, 2);
+    restrict_to(h, { 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 24, 25, 26 });
+    v = ct_place_cpus(h, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 5 + i);
+    CHECK(how.find("remote") == std::string::npos);
+
+    /* SMT off: one thread a core by nature. */
+    CtTopo n = make_topo(2, 20, 1);
+    set_node(n, 1, 2, 20, 1);
+    v = ct_place_cpus(n, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 21 + i);
+
+    /* Node unknown: all allowed CPUs, and it says so. */
+    CtTopo u = make_topo(2, 20, 2);
+    v = ct_place_cpus(u, 0, 7, &how);
+    for (int i = 0; i < 7; ++i) CHECK_EQ(v[(size_t)i], 1 + i);
+    CHECK(how.find("unknown") != std::string::npos);
+
+    /* Too few CPUs: the rest stays -1, nothing outside the allowed set, no duplicates. */
+    CtTopo f = make_topo(1, 4, 2);
+    set_node(f, 0, 1, 4, 2);
+    v = ct_place_cpus(f, 0, 7, &how);
+    CHECK(in_set(v, f.allowed));
+    seen.clear();
+    for (int c : v)
+        if (c >= 0) CHECK(seen.insert(c).second);
+    CHECK_EQ((int)seen.size(), 7);   /* 4 cores x 2 threads: 7 of the 8 CPUs */
+    v = ct_place_cpus(f, 1, 7, &how);
+    CHECK_EQ(v[0], 7);               /* the last CPU; nothing of its own for the rest */
+    CHECK_EQ(v[1], -1);
+    CHECK_EQ((int)ct_place_cpus(f, 0, 0, &how).size(), 0);
 }
 
 TEST(cpulist_parses_ranges_and_hybrid_pinning_maps_ranks_in_order) {

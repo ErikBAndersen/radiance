@@ -30,7 +30,7 @@ Per routed layer and rank (`core/runtime/cputail.h`):
    the kernel's arguments are the same at every play and it records into a pass tape like any
    other dispatch.
 3. The card's grouped GEMMs see only the VRAM experts' runs.
-4. A pool of worker threads per rank (7 by default, pinned to the top cores of that rank's CCD,
+4. A pool of worker threads per rank (7 by default, pinned as described under "Placement" below,
    or to one core type on a hybrid Intel host) waits on the mailbox and computes gate_up,
    silu x up, FWHT128, the int8 quantiser and down with AVX-512 VNNI, 256-bit AVX-VNNI or plain
    AVX2, writes
@@ -57,7 +57,7 @@ from its recording") and stops the engine.
 |---|---|---|
 | `RADIANCE_CPU_TAIL` | off | 1 turns the tail on |
 | `RADIANCE_CPU_TAIL_THREADS` | 7 | workers per rank |
-| `RADIANCE_CPU_TAIL_CPU0` | top cores of CCD `rank` | first CPU to pin to; rank r takes `CPU0 + r * threads` on |
+| `RADIANCE_CPU_TAIL_CPU0` | the card's node, see Placement | first CPU to pin to; rank r takes `CPU0 + r * threads` on |
 | `RADIANCE_CPU_TAIL_MAX` | all | CPU jobs a layer at most; the rest stay on the card |
 | `RADIANCE_CPU_TAIL_CHECK` | off | the card computes the tail experts too and the merge compares by value |
 | `RADIANCE_CPU_TAIL_WATCHDOG_MS` | 2000 | merge wait before the card recomputes |
@@ -77,6 +77,19 @@ the E-cores (`/sys/devices/cpu_atom/cpus`), or to the P-cores with `RADIANCE_CPU
 `RADIANCE_CPU_TAIL_CPU0` still overrides both. Where MWAITX is missing, the workers nap with
 UMONITOR/UMWAIT (WAITPKG) instead. The other requirements: a card that addresses the host pool at
 its host address, and a layer of at most 2560 x 384 per rank (the merge's on-card fallback tile); larger layers stay on the card.
+
+## Placement
+
+Unless `RADIANCE_CPU_TAIL_CPU0` is set, each rank's workers are placed from the host's topology.
+The engine reads the NUMA node of the rank's card from sysfs (`/sys/bus/pci/devices/<address>/numa_node`)
+and takes the CPUs that node holds and that the process may run on (the affinity mask, so a
+container's `--cpuset-cpus` is respected). It uses one thread per physical core before any SMT
+sibling, leaves the first core of that set to the engine's own threads when the node has more cores
+than the pool needs, and gives each rank on the same node its own slice. If the card's node is
+unknown, or none of its CPUs is allowed, the workers go on the allowed CPUs instead and the log says
+so ("card node unknown" or "remote"). A worker that cannot be pinned logs a warning and runs
+wherever the process may. With `RADIANCE_CPU_TAIL_CPU0` the rank takes the stated CPUs as before.
+At startup each rank logs one line: `cpu tail: workers on CPUs ... (node 0 of the card)`.
 
 ## Measured
 

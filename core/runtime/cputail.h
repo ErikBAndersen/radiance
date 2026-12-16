@@ -149,6 +149,8 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
 }  /* namespace rad */
 
 extern "C" int rad_ct_wall_clock_khz(int device);
+/* The card's PCI address ("0000:05:00.0") into buf (n bytes); 0 when known, else -1. */
+extern "C" int rad_ct_pci_bus_id(int device, char* buf, int n);
 extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
                                   int ne, void* const* map, rad::CtPools pools, const int8_t* aq,
                                   const float* as, int rows, int n_embd, int n_as, int top_k,
