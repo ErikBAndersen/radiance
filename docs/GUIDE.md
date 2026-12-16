@@ -425,7 +425,7 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
   - `RADIANCE_AQL_CHAIN_FENCE=1`: keep the packet processor's acquire fence on every chained launch (for isolating unfenced launch races).
   - `RADIANCE_AQL_HOST_KARGS=1`: keep kernel arguments in pinned host memory even with a large BAR, to reproduce a small-BAR card.
   - `RADIANCE_AQL_HOST_CHAIN=1`: let chained launches run where kernel arguments are in host memory (they are off by default there; the chain counter lives in that memory).
-  - `RADIANCE_CPU_TAIL=1`: under `expert_tiered`, decode computes the int8 rotated experts that sit in the host pool on the CPU (AVX-512 VNNI) instead of reading them over the link. Off by default; see `docs/CPU-TAIL.md`.
+  - `RADIANCE_CPU_TAIL=1`: under `expert_tiered`, decode computes the int8 rotated experts that sit in the host pool on the CPU (AVX-512 VNNI, AVX-VNNI or plain AVX2) instead of reading them over the link. Off by default; see `docs/CPU-TAIL.md`.
   - `RADIANCE_HC_QUANT_E4M3=1`: opt-in load-time BF16-to-E4M3 quantisation for hyper-connection `hc_read` weights.
   - `RADIANCE_HC_WRITE_READ=0`: disable the fused `hc_write_read` hyper-connection op in `qwen4exp_fp8` (enabled by default).
   - `HF_TOKEN`: Hugging Face token used by `scripts/hfget.sh` for gated repos.
