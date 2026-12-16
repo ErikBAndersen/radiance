@@ -51,7 +51,8 @@ struct Wt {
     long long rb = 0;
     std::vector<uint8_t> w;
     std::vector<float> v;
-    Wt(const Ty& ty, int N_, int K_, unsigned seed) : N(N_), K(K_) {
+    /* sc_mode: 0 the scales positive normal halves 2^-8 .. 2^-7; 1 subnormal halves; 2 any finite half. */
+    Wt(const Ty& ty, int N_, int K_, unsigned seed, int sc_mode = 0) : N(N_), K(K_) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty.type);
         const lq::ggml::DequantFn dq = lq::ggml::dequant_of(ty.type);
         if (!k || !dq) throw std::runtime_error(std::string("no block definition for ") + ty.name);
@@ -64,7 +65,12 @@ struct Wt {
             for (int b = 0; b < K / qk; ++b)
                 for (size_t at : ty.f16_at) {   /* a positive normal f16, 2^-8 .. 2^-7 */
                     uint8_t* p = &w[(size_t)n * rb + (size_t)b * bb + at];
-                    const uint16_t d = (uint16_t)(0x1c00u + g() % 0x0800u);
+                    uint16_t d = (uint16_t)(0x1c00u + g() % 0x0800u);
+                    if (sc_mode == 1) d = (uint16_t)(1u + g() % 0x3ffu);
+                    if (sc_mode == 2) {
+                        d = (uint16_t)(g() & 0xffffu);
+                        if (((d >> 10) & 0x1fu) == 0x1fu) d = (uint16_t)(d ^ 0x2000u);   /* no infinity or NaN */
+                    }
                     p[0] = (uint8_t)(d & 0xffu);
                     p[1] = (uint8_t)(d >> 8);
                 }
@@ -300,6 +306,33 @@ TEST(ggml_device_rows_in_the_decode_bands_match_the_dequant) {
         dense(kg, ty, s, 4);
         grouped(km, kg, ty, s, 8);
     }
+}
+
+/* The K-quants' one-activation-row decode kernel (M = 1) against the eight-row form (M = 2, whose row 0 is the same
+ * activation row): every output bit for bit, over scales that are normal (held to the dequantiser as above), subnormal
+ * halves (the hardware half conversion must not flush them: held to the dequantiser too) and any finite half (bits
+ * only). K = 2048, a partial block of rows. */
+TEST(kquant_one_row_decode_equals_the_eight_row_form_bit_for_bit) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    RadStreamGuard s;
+    const Ty types[] = { { "q6_K", 14, { 208 } }, { "q5_K", 13, { 0, 2 } }, { "q4_K", 12, { 0, 2 } } };
+    auto* kg = lib.row_or_throw("gemm_nt_ggml_qk256_gemv");
+    const int N = 296, K = 2048;
+    for (const Ty& ty : types)
+        for (int mode = 0; mode < 3; ++mode) {
+            const Wt W(ty, N, K, 0x2b1u + ty.type + 7u * (unsigned)mode, mode);
+            const auto x = acts(2, K, 0x3c1u + ty.type);
+            const std::vector<uint16_t> x1(x.begin(), x.begin() + K);
+            const auto y1 = gemm(kg, ty, W, x1, 1, s);
+            const auto y2 = gemm(kg, ty, W, x, 2, s);
+            int diff = 0;
+            for (int n = 0; n < N; ++n) diff += y1[(size_t)n] != y2[(size_t)n];
+            fprintf(stderr, "    %s scales mode %d: %d of %d outputs differ between M=1 and the row 0 of M=2\n", ty.name, mode, diff, N);
+            CHECK_EQ(diff, 0);
+            if (mode < 2) held(W, x1, 0, y1.data(), "one-row");
+        }
 }
 
 /* embed_lookup_planes_bf16 over a table as rad-convert imports llama.cpp's blocks (the codes plane and

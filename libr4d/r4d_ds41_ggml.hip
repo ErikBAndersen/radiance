@@ -45,6 +45,7 @@
 #include "r4d_gg_kdec.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 
@@ -1944,11 +1945,19 @@ __device__ __forceinline__ void gg_stage(const GgGemvArgs& A, float* xs, int p0,
     }
 }
 
+/* The type's decoder; OP: the K-quants' word forms with their words kept (r4d_gg_kdec.h): the one-row gemv kernel and
+ * the grouped decode kernel. The eight-row gemv kernel leaves it off (registers). */
+template <int T, bool OP, int G>
+__device__ __forceinline__ void gg_dec(const uint32_t* r, int u, const void* tab, float* w) {
+    if constexpr (OP && (T == GG_Q5_K || T == GG_Q6_K || T == GG_Q4_K)) Gg<T>::template dec<G, true>(r, u, tab, w);
+    else Gg<T>::template dec<G>(r, u, tab, w);
+}
+
 /* One unit of RPW rows into the sums; the staged rows hold values from kb on, xr floats a row. */
-template <int T, int RPW>
+template <int T, int RPW, int XMX = kGgXM>
 __device__ __forceinline__ void gg_unit(const uint32_t (&raw)[RPW][Gg<T>::NR], int U,
                                         const float* xs, int xr, int kb, int mc, const void* tab,
-                                        const bool (&ok)[RPW], float (&acc)[RPW][kGgXM]) {
+                                        const bool (&ok)[RPW], float (&acc)[RPW][XMX]) {
     using Q = Gg<T>;
     const int b = U / Q::UPB, u = U - b * Q::UPB;
     gg_for<4>([&](auto gi) {
@@ -1957,10 +1966,10 @@ __device__ __forceinline__ void gg_unit(const uint32_t (&raw)[RPW][Gg<T>::NR], i
         float w[RPW][8];
 #pragma unroll
         for (int r = 0; r < RPW; ++r)
-            if (ok[r]) Q::template dec<G>(raw[r], u, tab, w[r]);
+            if (ok[r]) gg_dec<T, XMX == 1, G>(raw[r], u, tab, w[r]);
 #pragma unroll
-        for (int m = 0; m < kGgXM; ++m) {
-            if (m < mc) {
+        for (int m = 0; m < XMX; ++m) {
+            if (XMX == 1 || m < mc) {
                 const float* xp = xs + m * xr + gg_xphys(kk);
                 const float4 a = *(const float4*)xp;
                 const float4 c = *(const float4*)(xp + 4);
@@ -1980,10 +1989,10 @@ __device__ __forceinline__ void gg_unit(const uint32_t (&raw)[RPW][Gg<T>::NR], i
  * a lane in flight (eight for the three-word I-quant units, two for the K-quants' and q8_0's). A
  * lane's units and their order are the same whether K is staged whole or in chunks of a multiple
  * of 32 units, so the bits do not depend on M or on the path. */
-template <int T, int RPW>
+template <int T, int RPW, int XMX = kGgXM>
 __device__ __forceinline__ void gg_row(const GgGemvArgs& A, const uint8_t* wb, const float* xs,
                                        int xr, int kb, int U0, int U1, int n0, int mc, int lane,
-                                       const void* tab, float (&acc)[RPW][kGgXM]) {
+                                       const void* tab, float (&acc)[RPW][XMX]) {
     using Q = Gg<T>;
     constexpr int UF = Q::NR <= 4 ? (RPW == 1 ? 8 : 4) : 2;
     bool ok[RPW];
@@ -2008,13 +2017,13 @@ __device__ __forceinline__ void gg_row(const GgGemvArgs& A, const uint8_t* wb, c
         gg_for<UF>([&](auto fi) {
             constexpr int F = decltype(fi)::value;
             const int V = U + 32 * F;
-            if (V < U1) gg_unit<T, RPW>(raw[F], V, xs, xr, kb, mc, tab, ok, acc);
+            if (V < U1) gg_unit<T, RPW, XMX>(raw[F], V, xs, xr, kb, mc, tab, ok, acc);
         });
     }
 }
 
 /* CH `r4dchain`: the chained form (r4d_chain.h); no block returns before its add. */
-template <int T, int RPW, bool MOE, typename OT, class CH = R4dUnchained>
+template <int T, int RPW, bool MOE, typename OT, class CH = R4dUnchained, int XMX = kGgXM>
 __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
     using Q = Gg<T>;
     if (CH::on) r4d_chain_wait();
@@ -2081,13 +2090,13 @@ __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
             for (int rg = rg0; rg < rg1; ++rg) {
                 const int n0 = rg * RG + wave * RPW;
                 const bool active = n0 < A.N;          /* wave-uniform */
-                float acc[RPW][kGgXM];
+                float acc[RPW][XMX];
 #pragma unroll
                 for (int r = 0; r < RPW; ++r)
 #pragma unroll
-                    for (int m = 0; m < kGgXM; ++m) acc[r][m] = 0.0f;
+                    for (int m = 0; m < XMX; ++m) acc[r][m] = 0.0f;
                 if (whole) {
-                    if (active) gg_row<T, RPW>(A, wb, xs, A.XR, 0, 0, UK, n0, mc, lane, tab, acc);
+                    if (active) gg_row<T, RPW, XMX>(A, wb, xs, A.XR, 0, 0, UK, n0, mc, lane, tab, acc);
                 } else {
                     /* The pass's rows do not fit whole: K in chunks, restaged a row group (every
                      * wave takes part in the barriers). */
@@ -2097,7 +2106,7 @@ __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
                         gg_stage<MOE>(A, xs, p0, mc, k0, k1, XRC);
                         lds_barrier();
                         if (active)
-                            gg_row<T, RPW>(A, wb, xs, XRC, k0, k0 / Q::QK * Q::UPB, k1 / Q::QK * Q::UPB,
+                            gg_row<T, RPW, XMX>(A, wb, xs, XRC, k0, k0 / Q::QK * Q::UPB, k1 / Q::QK * Q::UPB,
                                            n0, mc, lane, tab, acc);
                     }
                     cur_e = -1;
@@ -2108,8 +2117,8 @@ __global__ __launch_bounds__(kGgThreads) void gg_gemv_kernel(GgGemvArgs A) {
                     const int n = n0 + r;
                     if (n >= A.N) continue;
 #pragma unroll
-                    for (int m = 0; m < kGgXM; ++m) {
-                        if (m >= mc) continue;
+                    for (int m = 0; m < XMX; ++m) {
+                        if (XMX > 1 && m >= mc) continue;
                         const float v = r4d_wave_sum(acc[r][m]);
                         if (lane == 0)
                             gg_put((OT*)A.y + (long long)(p0 + m) * A.y_ld + n, ((livem >> m) & 1u) ? v : 0.0f);
@@ -2243,7 +2252,7 @@ __device__ __forceinline__ void md_unit(const uint32_t (&raw)[RPW][Gg<T>::NR], i
             if (ok[r]) {
                 if constexpr (SER) sched_barrier();   /* a rare path: keep it narrow */
                 float w[8];
-                Q::template dec<G>(raw[r], u, tab, w);
+                gg_dec<T, true, G>(raw[r], u, tab, w);
                 md_acc<XMX>(w, xv, mc, acc[r]);
             }
     });
@@ -4731,9 +4740,27 @@ long long gg_xbuf(int xm, long long K, int* xlm, int* xr, int* kc) {
 bool gg_inner1(const RadTensor* t) { return t->rank < 2 || t->shape[t->rank - 1] == 1 || t->stride[t->rank - 1] == 1; }
 bool gg_al16(const void* p, long long ld) { return ((uintptr_t)p & 15u) == 0 && ld % 8 == 0; }
 
+/* The one-activation-row form of gg_gemv_kernel (XMX 1: one accumulator a row, no row loops; a third of
+ * the code and fewer registers, the same operations for the row), for the K-quants' decode GEMV at M = 1.
+ * R4D_GG_GEMV1=0 in the environment takes the eight-row form there too (the same bits). */
+bool gg_gemv1_on() {
+    static const int on = [] {
+        const char* e = std::getenv("R4D_GG_GEMV1");
+        return (e && e[0] == '0' && e[1] == 0) ? 0 : 1;
+    }();
+    return on != 0;
+}
+
 template <int T, class CH>
 int gg_launch_gemv_t(RadStream s, int rpw, bool moe, bool f32out, const GgGemvArgs& A, unsigned grid,
                      unsigned lds) {
+    if constexpr (T == GG_Q5_K || T == GG_Q6_K || T == GG_Q4_K) {
+        if (!moe && rpw == 1 && A.M == 1 && A.XM == 1 && gg_gemv1_on()) {
+            if (f32out)
+                return R4D_EMIT(s, (gg_gemv_kernel<T, 1, false, float, CH, 1>), dim3(grid), dim3(kGgThreads), lds, A);
+            return R4D_EMIT(s, (gg_gemv_kernel<T, 1, false, uint16_t, CH, 1>), dim3(grid), dim3(kGgThreads), lds, A);
+        }
+    }
     if (moe) {
         if (rpw == 2 && T != GG_F32)
             return R4D_EMIT(s, (gg_gemv_kernel<T, (T == GG_F32 ? 1 : 2), true, uint16_t, CH>), dim3(grid), dim3(kGgThreads), lds, A);
