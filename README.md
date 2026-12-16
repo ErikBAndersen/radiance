@@ -19,6 +19,7 @@ output on Qwen4).
   kept exact, cast (for example a block type a kernel does not read, to bf16) or re-quantised, and the converter
   refuses loudly, by tensor name, anything it cannot serve. A recipe is only needed to override.
 - Serve the `.rad` as any Radiance model (see Quick Start below).
+- The full guide (plan lines, refusals, serving, large MoE models, known limits): [docs/GGUF.md](docs/GGUF.md).
 
 There is no prebuilt image of this fork yet: build it from source as in [Build from Source](#build-from-source)
 below, on this branch. `stilldeadcode/radiance` images are upstream and do not read GGUF.
