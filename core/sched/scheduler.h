@@ -697,10 +697,12 @@ public:
     int64_t bidi_fit(const Request& r, int64_t n_computed, int64_t n_target, int64_t want,
                      int64_t budget) const;
 
-    /* The smallest step the prefill stager overlaps, in tokens (0 = no stager), set once by the
-     * engine after init. --busy-prefill-chunk keeps a held-back chunk at or above it (busy_cap).
-     * Also logs the resolved policy at startup. */
-    void    set_stage_rows(int64_t rows);
+    /* The smallest step the prefill stager overlaps at every arena level, in tokens (0 = no
+     * stager), set once by the engine after init. --busy-prefill-chunk keeps a held-back chunk at
+     * or above it (busy_cap). `arm_rows` (0: the same) is the smallest lone prefill step the stager
+     * arms for (--prefill-stage-min), which may be lower: prefill_continues() asks the next step's
+     * first layers to be staged ahead from there. Also logs the resolved policy at startup. */
+    void    set_stage_rows(int64_t rows, int64_t arm_rows = 0);
     /* The shortest prefill that spans, in tokens (0: every one alone in its step), set once by
      * the engine after init. Where routed experts are read from host memory, the arena a spanned
      * step takes is room the experts lose for it, which on a short prompt costs more than the span
@@ -742,8 +744,10 @@ private:
     KVGeom        kvgeom_{};
     /* Does this model carry recurrent state a prefix hit would have to restore? See admit_one. */
     bool          has_linear_state_ = false;
-    /* set_stage_rows: the prefill stager's smallest pass, 0 when it is not armed. */
+    /* set_stage_rows: the prefill stager's smallest pass, 0 when it is not armed, and the
+     * smallest lone prefill step it arms for (<= stage_rows_). */
     int64_t       stage_rows_ = 0;
+    int64_t       stage_arm_rows_ = 0;
     /* set_span_min: the shortest prefill a span is taken for, 0 for any. */
     int64_t       span_min_ = 0;
     /* set_ckpt_inside */

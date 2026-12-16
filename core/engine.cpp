@@ -3590,7 +3590,21 @@ int Engine::arena_step(const RadBatch* b) {
     const int64_t per_seq = std::max<int64_t>(1 + std::max(cfg_.n_spec, 0), drafter_.block);
     const int64_t need = b->enc ? INT64_MAX : std::max<int64_t>(
         b->n_tok, (int64_t)b->n_seq * per_seq);
-    const int level = arena_level(need);
+    int level = arena_level(need);
+    /* A lone prefill step the stager arms for (--prefill-stage-min) at a level that lends its ring
+     * runs at the full plan instead: its routed layers then copy their pooled experts ahead of use
+     * rather than read them over the link in place, which on a slow link costs a step of a few
+     * hundred tokens several times the copy. The slab gives back the arena's loan for it, as for any
+     * larger prefill. Steps with decode rows keep their level: a short chunk beside decoding
+     * sequences is not worth the copy of every pooled expert. */
+    if (level != 0 && b->phase == RAD_PHASE_PREFILL && !b->enc &&
+        !(arena_rows_[(size_t)level] == arena_span_rows_ && ranks_[0]->arena_low_off >= 0)) {
+        bool full = false;
+        for (auto& r : ranks_)
+            full = full || (r->stager.enabled() && b->n_tok >= r->stager.min_rows() &&
+                            b->n_tok < r->stage_lend_rows);
+        if (full) level = 0;
+    }
     const uint64_t now = rad_mono_ns();
     arena_last_ = arena_rows_[(size_t)level];
     if (arena_last_ >= arena_floor_) { arena_floor_ = arena_last_; arena_floor_ns_ = now; }
@@ -4456,10 +4470,13 @@ int Engine::serve(std::unique_ptr<StallWatch> watch) {
      * experts synchronously, which costs far more than sharing the step saves. The maximum over
      * ranks, since the step waits for the slowest. */
     {
-        int64_t stage_rows = 0;
+        int64_t stage_rows = 0, arm_rows = 0;
         for (auto& rk : ranks_)
-            if (rk->stager.enabled()) stage_rows = std::max(stage_rows, rk->stager.min_rows());
-        sched_.set_stage_rows(stage_rows);
+            if (rk->stager.enabled()) {
+                stage_rows = std::max(stage_rows, rk->stage_lend_rows);
+                arm_rows = std::max(arm_rows, rk->stager.min_rows());
+            }
+        sched_.set_stage_rows(stage_rows, arm_rows);
         /* The shortest prompt a span pays for where routed experts are read from host memory: a
          * spanned step runs at the full plan, which lends the expert slab nothing, while every
          * other step runs at the span's shared level and lends it the span's extra rows. On

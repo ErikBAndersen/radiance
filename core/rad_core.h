@@ -1301,6 +1301,16 @@ struct Config {
      * the same keys below QSA's exactness bound summed in another order, and on routed models the
      * first interval's experts are read once with the span's rows. */
     bool    prefill_span_first = true;
+    /* --prefill-stage-min auto|N: the smallest prefill step, in tokens, whose routed layers copy
+     * their pooled experts onto the card ahead of use (PrefillStager) instead of reading them in
+     * place over the link. A step smaller than the arena's full plan runs at a level that lends
+     * the stager's ring to the expert slab; a lone prefill step (no decode rows) of at least N
+     * tokens takes the full plan instead, so it is staged (Engine::arena_step). -1 is auto: the
+     * step at which the rows route about 90% of a layer's experts on average (n_expert and
+     * n_expert_used), below which the copy would move many experts nothing reads. A value at or
+     * above the smallest step the full plan serves changes nothing. Staging copies the same bytes
+     * the kernels would read, so output does not change. */
+    int64_t prefill_stage_min = -1;
     /* Cap on linear-state (or sliding-window) snapshots held at once, for the whole server. The
      * slots are pinned host memory, all allocated at startup and never on the card (spec §7.3).
      * A slot is a sizeable fraction of a gigabyte on a linear-attention model, so raising the cap
