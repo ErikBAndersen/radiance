@@ -7,6 +7,7 @@
 #include "lq_ggml_dequant.h"
 #include "lq_ggml_port.h"
 
+#include <cmath>
 #include <cstring>
 
 namespace lq::ggml {
@@ -43,6 +44,63 @@ inline void scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
         *d = (uint8_t)((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
         *m = (uint8_t)((q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4));
     }
+}
+
+/* The types lq_ggml_port.h has no block for (it quantises only the others): ggml-common.h's layouts,
+ * ggml.h's type numbers, and ggml-impl.h's scale decoders. */
+constexpr uint32_t TYPE_TQ1_0 = 34, TYPE_TQ2_0 = 35, TYPE_MXFP4 = 39, TYPE_NVFP4 = 40, TYPE_Q1_0 = 41;
+
+constexpr int QK1_0 = 128;
+struct block_q1_0 {
+    ggml_half d;
+    uint8_t qs[QK1_0 / 8];
+};
+static_assert(sizeof(block_q1_0) == sizeof(ggml_half) + QK1_0 / 8, "wrong q1_0 block size/padding");
+
+constexpr int QK_MXFP4 = 32;
+struct block_mxfp4 {
+    uint8_t e;                  // E8M0
+    uint8_t qs[QK_MXFP4 / 2];
+};
+static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4 / 2, "wrong mxfp4 block size/padding");
+
+constexpr int QK_NVFP4 = 64;
+constexpr int QK_NVFP4_SUB = 16;
+struct block_nvfp4 {
+    uint8_t d[QK_NVFP4 / QK_NVFP4_SUB];   // UE4M3 scales, one per 16 values
+    uint8_t qs[QK_NVFP4 / 2];
+};
+static_assert(sizeof(block_nvfp4) == QK_NVFP4 / QK_NVFP4_SUB + QK_NVFP4 / 2, "wrong nvfp4 block size/padding");
+
+struct block_tq1_0 {
+    uint8_t qs[(QK_K - 4 * QK_K / 64) / 5];   // 5 values per byte
+    uint8_t qh[QK_K / 64];                     // 4 values per byte
+    ggml_half d;
+};
+static_assert(sizeof(block_tq1_0) == sizeof(ggml_half) + QK_K / 64 + (QK_K - 4 * QK_K / 64) / 5, "wrong tq1_0 block size/padding");
+
+struct block_tq2_0 {
+    uint8_t qs[QK_K / 4];
+    ggml_half d;
+};
+static_assert(sizeof(block_tq2_0) == sizeof(ggml_half) + QK_K / 4, "wrong tq2_0 block size/padding");
+
+const int8_t kvalues_mxfp4[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+
+/* 2^(x-128), the E8M0 scale halved to match kvalues_mxfp4's doubled E2M1 values. */
+inline float e8m0_to_fp32_half(uint8_t x) {
+    const uint32_t bits = x < 2 ? 0x00200000u << x : (uint32_t)(x - 1) << 23;
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+/* UE4M3 scaled by 0.5 for the same reason; 0 and 0x7F (NaN) decode to 0. */
+inline float ue4m3_to_fp32(uint8_t x) {
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const int exp = (x >> 3) & 0xF, man = x & 0x7;
+    const float raw = exp == 0 ? ldexpf((float)man, -9) : ldexpf(1.0f + (float)man / 8.0f, exp - 7);
+    return raw * 0.5f;
 }
 
 void dq_q4_0(const void* v, float* y, int64_t k) {
@@ -107,6 +165,63 @@ void dq_q8_0(const void* v, float* y, int64_t k) {
     for (int64_t i = 0; i < nb; i++) {
         const float d = f16_to_f32(x[i].d);
         for (int j = 0; j < QK8_0; ++j) y[i * QK8_0 + j] = x[i].qs[j] * d;
+    }
+}
+
+/* llama.cpp 1f48d0c2d's dequantize_row_q1_0 and dequantize_row_q2_0. */
+void dq_q1_0(const void* v, float* y, int64_t k) {
+    const block_q1_0* x = (const block_q1_0*)v;
+    const int64_t nb = k / QK1_0;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = f16_to_f32(x[i].d);
+        const float neg_d = -d;
+        for (int j = 0; j < QK1_0; ++j) {
+            const uint8_t bit = (x[i].qs[j / 8] >> (j % 8)) & 1;
+            y[i * QK1_0 + j] = bit ? d : neg_d;
+        }
+    }
+}
+
+void dq_q2_0(const void* v, float* y, int64_t k) {
+    const block_q2_0* x = (const block_q2_0*)v;
+    const int64_t nb = k / QK2_0;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = f16_to_f32(x[i].d);
+        for (int j = 0; j < QK2_0; ++j) {
+            const uint8_t q = (x[i].qs[j / 4] >> ((j % 4) * 2)) & 0x03;
+            y[i * QK2_0 + j] = ((int)q - 1) * d;   /* 00 = -1, 01 = 0, 10 = +1, 11 = +2 */
+        }
+    }
+}
+
+void dq_mxfp4(const void* v, float* y, int64_t k) {
+    const block_mxfp4* x = (const block_mxfp4*)v;
+    const int64_t nb = k / QK_MXFP4;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = e8m0_to_fp32_half(x[i].e);
+        for (int j = 0; j < QK_MXFP4 / 2; ++j) {
+            const int8_t x0 = kvalues_mxfp4[x[i].qs[j] & 0x0F];
+            const int8_t x1 = kvalues_mxfp4[x[i].qs[j] >> 4];
+            y[i * QK_MXFP4 + j + 0]              = x0 * d;
+            y[i * QK_MXFP4 + j + QK_MXFP4 / 2]   = x1 * d;
+        }
+    }
+}
+
+void dq_nvfp4(const void* v, float* y, int64_t k) {
+    const block_nvfp4* x = (const block_nvfp4*)v;
+    const int64_t nb = k / QK_NVFP4;
+    for (int64_t i = 0; i < nb; i++) {
+        for (int s = 0; s < QK_NVFP4 / QK_NVFP4_SUB; s++) {
+            const float d = ue4m3_to_fp32(x[i].d[s]);
+            float* yb = y + i * QK_NVFP4 + s * QK_NVFP4_SUB;
+            for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
+                const int8_t v0 = kvalues_mxfp4[x[i].qs[s * (QK_NVFP4_SUB / 2) + j] & 0x0F];
+                const int8_t v1 = kvalues_mxfp4[x[i].qs[s * (QK_NVFP4_SUB / 2) + j] >> 4];
+                yb[j + 0]                  = v0 * d;
+                yb[j + QK_NVFP4_SUB / 2]   = v1 * d;
+            }
+        }
     }
 }
 
@@ -476,7 +591,57 @@ void dq_iq1_m(const void* v, float* y, int64_t k) {
     }
 }
 
-struct Entry { ggml_type type; DequantFn fn; };
+void dq_tq1_0(const void* v, float* y, int64_t k) {
+    const block_tq1_0* x = (const block_tq1_0*)v;
+    const int64_t nb = k / QK_K;
+    const uint8_t pow3[6] = {1, 3, 9, 27, 81, 243};
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        for (size_t j = 0; j < sizeof(x->qs) - sizeof(x->qs) % 32; j += 32) {
+            for (size_t n = 0; n < 5; ++n) {
+                for (size_t m = 0; m < 32; ++m) {
+                    uint8_t q = (uint8_t)(x[i].qs[j + m] * pow3[n]);
+                    int16_t xi = (int16_t)(((uint16_t)q * 3) >> 8);
+                    *y++ = (float)(xi - 1) * d;
+                }
+            }
+        }
+        for (size_t j = sizeof(x->qs) - sizeof(x->qs) % 32; j < sizeof(x->qs); j += 16) {
+            for (size_t n = 0; n < 5; ++n) {
+                for (size_t m = 0; m < 16; ++m) {
+                    uint8_t q = (uint8_t)(x[i].qs[j + m] * pow3[n]);
+                    int16_t xi = (int16_t)(((uint16_t)q * 3) >> 8);
+                    *y++ = (float)(xi - 1) * d;
+                }
+            }
+        }
+        for (size_t n = 0; n < 4; ++n) {
+            for (size_t j = 0; j < sizeof(x->qh); ++j) {
+                uint8_t q = (uint8_t)(x[i].qh[j] * pow3[n]);
+                int16_t xi = (int16_t)(((uint16_t)q * 3) >> 8);
+                *y++ = (float)(xi - 1) * d;
+            }
+        }
+    }
+}
+
+void dq_tq2_0(const void* v, float* y, int64_t k) {
+    const block_tq2_0* x = (const block_tq2_0*)v;
+    const int64_t nb = k / QK_K;
+    for (int64_t i = 0; i < nb; ++i) {
+        const float d = f16_to_f32(x[i].d);
+        for (size_t j = 0; j < sizeof(x->qs); j += 32) {
+            for (size_t l = 0; l < 4; ++l) {
+                for (size_t m = 0; m < 32; ++m) {
+                    int8_t q = (int8_t)((x[i].qs[j + m] >> (l * 2)) & 3);
+                    *y++ = (float)(q - 1) * d;
+                }
+            }
+        }
+    }
+}
+
+struct Entry { uint32_t type; DequantFn fn; };
 const Entry kDequant[] = {
     { GGML_TYPE_Q4_0,    dq_q4_0 },
     { GGML_TYPE_Q4_1,    dq_q4_1 },
@@ -497,13 +662,19 @@ const Entry kDequant[] = {
     { GGML_TYPE_IQ3_S,   dq_iq3_s },
     { GGML_TYPE_IQ4_XS,  dq_iq4_xs },
     { GGML_TYPE_IQ1_M,   dq_iq1_m },
+    { GGML_TYPE_Q1_0,    dq_q1_0 },
+    { GGML_TYPE_Q2_0,    dq_q2_0 },
+    { TYPE_TQ1_0,        dq_tq1_0 },
+    { TYPE_TQ2_0,        dq_tq2_0 },
+    { TYPE_MXFP4,        dq_mxfp4 },
+    { TYPE_NVFP4,        dq_nvfp4 },
 };
 
 }  /* namespace */
 
 DequantFn dequant_of(uint32_t type) {
     for (const Entry& e : kDequant)
-        if ((uint32_t)e.type == type) return e.fn;
+        if (e.type == type) return e.fn;
     return nullptr;
 }
 
