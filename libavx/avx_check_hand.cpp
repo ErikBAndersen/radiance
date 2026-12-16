@@ -4732,6 +4732,13 @@ void ds41_cases(std::vector<Hand>& hs) {
         { "iq1_s",   256, 50,  { 0 } },
         { "q5_1",    32,  24,  { 0, 2 } },
         { "q5_0",    32,  22,  { 0 } },
+        { "q4_1",    32,  20,  { 0, 2 } },
+        { "q2_K",    256, 84,  { 80, 82 } },
+        { "q3_K",    256, 110, { 108 } },
+        { "iq2_xs",  256, 74,  { 0 } },
+        { "iq2_s",   256, 82,  { 0 } },
+        { "iq3_s",   256, 110, { 0 } },
+        { "iq1_m",   256, 56,  {} },   /* d is the top nibbles of its scale words: set below */
     };
     uint64_t seed = 0x2545F4914F6CDD1Dull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
@@ -4743,6 +4750,10 @@ void ds41_cases(std::vector<Hand>& hs) {
             for (int64_t off : ty.f16_at) {
                 const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((8u + rnd() % 8u) << 10) | (rnd() & 0x3FFu));
                 std::memcpy(b.data() + i * ty.bytes + off, &h, 2);
+            }
+            if (!std::strcmp(ty.name, "iq1_m")) {   /* d's top nibble 5: a normal f16 whatever the rest */
+                uint8_t& hi = b[(size_t)(i * ty.bytes + 55)];
+                hi = (uint8_t)((hi & 0x0Fu) | 0x50u);
             }
         }
         return b;

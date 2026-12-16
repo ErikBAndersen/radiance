@@ -2707,7 +2707,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     const GTensor g = k_blocks("g", 12, 2, 512, 1), u = k_blocks("u", 12, 3, 512, 2);
     const GTensor s = k_blocks("s", 12, 2, 256, 3), k6 = k_blocks("k6", 14, 2, 256, 4);
     const GTensor q40 = legacy_blocks("t.q4_0", 2, &w40);
-    const GTensor q41{ "t.q4_1", 3, { 32, 1 }, std::vector<uint8_t>(20, 0) };
+    const GTensor q41{ "t.tq2_0", 35, { 256, 1 }, std::vector<uint8_t>(66, 0) };   /* no plane form yet */
     const GTensor nl = legacy_blocks("t.iq4_nl", 20, &w4nl);
     const GTensor x4 = k_blocks("t.iq4_xs", 23, 3, 512, 7);
     const GTensor b2 = bonsai_blocks("t.q2_0", 42, 3, 256, 8);
@@ -2723,7 +2723,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     prog.name_map.push_back(map("mix", RAD_MAP_CONCAT, { "s", "k6" }));
     prog.name_map.push_back(map("across", RAD_MAP_CONCAT, { "g", "s" }, {}, 1));
     prog.name_map.push_back(map("t.q4_0", RAD_MAP_COPY, { "t.q4_0" }));
-    prog.name_map.push_back(map("t.q4_1", RAD_MAP_COPY, { "t.q4_1" }));
+    prog.name_map.push_back(map("t.tq2_0", RAD_MAP_COPY, { "t.tq2_0" }));
     prog.name_map.push_back(map("t.q5_1", RAD_MAP_COPY, { "t.q5_1" }));
     prog.name_map.push_back(map("t.q5_0", RAD_MAP_COPY, { "t.q5_0" }));
     prog.name_map.push_back(map("t.iq4_nl", RAD_MAP_COPY, { "t.iq4_nl" }));
@@ -2984,7 +2984,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(ckpt_resolve(ck, prog, "across", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "joined along a column"));
-        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q4_1", false, &w, &why), RAD_OK);
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.tq2_0", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "GGUF"));
     }
@@ -5089,7 +5089,8 @@ TEST(ggml_pack_inverts_unpack_for_every_block) {
     const uint32_t types[] = { 8 /* q8_0 */, 13 /* q5_K */, 14 /* q6_K */, 20 /* iq4_nl */,
                                16 /* iq2_xxs */, 19 /* iq1_s */, 18 /* iq3_xxs */, 2 /* q4_0 */,
                                12 /* q4_K */, 23 /* iq4_xs */, 42 /* q2_0 */, 41 /* q1_0 */,
-                               7 /* q5_1 */, 6 /* q5_0 */ };
+                               7 /* q5_1 */, 6 /* q5_0 */, 3 /* q4_1 */, 10 /* q2_K */, 11 /* q3_K */,
+                               17 /* iq2_xs */, 22 /* iq2_s */, 21 /* iq3_s */, 29 /* iq1_m */ };
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (uint32_t ty : types) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty);
@@ -5180,6 +5181,13 @@ TEST(ggml_native_dequant_equals_the_plane_decode) {
         { 41, { offsetof(lq::ggml::block_q1_0, d) } },
         { 7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
         { 6,  { offsetof(lq::ggml::block_q5_0, d) } },
+        { 3,  { offsetof(lq::ggml::block_q4_1, d), offsetof(lq::ggml::block_q4_1, m) } },
+        { 10, { offsetof(lq::ggml::block_q2_K, d), offsetof(lq::ggml::block_q2_K, dmin) } },
+        { 11, { offsetof(lq::ggml::block_q3_K, d) } },
+        { 17, { offsetof(lq::ggml::block_iq2_xs, d) } },
+        { 22, { offsetof(lq::ggml::block_iq2_s, d) } },
+        { 21, { offsetof(lq::ggml::block_iq3_s, d) } },
+        { 29, {} },   /* iq1_m's d is the top nibbles of its four scale words: set below */
     };
     uint64_t seed = 0xD1B54A32D192ED03ull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
@@ -5198,6 +5206,11 @@ TEST(ggml_native_dequant_equals_the_plane_decode) {
                  * products away from overflow */
                 const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((5u + rnd() % 14u) << 10) | (rnd() & 0x3FFu));
                 std::memcpy(blocks.data() + i * (int64_t)k->block_bytes + off, &h, 2);
+            }
+        if (ty.type == 29)   /* d's top nibble 5: a normal f16 whatever the rest */
+            for (int64_t i = 0; i < nb; ++i) {
+                uint8_t& hi = blocks[(size_t)(i * (int64_t)k->block_bytes + offsetof(lq::ggml::block_iq1_m, scales) + 7)];
+                hi = (uint8_t)((hi & 0x0Fu) | 0x50u);
             }
         std::vector<std::vector<uint8_t>> planes((size_t)e.n_planes);
         std::vector<uint8_t*> row((size_t)e.n_planes, nullptr);

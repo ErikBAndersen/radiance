@@ -5250,7 +5250,8 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
  * the expert gates and ups of several Q4_K_M files (Unsloth's UD-Q4_K_M among them) and some files'
  * ssm_out; Q2_0 and Q1_0 the linears of Prism's Ternary Bonsai and Bonsai files; Q5_0 what a
  * Q4_K_M file holds where a row is not whole 256-value blocks (llama.cpp's fallback from Q4_K: a
- * Qwen4 file's 640-wide down experts and its n-gram table). */
+ * Qwen4 file's 640-wide down experts and its n-gram table); Q4_1, Q2_K, Q3_K, IQ2_XS, IQ2_S, IQ3_S
+ * and IQ1_M the rest of llama.cpp's block types the GPU kernels decode. */
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
     if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
         ggml_type != lq::ggml::GGML_TYPE_Q4_0 && ggml_type != lq::ggml::GGML_TYPE_IQ4_NL &&
@@ -5258,7 +5259,10 @@ static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
         ggml_type != lq::ggml::GGML_TYPE_Q5_K && ggml_type != lq::ggml::GGML_TYPE_Q6_K &&
         ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS && ggml_type != lq::ggml::GGML_TYPE_Q5_1 &&
         ggml_type != lq::ggml::GGML_TYPE_Q5_0 && ggml_type != lq::ggml::GGML_TYPE_IQ1_S &&
-        ggml_type != lq::ggml::GGML_TYPE_IQ3_XXS &&
+        ggml_type != lq::ggml::GGML_TYPE_IQ3_XXS && ggml_type != lq::ggml::GGML_TYPE_Q4_1 &&
+        ggml_type != lq::ggml::GGML_TYPE_Q2_K && ggml_type != lq::ggml::GGML_TYPE_Q3_K &&
+        ggml_type != lq::ggml::GGML_TYPE_IQ2_XS && ggml_type != lq::ggml::GGML_TYPE_IQ2_S &&
+        ggml_type != lq::ggml::GGML_TYPE_IQ3_S && ggml_type != lq::ggml::GGML_TYPE_IQ1_M &&
         ggml_type != lq::ggml::GGML_TYPE_Q2_0 && ggml_type != lq::ggml::GGML_TYPE_Q1_0)
         return false;
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);

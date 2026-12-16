@@ -781,6 +781,162 @@ void pack_iq1_s(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+/* q4_1: unpack_q4_1 run backwards (q4_0's nibble walk without the centring); m is the min plane's
+ * negation. */
+void pack_q4_1(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q4_1* b = (block_q4_1*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int j = 0; j < 16; ++j)
+            b[i].qs[j] = (uint8_t)(nib(row[0], 32 * i + j) | nib(row[0], 32 * i + j + 16) << 4);
+        b[i].d = get16(row[1], i);
+        b[i].m = (uint16_t)(get16(row[2], i) ^ 0x8000u);
+    }
+}
+
+/* q2_K: unpack_q2_K run backwards. Value k's two bits go to bits 2 ((k % 128) / 32) of
+ * qs[32 (k / 128) + k % 32]; sub-block j's scale and min are the nibbles of scales[j]. */
+void pack_q2_K(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q2_K* b = (block_q2_K*)v;
+    BitsIn c(row[0]), s(row[1]), m(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_q2_K& x = b[i];
+        std::memset(x.qs, 0, sizeof x.qs);
+        for (int k = 0; k < QK_K; ++k)
+            x.qs[32 * (k / 128) + k % 32] |= (uint8_t)(c.get(2) << (2 * ((k % 128) / 32)));
+        for (int j = 0; j < QK_K / 16; ++j) {
+            const uint32_t sc = s.get(4), mn = m.get(4);
+            x.scales[j] = (uint8_t)(sc | mn << 4);
+        }
+        x.d = get16(row[2], i);
+        x.dmin = get16(row[4], i);
+    }
+}
+
+/* q3_K: unpack_q3_K run backwards. A code is q - 4 in three bits: its low two bits are the value's,
+ * its top bit the hmask bit inverted (bit k / 32 of hmask[k % 32]). Scale j (the plane holds sc - 32)
+ * goes to the low nibble of scales[j] (j < 8) or the high nibble of scales[j - 8], its top two bits
+ * to bits 2 (j / 4) of scales[8 + j % 4]. */
+void pack_q3_K(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q3_K* b = (block_q3_K*)v;
+    BitsIn c(row[0]), s(row[1]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_q3_K& x = b[i];
+        std::memset(x.qs, 0, sizeof x.qs);
+        std::memset(x.hmask, 0, sizeof x.hmask);
+        std::memset(x.scales, 0, sizeof x.scales);
+        for (int k = 0; k < QK_K; ++k) {
+            const uint32_t code = c.get(3);
+            x.qs[32 * (k / 128) + k % 32] |= (uint8_t)((code & 3u) << (2 * ((k % 128) / 32)));
+            x.hmask[k % 32] |= (uint8_t)((((code >> 2) & 1u) ^ 1u) << (k / 32));
+        }
+        for (int j = 0; j < QK_K / 16; ++j) {
+            const uint32_t sc = (s.get(6) + 32u) & 63u;
+            if (j < 8) x.scales[j] |= (uint8_t)(sc & 15u);
+            else x.scales[j - 8] |= (uint8_t)((sc & 15u) << 4);
+            x.scales[8 + j % 4] |= (uint8_t)((sc >> 4) << (2 * (j / 4)));
+        }
+        x.d = get16(row[2], i);
+    }
+}
+
+/* iq2_xs: unpack_iq2_xs run backwards: a 9-bit code and the seven-bit sign index (the sign byte's low
+ * bits) a u16; scales[ib32] the two (2 ls + 1) planes' ls. */
+void pack_iq2_xs(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq2_xs* b = (block_iq2_xs*)v;
+    BitsIn c(row[0]), s(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            for (int l = 0; l < 4; ++l)
+                b[i].qs[4 * ib32 + l] =
+                    (uint16_t)(c.get(9) | (uint32_t)(row[2][32 * i + 4 * ib32 + l] & 127u) << 9);
+            const uint32_t lo = (s.get(5) - 1u) / 2u, hi = (s.get(5) - 1u) / 2u;
+            b[i].scales[ib32] = (uint8_t)((lo & 15u) | (hi & 15u) << 4);
+        }
+        b[i].d = get16(row[4], i);
+    }
+}
+
+/* iq2_s: unpack_iq2_s run backwards: the 10-bit code's low byte to qs[4 ib32 + l], its top two bits to
+ * bits 2 l of qh[ib32]; the sign bytes are qs[32 + ...]. */
+void pack_iq2_s(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq2_s* b = (block_iq2_s*)v;
+    BitsIn c(row[0]), s(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_iq2_s& x = b[i];
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            uint32_t h = 0;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t code = c.get(10);
+                x.qs[4 * ib32 + l] = (uint8_t)code;
+                h |= ((code >> 8) & 3u) << (2 * l);
+                x.qs[QK_K / 8 + 4 * ib32 + l] = row[2][32 * i + 4 * ib32 + l];
+            }
+            x.qh[ib32] = (uint8_t)h;
+            const uint32_t lo = (s.get(5) - 1u) / 2u, hi = (s.get(5) - 1u) / 2u;
+            x.scales[ib32] = (uint8_t)((lo & 15u) | (hi & 15u) << 4);
+        }
+        x.d = get16(row[4], i);
+    }
+}
+
+/* iq3_s: unpack_iq3_s run backwards: 9-bit codes, the ninth of 4-group g to bit g % 8 of qh[g / 8];
+ * the sign plane is the signs bytes; sub-block ib32's (2 ls + 1) to nibble ib32 % 2 of scales[ib32 / 2]. */
+void pack_iq3_s(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq3_s* b = (block_iq3_s*)v;
+    BitsIn c(row[0]), s(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_iq3_s& x = b[i];
+        std::memset(x.qh, 0, sizeof x.qh);
+        std::memset(x.scales, 0, sizeof x.scales);
+        for (int g = 0; g < QK_K / 4; ++g) {
+            const uint32_t code = c.get(9);
+            x.qs[g] = (uint8_t)code;
+            x.qh[g / 8] |= (uint8_t)((code >> 8) << (g % 8));
+        }
+        std::memcpy(x.signs, row[2] + (QK_K / 8) * i, QK_K / 8);
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32)
+            x.scales[ib32 / 2] |= (uint8_t)((((s.get(5) - 1u) / 2u) & 15u) << (4 * (ib32 % 2)));
+        x.d = get16(row[4], i);
+    }
+}
+
+/* iq1_m: unpack_iq1_m run backwards. Sub-block ib's four 11-bit codes: low bytes to qs[4 ib + l], the
+ * top three bits of l = 0, 1 to bits 0-2 and 4-6 of qh[2 ib], of l = 2, 3 to qh[2 ib + 1]; a group's
+ * delta sign (zero plane) to bit 3 or 7. The two scales (2 s + 1, 4 bits) of ib are the 3-bit
+ * fields 6 (ib % 2) and 6 (ib % 2) + 3 of word ib / 2, whose top nibbles carry d's four nibbles. */
+void pack_iq1_m(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq1_m* b = (block_iq1_m*)v;
+    BitsIn c(row[0]), s(row[2]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_iq1_m& x = b[i];
+        uint16_t sc[4] = { 0, 0, 0, 0 };
+        const uint16_t d = get16(row[3], i);
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            uint32_t code[4];
+            for (int l = 0; l < 4; ++l) {
+                code[l] = c.get(11);
+                x.qs[4 * ib + l] = (uint8_t)code[l];
+            }
+            const int64_t g = (QK_K / 8) * i + 4 * ib;
+            uint32_t h0 = ((code[0] >> 8) & 7u) | ((code[1] >> 8) & 7u) << 4;
+            uint32_t h1 = ((code[2] >> 8) & 7u) | ((code[3] >> 8) & 7u) << 4;
+            if (get16(row[4], g + 0) == iq1_zero(true)) h0 |= 0x08u;
+            if (get16(row[4], g + 1) == iq1_zero(true)) h0 |= 0x80u;
+            if (get16(row[4], g + 2) == iq1_zero(true)) h1 |= 0x08u;
+            if (get16(row[4], g + 3) == iq1_zero(true)) h1 |= 0x80u;
+            x.qh[2 * ib] = (uint8_t)h0;
+            x.qh[2 * ib + 1] = (uint8_t)h1;
+            const uint32_t f1 = ((s.get(4) - 1u) / 2u) & 7u, f2 = ((s.get(4) - 1u) / 2u) & 7u;
+            sc[ib / 2] |= (uint16_t)(f1 << (6 * (ib % 2)) | f2 << (6 * (ib % 2) + 3));
+        }
+        for (int k = 0; k < 4; ++k) {
+            const uint16_t w = (uint16_t)(sc[k] | ((d >> (4 * k)) & 0xfu) << 12);
+            x.scales[2 * k] = (uint8_t)w;
+            x.scales[2 * k + 1] = (uint8_t)(w >> 8);
+        }
+    }
+}
+
 struct PackEntry { ggml_type type; PackFn fn; };
 const PackEntry kPacks[] = {
     { GGML_TYPE_Q8_0,    pack_q8_0 },
@@ -795,6 +951,13 @@ const PackEntry kPacks[] = {
     { GGML_TYPE_IQ2_XXS, pack_iq2_xxs },
     { GGML_TYPE_IQ3_XXS, pack_iq3_xxs },
     { GGML_TYPE_IQ1_S,   pack_iq1_s },
+    { GGML_TYPE_Q4_1,    pack_q4_1 },
+    { GGML_TYPE_Q2_K,    pack_q2_K },
+    { GGML_TYPE_Q3_K,    pack_q3_K },
+    { GGML_TYPE_IQ2_XS,  pack_iq2_xs },
+    { GGML_TYPE_IQ2_S,   pack_iq2_s },
+    { GGML_TYPE_IQ3_S,   pack_iq3_s },
+    { GGML_TYPE_IQ1_M,   pack_iq1_m },
     { GGML_TYPE_Q2_0,    pack_q2_0 },
     { GGML_TYPE_Q1_0,    pack_q1_0 },
 };
