@@ -1168,17 +1168,26 @@ int main(int argc, char** argv) {
             if (it == logical.end() || !it->second.declared || it->second.status != RAD_OK)
                 continue;
             for (int k = 0; k < nm.n_src; ++k)
-                if (nm.src[k]) { read.insert(nm.src[k]); stems.insert(stem(nm.src[k])); }
+                if (nm.src[k]) {
+                    read.insert(nm.src[k]);
+                    stems.insert(stem(nm.src[k]));
+                    /* A tensor the reader rebuilt reads the ones it is computed from. */
+                    if (const auto* from = ck.derived_from(nm.src[k]))
+                        for (const std::string& f : *from) read.insert(f);
+                }
         }
         std::vector<std::string> unread;
         for (const SrcTensor& t : ck.tensors())
-            if (!read.count(t.name) && !stems.count(stem(t.name))) unread.push_back(t.name);
+            if (!read.count(t.name) && !stems.count(stem(t.name)) && !ck.derived_from(t.name))
+                unread.push_back(t.name);
         if (!unread.empty()) {
+            /* A GGUF's are named in full: its tensors are the model's, not a release's extras. */
+            const size_t shown = ck.is_gguf() ? unread.size() : std::min<size_t>(unread.size(), 8);
             std::string list;
-            for (size_t i = 0; i < unread.size() && i < 8; ++i) list += (i ? ", " : "") + unread[i];
+            for (size_t i = 0; i < shown; ++i) list += (i ? ", " : "") + unread[i];
             RAD_WARN("%zu of %zu checkpoint tensors are read by no declared weight and are not "
                      "written: %s%s", unread.size(), ck.tensors().size(), list.c_str(),
-                     unread.size() > 8 ? ", ..." : "");
+                     unread.size() > shown ? ", ..." : "");
         }
     }
 

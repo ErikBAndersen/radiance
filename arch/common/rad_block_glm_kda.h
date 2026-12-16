@@ -161,22 +161,13 @@ struct GlmKda {
     rad_op op_up = 0;
     rad_weight w_forget_b = 0, w_gate_b = 0;
     rad_op op_ar = 0;
-    /* A plain bf16 weight with its own name map, for the fused op that issues its three weights
-     * itself: the same declaration LinearQ::declare's bf16 branch makes, without the per-linear
-     * op. */
+    /* A plain bf16 weight for the fused op that issues its three weights itself, its name map
+     * declared by the linear's probe: the same declaration LinearQ::declare's bf16 branch makes,
+     * without the per-linear op. */
     int declare_bf16(RadBuilder* b, Names& nm, const char* base, int64_t n_out, int shard,
-                     RadWeightGroup grp, const char* src, rad_weight* out) {
-        const char* wn = nm.f("%s.weight", base);
-        RAD_ARCH_TRY(map_linear(b, wn, { src }));
-        RadEncoding enc{};
-        if (weight_enc(b, wn, &enc) && !rad_enc_is(&enc, "plain")) {
-            char e[256];
-            rad_enc_format(&enc, e, sizeof e);
-            fprintf(stderr, "radiance: '%s' is %s; GLM KDA's fused down-projection serves plain "
-                            "bf16 weights\n", wn, e);
-            return RAD_E_DTYPE;
-        }
-        *out = decl_w(b, wn, RAD_BF16, { n_out, 4096 }, RAD_ACCESS_PER_TOKEN, shard, grp);
+                     RadWeightGroup grp, rad_weight* out) {
+        *out = decl_w(b, nm.f("%s.weight", base), RAD_BF16, { n_out, 4096 }, RAD_ACCESS_PER_TOKEN,
+                      shard, grp);
         return *out ? RAD_OK : RAD_E_INVAL;
     }
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int layer, const Wire& wire,
@@ -205,21 +196,32 @@ struct GlmKda {
             { nm.ckpt("%s.q_proj.weight", prefix), nm.ckpt("%s.k_proj.weight", prefix),
               nm.ckpt("%s.v_proj.weight", prefix) },
             input, w.core.qkv, 0, { width, width, width }));
-        /* beta, forget_a and gate_a share their input. Where the library has the fused op they
-         * are one launch over it (each slice the same weight and output a separate linears would
-         * use); elsewhere the three linears are declared and issued as before. Declared before
-         * either up-projection because the buffer plan takes lifetimes from this list, and
-         * forget_low and gate_low must not share bytes while both are live. */
-        if (rad_op_declared(b, "gemm_nt_multi")) {
-            RAD_ARCH_TRY(declare_bf16(b, nm, nm.f("blk.%d.attn_beta", layer), heads,
-                                      RAD_SHARD_ROW, group, nm.ckpt("%s.b_proj.weight", prefix),
-                                      &w_beta));
-            RAD_ARCH_TRY(declare_bf16(b, nm, nm.f("blk.%d.attn_forget_a", layer), 128,
-                                      RAD_SHARD_NONE, group,
-                                      nm.ckpt("%s.f_a_proj.weight", prefix), &w_forget_a));
-            RAD_ARCH_TRY(declare_bf16(b, nm, nm.f("blk.%d.attn_gate_a", layer), 128,
-                                      RAD_SHARD_NONE, group,
-                                      nm.ckpt("%s.g_a_proj.weight", prefix), &w_gate_a));
+        /* beta, forget_a and gate_a share their input. Where the library has the fused op and
+         * all three are plain bf16 they are one launch over it (each slice the same weight and
+         * output a separate linears would use); elsewhere, or for an encoded weight (a GGUF's
+         * blocks), the three linears are declared and issued as before. Declared before either
+         * up-projection because the buffer plan takes lifetimes from this list, and forget_low
+         * and gate_low must not share bytes while both are live. */
+        const auto plain_bf16 = [](bool known, const RadEncoding& e) {
+            return !known ||
+                   (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16);
+        };
+        const char* bn = nm.f("blk.%d.attn_beta", layer);
+        const char* fan = nm.f("blk.%d.attn_forget_a", layer);
+        const char* gan = nm.f("blk.%d.attn_gate_a", layer);
+        RAD_ARCH_TRY(beta.probe(b, nm, bg, bn, { nm.ckpt("%s.b_proj.weight", prefix) }));
+        RAD_ARCH_TRY(forget_a.probe(b, nm, bg, fan, { nm.ckpt("%s.f_a_proj.weight", prefix) }));
+        RAD_ARCH_TRY(gate_a.probe(b, nm, bg, gan, { nm.ckpt("%s.g_a_proj.weight", prefix) }));
+        bool low_plain = true;
+        for (const char* n : { bn, fan, gan }) {
+            RadEncoding e{};
+            const bool known = weight_enc(b, nm.f("%s.weight", n), &e);
+            low_plain = low_plain && plain_bf16(known, e);
+        }
+        if (rad_op_declared(b, "gemm_nt_multi") && low_plain) {
+            RAD_ARCH_TRY(declare_bf16(b, nm, bn, heads, RAD_SHARD_ROW, group, &w_beta));
+            RAD_ARCH_TRY(declare_bf16(b, nm, fan, 128, RAD_SHARD_NONE, group, &w_forget_a));
+            RAD_ARCH_TRY(declare_bf16(b, nm, gan, 128, RAD_SHARD_NONE, group, &w_gate_a));
             op_low = rw(b,
                         RAD_OP(b, "gemm_nt_multi",
                                RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("K", 4096),
@@ -251,10 +253,6 @@ struct GlmKda {
         RadEncoding fe{}, ge{};
         const bool f_known = weight_enc(b, nm.f("%s.weight", fb), &fe);
         const bool g_known = weight_enc(b, nm.f("%s.weight", gb), &ge);
-        const auto plain_bf16 = [](bool known, const RadEncoding& e) {
-            return !known ||
-                   (rad_enc_is(&e, "plain") && e.n_planes == 1 && e.plane[0].dtype == RAD_BF16);
-        };
         if (rad_op_declared(b, "gemm_nt_multi") && plain_bf16(f_known, fe) &&
             plain_bf16(g_known, ge)) {
             w_forget_b = decl_w(b, nm.f("%s.weight", fb), RAD_BF16, { width, 128 },

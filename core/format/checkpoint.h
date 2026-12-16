@@ -292,6 +292,14 @@ public:
     }
     const std::string& import_refusal() const { return import_why_; }
 
+    /* The source tensors a tensor the reader rebuilt is computed from (glm5next_layouts' kv_b
+     * from k_b and v_b, A_log from ssm_a), so a report of what no weight reads counts them as
+     * read through it; null for a tensor read as the file holds it. */
+    const std::vector<std::string>* derived_from(const std::string& name) const {
+        const auto it = glm5_derived_.find(name);
+        return it == glm5_derived_.end() ? nullptr : &it->second;
+    }
+
     /* The pieces an imported `name` (a `.weight`) is read from, as views owned here: GPTQ-packed
      * codes and their scales, Quark's codes and exponents as RAD dtypes, or NVFP4's codes as fp4
      * beside an f32 scale plane derived from the e4m3 scales and the second level (a divisor in
@@ -371,6 +379,11 @@ private:
      * ssm_out the file calls grouped kept as it is), A_log derived from ssm_a, under `arch`'s
      * ssm.* keys. */
     int delta_net_layouts(const std::string& arch);
+    /* The GLM-5.3-Flash GGUF (llama.cpp's glm5-next) under the release's names, which
+     * arch/glm5next reads: every tensor the release spells re-spelled (bytes untouched), kv_b
+     * and A_log rebuilt in f32 from llama.cpp's k_b/v_b and ssm_a, the expert stacks kept as
+     * llama.cpp names them. Runs once a file of the split (add_file). */
+    int glm5next_layouts();
     /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
      * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
      * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the
@@ -394,6 +407,8 @@ private:
     std::vector<std::unique_ptr<OnnxFile>>        onnx_;
     std::vector<SrcTensor> tensors_;
     std::unordered_map<std::string, size_t> index_;
+    /* glm5next_layouts' rebuilt tensors and the source tensors each is computed from. */
+    std::unordered_map<std::string, std::vector<std::string>> glm5_derived_;
     std::unordered_map<std::string, size_t> index_shard_;   /* name -> shards_ position */
     std::deque<SrcTensor> sliced_;            /* views; a deque never moves what it holds */
     /* Bytes a view's data points at when they are derived, not mapped (NVFP4's f32 scale
