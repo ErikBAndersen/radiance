@@ -131,6 +131,30 @@ struct HadRotate {
                                access, RAD_SHARD_NONE, grp)
                    : 0;
         if (sp && !signs) return RAD_E_INVAL;
+        return declare_op(b, g, name, max_rows, x, out);
+    }
+
+    /* The rotation `src` declares (its sign view, block, width and direction) over another `x`,
+     * for a second reader of the same weight: a draft head's lookup from the trunk's table, or its
+     * logits through the trunk's head. The weight's sign view is not declared again. Into `out`
+     * when given (in place when it is `x`), else a buffer of its own named `name`. Declares nothing
+     * (op 0) where `src` declared nothing. */
+    int declare_as(RadBuilder* b, const Geom& g, const HadRotate& src, const char* name,
+                   int64_t max_rows, rad_buf x, rad_buf out = 0) {
+        *this = HadRotate{};
+        if (!src.op) return RAD_OK;
+        signs = src.signs;
+        K = src.K;
+        block = src.block;
+        inverse = src.inverse;
+        if (max_rows <= 0 || !x) return RAD_E_INVAL;
+        return declare_op(b, g, name, max_rows, x, out);
+    }
+
+    /* The had_rotate op over `x` with the fields set (signs, K, block, inverse): into `out` when
+     * given, else a buffer of its own named `name`. */
+    int declare_op(RadBuilder* b, const Geom& g, const char* name, int64_t max_rows, rad_buf x,
+                   rad_buf out) {
         in_place = out && out == x;
         const uint32_t dt = rad_dtype_parse(g.dtype);
         y = out ? out : decl_b(b, name, dt == RAD_DT_INVALID ? (uint32_t)RAD_BF16 : dt,

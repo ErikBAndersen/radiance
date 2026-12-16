@@ -35,7 +35,11 @@ read the file as llama.cpp does:
 - **The schedule.** A file that states its layers (`recurrent_layers`) is checked against
   `full_attention_interval`, by which the plugin builds the trunk.
 - **The MTP block.** It follows the trunk (`nextn_predict_layers`, blk.64 of Bonsai 2.5 27B) and is
-  left out of it. It is not served yet, so the container serves without speculation.
+  left out of it. It is the draft head, as an HF checkpoint's `mtp.*` head is, when the deployment
+  speculates (`num-speculative-tokens`): `nextn.eh_proj` is its fc, `nextn.enorm`, `nextn.hnorm` and
+  `nextn.shared_head_norm` its three norms, and the block's `attn_*` and `ffn_*` its layer, each
+  read as stored. It shares the trunk's token table and head as the trunk reads them, rotations
+  included in a Hadamard-folded file (below). rad-convert carries it at its default `--max-spec`.
 
 The pre-tokenizer `qwen35` is the release's own; on 62 files (about 754,000 tokens) the ids equal
 llama.cpp's `llama-tokenize` on the Bonsai 2B's vocabulary.

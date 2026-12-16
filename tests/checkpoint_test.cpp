@@ -7647,6 +7647,129 @@ TEST(a_qwen35_gguf_keeps_a_grouped_hadamard_folded_ssm_out_and_regroups_the_rest
     }
 }
 
+/* Bonsai 2.5 27B's MTP block (blk.64 after its 64 trunk blocks) cut to blk.1 after a trunk of one
+ * delta net with three value heads a key head (Hk = 2, Hv = 6): llama.cpp's nextn.* tensors and a
+ * full-attention layer's, Q4_0 linears and F32 vectors, none in prism.hadamard's list. The reader
+ * counts the trunk alone and keeps the block's tensors as stored, while the delta net's value
+ * heads beside them are regrouped (the control): the block holds no value heads. Under the names
+ * qwen35_fp8 declares the GGUF's draft head by (rad_block_mtp_q.h), each linear resolves as
+ * imported Q4_0 blocks with no transform, gate|up joined, and each norm as a kept float. */
+TEST(a_qwen35_gguf_keeps_its_mtp_block_as_stored_and_resolves_it_for_the_draft_head) {
+    const int64_t hk = 2, hv = 6, H = 64;
+    std::vector<GTensor> ts = qwen35_gdn_layer(hk, hv);
+    const size_t n_trunk = ts.size();
+    auto q4 = [](const char* name, int64_t rows, int64_t cols, int salt) {
+        GTensor t{ name, 2, { (uint64_t)cols, (uint64_t)rows }, {} };
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t blk = 0; blk < cols / 32; ++blk) {
+                const uint16_t d = h16(0.03125f * (float)(1 + (r + blk + salt) % 5));
+                t.bytes.push_back((uint8_t)d);
+                t.bytes.push_back((uint8_t)(d >> 8));
+                for (int j = 0; j < 16; ++j)
+                    t.bytes.push_back((uint8_t)((r * 13 + blk * 7 + j * 3 + salt) & 0xff));
+            }
+        return t;
+    };
+    auto vec = [](const char* name, int64_t n, int salt) {
+        GTensor t{ name, 0, { (uint64_t)n }, {} };
+        for (int64_t i = 0; i < n; ++i) {
+            const float v = 1.0f + 0.0625f * (float)((i * 5 + salt) % 11 - 5);
+            const uint8_t* p = (const uint8_t*)&v;
+            t.bytes.insert(t.bytes.end(), p, p + 4);
+        }
+        return t;
+    };
+    const int64_t hd = 32, nq = 2, nkv = 1, ff = 128;
+    ts.push_back(q4("blk.1.nextn.eh_proj.weight", H, 2 * H, 1));
+    ts.push_back(vec("blk.1.nextn.enorm.weight", H, 2));
+    ts.push_back(vec("blk.1.nextn.hnorm.weight", H, 3));
+    ts.push_back(vec("blk.1.nextn.shared_head_norm.weight", H, 4));
+    ts.push_back(vec("blk.1.attn_norm.weight", H, 5));
+    ts.push_back(q4("blk.1.attn_q.weight", 2 * nq * hd, H, 6));
+    ts.push_back(q4("blk.1.attn_k.weight", nkv * hd, H, 7));
+    ts.push_back(q4("blk.1.attn_v.weight", nkv * hd, H, 8));
+    ts.push_back(vec("blk.1.attn_q_norm.weight", hd, 9));
+    ts.push_back(vec("blk.1.attn_k_norm.weight", hd, 10));
+    ts.push_back(q4("blk.1.attn_output.weight", H, nq * hd, 11));
+    ts.push_back(vec("blk.1.post_attention_norm.weight", H, 12));
+    ts.push_back(q4("blk.1.ffn_gate.weight", ff, H, 13));
+    ts.push_back(q4("blk.1.ffn_up.weight", ff, H, 14));
+    ts.push_back(q4("blk.1.ffn_down.weight", H, ff, 15));
+    ts.push_back(q8_tensor("token_embd.weight", 4, H, 16));
+    ts.push_back(q8_tensor("output.weight", 4, H, 17));
+    const size_t n_mtp_end = ts.size() - 2;
+
+    /* The 27B's metadata (version 1, its own folded head, explicit signs, grouped value heads), at
+     * a 32-wide block for the cut model. */
+    Prism pr;
+    pr.names = { "output.weight", "blk.0.attn_qkv.weight" };
+    pr.inverse = { "token_embd.weight" };
+    pr.grouped = true;
+    pr.signs_for({ H });
+    std::vector<GKv> more;
+    for (const GKv& kv : pr.kvs())
+        if (kv.key.rfind("prism.hadamard.", 0) == 0) more.push_back(kv);
+    more.push_back({ "qwen35.nextn_predict_layers", 4, 1, {} });
+    const std::string p = fresh_dir() + "/q35-mtp.gguf";
+    write_gguf(p, qwen35_kvs(2, hk, hv, more), ts);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(p), RAD_OK);
+    CHECK_EQ(ck.meta().m.n_layers, (int64_t)1);
+    const char* mtp = ck.meta().get("mtp_num_hidden_layers");
+    CHECK_EQ(std::string(mtp ? mtp : ""), std::string("1"));
+
+    /* The control: the trunk's value-indexed rows moved. */
+    {
+        const SrcTensor* t = ck.find("blk.0.attn_gate.weight");
+        REQUIRE(t != nullptr);
+        CHECK(std::memcmp(t->data, ts[1].bytes.data(), ts[1].bytes.size()) != 0);
+    }
+    /* The block: every tensor present, its type and bytes as written. */
+    for (size_t i = n_trunk; i < n_mtp_end; ++i) {
+        const SrcTensor* t = ck.find(ts[i].name);
+        if (!t) fprintf(stderr, "    %s is not read\n", ts[i].name.c_str());
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->ggml, ts[i].type);
+        REQUIRE_EQ(t->bytes, (int64_t)ts[i].bytes.size());
+        CHECK(std::memcmp(t->data, ts[i].bytes.data(), ts[i].bytes.size()) == 0);
+    }
+
+    Program prog;
+    prog.name_map.push_back(map("mtp.fc.weight", RAD_MAP_COPY, { "blk.1.nextn.eh_proj.weight" }));
+    prog.name_map.push_back(map("mtp.pre_fc_norm_embedding.weight", RAD_MAP_COPY,
+                                { "blk.1.nextn.enorm.weight" }));
+    prog.name_map.push_back(map("mtp.norm.weight", RAD_MAP_COPY,
+                                { "blk.1.nextn.shared_head_norm.weight" }));
+    prog.name_map.push_back(map("blk.1.attn_qg.weight", RAD_MAP_COPY, { "blk.1.attn_q.weight" }));
+    prog.name_map.push_back(map("blk.1.attn_output.weight", RAD_MAP_COPY,
+                                { "blk.1.attn_output.weight" }));
+    prog.name_map.push_back(map("blk.1.ffn_gate_up.weight", RAD_MAP_CONCAT,
+                                { "blk.1.ffn_gate.weight", "blk.1.ffn_up.weight" }));
+    prog.name_map.push_back(map("blk.1.ffn_down.weight", RAD_MAP_COPY, { "blk.1.ffn_down.weight" }));
+    const RadEncoding q4e = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q4_0);
+    std::string why;
+    const struct { const char* name; int64_t rows, cols; } lin[] = {
+        { "mtp.fc.weight", H, 2 * H },          { "blk.1.attn_qg.weight", 2 * nq * hd, H },
+        { "blk.1.attn_output.weight", H, nq * hd }, { "blk.1.ffn_gate_up.weight", 2 * ff, H },
+        { "blk.1.ffn_down.weight", H, ff },
+    };
+    for (const auto& l : lin) {
+        CkptWeight w;
+        const int rc = ckpt_resolve(ck, prog, l.name, false, &w, &why);
+        if (rc != RAD_OK) fprintf(stderr, "    %s: %s\n", l.name, why.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(w.imported && w.ggml_blocks && !w.had && !w.enc.transform[0]);
+        CHECK(rad_enc_equal(&w.enc, &q4e));
+        CHECK_EQ(w.rows, l.rows);
+        CHECK_EQ(w.cols, l.cols);
+    }
+    for (const char* n : { "mtp.pre_fc_norm_embedding.weight", "mtp.norm.weight" }) {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, n, false, &w, &why), RAD_OK);
+        CHECK(w.trivial && !w.had && !w.ggml_blocks);
+    }
+}
+
 /* The 2B's delta net has as many value heads as key heads (R = 1): llama.cpp's tiled order is the
  * grouped one, so nothing moves, a folded ssm_out needs no gdn_v_grouped, and A_log is still
  * derived from ssm_a. */
