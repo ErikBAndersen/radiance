@@ -5567,19 +5567,46 @@ void* pin_whole(int64_t bytes, const std::vector<hsa_agent_t>& cards) {
     return p;
 }
 
+/* The pool a range of `len` bytes is locked to. The fine-grained one (coherent: the cards read
+ * it uncached) unless RADIANCE_HOST_COARSE_MIN_MIB is set and the range is at least that large:
+ * then the coarse-grained one, which a card reads in place 2-3x faster (on sage, gfx1201 behind a
+ * PCIe 3 x16 root port, 12.3 GB/s against 4.5 GB/s; host_coarse_pool's comment has 27 against
+ * 15 GB/s at PCIe 5). Experimental: only for ranges nothing writes while a kernel may read them,
+ * such as the expert host pool with every routed expert resident in it (no file tier) and file
+ * mappings, which is what a threshold of a few GiB selects on a single-card deployment. */
+static hsa_amd_memory_pool_t lock_pool_for(int64_t len, const char* who) {
+    static const int64_t min_bytes = [] {
+        const char* e = std::getenv("RADIANCE_HOST_COARSE_MIN_MIB");
+        const long long mib = e && *e ? std::atoll(e) : 0;
+        return mib > 0 ? (int64_t)mib << 20 : (int64_t)0;
+    }();
+    if (min_bytes > 0 && len >= min_bytes) {
+        if (hsa_amd_memory_pool_t* c = host_coarse_pool()) {
+            RAD_INFO("device: %s(%s) locked coarse-grained (RADIANCE_HOST_COARSE_MIN_MIB %lld): "
+                     "the cards read it cached, with no coherence while a kernel runs", who,
+                     humanb(len).c_str(), (long long)(min_bytes >> 20));
+            return *c;
+        }
+        RAD_WARN("device: RADIANCE_HOST_COARSE_MIN_MIB is set but the host has no coarse-grained "
+                 "pool: %s(%s) is locked fine-grained", who, humanb(len).c_str());
+    }
+    return G().host_fine;
+}
+
 /* Locks [p, p + len) in pieces of at most kPinPiece for every card, each mapped on the cards at
  * its host address. On failure sets the device error for `who` (asked for `bytes`), unlocks what
  * was locked and returns false; the mapping stays the caller's to unmap. */
 bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& cards,
                  const char* who) {
     const int pieces = (int)((len + kPinPiece - 1) / kPinPiece);
+    const hsa_amd_memory_pool_t pool = lock_pool_for(len, who);
     int done = 0;
     for (; done < pieces; ++done) {
         const int64_t off = (int64_t)done * kPinPiece;
         const int64_t n = std::min(kPinPiece, len - off);
         void* on_card = nullptr;
         const hsa_status_t st = hsa_amd_memory_lock_to_pool(p + off, (size_t)n, cards.data(),
-                                                            (int)cards.size(), G().host_fine, 0,
+                                                            (int)cards.size(), pool, 0,
                                                             &on_card);
         if (st != HSA_STATUS_SUCCESS) {
             device_set_error("%s(%s): locking piece %d of %d (%s at +%s): %s", who,
