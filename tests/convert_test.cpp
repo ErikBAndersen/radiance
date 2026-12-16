@@ -1405,6 +1405,80 @@ TEST(a_gguf_split_is_read_whole_from_its_first_file) {
     CHECK(!exists(d / "t.rad"));
 }
 
+/* ================================================================== a GGUF added beside a safetensors checkpoint */
+
+namespace {
+
+/* A GGUF holding one F32 tensor `name` of `rows` x `width`, the way the engram files do. */
+bool write_table_gguf(const std::string& path, const std::string& name, uint64_t width,
+                      uint64_t rows) {
+    ggufw::GTensor t{ name, 0, { width, rows }, {} };
+    for (uint64_t i = 0; i < width * rows; ++i) {
+        const float v = (float)(i % 97) * 0.125f;
+        t.bytes.insert(t.bytes.end(), (const uint8_t*)&v, (const uint8_t*)&v + 4);
+    }
+    return ggufw::write_gguf(path, { { "general.architecture", 8, 0, { "qwen4exp" } } }, { t });
+}
+
+}  // namespace
+
+/* The format of an --add file is its magic bytes: a GGUF named `.gguf_file` beside a safetensors
+ * checkpoint is read as a GGUF (it was parsed as a safetensors header). A tensor with no name in
+ * the checkpoint is refused by name. */
+TEST(a_gguf_added_to_a_safetensors_checkpoint_is_found_by_its_magic_and_refused_by_name) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_mixadd");
+    REQUIRE(write_table_gguf(d / "x.gguf_file", "token_embd.weight", 16, 8));
+    std::string log;
+    const int rc = convert(w.ckpt, { "-o", d / "x.rad", "--recipe", w.recipe, "--add",
+                                     d / "x.gguf_file" }, &log);
+    CHECK(rc != 0);
+    CHECK(log.find("header is not a JSON object") == std::string::npos);
+    CHECK(log.find("GGUF tensor 'token_embd.weight' has no name in the llama checkpoint") !=
+          std::string::npos);
+    CHECK(!exists(d / "x.rad"));
+}
+
+TEST(a_gguf_table_beside_a_safetensors_checkpoint_joins_under_its_name_and_a_wrong_width_is_refused) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_mixadd_api");
+    /* heads = (3 - 1) * 2 = 4 over embed 64: a table 16 wide. */
+    auto open = [&](Checkpoint& ck) {
+        if (ck.open(w.ckpt) < 0) return false;
+        ck.meta().arch = "qwen4exp";
+        ck.meta().set("qwen4exp.ngram_size", "3");
+        ck.meta().set("qwen4exp.heads_per_ngram", "2");
+        ck.meta().set("qwen4exp.ple_embed_dim", "64");
+        ck.meta().finish();
+        return true;
+    };
+    REQUIRE(write_table_gguf(d / "t.gguf_file", "per_layer_token_embd.weight", 16, 8));
+    REQUIRE(write_table_gguf(d / "bad.gguf_file", "per_layer_token_embd.weight", 8, 8));
+    {
+        Checkpoint ck;
+        REQUIRE(open(ck));
+        REQUIRE_EQ(ck.add_file(d / "t.gguf_file"), RAD_OK);
+        const SrcTensor* t = ck.find("per_layer_token_embd.weight");
+        REQUIRE(t != nullptr);
+        CHECK(t->from_gguf);
+        CHECK(ck.has_gguf_tensors());
+        CHECK(!ck.is_gguf());
+        CHECK_EQ(t->shape.size(), (size_t)2);
+        CHECK_EQ(t->shape[0], (int64_t)8);
+        CHECK_EQ(t->shape[1], (int64_t)16);
+        CHECK_EQ(t->rad_dtype, (uint32_t)RAD_F32);
+        CHECK(ck.find("model.embed_tokens.weight") != nullptr);   /* the checkpoint's own, kept */
+    }
+    {
+        Checkpoint ck;
+        REQUIRE(open(ck));
+        CHECK(ck.add_file(d / "bad.gguf_file") != RAD_OK);
+        CHECK(ck.find("per_layer_token_embd.weight") == nullptr);
+    }
+}
+
 /* ================================================================== a llama.cpp qwen3 GGUF of any block type */
 
 namespace {

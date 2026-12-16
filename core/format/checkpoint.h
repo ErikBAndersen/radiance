@@ -61,6 +61,8 @@ struct SrcTensor {
     std::vector<int64_t> shape;                        /* row-major */
     const void*          data = nullptr;
     int64_t              bytes = 0;
+    /* Read from a GGUF file, whatever the checkpoint's own format (add_file). */
+    bool                 from_gguf = false;
     /* Owned payload for a derived tensor: a checkpoint's layout rebuilt at load time (the Ling
      * GGUF's head-last k_b/v_b fused into the plugin's interleaved kv_b, its expert-last stacks
      * regrouped per expert). When non-empty `data` points here and `rad_dtype` is RAD_F32. */
@@ -179,6 +181,7 @@ public:
      * n-gram table alone replaces the table the first GGUF holds, and says so, and an MTP file's
      * copy of a trunk tensor equal byte for byte is read from the trunk. */
     int add_file(const std::string& path);
+    int add_gguf_to_safet(const std::string& path);
     /* Before add_file(): an MTP file's copy of a trunk tensor (token_embd, output) that is the
      * trunk's shape but not its bytes -- the MTP file of the base model beside a fine-tune, or one
      * quantised to another type -- is left out and the head reads the trunk's, each named in a
@@ -222,6 +225,8 @@ public:
     const std::vector<SrcTensor>& tensors() const { return tensors_; }
     size_t             owned_bytes() const { return owned_bytes_; }
     bool               is_gguf() const { return kind_ == Gguf; }
+    /* Tensors came from a GGUF: the checkpoint itself, or one added beside a safetensors one. */
+    bool               has_gguf_tensors() const { return kind_ == Gguf || !extra_gguf_.empty(); }
     GgufFile&          gguf() { return gguf_; }
     const std::string& path() const { return path_; }
     const std::string& dir() const { return dir_; }   /* where config.json and tokenizer.json sit */

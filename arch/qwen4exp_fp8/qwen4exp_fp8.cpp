@@ -1418,7 +1418,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             pw.h = m.b_h;
 
             PleLayer::Src ps{};
-            if (m.gguf) {
+            /* A safetensors checkpoint with llama.cpp's table added beside it (rad-convert
+             * --add of a GGUF holding per_layer_token_embd.weight, as the published engram files
+             * do) reads that one table in place of the release's shards. */
+            if (m.gguf || meta_int2(meta, "qwen4exp.ngram_table_gguf", "ngram_table_gguf", 0)) {
                 ps.table  = nm.ckpt("per_layer_token_embd.weight");
                 pc.shards = 1;
             } else {

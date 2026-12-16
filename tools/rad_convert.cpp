@@ -1169,7 +1169,7 @@ int main(int argc, char** argv) {
      * rules' text (empty: nothing to add) and logs each rule. A GGUF's blocks are otherwise
      * written as stored; --no-auto-cast refuses instead. */
     auto auto_cast_rules = [&](const Program& p) -> std::string {
-        if (!ck.is_gguf()) return {};
+        if (!ck.has_gguf_tensors()) return {};
         static const std::regex layer_num(R"((^|\.)[0-9]+\.)");
         auto spelling = [](const std::string& n) {
             return std::regex_replace(n, layer_num, "$1*.");
@@ -1186,9 +1186,10 @@ int main(int argc, char** argv) {
             const Logical& L = it->second;
             /* GGUF blocks, or a plain float tensor of a GGUF (an F16 file's: the plugin declares
              * bf16 and a conversion that rounds is a recipe's, so it is a cast rule's here). */
-            bool plain_float = ck.is_gguf() && L.src.trivial && !L.src.pieces.empty();
+            bool plain_float = ck.has_gguf_tensors() && L.src.trivial && !L.src.pieces.empty();
             for (const SrcTensor* t : L.src.pieces)
-                plain_float = plain_float && (t->rad_dtype == RAD_F16 || t->rad_dtype == RAD_BF16 ||
+                plain_float = plain_float && (ck.is_gguf() || t->from_gguf) &&
+                              (t->rad_dtype == RAD_F16 || t->rad_dtype == RAD_BF16 ||
                                               t->rad_dtype == RAD_F32);
             return L.status == RAD_OK && (L.src.ggml_blocks || plain_float) && !L.rule &&
                            !L.import_rule ? &L : nullptr;
@@ -1343,7 +1344,7 @@ int main(int argc, char** argv) {
              * type with a dequantiser and no planes, which no plugin can read as they are (declare
              * may pass over them and the plan then refuse). */
             const bool may_retry = !no_auto_cast && pass < 64;
-            const bool hold = may_retry && ck.is_gguf();
+            const bool hold = may_retry && ck.has_gguf_tensors();
             if (hold) rad::log_hold();
             const int drc = rad_tools_declare(plugins, meta.m, ctx, &trial, {}, nullptr, provide,
                                               /*instances=*/false);

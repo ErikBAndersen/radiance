@@ -1160,6 +1160,7 @@ int Checkpoint::add_gguf_tensors(const GgufFile& g, const std::string& path,
         if (skip && skip->count(t.name)) continue;
         SrcTensor s;
         s.name  = t.name;
+        s.from_gguf = true;
         s.ggml  = t.ggml_type;
         s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
         /* GGUF is fastest-first; everything from here on is row-major. */
@@ -4497,6 +4498,77 @@ int Checkpoint::add_lora(const std::string& path, double strength,
     return RAD_OK;
 }
 
+/* Whether the file starts with GGUF's magic. The files published beside a release are named
+ * `.gguf_file`, so the format is the content's, not the name's or the main input's. */
+static bool file_has_gguf_magic(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char m[4] = {};
+    const bool ok = std::fread(m, 1, 4, f) == 4 && std::memcmp(m, "GGUF", 4) == 0;
+    std::fclose(f);
+    return ok;
+}
+
+/* The name a tensor of a GGUF added beside a safetensors checkpoint is read under: the
+ * checkpoint's own spelling, which the architecture's plugin reads it by. Only what a plugin
+ * takes from a GGUF in place of a safetensors tensor is mapped; there is no general llama.cpp to
+ * Hugging Face name map (layouts differ too), so any other tensor is refused by name. qwen4exp's
+ * n-gram table is one weight in llama.cpp's file (per_layer_token_embd.weight) and shards in the
+ * release; the plugin reads the one when the checkpoint holds it. */
+static bool safet_name_of_gguf(const std::string& arch, const std::string& name) {
+    return arch == "qwen4exp" && name == "per_layer_token_embd.weight";
+}
+
+int Checkpoint::add_gguf_to_safet(const std::string& path) {
+    extra_gguf_.push_back(std::make_unique<GgufFile>());
+    GgufFile& g = *extra_gguf_.back();
+    RAD_TRY(g.open(path.c_str()));
+    for (const GgufTensor& t : g.tensors()) {
+        if (!safet_name_of_gguf(meta_.arch, t.name)) {
+            RAD_ERR("%s: GGUF tensor '%s' has no name in the %s checkpoint %s: only a GGUF's "
+                    "n-gram table (qwen4exp's per_layer_token_embd.weight) can be added beside a "
+                    "safetensors checkpoint, so '%s' is refused rather than dropped",
+                    path.c_str(), t.name.c_str(), meta_.arch.c_str(), path_.c_str(),
+                    t.name.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        if (t.n_dims != 2) {
+            RAD_ERR("%s: '%s' has %u dimension(s); the n-gram table is [rows, width]",
+                    path.c_str(), t.name.c_str(), (unsigned)t.n_dims);
+            return RAD_E_FORMAT;
+        }
+        /* The table's width is the embedding over the heads the gather reads; the rows follow
+         * from the hash and are checked where the plugin declares the weight. */
+        auto geti = [&](const char* k) -> int64_t {
+            const char* v = meta_.get(std::string("qwen4exp.") + k);
+            if (!v) v = meta_.get(k);
+            return v ? (int64_t)std::strtoll(v, nullptr, 10) : 0;
+        };
+        const int64_t per = geti("heads_per_ngram");
+        const int64_t ng  = geti("ngram_size");
+        const int64_t emb = geti("ple_embed_dim");
+        const int64_t heads = (ng - 1) * per;
+        if (heads > 0 && emb > 0 && emb % heads == 0 && (int64_t)t.ne[0] != emb / heads) {
+            RAD_ERR("%s: '%s' is %lld wide; %s's config makes the n-gram table %lld wide "
+                    "(ple_embed_dim %lld over %lld heads)", path.c_str(), t.name.c_str(),
+                    (long long)t.ne[0], path_.c_str(), (long long)(emb / heads),
+                    (long long)emb, (long long)heads);
+            return RAD_E_FORMAT;
+        }
+        if (index_.count(t.name)) {
+            RAD_ERR("%s: '%s' is already in %s", path.c_str(), t.name.c_str(), path_.c_str());
+            return RAD_E_INVAL;
+        }
+    }
+    RAD_TRY(add_gguf_tensors(g, path));
+    /* Told to the plugin, which reads the one table in place of the release's shards. */
+    meta_.set("qwen4exp.ngram_table_gguf", "1");
+    RAD_INFO("%s: GGUF tensor(s) read beside the safetensors checkpoint under the names the %s "
+             "plugin reads them by", path.c_str(), meta_.arch.c_str());
+    meta_.finish();
+    return RAD_OK;
+}
+
 int Checkpoint::add_file(const std::string& path) {
     /* Beside a GGUF, another GGUF: a split's other file, a tensor published on its own (the
      * engram files beside Qwen4-35B-A3B's release hold only per_layer_token_embd.weight, the table
@@ -4547,6 +4619,7 @@ int Checkpoint::add_file(const std::string& path) {
         meta_.finish();
         return RAD_OK;
     }
+    if (kind_ == SafeT && file_has_gguf_magic(path)) return add_gguf_to_safet(path);
     if (kind_ != SafeT) {
         RAD_ERR("%s is merged into a safetensors or GGUF checkpoint's namespace; %s is neither",
                 path.c_str(), path_.c_str());
