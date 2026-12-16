@@ -28,6 +28,12 @@
 *_hc_inject.weight        cast  dtype=bf16
 mtp.fc_*.weight           cast  dtype=bf16
 
+# The delta net's a|b projection is read as bf16 by design (as in qwen4exp-gguf-ud-q4kxl.recipe).
+# Most files keep ssm_beta_alpha F32, which the load narrows to bf16 anyway; some quantisers store
+# it Q8_0 (Swift-Qwen4-35B-A3B's Q5_K_M), which no load-time step may round, so the cast is here.
+# Rounded where a Q8_0 value needs more than bf16's 8 mantissa bits, as for the connections.
+blk.*.ssm_ab.weight       cast  dtype=bf16
+
 # The PLE convolution is F16 in the file and read as bf16; every value of Unbound v1.2's is
 # bf16-exact, so the cast loses nothing there.
 blk.*.ple_conv.weight     cast  dtype=bf16
