@@ -165,8 +165,9 @@ static std::vector<std::string> home_subdirs(const std::string& home, const char
  * selects from, into *out. */
 static int pick_arch(Registry& r, const std::string& home, const std::string& arch_id,
                      const std::string& quant, LoadedPlugins* out, bool imported) {
-    /* The selection key is the (arch_id, quant) pair (spec §2.4), matched exactly with no
-     * fallback; a mismatched plugin would only fail later at the name map with a worse message. */
+    /* The selection key is the (arch_id, quant) pair (spec §2.4), matched exactly; a mismatched
+     * plugin would only fail later at the name map with a worse message. The one exception, a
+     * GGUF file type, follows the loop. */
     for (const Plugin& p : r.plugins()) {
         if (p.kind == RAD_PLUGIN_KERNEL) {
             out->kernels.push_back({ p.name, p.version });
@@ -179,6 +180,26 @@ static int pick_arch(Registry& r, const std::string& home, const std::string& ar
                     out->arch_quant   = c.quant;
                 }
             }
+        }
+    }
+
+    /* A GGUF's file type (general.file_type) names only its most common block type; each tensor's
+     * own type is checked at declare, where a kernel reads it or the weight is refused by name. So a
+     * plugin that serves one GGUF file type of an architecture serves them all. */
+    if (out->arch_plugin.empty() && !arch_id.empty() && quant.rfind("gguf_ftype_", 0) == 0) {
+        for (const Plugin& p : r.plugins()) {
+            if (p.kind != RAD_PLUGIN_ARCH || !out->arch_plugin.empty()) continue;
+            for (const Plugin::ArchClaim& c : p.arch_claims)
+                if (out->arch_plugin.empty() && c.arch_id == arch_id &&
+                    c.quant.rfind("gguf_ftype_", 0) == 0) {
+                    out->arch_plugin  = p.name;
+                    out->arch_version = p.version;
+                    out->arch_id      = c.arch_id;
+                    out->arch_quant   = quant;
+                    RAD_INFO("%s: %s serves GGUF; the file type %s is not listed by name, and "
+                             "each tensor's block type is checked at declare", arch_id.c_str(),
+                             p.name.c_str(), quant.c_str());
+                }
         }
     }
 
