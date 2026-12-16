@@ -34,7 +34,7 @@ uint32_t rnd() {
 int8_t code() { return (int8_t)((int)(rnd() % 255u) - 127); }
 float bfr(float f) { return rad_bf16_to_f32(rad_f32_to_bf16(f)); }
 
-bool have_vnni() { return ct_isa() > 0; }
+bool have_tail_isa() { return ct_isa() > 0; }
 
 /* One expert's slice on a rank: gate_up [2 * fc, E] and down [E, fc], int8 codes with a bf16
  * scale per row and 128 of K. */
@@ -232,7 +232,7 @@ Pass make_pass(int rows, int top_k, int64_t E, int a_group, int n_ex) {
 }  // namespace
 
 TEST(the_pool_answers_every_mailbox_with_the_tails_rows) {
-    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
+    if (!have_tail_isa()) SKIP("the host has no CPU tail level (AVX2 + FMA)");
     /* Two parity classes of different widths (128 and 256 of an expert on this rank), 256 wide,
      * activation scales a group of 128 and of 256, from one token to the 16-token bound. */
     const int64_t E = 256;
@@ -260,7 +260,7 @@ TEST(the_pool_answers_every_mailbox_with_the_tails_rows) {
 }
 
 TEST(an_idle_pool_sleeps_and_a_kick_wakes_it) {
-    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
+    if (!have_tail_isa()) SKIP("the host has no CPU tail level (AVX2 + FMA)");
     const int64_t E = 128;
     std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
     Pool p(2);
@@ -391,8 +391,8 @@ TEST(ctbox_in_flight_gate_blocks_repost_until_late_worker_finishes) {
     CHECK_EQ(p.x.n_layers, 4ull);
 }
 
-TEST(timeout_repost_with_vnni_preserves_box_pointers_and_accuracy) {
-    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
+TEST(timeout_repost_preserves_box_pointers_and_accuracy) {
+    if (!have_tail_isa()) SKIP("the host has no CPU tail level (AVX2 + FMA)");
     const int64_t E = 128;
     std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
     Pool p(3);
@@ -626,7 +626,7 @@ TEST(shutdown_during_stalled_layer_does_not_deadlock) {
 /* Regression test: weights equal to int8_t(-128) (valid under libquant clamp=full) paired with
  * negative activations must not overflow 8-bit signed negation and flip the product sign. */
 TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
-    if (!have_vnni()) SKIP("the host has neither AVX-512 VNNI nor AVX-VNNI");
+    if (!have_tail_isa()) SKIP("the host has no CPU tail level (AVX2 + FMA)");
     const int64_t E = 256;
     std::vector<Expert> ex = { make_expert(128, E), make_expert(128, E) };
     /* Populate gate_up and down weights heavily with -128 (0x80) and activations with negative codes. */
@@ -646,6 +646,47 @@ TEST(the_pool_handles_int8_min_weights_without_sign_flip) {
     p.stop();
     std::printf("  int8(-128) weights + negative activations: rel l2 %.3e\n", rel);
     CHECK(rel < 1e-2);
+}
+
+/* The integer dot of each kernel level is exact over the full int8 range: scales of 1 make the
+ * float result the integer sum, which stays below 2^24 here. */
+static void check_exact_dot(int isa, const char* name) {
+    for (int mode = 0; mode < 5; ++mode)
+        for (int nr = 1; nr <= 5; ++nr)
+            for (int nb : {1, 2, 3, 8}) {
+                const size_t n = (size_t)nb * 128;
+                std::vector<int8_t> w(n);
+                std::vector<std::vector<int8_t>> a((size_t)nr, std::vector<int8_t>(n));
+                for (size_t i = 0; i < n; ++i) {
+                    w[i] = mode == 0 ? (int8_t)-128 : mode == 1 ? (int8_t)((i & 1) ? -128 : 127)
+                         : mode == 2 ? (int8_t)127 : (int8_t)((int)(rnd() % 256u) - 128);
+                    for (int r = 0; r < nr; ++r)
+                        a[(size_t)r][i] = mode == 0 ? (int8_t)-128 : mode == 1 ? (int8_t)((i & 2) ? -128 : 127)
+                                        : mode == 2 ? (int8_t)-128 : (int8_t)((int)(rnd() % 256u) - 128);
+                }
+                std::vector<uint16_t> ws((size_t)nb, rad_f32_to_bf16(1.0f));
+                std::vector<float> one((size_t)nb, 1.0f);
+                std::vector<const int8_t*> ap;
+                std::vector<const float*> sp;
+                for (int r = 0; r < nr; ++r) { ap.push_back(a[(size_t)r].data()); sp.push_back(one.data()); }
+                float out[8] = {};
+                ct_dot_test(isa, w.data(), ws.data(), nb, ap.data(), sp.data(), nr, out);
+                for (int r = 0; r < nr; ++r) {
+                    long long ref = 0;
+                    for (size_t i = 0; i < n; ++i) ref += (long long)w[i] * a[(size_t)r][i];
+                    if ((long long)out[r] != ref || (float)ref != out[r]) {
+                        std::printf("  %s mode %d nr %d nb %d row %d: got %.1f want %lld\n", name, mode, nr, nb, r, out[r], ref);
+                        CHECK(false);
+                    }
+                }
+            }
+}
+
+TEST(the_plain_avx2_dot_is_exact_over_the_full_int8_range) {
+    if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")))
+        SKIP("the host has no AVX2 + FMA");
+    check_exact_dot(3, "avx2");
+    if (ct_isa() > 0 && ct_isa() != 3) check_exact_dot(ct_isa(), "active level");
 }
 
 RAD_TEST_MAIN()
