@@ -10,10 +10,11 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 
 | Plugin | Arch ID(s) | Models & Highlights |
 |---|---|---|
-| `arch/qwen35_bf16`, `qwen35_fp8` | `qwen35`, `qwen35moe` | Qwen3.5 / 3.8 dense (27B etc.) & Qwen3.5 / 3.6 MoE (35B-A3B), hybrid GDN + full attention, M-RoPE vision/video, DFlash2 / MTP drafter, control vectors, Matilda Quokka 1 (`quokka`: an f32 relay between two layers) (`qwen35_fp8` claims both `fp8_e4m3` and `w8a8_fwht128`) |
+| `arch/qwen35_bf16`, `qwen35_fp8` | `qwen35`, `qwen35moe` | Qwen3.5 / 3.8 dense (27B etc.) & Qwen3.5 / 3.6 MoE (35B-A3B), hybrid GDN + full attention, M-RoPE vision/video, DFlash2 / MTP drafter, control vectors, Matilda Quokka 1 (`quokka`: an f32 relay between two layers) (`qwen35_fp8` claims both `fp8_e4m3` and `w8a8_fwht128`); dense from a llama.cpp GGUF as stored (`gguf_ftype_7`, `15`, `17`, `18`, `41`: Ternary Bonsai 2's Q2_0; see [`docs/QWEN35.md`](QWEN35.md)) |
 | `arch/qwen4exp_fp8` | `qwen4exp`, `qwen4_moe` | Qwen3.8-Flash-Next MoE and Qwen4-35B-A3B (the same architecture at hidden 2048, 40 layers, 256 experts; `model_type: qwen4_moe` maps to `qwen4exp`; QSA on 4-token pages at 4, 6, 8 and 12 queries a KV head, so any of TP1/2/4; see [`docs/QWEN4-35B.md`](QWEN4-35B.md)), QSA sparse attention ([`docs/QSA.md`](QSA.md)), IQR-V4 / W4-W6 / int8 / GGUF experts, PLE n-gram table, vision, DFlash2 / MTP drafter |
 | `qwen35_exl3` (out-of-tree) | `qwen35`, `qwen35moe` (`exl3i`) | Qwen3.5 dense & MoE with EXL3-V3 trellis linears (`mad` codebook, `exl3i`, RDNA4), MTP, vision |
 | `arch/qwen3vl` | `qwen3vl` | Qwen3-VL dense (e.g. 32B W4A8) with DeepStack vision features & M-RoPE |
+| `arch/qwen3` | `qwen3` (GGUF) | Qwen3 dense from a llama.cpp GGUF, served from its blocks as stored (`gguf_ftype_40`: prism-ml's 1-bit Bonsai-1.7B, Q1_0; `7`, `15`, `17`, `18`, `41` claimed, untested), per-head q/k norms, static YaRN, tied or own head |
 | `arch/gemma3` | `gemma3` | Gemma 3 & TranslateGemma 27B (BF16 / IQ8R / W4A8, DFlash2) |
 | `arch/gemma4`, `gemma4_bf16` | `gemma4` | Gemma 4 dense (12B/31B) & MoE (26B-A4B), sliding-window + global KV, vision, E2B/E4B audio, IQR/IQ8R-V4, DFlash2 / MTP, control vectors |
 | `gemma4_exl3` (out-of-tree) | `gemma4` (`exl3i`) | Gemma 4 dense & MoE with EXL3-V3 trellis linears (`exl3i`, RDNA4), vision/audio, assistant/DFlash drafter |
@@ -286,6 +287,15 @@ encoder pass's `align_out` / `bound_out` read back onto the item and turned into
 
 ### Qwen3-Embedding & Qwen3-Reranker (`qwen3_embed`)
 Serve Hugging Face checkpoints directly (`tp: 1`), or quantise FFNs with `data/recipes/qwen3-retrieval-ffn-iq8r-rtn.recipe`. Reference parity scripts live in `tests/gen/qwen3_retrieval_reference.py` and `tests/gen/mkqwen3retrievalgolden.py`.
+
+### Qwen3 from a llama.cpp GGUF (`qwen3`)
+A llama.cpp GGUF of architecture `qwen3` (dense Qwen3 and derivatives such as prism-ml's 1-bit Bonsai-1.7B) repacks without a recipe and without requantisation: every linear and the token table are imported as their block type's planes, bit for bit, and served by the ggml kernels (`gemm_nt_ggml`, `embed_lookup_ggml`, `logits_gemm_ggml`); the norms stay f32 as stored.
+
+```sh
+build/bin/rad-convert Bonsai-1.7B-Q1_0.gguf --max-ctx 32768 -o bonsai-1.7b-q10.rad
+```
+
+The graph is llama.cpp's `qwen3`: q|k|v and gate|up are read as one projection each (or the converter's fused `attn_qkv` as it is), each head's q and k are RMS-normed before a NeoX rotary over the whole head, and a file without `output.weight` ties the head to the token table, as llama.cpp's loader does. A YaRN file (Bonsai: factor 4 over 8192) is scaled statically at every position with llama.cpp's correction range and magnitude (1 + 0.1 ln factor). The reader refuses what llama.cpp's graph would not run as stated (key, value and rotary widths that differ; attention biases; q|k|v fused in some layers only) and logs the GGUF keys it does not read; the file's `general.sampling.*` are not applied, so put them in a `generation.json` beside the container if wanted. Not served: an embedding or reranking GGUF (`qwen3.pooling_type`, refused by name; see `qwen3_embed`), Qwen3 MoE (`qwen3moe`), and speculation. A llama.cpp float file (file type 0, 1 or 32) carries no quantisation descriptor and is not claimed.
 
 ### Recursive Flint (`flint`)
 Convert with `data/recipes/flint-iq8r.recipe`, adding `data/flint-zero-bias.safetensors` (`--add`) and `deploy/chat-templates/flint-chat-template.jinja` (`--chat-template`). Uses sink attention with a 513-token sliding window; serve via `radiance.yaml` (`tp: 2`, `kv-cache-dtype: i8`).

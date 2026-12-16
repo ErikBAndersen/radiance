@@ -91,6 +91,65 @@ already reach a mean KL of 0.137, so compare quants by median, tail, top-1 or st
 rather than mean KL alone. Measured per band of four layers, expert sensitivity differs by less than
 4×, so uniform widths beat whole-bit mixed allocations at the same size.
 
+## A llama.cpp GGUF as it is
+
+A current llama.cpp Qwen4 GGUF (arch `qwen4exp`: Qwen4-35B-A3B and its fine-tunes) repacks into a
+container without requantisation. The [native recipe](../data/recipes/qwen4exp-gguf-native.recipe)
+has no rule that names a block tensor. Every q8_0, q4_K, q5_K, q6_K and q4_0 weight is imported as
+its type's planes, bit for bit, and served by the ggml kernels. Experts whose gate and up are different
+block types, which are layers 0–9 in the Q4_K_M and Q5_K_M files, are served as two weights. The GGUF's own n-gram
+table is used, or another one through `--add`. An added table replaces one the file holds, as llama.cpp's
+loader does for an external table; the log names both. Some files keep their table in a type the reader
+does not import (LeanQwen-35B-A3B's Q4_K_M holds it as Q5_0), and are repacked with the release's own table this way:
+
+```sh
+build/bin/rad-convert Qwen4-35B-A3B-Q5_K_M-00001-of-00002.gguf \
+    --add Qwen4-35B-A3B-engram-Q8_0.gguf_file \
+    --recipe data/recipes/qwen4exp-gguf-native.recipe --max-ctx 262144 -o qwen4-35b-a3b-q5km.rad
+```
+
+`--max-ctx` bounds the QSA score plane. Without it, declare sizes the plane for the GGUF's 1M
+context and refuses it. One step is lossy: the hyper-connection mixing matrices and inject weights
+(q8_0 in the trunk, q4_0 in the MTP block) and the MTP head's two entry matrices (the halves of
+its q4_0 `nextn.eh_proj`) are widened to bf16, at a mean relative error of about 1.5e-3 and 8e-4.
+A Q4_K_M file (q4_K experts, with q6_K ups and some q6_K downs, around a q8_0 trunk) repacks the
+same way, into 42.2 GiB of weights against Q5_K_M's 46.5 GiB.
+
+llama.cpp stores the delta net's value heads in a tiled order, which the reader regroups into the
+order the kernels read by moving whole rows and blocks. Where a layer's `ssm_out` is q4_K, q5_K
+or q6_K (lmstudio's and mradermacher's Q4_K_M to Q6_K files, for example; Unsloth's keep it q8_0)
+its columns cannot be moved that way, since each 256-value block spans two 128-wide heads. The
+reader keeps such a tensor as stored under the name `ssm_tiled_out`, and the delta net puts the
+gated norm's output into the file's order (`unit_transpose`, one small copy per layer and step)
+before the projection. The weight stays bit for bit, and no recipe rule is needed for it.
+
+The file's MTP block (layer 40, q4_0 in these files) is the container's draft head, served from its
+blocks as the trunk is. On one R9700 with fine-tune B, bf16 KV and one sequence, decode goes from
+96–98 tok/s without speculation to 128–130 with `num-speculative-tokens: 2` (67% of drafted tokens
+accepted) and 118–121 with 3; prefill is unchanged at about 6,300 tok/s. Greedy output is the same
+with and without speculation.
+
+We compared the same files on one R9700: two Q5_K_M fine-tunes with the Q8_0 n-gram table, full-precision
+KV on both engines, no speculation, raw `/v1/completions` on identical input IDs, and the top-20
+logprobs at 40 passages. Radiance agrees with llama.cpp's HIP backend about as closely as
+llama.cpp's HIP and Vulkan backends agree with each other:
+
+| Pair | Top-1 matches | Median KL | Mean KL |
+|---|---:|---:|---:|
+| llama.cpp HIP vs llama.cpp Vulkan (the floor) | 35/40 | 0.0137 | 0.0251 |
+| Radiance vs llama.cpp HIP, fine-tune A | 35/40 | 0.0163 | 0.0380 |
+| Radiance vs llama.cpp HIP, fine-tune B | 37/40 | 0.0132 | 0.0216 |
+| Radiance vs llama.cpp HIP, fine-tune B, Q4_K_M | 34/40 | 0.0134 | 0.0450 |
+
+For fine-tune A, the per-token NLL over 5,000 positions of five documents was 1.7073 on Radiance,
+1.7036 on llama.cpp HIP and 1.7042 on Vulkan. The paired difference from HIP was +0.0038 ± 0.0062
+(95%).
+
+The Q4_K_M row compares Radiance with llama.cpp on fine-tune B's Q4_K_M file. For scale, llama.cpp's
+own Q4_K_M and Q5_K_M of that fine-tune differ by a median KL of 0.0271. The Q4_K_M container decodes at
+about 100 tok/s without speculation and 136 with `num-speculative-tokens: 2` (69% of drafts accepted),
+and prefills at about 6,300 tok/s.
+
 ## Calibrated community builds
 
 GPTQ-calibrated containers built with this pipeline, with the MTP block and vision encoder kept:
