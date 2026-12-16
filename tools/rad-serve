@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# rad-serve -- convert a llama.cpp GGUF and serve it on one R9700, in one command.
+#
+# rad-convert turns the GGUF into a .rad container (only when it is missing, older than the GGUF,
+# or unfinished beside a journal), NAME.yaml is written beside it with presets for one AMD Radeon
+# AI PRO R9700 (32 GB), and radiance is exec'd on that file. Every preset has a flag; anything
+# after `--` goes to radiance (for example `-- --check`).
+#
+# The model is served under NAME and read from OUT/NAME.rad. NAME defaults to the GGUF's file name
+# without a -00001-of-0000N split suffix and without .gguf, in lower case; OUT defaults to
+# ~/.cache/radiance-gguf. rad-convert and radiance are looked up in $RADIANCE_BIN_DIR, then in
+# this script's ../build/bin, then on PATH.
+set -euo pipefail
+
+prog=rad-serve
+
+usage() {
+    cat <<'EOF'
+rad-serve -- convert a GGUF and serve it with R9700 presets, in one command
+
+usage: rad-serve MODEL.gguf [--name NAME] [--port N] [--ctx N] [--seqs N] [--kv i8|bf16]
+                            [--out DIR] [--host-pool-mib N] [--dry-run] [-- extra radiance args]
+
+  MODEL.gguf         the GGUF to convert and serve; a split is given by its first file
+  --name NAME        the served model's name, and the stem of NAME.rad and NAME.yaml
+                     (default: the file name without -00001-of-0000N and .gguf, lower-case)
+  --port N           server port                          (default 8000)
+  --ctx N            max-model-len, the context bound     (default 32768)
+  --seqs N           max-num-seqs                         (default 4)
+  --kv i8|bf16       kv-cache-dtype                       (default i8)
+  --out DIR          where NAME.rad and NAME.yaml are kept
+                     (default ~/.cache/radiance-gguf)
+  --host-pool-mib N  pinned host RAM for placement expert_tiered (default: the container's size
+                     minus 24 GiB, rounded up to 1 GiB)
+  --dry-run          print the yaml and the commands only
+  --                 everything after it is passed to radiance (for example -- --check)
+
+rad-convert and radiance are looked up in $RADIANCE_BIN_DIR, then this script's ../build/bin,
+then on PATH.
+EOF
+}
+
+die() {  # die MESSAGE [EXIT-CODE]
+    printf '%s: %s\n' "$prog" "$1" >&2
+    exit "${2:-1}"
+}
+
+say() { printf '%s: %s\n' "$prog" "$1"; }
+
+num_or_die() {  # num_or_die OPTION VALUE
+    [[ $2 =~ ^[1-9][0-9]*$ ]] || die "$1 wants a positive whole number, got '$2'" 2
+}
+
+# ---------------------------------------------------------------- arguments
+
+gguf=''
+name=''
+port=8000
+ctx=32768
+seqs=4
+kv=i8
+out=''
+host_pool_mib=''
+dry_run=false
+extra=()
+
+while (($#)); do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        --name)   [[ $# -ge 2 ]] || die "option $1 wants a value" 2; name=$2; shift 2 ;;
+        --port)   [[ $# -ge 2 ]] || die "option $1 wants a value" 2; port=$2; shift 2 ;;
+        --ctx)    [[ $# -ge 2 ]] || die "option $1 wants a value" 2; ctx=$2; shift 2 ;;
+        --seqs)   [[ $# -ge 2 ]] || die "option $1 wants a value" 2; seqs=$2; shift 2 ;;
+        --kv)     [[ $# -ge 2 ]] || die "option $1 wants a value" 2; kv=$2; shift 2 ;;
+        --out)    [[ $# -ge 2 ]] || die "option $1 wants a value" 2; out=$2; shift 2 ;;
+        --host-pool-mib)
+                   [[ $# -ge 2 ]] || die "option $1 wants a value" 2; host_pool_mib=$2; shift 2 ;;
+        --dry-run) dry_run=true; shift ;;
+        --)       shift; extra=("$@"); break ;;
+        -*)       die "unrecognised argument '$1'. Try --help." 2 ;;
+        *)        [[ -z $gguf ]] || die "more than one model given" 2; gguf=$1; shift ;;
+    esac
+done
+
+[[ -n $gguf ]] || { usage >&2; exit 2; }
+[[ $gguf == *.gguf ]] || die "$gguf: not a .gguf file" 2
+[[ -f $gguf ]] || die "$gguf: no such file" 2
+case $kv in
+    i8|bf16) ;;
+    *) die "--kv takes i8 or bf16, not '$kv'" 2 ;;
+esac
+num_or_die --port "$port"
+num_or_die --ctx "$ctx"
+num_or_die --seqs "$seqs"
+if [[ -n $host_pool_mib ]]; then num_or_die --host-pool-mib "$host_pool_mib"; fi
+if [[ -n $name ]]; then
+    # The name becomes a file stem and a yaml key; keep it to what both take plainly.
+    [[ $name =~ ^[A-Za-z0-9._-]+$ ]] ||
+        die "--name takes letters, digits, dots, dashes and underscores, got '$name'" 2
+fi
+
+# A llama.cpp split names its files NAME-0000k-of-0000N.gguf; only the first file is an input (the
+# others are read with it, as rad-convert does).
+if [[ $gguf =~ ^(.*)-([0-9]{5})-of-([0-9]{5})\.gguf$ ]]; then
+    split_prefix=${BASH_REMATCH[1]}
+    split_part=${BASH_REMATCH[2]}
+    split_total_str=${BASH_REMATCH[3]}
+    split_total=$((10#$split_total_str))
+    if [[ $split_part != 00001 ]]; then
+        # The same refusal rad-convert gives, with the first file's name.
+        die "$gguf is part $split_part of a $split_total-file GGUF split: give its first file, $split_prefix-00001-of-$split_total_str.gguf, and the others are read with it" 2
+    fi
+    stem=$(basename -- "$split_prefix")
+else
+    stem=$(basename -- "$gguf")
+    stem=${stem%.gguf}
+fi
+
+if [[ -z $name ]]; then
+    name=${stem,,}
+    name_reason="the GGUF's file name, lower case"
+else
+    name_reason="--name"
+fi
+
+if [[ -z $out ]]; then out=$HOME/.cache/radiance-gguf; fi
+out=${out/#\~/$HOME}
+
+# ---------------------------------------------------------------- the binaries
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo_bin_dir=$(cd -- "$script_dir/.." && pwd)/build/bin
+
+bin_path=''
+bin_src=''
+resolve_bin() {  # resolve_bin NAME -> bin_path, bin_src; dies when it is nowhere
+    local b=$1
+    bin_path=''
+    bin_src=''
+    if [[ -n ${RADIANCE_BIN_DIR:-} && -x $RADIANCE_BIN_DIR/$b ]]; then
+        bin_path=$RADIANCE_BIN_DIR/$b
+        bin_src='$RADIANCE_BIN_DIR'
+    elif [[ -x $repo_bin_dir/$b ]]; then
+        bin_path=$repo_bin_dir/$b
+        bin_src='repo build/bin'
+    elif command -v "$b" >/dev/null 2>&1; then
+        bin_path=$(command -v "$b")
+        bin_src='PATH'
+    else
+        die "$b not found: set RADIANCE_BIN_DIR, build the repo (its build/bin), or put $b on PATH"
+    fi
+}
+
+resolve_bin rad-convert
+rad_convert=$bin_path
+say "rad-convert $rad_convert ($bin_src)"
+resolve_bin radiance
+radiance_bin=$bin_path
+say "radiance $radiance_bin ($bin_src)"
+
+# ---------------------------------------------------------------- convert
+
+rad=$out/$name.rad
+yaml_file=$out/$name.yaml
+log=$out/$name.convert.log
+# rad-convert deletes the journal when the write finishes, so a journal beside the container means
+# an unfinished one (its next run resumes by default).
+convert=false
+if [[ ! -f $rad || $rad -ot $gguf || -e $rad.journal ]]; then convert=true; fi
+
+if [[ $convert == false ]]; then
+    say "$rad is up to date; converting nothing"
+elif $dry_run; then
+    :   # the command is printed with the others below
+else
+    mkdir -p -- "$out"
+    say "converting $gguf -> $rad (rad-convert's output goes to $log)"
+    rc=0
+    "$rad_convert" "$gguf" -o "$rad" >"$log" 2>&1 || rc=$?
+    if ((rc != 0)); then
+        printf '%s: rad-convert failed (exit %d); its error lines, the full log is %s:\n' \
+            "$prog" "$rc" "$log" >&2
+        grep '^E' -- "$log" >&2 || true
+        exit "$rc"
+    fi
+fi
+
+# ---------------------------------------------------------------- the yaml
+
+# The placement decision wants the container's size. Before a conversion (a --dry-run with no
+# container yet) the GGUF's own size stands in: a plain convert keeps the GGUF's block tensors
+# bit for bit, so the container is about the GGUF's size.
+if [[ -f $rad ]]; then
+    size_bytes=$(stat -c %s -- "$rad")
+    size_kind=container
+else
+    size_bytes=$(stat -c %s -- "$gguf")
+    size_kind='the GGUF (an estimate: the container keeps its blocks unchanged)'
+fi
+gib10=$((size_bytes * 10 / 1073741824))
+size_human="$((gib10 / 10)).$((gib10 % 10)) GiB"
+
+tiered=false
+if [[ -n $host_pool_mib ]]; then
+    tiered=true
+    pool_mib=$host_pool_mib
+    pool_reason='--host-pool-mib'
+    placement_reason="--host-pool-mib was given"
+elif ((size_bytes > 28 * 1073741824)); then
+    tiered=true
+    size_mib=$(((size_bytes + 1048575) / 1048576))
+    pool_mib=$(((size_mib - 24 * 1024 + 1023) / 1024 * 1024))
+    ((pool_mib >= 1024)) || pool_mib=1024
+    pool_reason="$size_kind $size_human, minus 24 GiB, rounded up to 1 GiB"
+    placement_reason="$size_kind $size_human is larger than about 28 GiB"
+fi
+
+say "model $name ($name_reason)"
+say "port $port (--port to change)"
+say "tp 1 (one R9700)"
+if [[ $kv == i8 ]]; then other_kv=bf16; else other_kv=i8; fi
+say "kv-cache-dtype $kv (R9700 preset; --kv $other_kv to change)"
+say "max-num-seqs $seqs (R9700 preset; --seqs to change)"
+say "max-model-len $ctx (--ctx to change)"
+say "model file $rad"
+if $tiered; then
+    say "placement expert_tiered ($placement_reason)"
+    say "host-pool-mib $pool_mib ($pool_reason)"
+    say "note: the amdgpu driver caps total pinned memory at roughly RAM - RAM/64 - 1.5 GiB (docs/GUIDE.md)"
+else
+    say "placement auto ($size_kind $size_human, under the about-28 GiB mark where an R9700 spills its routed experts to host RAM; --host-pool-mib forces expert_tiered)"
+fi
+
+yaml_text=$(
+    printf 'server:\n'
+    printf '  port: %s\n' "$port"
+    printf 'models:\n'
+    printf '  %s:\n' "$name"
+    printf '    model: %s\n' "$rad"
+    printf '    tp: 1\n'
+    printf '    kv-cache-dtype: %s\n' "$kv"
+    printf '    max-num-seqs: %s\n' "$seqs"
+    printf '    max-model-len: %s\n' "$ctx"
+    if $tiered; then
+        printf '    placement: expert_tiered\n'
+        printf '    host-pool-mib: %s\n' "$pool_mib"
+    fi
+)
+
+radiance_cmd=$(printf '%q ' "$radiance_bin" --config "$yaml_file" ${extra[@]+"${extra[@]}"})
+radiance_cmd=${radiance_cmd% }
+
+if $dry_run; then
+    printf -- '--- %s (not written: --dry-run)\n' "$yaml_file"
+    printf '%s\n' "$yaml_text"
+    printf -- '--- commands\n'
+    if [[ $convert == true ]]; then
+        convert_cmd=$(printf '%q ' "$rad_convert" "$gguf" -o "$rad")
+        printf '%s   # log: %s\n' "${convert_cmd% }" "$log"
+    fi
+    printf '%s\n' "$radiance_cmd"
+    exit 0
+fi
+
+mkdir -p -- "$out"
+printf '%s\n' "$yaml_text" >"$yaml_file"
+say "wrote $yaml_file"
+say "running $radiance_cmd"
+# radiance replaces this process, so its exit status is the command's
+exec "$radiance_bin" --config "$yaml_file" ${extra[@]+"${extra[@]}"}
