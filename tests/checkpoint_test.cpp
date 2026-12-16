@@ -3143,37 +3143,19 @@ TEST(a_qwen4exp_gguf_regroups_its_tiled_value_heads) {
         CHECK_EQ(((const float*)al->data)[h], std::log(1.0f + (float)p));
     }
 
-    /* A K-quant ssm_out (Hv = 8 heads of 32 columns under one 256-wide super-block a row) cannot
-     * move a head's columns as bytes: where no decoder reads the type (q2_K here) it is refused,
-     * not re-quantised. A type with a decoder is read as f32 (the next case). */
-    const std::vector<GKv> kkvs = {
-        { "general.architecture", 8, 0, { "qwen4exp" } },
-        { "qwen4exp.block_count", 4, 1, {} },
-        { "qwen4exp.embedding_length", 4, (double)H, {} },
-        { "qwen4exp.vocab_size", 4, 4, {} },
-        { "qwen4exp.ssm.group_count", 4, (double)hk, {} },
-        { "qwen4exp.ssm.time_step_rank", 4, 8, {} },
-        { "qwen4exp.ssm.inner_size", 4, 256, {} },
-        { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
-        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
-    };
-    if (!lq::ggml::dequant_of(10)) {
-        GTensor kout{ "blk.0.ssm_out.weight", 10, { 256, (uint64_t)H }, {} };
-        kout.bytes.assign((size_t)(H * 84), 0);
-        const std::string kpath = fresh_dir() + "/qwen4exp-vheads-q2k.gguf";
-        write_gguf(kpath, kkvs, { kout });
-        Checkpoint ck2;
-        CHECK_EQ(ck2.open(kpath), (int)RAD_E_FORMAT);
-    }
+    /* The Q8_0 ssm_out above moved as whole blocks and keeps its name: nothing is renamed where
+     * the regroup applies. */
+    CHECK(ck.find("blk.0.ssm_tiled_out.weight") == nullptr);
 }
 
-/* Most Q4_K_M .. Q6_K files of Qwen4-35B-A3B store ssm_out as q4_K, q5_K or q6_K, whose 256-value
- * blocks span two 128-wide value heads that are not neighbours in the grouped order. Its columns
- * cannot move as bytes, so the tensor is decoded exactly (llama.cpp's dequantize_row) and its heads
- * are moved in f32: the weight reaches the recipe as f32, whose rule encodes it as for any f32
- * weight. Hk = 2, Hv = 4 (R = 2), 128-wide heads: grouped head h holds GGUF head (h % R) * Hk +
- * h / R's decoded values. */
-TEST(a_qwen4exp_gguf_decodes_an_ssm_out_whose_blocks_span_heads) {
+/* An ssm_out whose blocks span value heads (Q4_K, Q5_K or Q6_K: 256 values, two 128-wide heads,
+ * as in llama.cpp's Q4_K_M .. Q6_K files of Qwen4-35B-A3B) cannot have a head's columns moved as
+ * bytes, and is not re-quantised: it is kept in the file's tiled order, byte for byte, under the
+ * name ssm_tiled_out, which the plugin reads with the gated norm's output put in that order. Its
+ * planes decode to the block definition and pack back into the file's blocks bit for bit; every
+ * other value-indexed tensor of the layer is regrouped as before. Hk = 2, Hv = 4 (R = 2, the
+ * release's ratio), 128-wide heads. */
+TEST(a_qwen4exp_gguf_keeps_an_ssm_out_whose_blocks_span_heads_in_its_tiled_order) {
     const int64_t hk = 2, hv = 4, R = 2, dk = 128, dv = 128, H = 64;
     const int64_t inner = hv * dv, conv = 2 * hk * dk + inner;
     auto fill = [](GTensor* t, size_t n, uint32_t seed) {
@@ -3203,44 +3185,107 @@ TEST(a_qwen4exp_gguf_decodes_an_ssm_out_whose_blocks_span_heads) {
         { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
         { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
     };
-    for (const uint32_t type : { 12u, 14u }) {
+    struct Ty { uint32_t type; lq::ggml::ggml_type gt; int64_t block_bytes; };
+    for (const Ty ty : { Ty{ 12, lq::ggml::GGML_TYPE_Q4_K, 144 }, Ty{ 13, lq::ggml::GGML_TYPE_Q5_K, 176 },
+                         Ty{ 14, lq::ggml::GGML_TYPE_Q6_K, 210 } }) {
         std::vector<GTensor> ts = {
             q8("blk.0.attn_qkv.weight", conv, H, 1),
             q8("blk.0.attn_gate.weight", inner, H, 2),
-            k_blocks("blk.0.ssm_out.weight", type, H, inner, 3),
+            k_blocks("blk.0.ssm_out.weight", ty.type, H, inner, 3),
             f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 4),
             f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 5),
             f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6),
             f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, 7),
             f32("blk.0.ssm_a", { (uint64_t)hv }, 8),
         };
-        for (int64_t i = 0; i < hv; ++i) {
+        for (int64_t i = 0; i < hv; ++i) {             /* -exp(A_log): every entry negative */
             const float v = -1.0f - (float)i;
             std::memcpy(ts.back().bytes.data() + i * 4, &v, 4);
         }
-        const std::string path = fresh_dir() + "/qwen4exp-kquant-out.gguf";
+        REQUIRE_EQ(ts[2].bytes.size(), (size_t)(H * inner / 256 * ty.block_bytes));
+        const std::string path = fresh_dir() + "/qwen4exp-tiled-out.gguf";
         write_gguf(path, kvs, ts);
         Checkpoint ck;
         REQUIRE_EQ(ck.open(path), RAD_OK);
-        const SrcTensor* t = ck.find("blk.0.ssm_out.weight");
-        REQUIRE(t != nullptr);
-        CHECK_EQ(t->rad_dtype, (uint32_t)RAD_F32);
-        REQUIRE_EQ(t->bytes, H * inner * 4);
-        CHECK(t->shape == std::vector<int64_t>({ H, inner }));
-        const lq::ggml::DequantFn dq = lq::ggml::dequant_of(type);
-        REQUIRE(dq != nullptr);
-        const int64_t rb = inner / 256 * (type == 12 ? 144 : 210);
-        std::vector<float> row((size_t)inner);
-        int bad = 0;
-        for (int64_t r = 0; r < H; ++r) {
-            dq(ts[2].bytes.data() + r * rb, row.data(), inner);
+
+        /* The rows of the layer's other value-indexed tensors are regrouped as for any type. */
+        auto check = [&](const GTensor& g, int64_t base, int64_t unit) {
+            const SrcTensor* t = ck.find(g.name);
+            REQUIRE(t != nullptr);
+            REQUIRE_EQ(t->bytes, (int64_t)g.bytes.size());
+            std::vector<uint8_t> want = g.bytes;
             for (int64_t h = 0; h < hv; ++h) {
                 const int64_t p = (h % R) * hk + h / R;
-                bad += std::memcmp((const float*)t->data + r * inner + h * dv, row.data() + p * dv,
-                                   (size_t)dv * sizeof(float)) != 0;
+                std::memcpy(want.data() + base + h * unit, g.bytes.data() + base + p * unit,
+                            (size_t)unit);
             }
+            CHECK(std::memcmp(t->data, want.data(), want.size()) == 0);
+        };
+        const int64_t q8row = H / 32 * 34;
+        check(ts[0], 2 * hk * dk * q8row, dv * q8row);
+        check(ts[1], 0, dv * q8row);
+        check(ts[3], 0, H * 4);
+        check(ts[7], 0, 4);
+
+        /* ssm_out: gone under its own name, present byte for byte under the tiled one. */
+        CHECK(ck.find("blk.0.ssm_out.weight") == nullptr);
+        const SrcTensor* t = ck.find("blk.0.ssm_tiled_out.weight");
+        REQUIRE(t != nullptr);
+        REQUIRE_EQ(t->bytes, (int64_t)ts[2].bytes.size());
+        CHECK(std::memcmp(t->data, ts[2].bytes.data(), ts[2].bytes.size()) == 0);
+
+        /* Imported as its type's planes, which pack back into the file's blocks. */
+        Program prog;
+        prog.name_map.push_back(map("blk.0.ssm_tiled_out.weight", RAD_MAP_COPY,
+                                    { "blk.0.ssm_tiled_out.weight" }));
+        CkptWeight w;
+        std::string why;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "blk.0.ssm_tiled_out.weight", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks && !w.trivial);
+        CHECK_EQ(w.rows, H);
+        CHECK_EQ(w.cols, inner);
+        const RadEncoding want = lq::ggml::encoding_of(ty.gt);
+        CHECK(rad_enc_equal(&w.enc, &want));
+        check_planes_decode_by_definition(w);
+        std::vector<std::vector<uint8_t>> planes;
+        std::vector<float> f;
+        read_planes(w, &planes, &f);
+        const lq::ggml::PackFn pack = lq::ggml::pack_of(ty.type);
+        REQUIRE(pack != nullptr);
+        const int64_t rb = inner / 256 * ty.block_bytes;
+        std::vector<uint8_t> back((size_t)rb);
+        int bad = 0;
+        for (int64_t r = 0; r < H; ++r) {
+            std::vector<const uint8_t*> row((size_t)w.enc.n_planes, nullptr);
+            for (int k = 0; k < w.enc.n_planes; ++k) {
+                int64_t pr = 0, pc = 0;
+                rad_enc_plane_dims(&w.enc.plane[k], 1, inner, &pr, &pc);
+                row[(size_t)k] = planes[(size_t)k].data() +
+                                 r * rad_enc_row_bytes(w.enc.plane[k].dtype, pc);
+            }
+            pack(row.data(), inner / 256, back.data());
+            bad += std::memcmp(back.data(), ts[2].bytes.data() + r * rb, (size_t)rb) != 0;
         }
         CHECK_EQ(bad, 0);
+    }
+
+    /* A GGUF that spells ssm_tiled_out itself as well is refused, not overwritten. */
+    {
+        std::vector<GTensor> ts = {
+            q8("blk.0.attn_qkv.weight", conv, H, 1),
+            q8("blk.0.attn_gate.weight", inner, H, 2),
+            k_blocks("blk.0.ssm_out.weight", 12, H, inner, 3),
+            k_blocks("blk.0.ssm_tiled_out.weight", 12, H, inner, 9),
+            f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 4),
+            f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 5),
+            f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6),
+            f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, 7),
+            f32("blk.0.ssm_a", { (uint64_t)hv }, 8),
+        };
+        const std::string path = fresh_dir() + "/qwen4exp-tiled-out-twice.gguf";
+        write_gguf(path, kvs, ts);
+        Checkpoint ck;
+        CHECK_EQ(ck.open(path), (int)RAD_E_FORMAT);
     }
 }
 
@@ -3367,6 +3412,85 @@ TEST(a_qwen4exp_gguf_fused_projections_open_as_the_separate_ones) {
         write_gguf(dir + "/notrunk.gguf", kvs_of(2, 2), fused);
         Checkpoint d;
         CHECK_EQ(d.open(dir + "/notrunk.gguf"), (int)RAD_E_FORMAT);
+    }
+}
+
+namespace {
+
+/* A qwen4exp GGUF's header, enough for the reader: one linear layer at Hk = 2, Hv = 6, 32-wide
+ * heads, and `more` after. */
+std::vector<GKv> qwen4exp_kvs(int64_t blocks, std::vector<GKv> more = {}) {
+    std::vector<GKv> kvs = {
+        { "general.architecture", 8, 0, { "qwen4exp" } },
+        { "qwen4exp.block_count", 4, (double)blocks, {} },
+        { "qwen4exp.embedding_length", 4, 64, {} },
+        { "qwen4exp.vocab_size", 4, 4, {} },
+        { "qwen4exp.ssm.group_count", 4, 2, {} },
+        { "qwen4exp.ssm.time_step_rank", 4, 6, {} },
+        { "qwen4exp.ssm.inner_size", 4, 192, {} },
+        { "qwen4exp.ssm.state_size", 4, 32, {} },
+        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4, 1, 4 } },
+    };
+    kvs.insert(kvs.end(), more.begin(), more.end());
+    return kvs;
+}
+
+}  /* namespace */
+
+/* A delta-net layer must spell exactly one form of its in projection and of a|b: llama.cpp's
+ * separate attn_qkv, attn_gate, ssm_alpha and ssm_beta, or its fused attn_qkv_gate and
+ * ssm_beta_alpha. A layer that spells neither, both, or a [beta|alpha] of another height is
+ * refused when the GGUF is opened: read as is, its value heads would be paired wrongly. */
+TEST(a_qwen4exp_gguf_refuses_a_delta_net_layer_in_neither_or_both_forms) {
+    const int64_t hk = 2, hv = 6, dk = 32, dv = 32, H = 64;
+    const int64_t inner = hv * dv, conv = 2 * hk * dk + inner;
+    auto fill = [](GTensor* t, size_t n, uint32_t seed) {
+        t->bytes.resize(n);
+        for (size_t i = 0; i < n; ++i) t->bytes[i] = (uint8_t)(i * 131u + seed * 17u + (i >> 8));
+    };
+    auto q8 = [&](const std::string& name, int64_t rows, int64_t cols, uint32_t seed) {
+        GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+        fill(&t, (size_t)(rows * cols / 32 * 34), seed);
+        return t;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> ne, uint32_t seed) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        fill(&t, n * 4, seed);
+        return t;
+    };
+    auto layer = [&](bool qkvz, bool qkv, bool z, bool ba, bool ab, int64_t ba_rows) {
+        std::vector<GTensor> ts = { q8("blk.0.ssm_out.weight", H, inner, 3),
+                                    f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6) };
+        if (qkvz) ts.push_back(q8("blk.0.attn_qkv_gate.weight", conv + inner, H, 1));
+        if (qkv)  ts.push_back(q8("blk.0.attn_qkv.weight", conv, H, 11));
+        if (z)    ts.push_back(q8("blk.0.attn_gate.weight", inner, H, 12));
+        if (ba)   ts.push_back(f32("blk.0.ssm_beta_alpha.weight", { (uint64_t)H, (uint64_t)ba_rows }, 4));
+        if (ab) {
+            ts.push_back(f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 13));
+            ts.push_back(f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 14));
+        }
+        return ts;
+    };
+    const std::vector<GKv> kvs = qwen4exp_kvs(1);
+    const std::string dir = fresh_dir();
+    /* Neither form of the in projection, both forms, no form of a|b, and a [beta|alpha] of the
+     * wrong height. */
+    const struct { const char* what; bool qkvz, qkv, z, ba, ab; int64_t ba_rows; } bad[] = {
+        { "qkv without its gate", false, true, false, false, true, 2 * hv },
+        { "fused and separate", true, true, true, true, false, 2 * hv },
+        { "no beta and alpha", true, false, false, false, false, 2 * hv },
+        { "beta_alpha of 3 hv", true, false, false, true, false, 3 * hv },
+    };
+    for (const auto& c : bad) {
+        const std::string p = dir + "/bad.gguf";
+        write_gguf(p, kvs, layer(c.qkvz, c.qkv, c.z, c.ba, c.ab, c.ba_rows));
+        Checkpoint b;
+        if (b.open(p) != RAD_E_FORMAT) {
+            fprintf(stderr, "    %s was not refused\n", c.what);
+            CHECK(false);
+        }
     }
 }
 

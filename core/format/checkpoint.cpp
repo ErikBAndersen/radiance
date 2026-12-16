@@ -7129,10 +7129,13 @@ int Checkpoint::qwen4exp_layouts() {
      * release's grouped order, and nothing downstream reorders, so every value-indexed tensor is
      * regrouped here (before A_log is derived from ssm_a below): the value rows of attn_qkv and
      * ssm_conv1d, the rows of attn_gate, ssm_alpha, ssm_beta, ssm_a and ssm_dt.bias (or the same
-     * rows of the fused attn_qkv_gate and ssm_beta_alpha), and the columns of ssm_out. A row is whole blocks in any ggml type, so the row moves are byte
+     * rows of the fused attn_qkv_gate and ssm_beta_alpha), and the columns of ssm_out. A row is
+     * whole blocks in any ggml type, so the row moves are byte
      * moves; ssm_out's columns move only where a head's columns are whole blocks (Q8_0 and the
-     * other 32-wide types at a 128-wide head), and a type whose block spans heads is refused
-     * rather than re-quantised. */
+     * other 32-wide types at a 128-wide head). A type whose block spans heads (a K-quant's or
+     * IQ4_XS's 256 values over two 128-wide heads) is neither moved nor re-quantised: it stays in
+     * the tiled order under the name ssm_tiled_out, and the plugin puts the gated norm's output
+     * in that order in front of the projection (rad_block_gdn_q.h, `unit_transpose`). */
     {
         if (meta_.m.n_layers < 1 || meta_.m.n_layers > 4096) {
             RAD_ERR("qwen4exp: block_count %lld is out of range (1..4096)",
@@ -7229,45 +7232,50 @@ int Checkpoint::qwen4exp_layouts() {
                 const int64_t eb = out->rad_dtype != RAD_DT_INVALID
                                        ? (int64_t)rad_dtype_bits(out->rad_dtype) / 8 : 0;
                 const int64_t n = out->shape.size() == 2 ? out->shape[0] : 0;
-                if (n > 0 && out->shape[1] == inner && gd && gd->blck > 0 && dv % gd->blck != 0 &&
-                    inner % gd->blck == 0 && lq::ggml::dequant_of(out->ggml)) {
-                    /* A K-quant's 256-value block spans two 128-wide value heads, so a head's
-                     * columns cannot move as bytes. Decode each row exactly (llama.cpp's
-                     * dequantize_row, as a recipe reads the type), move the heads in f32, and let
-                     * the recipe's rule for the weight encode it, as for any f32 weight. */
-                    const int64_t rb = inner / gd->blck * (int64_t)gd->block_bytes;
-                    if (out->bytes != n * rb) {
-                        RAD_ERR("%s: %lld bytes are not %lld rows of %lld", out->name.c_str(),
-                                (long long)out->bytes, (long long)n, (long long)rb);
-                        return RAD_E_FORMAT;
-                    }
-                    std::vector<float> row((size_t)inner), grouped((size_t)(n * inner));
-                    for (int64_t r = 0; r < n; ++r) {
-                        RAD_TRY(ggml_rows_f32(out->ggml, (const uint8_t*)out->data + r * rb, inner,
-                                              row.data()));
-                        for (int64_t q = 0; q < hv; ++q)
-                            std::memcpy(grouped.data() + r * inner + P[(size_t)q] * dv,
-                                        row.data() + q * dv, (size_t)dv * sizeof(float));
-                    }
-                    out->owned     = std::move(grouped);
-                    out->data      = out->owned.data();
-                    out->bytes     = (int64_t)(out->owned.size() * sizeof(float));
-                    out->ggml      = 0;
-                    out->rad_dtype = RAD_F32;
-                    out->owned_raw.clear();
-                    continue;
-                }
                 if (n <= 0 || out->shape[1] != inner || (!gd && eb <= 0) ||
-                    (gd && (gd->blck <= 0 || dv % gd->blck))) {
-                    RAD_ERR("%s is %s; its value heads (%lld columns each) are not whole blocks, so "
-                            "regrouping them from llama.cpp's tiled order would need a "
-                            "re-quantisation, which rad-convert does not do",
-                            out->name.c_str(), gd ? gd->name : "an unexpected shape",
-                            (long long)dv);
+                    (gd && (gd->blck <= 0 || inner % gd->blck))) {
+                    RAD_ERR("%s is %s; its rows are not whole blocks of %lld value heads of %lld "
+                            "columns", out->name.c_str(), gd ? gd->name : "an unexpected shape",
+                            (long long)hv, (long long)dv);
                     return RAD_E_FORMAT;
                 }
-                const int64_t head = gd ? dv / gd->blck * (int64_t)gd->block_bytes : dv * eb;
-                RAD_TRY(regroup(*out, n, out->bytes / n, 0, head));
+                if (gd && dv % gd->blck) {
+                    /* A block spans value heads, so a head's columns cannot be moved as bytes. The
+                     * file's blocks are kept as they are, in the tiled order, under a name of their
+                     * own: whatever reads a tensor named ssm_out takes its columns as grouped (the
+                     * plugin's grouped path, an engine without this reader), and finds none here
+                     * rather than reading the heads crossed. */
+                    const std::string tiled = p + "ssm_tiled_out.weight";
+                    if (index_.count(tiled)) {
+                        RAD_ERR("qwen4exp: layer %lld spells both ssm_out and %s", (long long)l,
+                                tiled.c_str());
+                        return RAD_E_FORMAT;
+                    }
+                    const size_t at = index_.at(out->name);
+                    index_.erase(out->name);
+                    out->name = tiled;
+                    index_.emplace(tiled, at);
+                } else {
+                    const int64_t head = gd ? dv / gd->blck * (int64_t)gd->block_bytes : dv * eb;
+                    RAD_TRY(regroup(*out, n, out->bytes / n, 0, head));
+                }
+                /* Exactly one form of each: a layer that spells neither (or both) would reach the
+                 * kernels with tiled value heads where they pair grouped ones, wrong in every head
+                 * with no error anywhere, so it is refused here rather than skipped. */
+                const bool qkv = tensor(p + "attn_qkv.weight"), z = tensor(p + "attn_gate.weight");
+                const bool a = tensor(p + "ssm_alpha.weight"), b = tensor(p + "ssm_beta.weight");
+                if ((qkvz ? qkv || z : !(qkv && z)) || (ba ? a || b : !(a && b))) {
+                    std::string have;
+                    for (const char* n : { "attn_qkv", "attn_gate", "attn_qkv_gate", "ssm_alpha",
+                                           "ssm_beta", "ssm_beta_alpha" })
+                        if (tensor(p + n + ".weight")) have += std::string(have.empty() ? "" : ", ") + n;
+                    RAD_ERR("qwen4exp: layer %lld's delta-net projections are neither llama.cpp's "
+                            "separate attn_qkv, attn_gate, ssm_alpha and ssm_beta nor its fused "
+                            "attn_qkv_gate and ssm_beta_alpha (it has %s), so their value heads "
+                            "cannot be regrouped from llama.cpp's tiled order",
+                            (long long)l, have.empty() ? "none of them" : have.c_str());
+                    return RAD_E_FORMAT;
+                }
             }
         }
     }
