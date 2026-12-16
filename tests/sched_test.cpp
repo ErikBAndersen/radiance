@@ -11418,6 +11418,34 @@ TEST(the_suffix_index_proposes_the_latest_recurrence_and_cuts_by_path_score) {
     CHECK_NEAR(ow.score, 1.0, 1e-4);   /* a pattern seen once, followed once: D = 1 */
 }
 
+/* A gated-delta-net state under the anchor form keeps replay records for 16 verified rows a
+ * sequence (abi/rad_gdn_anchor.h, head_k = head_v = 128), and the recurrent kernel leaves a longer
+ * verify's state and output unwritten. A suffix chain of up to 24 is cut to 15 drafts there; with
+ * no such op it is verified whole. */
+TEST(a_suffix_chain_is_cut_to_the_rows_an_anchor_state_keeps) {
+    for (const bool anchor : { false, true }) {
+        Fixture f;
+        suffix_setup(f, 3, 24);
+        if (anchor) {
+            OpInfo op;
+            op.op = "gdn_recurrent_update";
+            op.base.set_i("head_k", 128);
+            op.base.set_i("head_v", 128);
+            op.base.set_s("state_form", "anchor");
+            f.prog.ops.push_back(op);
+        }
+        CHECK_OK(f.start());
+        const uint64_t a = ngram_cycle_request(f);
+        f.step_commit(100);
+        CHECK_OK(f.sch.set_draft(a, kHeadDraft, 3));
+        const RadBatch* b = f.step_req();
+        const int want = anchor ? 15 : 24;
+        CHECK_EQ(b->n_spec, want);
+        CHECK_EQ(b->n_tok, (int64_t)want + 1);
+        CHECK(f.sch.plan().e[0].suffix);
+    }
+}
+
 TEST(a_recurring_history_selects_a_suffix_step_in_place_of_the_heads_draft) {
     Fixture f;
     suffix_setup(f);

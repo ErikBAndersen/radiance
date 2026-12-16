@@ -1,6 +1,7 @@
 /* scheduler.cpp -- one decision per step. See scheduler.h for the shape and spec §7.1 for why.
  */
 #include "scheduler.h"
+#include "rad_gdn_anchor.h"
 #include "mem/parcel.h"
 #include "mm/processor.h"
 
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <string>
 
@@ -194,6 +196,25 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
      * must use the resolved interval, never the raw flag, so chunks split in one place. */
     if (geo) geo_ = *geo;
     else RAD_TRY(chunk_geometry_resolve(prog, cfg, &geo_));
+
+    /* A verify of more rows than an anchor-form state keeps replay records for is not served:
+     * the recurrent kernel leaves such a sequence's state and output unwritten. Every chain draft
+     * is cut to fit (the step's window, below), and the cut is said once here. */
+    verify_rows_ = RAD_SCHED_MAX_SPEC + 1;
+    for (const OpInfo& o : prog.ops) {
+        const char* form = o.base.get_s("state_form");
+        long long hk = 0, hv = 0;
+        if (!form || std::strcmp(form, "anchor") != 0 || !o.base.get_i("head_k", &hk) ||
+            !o.base.get_i("head_v", &hv))
+            continue;
+        const int64_t tmax = rad_gdn_anchor_tmax(hk, hv);
+        if (tmax > 0 && tmax < verify_rows_) verify_rows_ = (int)tmax;
+    }
+    if (cfg_.n_spec + 1 > verify_rows_)
+        RAD_WARN("speculation: a gated-delta-net state keeps replay records for %d verified row(s) "
+                 "a sequence (abi/rad_gdn_anchor.h), so a step verifies at most %d draft(s); the "
+                 "window of %d (--num-speculative-tokens, --draft-suffix-max) is cut to that",
+                 verify_rows_, verify_rows_ - 1, cfg_.n_spec);
 
     kvgeom_ = KVGeom::of(prog.kv_groups);
     for (size_t i = 0; i < kvgeom_.g.size(); ++i) {
@@ -1615,7 +1636,8 @@ int Scheduler::suffix_propose(SchedReq& s, int32_t* out, int* match) {
     const TokenSeq seq = history_of(r);
     const SuffixIndex::Out o =
         s.suffix_ix.propose(seq, r.id, cfg_.draft_suffix_min_match,
-                            std::min(cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC),
+                            std::min({ cfg_.draft_suffix_max, (int)RAD_SCHED_MAX_SPEC,
+                                       verify_rows_ - 1 }),
                             cfg_.draft_suffix_min_score, out);
     if (match && o.n > 0) *match = o.match;
     return o.n;
@@ -3035,6 +3057,8 @@ const RadBatch* Scheduler::step(int* status) {
                 }
             }
             if (!ngram && s.n_draft > cap) s.n_draft = cap;
+            /* A chain never verifies more rows than the program serves (verify_rows_). */
+            if (!s.draft_tree && s.n_draft > verify_rows_ - 1) s.n_draft = verify_rows_ - 1;
             s.draft_ngram = ngram;
             s.draft_suffix = suffix;
             /* No verified position at or past the context end: nothing past ctx_limit_ - 1 has a
