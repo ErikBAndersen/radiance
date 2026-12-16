@@ -3010,9 +3010,60 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(ckpt_resolve(ck, prog, "across", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "joined along a column"));
+        /* TQ2_0 has no kernel of its own: it is written as the q2_0 planes that hold it exactly
+         * (the next test checks every value). */
         REQUIRE_EQ(ckpt_resolve(ck, prog, "t.tq2_0", false, &w, &why), RAD_OK);
-        CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
-        CHECK(has(w.why, "GGUF"));
+        CHECK(w.imported && w.ggml_blocks && !w.trivial);
+        CHECK_EQ(w.recoded_as, std::string("q2_0"));
+        CHECK(has(w.why, "tq2_0") && has(w.why, "q2_0"));
+    }
+}
+
+/* llama.cpp's ternary types have no kernel, but each value is a code (-1, 0, 1) times its block's
+ * f16 scale, which Q2_0 holds as it is: the planes a TQ1_0 or TQ2_0 tensor is written as decode,
+ * through the core's decoder, to exactly what ggml's dequantiser gives for the file's blocks, for
+ * any bytes (TQ2_0's fourth code, +2, included), a zero, a negative-zero and a subnormal scale. */
+TEST(a_gguf_tq1_0_or_tq2_0_tensor_is_written_as_the_q2_0_planes_that_hold_it_exactly) {
+    const std::string path = fresh_dir() + "/m.gguf";
+    uint64_t seed = 0x9e3779b97f4a7c15ull;
+    auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return (uint8_t)(seed >> 33); };
+    const int rows = 3, blocks = 2;   /* 512 values a row */
+    auto make = [&](const char* name, uint32_t type, size_t bsz) {
+        GTensor t{ name, type, { 256 * blocks, (uint64_t)rows }, std::vector<uint8_t>() };
+        const uint16_t scales[] = { 0x3C00, 0x0000, 0x8000, 0x0001, 0xB555, 0x5640 };
+        for (int b = 0; b < rows * blocks; ++b) {
+            for (size_t i = 0; i + 2 < bsz; ++i) t.bytes.push_back(rnd());
+            t.bytes.push_back((uint8_t)scales[b % 6]);
+            t.bytes.push_back((uint8_t)(scales[b % 6] >> 8));
+        }
+        return t;
+    };
+    const GTensor t1 = make("t.tq1_0", 34, 54), t2 = make("t.tq2_0", 35, 66);
+    write_gguf(path, llama_kvs(15), { t1, t2 });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    Program prog;
+    prog.name_map.push_back(map("t.tq1_0", RAD_MAP_COPY, { "t.tq1_0" }));
+    prog.name_map.push_back(map("t.tq2_0", RAD_MAP_COPY, { "t.tq2_0" }));
+    for (const GTensor* t : { &t1, &t2 }) {
+        CkptWeight w;
+        std::string why;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, t->name, false, &w, &why), RAD_OK);
+        REQUIRE(w.imported && w.ggml_blocks);
+        CHECK_EQ(w.recoded_as, std::string("q2_0"));
+        REQUIRE(rad_enc_valid(&w.enc));
+        const RadEncoding q2 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q2_0);
+        CHECK(rad_enc_equal(&w.enc, &q2));
+        CHECK_EQ(w.rows, (int64_t)rows);
+        CHECK_EQ(w.cols, (int64_t)(256 * blocks));
+        std::vector<float> want((size_t)(rows * 256 * blocks));
+        lq::ggml::dequant_of(t->type)(t->bytes.data(), want.data(), (int64_t)want.size());
+        const std::vector<float> got = decode_planes(w);
+        REQUIRE_EQ(got.size(), want.size());
+        CHECK_EQ(std::memcmp(got.data(), want.data(), want.size() * 4), 0);
+        std::vector<float> f(want.size());
+        REQUIRE_EQ(ckpt_rows_f32(w, 0, rows, f.data(), &why), RAD_OK);
+        CHECK_EQ(std::memcmp(f.data(), want.data(), want.size() * 4), 0);
     }
 }
 

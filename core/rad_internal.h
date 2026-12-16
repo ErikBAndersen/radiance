@@ -26,6 +26,14 @@ void log_set_level(Log l);
 Log  log_level();
 void log_emit(Log l, const char* file, int line, const char* fmt, ...)
      __attribute__((format(printf, 4, 5)));
+/* From log_hold until log_release, what the process writes to stderr (this log's lines and a
+ * plugin's own) is kept in a temporary file, not shown; log_release(true) writes it out,
+ * log_release(false) drops it. For an attempt the caller may make again after a refusal it can
+ * resolve (rad-convert's declare under the cast rules it adds): the output of the attempt that
+ * stands is shown, that of the ones it superseded is not. Error lines still reach a LogErrors.
+ * One thread at a time. */
+void log_hold();
+void log_release(bool replay);
 /* rad_mono_ns of the last line written at any level; StallWatch reads it as progress. 0 before
  * the first. */
 uint64_t log_last_line_ns();

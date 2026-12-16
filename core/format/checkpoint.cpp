@@ -6538,7 +6538,66 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
  * Q4_K_M file holds where a row is not whole 256-value blocks (llama.cpp's fallback from Q4_K: a
  * Qwen4 file's 640-wide down experts and its n-gram table); Q4_1, Q2_K, Q3_K, IQ2_XS, IQ2_S, IQ3_S
  * and IQ1_M the rest of llama.cpp's block types the GPU kernels decode. */
+/* TQ1_0 and TQ2_0 (ggml's ternary types, ggml numbers 34 and 35) have no kernel and no planes of
+ * their own, but every value of one is a code -1, 0 or 1 times its block's f16 scale, which is
+ * what Q2_0 (a 2-bit code of -1..2 and an f16 scale, 64 values a block) holds: the same scale
+ * and the same code, exactly, at 2.25 bits a value. A row of them is written as Q2_0's planes. */
+static constexpr uint32_t kGgmlTq1_0 = 34, kGgmlTq2_0 = 35;
+static bool ggml_is_tq(uint32_t t) { return t == kGgmlTq1_0 || t == kGgmlTq2_0; }
+
+/* One TQ block of 256 values -> the 256 codes (0..2 for TQ1_0, 0..3 for TQ2_0, each the value
+ * over the block's scale plus one) and the scale's f16 bits. The order is dequantize_row_tq1_0's
+ * and dequantize_row_tq2_0's (ggml-quants.c), as lq_ggml_dequant.cpp holds them. */
+static void tq_block_codes(uint32_t type, const uint8_t* b, uint8_t* c, uint16_t* d) {
+    if (type == kGgmlTq2_0) {
+        for (int j = 0; j < 64; j += 32)
+            for (int l = 0; l < 4; ++l)
+                for (int m = 0; m < 32; ++m) *c++ = (uint8_t)((b[j + m] >> (l * 2)) & 3);
+        *d = (uint16_t)(b[64] | b[65] << 8);
+        return;
+    }
+    static const uint8_t pow3[6] = { 1, 3, 9, 27, 81, 243 };
+    auto trit = [&](uint8_t byte, int n) {
+        const uint8_t q = (uint8_t)(byte * pow3[n]);
+        return (uint8_t)(((uint16_t)q * 3) >> 8);
+    };
+    const uint8_t* qs = b;          /* 48 bytes, five values a byte */
+    const uint8_t* qh = b + 48;     /* 4 bytes, four values a byte */
+    for (int j = 0; j < 32; j += 32)
+        for (int n = 0; n < 5; ++n)
+            for (int m = 0; m < 32; ++m) *c++ = trit(qs[j + m], n);
+    for (int j = 32; j < 48; j += 16)
+        for (int n = 0; n < 5; ++n)
+            for (int m = 0; m < 16; ++m) *c++ = trit(qs[j + m], n);
+    for (int n = 0; n < 4; ++n)
+        for (int j = 0; j < 4; ++j) *c++ = trit(qh[j], n);
+    *d = (uint16_t)(b[52] | b[53] << 8);
+}
+
+/* `nb` TQ blocks as 4 * nb Q2_0 blocks (f16 scale, then 16 bytes of 2-bit codes, the first
+ * value in the low bits). */
+static void tq_as_q2_0(uint32_t type, const uint8_t* src, int64_t nb, uint8_t* dst) {
+    const size_t sb = type == kGgmlTq2_0 ? 66 : 54;
+    uint8_t codes[256];
+    for (int64_t i = 0; i < nb; ++i) {
+        uint16_t d = 0;
+        tq_block_codes(type, src + (size_t)i * sb, codes, &d);
+        for (int k = 0; k < 4; ++k) {
+            uint8_t* o = dst + (size_t)(i * 4 + k) * 18;
+            o[0] = (uint8_t)d;
+            o[1] = (uint8_t)(d >> 8);
+            for (int j = 0; j < 16; ++j) {
+                const uint8_t* q = codes + k * 64 + j * 4;
+                o[2 + j] = (uint8_t)(q[0] | q[1] << 2 | q[2] << 4 | q[3] << 6);
+            }
+        }
+    }
+}
+
+static uint32_t ggml_plane_type(uint32_t t) { return ggml_is_tq(t) ? lq::ggml::GGML_TYPE_Q2_0 : t; }
+
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
+    ggml_type = ggml_plane_type(ggml_type);
     if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
         ggml_type != lq::ggml::GGML_TYPE_Q4_0 && ggml_type != lq::ggml::GGML_TYPE_IQ4_NL &&
         ggml_type != lq::ggml::GGML_TYPE_IQ4_XS &&
@@ -6559,6 +6618,13 @@ static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
 
 static void ggml_plane_row(uint32_t ggml_type, const RadEncoding& enc,
                            const uint8_t* blocks, int64_t cols, uint8_t* const* row) {
+    std::vector<uint8_t> q2;
+    if (ggml_is_tq(ggml_type)) {
+        q2.resize((size_t)(cols / 256) * 4 * 18);
+        tq_as_q2_0(ggml_type, blocks, cols / 256, q2.data());
+        blocks = q2.data();
+        ggml_type = lq::ggml::GGML_TYPE_Q2_0;
+    }
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
     pk->unpack(blocks, cols / pk->block, row);
     void* shared[RAD_ENC_MAX_PLANES] = {};
@@ -6872,9 +6938,17 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
                 out->imported = true;
                 out->ggml_blocks = true;
                 out->enc = enc;
-                out->why = std::string("it is a GGUF ") + gguf_dtype(p0.ggml)->name +
-                           " tensor, which rad-convert imports as its planes -- serve the "
-                           "container it writes";
+                if (ggml_is_tq(p0.ggml)) {
+                    out->recoded_as = "q2_0";
+                    out->why = std::string("it is a GGUF ") + gguf_dtype(p0.ggml)->name +
+                               " tensor, which no kernel reads; rad-convert writes it as q2_0 "
+                               "planes (the same f16 scale and codes, exactly) -- serve the "
+                               "container it writes";
+                } else {
+                    out->why = std::string("it is a GGUF ") + gguf_dtype(p0.ggml)->name +
+                               " tensor, which rad-convert imports as its planes -- serve the "
+                               "container it writes";
+                }
             }
         }
     } else if (!same) {
@@ -7353,6 +7427,35 @@ int walk_padded(const CkptWeight& w, int64_t pos, int64_t end, OnValid&& on_vali
 }
 
 }  /* namespace */
+
+bool ckpt_dequant_only(const CkptWeight& w, std::string* type_name, bool* bf16_exact,
+                       bool* computed) {
+    if (computed) *computed = false;
+    if (!w.pieces.empty() && !w.derived.empty() && !w.trivial && !w.imported && !w.wnorm &&
+        !w.padded && !w.had && w.pieces[0]->rad_dtype == RAD_DT_INVALID) {
+        const GgufDtype* gd = gguf_dtype(w.pieces[0]->ggml);
+        if (!gd || !lq::ggml::dequant_of(w.pieces[0]->ggml)) return false;
+        if (type_name) *type_name = gd->name;
+        if (bf16_exact) *bf16_exact = false;
+        if (computed) *computed = true;
+        return true;
+    }
+    if (w.pieces.empty() || w.trivial || w.imported || w.derived.size() || w.wnorm || w.padded ||
+        w.had)
+        return false;
+    const uint32_t t = w.pieces[0]->ggml;
+    for (const SrcTensor* p : w.pieces)
+        if (p->rad_dtype != RAD_DT_INVALID || p->ggml != t || !p->loras.empty()) return false;
+    const GgufDtype* gd = gguf_dtype(t);
+    if (!gd || !lq::ggml::dequant_of(t)) return false;
+    if (type_name) *type_name = gd->name;
+    /* MXFP4 is a power of two times an integer of at most 12, NVFP4 an E4M3 scale (3 mantissa
+     * bits) times an E2M1 value (1): both fit bf16's 8 mantissa bits. Another type is not
+     * claimed to. */
+    const std::string n = gd->name;
+    if (bf16_exact) *bf16_exact = n == "mxfp4" || n == "nvfp4";
+    return true;
+}
 
 int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::string* why) {
     auto refuse = [&](int rc, std::string m) {
