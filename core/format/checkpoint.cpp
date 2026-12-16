@@ -1209,8 +1209,8 @@ int Checkpoint::add_gguf_tensors(const GgufFile& g, const std::string& path,
  * the block itself.
  *
  * Its keys: every one the first file states too must agree, except general.* (the file's own
- * name, licence and tags, not read), the per-layer compress_ratios (the trunk's entries must agree,
- * and each extra one be none or a ratio the trunk uses) and tokenizer.chat_template (named when it
+ * name, licence and tags, not read), the per-layer compress_ratios and recurrent_layers (the trunk's entries must agree,
+ * and each extra one be none or a ratio the trunk uses; for recurrent_layers, 0: attention) and tokenizer.chat_template (named when it
  * differs; the first file's is the one read). Keys only this file states are named, not read. */
 int Checkpoint::add_gguf_mtp(const GgufFile& g, const std::string& path, int64_t nextn) {
     const std::string& a = meta_.arch;
@@ -1234,7 +1234,7 @@ int Checkpoint::add_gguf_mtp(const GgufFile& g, const std::string& path, int64_t
         return x.type == y.type && x.is_array == y.is_array && x.i == y.i && x.f == y.f &&
                x.s == y.s;
     };
-    std::string differ, only, general;
+    std::string differ, only, general, per_layer;
     size_t n_differ = 0, n_only = 0, n_general = 0;
     for (const GgufKV& kv : g.kv()) {
         if (kv.key == pre + "block_count" || kv.key == pre + "nextn_predict_layers" ||
@@ -1249,14 +1249,34 @@ int Checkpoint::add_gguf_mtp(const GgufFile& g, const std::string& path, int64_t
             only += (n_only++ ? ", " : "") + kv.key;
             continue;
         }
-        if (kv.key == pre + "attention.compress_ratios") {
+        /* The per-layer tables: the trunk's entries in the first file, the trunk's and the MTP
+         * blocks' in this one. The trunk's must agree, the lengths be exactly trunk and blocks, and
+         * each extra entry be one the plugin builds the MTP block by: compress_ratios none or a
+         * ratio the trunk uses; recurrent_layers 0, as the plugin builds the head from a full
+         * attention layer's tensors (a delta net there would be read as attention, unsaid). */
+        const bool is_ratios = kv.key == pre + "attention.compress_ratios";
+        const bool is_recur = kv.key == pre + "attention.recurrent_layers";
+        if (is_ratios || is_recur) {
             bool ok = own->is_array && kv.is_array && (int64_t)own->i.size() == trunk &&
                       (int64_t)kv.i.size() == blocks &&
                       std::equal(own->i.begin(), own->i.end(), kv.i.begin());
-            for (size_t j = own->i.size(); ok && j < kv.i.size(); ++j)
-                ok = kv.i[j] <= 1 ||
-                     std::find(own->i.begin(), own->i.end(), kv.i[j]) != own->i.end();
+            std::string extra;
+            for (size_t j = own->i.size(); ok && j < kv.i.size(); ++j) {
+                if (is_ratios)
+                    ok = kv.i[j] <= 1 ||
+                         std::find(own->i.begin(), own->i.end(), kv.i[j]) != own->i.end();
+                else if (kv.i[j] != 0) {
+                    RAD_ERR("%s: %s marks the MTP block (entry %zu) recurrent, and the plugin "
+                            "builds it as an attention layer", path.c_str(), kv.key.c_str(), j);
+                    return RAD_E_UNSUPPORTED;
+                }
+                extra += (j > own->i.size() ? ", " : "") + std::to_string((long long)kv.i[j]);
+            }
             if (!ok) differ += (n_differ++ ? ", " : "") + kv.key;
+            else
+                per_layer += (per_layer.empty() ? "" : "; ") + kv.key + " (" +
+                             std::to_string(blocks - trunk) + " extra entr" +
+                             (blocks - trunk == 1 ? "y: " : "ies: ") + extra + ")";
             continue;
         }
         if (same_kv(kv, *own)) continue;
@@ -1272,6 +1292,10 @@ int Checkpoint::add_gguf_mtp(const GgufFile& g, const std::string& path, int64_t
                 path_.c_str(), differ.c_str());
         return RAD_E_FORMAT;
     }
+    if (!per_layer.empty())
+        RAD_INFO("%s: per-layer key(s) hold the MTP block's entries after the trunk's %lld, the "
+                 "trunk's equal to %s's: %s", path.c_str(), (long long)trunk, path_.c_str(),
+                 per_layer.c_str());
     if (n_general)
         RAD_INFO("%s: %zu general.* key(s) describe the file and are not read: %s", path.c_str(),
                  n_general, general.c_str());

@@ -7515,6 +7515,65 @@ TEST(a_qwen4exp_gguf_takes_llama_cpp_mtp_only_file_beside_it) {
     }
 }
 
+/* The MTP file's per-layer tables run one entry past the trunk's (AMD Loom's Qwen4-35B-A3B
+ * recurrent_layers: 40 and 41): the trunk's entries equal and the extra one an attention layer's
+ * are read and named; another prefix, another length, or an MTP block marked recurrent (the plugin
+ * builds it from an attention layer's tensors) are refused by key. */
+TEST(a_qwen4exp_mtp_file_may_extend_per_layer_tables_by_its_block) {
+    const int64_t H = kSplitH;
+    const std::string dir = write_metadata_first_split();
+    auto with_recurrent = [&](std::vector<GKv> kvs, std::vector<int64_t> r) {
+        kvs.push_back({ "qwen4exp.attention.recurrent_layers", 9, 0, {}, std::move(r) });
+        return kvs;
+    };
+    /* The first file again, with a one-entry schedule (the layer is a delta net). */
+    write_gguf(dir + "/p1.gguf",
+               with_recurrent(with_ratios(qwen4exp_kvs(1, { { "split.no", 4, 0, {} },
+                                                            { "split.count", 4, 3, {} },
+                                                            { "split.tensors.count", 4, 9, {} } }),
+                                          { 4 }), { 1 }), {});
+    const GTensor eh = split_f32("blk.1.nextn.eh_proj.weight", { (uint64_t)(2 * H), (uint64_t)H }, {});
+    auto mtp = [&](const char* name, std::vector<int64_t> r) {
+        std::vector<GKv> kvs = with_ratios(qwen4exp_kvs(2, { { "qwen4exp.nextn_predict_layers", 4, 1, {} } }),
+                                           { 4, 4 });
+        write_gguf(dir + name, with_recurrent(kvs, std::move(r)), { eh });
+    };
+    mtp("/ok.gguf", { 1, 0 });
+    mtp("/prefix.gguf", { 0, 0 });
+    mtp("/short.gguf", { 1 });
+    mtp("/long.gguf", { 1, 0, 0 });
+    mtp("/recurrent.gguf", { 1, 1 });
+    {
+        Checkpoint ck;
+        open_split(ck, dir);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + "/ok.gguf"); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(has(log, "qwen4exp.attention.recurrent_layers (1 extra entry: 0)"));
+        CHECK(has(log, "qwen4exp.attention.compress_ratios (1 extra entry: 4)"));
+        const char* n = ck.meta().get("mtp_num_hidden_layers");
+        CHECK_EQ(std::string(n ? n : ""), std::string("1"));
+    }
+    for (const char* f : { "/prefix.gguf", "/short.gguf", "/long.gguf" }) {
+        Checkpoint ck;
+        open_split(ck, dir);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + f); });
+        if (rc != RAD_E_FORMAT || !has(log, "differ from") || !has(log, "qwen4exp.attention.recurrent_layers")) {
+            fprintf(stderr, "    %s was not refused by name (rc %d)\n", f, rc);
+            CHECK(false);
+        }
+    }
+    {
+        Checkpoint ck;
+        open_split(ck, dir);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + "/recurrent.gguf"); });
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+        CHECK(has(log, "qwen4exp.attention.recurrent_layers marks the MTP block"));
+    }
+}
+
 namespace {
 
 /* A qwen35 GGUF's header as llama.cpp's converter writes Qwen3.5 (prism-ml's Ternary Bonsai 2 and
