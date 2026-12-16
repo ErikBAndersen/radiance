@@ -158,6 +158,16 @@ resolve_bin radiance
 radiance_bin=$bin_path
 say "radiance $radiance_bin ($bin_src)"
 
+# A build tree keeps the kernel plugins, recipes and data in build/radiance_home, which both tools
+# need (docs/GGUF.md, Serve). An installed radiance finds its own; a RADIANCE_HOME already set wins.
+if [[ -n ${RADIANCE_HOME:-} ]]; then
+    say "RADIANCE_HOME $RADIANCE_HOME (from the environment)"
+elif [[ -d $(dirname -- "$radiance_bin")/../radiance_home ]]; then
+    RADIANCE_HOME=$(cd -- "$(dirname -- "$radiance_bin")/../radiance_home" && pwd)
+    export RADIANCE_HOME
+    say "RADIANCE_HOME $RADIANCE_HOME (the build tree's)"
+fi
+
 # ---------------------------------------------------------------- convert
 
 rad=$out/$name.rad

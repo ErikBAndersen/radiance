@@ -28,7 +28,8 @@ tools/rad-serve /models/Bonsai-1.7B-Q4_K_M.gguf
 ```
 
 It finds rad-convert and radiance in `$RADIANCE_BIN_DIR`, else the repo's `build/bin`, else `PATH`,
-and says which it uses. It converts to `~/.cache/radiance-gguf/NAME.rad` (`--out DIR` to move it)
+and says which it uses; with a build tree it also sets `RADIANCE_HOME` to its `radiance_home`
+unless one is set already. It converts to `~/.cache/radiance-gguf/NAME.rad` (`--out DIR` to move it)
 only when that container is missing, older than the GGUF, or unfinished beside a journal; the
 conversion log is kept next to it as `NAME.convert.log`, and a failed conversion prints rad-convert's
 `E` lines and exits with its code. NAME, the name the model is served under, is the GGUF's file name
@@ -59,6 +60,7 @@ converting or serving:
 $ tools/rad-serve --dry-run /models/Bonsai-1.7B-Q4_K_M.gguf
 rad-serve: rad-convert /radiance/build/bin/rad-convert (repo build/bin)
 rad-serve: radiance /radiance/build/bin/radiance (repo build/bin)
+rad-serve: RADIANCE_HOME /radiance/build/radiance_home (the build tree's)
 rad-serve: model bonsai-1.7b-q4_k_m (the GGUF's file name, lower case)
 rad-serve: port 8000 (--port to change)
 rad-serve: tp 1 (one R9700)
