@@ -4385,6 +4385,39 @@ TEST(a_qwen3_gguf_is_read_in_the_bonsai_1_7b_layout_with_a_tied_head) {
     CHECK_EQ(std::string(cu.meta().get("tie_word_embeddings")), std::string("0"));
 }
 
+/* A float GGUF (file type 0 F32, 1 F16, 32 BF16, or none stated) of an architecture a plugin reads
+ * by llama.cpp's names (gguf_source) names its file type like a quantised one, so the plugin that
+ * serves that architecture's GGUF files is picked for it, not the architecture's quantisation-
+ * free claim (Qwen3's retrieval plugin: "qwen3_embed: rad_arch_declare returned unsupported" for
+ * Bonsai-1.7B's F16 file). A file no such plugin reads (a llama) keeps the empty descriptor. */
+TEST(a_float_gguf_of_a_qwen3_model_names_its_file_type_like_a_quantised_one) {
+    const std::string dir = fresh_dir();
+    const std::vector<GTensor> ts = { f32_zeros("blk.0.attn_norm.weight", { 2048 }),
+                                      f32_zeros("token_embd.weight", { 2048, 5 }) };
+    struct Case { int64_t ftype; const char* quant; };
+    for (const Case& c : { Case{ 1, "gguf_ftype_1" }, Case{ 0, "gguf_ftype_0" },
+                           Case{ 32, "gguf_ftype_32" }, Case{ 7, "gguf_ftype_7" },
+                           Case{ -1, "gguf_ftype_unknown" } }) {
+        std::vector<GKv> kvs = bonsai17_kvs(28);
+        for (size_t i = 0; i < kvs.size(); ++i)
+            if (kvs[i].key == "general.file_type") {
+                if (c.ftype < 0) kvs.erase(kvs.begin() + (std::ptrdiff_t)i);
+                else kvs[i].num = (double)c.ftype;
+                break;
+            }
+        const std::string path = dir + "/f" + std::to_string(c.ftype) + ".gguf";
+        REQUIRE(write_gguf(path, kvs, ts));
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(path), (int)RAD_OK);
+        CHECK_EQ(ck.meta().quant, std::string(c.quant));
+    }
+    const std::string lpath = dir + "/llama.gguf";
+    REQUIRE(write_gguf(lpath, llama_kvs(1), { f32_zeros("t.norm", { 4 }) }));
+    Checkpoint lk;
+    REQUIRE_EQ(lk.open(lpath), (int)RAD_OK);
+    CHECK_EQ(lk.meta().quant, std::string());
+}
+
 /* What llama.cpp's qwen3 graph would not run as the file states it is refused: keys and values of
  * two widths, a rotary narrower than the head, an attention bias (which the plugin does not add)
  * and q|k|v fused in some layers only. */

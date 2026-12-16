@@ -1225,13 +1225,20 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
     }
     meta_gguf_sampling(g, out);
 
-    /* The descriptor a safetensors release would carry. A float file type (0 all F32, 1 mostly
-     * F16, 32 mostly BF16) is unquantised and selects the bf16 plugin; any other names its
-     * quantisation, which no plugin serves directly. */
+    /* The descriptor a safetensors release would carry. Any file type names a quantisation as
+     * gguf_ftype_<n>, a float one (0 all F32, 1 mostly F16, 32 mostly BF16) among them, when the
+     * file is one a plugin reads by llama.cpp's names (gguf_source): the plugin that serves an
+     * architecture's GGUF files serves its unquantised ones too, and the quant-less claim of the
+     * same architecture (a safetensors plugin: Qwen3's retrieval one) reads none of them. Any
+     * other file keeps the empty descriptor for a float type. */
     int64_t ftype = 0;
     const bool typed = g.get_i64("general.file_type", &ftype);
-    out->quant = !typed || ftype == 0 || ftype == 1 || ftype == 32
-                     ? std::string() : fmt("gguf_ftype_%lld", (long long)ftype);
+    const bool is_float = !typed || ftype == 0 || ftype == 1 || ftype == 32;
+    const char* gs = out->get("gguf_source");
+    const bool by_gguf_names = gs && std::string(gs) == "1";
+    out->quant = is_float && !by_gguf_names ? std::string()
+               : !typed ? std::string("gguf_ftype_unknown")
+               : fmt("gguf_ftype_%lld", (long long)ftype);
     out->finish();
     return RAD_OK;
 }
