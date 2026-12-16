@@ -118,6 +118,13 @@ static rad_weight decl_vocab_edge(RadBuilder* b, const Geom& g, const char* name
     RadEncoding e{};
     int64_t blk = 0;
     *ggml = weight_enc(b, name, &e) ? ggml_type_of(e, &blk) : nullptr;
+    /* An F16 or F32 file's table: stored bf16 by a cast rule rad-convert names in its plan (the
+     * loader would round an f32 one silently, and does not read an f16 one). */
+    if (!*ggml && weight_enc(b, name, &e) && rad_enc_is(&e, "plain") && e.n_planes == 1 &&
+        (e.plane[0].dtype == RAD_F16 || e.plane[0].dtype == RAD_F32)) {
+        rad_decl_dtype_wanted(b, name, RAD_BF16);
+        return 0;
+    }
     if (*ggml && g.n_embd % blk) {
         fprintf(stderr, "radiance: qwen3: %s is GGUF %s, whose blocks do not divide n_embd %lld\n",
                 name, *ggml, (long long)g.n_embd);

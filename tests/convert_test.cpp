@@ -13,7 +13,10 @@
 #include "format/checkpoint.h"
 #include "format/encoding.h"
 #include "format/radfile.h"
+#include "text/gguf.h"
 #include "gen_config.h"
+#include "../libquant/lq_ggml_dequant.h"
+#include "../libquant/lq_ggml_planes.h"
 #include "text/tokenizer.h"
 
 #include <sys/stat.h>
@@ -1400,6 +1403,210 @@ TEST(a_gguf_split_is_read_whole_from_its_first_file) {
           0);
     CHECK(log.find("give its first file") != std::string::npos);
     CHECK(!exists(d / "t.rad"));
+}
+
+/* ================================================================== a llama.cpp qwen3 GGUF of any block type */
+
+namespace {
+
+/* A one-layer-pair Qwen3 (hidden 256, 4 heads of 64 over 2 KV heads, ffn 512, 320 tokens) as a GGUF
+ * whose matrices are `type` (ggml's number: 1 F16, 34 TQ1_0, 35 TQ2_0, 39 MXFP4) of `bsz` bytes
+ * for `bn` values, with general.file_type `ftype`; the norms are F32. Matrix bytes are a fixed
+ * pattern: scale 1/4 and codes that every one of the types reads as a value. */
+bool write_qwen3_gguf(const std::string& path, int64_t ftype, uint32_t type, size_t bn, size_t bsz) {
+    std::vector<ggufw::GKv> kvs = {
+        { "general.architecture", 8, 0, { "qwen3" } },
+        { "general.file_type", 4, (double)ftype, {} },
+        { "qwen3.block_count", 4, 2, {} },
+        { "qwen3.embedding_length", 4, 256, {} },
+        { "qwen3.feed_forward_length", 4, 512, {} },
+        { "qwen3.attention.head_count", 4, 4, {} },
+        { "qwen3.attention.head_count_kv", 4, 2, {} },
+        { "qwen3.attention.key_length", 4, 64, {} },
+        { "qwen3.attention.value_length", 4, 64, {} },
+        { "qwen3.context_length", 4, 4096, {} },
+        { "qwen3.rope.freq_base", 6, 1000000.0, {} },
+        { "qwen3.attention.layer_norm_rms_epsilon", 6, 1e-6, {} },
+    };
+    std::vector<std::string> toks;
+    for (int i = 0; i < 320; ++i) toks.push_back("t" + std::to_string(i));
+    kvs.push_back({ "tokenizer.ggml.tokens", 9, 0, toks });
+    std::vector<ggufw::GTensor> ts;
+    uint64_t seed = 7;
+    auto mat = [&](const std::string& name, uint64_t k, uint64_t n) {
+        ggufw::GTensor t{ name, type, { k, n }, {} };
+        const size_t blocks = (size_t)(k * n) / bn;
+        for (size_t b = 0; b < blocks; ++b) {
+            for (size_t i = 0; i < bsz; ++i) {
+                seed = seed * 6364136223846793005ull + 1442695040888963407ull;
+                uint8_t v = (uint8_t)(seed >> 33);
+                if (type == 1) v = i % 2 ? (uint8_t)(0x28 + (v & 7)) : v;        /* f16: 0.03..0.1 */
+                t.bytes.push_back(v);
+            }
+            /* The scale: f16 1/4 at its place (the end of a TQ block, the start of MXFP4's e8m0
+             * byte, which is 2^-2 at 125). */
+            if (type == 34 || type == 35) {
+                t.bytes[t.bytes.size() - 2] = 0x00;
+                t.bytes[t.bytes.size() - 1] = 0x34;
+            } else if (type == 39) {
+                t.bytes[t.bytes.size() - bsz] = 125;
+            }
+        }
+        return t;
+    };
+    auto norm = [&](const std::string& name, uint64_t n) {
+        ggufw::GTensor t{ name, 0, { n }, {} };
+        const float one = 1.0f;
+        for (uint64_t i = 0; i < n; ++i)
+            t.bytes.insert(t.bytes.end(), (const uint8_t*)&one, (const uint8_t*)&one + 4);
+        return t;
+    };
+    ts.push_back(mat("token_embd.weight", 256, 320));
+    ts.push_back(norm("output_norm.weight", 256));
+    for (int l = 0; l < 2; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        ts.push_back(norm(b + "attn_norm.weight", 256));
+        ts.push_back(mat(b + "attn_q.weight", 256, 256));
+        ts.push_back(mat(b + "attn_k.weight", 256, 128));
+        ts.push_back(mat(b + "attn_v.weight", 256, 128));
+        ts.push_back(norm(b + "attn_q_norm.weight", 64));
+        ts.push_back(norm(b + "attn_k_norm.weight", 64));
+        ts.push_back(mat(b + "attn_output.weight", 256, 256));
+        ts.push_back(norm(b + "ffn_norm.weight", 256));
+        ts.push_back(mat(b + "ffn_gate.weight", 256, 512));
+        ts.push_back(mat(b + "ffn_up.weight", 256, 512));
+        ts.push_back(mat(b + "ffn_down.weight", 512, 256));
+    }
+    return ggufw::write_gguf(path, kvs, ts);
+}
+
+/* The lines of `log` that begin with `E `: rad-convert's errors. */
+std::string error_lines(const std::string& log) {
+    std::string out;
+    size_t at = 0;
+    while (at < log.size()) {
+        const size_t nl = std::min(log.find('\n', at), log.size());
+        if (log.compare(at, 2, "E ") == 0) out += log.substr(at, nl - at) + "\n";
+        at = nl + 1;
+    }
+    return out;
+}
+
+}  // namespace
+
+/* An F16 GGUF of a qwen3 language model is served by the qwen3 GGUF plugin, as a quantised file of
+ * its architecture is, not by the retrieval plugin that claims the architecture with no
+ * quantisation (which reads no GGUF: "qwen3_embed: rad_arch_declare returned unsupported"). Its
+ * f16 matrices are cast to the bf16 the plugin reads, each one a plan line that says the cast
+ * rounds, and the plan counts them; nothing is an error. */
+TEST(an_f16_gguf_of_a_qwen3_model_picks_the_language_model_plugin_and_casts_to_bf16) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_gguf_f16");
+    REQUIRE(write_qwen3_gguf(d / "q.gguf", 1, 1, 1, 2));
+    std::string log;
+    const std::string tok = w.ckpt + "/tokenizer.json";
+    const int rc = convert(d / "q.gguf", { "-o", d / "q.rad", "--tokenizer", tok }, &log);
+    if (rc != 0) std::fprintf(stderr, "%s\n", log.c_str());
+    CHECK_EQ(rc, 0);
+    CHECK(log.find("arch     qwen3, quant gguf_ftype_1") != std::string::npos);
+    CHECK(log.find("qwen3_embed") == std::string::npos);
+    CHECK(log.find("plan     blk.0.ffn_down.weight: GGUF f16 is declared bf16 here; cast and "
+                   "stored as bf16 (each value rounded to nearest, so not bit for bit)") !=
+          std::string::npos);
+    CHECK(log.find("plan     token_embd.weight: GGUF f16 is declared bf16 here") != std::string::npos);
+    /* 2 layers x (qkv, o, gate|up, down) and the table and the head, cast; the 9 norms as held. */
+    CHECK(log.find("plan     weights: 9 exact as the file holds them, 0 re-encoded exactly, 10 "
+                   "cast (0 of them exact), 0 re-quantised by the recipe") != std::string::npos);
+    CHECK_EQ(error_lines(log), std::string());
+    CHECK(exists(d / "q.rad"));
+    /* The cast is each f16 value to the nearest bf16. */
+    RadFile f;
+    REQUIRE_EQ(f.open((d / "q.rad").c_str()), RAD_OK);
+    const RadFileEntry* e = f.find("blk.0.ffn_down.weight");
+    REQUIRE(e != nullptr);
+    CHECK_EQ(e->n_planes, 1u);
+    CHECK_EQ(f.encoding(*e).plane[0].dtype, (uint32_t)RAD_BF16);
+    /* An F32 file's states the same: the rounding is a plan line, not a silent narrowing. */
+    REQUIRE(write_qwen3_gguf(d / "q32.gguf", 0, 0, 1, 4));
+    CHECK_EQ(convert(d / "q32.gguf", { "-o", d / "q32.rad", "--tokenizer", tok }, &log), 0);
+    CHECK(log.find("arch     qwen3, quant gguf_ftype_0") != std::string::npos);
+    CHECK(log.find("plan     token_embd.weight: GGUF f32 is declared bf16 here") != std::string::npos);
+    CHECK_EQ(error_lines(log), std::string());
+}
+
+/* TQ1_0 and TQ2_0 have no kernel and no planes of their own; each value is a code of -1, 0 or 1
+ * times its block's f16 scale, which Q2_0 holds exactly, so every tensor is written as q2_0 planes,
+ * one plan line each and a count, and decodes to what ggml's dequantiser gives for the file. */
+TEST(a_gguf_ternary_tensor_is_written_as_q2_0_and_the_plan_says_so) {
+    World& w = world();
+    REQUIRE(w.ok);
+    const std::string tok = w.ckpt + "/tokenizer.json";
+    for (const uint32_t type : { 34u, 35u }) {
+        const char* name = type == 34 ? "tq1_0" : "tq2_0";
+        tiny::TempDir d((std::string("convert_gguf_") + name).c_str());
+        REQUIRE(write_qwen3_gguf(d / "q.gguf", type == 34 ? 36 : 37, type, 256, type == 34 ? 54 : 66));
+        std::string log;
+        const int rc = convert(d / "q.gguf", { "-o", d / "q.rad", "--tokenizer", tok }, &log);
+        if (rc != 0) std::fprintf(stderr, "%s\n", log.c_str());
+        CHECK_EQ(rc, 0);
+        CHECK(log.find(std::string("plan     blk.1.ffn_down.weight: GGUF ") + name +
+                       " has no kernel; re-encoded as q2_0 planes (exact: the same f16 scale and "
+                       "codes)") != std::string::npos);
+        CHECK(log.find("plan     weights: 9 exact as the file holds them, 10 re-encoded exactly, "
+                       "0 cast (0 of them exact), 0 re-quantised by the recipe") !=
+              std::string::npos);
+        CHECK_EQ(error_lines(log), std::string());
+        RadFile f;
+        REQUIRE_EQ(f.open((d / "q.rad").c_str()), RAD_OK);
+        const RadFileEntry* e = f.find("blk.0.ffn_down.weight");
+        REQUIRE(e != nullptr);
+        const RadEncoding enc = f.encoding(*e);
+        const RadEncoding q2 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q2_0);
+        CHECK(rad_enc_equal(&enc, &q2));
+        /* Every value is the dequantiser's, bit for bit. */
+        {
+            GgufFile g;
+            REQUIRE_EQ(g.open((d / "q.gguf").c_str()), RAD_OK);
+            const GgufTensor* t = g.tensor("blk.0.ffn_down.weight");
+            REQUIRE(t != nullptr);
+            std::vector<float> want((size_t)(512 * 256));
+            lq::ggml::dequant_of(type)((const uint8_t*)g.tensor_data(*t), want.data(),
+                                       (int64_t)want.size());
+            const std::vector<float> got = decode(f, *e);
+            REQUIRE_EQ(got.size(), want.size());
+            CHECK_EQ(std::memcmp(got.data(), want.data(), want.size() * 4), 0);
+        }
+    }
+}
+
+/* A block type with a dequantiser and no planes at all (MXFP4 here) is cast to bf16 through the
+ * dequantiser: a plan line for each tensor with the reason and whether bf16 holds every value; the
+ * count; --no-auto-cast refuses the file instead. */
+TEST(a_gguf_block_type_with_no_planes_is_dequantised_to_bf16_and_the_plan_says_so) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_gguf_mxfp4");
+    REQUIRE(write_qwen3_gguf(d / "q.gguf", 38, 39, 32, 17));
+    const std::string tok = w.ckpt + "/tokenizer.json";
+    std::string log;
+    const int rc = convert(d / "q.gguf", { "-o", d / "q.rad", "--tokenizer", tok }, &log);
+    if (rc != 0) std::fprintf(stderr, "%s\n", log.c_str());
+    CHECK_EQ(rc, 0);
+    CHECK(log.find("plan     blk.0.attn_output.weight: GGUF mxfp4 has no kernel; dequantised and "
+                   "stored as bf16 (exact)") != std::string::npos);
+    CHECK(log.find("plan     weights: 9 exact as the file holds them, 0 re-encoded exactly, 10 "
+                   "cast (10 of them exact), 0 re-quantised by the recipe") != std::string::npos);
+    CHECK_EQ(error_lines(log), std::string());
+    CHECK(exists(d / "q.rad"));
+    RadFile f;
+    REQUIRE_EQ(f.open((d / "q.rad").c_str()), RAD_OK);
+    const RadFileEntry* e = f.find("blk.0.attn_output.weight");
+    REQUIRE(e != nullptr);
+    CHECK_EQ(f.encoding(*e).plane[0].dtype, (uint32_t)RAD_BF16);
+    CHECK(convert(d / "q.gguf", { "-o", d / "n.rad", "--tokenizer", tok, "--no-auto-cast" },
+                  &log) != 0);
+    CHECK(!exists(d / "n.rad"));
 }
 
 /* ================================================================== an int4 release */

@@ -1517,6 +1517,15 @@ inline bool linear_is_w4(const RadEncoding& e) {
            zp->block[1] == RAD_SCALE_GROUP;
 }
 
+/* A weight stored plain as f16 or f32 where this linear reads bf16 (an unquantised GGUF's, an F16
+ * file's) is refused as before, and the refusal is also recorded for rad-convert
+ * (rad_decl_dtype_wanted), which stores the weight bf16 under a cast rule it names in its plan.
+ * A container, which has no such rule left to add, is refused by the loader. */
+inline bool linear_plain_wide_float(const RadEncoding& e) {
+    return rad_enc_is(&e, "plain") && e.n_planes == 1 && !e.transform[0] &&
+           (e.plane[0].dtype == RAD_F16 || e.plane[0].dtype == RAD_F32);
+}
+
 inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* base,
                             std::initializer_list<const char*> src) {
     if (src.size() == 0) return RAD_E_INVAL;
@@ -1820,7 +1829,8 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
             fprintf(stderr, "radiance: '%s' is %s, but this linear runs as a plain bf16 GEMM "
                             "(a bf16 model, or a block that keeps its linears bf16); the "
                             "container must store it bf16\n", wn, en);
-            return RAD_E_DTYPE;
+            return linear_plain_wide_float(enc) ? rad_decl_dtype_wanted(b, sw, RAD_BF16)
+                                                : RAD_E_DTYPE;
         }
         /* A bf16 weight needs the input's bf16 plane, which a quantised model's producer may not
          * write (a gated quantiser writes only codes). */
@@ -2074,7 +2084,8 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
                             "fp4_e2m1*e8m0[1x32], u4*f16[1x128]-u4[1x128] (or a u8 zero) and the "
                             "ParoQuant forms. A recipe rule stores the weight in one of them "
                             "(docs/TOOLS.md, the import rule for a shipped int4 grid)\n", wn, en);
-            return RAD_E_DTYPE;
+            return linear_plain_wide_float(enc) ? rad_decl_dtype_wanted(b, wn, RAD_BF16)
+                                                : RAD_E_DTYPE;
         }
     }
 

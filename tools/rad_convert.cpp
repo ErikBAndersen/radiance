@@ -347,10 +347,11 @@ void usage() {
         "                       thread (and with --gpus a card each), a smaller one on one\n"
         "                       thread. Default 33554432 (32 MiB)\n"
         "      --plan-only      declare, plan every weight's encoding, print the plan, and stop\n"
-        "      --no-auto-cast   refuse a GGUF whose block type no kernel reads for some op,\n"
-        "                       instead of adding a `cast dtype=bf16` rule for those weights\n"
-        "                       (the default; each added rule is logged and recorded in the\n"
-        "                       container's recipe)\n"
+        "      --no-auto-cast   refuse a GGUF whose block type no kernel reads for some op (or\n"
+        "                       whose f16/f32 tensors a plugin reads as bf16), instead of adding\n"
+        "                       a `cast dtype=bf16` rule for those weights (the default; each\n"
+        "                       added rule is logged, each weight cast has a plan line, and the\n"
+        "                       rules are recorded in the container's recipe)\n"
         "                       before writing anything\n"
         "      --sources FILE   one JSON line a planned weight: its logical shape, the encoding\n"
         "                       planned, how it is stored, and the checkpoint tensors (and rows\n"
@@ -1183,8 +1184,14 @@ int main(int argc, char** argv) {
             const auto it = logical.find(source);
             if (it == logical.end()) return nullptr;
             const Logical& L = it->second;
-            return L.status == RAD_OK && L.src.ggml_blocks && !L.rule && !L.import_rule ? &L
-                                                                                       : nullptr;
+            /* GGUF blocks, or a plain float tensor of a GGUF (an F16 file's: the plugin declares
+             * bf16 and a conversion that rounds is a recipe's, so it is a cast rule's here). */
+            bool plain_float = ck.is_gguf() && L.src.trivial && !L.src.pieces.empty();
+            for (const SrcTensor* t : L.src.pieces)
+                plain_float = plain_float && (t->rad_dtype == RAD_F16 || t->rad_dtype == RAD_BF16 ||
+                                              t->rad_dtype == RAD_F32);
+            return L.status == RAD_OK && (L.src.ggml_blocks || plain_float) && !L.rule &&
+                           !L.import_rule ? &L : nullptr;
         };
         for (const Program::DtypeRefusal& r : p.dtype_refusals)
             if (const Logical* L = castable(r.source)) {
@@ -1232,6 +1239,7 @@ int main(int argc, char** argv) {
                     return false;
             return true;
         };
+        std::set<std::string> emitted;
         for (const auto& [sp, names] : by_spelling) {
             bool whole = refused.count(names[0]) ? spelling_is_safe(sp, names[0])
                                                  : all[sp] == names.size();
@@ -1244,7 +1252,69 @@ int main(int argc, char** argv) {
                 text += pat + " cast dtype=" + w.dtype + "\n";
                 RAD_INFO("auto-cast %s -> %s (%zu weight(s)): no kernel reads %s", pat.c_str(),
                          w.dtype.c_str(), whole ? names.size() : (size_t)1, w.what.c_str());
+                /* A weight named alone stands for its siblings of the spelling in the same
+                 * stored form (the other layers'): declare stops at the first refusal, so each
+                 * would take a pass of its own. */
+                if (!whole) {
+                    const auto lit = logical.find(names[i]);
+                    const SrcTensor* t0 = lit == logical.end() || lit->second.src.pieces.empty()
+                                              ? nullptr : lit->second.src.pieces[0];
+                    std::smatch m0;
+                    if (t0 && std::regex_search(names[i], m0, layer_num))
+                        for (const SrcTensor& t : ck.tensors()) {
+                            std::smatch mt;
+                            if (t.name == t0->name || t.ggml != t0->ggml ||
+                                t.rad_dtype != t0->rad_dtype || spelling(t.name) != spelling(t0->name) ||
+                                !std::regex_search(t.name, mt, layer_num))
+                                continue;
+                            /* the same name at that tensor's layer */
+                            const std::string layer = mt[0].str();
+                            const std::string n2 = names[i].substr(0, (size_t)m0.position(0)) +
+                                                   layer + names[i].substr((size_t)(m0.position(0) +
+                                                                                    m0.length(0)));
+                            if (n2 == names[i] || why_of.count(n2) || emitted.count(n2) ||
+                                recipe.match(n2))
+                                continue;
+                            emitted.insert(n2);
+                            text += n2 + " cast dtype=" + w.dtype + "\n";
+                            RAD_INFO("auto-cast %s -> %s: the same stored form as %s, which no "
+                                     "kernel reads", n2.c_str(), w.dtype.c_str(),
+                                     names[i].c_str());
+                        }
+                }
             }
+        }
+        return text;
+    };
+
+    /* GGUF blocks of a type that has a dequantiser but no planes (MXFP4, NVFP4, ...): no kernel
+     * reads them and the importer cannot write them as planes, so a plugin cannot even ask for
+     * them. Each such weight no rule of the caller's names gets a `cast dtype=bf16` rule by its
+     * name, with its reason kept for the plan (cast_why). Returns the rules' text. */
+    std::map<std::string, std::string> cast_why;
+    auto dequant_only_rules = [&](const Program& pr) -> std::string {
+        std::string text;
+        for (const auto& [name, L] : logical) {
+            if (L.status == RAD_OK || L.rule || L.import_rule) continue;
+            std::string type;
+            bool exact = false, computed = false;
+            if (!ckpt_dequant_only(L.src, &type, &exact, &computed)) continue;
+            /* The dtype the declaration reads it at (bf16 when none states one). */
+            uint32_t dt = RAD_BF16;
+            for (size_t h = 1; h < pr.weights.size(); ++h)
+                if (pr.weights[h].source == name) { dt = pr.weights[h].decl.dtype; break; }
+            if (dt != RAD_BF16 && dt != RAD_F16 && dt != RAD_F32) dt = RAD_BF16;
+            const std::string to = dt == RAD_F32 ? "f32" : dt == RAD_F16 ? "f16" : "bf16";
+            const std::string why =
+                computed ? "it is computed from GGUF " + type + " blocks (columns of one tensor), "
+                           "which no kernel reads; stored as " + to + " (" +
+                           (dt == RAD_F32 ? "exact" : "to nearest, which may round a value") + ")"
+                         : "GGUF " + type + " has no kernel; dequantised and stored as " + to +
+                           " (" + (exact || dt == RAD_F32 ? "exact"
+                                                          : "to nearest bf16, which may round a value") + ")";
+            text += name + " cast dtype=" + to + "\n";
+            cast_why[name] = why;
+            RAD_INFO("auto-cast %s -> %s: %s", name.c_str(), to.c_str(), why.c_str());
         }
         return text;
     };
@@ -1263,17 +1333,30 @@ int main(int argc, char** argv) {
         prog = Program{};
         dead = 0;
         bool refusal = false;
+        std::string deq_text;
         for (size_t k = 0; k < widths.size(); ++k) {
             Program trial;
             ctx.kv_dtype = widths[k];
-            if (rad_tools_declare(plugins, meta.m, ctx, &trial, {}, nullptr, provide,
-                                  /*instances=*/false) < 0) {
-                /* A plain-dtype declaration over GGUF blocks: cast them and declare again. */
-                if (!no_auto_cast && pass < 16 && !trial.dtype_refusals.empty()) {
-                    prog = std::move(trial);
-                    refusal = true;
-                    break;
-                }
+            /* A refusal a cast rule can resolve is declared again below: the output of this attempt
+             * is held and dropped then, shown when the attempt stands. Two kinds: a plugin's plain
+             * dtype declaration over GGUF blocks or floats (declare fails), and GGUF blocks of a
+             * type with a dequantiser and no planes, which no plugin can read as they are (declare
+             * may pass over them and the plan then refuse). */
+            const bool may_retry = !no_auto_cast && pass < 64;
+            const bool hold = may_retry && ck.is_gguf();
+            if (hold) rad::log_hold();
+            const int drc = rad_tools_declare(plugins, meta.m, ctx, &trial, {}, nullptr, provide,
+                                              /*instances=*/false);
+            if (may_retry) deq_text = dequant_only_rules(trial);
+            const bool retry = may_retry && ((drc < 0 && !trial.dtype_refusals.empty()) ||
+                                             !deq_text.empty());
+            if (hold) rad::log_release(!retry);
+            if (retry) {
+                prog = std::move(trial);
+                refusal = true;
+                break;
+            }
+            if (drc < 0) {
                 if (planning_errors())
                     RAD_ERR("the weights above could not be planned, and declare saw each of "
                             "them as the plain dtype it was declared at -- fix those first");
@@ -1289,13 +1372,20 @@ int main(int argc, char** argv) {
             if (k == 0 || d < dead) { prog = std::move(trial); dead = d; }
             if (dead == 0) break;
         }
-        if (!refusal && (!dead || no_auto_cast || pass >= 16)) break;
-        const std::string cast_text = auto_cast_rules(prog);
+        if (!refusal && (!dead || no_auto_cast || pass >= 64)) break;
+        const std::string cast_text = auto_cast_rules(prog) + deq_text;
         if (cast_text.empty()) {
             if (!refusal) break;
             planning_errors();
-            RAD_ERR("declare refused the weights above, and none is a GGUF block tensor a cast "
-                    "would serve");
+            /* A plugin's own dtype refusal prints nothing (rad_decl_dtype_wanted): name each. */
+            for (const Program::DtypeRefusal& r : prog.dtype_refusals) {
+                const auto it = logical.find(r.source);
+                RAD_ERR("  '%s' is declared %s%s", r.weight.c_str(), rad_dtype_name(r.dtype),
+                        it != logical.end() && it->second.status == RAD_OK
+                            ? (", and holds " + enc_name(it->second.enc)).c_str() : "");
+            }
+            RAD_ERR("declare refused the weights above, and none is a GGUF block tensor or float "
+                    "a cast would serve");
             return 1;
         }
         if (std::string why; recipe.add_text(cast_text, "auto-cast (built in)", &why) < 0) {
@@ -1403,10 +1493,65 @@ int main(int argc, char** argv) {
                  "checkpoint holds them%s", plan.size(), (long long)n_q, (long long)n_kept,
                  n_imp ? fmt(", %lld imported from its packed codes", (long long)n_imp).c_str()
                        : "");
+        /* What became of each GGUF tensor that is not written as stored: its block type has no
+         * kernel (re-encoded exactly, or cast through the dequantiser), or a cast rule stores
+         * it as a float. A summary counts them with the weights written as they are held. */
+        if (ck.is_gguf()) {
+            int64_t n_exact = 0, n_recoded = 0, n_cast = 0, n_cast_exact = 0, n_req = 0;
+            for (const Logical* L : plan) {
+                const bool cast = L->rule && L->rule->rule->quantizer == "cast";
+                const SrcTensor* p0 = L->src.pieces.empty() ? nullptr : L->src.pieces[0];
+                const GgufDtype* gd = p0 && p0->rad_dtype == RAD_DT_INVALID ? gguf_dtype(p0->ggml)
+                                                                            : nullptr;
+                const bool flt = p0 && (p0->rad_dtype == RAD_F16 || p0->rad_dtype == RAD_BF16 ||
+                                        p0->rad_dtype == RAD_F32);
+                const std::string tn = gd ? gd->name : "";
+                if (!L->rule && !L->import_rule && !L->src.recoded_as.empty()) {
+                    ++n_recoded;
+                    RAD_INFO("plan     %s: GGUF %s has no kernel; re-encoded as %s planes (exact: "
+                             "the same f16 scale and codes)", L->src.name.c_str(), tn.c_str(),
+                             L->src.recoded_as.c_str());
+                } else if (cast) {
+                    ++n_cast;
+                    std::string cw;
+                    bool exact = false;
+                    if (gd) {
+                        if (const auto it = cast_why.find(L->src.name); it != cast_why.end()) {
+                            cw = it->second;
+                            exact = cw.find("(exact)") != std::string::npos;
+                        } else {
+                            cw = "GGUF " + tn + " is read by no kernel here; dequantised and "
+                                 "stored as " + rad_dtype_name(L->enc.plane[0].dtype) +
+                                 " (to nearest, which may round a value)";
+                        }
+                        RAD_INFO("plan     %s: %s", L->src.name.c_str(), cw.c_str());
+                    }
+                    if (flt && L->rule) {
+                        /* A float tensor stored at the dtype its op declares, rounded to nearest. */
+                        const uint32_t to = L->enc.plane[0].dtype;
+                        exact = false;
+                        RAD_INFO("plan     %s: GGUF %s is declared %s here; cast and stored as %s "
+                                 "(each value rounded to nearest, so not bit for bit)",
+                                 L->src.name.c_str(), rad_dtype_name(p0->rad_dtype),
+                                 rad_dtype_name(to), rad_dtype_name(to));
+                    }
+                    if (exact) ++n_cast_exact;
+                } else if (L->rule) {
+                    ++n_req;
+                } else {
+                    ++n_exact;
+                }
+            }
+            RAD_INFO("plan     weights: %lld exact as the file holds them, %lld re-encoded "
+                     "exactly, %lld cast (%lld of them exact), %lld re-quantised by the recipe",
+                     (long long)n_exact, (long long)n_recoded, (long long)n_cast,
+                     (long long)n_cast_exact, (long long)n_req);
+        }
         for (const auto& c : compiled) {
             int64_t n = 0;
             for (const Logical* L : plan) if (L->rule == &c) ++n;
             if (n == 0) {
+                if (c.rule->origin == "auto-cast (built in)") continue;
                 RAD_WARN("%s: rule '%s %s' matches no weight", c.rule->origin.c_str(),
                          c.rule->pattern.c_str(), c.rule->quantizer.c_str());
                 continue;

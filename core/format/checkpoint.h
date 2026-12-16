@@ -495,6 +495,11 @@ struct CkptWeight {
     /* GGUF Q8_0, Q4_K or Q6_K blocks (also `imported`): ckpt_plane_rows splits each row's blocks
      * into the planes of `enc` (lq_ggml_planes.h), and ckpt_rows_f32 dequantises them. */
     bool        ggml_blocks = false;
+    /* GGUF blocks of a type no kernel reads, written as the planes of another type that holds
+     * every value exactly (TQ1_0 and TQ2_0 as Q2_0: the same f16 scale, the codes -1, 0, 1 as
+     * its 2-bit codes; also `ggml_blocks`). The name of the type written; empty for every other
+     * weight. */
+    std::string recoded_as;
     /* GGUF blocks stored in prism-ml's Walsh-Hadamard basis (also `ggml_blocks`): `enc` carries
      * the "hadN" transform and, in explicit sign mode, the TABLE "t.signs" these are the row of
      * (ckpt_plane_rows). Null for every other weight. ckpt_rows_f32 refuses such a weight. */
@@ -557,6 +562,15 @@ bool ckpt_reads_any(const CkptWeight& w, const std::unordered_set<std::string>& 
  * group-local columns `ia`/`ib` and angle `th`, stage-major; out[j * 128 + i] (f16) is output j for
  * unit vector e_i. This is the "givens" encoding's "t.dense" table. */
 void paro_compose_dense(int64_t S, const int32_t* ia, const int32_t* ib, const float* th, uint16_t* out);
+
+/* A weight read from GGUF blocks of one type that has a dequantiser but no planes (MXFP4, NVFP4,
+ * and any type added there before a kernel reads it): true, with the type's name and whether bf16
+ * holds each of its values exactly. A recipe `cast` rule stores such a weight; rad-convert adds
+ * one when no rule of the caller's names it. Also a weight computed at resolve from such blocks
+ * (columns of one GGUF tensor: the halves of an MTP block's eh_proj), for which `*computed` is set
+ * and the values are f32. */
+bool ckpt_dequant_only(const CkptWeight& w, std::string* type_name, bool* bf16_exact,
+                       bool* computed = nullptr);
 
 /* Logical rows [r0, r0 + nr) of `w` as f32 [nr, cols], whatever the pieces are stored as: a
  * plain float widened, FP8 times its block scale, a GGUF block type dequantised. */
