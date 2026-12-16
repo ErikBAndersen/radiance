@@ -46,6 +46,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <numeric>
@@ -70,6 +71,18 @@
 
 namespace rad {
 
+/* --prefill-stage-min resolved: the operator's N, or the smallest step whose rows route about 90%
+ * of a layer's experts on average. With k of E experts a row, one expert is missed by n rows with
+ * probability (1 - k/E)^n, so n = ln 0.1 / ln(1 - k/E): 117 rows at 10 of 512, 66 at 8 of 256.
+ * Below it the copy moves many experts no row reads, and a read in place reads only the routed
+ * ones. A dense model (or one whose meta states no routing) stages from no smaller step: INT64_MAX,
+ * which the caller clamps to the top level. */
+static int64_t prefill_stage_rows(const Config& cfg, const RadModelMeta& m) {
+    if (cfg.prefill_stage_min > 0) return cfg.prefill_stage_min;
+    if (m.n_expert <= 0 || m.n_expert_used <= 0 || m.n_expert_used >= m.n_expert) return INT64_MAX;
+    const double miss = 1.0 - (double)m.n_expert_used / (double)m.n_expert;
+    return (int64_t)std::ceil(std::log(0.1) / std::log(miss));
+}
 
 /* ================================================================== the miss report */
 /* What did not resolve, in three classes reported differently:
@@ -3679,10 +3692,14 @@ int Engine::start() {
                 r->arena_low_off = std::min(off, r->program.arena_stage_off);
             }
             char* const base = (char*)r->ctx.arena_base();
+            /* A lone prefill step under the top level is staged too from --prefill-stage-min on:
+             * Engine::arena_step runs it at the full plan, whose top is the ring. */
+            const int64_t arm = std::min(prefill_stage_rows(cfg_, r->program.meta), top_level + 1);
             RAD_TRY(r->stager.init(r->program, r->plan, &r->mover,
                                    base + r->program.arena_stage_off,
                                    r->arena_low_off >= 0 ? base + r->arena_low_off : nullptr,
-                                   r->program.arena_stage_bytes, top_level + 1));
+                                   r->program.arena_stage_bytes, arm));
+            r->stage_lend_rows = top_level + 1;
             /* Once, from the first rank with a ring (an uneven world's ranks size their own). */
             if (r->stager.enabled() && !stage_logged) {
                 stage_logged = true;
@@ -3691,6 +3708,17 @@ int Engine::start() {
                          "the card up to %d layers ahead of the layers that read them",
                          humanb(r->stager.ring_bytes()).c_str(), (long long)top_level,
                          r->stager.n_layers(), (int)PrefillStager::lead());
+                if (arm <= top_level)
+                    RAD_INFO("prefill staging: a lone prefill step of %lld to %lld tokens is "
+                             "staged as well, at the full plan (the slab gives back the arena's "
+                             "loan for it) -- --prefill-stage-min %s%s",
+                             (long long)arm, (long long)top_level,
+                             cfg_.prefill_stage_min < 0 ? "auto: " : "",
+                             cfg_.prefill_stage_min < 0
+                                 ? fmt("the step whose rows route ~90%% of a layer's %lld "
+                                       "experts at %lld a row", (long long)r->program.meta.n_expert,
+                                       (long long)r->program.meta.n_expert_used).c_str()
+                                 : std::to_string(cfg_.prefill_stage_min).c_str());
             }
         }
         /* The file stager, wherever a routed expert is on the file tier (static or dynamic plan;

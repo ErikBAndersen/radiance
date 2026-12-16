@@ -72,6 +72,10 @@ struct Engine::Rank {
     /* Where the prefill stager's ring is at the span's shared level, from the arena's base; -1
      * without that level. */
     int64_t                 arena_low_off = -1;
+    /* The smallest step no arena level lends the stager's ring for (the top level's rows plus
+     * one), 0 without a stager. Steps from the stager's own min_rows() up to it are staged only at
+     * the full plan (Engine::arena_step, --prefill-stage-min). */
+    int64_t                 stage_lend_rows = 0;
     /* Expert flex (docs/MULTIMODEL.md §6.7): address space for the slab slots the fleet may lend,
      * one slot for every expert in the pinned pool, backed from the top as the loan grows. */
     VMem                    xflex;
