@@ -44,6 +44,8 @@ rad-convert <input> -o <model.rad> [options]
 
 A GGUF split (`<name>-00001-of-0000N.gguf` .. `<name>-0000N-of-0000N.gguf`, as `gguf-split` writes it) is given by its first part: the other parts are read from beside it and the split converts as one checkpoint. A missing part, a part whose `split.*` keys disagree with the first's, a tensor in two parts, or naming a part other than the first stops the conversion.
 
+The checkpoint's own sampling travels with it: a Hugging Face directory's `generation_config.json`, or a GGUF's `general.sampling.*` (temp, top_k, top_p and min_p; any other key is named as not applied), becomes the container's `generation.*` metadata, the default for a request that sends no sampler fields. The server's `--generation-config`, a `<model>.generation.json` beside the container, and `--temp` / `--top-k` / `--top-p` / `--min-p` override it.
+
 **Common flags:**
 - `--recipe FILE` — Quantisation recipe file (see syntax below).
 - `--quant 'PATTERN=QUANTISER:k=v,...'` — Inline rule prepended ahead of `--recipe` (repeatable).
