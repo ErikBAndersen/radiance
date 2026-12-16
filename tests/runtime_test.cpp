@@ -26,6 +26,9 @@
 #include "runtime/residency.h"
 #include "runtime/rowprefetch.h"
 #include "runtime/wtab.h"
+#include "format/ngram_table.h"
+#include "gguf_writer.h"
+#include "rad_plugin.h"   /* rad_f32_to_bf16, rad_f32_to_f16, rad_f16_to_f32 */
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -3609,6 +3612,157 @@ TEST(the_loader_reads_which_kernels_fetch_their_own_rows) {
     }
     CHECK(q > 0);
     CHECK(plain > 0);
+}
+
+/* --ngram-table, as libavx gathers it in serving (format/ngram_table.h). A bf16 table read in
+ * place from the GGUF's mapping goes through embed_lookup_q's row cache, whose misses are direct
+ * reads of the file it finds through /proc/self/maps; the tensor starts at the GGUF's 32-byte
+ * alignment, not a page's, so each row's aligned span starts before the table does. A Q8_0 table
+ * held as its planes goes through embed_lookup_planes. Every row gathered is the file's, a padding
+ * id a zero row. The bf16 file stays mapped for the rest of the process: the gather knows a table
+ * by its address range for the process's life (avx_ngram.cpp, table_file). */
+TEST(an_ngram_table_file_is_what_the_host_gathers_read) {
+    rad::Registry reg;
+    const std::string lib = radiance_home() + "/kernels/libavx.so";
+    if (radiance_home().empty() || reg.load_plugin(lib, 0) < 0) ARTIFACT_MISSING(lib);
+    const RadKernelInfo* q = nullptr;
+    const RadKernelInfo* planes = nullptr;
+    for (const rad::KernelRow& r : reg.rows()) {
+        if (r.plugin.find("avx") == std::string::npos || !r.info || !r.info->launch) continue;
+        if (std::string(r.info->op) == "embed_lookup_q") q = r.info;
+        if (std::string(r.info->op) == "embed_lookup_planes") planes = r.info;
+    }
+    REQUIRE(q != nullptr && planes != nullptr);
+
+    const int64_t V = 4096, E = 128, M = 64;
+    const std::string dir = radtest::make_tmp_dir("ngt");
+    const std::string rad = dir + "/c.rad";
+    {
+        rad::RadWriter wr;
+        REQUIRE_EQ(wr.begin(rad.c_str()), 0);
+        wr.set_arch("qwen4exp");
+        rad::RadWriter::Weight w;
+        w.name = "blk.1.ple_ngram.weight";
+        w.enc = rad_enc_plain(RAD_BF16);
+        w.rank = 2;
+        w.shape[0] = V;
+        w.shape[1] = E;
+        std::vector<uint8_t> zeros((size_t)(V * E * 2), 0);
+        const void* pl[1] = { zeros.data() };
+        REQUIRE(wr.add_weight(w, pl) >= 0);
+        REQUIRE_EQ(wr.finish(), 0);
+    }
+    rad::RadFile c;
+    REQUIRE_EQ(c.open(rad.c_str()), RAD_OK);
+    uint64_t x = 0x9E3779B97F4A7C15ull;
+    auto rnd = [&x]() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x; };
+    std::vector<int32_t> ids((size_t)M);
+    for (int64_t m = 0; m < M; ++m) ids[(size_t)m] = m % 13 == 5 ? -1 : (int32_t)(rnd() % (uint64_t)V);
+    ids[7] = ids[3];                       /* a row twice in one call */
+    ids[(size_t)M - 1] = (int32_t)V - 1;   /* the table's last row */
+    auto tensor = [](const void* p, uint32_t dt, std::initializer_list<int64_t> shape) {
+        RadTensor t{};
+        t.data = const_cast<void*>(p);
+        t.dtype = dt;
+        t.rank = (uint32_t)shape.size();
+        int i = 0;
+        for (int64_t d : shape) t.shape[i++] = d;
+        int64_t st = 1;
+        for (int k = (int)t.rank - 1; k >= 0; --k) { t.stride[k] = st; st *= t.shape[k]; }
+        return t;
+    };
+
+    /* bf16, in place. */
+    {
+        ggufw::GTensor t{ "per_layer_token_embd.weight", 30, { (uint64_t)E, (uint64_t)V }, {} };
+        t.bytes.resize((size_t)(V * E * 2));
+        for (size_t i = 0; i < t.bytes.size(); i += 2) {
+            const uint16_t v = rad_f32_to_bf16((float)(int64_t)(rnd() % 2001 - 1000) / 64.0f);
+            std::memcpy(t.bytes.data() + i, &v, 2);
+        }
+        REQUIRE(ggufw::write_gguf(dir + "/bf16.gguf", {}, { t }));
+        static rad::NgramTable* kept = nullptr;   /* mapped for the process's life, see above */
+        REQUIRE(kept == nullptr);
+        kept = new rad::NgramTable;
+        std::string why;
+        REQUIRE_EQ(kept->open(dir + "/bf16.gguf", c, &why), RAD_OK);
+        REQUIRE_EQ(kept->hold(false, &why), RAD_OK);
+        const uint8_t* tab = kept->plane_data(0);
+        REQUIRE(tab != nullptr);
+        CHECK(((uintptr_t)tab & 4095) != 0);
+        std::vector<uint16_t> out((size_t)(M * E), 0xdead);
+        const RadTensor ts[5] = { tensor(ids.data(), RAD_I32, { M }), tensor(tab, RAD_BF16, { V, E }),
+                                  tensor(nullptr, RAD_BF16, { 1 }), tensor(out.data(), RAD_BF16, { M, E }),
+                                  tensor(nullptr, RAD_I32, { M }) };
+        RadParam ps[4] = {};
+        ps[0].key = "M";       ps[0].kind = RAD_P_INT; ps[0].ival = M;
+        ps[1].key = "n_embd";  ps[1].kind = RAD_P_INT; ps[1].ival = E;
+        ps[2].key = "n_vocab"; ps[2].kind = RAD_P_INT; ps[2].ival = V;
+        ps[3].key = "dtype";   ps[3].kind = RAD_P_STR; ps[3].sval = "bf16";
+        RadArgs a{};
+        a.t = ts; a.n_t = 5; a.p = ps; a.n_p = 4; a.rank = 0; a.world_size = 1;
+        const int rc = q->launch(&a, nullptr);
+        if (rc == RAD_E_UNSUPPORTED) SKIP("libavx refused to read %s directly (io_uring or direct I/O; "
+                                          "its reason is above)", (dir + "/bf16.gguf").c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        int bad = 0;
+        for (int64_t m = 0; m < M; ++m) {
+            const int32_t id = ids[(size_t)m];
+            for (int64_t i = 0; i < E; ++i) {
+                uint16_t want = 0;
+                if (id >= 0) std::memcpy(&want, t.bytes.data() + (id * E + i) * 2, 2);
+                if (out[(size_t)(m * E + i)] != want) { ++bad; break; }
+            }
+        }
+        CHECK_EQ(bad, 0);
+    }
+
+    /* Q8_0, as its planes. */
+    {
+        ggufw::GTensor t{ "per_layer_token_embd.weight", 8, { (uint64_t)E, (uint64_t)V }, {} };
+        for (int64_t b = 0; b < V * E / 32; ++b) {
+            const uint16_t d = rad_f32_to_f16((float)(1 + rnd() % 64) / 256.0f);
+            t.bytes.push_back((uint8_t)d);
+            t.bytes.push_back((uint8_t)(d >> 8));
+            for (int j = 0; j < 32; ++j) t.bytes.push_back((uint8_t)rnd());
+        }
+        REQUIRE(ggufw::write_gguf(dir + "/q8_0.gguf", {}, { t }));
+        rad::NgramTable n;
+        std::string why;
+        REQUIRE_EQ(n.open(dir + "/q8_0.gguf", c, &why), RAD_OK);
+        REQUIRE_EQ(n.hold(false, &why), RAD_OK);
+        REQUIRE(n.locked());
+        std::vector<float> out((size_t)(M * E), -7.0f);
+        const RadTensor ts[5] = { tensor(ids.data(), RAD_I32, { M }),
+                                  tensor(n.plane_data(0), RAD_I8, { V, E }),
+                                  tensor(n.plane_data(1), RAD_F16, { V, E / 32 }),
+                                  tensor(nullptr, RAD_I8, { 1, 16 }),
+                                  tensor(out.data(), RAD_F32, { M, E }) };
+        RadParam ps[5] = {};
+        ps[0].key = "M";       ps[0].kind = RAD_P_INT; ps[0].ival = M;
+        ps[1].key = "n_embd";  ps[1].kind = RAD_P_INT; ps[1].ival = E;
+        ps[2].key = "n_vocab"; ps[2].kind = RAD_P_INT; ps[2].ival = V;
+        ps[3].key = "group";   ps[3].kind = RAD_P_INT; ps[3].ival = 32;
+        ps[4].key = "dtype";   ps[4].kind = RAD_P_STR; ps[4].sval = "f32";
+        RadArgs a{};
+        a.t = ts; a.n_t = 5; a.p = ps; a.n_p = 5; a.rank = 0; a.world_size = 1;
+        REQUIRE_EQ(planes->launch(&a, nullptr), RAD_OK);
+        int bad = 0;
+        for (int64_t m = 0; m < M; ++m) {
+            const int32_t id = ids[(size_t)m];
+            for (int64_t i = 0; i < E; ++i) {
+                float want = 0.0f;
+                if (id >= 0) {
+                    const uint8_t* blk = t.bytes.data() + (id * (E / 32) + i / 32) * 34;
+                    uint16_t d;
+                    std::memcpy(&d, blk, 2);
+                    want = (float)(int8_t)blk[2 + i % 32] * rad_f16_to_f32(d);
+                }
+                if (!(out[(size_t)(m * E + i)] == want)) { ++bad; break; }
+            }
+        }
+        CHECK_EQ(bad, 0);
+    }
 }
 
 TEST(raw_operand_applies_element_offset_and_rejects_unaligned_subbyte_offset) {

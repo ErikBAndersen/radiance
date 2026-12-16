@@ -1762,6 +1762,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "a second container whose entries replace the model container's\n"
                 "of the same name and logical shape, in another encoding\n"
                 "(rad-sidecar writes one). Empty (default): none", &Config::weight_sidecar, "none"),
+        opt_str("--ngram-table", "FILE",
+                "a GGUF whose one tensor is the model's n-gram embedding\n"
+                "table (bf16, q8_0, iq4_nl or q4_0), served from that file\n"
+                "in its own encoding in place of the container's table of\n"
+                "its shape, gathered on the host. Empty (default): the\n"
+                "container's", &Config::ngram_table, "none"),
         opt_str("--expert-profile", "FILE",
                 "rank the expert plane by this radiance-expert-stats JSON's `decode`\n"
                 "                                    counts instead of the container's activation profile, which is\n"
@@ -2186,6 +2192,18 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
             return RAD_E_INVAL;
         }
         c->draft_coupling = true;
+    }
+    /* --ngram-table serves the table from its own file. ram=DIR and disk=DIR name their files by
+     * the container's table (its path and the table's place in it, table_share_id), which that
+     * file replaces, so a shared copy or a table file would hold the container's rows. */
+    if (!c->ngram_table.empty() && (!c->ngram_share_dir.empty() || !c->ngram_disk_dir.empty())) {
+        const bool ram = !c->ngram_share_dir.empty();
+        RAD_ERR("--ngram-table %s: --ngram-placement %s=%s keeps a file of the container's n-gram "
+                "table, which --ngram-table replaces with its own; use %s, auto or %s",
+                c->ngram_table.c_str(), ram ? "ram" : "disk",
+                (ram ? c->ngram_share_dir : c->ngram_disk_dir).c_str(), ram ? "ram" : "disk",
+                ram ? "disk" : "ram");
+        return RAD_E_INVAL;
     }
     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
      * rank's share of it, whichever of the two options came first. */

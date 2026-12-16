@@ -356,22 +356,30 @@ int Planner::pin_mapped(const Program& prog, Plan* p) {
         const bool ngram = mu.layer < 0 && !mu.weights.empty() &&
                            is_ngram_table(prog, mu.weights.front());
         if (!host_only && !(ngram && ng != TablePlacement::Vram)) continue;
+        /* --ngram-table: the table comes from that file and the host gathers it, even where a
+         * device kernel could read it over the link (Engine::resolve_table_placement): from the
+         * file's mapping, or from locked memory the load fills from the file. */
+        const bool ext = ngram && !in_.config->ngram_table.empty();
 
         mu.tier = Tier::Mapped;
         mu.movable = false;
         if (host_only) {
             mu.site = Site::Host;
-            mu.reason = "no device kernel for its op; read from the container's mapping";
-        } else if (ng == TablePlacement::Ram) {
+            mu.reason = ext ? "--ngram-table: the host gather reads it from that file"
+                            : "no device kernel for its op; read from the container's mapping";
+        } else if (ng == TablePlacement::Ram && !ext) {
             mu.site = Site::DeviceZeroCopy;
             mu.reason = "--ngram-placement ram: a pinned copy in RAM the card reads in place, made "
                         "at load";
         } else {
             mu.site = Site::Host;
-            mu.reason = "--ngram-placement disk: the host gather reads it from the container";
+            mu.reason = ext ? "--ngram-table: the host gather reads it from that file"
+                            : "--ngram-placement disk: the host gather reads it from the container";
             if (!host_kernel(mu)) {
-                note_unfit(p, mu, "--ngram-placement disk needs a host kernel for its gather, "
-                                  "and none was loaded");
+                note_unfit(p, mu, ext ? "--ngram-table needs a host kernel for its gather, and "
+                                        "none was loaded"
+                                      : "--ngram-placement disk needs a host kernel for its "
+                                        "gather, and none was loaded");
                 rc = RAD_E_UNSUPPORTED;
             }
         }
@@ -379,8 +387,10 @@ int Planner::pin_mapped(const Program& prog, Plan* p) {
          * memory (host gather) or pinned memory (device gather). Pools still see the mapped tier;
          * the report shows the copy's cost. */
         if (ngram && ng == TablePlacement::Ram) {
-            if (host_only) mu.reason = "--ngram-placement ram: a locked copy in RAM, made at load";
-            else           p->ngram_copy_card = true;
+            if (ext)            mu.reason = "--ngram-table: held in locked RAM the host gather "
+                                            "reads, filled at load from that file";
+            else if (host_only) mu.reason = "--ngram-placement ram: a locked copy in RAM, made at load";
+            else                p->ngram_copy_card = true;
             p->ngram_copy_bytes += mu.bytes;
         }
         /* Only a weight stored in the container exactly as its kernel reads it can be read from,
@@ -1132,6 +1142,26 @@ bool read_only_by(const Program& prog, rad_weight w, const char* op) {
                 read = true;
             }
     return read;
+}
+
+int ngram_table_source_check(const Program& prog, const std::string& source, std::string* why) {
+    int64_t over = 0;
+    for (size_t i = 1; i < prog.weights.size(); ++i) {
+        const WeightInfo& w = prog.weights[i];
+        if (w.alias_of > 0 || w.source != source) continue;
+        ++over;
+        if (w.decl.group.layer < 0 && is_ngram_table(prog, (rad_weight)i)) continue;
+        if (why)
+            *why = fmt("'%s' is declared over it and is not a model-level weight read only by an "
+                       "n-gram gather (embed_lookup_q or embed_lookup_planes); the file replaces "
+                       "an n-gram table and nothing else", w.name.c_str());
+        return RAD_E_INVAL;
+    }
+    if (!over) {
+        if (why) *why = "this model declares no weight over it";
+        return RAD_E_NOTFOUND;
+    }
+    return RAD_OK;
 }
 
 /* --embedding-placement ram: the token embedding goes to the pinned host pool before any strategy

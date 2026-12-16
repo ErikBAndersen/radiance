@@ -11,6 +11,7 @@
 #include "build/rad_build.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
+#include "format/ngram_table.h"
 #include "format/recipe.h"
 #include "text/gguf.h"
 #include "../libquant/lq_ggml_planes.h"
@@ -7645,6 +7646,88 @@ std::string write_mistral_native(const std::vector<T>& a, const std::vector<T>& 
 
 }  /* namespace */
 
+/* ================================================================== --ngram-table
+ *
+ * A GGUF holding one table stands in for the container entry of its shape (format/ngram_table.h):
+ * declare reads the file's encoding, the load the planes it holds. BF16 is served as stored, in
+ * place or copied; the block types the planes gather reads bit for bit (Q8_0, Q4_0, IQ4_NL) as
+ * their planes in locked memory, each value the type's own dequantisation; anything else, and a
+ * file that does not say which entry it replaces, is refused at open. */
+namespace {
+
+struct NgEntry { const char* name; int64_t rows, cols; };
+
+/* A container of zero bf16 entries: what a table file binds to is an entry's name and shape,
+ * whatever its encoding. */
+std::string ngram_container(const std::string& dir, const std::vector<NgEntry>& entries) {
+    const std::string path = dir + "/c.rad";
+    RadWriter wr;
+    if (wr.begin(path.c_str()) != 0) return "";
+    wr.set_arch("qwen4exp");
+    for (const NgEntry& e : entries) {
+        RadWriter::Weight w;
+        w.name = e.name;
+        w.enc = rad_enc_plain(RAD_BF16);
+        w.rank = 2;
+        w.shape[0] = e.rows;
+        w.shape[1] = e.cols;
+        std::vector<uint8_t> zeros((size_t)(e.rows * e.cols * 2), 0);
+        const void* pl[1] = { zeros.data() };
+        if (wr.add_weight(w, pl) < 0) {
+            wr.abort();
+            return "";
+        }
+    }
+    return wr.finish() == 0 ? path : "";
+}
+
+/* A [rows, cols] bf16 tensor of distinct values. */
+GTensor bf16_tensor(const char* name, int64_t rows, int64_t cols) {
+    GTensor t{ name, 30, { (uint64_t)cols, (uint64_t)rows }, {} };
+    for (int64_t i = 0; i < rows * cols; ++i) {
+        const uint16_t v = rad_f32_to_bf16(0.5f + 0.25f * (float)(i % 97) - (float)(i % 5));
+        t.bytes.push_back((uint8_t)v);
+        t.bytes.push_back((uint8_t)(v >> 8));
+    }
+    return t;
+}
+
+/* Eight IQ4_NL blocks (a [4, 64] tensor): d, then sixteen bytes of nibble pairs. */
+GTensor iq4_nl_blocks(const char* name) {
+    GTensor t{ name, 20, { 64, 4 }, {} };
+    for (int b = 0; b < 8; ++b) {
+        const uint16_t d = h16(0.25f * (float)(b + 1));
+        t.bytes.push_back((uint8_t)d);
+        t.bytes.push_back((uint8_t)(d >> 8));
+        for (int j = 0; j < 16; ++j) t.bytes.push_back((uint8_t)((j * 7 + b * 5 + 3) & 0xFF));
+    }
+    return t;
+}
+
+/* Element (r, i) of a held planes table, read as embed_lookup_planes reads it: the code (i8, or a
+ * nibble, signed for i4), through the codebook when there is one, times its group's f16 scale. */
+float planes_value(const NgramTable& t, int64_t r, int64_t i) {
+    const RadEncoding& e = t.encoding();
+    const int ic = rad_enc_find(&e, "codes"), is = rad_enc_find(&e, "scale"),
+              ib = rad_enc_find(&e, "table");
+    const int64_t cols = t.shape()[1], G = e.plane[is].block[1];
+    const uint32_t cdt = e.plane[ic].dtype;
+    const uint8_t* row = t.plane_data(ic) + r * rad_enc_row_bytes(cdt, cols);
+    int code;
+    if (cdt == RAD_I8) {
+        code = (int8_t)row[i];
+    } else {
+        const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
+        code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
+    }
+    const float v = ib >= 0 ? (float)(int8_t)t.plane_data(ib)[code] : (float)code;
+    uint16_t s;
+    std::memcpy(&s, t.plane_data(is) + (r * (cols / G) + i / G) * 2, 2);
+    return v * rad_f16_to_f32(s);
+}
+
+}  /* namespace */
+
 /* params.json is the meta: the typed fields from Mistral's names (n_ff is the dense FFN's
  * hidden_dim, as vLLM maps it to intermediate_size; the expert width stays a free key), every key
  * flattened, the arch recognised as mistrallarge5, no quant descriptor
@@ -8072,6 +8155,145 @@ TEST(kandinsky_imagesr_flash_finishes_and_validates_bridge) {
         Checkpoint ck;
         CHECK_EQ(ck.open(mk_flash(/*with_bridge=*/false)), RAD_E_FORMAT);
     }
+}
+
+TEST(an_ngram_table_file_stands_in_for_the_container_entry_of_its_shape) {
+    const std::string dir = fresh_dir();
+    const std::string rad = ngram_container(dir, { { "token_embd.weight", 10, 64 },
+                                                   { "blk.1.ple_ngram.weight", 4, 64 } });
+    REQUIRE(!rad.empty());
+    RadFile c;
+    REQUIRE_EQ(c.open(rad.c_str()), RAD_OK);
+    const GTensor t = bf16_tensor("per_layer_token_embd.weight", 4, 64);
+    REQUIRE(write_gguf(dir + "/bf16.gguf", {}, { t }));
+    std::string why;
+
+    /* In place: the planes are the file's bytes where the mapping holds them. */
+    NgramTable a;
+    REQUIRE_EQ(a.open(dir + "/bf16.gguf", c, &why), RAD_OK);
+    CHECK_EQ(a.entry(), std::string("blk.1.ple_ngram.weight"));
+    CHECK_EQ(a.tensor(), std::string("per_layer_token_embd.weight"));
+    CHECK_EQ(std::string(a.type_name()), std::string("bf16"));
+    CHECK(!a.planes());
+    const RadEncoding plain = rad_enc_plain(RAD_BF16);
+    CHECK(rad_enc_equal(&a.encoding(), &plain));
+    CHECK_EQ(a.rank(), 2u);
+    CHECK_EQ(a.shape()[0], 4);
+    CHECK_EQ(a.shape()[1], 64);
+    CHECK_EQ(a.bytes(), 4 * 64 * 2);
+    CHECK(a.plane_data(0) == nullptr);      /* nothing addressable before hold */
+    REQUIRE_EQ(a.hold(false, &why), RAD_OK);
+    CHECK(!a.locked());
+    REQUIRE(a.plane_data(0) != nullptr);
+    CHECK_EQ(a.plane_bytes(0), 4 * 64 * 2);
+    CHECK(std::memcmp(a.plane_data(0), t.bytes.data(), t.bytes.size()) == 0);
+
+    /* --ngram-placement ram: a locked copy of the same bytes. */
+    NgramTable b;
+    REQUIRE_EQ(b.open(dir + "/bf16.gguf", c, &why), RAD_OK);
+    REQUIRE_EQ(b.hold(true, &why), RAD_OK);
+    CHECK(b.locked());
+    CHECK(b.plane_data(0) != a.plane_data(0));
+    CHECK(std::memcmp(b.plane_data(0), t.bytes.data(), t.bytes.size()) == 0);
+    CHECK_EQ(b.hold(true, &why), RAD_OK);   /* once */
+}
+
+TEST(an_ngram_table_file_in_a_block_type_is_held_as_its_planes_in_locked_memory) {
+    const std::string dir = fresh_dir();
+    const std::string rad = ngram_container(dir, { { "blk.1.ple_ngram.weight", 4, 64 } });
+    REQUIRE(!rad.empty());
+    RadFile c;
+    REQUIRE_EQ(c.open(rad.c_str()), RAD_OK);
+    for (const uint32_t type : { 8u /* q8_0 */, 2u /* q4_0 */, 20u /* iq4_nl */ }) {
+        std::vector<float> unused;
+        const GTensor t = type == 20 ? iq4_nl_blocks("per_layer_token_embd.weight")
+                                     : legacy_blocks("per_layer_token_embd.weight", type, &unused);
+        const std::string path = dir + "/t" + std::to_string(type) + ".gguf";
+        REQUIRE(write_gguf(path, {}, { t }));
+        NgramTable n;
+        std::string why;
+        REQUIRE_EQ(n.open(path, c, &why), RAD_OK);
+        CHECK_EQ(n.entry(), std::string("blk.1.ple_ngram.weight"));
+        CHECK(n.planes());
+        const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(type);
+        REQUIRE(pk != nullptr);
+        const RadEncoding want = lq::ggml::encoding_of(pk->type);
+        CHECK(rad_enc_equal(&n.encoding(), &want));
+        /* Locked whatever the placement asks: the blocks have no form to read in place. */
+        REQUIRE_EQ(n.hold(false, &why), RAD_OK);
+        CHECK(n.locked());
+        if (type == 8) {
+            CHECK_EQ(n.plane_bytes(0), 4 * 64);     /* i8 codes */
+            CHECK_EQ(n.plane_bytes(1), 4 * 2 * 2);  /* an f16 scale a 32 */
+            int bad = 0;
+            for (int blk = 0; blk < 8; ++blk) {
+                bad += std::memcmp(n.plane_data(0) + 32 * blk, t.bytes.data() + 34 * blk + 2, 32) != 0;
+                bad += std::memcmp(n.plane_data(1) + 2 * blk, t.bytes.data() + 34 * blk, 2) != 0;
+            }
+            CHECK_EQ(bad, 0);
+        }
+        /* Every value is llama.cpp's dequantisation of the file's blocks. */
+        const lq::ggml::DequantFn dq = lq::ggml::dequant_of(type);
+        REQUIRE(dq != nullptr);
+        const int64_t rb = (int64_t)t.bytes.size() / 4;
+        int differ = 0;
+        std::vector<float> ref(64);
+        for (int64_t r = 0; r < 4; ++r) {
+            dq(t.bytes.data() + r * rb, ref.data(), 64);
+            for (int64_t i = 0; i < 64; ++i) differ += !(planes_value(n, r, i) == ref[(size_t)i]);
+        }
+        if (differ) std::fprintf(stderr, "    type %u: %d value(s) differ\n", type, differ);
+        CHECK_EQ(differ, 0);
+    }
+}
+
+TEST(an_ngram_table_file_is_refused_unless_it_is_one_served_table_of_one_entrys_shape) {
+    const std::string dir = fresh_dir();
+    const std::string rad = ngram_container(dir, { { "blk.1.ple_ngram.weight", 4, 64 },
+                                                   { "a.weight", 4, 32 }, { "b.weight", 4, 32 } });
+    REQUIRE(!rad.empty());
+    RadFile c;
+    REQUIRE_EQ(c.open(rad.c_str()), RAD_OK);
+    auto open = [&](const std::string& path, std::string* why) {
+        NgramTable n;
+        return n.open(path, c, why);
+    };
+    std::string why;
+
+    CHECK_EQ(open(dir + "/absent.gguf", &why), RAD_E_IO);
+    {
+        FILE* f = std::fopen((dir + "/text.gguf").c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::fputs("not a table\n", f);
+        std::fclose(f);
+    }
+    CHECK_EQ(open(dir + "/text.gguf", &why), RAD_E_FORMAT);
+    CHECK(has(why, "not a GGUF file"));
+
+    REQUIRE(write_gguf(dir + "/two.gguf", {},
+                       { bf16_tensor("t0", 4, 64), bf16_tensor("t1", 4, 64) }));
+    CHECK_EQ(open(dir + "/two.gguf", &why), RAD_E_FORMAT);
+    CHECK(has(why, "holds 2 tensors"));
+
+    GTensor f16{ "per_layer_token_embd.weight", 1, { 64, 4 }, std::vector<uint8_t>(4 * 64 * 2, 0) };
+    REQUIRE(write_gguf(dir + "/f16.gguf", {}, { f16 }));
+    CHECK_EQ(open(dir + "/f16.gguf", &why), RAD_E_DTYPE);
+    CHECK(has(why, "is f16"));
+    CHECK(has(why, "bf16, q8_0, iq4_nl or q4_0"));
+    std::vector<float> unused;
+    REQUIRE(write_gguf(dir + "/q5_1.gguf", {}, { legacy_blocks("per_layer_token_embd.weight", 7, &unused) }));
+    CHECK_EQ(open(dir + "/q5_1.gguf", &why), RAD_E_DTYPE);
+    CHECK(has(why, "is q5_1"));
+
+    REQUIRE(write_gguf(dir + "/none.gguf", {}, { bf16_tensor("per_layer_token_embd.weight", 3, 64) }));
+    CHECK_EQ(open(dir + "/none.gguf", &why), RAD_E_NOTFOUND);
+    CHECK(has(why, "3 x 64"));
+    CHECK(has(why, "no entry"));
+
+    REQUIRE(write_gguf(dir + "/two_of.gguf", {}, { bf16_tensor("per_layer_token_embd.weight", 4, 32) }));
+    CHECK_EQ(open(dir + "/two_of.gguf", &why), RAD_E_INVAL);
+    CHECK(has(why, "2 entries"));
+    CHECK(has(why, "'a.weight', 'b.weight'"));
 }
 
 /* ================================================================== llama.cpp's Qwen4 GGUF */
