@@ -1,6 +1,6 @@
 // r4d_ggml_wmma_device_test.cpp -- gemm_nt_ggml, logits_gemm_ggml and moe_gemm_ggml at decode
 // heights over IQ2_XXS and Q8_0 blocks on the actual card (r4d_ggml_wmma.hip, reached through the
-// rows' own entry), and over IQ3_XXS blocks, which the rows' decode kernels take.
+// rows' own entry), and over IQ3_XXS, Q5_K and Q6_K blocks, which the rows' decode kernels take.
 //
 // Builds random llama.cpp blocks (the stored form: blocks row after row), runs the rows at M = 1, 8,
 // 17 and 48 and holds the result to a double dequant reference by llama.cpp's formulas at the output
@@ -143,15 +143,16 @@ double h2d(uint16_t h) {
 }
 
 /* One weight in the stored form, and its values by llama.cpp's dequant. */
-enum Ty { kQ8, kIq2, kIq3 };
+enum Ty { kQ8, kIq2, kIq3, kQ5K, kQ6K };
 struct Weight {
     Ty ty;
     int N, K, bb;   /* bb: bytes a block */
     long long rb;   /* row bytes */
     std::vector<uint8_t> w;
-    Weight(Ty ty_, int N_, int K_, unsigned seed) : ty(ty_), N(N_), K(K_) {
+    /* sub: the K-quants' scales (d, dmin) are subnormal halves, which a flushing conversion would read as zero. */
+    Weight(Ty ty_, int N_, int K_, unsigned seed, bool sub = false) : ty(ty_), N(N_), K(K_) {
         const int qk = ty == kQ8 ? 32 : 256;
-        bb = ty == kQ8 ? 34 : ty == kIq2 ? 66 : 98;
+        bb = ty == kQ8 ? 34 : ty == kIq2 ? 66 : ty == kIq3 ? 98 : ty == kQ5K ? 176 : 210;
         rb = (long long)(K / qk) * bb;
         w.resize((size_t)rb * N);
         std::mt19937 g(seed);
@@ -160,11 +161,25 @@ struct Weight {
             for (int b = 0; b < K / qk; ++b) {   /* d: a positive normal f16, 2^-8 .. 2^-7 */
                 uint8_t* p = &w[(size_t)n * rb + (size_t)b * bb];
                 const uint16_t d = (uint16_t)(0x1c00u + g() % 0x0800u);
+                if (ty == kQ6K || ty == kQ5K) {   /* d at 208 (q6_K) or d, dmin at 0 and 2 (q5_K) */
+                    const uint16_t d2 = sub ? (uint16_t)(1 + g() % 0x3ffu) : d;
+                    const int o = ty == kQ6K ? 208 : 0;
+                    p[o] = (uint8_t)(d2 & 0xffu);
+                    p[o + 1] = (uint8_t)(d2 >> 8);
+                    if (ty == kQ5K) {
+                        const uint16_t m2 = sub ? (uint16_t)(1 + g() % 0x3ffu) : (uint16_t)(0x1c00u + g() % 0x0800u);
+                        p[2] = (uint8_t)(m2 & 0xffu);
+                        p[3] = (uint8_t)(m2 >> 8);
+                    }
+                    continue;
+                }
                 p[0] = (uint8_t)(d & 0xffu);
                 p[1] = (uint8_t)(d >> 8);
             }
     }
-    const char* name() const { return ty == kQ8 ? "q8_0" : ty == kIq2 ? "iq2_xxs" : "iq3_xxs"; }
+    const char* name() const {
+        return ty == kQ8 ? "q8_0" : ty == kIq2 ? "iq2_xxs" : ty == kIq3 ? "iq3_xxs" : ty == kQ5K ? "q5_K" : "q6_K";
+    }
     double val(int n, int k) const {
         const uint8_t* r = &w[(size_t)n * rb];
         if (ty == kQ8) {
@@ -173,6 +188,23 @@ struct Weight {
         }
         const uint8_t* b = r + (size_t)(k / 256) * bb;
         const int kk = k % 256, u = kk / 32, G = (kk % 32) / 8, t = kk % 8;
+        if (ty == kQ5K) {   /* d, dmin, scales[12], qh[32], qs[128]: llama.cpp's dequantize_row_q5_K */
+            const int j = kk / 64, hi = (kk % 64) / 32, l = kk % 32, is = 2 * j + hi;
+            const uint8_t* q = b + 4;
+            const int sc = is < 4 ? (q[is] & 63) : ((q[is + 4] & 0xF) | ((q[is - 4] >> 6) << 4));
+            const int mn = is < 4 ? (q[is + 4] & 63) : ((q[is + 4] >> 4) | ((q[is] >> 6) << 4));
+            const int qs = b[48 + 32 * j + l], qh = (b[16 + l] >> is) & 1;
+            const int v = (hi ? (qs >> 4) : (qs & 15)) + 16 * qh;
+            const double d = h2d((uint16_t)(b[0] | (b[1] << 8))), dm = h2d((uint16_t)(b[2] | (b[3] << 8)));
+            return d * sc * v - dm * mn;
+        }
+        if (ty == kQ6K) {   /* ql[128], qh[64], scales[16] (int8), d: llama.cpp's dequantize_row_q6_K */
+            const int h = kk / 128, r2 = kk % 128, qq = r2 / 32, l = r2 % 32;
+            const int ql = b[64 * h + l + 32 * (qq & 1)], qh = (b[128 + 32 * h + l] >> (2 * qq)) & 3;
+            const int v = ((qq >= 2 ? (ql >> 4) : (ql & 15)) | (qh << 4)) - 32;
+            const int sc = (int8_t)b[192 + 8 * h + l / 16 + 2 * qq];
+            return h2d((uint16_t)(b[208] | (b[209] << 8))) * sc * v;
+        }
         if (ty == kIq3) {   /* 64 grid bytes (two a group of 8 values), then a scale and signs word a 32 */
             uint32_t a;
             std::memcpy(&a, b + 66 + 4 * u, 4);
@@ -582,6 +614,32 @@ TEST(ggml_iq3_xxs_device_rows_match_the_dequant_and_a_routed_row_is_the_gemm_s) 
     moe(m256, g256, 64, 512, s, 1000, true, kIq3);
     moe_rank(m256, g256, 4608, 5120, s, kIq3);
     moe_rank(m256, g256, 5120, 2304, s, kIq3);
+}
+
+/* Q5_K and Q6_K (the K-quant decoders of r4d_ds41_ggml.hip, in word form, through the rows' gemv, tiled and
+ * WMMA paths): M = 1, 4 and 48 held to the double dequant by llama.cpp's formulas, normal scales and subnormal
+ * ones (a flushing half conversion would read those as zero). A line a launch prints the FNV-1a of the output
+ * bits: the same line from a build without the word-form decoders must be the same hash, bit for bit (the
+ * decoders change no float operation), which is the card queue's comparison. */
+TEST(ggml_k_quant_device_rows_match_the_dequant_and_print_their_bits) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    auto* g256 = lib.row_or_throw("gemm_nt_ggml_qk256_gemv");
+    RadStreamGuard s;
+    unsigned seed = 21;
+    for (Ty ty : { kQ5K, kQ6K })
+        for (bool sub : { false, true })
+            for (auto nk : { std::pair<int, int>{ 2048, 2048 }, { 5120, 1280 }, { 768, 4096 } }) {
+                const Weight W(ty, nk.first, nk.second, seed++, sub);
+                const auto x = acts(48, W.K, 0x3cu + (unsigned)W.N);
+                for (int M : { 1, 4, 48 }) {
+                    const auto g = gemm(g256, W, x, M, false, s);
+                    check(W, x, g, M, false);
+                    fprintf(stderr, "    kquant %s%s N=%d K=%d M=%d y=%016llx\n", W.name(), sub ? " sub" : "", W.N, W.K, M,
+                            fnv(g.data(), g.size()));
+                }
+            }
 }
 
 RAD_TEST_MAIN()
