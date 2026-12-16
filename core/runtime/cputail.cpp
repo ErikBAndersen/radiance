@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cctype>
 #include <cmath>
 #include <cpuid.h>
 #include <cstdlib>
@@ -27,6 +28,7 @@
 
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
 extern "C" int rad_ct_wall_clock_khz(int) { return 100000; }
+extern "C" int rad_ct_pci_bus_id(int, char*, int) { return -1; }
 extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int, int, void* const*, rad::CtPools,
                                   const int8_t*, const float*, int, int, int, int, int, int,
                                   rad::CtBox*, const uint32_t*, rad::CtCtl*, int, int, int, int,
@@ -386,6 +388,55 @@ int ct_worker_cpu_list(const std::vector<int>& cpus, int rank, int nthr, int id)
     return k < (int64_t)cpus.size() ? cpus[(size_t)k] : -1;
 }
 
+int ct_pci_numa_node(const std::string& bus) {
+    if (bus.empty()) return -1;
+    std::string b = bus;
+    for (char& ch : b) ch = (char)std::tolower((unsigned char)ch);
+    std::ifstream f("/sys/bus/pci/devices/" + b + "/numa_node");
+    int n = -1;
+    if (!(f >> n) || n < 0) return -1;
+    return n;
+}
+
+std::vector<int> ct_place_cpus(const CtTopo& t, int slot, int nthr, std::string* how) {
+    std::vector<int> out((size_t)std::max(nthr, 0), -1);
+    std::vector<int> pool;
+    char buf[160];
+    if (t.node >= 0) {
+        for (int c : t.allowed)
+            if (std::find(t.node_cpus.begin(), t.node_cpus.end(), c) != t.node_cpus.end()) pool.push_back(c);
+        if (pool.empty()) {
+            pool = t.allowed;
+            std::snprintf(buf, sizeof buf, "node %d has no allowed CPU, so remote", t.node);
+        } else {
+            std::snprintf(buf, sizeof buf, "node %d of the card", t.node);
+        }
+    } else {
+        pool = t.allowed;
+        std::snprintf(buf, sizeof buf, "card node unknown, all allowed CPUs");
+    }
+    if (how) *how = buf;
+    std::sort(pool.begin(), pool.end());
+    auto core_of = [&](int c) { auto it = t.core.find(c); return it == t.core.end() ? c : it->second; };
+    std::vector<int> first, rest;   /* one thread a core, then the siblings */
+    std::vector<int> seen;
+    for (int c : pool) {
+        const int k = core_of(c);
+        if (std::find(seen.begin(), seen.end(), k) == seen.end()) { seen.push_back(k); first.push_back(c); }
+        else rest.push_back(c);
+    }
+    if (slot < 0 || nthr <= 0) return out;
+    /* The first core stays with the engine's own threads, as the old scheme left CPU 8r. */
+    if ((int)first.size() > nthr) first.erase(first.begin());
+    std::vector<int> order = first;
+    order.insert(order.end(), rest.begin(), rest.end());
+    for (int i = 0; i < nthr; ++i) {
+        const int64_t k = (int64_t)slot * nthr + i;
+        if (k < (int64_t)order.size()) out[(size_t)i] = order[(size_t)k];
+    }
+    return out;
+}
+
 namespace {
 /* A hybrid Intel host lists its core types under /sys/devices/cpu_core (P) and cpu_atom (E). The
  * tail's workers go on one type (RADIANCE_CPU_TAIL_CORES=e, the default, or p), the engine's own
@@ -407,16 +458,8 @@ std::vector<int> ct_hybrid_cpus() {
 
 int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus) {
     if (rank < 0 || nthr <= 0 || id < 0 || id >= nthr) return -1;
-    int64_t cpu;
-    if (base >= 0) {
-        cpu = (int64_t)base + (int64_t)rank * nthr + id;
-    } else if (nthr <= 8) {
-        /* Rank r's workers on the top cores of CCD r (cpus 8r .. 8r+7), leaving the bottom ones. */
-        cpu = (int64_t)rank * 8 + (8 - nthr) + id;
-    } else {
-        /* Beyond 8 threads per rank, stride by `nthr` so ranks never go negative or overlap. */
-        cpu = (int64_t)rank * nthr + id;
-    }
+    if (base < 0) return -1;   /* the default placement is ct_place_cpus */
+    const int64_t cpu = (int64_t)base + (int64_t)rank * nthr + id;
     if (cpu < 0 || cpu >= CPU_SETSIZE) return -1;
     if (ncpus > 0 && cpu >= ncpus) return -1;
     return (int)cpu;
@@ -470,14 +513,21 @@ void ct_worker(CtState& x, int id) {
         const long ncpu_l = sysconf(_SC_NPROCESSORS_ONLN);
         const int ncpus = ncpu_l > 0 ? (int)std::min<long>(ncpu_l, INT_MAX) : 0;
         static const std::vector<int> hybrid = ct_hybrid_cpus();
-        const int cpu = base < 0 && !hybrid.empty()
-                            ? ct_worker_cpu_list(hybrid, x.rank, x.nthr, id)
-                            : ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
+        int cpu;
+        if (base >= 0)
+            cpu = ct_worker_cpu(x.rank, x.nthr, id, base, ncpus);
+        else if (!hybrid.empty())
+            cpu = ct_worker_cpu_list(hybrid, x.rank, x.nthr, id);
+        else
+            cpu = (size_t)id < x.cpus.size() ? x.cpus[(size_t)id] : -1;
         if (cpu >= 0) {
             cpu_set_t s;
             CPU_ZERO(&s);
             CPU_SET(cpu, &s);
-            pthread_setaffinity_np(pthread_self(), sizeof s, &s);
+            const int rc = pthread_setaffinity_np(pthread_self(), sizeof s, &s);
+            if (rc != 0)
+                RAD_WARN("rank %d: cpu tail: worker %d could not be pinned to CPU %d (%s); it runs "
+                         "wherever the process may", x.rank, id, cpu, std::strerror(rc));
         }
     }
     uint32_t last = 0;
@@ -730,6 +780,63 @@ void ct_worker(CtState& x, int id) {
     }
 }
 
+namespace {
+/* Ranks that already took a slice, by rank: the node they sit on and their slot among that node's. */
+std::mutex g_place_mu;
+std::map<int, std::pair<int, int>> g_place;
+
+/* The default placement for `x` (its card is `device`): fills x.cpus and logs it. Nothing to do
+ * when RADIANCE_CPU_TAIL_CPU0 or a hybrid host's core lists decide. */
+void ct_choose_cpus(CtState& x, int device) {
+    x.cpus.clear();
+    if (env_int("RADIANCE_CPU_TAIL_CPU0", -1) >= 0 || !ct_hybrid_cpus().empty()) return;
+    CtTopo t;
+    cpu_set_t as;
+    CPU_ZERO(&as);
+    if (sched_getaffinity(0, sizeof as, &as) == 0)
+        for (int c = 0; c < CPU_SETSIZE; ++c)
+            if (CPU_ISSET(c, &as)) t.allowed.push_back(c);
+    char bus[64] = {0};
+    if (rad_ct_pci_bus_id(device, bus, (int)sizeof bus) == 0) t.node = ct_pci_numa_node(bus);
+    if (t.node >= 0) {
+        std::ifstream f("/sys/devices/system/node/node" + std::to_string(t.node) + "/cpulist");
+        std::string s;
+        std::getline(f, s);
+        t.node_cpus = ct_parse_cpulist(s);
+    }
+    for (int c : t.allowed) {
+        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list");
+        std::string s;
+        std::getline(f, s);
+        const std::vector<int> sib = ct_parse_cpulist(s);
+        t.core[c] = sib.empty() ? c : *std::min_element(sib.begin(), sib.end());
+    }
+    int slot = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_place_mu);
+        g_place.erase(x.rank);
+        for (const auto& kv : g_place)
+            if (kv.second.first == t.node) slot = std::max(slot, kv.second.second + 1);
+        g_place[x.rank] = { t.node, slot };
+    }
+    std::string how;
+    x.cpus = ct_place_cpus(t, slot, x.nthr, &how);
+    std::string list;
+    int pinned = 0;
+    for (int c : x.cpus) {
+        if (c < 0) continue;
+        list += (list.empty() ? "" : ",") + std::to_string(c);
+        ++pinned;
+    }
+    if (pinned < x.nthr)
+        RAD_WARN("rank %d: cpu tail: only %d of %d workers have a CPU of their own (%zu allowed CPUs, "
+                 "%d slot(s) before this rank); the rest run wherever the process may",
+                 x.rank, pinned, x.nthr, t.allowed.size(), slot);
+    RAD_INFO("rank %d: cpu tail: workers on CPUs %s (%s)", x.rank, list.empty() ? "none" : list.c_str(),
+             how.c_str());
+}
+}  // namespace
+
 void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     if (ct_ || device_is_host()) return;
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
@@ -968,6 +1075,7 @@ int Ctx::ct_post(const RadCpuTail* d) {
         if (!x.started) {
             x.started = true;
             CtState* xs = &x;
+            ct_choose_cpus(*xs, device_);
             for (int i = 0; i < xs->nthr; ++i) xs->thr.emplace_back([xs, i] { ct_worker(*xs, i); });
             RAD_INFO("rank %d: cpu tail: %d workers started at layer %d", rank_, xs->nthr,
                      d->layer);
