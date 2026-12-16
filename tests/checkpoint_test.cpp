@@ -3849,6 +3849,8 @@ TEST(a_qwen3_gguf_llama_cpps_graph_would_not_run_as_stated_is_refused) {
     stderr_of([&] { rc = ck.open(dir + "/f.gguf"); });
     REQUIRE_EQ(rc, (int)RAD_OK);
     CHECK_EQ(std::string(ck.meta().get("gguf_fused_qkv")), std::string("1"));
+}
+
 namespace rad {
 struct GenSampling;
 /* core/engine_priv.h: the order the engine takes a request's default sampling in. */
