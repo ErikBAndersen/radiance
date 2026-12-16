@@ -550,6 +550,12 @@ rad_weight rad_decl_weight(RadBuilder* b, const char* name, const RadWeightDecl*
 int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int64_t* shape,
                         uint32_t* rank);
 
+/* A plugin that refuses the form a stored weight is held in, and would read it as plain `dtype`,
+ * says so here before it returns: rad-convert may then cast the weight to `dtype` (when it is
+ * imported as GGUF blocks and no recipe rule names it) and declare again. Returns RAD_E_DTYPE, so
+ * `return rad_decl_dtype_wanted(b, name, RAD_BF16);` is the refusal. */
+int rad_decl_dtype_wanted(RadBuilder* b, const char* source, uint32_t dtype);
+
 /* ================================================================== buffers */
 /* Activations are declared too, so the buffer plan can analyse them. Liveness is computed over the
  * declared op list, so scratch and intermediates come from one arena sized once instead of an

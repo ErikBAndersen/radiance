@@ -367,6 +367,12 @@ int Builder::lookup_source(const std::string& name, WeightSource* out) {
     return st;
 }
 
+int Builder::dtype_wanted(const char* source, uint32_t dtype) {
+    const std::string n = scoped(source);
+    prog_.dtype_refusals.push_back({ n, dtype, n });
+    return RAD_E_DTYPE;
+}
+
 int Builder::weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                              uint32_t* rank) {
     if (!source || !*source || !out) return RAD_E_INVAL;
@@ -3134,6 +3140,11 @@ int rad_weight_encoding(RadBuilder* b, const char* source, RadEncoding* out, int
                         uint32_t* rank) {
     if (!b) return RAD_E_INVAL;
     return B(b)->weight_encoding(source, out, shape, rank);
+}
+
+int rad_decl_dtype_wanted(RadBuilder* b, const char* source, uint32_t dtype) {
+    if (!b || !source || !*source) return RAD_E_INVAL;
+    return B(b)->dtype_wanted(source, dtype);
 }
 
 rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBufDecl* d) {

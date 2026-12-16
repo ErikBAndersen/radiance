@@ -237,6 +237,8 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
         fprintf(stderr, "radiance: the MTP head's fc_hidden is %s and fc_embedding %s; the entry "
                         "reads both as bf16 or both as E4M3 rows\n", rad_dtype_name(fdt),
                 rad_dtype_name(weight_codes_dtype(b, nfe, RAD_BF16)));
+        for (const char* m : { nfh, nfe })
+            if (weight_codes_dtype(b, m, RAD_BF16) != RAD_BF16) rad_decl_dtype_wanted(b, m, RAD_BF16);
         return RAD_E_DTYPE;
     }
     w_pre_h = decl_w(b, nph, RAD_F32, {HN}, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));

@@ -1237,9 +1237,9 @@ TEST(a_recipe_or_flag_that_cannot_be_honoured_is_refused_before_writing) {
 namespace {
 
 /* The tiny LLaMA as a GGUF with its first attn_norm in Q8_0 (every value 1), at `path`. */
-bool write_llama_q8_norm_gguf(const World& w, const std::string& path) {
+std::vector<ggufw::GKv> llama_gguf_kvs() {
     const tiny::Llama s;
-    const std::vector<ggufw::GKv> kvs = {
+    return {
         { "general.architecture", 8, 0, { "llama" } },
         { "llama.block_count", 4, (double)s.layers, {} },
         { "llama.embedding_length", 4, (double)s.hidden, {} },
@@ -1250,11 +1250,41 @@ bool write_llama_q8_norm_gguf(const World& w, const std::string& path) {
         { "llama.context_length", 4, (double)s.ctx, {} },
         { "llama.vocab_size", 4, (double)s.vocab, {} },
     };
+}
+
+/* The tiny LLaMA's tensors as GGUF ones, in the checkpoint's dtypes. */
+std::vector<ggufw::GTensor> llama_gguf_tensors(const World& w) {
     std::vector<ggufw::GTensor> ts;
     for (const auto& [name, t] : w.src) {
         ggufw::GTensor g{ name, t.dtype == "F32" ? 0u : 30u, {}, t.bytes };
         g.ne.assign(t.shape.rbegin(), t.shape.rend());
-        if (name == "model.layers.0.input_layernorm.weight") {
+        ts.push_back(std::move(g));
+    }
+    return ts;
+}
+
+/* The tiny LLaMA as a 2-file llama.cpp split, `stem`-00001-of-00002.gguf (the metadata and half
+ * the tensors) and `stem`-00002-of-00002.gguf (the rest), as gguf-split writes one. */
+bool write_llama_split_gguf(const World& w, const std::string& stem) {
+    std::vector<ggufw::GTensor> ts = llama_gguf_tensors(w);
+    auto split = [&](int no) {
+        return std::vector<ggufw::GKv>{ { "split.no", 4, (double)no, {} },
+                                        { "split.count", 4, 2, {} },
+                                        { "split.tensors.count", 4, (double)ts.size(), {} } };
+    };
+    std::vector<ggufw::GKv> kvs = llama_gguf_kvs();
+    for (const ggufw::GKv& kv : split(0)) kvs.push_back(kv);
+    const auto mid = ts.begin() + (std::ptrdiff_t)(ts.size() / 2);
+    return ggufw::write_gguf(stem + "-00001-of-00002.gguf", kvs, { ts.begin(), mid }) &&
+           ggufw::write_gguf(stem + "-00002-of-00002.gguf", split(1), { mid, ts.end() });
+}
+
+/* The tiny LLaMA as one GGUF whose first attn_norm is Q8_0 (all ones, d = 1). */
+bool write_llama_q8_norm_gguf(const World& w, const std::string& path) {
+    const std::vector<ggufw::GKv> kvs = llama_gguf_kvs();
+    std::vector<ggufw::GTensor> ts;
+    for (ggufw::GTensor& g : llama_gguf_tensors(w)) {
+        if (g.name == "model.layers.0.input_layernorm.weight") {
             g.type = 8;
             g.bytes.clear();
             for (uint64_t b = 0; b < g.ne[0] / 32; ++b) {
@@ -1307,6 +1337,27 @@ TEST(a_gguf_block_tensor_no_kernel_reads_is_cast_to_its_declared_dtype) {
                   &log) != 0);
     CHECK(log.find("--no-auto-cast") != std::string::npos);
     CHECK(!exists(d / "n.rad"));
+}
+
+/* Given the first file of a llama.cpp split, rad-convert reads the others beside it, as --add
+ * would; given another part, it names the first and writes nothing. */
+TEST(a_gguf_split_is_read_whole_from_its_first_file) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_gguf_split");
+    REQUIRE(write_llama_split_gguf(w, d / "llama"));
+    const std::string tok = w.ckpt + "/tokenizer.json";
+    std::string log;
+    const int rc = convert(d / "llama-00001-of-00002.gguf", { "-o", d / "s.rad", "--tokenizer", tok },
+                           &log);
+    if (rc != 0) std::fprintf(stderr, "%s\n", log.c_str());
+    CHECK_EQ(rc, 0);
+    CHECK(log.find("llama-00002-of-00002.gguf (part 2 of the 2-file split)") != std::string::npos);
+    CHECK(exists(d / "s.rad"));
+    CHECK(convert(d / "llama-00002-of-00002.gguf", { "-o", d / "t.rad", "--tokenizer", tok }, &log) !=
+          0);
+    CHECK(log.find("give its first file") != std::string::npos);
+    CHECK(!exists(d / "t.rad"));
 }
 
 /* ================================================================== an int4 release */

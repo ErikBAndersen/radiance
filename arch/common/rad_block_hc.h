@@ -281,6 +281,8 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
         fprintf(stderr, "radiance: %s: the mixing matrices are %s and %s; a connection reads both "
                         "as bf16 or both as E4M3 rows\n", name,
                 rad_dtype_name(mdt), rad_dtype_name(weight_codes_dtype(b, un, RAD_BF16)));
+        for (const char* m : { dn, un })
+            if (weight_codes_dtype(b, m, RAD_BF16) != RAD_BF16) rad_decl_dtype_wanted(b, m, RAD_BF16);
         return RAD_E_DTYPE;
     }
     /* Optional load-time BF16 -> E4M3 quantisation of the HC mixing matrices: halves the

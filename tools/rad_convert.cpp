@@ -78,6 +78,17 @@ namespace {
 
 bool file_exists(const std::string& p) { std::ifstream f(p); return (bool)f; }
 
+/* Two paths name one file (stat's device and inode). */
+bool same_path(const std::string& a, const std::string& b) {
+    struct stat sa{}, sb{};
+    return ::stat(a.c_str(), &sa) == 0 && ::stat(b.c_str(), &sb) == 0 && sa.st_dev == sb.st_dev &&
+           sa.st_ino == sb.st_ino;
+}
+
+/* The context bound declare runs at when --max-ctx is not given and the checkpoint's training
+ * context is longer. */
+constexpr int64_t k_convert_ctx = 262144;
+
 /* ---- resumable writes: a journal of finished large weights beside the output ---------------
  * Without it a kill throws away every finished expert, because begin() truncates. The journal
  * names each large weight after its planes are written, so the next run can keep those and
@@ -257,7 +268,8 @@ void usage() {
         "      --max-tok N      the max_tok declare is run at (default 8192, or a generator's\n"
         "                       largest pass)\n"
         "      --max-ctx N      the context bound declare is run at, as --max-model-len is on\n"
-        "                       the engine. Default: the checkpoint's training context\n"
+        "                       the engine. Default: the checkpoint's training context, at\n"
+        "                       most 262144 (the weights do not depend on it)\n"
         "      --draft-model DIR  a drafter that ships as its own repository (DFlash2), merged\n"
         "                       under `draft.`\n"
         "      --kv-cache-dtype T  bf16 | i8, the cache width declare is run at. Default: the\n"
@@ -711,12 +723,46 @@ int main(int argc, char** argv) {
     /* The metadata keys the plugin reads, for the report of a GGUF's unread keys below. */
     static std::set<std::string> meta_reads;
     meta_record_reads(&meta_reads);
+    /* A later file of a llama.cpp split holds no architecture: name the first one instead. */
+    static const std::regex split_re(R"(^(.*)-([0-9]{5})-of-([0-9]{5})\.gguf$)");
+    std::smatch split_m;
+    const bool split_name = std::regex_match(in, split_m, split_re);
+    const bool split_first = split_name && std::stoi(split_m[2].str()) == 1;
+    if (split_name && !split_first) {
+        RAD_ERR("%s is part %s of a %d-file GGUF split: give its first file, %s-00001-of-%s.gguf, "
+                "and the others are read with it", in.c_str(), split_m[2].str().c_str(),
+                std::stoi(split_m[3].str()), split_m[1].str().c_str(), split_m[3].str().c_str());
+        return 2;
+    }
     if (ck.open(in) < 0) return 1;
     if (laya_dir) ck.meta().arch = "laya";
     ck.set_mtp_trunk_copies(mtp_trunk_copies);
     for (const std::string& f : add_files) {
         if (ck.add_file(f) < 0) return 1;
         RAD_INFO("added    %s", f.c_str());
+    }
+    /* A llama.cpp split (gguf-split names its files NAME-0000k-of-0000N.gguf) is one checkpoint:
+     * given its first file, the others beside it are read with it, as --add would. A part that is
+     * not there is named here; what it held is reported missing where a weight needs it. */
+    if (ck.is_gguf() && split_first) {
+        {
+            const int n = std::stoi(split_m[3].str());
+            std::vector<std::string> missing;
+            for (int k = 2; k <= n; ++k) {
+                char part[40];
+                std::snprintf(part, sizeof part, "-%05d-of-%05d.gguf", k, n);
+                const std::string f = split_m[1].str() + part;
+                bool given = false;
+                for (const std::string& a : add_files) given = given || same_path(a, f);
+                if (given) continue;
+                if (!file_exists(f)) { missing.push_back(f); continue; }
+                if (ck.add_file(f) < 0) return 1;
+                RAD_INFO("added    %s (part %d of the %d-file split)", f.c_str(), k, n);
+            }
+            for (const std::string& f : missing)
+                RAD_WARN("%s is not beside the split's first file: the tensors it holds are "
+                         "missing", f.c_str());
+        }
     }
     MetaOwn& meta = ck.meta();
     /* Merge the drafter before declare: the architecture plugin declares a draft block only if
@@ -977,6 +1023,15 @@ int main(int argc, char** argv) {
      * Qwen3.8-Flash-Next's QSA, dense up to its indexer budget) may refuse some values. */
     ctx.max_seqs = 256;
     ctx.max_ctx = max_ctx > 0 ? max_ctx : meta.m.n_ctx_train;
+    /* The weights do not depend on the bound, and the engine declares again at its own
+     * --max-model-len; a training context of a million tokens can make an architecture refuse a
+     * scratch plane the container never holds. */
+    if (max_ctx == 0 && ctx.max_ctx > k_convert_ctx) {
+        RAD_INFO("declaring at context %lld (the checkpoint's is %lld; serving sets its own "
+                 "--max-model-len, --max-ctx sets this one)", (long long)k_convert_ctx,
+                 (long long)ctx.max_ctx);
+        ctx.max_ctx = k_convert_ctx;
+    }
     ctx.scope = "";
     RadArchProbe probe{};
     (void)rad_tools_probe(plugins, meta.m, &probe);
@@ -1156,9 +1211,15 @@ int main(int argc, char** argv) {
          * tensor of the refused one's block type. */
         auto spelling_is_safe = [&](const std::string& sp, const std::string& n) {
             const SrcTensor* t0 = ck.find(n);
-            if (!t0) return false;
+            std::string tsp = sp;
+            if (!t0) {   /* a weight made of rows or pieces of others: judged by its first piece */
+                const auto it = logical.find(n);
+                if (it == logical.end() || it->second.src.pieces.empty()) return false;
+                t0 = it->second.src.pieces[0];
+                tsp = spelling(t0->name);
+            }
             for (const SrcTensor& t : ck.tensors())
-                if (t.rad_dtype == RAD_DT_INVALID && t.ggml != t0->ggml && spelling(t.name) == sp)
+                if (t.rad_dtype == RAD_DT_INVALID && t.ggml != t0->ggml && spelling(t.name) == tsp)
                     return false;
             return true;
         };

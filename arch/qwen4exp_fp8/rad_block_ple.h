@@ -241,7 +241,7 @@ inline int PleLayer::declare(RadBuilder* b, Names& nm, const Geom& geom, const C
             fprintf(stderr, "radiance: ple: the n-gram table is %s; it is read as bf16, as E4M3 "
                             "codes under one scale, or as codes with one scale per group of a row "
                             "and an optional codebook\n", en);
-            return RAD_E_DTYPE;
+            return rad_decl_dtype_wanted(b, tn, RAD_BF16);
         }
         table_group = G;
         w_table = decl_view(b, tn, nullptr, "codes", cp->dtype, {c.rows, HD},
