@@ -91,7 +91,7 @@ struct CtState {
     int32_t  ti_tok[kCtMaxSlots], ti_row[kCtMaxSlots], ti_job[kCtMaxSlots];
     int      n_tail = 0;
 
-    /* Scratch: the pass's activation rows prepared for VNNI (signed codes + per-lane 128*sum(a)
+    /* Scratch: the pass's activation rows prepared for the kernels (signed codes + per-lane 128*sum(a)
      * bias so unsigned-biased weights (w ^ 0x80) never overflow int8_t(-128)), the gate_up output,
      * and the down input. */
     std::vector<int8_t>   a_q;         /* [kCtMaxRows][kCtMaxEmbd] */
@@ -120,9 +120,16 @@ void ct_stop_workers(CtState& x);
  * `base >= 0` reflects RADIANCE_CPU_TAIL_CPU0; `ncpus > 0` is the host's online CPU count. */
 int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus);
 
-/* The kernels the workers run: 2 AVX-512 F/BW/VNNI, 1 AVX2 + FMA + AVX-VNNI (256-bit), 0 neither
- * (the tail stays off). RADIANCE_CPU_TAIL_ISA=avx2 or avx512 asks for one (0 if the host lacks it). */
+/* The kernels the workers run: 2 AVX-512 F/BW/VNNI, 1 AVX2 + FMA + AVX-VNNI (256-bit), 3 AVX2 + FMA
+ * without VNNI (picked only when neither VNNI level exists), 0 none (the tail stays off).
+ * RADIANCE_CPU_TAIL_ISA=avx512, avx2 (the AVX-VNNI level) or avx2-plain asks for one (0 if the host
+ * lacks it). */
 int ct_isa();
+
+/* Test entry: out[r] = sum over the nb 128-blocks of dot(a[r], w) * asc[r][0] * bf16 ws[b] on kernel
+ * level `isa` (as ct_isa()), preparing the activation rows as the pass does. The host must have it. */
+void ct_dot_test(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* a,
+                 const float* const* asc, int nr, float* out);
 
 /* "0-3,8,10-11" -> {0,1,2,3,8,10,11}; stops at the first malformed entry. */
 std::vector<int> ct_parse_cpulist(const std::string& s);

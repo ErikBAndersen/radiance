@@ -19,7 +19,7 @@
  *     play and the kernel is recorded into the pass's tape like any other.
  *   the card runs the grouped GEMMs over the VRAM experts only (their runs are what is left);
  *   a worker pool per rank (cputail.cpp) sees the number, computes gate_up -> silu*up -> FWHT128 ->
- *     int8 -> down for the tail rows with AVX-512 VNNI, writes bf16 rows to a pinned plane and the
+ *     int8 -> down for the tail rows (AVX-512 VNNI, AVX-VNNI or AVX2), writes bf16 rows to a pinned plane and the
  *     number to the done word;
  *   ct_merge (after the down GEMM): waits for the done word, copies the plane's rows into `edn`.
  * The gather that follows reads `sorted` and `edn`, both permuted consistently.
