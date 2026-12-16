@@ -5257,7 +5257,8 @@ static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
         ggml_type != lq::ggml::GGML_TYPE_IQ4_XS &&
         ggml_type != lq::ggml::GGML_TYPE_Q5_K && ggml_type != lq::ggml::GGML_TYPE_Q6_K &&
         ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS && ggml_type != lq::ggml::GGML_TYPE_Q5_1 &&
-        ggml_type != lq::ggml::GGML_TYPE_Q5_0 &&
+        ggml_type != lq::ggml::GGML_TYPE_Q5_0 && ggml_type != lq::ggml::GGML_TYPE_IQ1_S &&
+        ggml_type != lq::ggml::GGML_TYPE_IQ3_XXS &&
         ggml_type != lq::ggml::GGML_TYPE_Q2_0 && ggml_type != lq::ggml::GGML_TYPE_Q1_0)
         return false;
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
