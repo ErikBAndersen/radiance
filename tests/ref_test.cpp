@@ -1209,6 +1209,106 @@ TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
     }
 }
 
+/* unit_transpose puts a delta net's gated-norm output into llama.cpp's tiled head order: each
+ * row's [key head, head of the group] grid of heads as [head of the group, key head], a copy, bit
+ * for bit in bf16. An ssm_out the reader keeps in that order (one whose blocks span heads, a
+ * K-quant at a 128-wide head; core/format/checkpoint.cpp) then gives the release's projection:
+ * gemm_nt_ggml over the reordered rows and the file's blocks equals gemm_nt_ggml over the grouped
+ * rows and the same weight with its columns regrouped -- for Q8_0, whose blocks the reader moves,
+ * the regrouped bytes; for Q4_K, which it cannot regroup, the dequantised weight's columns. Every
+ * value is a multiple of 1/16 small enough that each sum is exact in f32, so the two summation
+ * orders give the same bits. Hk = 4, R = 2, 128-wide heads, as Qwen4-35B-A3B's at one eighth. */
+TEST(unit_transpose_feeds_an_ssm_out_kept_in_llama_cpp_head_order) {
+    {
+        const int64_t M = 3, n = 5, O = 4, I = 3, W = n * O * I;
+        T x(RAD_BF16, {M, W}), y(RAD_BF16, {M, W});
+        for (int64_t i = 0; i < M * W; ++i) x.set(i, 0.37f * (float)(i % 251) - 40.0f);
+        REQUIRE_EQ(run("unit_transpose", A().t(x).t(y).i("M", M).i("n", n).i("outer", O)
+                                             .i("inner", I).s("dtype", "bf16")), RAD_OK);
+        const uint16_t* xs = (const uint16_t*)x.t.data;
+        const uint16_t* ys = (const uint16_t*)y.t.data;
+        int bad = 0;
+        for (int64_t m = 0; m < M; ++m)
+            for (int64_t i = 0; i < O; ++i)
+                for (int64_t j = 0; j < I; ++j)
+                    for (int64_t c = 0; c < n; ++c)
+                        bad += ys[m * W + (j * O + i) * n + c] != xs[m * W + (i * I + j) * n + c];
+        CHECK_EQ(bad, 0);
+        T tall(RAD_BF16, {M + 1, W});
+        CHECK(run("unit_transpose", A().t(x).t(tall).i("M", M + 1).i("n", n).i("outer", O)
+                                        .i("inner", I).s("dtype", "bf16")) < 0);
+    }
+
+    const int64_t Hk = 4, R = 2, dv = 128, Hv = Hk * R, K = Hv * dv, M = 3, N = 5;
+    /* file (tiled) head p holds the release's grouped head (p % Hk) R + p / Hk */
+    auto grouped = [&](int64_t p) { return (p % Hk) * R + p / Hk; };
+    uint32_t seed = 0x5eed1234u;
+    T o(RAD_F32, {M, K}), ot(RAD_F32, {M, K});
+    for (int64_t i = 0; i < M * K; ++i) o.set(i, (float)((int)(lcg32(seed) >> 24) % 17 - 8));
+    REQUIRE_EQ(run("unit_transpose", A().t(o).t(ot).i("M", M).i("n", dv).i("outer", Hk)
+                                         .i("inner", R).s("dtype", "f32")), RAD_OK);
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t p = 0; p < Hv; ++p)
+            for (int64_t c = 0; c < dv; ++c)
+                REQUIRE_EQ(ot.at(m * K + p * dv + c), o.at(m * K + grouped(p) * dv + c));
+
+    const uint16_t d16 = 0x2C00;                                /* 1/16 in f16 */
+    for (const uint32_t type : { 8u, 12u }) {
+        const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(type);
+        REQUIRE(k != nullptr);
+        const int64_t nb = K / k->block, rb = nb * (int64_t)k->block_bytes;
+        std::vector<uint8_t> file((size_t)(N * rb));
+        for (uint8_t& b : file) b = (uint8_t)(lcg32(seed) >> 24);
+        for (int64_t i = 0; i < N * nb; ++i) {
+            uint8_t* blk = file.data() + i * (int64_t)k->block_bytes;
+            if (type == 8) {
+                std::memcpy(blk + offsetof(lq::ggml::block_q8_0, d), &d16, 2);
+            } else {
+                std::memcpy(blk + offsetof(lq::ggml::block_q4_K, d), &d16, 2);
+                std::memcpy(blk + offsetof(lq::ggml::block_q4_K, dmin), &d16, 2);
+            }
+        }
+        std::vector<float> deq((size_t)(N * K));
+        for (int64_t r = 0; r < N; ++r)
+            lq::ggml::dequant_of(type)(file.data() + r * rb, deq.data() + r * K, K);
+        /* The release's weight: the file's columns regrouped, as the dequantised logical form. */
+        T wg(RAD_F32, {N, K});
+        for (int64_t r = 0; r < N; ++r)
+            for (int64_t p = 0; p < Hv; ++p)
+                for (int64_t c = 0; c < dv; ++c)
+                    wg.set(r * K + grouped(p) * dv + c, deq[(size_t)(r * K + p * dv + c)]);
+        T wf(RAD_U8, {N, rb}); wf.raw(file);
+        T y_tiled(RAD_F32, {M, N}), y_grouped(RAD_F32, {M, N});
+        REQUIRE_EQ(run("gemm_nt_ggml", A().t(ot).t(wf).t(y_tiled).i("M", M).i("N", N).i("K", K)
+                                          .s("type", k->name).s("dtype", "f32")), RAD_OK);
+        REQUIRE_EQ(run("gemm_nt_ggml", A().t(o).t(wg).t(y_grouped).i("M", M).i("N", N).i("K", K)
+                                          .s("type", k->name).s("dtype", "f32")), RAD_OK);
+        int bad = 0, nonzero = 0;
+        for (int64_t i = 0; i < M * N; ++i) {
+            bad += y_tiled.at(i) != y_grouped.at(i);
+            nonzero += y_tiled.at(i) != 0.0f;
+        }
+        CHECK_EQ(bad, 0);
+        CHECK(nonzero > 0);
+        if (type == 8) {
+            /* Q8_0's 32-wide blocks are whole heads: the reader's regroup, blocks moved as bytes,
+             * read over the grouped rows gives the same bits too. */
+            const int64_t hb = dv / k->block * (int64_t)k->block_bytes;
+            std::vector<uint8_t> moved(file.size());
+            for (int64_t r = 0; r < N; ++r)
+                for (int64_t p = 0; p < Hv; ++p)
+                    std::memcpy(moved.data() + r * rb + grouped(p) * hb,
+                                file.data() + r * rb + p * hb, (size_t)hb);
+            T wm(RAD_U8, {N, rb}); wm.raw(moved);
+            T y_moved(RAD_F32, {M, N});
+            REQUIRE_EQ(run("gemm_nt_ggml", A().t(o).t(wm).t(y_moved).i("M", M).i("N", N)
+                                              .i("K", K).s("type", k->name).s("dtype", "f32")),
+                       RAD_OK);
+            for (int64_t i = 0; i < M * N; ++i) CHECK_EQ(y_moved.at(i), y_tiled.at(i));
+        }
+    }
+}
+
 /* moe_gemm_ggml over native blocks of every type it reads: real routing from moe_scatter (one slot
  * then dropped), both activation orders, and the float logical form. Each live row must equal the
  * f32 index-order dot of its activation row with its expert's dequantised weight row, bit for bit;
@@ -3425,6 +3525,8 @@ TEST(op_vocabulary) {
         "softmax",
         "quant_act_i8", "quant_act_i8g", "quant_act_fp8", "quant_cols_fp8", "had_quant_act_i8",
         "had_quant_act_i8g",
+        /* prism-ml's Walsh-Hadamard basis on an activation (a GGUF linear stored rotated). */
+        "had_rotate",
         "gram_accum",
         /* The fused fp8 forms. A host run needs every op covered, so these keep a host-backend run
          * from failing with "site 'host' is unavailable for this band". */
@@ -3458,6 +3560,8 @@ TEST(op_vocabulary) {
         "row_topk_merge", "pair_argmax", "logit_rerank",
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
+        /* A GGUF's gated-norm output into llama.cpp's head order, for an ssm_out kept in it. */
+        "unit_transpose",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
         "all_reduce", "all_gather",
         "embed_lookup", "logits_gemm",
@@ -6834,6 +6938,198 @@ TEST(op_gated_had_quant_i8_situ) {
     const double v = 4.0 * std::tanh(1.0 / 4.0) * sig * 25.0 * std::tanh(2.0 / 25.0);
     CHECK_EQ(q.iat(0), 127LL);
     CHECK_NEAR(s.at(0), v / 127.0, 1e-6);
+}
+
+/* had_rotate is prism-ml's Walsh-Hadamard basis on an activation (abi/rad_encoding.h "hadN"; the
+ * Ternary Bonsai GGUFs): forward y = x . D . H / sqrt(b), inverse y = x . H / sqrt(b) . D, held to
+ * the explicit matrices in f64 -- D = diag(signs), H[r][c] = (-1)^popcount(r & c), as llama.cpp's
+ * load_tensors_hadamard builds it -- at both blocks the files use (512 v2, 1024 v1), three groups a
+ * row, the input pitched. The f32 butterflies and the one bf16 rounding keep each output within a
+ * bf16 step of the f64 value. Forward then inverse returns the input to within the two roundings;
+ * in place gives the out-of-place bits; without signs D is the identity; and a folded weight
+ * W_f = W . D . H against the rotated input gives W x, the identity a rotated linear rests on. */
+TEST(had_rotate_is_the_explicit_signed_hadamard_in_both_directions) {
+    for (const int64_t blk : { (int64_t)512, (int64_t)1024 }) {
+        const int64_t G = 3, n = G * blk, M = 4, P = n + 64;
+        uint32_t seed = 0x4ad00000u + (uint32_t)blk;
+        auto unit = [&] { return (double)(int32_t)(lcg32(seed) >> 8) / (double)(1 << 23); };
+        T x(RAD_BF16, {M, P});
+        x.t.shape[1] = n;                                      /* rows P apart */
+        for (int64_t r = 0; r < M; ++r)
+            for (int64_t c = 0; c < n; ++c)
+                x.set(r * P + c, (float)(2.0 * unit() + (c % 97 == 0 ? 8.0 : 0.0)));
+        T sg(RAD_I8, {1, n});
+        std::vector<double> sd((size_t)n);
+        for (int64_t c = 0; c < n; ++c) {
+            sd[(size_t)c] = (lcg32(seed) >> 31) ? -1.0 : 1.0;
+            sg.set(c, (float)sd[(size_t)c]);
+        }
+        std::vector<double> H((size_t)(blk * blk));
+        for (int64_t r = 0; r < blk; ++r)
+            for (int64_t c = 0; c < blk; ++c)
+                H[(size_t)(r * blk + c)] =
+                    (__builtin_popcountll((unsigned long long)(r & c)) & 1 ? -1.0 : 1.0) /
+                    std::sqrt((double)blk);
+        auto xin = [&](int64_t r, int64_t c) { return (double)x.at(r * P + c); };
+        /* row r of x . D . H (inv false) or x . H . D (inv true), signs or none */
+        auto ref = [&](int64_t r, bool inv, bool signs, std::vector<double>* out) {
+            out->assign((size_t)n, 0.0);
+            for (int64_t g = 0; g < n; g += blk)
+                for (int64_t c = 0; c < blk; ++c) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < blk; ++k)
+                        acc += xin(r, g + k) * (signs && !inv ? sd[(size_t)(g + k)] : 1.0) *
+                               H[(size_t)(k * blk + c)];
+                    (*out)[(size_t)(g + c)] = acc * (signs && inv ? sd[(size_t)(g + c)] : 1.0);
+                }
+        };
+        for (const int inv : { 0, 1 })
+            for (const bool signs : { true, false }) {
+                T y(RAD_BF16, {M, n});
+                A a;
+                a.t(x);
+                if (signs) a.t(sg); else a.tnull();
+                a.t(y).i("M", M).i("n", n).i("block", blk).i("inverse", inv).s("dtype", "bf16");
+                REQUIRE_EQ(run("had_rotate", a), RAD_OK);
+                int bad = 0;
+                std::vector<double> want;
+                for (int64_t r = 0; r < M; ++r) {
+                    ref(r, inv != 0, signs, &want);
+                    for (int64_t c = 0; c < n; ++c) {
+                        const double w = want[(size_t)c], got = y.at(r * n + c);
+                        bad += !(std::fabs(got - w) <= std::fabs(w) / 128.0 + 1e-4);
+                    }
+                }
+                if (bad) std::fprintf(stderr, "    block %lld inverse %d signs %d: %d off\n",
+                                      (long long)blk, inv, (int)signs, bad);
+                CHECK_EQ(bad, 0);
+            }
+
+        /* forward, then inverse into the same buffer in place: x again */
+        T y(RAD_BF16, {M, n});
+        REQUIRE_EQ(run("had_rotate", A().t(x).t(sg).t(y).i("M", M).i("n", n).i("block", blk)
+                                         .s("dtype", "bf16")), RAD_OK);
+        T z(RAD_BF16, {M, n});
+        std::memcpy(z.t.data, y.t.data, (size_t)(M * n * 2));
+        REQUIRE_EQ(run("had_rotate", A().t(z).t(sg).t(z).i("M", M).i("n", n).i("block", blk)
+                                         .i("inverse", 1).s("dtype", "bf16")), RAD_OK);
+        double worst = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            double ss = 0.0;
+            for (int64_t c = 0; c < n; ++c) ss += xin(r, c) * xin(r, c);
+            const double rms = std::sqrt(ss / (double)n);
+            for (int64_t c = 0; c < n; ++c)
+                worst = std::max(worst, std::fabs((double)z.at(r * n + c) - xin(r, c)) / rms);
+        }
+        CHECK(worst < 0.02);
+        /* the same inverse out of place: the in-place bits */
+        T z2(RAD_BF16, {M, n});
+        REQUIRE_EQ(run("had_rotate", A().t(y).t(sg).t(z2).i("M", M).i("n", n).i("block", blk)
+                                         .i("inverse", 1).s("dtype", "bf16")), RAD_OK);
+        CHECK_EQ(std::memcmp(z.t.data, z2.t.data, (size_t)(M * n * 2)), 0);
+
+        /* W_f = W . D . H (f64) against the rotated input y gives W x */
+        const int64_t N = 3;
+        std::vector<double> W((size_t)(N * n)), Wf((size_t)(N * n), 0.0);
+        for (double& v : W) v = unit();
+        for (int64_t o = 0; o < N; ++o)
+            for (int64_t g = 0; g < n; g += blk)
+                for (int64_t c = 0; c < blk; ++c) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < blk; ++k)
+                        acc += W[(size_t)(o * n + g + k)] * sd[(size_t)(g + k)] *
+                               H[(size_t)(k * blk + c)];
+                    Wf[(size_t)(o * n + g + c)] = acc;
+                }
+        for (int64_t r = 0; r < M; ++r)
+            for (int64_t o = 0; o < N; ++o) {
+                double plain = 0.0, folded = 0.0, mag = 0.0;
+                for (int64_t c = 0; c < n; ++c) {
+                    plain += W[(size_t)(o * n + c)] * xin(r, c);
+                    folded += Wf[(size_t)(o * n + c)] * (double)y.at(r * n + c);
+                    mag += std::fabs(W[(size_t)(o * n + c)] * xin(r, c));
+                }
+                CHECK(std::fabs(plain - folded) <= mag / 256.0);
+            }
+    }
+
+    /* the shapes and parameters it refuses */
+    T x(RAD_BF16, {2, 1024}), y(RAD_BF16, {2, 1024}), s1(RAD_I8, {1, 512});
+    T tall(RAD_BF16, {3, 1024});
+    auto go = [&](T& out, T* sg, int64_t n, int64_t blk, int64_t inv) {
+        A a;
+        a.t(x);
+        if (sg) a.t(*sg); else a.tnull();
+        a.t(out).i("M", 2).i("n", n).i("block", blk).i("inverse", inv).s("dtype", "bf16");
+        return run("had_rotate", a);
+    };
+    CHECK_EQ(go(y, nullptr, 1024, 512, 0), RAD_OK);
+    CHECK_EQ(go(y, nullptr, 1024, 384, 0), RAD_E_SHAPE);    /* not a power of two */
+    CHECK_EQ(go(y, nullptr, 1024, 2048, 0), RAD_E_SHAPE);   /* wider than the row */
+    CHECK_EQ(go(y, nullptr, 1024, 512, 2), RAD_E_INVAL);
+    CHECK_EQ(go(y, &s1, 1024, 512, 0), RAD_E_SHAPE);        /* a sign a column */
+    CHECK_EQ(go(tall, nullptr, 1024, 512, 0), RAD_E_SHAPE); /* more rows out than in */
+}
+
+/* had_rotate over the gated delta net's per-head output read whole, as a rotated ssm_out reads it
+ * (Ternary-Bonsai-2-2B: [T, 16, 128] as [T, 2048]): the trailing axes one row of n, dense or at a
+ * row pitch, in and out, give the bits of the same rows viewed [T, n] at that pitch, which the
+ * card's kernels read alike (libr4d/r4d_had_rotate.h). Before, a pitched one was read as if dense.
+ * A column slice of those axes (no one pitch describes its rows) is refused, not misread. */
+TEST(had_rotate_reads_a_per_head_buffer_as_rows_at_its_pitch) {
+    const int64_t M = 5, H = 16, D = 128, n = H * D;
+    uint32_t seed = 0x6d0e0001u;
+    T sg(RAD_I8, {1, n});
+    for (int64_t c = 0; c < n; ++c) sg.set(c, (lcg32(seed) >> 31) ? -1.0f : 1.0f);
+    auto heads = [&](T& b, int64_t P) {                    /* b's rows as [M, H, D], P apart */
+        RadTensor v = b.t;
+        v.rank = 3;
+        v.shape[0] = M; v.shape[1] = H; v.shape[2] = D;
+        v.stride[0] = P; v.stride[1] = D; v.stride[2] = 1;
+        return v;
+    };
+    for (const int64_t P : { n, n + 64 })
+        for (const int inv : { 0, 1 }) {
+            T x(RAD_BF16, {M, P});
+            for (int64_t i = 0; i < M * P; ++i)
+                x.set(i, (float)(int32_t)(lcg32(seed) >> 8) / (float)(1 << 21));
+            T flat = x;
+            flat.t.data = flat.mem.data();
+            flat.t.shape[1] = n;                           /* [M, n], rows P apart */
+            T want(RAD_BF16, {M, P}), got(RAD_BF16, {M, P});
+            T wv = want;
+            wv.t.data = want.t.data;
+            wv.t.shape[1] = n;
+            A a;
+            a.t(flat).t(sg).t(wv).i("M", M).i("n", n).i("block", 512).i("inverse", inv)
+                .s("dtype", "bf16");
+            REQUIRE_EQ(run("had_rotate", a), RAD_OK);
+            A b;
+            b.ts = { heads(x, P), sg.t, heads(got, P) };
+            b.i("M", M).i("n", n).i("block", 512).i("inverse", inv).s("dtype", "bf16");
+            REQUIRE_EQ(run("had_rotate", b), RAD_OK);
+            CHECK_EQ(std::memcmp(want.t.data, got.t.data, (size_t)(M * P * 2)), 0);
+            /* in place, the per-head view on both sides */
+            T z = x;
+            z.t.data = z.mem.data();
+            A c;
+            c.ts = { heads(z, P), sg.t, heads(z, P) };
+            c.i("M", M).i("n", n).i("block", 512).i("inverse", inv).s("dtype", "bf16");
+            REQUIRE_EQ(run("had_rotate", c), RAD_OK);
+            for (int64_t r = 0; r < M; ++r)
+                CHECK_EQ(std::memcmp((const uint8_t*)z.t.data + r * P * 2,
+                                     (const uint8_t*)want.t.data + r * P * 2, (size_t)(n * 2)), 0);
+        }
+    /* half of each head: rows of 1024 that no single pitch describes */
+    T x(RAD_BF16, {M, n}), y(RAD_BF16, {M, n / 2});
+    RadTensor half = x.t;
+    half.rank = 3;
+    half.shape[0] = M; half.shape[1] = H; half.shape[2] = D / 2;
+    half.stride[0] = n; half.stride[1] = D; half.stride[2] = 1;
+    A a;
+    a.ts = { half, RadTensor{}, y.t };
+    a.i("M", M).i("n", n / 2).i("block", 512).i("inverse", 0).s("dtype", "bf16");
+    CHECK_EQ(run("had_rotate", a), RAD_E_STRIDE);
 }
 
 TEST(op_dequant) {
@@ -15899,6 +16195,8 @@ std::vector<Geo> geometries() {
         G("softmax", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("gather_rows", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
         G("scatter_rows", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
+        G("unit_transpose", "M", 3, a.i("M", R).i("n", 4).i("outer", 3).i("inner", 2)
+                                    .s("dtype", "f32")),
         G("ple_gate", "M", 2, a.i("M", R).i("n", 8).i("hc", 2).d("eps", 1e-6).s("dtype", "f32")),
         G("ple_conv", "M", 6, a.i("M", R).i("n", 8).i("width", 3).i("dilation", 2).s("dtype", "f32")),
         G("ple_conv_bias", "M", 6, a.i("M", R).i("n", 8).i("width", 4).i("dilation", 1)
@@ -15914,6 +16212,8 @@ std::vector<Geo> geometries() {
         G("quant_cols_fp8", "M", 3, a.i("M", R).i("n", 32).s("dtype", "f32")),
         G("had_quant_act_i8g", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("had_quant_act_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
+        G("had_rotate", "M", 3, a.i("M", R).i("n", 32).i("block", 16).i("inverse", 1)
+                                .s("dtype", "f32")),
         G("rmsnorm_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).d("eps", 1e-6).i("group", 16)
                                           .s("dtype", "f32")),
         G("gated_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),

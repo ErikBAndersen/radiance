@@ -94,6 +94,9 @@ static const RadConstraint cGdnConvUpdate[] = {
 static const RadConstraint cDequantW4Bf16[] = {
     C_DIV("N", 16), C_DIV("K", 64), C_IN("dtype", "w4"),
 };
+static const RadConstraint cHadRotate[] = {
+    C_IN("block", "128 256 512 1024"), C_DIV("n", 128), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cHadQuantActI8[] = {
     C_DIV("n", 16), C_DIV("n", 128), C_LE("group", 512), C_IN("dtype", "bf16"),
 };
@@ -633,6 +636,13 @@ ROW_DEV_NOTUNE("had_quant_act_i8", "had_quant_act_i8", "quant",
     "K a multiple of 128; rotation width 128/256/512 dividing K; K*4 bytes must fit LDS",
     "bf16 in, int8 out with f32 per-row scale carrying 1/sqrt(had)",
     GEN_PRIO_ONLY, cHadQuantActI8, gen_rad_had_quant_act_i8, nullptr, nullptr, nullptr, gen_shape_had_quant_act_i8, nullptr),
+
+ROW_DEV_NOTUNE("had_rotate_bf16", "had_rotate", "quant",
+    "the orthonormal Walsh-Hadamard rotation of prism-ml's basis, the signs before it (or after "
+    "it, inverse); libref's bits",
+    "any M; block 128/256/512/1024 dividing n; a 32-lane group a (row, block); y may be x",
+    "bf16 x and y (row pitches read off the operands), i8 signs, f32 inside",
+    GEN_PRIO_ONLY, cHadRotate, gen_rad_had_rotate, nullptr, nullptr, nullptr, gen_shape_had_rotate, nullptr),
 
 ROW_DEV_NOTUNE("rmsnorm_had_quant_i8", "rmsnorm_had_quant_i8", "quant",
     "residual add, RMS norm, block Hadamard and per-row int8 quantisation in one pass",
@@ -1870,6 +1880,12 @@ ROW_DEV_NOTUNE("gather_rows_f32", "gather_rows", "elem",
     "any n; source and destination row pitches are read off the operands",
     "i32 indices, f32 rows",
     GEN_PRIO_ONLY, cF32Row, gen_rad_gather_rows_f32, nullptr, nullptr, nullptr, gen_shape_gather_rows_f32),
+ROW_DEV_NOTUNE("unit_transpose_bf16", "unit_transpose", "elem",
+    "y[m, j, i, :] = x[m, i, j, :] over each row's [outer, inner] grid of n-wide units, a thread an element",
+    "any M; source and destination row pitches are read off the operands",
+    "bf16",
+    GEN_PRIO_ONLY, cAttnUmt5, gen_rad_unit_transpose),
+
 ROW_DEV_NOTUNE("scatter_rows_u8", "scatter_rows", "elem",
     "x[idx[i], :] = v[i, :] over opaque bytes, one workgroup a row, 4 bytes a thread",
     "n a multiple of 4; distinct indices; the destination pitch is read off the operand",

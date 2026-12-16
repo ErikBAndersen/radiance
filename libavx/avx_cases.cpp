@@ -68,6 +68,10 @@ std::vector<Case> build_cases() {
         add("scale",         { HI("M", 6), HI("n", 645), HS("dtype", dt) }, EB(6, 645, w, 2));
         add("softmax",     { HI("M", 6), HI("n", 645), HS("dtype", dt) }, EB(6, 645, w, 2));
         add("gather_rows", { HI("M", 6), HI("n", 640), HS("dtype", dt) }, EB(6, 640, w, 2));
+        add("unit_transpose", { HI("M", 6), HI("n", 128), HI("outer", 16), HI("inner", 2),
+                                HS("dtype", dt) }, EB(6, 4096, w, 2));
+        add("unit_transpose", { HI("M", 5), HI("n", 3), HI("outer", 5), HI("inner", 7),
+                                HS("dtype", dt) }, EB(5, 105, w, 2));
         for (const char* act : { "silu", "gelu", "gelu_tanh", "sigmoid", "quick_gelu", "relu" })
             add("act_mul", { HI("M", 6), HI("n", 645), HS("act", act), HS("dtype", dt) },
                 EB(6, 645, w, 3));
@@ -349,6 +353,18 @@ std::vector<Case> build_cases() {
     /* One scale per column over the rows: no group. */
     add("quant_cols_fp8", { HI("M", 5), HI("n", 256), HS("dtype", "bf16") }, EB(5, 256, 2, 1.5));
     add("quant_cols_fp8", { HI("M", 7), HI("n", 96), HS("dtype", "f32") }, EB(7, 96, 4, 1.25));
+
+    /* prism-ml's Walsh-Hadamard basis (the Ternary Bonsai GGUFs): blocks 512 (v2) and 1024 (v1),
+     * several a row, forward and inverse, bf16 and f32; 128 for a block narrower than the row's
+     * vector tail would be at AVX-512 times eight. */
+    for (const char* dt : { "bf16", "f32" }) {
+        add("had_rotate", { HI("M", 5), HI("n", 1536), HI("block", 512), HI("inverse", 0),
+                            HS("dtype", dt) });
+        add("had_rotate", { HI("M", 3), HI("n", 2048), HI("block", 1024), HI("inverse", 1),
+                            HS("dtype", dt) });
+        add("had_rotate", { HI("M", 7), HI("n", 384), HI("block", 128), HI("inverse", 1),
+                            HS("dtype", dt) });
+    }
 
     /* IQ8R's activation: one scale per 256 columns, each 128-wide half rotated on its own. */
     add("had_quant_act_i8g", { HI("M", 5), HI("n", 512), HI("group", 256), HS("dtype", "bf16") });

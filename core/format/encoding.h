@@ -46,8 +46,8 @@ void enc_remove_decoder(RadQuantDecodeFn fn);
 
 /* Unnormalised Walsh-Hadamard transform of `n` values in place, `n` a power of two. The butterfly
  * keeps (a + b) in the lower index and (a - b) in the upper: H_n in natural (Sylvester) order, as
- * libr4d's r4d_fwht_wave computes and an "fwhtN" encoding names. H_n is symmetric and
- * H_n H_n = n I. */
+ * libr4d's r4d_fwht_wave computes and an "fwhtN" (or, normalised, "hadN") encoding names. H_n is
+ * symmetric and H_n H_n = n I. */
 void fwht_inplace(float* v, int64_t n);
 
 /* The canonical spelling of an encoding (rad_enc_format), as a string. */

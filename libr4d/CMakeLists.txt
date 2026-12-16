@@ -187,6 +187,8 @@ set(R4D_UNITS
   "r4d_moe_mxfp4|"
   "r4d_logits_vocab|"
   "r4d_quant_act_fp8|"
+  # had_rotate: prism-ml's Walsh-Hadamard basis on an activation (the GGUF Ternary Bonsai linears).
+  "r4d_had_rotate|"
   "r4d_fused_quant|"
   "r4d_dflash_conv_fused|"
   "r4d_gram_accum|"

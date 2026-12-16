@@ -759,6 +759,9 @@ int r4d_rad_moe_gemm_iqr_mod4(const RadArgs*, RadStream);
 int64_t r4d_rad_moe_gemm_iqr_scratch(const RadArgs*);
 int r4d_rad_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
+/* had_rotate: the orthonormal Walsh-Hadamard rotation of prism-ml's basis (r4d_had_rotate.hip). */
+int r4d_rad_had_rotate(const RadArgs*, RadStream);
+int r4d_shape_had_rotate(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_quant_act_fp8   (const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);
