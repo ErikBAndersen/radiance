@@ -1,3 +1,85 @@
+# Radiance + GGUF: run llama.cpp models on Radiance (R9700 / RDNA4)
+
+This is a fork of [Radiance](https://codeberg.org/StillDeadcode/radiance), an inference server for AMD GPUs. It adds
+one thing upstream has decided not to take: **GGUF models load directly**. Any llama.cpp GGUF of a supported
+architecture converts to a Radiance container with one command and no recipe, and the card serves the GGUF's own
+blocks (Q4_K, Q5_K, IQ4_XS, ...) with native kernels. A fine-tune can run on Radiance the day its GGUF appears, and
+you can compare Radiance and llama.cpp on the **same file**.
+
+Everything else is upstream Radiance 2.9.0. Fixes that are not GGUF-specific go upstream as pull requests (for
+example [#1319](https://codeberg.org/StillDeadcode/radiance/pulls/1319): `draft-suffix-max` 16 or more corrupts
+output on Qwen4).
+
+## Convert and serve a GGUF
+
+    rad-convert Qwen4-35B-A3B-Q5_K_M-00001-of-00002.gguf -o qwen4-q5km.rad
+
+- A split GGUF is read from its first file; the other parts are found next to it.
+- No recipe: tensors keep their GGUF block type. The plan printed before writing says, per tensor, whether it is
+  kept exact, cast (for example a block type a kernel does not read, to bf16) or re-quantised, and the converter
+  refuses loudly, by tensor name, anything it cannot serve. A recipe is only needed to override.
+- Serve the `.rad` as any Radiance model (see Quick Start below).
+
+There is no prebuilt image of this fork yet: build it from source as in [Build from Source](#build-from-source)
+below, on this branch. `stilldeadcode/radiance` images are upstream and do not read GGUF.
+
+## Block types
+
+Served on the card with native kernels (GPU-tested, no recipe):
+
+| Family | Types |
+|---|---|
+| legacy | Q4_0, Q5_0, Q5_1, Q8_0 |
+| k-quants | Q4_K, Q5_K, Q6_K, and Q4_K_M files (whose fused weights mix types: served part by part) |
+| i-quants | IQ1_S, IQ2_XXS, IQ3_XXS, IQ4_NL, IQ4_XS |
+| ternary/binary | Q1_0 (Bonsai) |
+
+On branch `gguf-quants`, CPU-tested bit-exact against llama.cpp, GPU tests pending: Q4_1, Q2_K, Q3_K, IQ2_XS, IQ2_S, IQ3_S,
+IQ1_M, and the Q2_K / Q3_K_M / IQ1_M / IQ2_M / IQ3_M / IQ3_XS mixes. Not yet: TQ1_0, TQ2_0.
+
+Tested on an R9700: Qwen3 (Bonsai), Qwen4-35B-A3B and its fine-tunes, Qwen3.8-Flash-Next. The Qwen3.5/3.6,
+Llama, Nemotron-H, GLM-5.x and DeepSeek V4.1 plugins read GGUF too, but are not yet tested here.
+
+## Radiance vs llama.cpp on the same file
+
+One Radeon AI PRO R9700 (32 GB), llama.cpp HIP b9fcf77a4 with flash attention, greedy decoding.
+
+**Bonsai-1.7B, one GGUF per block type** (top-1: greedy next token equal to llama.cpp's at 40 positions):
+
+| Type | top-1 | decode tok/s Radiance | llama.cpp |
+|---|---|---|---|
+| IQ1_S | 39/40 | 241.0 | 215.7 |
+| IQ2_XXS | 40/40 | 286.1 | 200.1 |
+| IQ3_XXS | 40/40 | 219.7 | 211.9 |
+| IQ4_NL | 39/40 | 251.0 | 235.2 |
+| IQ4_XS | 40/40 | 250.3 | 229.8 |
+| Q1_0 | 40/40 | 260.6 | 239.1 |
+| Q4_0 | 40/40 | 253.8 | 241.9 |
+| Q4_K | 40/40 | 227.3 | 230.0 |
+| Q4_K_M | 40/40 | 217.6 | 222.1 |
+| Q5_0 | 39/40 | 228.3 | 223.3 |
+| Q5_1 | 39/40 | 229.7 | 217.8 |
+| Q5_K | 40/40 | 198.8 | 219.9 |
+| Q6_K | 40/40 | 201.9 | 211.7 |
+| Q8_0 | 40/40 | 189.8 | 184.2 |
+
+Radiance decodes faster on 10 of the 14; Q5_K, Q6_K, Q4_K_M and Q4_K are still slower and are being worked on. A
+1.7B model's decode is partly launch overhead, so these figures say more about correctness than about speed.
+
+**Qwen3.8-Flash-Next UD-Q4_K_XL** (larger than the card, experts partly in host memory): Radiance decodes at about
+35 tok/s (44 with its MTP head) against llama.cpp's best setting at 19.7 (28.8), about 1.6x; llama.cpp reads the
+prompt about 1.4x faster.
+
+## Branches
+
+- `gguf-onramp`: the GGUF work (this README).
+- `gguf-quants`: the block types above whose GPU tests are pending; merged into `gguf-onramp` once they pass.
+- `up-*`: one fix each, cut from upstream main and offered upstream.
+
+---
+
+*Upstream Radiance README:*
+
 # radiance
 
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
