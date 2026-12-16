@@ -240,6 +240,14 @@ int enc_decode_rows(const EncodedView& v, int64_t row0, int64_t n, float* out, s
         if (why) *why = fmt("an fwht%lld transform does not divide a %lld-column row", fw, v.cols);
         return RAD_E_SHAPE;
     }
+    /* "hadN": w = v . H_N / sqrt(N) . D, the scale the one f32 had_rotate multiplies by. */
+    const int64_t hb = rad_enc_had(&e);
+    const Rd hsg = plane(v, hb > 0 ? rad_enc_find(&e, "t.signs") : -1);
+    if (hb > 0 && (v.cols % hb != 0 || (hsg && (hsg.v->rows != 1 || hsg.v->cols != v.cols)))) {
+        if (why) *why = fmt("a had%lld transform does not fit a %lld-column row", hb, v.cols);
+        return RAD_E_SHAPE;
+    }
+    const float h_inv = hb > 0 ? (float)(1.0 / std::sqrt((double)hb)) : 1.0f;
     if (row0 < 0 || n < 0 || row0 + n > v.rows) return RAD_E_SHAPE;
 
     const Rd codes = plane(v, 0);
@@ -323,6 +331,12 @@ int enc_decode_rows(const EncodedView& v, int64_t row0, int64_t n, float* out, s
         }
         if (fw > 0) {
             for (int64_t g = 0; g < v.cols; g += fw) fwht_inplace(o + g, fw);
+        } else if (hb > 0) {
+            for (int64_t g = 0; g < v.cols; g += hb) fwht_inplace(o + g, hb);
+            for (int64_t c = 0; c < v.cols; ++c) {
+                o[c] *= h_inv;
+                if (hsg) o[c] *= hsg.at(0, c);
+            }
         } else if (perm) {
             for (int64_t c = 0; c < v.cols; ++c) {
                 const int64_t to = (int64_t)pm.at(0, c);
