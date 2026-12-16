@@ -326,6 +326,12 @@ struct MoeQ {
          * experts like bf16, read by `moe_gemm_ggml` against the bf16 activation. The type is each
          * layer's and projection's own (declare reads it), since a release mixes them. */
         int     expert_ggml  = 0;
+        /* GGUF experts whose gate and up are two block types (llama.cpp's Q5_K_M keeps up at Q8_0
+         * where gate is Q5_K) may be served apart: gate and up each a per-expert table read by
+         * its own moe_gemm_ggml, and act_mul's silu(gate) * up into the down GEMM's input. Set by
+         * an architecture whose GGUF names the two stacks apart (Src::experts_gate and
+         * experts_up); a layer whose two types agree keeps the fused gate_up. */
+        int     ggml_gu_apart_ok = 0;
         /* The layer and global expert whose gate_up probe() read the format from (and so mapped);
          * declare() maps the rest. Layer -1: none. */
         int64_t probed_layer = -1;
@@ -333,6 +339,10 @@ struct MoeQ {
         /* Experts from `probed_expert` on that probe() mapped: it skips experts a quantised layer
          * keeps bf16 (see `prot`) to reach the first in the layer's format. */
         int64_t probed_count = 1;
+        /* probe() found the probed layer's gate and up of two GGUF types and read the gate's
+         * encoding instead (ggml_gu_apart_ok). It mapped the probed experts' gate and up apart
+         * whenever ggml_gu_apart_ok let it look, and their gate_up only when this is 0. */
+        int     probed_apart = 0;
         /* The GPTQ calibration tap (rad_arch.h). On, the block declares an f32 [K, K] PERSIST
          * accumulator and a `gram_accum` for each expert projection, runs until
          * RADIANCE_CALIB_TOKENS tokens, writes them to RADIANCE_CALIB_DIR and switches off.
@@ -759,6 +769,17 @@ struct MoeQ {
      * under expert_ggml. */
     const char* ggml_ty[2] = { nullptr, nullptr };
     int64_t     ggml_blk[2] = { 0, 0 };
+    /* This layer's gate and up are GGUF blocks of two types, served apart (Config::
+     * ggml_gu_apart_ok): `w_gu` holds the gates and `w_up` the ups, each the table of its own
+     * moe_gemm_ggml at its own type (ggml_ty[0], ggml_ty_up) into `b_eg` and `b_eu`, and `op_act`
+     * writes silu(gate) * up into the down GEMM's input. Two GEMMs of N = n_ff in place of one of
+     * 2 n_ff, and the activation reads two planes; the fused arm serves every other layer. */
+    bool        gu_apart = false;
+    std::vector<rad_weight> w_up;
+    const char* ggml_ty_up = nullptr;
+    int64_t     ggml_blk_up = 0;
+    rad_op      op_up = 0, op_act = 0;
+    rad_buf     b_eg = 0, b_eu = 0;
     /* The CPU tail (rad_cpu_tail_post, core/runtime/cputail.h): this layer's experts are int8
      * rotated at i8a8h for both projections, two parity classes, none protected; its class widths
      * and the four handles (gate_up codes and scales, down codes and scales) per place. */
@@ -945,6 +966,24 @@ inline int moe_map_expert(RadBuilder* b, Names& nm, const MoeQ::Src& src, const 
     return map_copy(b, dnw, nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_down));
 }
 
+/* Expert `ge` of a GGUF's split stacks (Config::ggml_gu_apart_ok): its gate and up mapped apart,
+ * under the names the unfused arm declares, and whether they are GGUF blocks of two types. A
+ * container holds those names only for a layer converted apart, so there the answer is the
+ * container's and the maps are not read. The fused gate_up of two types is never asked for: it
+ * has no encoding, and rad-convert counts an unplannable name against the conversion. */
+inline int moe_ggml_apart(RadBuilder* b, Names& nm, const MoeQ::Src& src, int l, long long ge,
+                          bool* apart) {
+    const char* gw = nm.f("blk.%d.ffn_gate_exps.%lld.weight", l, ge);
+    const char* uw = nm.f("blk.%d.ffn_up_exps.%lld.weight", l, ge);
+    RAD_ARCH_TRY(map_slice(b, gw, src.experts_gate, (int)ge));
+    RAD_ARCH_TRY(map_slice(b, uw, src.experts_up, (int)ge));
+    RadEncoding eg{}, eu{};
+    const char* tg = weight_enc(b, gw, &eg) ? ggml_type_of(eg) : nullptr;
+    const char* tu = weight_enc(b, uw, &eu) ? ggml_type_of(eu) : nullptr;
+    *apart = tg && tu && std::strcmp(tg, tu) != 0;
+    return RAD_OK;
+}
+
 inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* cfg) {
     if (!cfg || (!src.experts && !src.experts_gate_up && !src.experts_gate)) return RAD_E_INVAL;
     const bool split_stack = src.experts_gate || src.experts_up;
@@ -963,11 +1002,21 @@ inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* 
                                                 : (long long)cfg->n_expert;
     const long long gn = all > g0 ? all : g0 + 1;
     cfg->probed_layer = l;
+    cfg->probed_apart = 0;
     int f = 0;
     for (long long ge = g0; ge < gn && ge <= g0 + kMaxProtected; ++ge) {
         const char* guw = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge);
-        RAD_ARCH_TRY(moe_map_gate_up(b, nm, src, guw, ge, cfg->ungated));
+        /* Gate and up of two GGUF types: the gate's encoding names the format, and declare()
+         * serves the layer apart. */
+        bool apart = false;
+        if (cfg->ggml_gu_apart_ok && split_stack)
+            RAD_ARCH_TRY(moe_ggml_apart(b, nm, src, l, ge, &apart));
+        if (apart)
+            guw = nm.f("blk.%d.ffn_gate_exps.%lld.weight", l, ge);
+        else
+            RAD_ARCH_TRY(moe_map_gate_up(b, nm, src, guw, ge, cfg->ungated));
         cfg->probed_count = ge - g0 + 1;
+        cfg->probed_apart = apart ? 1 : 0;
         RadEncoding e{};
         f = 0;
         const bool known = weight_enc(b, guw, &e);
@@ -1091,12 +1140,32 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * error is large in absolute terms (docs/MOE-W4.md). They are sorted last and served by their
      * own bf16 GEMM pair, so they must be known before the sort is declared. */
     const int64_t ne = c.n_expert;
+    /* GGUF stacks of two types are served apart (Config::ggml_gu_apart_ok): known from probe()
+     * where it looked at this layer, else from this rank's first expert, whose gate and up the
+     * question maps. The probed experts' gate and up are mapped either way. */
+    gu_apart = false;
+    bool first_mapped = false;
+    if (c.ggml_gu_apart_ok && c.expert_ggml && src.experts_gate && src.experts_up) {
+        if (c.probed_layer == l) {
+            gu_apart = c.probed_apart != 0;
+        } else {
+            RAD_ARCH_TRY(moe_ggml_apart(b, nm, src, l, gid(0), &gu_apart));
+            first_mapped = true;
+        }
+    }
     for (int64_t e = 0; e < ne; ++e) {
         const long long ge = gid(e);   /* the checkpoint's numbering */
         const bool probed = c.probed_layer == l && ge >= (long long)c.probed_expert &&
                             ge < (long long)(c.probed_expert + c.probed_count);
+        if (gu_apart && !probed && !(first_mapped && e == 0)) {
+            RAD_ARCH_TRY(map_slice(b, nm.f("blk.%d.ffn_gate_exps.%lld.weight", l, ge),
+                                   src.experts_gate, (int)ge));
+            RAD_ARCH_TRY(map_slice(b, nm.f("blk.%d.ffn_up_exps.%lld.weight", l, ge),
+                                   src.experts_up, (int)ge));
+        }
         RAD_ARCH_TRY(moe_map_expert(b, nm, src, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge),
-                                    nm.f("blk.%d.ffn_down_exps.%lld.weight", l, ge), ge, !probed));
+                                    nm.f("blk.%d.ffn_down_exps.%lld.weight", l, ge), ge,
+                                    !probed && !gu_apart));
     }
     /* The routed arm's activations (see `a8`), known before the layer's formats are resolved:
      * which forms may share a model depends on the codes they read. */
@@ -1109,11 +1178,17 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     std::vector<Serve> srv_gu((size_t)ne), srv_dn((size_t)ne);
     ggml_ty[0] = ggml_ty[1] = nullptr;
     ggml_blk[0] = ggml_blk[1] = 0;
+    ggml_ty_up = nullptr;
+    ggml_blk_up = 0;
+    RadEncoding up_enc{};   /* the first up's, apart: the dtype its table is declared at */
     {
         const int want = fmt_from_config(c);
+        /* Apart, the gate stands for the first projection: its encoding is the layer's format,
+         * and the up's type is checked beside it. */
         auto fmt_of = [&](int64_t e, RadEncoding (&enc)[2], int (&fe)[2], const char* (&nmv)[2]) {
             const long long ge = gid(e);
-            nmv[0] = nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge);
+            nmv[0] = gu_apart ? nm.f("blk.%d.ffn_gate_exps.%lld.weight", l, ge)
+                              : nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l, ge);
             nmv[1] = nm.f("blk.%d.ffn_down_exps.%lld.weight", l, ge);
             for (int i = 0; i < 2; ++i) {
                 fe[i] = want;
@@ -1205,6 +1280,24 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                                         "one table of experts takes one type\n", names[i],
                                 t ? t : "?", ggml_ty[i]);
                         return RAD_E_DTYPE;
+                    }
+                }
+                if (gu_apart) {
+                    const char* un = nm.f("blk.%d.ffn_up_exps.%lld.weight", l, gid(e));
+                    RadEncoding eu{};
+                    int64_t blk = 0;
+                    const char* t = weight_enc(b, un, &eu) ? ggml_type_of(eu, &blk) : nullptr;
+                    if (!t || (ggml_ty_up && std::strcmp(t, ggml_ty_up) != 0)) {
+                        fprintf(stderr, "radiance: '%s' is %s and the layer's first expert's up "
+                                        "GGUF %s; one table of experts takes one type\n", un,
+                                t ? t : "not a GGUF block type",
+                                ggml_ty_up ? ggml_ty_up : t ? t : "?");
+                        return RAD_E_DTYPE;
+                    }
+                    if (!ggml_ty_up) {
+                        ggml_ty_up = t;
+                        ggml_blk_up = blk;
+                        up_enc = eu;
                     }
                 }
                 continue;
@@ -1812,6 +1905,74 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                 edt[i] = ggml_codes_dtype(fenc[i]);
             }
         }
+        if (gu_apart) {
+            /* ---- Gate and up of two GGUF types (Q5_K_M's Q5_K gates beside Q8_0 ups): a table
+             * each, at its own type, and their product formed between the GEMMs, since one
+             * moe_gemm_ggml reads one type. Plain silu only: the clamped and SiTU forms are fused
+             * into the gate_up activation, and a bias would be gate_up's. */
+            if (!ggml_ty_up || ggml_blk_up <= 0 || g.n_embd % ggml_blk_up) {
+                fprintf(stderr, "radiance: layer %d's up experts are GGUF %s, whose blocks cover "
+                                "%lld of K, and K is %lld\n", l, ggml_ty_up ? ggml_ty_up : "?",
+                        (long long)ggml_blk_up, (long long)g.n_embd);
+                return RAD_E_SHAPE;
+            }
+            if (c.ungated || c.situ || c.swiglu_limit > 0 || c.swiglu_alpha > 0 ||
+                src.experts_gate_up_bias) {
+                fprintf(stderr, "radiance: layer %d's gate and up are GGUF %s and %s, served apart "
+                                "with a plain silu between them; this layer's experts are %s\n", l,
+                        ggml_ty[0], ggml_ty_up,
+                        c.ungated ? "ungated" : src.experts_gate_up_bias ? "biased"
+                                                                         : "clamped or SiTU");
+                return RAD_E_UNSUPPORTED;
+            }
+            const uint32_t udt = ggml_codes_dtype(up_enc);
+            w_up.resize((size_t)ne);
+            /* Three tables, each a run of consecutive handles (the loops must not be merged), and
+             * three slots an expert: gate, up, down. */
+            for (int64_t e = 0; e < ne; ++e) {
+                w_gu[(size_t)e] = decl_w(b, nm.f("blk.%d.ffn_gate_exps.%lld.weight", l, gid(e)),
+                                         edt[0], {c.n_ff_exp, g.n_embd}, RAD_ACCESS_CONDITIONAL,
+                                         sh_row, grp_expert_slot(l, (int)e, 0));
+                if (!w_gu[(size_t)e]) return RAD_E_INVAL;
+            }
+            for (int64_t e = 0; e < ne; ++e) {
+                w_up[(size_t)e] = decl_w(b, nm.f("blk.%d.ffn_up_exps.%lld.weight", l, gid(e)),
+                                         udt, {c.n_ff_exp, g.n_embd}, RAD_ACCESS_CONDITIONAL,
+                                         sh_row, grp_expert_slot(l, (int)e, 1));
+                if (!w_up[(size_t)e]) return RAD_E_INVAL;
+            }
+            for (int64_t e = 0; e < ne; ++e) {
+                w_dn[(size_t)e] = decl_w(b, nm.f("blk.%d.ffn_down_exps.%lld.weight", l, gid(e)),
+                                         edt[1], {g.n_embd, c.n_ff_exp}, RAD_ACCESS_CONDITIONAL,
+                                         sh_col, grp_expert_slot(l, (int)e, 2));
+                if (!w_dn[(size_t)e]) return RAD_E_INVAL;
+            }
+            b_eg = decl_b(b, nm.f("blk.%d.moe_gate", l), RAD_BF16, {c.rows * c.top_k, c.n_ff_exp});
+            b_eu = decl_b(b, nm.f("blk.%d.moe_up", l), RAD_BF16, {c.rows * c.top_k, c.n_ff_exp});
+            if (!b_eg || !b_eu) return RAD_E_INVAL;
+            auto apart = [&](const char* ty, int64_t N, int64_t K, const char* order,
+                             rad_weight* tab) {
+                return rad_decl_op(b, "moe_gemm_ggml",
+                                   RAD_PARAMS(RAD_RANGE("M", 1, c.rows), RAD_INT("N", N),
+                                              RAD_INT("K", K), RAD_INT("n_expert", ne),
+                                              RAD_INT("top_k", c.top_k), RAD_STR("a_order", order),
+                                              RAD_STR("type", ty), RAD_STR("dtype", "bf16")),
+                                   tab, (int)ne);
+            };
+            op_gu = rw(b, apart(ggml_ty[0], c.n_ff_exp, g.n_embd, "token", w_gu.data()),
+                       {w.h.x, w.sorted, w.eoff}, {b_eg});
+            op_up = rw(b, apart(ggml_ty_up, c.n_ff_exp, g.n_embd, "token", w_up.data()),
+                       {w.h.x, w.sorted, w.eoff}, {b_eu});
+            op_act = rw(b, RAD_OP(b, "act_mul",
+                              RAD_PARAMS(RAD_RANGE("M", 1, c.rows * c.top_k),
+                                         RAD_INT("n", c.n_ff_exp), RAD_STR("act", "silu"),
+                                         RAD_STR("dtype", "bf16")),
+                              RAD_NOWEIGHTS),
+                        {b_eg, b_eu}, {w.eff.x});
+            op_dn = rw(b, apart(ggml_ty[1], g.n_embd, c.n_ff_exp, "sorted", w_dn.data()),
+                       {w.eff.x, w.sorted, w.eoff}, {w.edn});
+            if (!op_gu || !op_up || !op_act || !op_dn) return RAD_E_INVAL;
+        } else {
         for (int64_t e = 0; e < ne; ++e) {
             const int64_t parts[2] = { c.n_ff_exp, c.n_ff_exp };   /* gate, up (up alone: one) */
             w_gu[(size_t)e] = decl_w_n(b, nm.f("blk.%d.ffn_gate_up_exps.%lld.weight", l,
@@ -1859,6 +2020,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         op_dn = rw(b, grouped(1, g.n_embd, c.n_ff_exp, "sorted", w_dn.data()),
                    {w.eff.x, w.sorted, w.eoff}, {w.edn});
         if (!op_gu || !op_dn) return RAD_E_INVAL;
+        }
     } else {
     /* ---- the runs: each cohort's experts, in its own window of the routing counts, and within it
      * by class (entry j / ncls of class j % ncls). Declared cohort by cohort, class by class, so a
@@ -2975,7 +3137,14 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !ct_posted && !split_on &&
                                   !op_gu_bias;
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8;
-    if (act_bf16())
+    if (act_bf16() && gu_apart) {
+        RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
+                    brows(b_eg, rows * k));
+        RAD_ISSUE_N(c_, op_up, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
+                    RAD_WTAB(w_up[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
+                    brows(b_eu, rows * k));
+    } else if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),
                     RAD_WTAB(w_gu[0], ne), brows(w.sorted, rows * k), brows(w.eoff, ne + 1),
                     brows(w.egu, rows * k));
@@ -3013,7 +3182,11 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         shared_up(c_, T, r0, rows,
                   (rfused && router_fused_gate) || (sfused && sigmoid_scatter_gate));
     if (beside && beside->fn && r0 == 0) beside->fn(c_, beside->arg);
-    if (!use_gu_fused) gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
+    if (gu_apart)
+        RAD_ISSUE_N(c_, op_act, rows * k, brows(b_eg, rows * k), brows(b_eu, rows * k),
+                    brows(w.eff.x, rows * k));
+    else if (!use_gu_fused)
+        gq_exp.step(c_, w.egu, rows * k, 0, rows * k);
     if (shared && !(op_sh_gated && rows <= sh_gated_rows)) gq_sh.step(c_, w.sgu, T, r0, rows);
     /* The shared arm's down projection in front of the routed down GEMM on a step of
      * [sh_down_first_lo, sh_down_first_hi] rows. Behind it (below) the two still run together,
