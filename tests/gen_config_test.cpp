@@ -11,6 +11,7 @@
 #include "rad_test.h"
 
 #include "gen_config.h"
+#include "rad_internal.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -283,6 +284,50 @@ TEST(gen_config_reads_suppress_tokens) {
     GenSampling flat;
     CHECK(gen_sampling_parse(R"({"top_k": 64, "suppress_tokens": 7})", "test", &flat));
     CHECK(flat.suppress.empty());
+}
+
+/* Every field of the file is accounted for: one the sampler does not read gets one warning naming
+ * the file and the field, and the ids and version stamps generation_config.json carries for
+ * other readers are listed once, at info, not warned about. */
+TEST(gen_config_names_a_field_it_does_not_read) {
+    const std::string path = write_temp("unread_generation_config", R"({
+    "bos_token_id": 151643,
+    "do_sample": true,
+    "eos_token_id": [151645, 151643],
+    "pad_token_id": 151643,
+    "repetition_penalty": 1.05,
+    "temperature": 0.7,
+    "top_k": 20,
+    "top_p": 0.8,
+    "transformers_version": "4.37.0"
+})");
+    REQUIRE(!path.empty());
+    auto count = [](const std::string& s, const std::string& what) {
+        int n = 0;
+        for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1)) ++n;
+        return n;
+    };
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    GenSampling g;
+    bool took = false;
+    const std::string log = stderr_of([&] { took = gen_sampling_from_file(path, false, &g); });
+    log_set_level(was);
+    CHECK(took);
+    CHECK_NEAR(g.temp, 0.7f, 1e-6);
+    CHECK_EQ(g.top_k, 20);
+    CHECK_EQ(count(log, " is ignored"), 1);
+    CHECK_EQ(count(log, path + ": repetition_penalty is ignored: no sampler setting reads it"), 1);
+    CHECK_EQ(count(log, "known, not used by the sampler"), 1);
+    CHECK(log.find(path + ": bos_token_id, eos_token_id, pad_token_id, transformers_version: "
+                   "known, not used by the sampler") != std::string::npos);
+
+    /* The container's flattened copy is rebuilt from the fields read, so it adds no warning. */
+    GenSampling kv;
+    const std::string quiet = stderr_of([&] {
+        gen_sampling_from_kv(kv_of({ { "temperature", "0.7" }, { "repetition_penalty", "1.05" } }),
+                             &kv); });
+    CHECK_EQ(count(quiet, " is ignored"), 0);
 }
 
 RAD_TEST_MAIN()

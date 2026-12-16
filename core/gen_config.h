@@ -59,7 +59,9 @@ std::vector<GenFieldSource> gen_sampling_sources(const GenSampling& stated, cons
                                                  const SamplingParams& served, const Config& cfg);
 
 /* Parse the sampler fields from generation_config.json text. `src` names the origin in warnings.
- * Returns whether anything was taken; unparseable text warns and takes nothing. */
+ * Returns whether anything was taken; unparseable text warns and takes nothing. A top-level field
+ * no sampler setting reads is warned about by name; the token ids and version stamps the file
+ * carries for other readers are listed once, at info. */
 bool gen_sampling_parse(const std::string& json_text, const char* src, GenSampling* out);
 
 /* The same from a file. Absent is not an error unless `required`. */

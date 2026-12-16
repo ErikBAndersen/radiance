@@ -5,6 +5,7 @@
 
 #include "util/json.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cmath>
@@ -12,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
+#include <string_view>
 
 namespace rad {
 namespace {
@@ -107,6 +110,34 @@ bool gen_sampling_parse(const std::string& json_text, const char* src, GenSampli
     }
     if (j.is_discarded()) { RAD_WARN("%s: not valid JSON; ignoring it", src); return false; }
     if (!j.is_object()) { RAD_WARN("%s: not a JSON object; ignoring it", src); return false; }
+
+    /* Every top-level field is accounted for, so a setting the sampler does not apply (a
+     * repetition_penalty, say) is named rather than dropped unseen: a field read below, one
+     * generation_config.json carries for other readers (listed once, at info), or a warning. */
+    {
+        static const std::string_view kRead[] = {
+            "do_sample", "temperature", "top_p", "min_p", "top_k", "no_repeat_ngram_size",
+            "ngram_ban_n", "no_repeat_ngram_window_size", "ngram_window",
+            "no_repeat_ngram_whitelist", "ngram_whitelist", "suppress_tokens" };
+        static const std::string_view kOthers[] = {
+            "bos_token_id", "eos_token_id", "pad_token_id", "decoder_start_token_id",
+            "transformers_version", "_from_model_config", "use_cache" };
+        auto in = [](const auto& set, const std::string& k) {
+            return std::find(std::begin(set), std::end(set), k) != std::end(set);
+        };
+        std::string others;
+        for (auto f = j.begin(); f != j.end(); ++f) {
+            if (in(kRead, f.key())) continue;
+            if (in(kOthers, f.key())) {
+                others += (others.empty() ? "" : ", ") + f.key();
+                continue;
+            }
+            RAD_WARN("%s: %s is ignored: no sampler setting reads it", src,
+                     log_sanitize(f.key()).c_str());
+        }
+        if (!others.empty())
+            RAD_INFO("%s: %s: known, not used by the sampler", src, others.c_str());
+    }
 
     /* `do_sample: false` means greedy, and transformers then ignores every other sampler field,
      * so take nothing else. */
