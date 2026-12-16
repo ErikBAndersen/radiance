@@ -7750,21 +7750,256 @@ TEST(a_qwen4exp_gguf_regroups_its_fused_delta_net_tensors) {
 
 /* llama.cpp counts the MTP block in block_count (nextn_predict_layers after the trunk: blk.40 of
  * Qwen4-35B-A3B's 41). The reader states the trunk alone, so the plugin does not read the MTP
- * block as one more trunk layer; a count that leaves no trunk is refused. */
+ * block as one more trunk layer, and spells the count as mtp_num_hidden_layers, from which the
+ * plugin declares its head; a count that leaves no trunk is refused. */
 TEST(a_qwen4exp_gguf_leaves_its_mtp_block_out_of_the_trunk) {
     const std::string dir = fresh_dir();
+    std::string mtp;
     auto n_layers = [&](std::vector<GKv> more, int* rc) {
         write_gguf(dir + "/n.gguf", qwen4exp_kvs(4, std::move(more)), {});
         Checkpoint ck;
         *rc = ck.open(dir + "/n.gguf");
+        const char* v = *rc == RAD_OK ? ck.meta().get("mtp_num_hidden_layers") : nullptr;
+        mtp = v ? v : "";
         return *rc == RAD_OK ? ck.meta().m.n_layers : (int64_t)-1;
     };
     int rc = 0;
     CHECK_EQ(n_layers({}, &rc), (int64_t)4);
+    CHECK_EQ(mtp, std::string(""));
     CHECK_EQ(n_layers({ { "qwen4exp.nextn_predict_layers", 4, 1, {} } }, &rc), (int64_t)3);
+    CHECK_EQ(mtp, std::string("1"));
     CHECK_EQ(n_layers({ { "qwen4exp.nextn_predict_layers", 4, 4, {} } }, &rc), (int64_t)-1);
     CHECK_EQ(rc, (int)RAD_E_FORMAT);
 }
+
+namespace {
+
+/* A qwen4exp split at test size as unsloth writes one (llama.cpp's gguf-split
+ * --no-tensor-first-split): m-00001-of-00003.gguf the metadata alone (one delta-net layer, Hk = 2, Hv = 6, 32-wide
+ * heads), m-00002-of-00003.gguf part of layer 0, m-00003-of-00003.gguf the rest of it and token_embd. GGUF head p's ssm_a is
+ * -1 - p. Returns the folder. */
+const int64_t kSplitHk = 2, kSplitHv = 6, kSplitH = 64;
+
+std::vector<GKv> with_ratios(std::vector<GKv> kvs, std::vector<int64_t> r) {
+    for (GKv& kv : kvs)
+        if (kv.key == "qwen4exp.attention.compress_ratios") kv.ints = r;
+    return kvs;
+}
+
+GTensor split_f32(const std::string& name, std::vector<uint64_t> ne, std::vector<float> v) {
+    size_t n = 1;
+    for (uint64_t d : ne) n *= (size_t)d;
+    v.resize(n, 0.25f);
+    GTensor t{ name, 0, ne, std::vector<uint8_t>(n * 4) };
+    std::memcpy(t.bytes.data(), v.data(), n * 4);
+    return t;
+}
+
+GTensor split_token_embd() { return split_f32("token_embd.weight", { (uint64_t)kSplitH, 4 }, { 1, 2, 3 }); }
+
+std::string write_metadata_first_split() {
+    const int64_t hk = kSplitHk, hv = kSplitHv, H = kSplitH;
+    const std::string dir = fresh_dir();
+    std::vector<float> a((size_t)hv);
+    for (int64_t p = 0; p < hv; ++p) a[(size_t)p] = -1.0f - (float)p;
+    const std::vector<GTensor> first = {
+        split_f32("blk.0.ssm_a", { (uint64_t)hv }, a),
+        split_f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, {}),
+        split_f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, {}),
+        split_f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, {}),
+    };
+    const std::vector<GTensor> second = {
+        split_f32("blk.0.attn_qkv.weight", { (uint64_t)H, (uint64_t)(2 * hk * 32 + hv * 32) }, {}),
+        split_f32("blk.0.attn_gate.weight", { (uint64_t)H, (uint64_t)(hv * 32) }, {}),
+        split_f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)(2 * hk * 32 + hv * 32) }, {}),
+        split_f32("blk.0.ssm_out.weight", { (uint64_t)(hv * 32), (uint64_t)H }, {}),
+        split_token_embd(),
+    };
+    auto split = [&](int64_t no) {
+        return std::vector<GKv>{ { "split.no", 4, (double)no, {} }, { "split.count", 4, 3, {} },
+                                 { "split.tensors.count", 4, 9, {} } };
+    };
+    write_gguf(dir + "/m-00001-of-00003.gguf", with_ratios(qwen4exp_kvs(1, split(0)), { 4 }), {});
+    write_gguf(dir + "/m-00002-of-00003.gguf", split(1), first);
+    write_gguf(dir + "/m-00003-of-00003.gguf", split(2), second);
+    return dir;
+}
+
+void open_split(Checkpoint& ck, const std::string& dir) {
+    /* 2.11.0 opens a split's other parts beside the first (split.no / split.count / the -0000N-of- names). */
+    REQUIRE_EQ(ck.open(dir + "/m-00001-of-00003.gguf"), RAD_OK);
+}
+
+}  /* namespace */
+
+/* A split whose first file holds the metadata alone has its delta net in the other files: the reader
+ * regroups the value heads and derives A_log once the file completing them is added, not over the
+ * first file's nothing (which would leave every layer in llama.cpp's tiled order, unsaid). */
+TEST(a_qwen4exp_split_with_its_layers_in_later_files_is_laid_out_once_whole) {
+    const int64_t hk = kSplitHk, hv = kSplitHv, R = hv / hk;
+    const std::string dir = write_metadata_first_split();
+    Checkpoint ck;
+    open_split(ck, dir);
+    /* Grouped head h is GGUF head (h % R) * Hk + h / R; A_log = log(-ssm_a), once. */
+    const SrcTensor* sa = ck.find("blk.0.ssm_a");
+    const SrcTensor* al = ck.find("blk.0.ssm_a_log");
+    REQUIRE(sa != nullptr);
+    REQUIRE(al != nullptr);
+    int bad = 0;
+    for (int64_t h = 0; h < hv; ++h) {
+        const float want = -1.0f - (float)((h % R) * hk + h / R);
+        bad += ((const float*)sa->data)[h] != want;
+        bad += ((const float*)al->data)[h] != std::log(-want);
+    }
+    CHECK_EQ(bad, 0);
+    CHECK(ck.meta().get("mtp_num_hidden_layers") == nullptr);
+}
+
+/* llama.cpp's MTP-only file (`-md` for --spec-type draft-mtp) added after the model's: its block joins
+ * the namespace, its copies of trunk tensors are checked equal and read from the trunk, and
+ * nextn_predict_layers becomes mtp_num_hidden_layers; its general.* keys are named, not read. A copy
+ * that differs, a key that differs, a trunk layer's tensor and an MTP block counted twice are
+ * refused. */
+TEST(a_qwen4exp_gguf_takes_llama_cpp_mtp_only_file_beside_it) {
+    const int64_t H = kSplitH;
+    const std::string dir = write_metadata_first_split();
+    /* The MTP file: block_count 2, nextn_predict_layers 1, blk.1 and a copy of token_embd. */
+    auto mtp_kvs = [&](std::vector<GKv> more) {
+        more.push_back({ "qwen4exp.nextn_predict_layers", 4, 1, {} });
+        more.push_back({ "general.name", 8, 0, { "Ckpt" } });
+        return with_ratios(qwen4exp_kvs(2, std::move(more)), { 4, 4 });
+    };
+    const GTensor eh = split_f32("blk.1.nextn.eh_proj.weight", { (uint64_t)(2 * H), (uint64_t)H }, {});
+    const GTensor te = split_token_embd();
+    GTensor te_other = te;
+    te_other.bytes[5] ^= 1;
+    write_gguf(dir + "/mtp.gguf", mtp_kvs({ { "tokenizer.chat_template", 8, 0, { "x" } } }),
+               { te, eh });
+    write_gguf(dir + "/mtp-copy.gguf", mtp_kvs({}), { te_other, eh });
+    /* The base model's MTP file beside a fine-tune: its copy another type (F16 for the trunk's
+     * F32), and one of another vocabulary (shape). */
+    GTensor te_f16{ "token_embd.weight", 1, te.ne, std::vector<uint8_t>(te.bytes.size() / 2) };
+    write_gguf(dir + "/mtp-type.gguf", mtp_kvs({}), { te_f16, eh });
+    write_gguf(dir + "/mtp-shape.gguf", mtp_kvs({}),
+               { split_f32("token_embd.weight", { (uint64_t)H, 5 }, {}), eh });
+    std::vector<GKv> other = mtp_kvs({});
+    for (GKv& kv : other)
+        if (kv.key == "qwen4exp.ssm.state_size") kv.num = 64;
+    write_gguf(dir + "/mtp-key.gguf", other, { eh });
+    write_gguf(dir + "/mtp-trunk.gguf", mtp_kvs({}),
+               { eh, split_f32("blk.0.nextn.enorm.weight", { (uint64_t)H }, {}) });
+    {
+        Checkpoint ck;
+        open_split(ck, dir);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + "/mtp.gguf"); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(has(log, "general.name"));
+        CHECK(has(log, "token_embd.weight equal the trunk's"));
+        const char* n = ck.meta().get("mtp_num_hidden_layers");
+        CHECK_EQ(std::string(n ? n : ""), std::string("1"));
+        CHECK_EQ(ck.meta().m.n_layers, (int64_t)1);
+        CHECK(ck.find("blk.1.nextn.eh_proj.weight") != nullptr);
+        /* An MTP block counted twice. */
+        CHECK_EQ(ck.add_file(dir + "/mtp.gguf"), (int)RAD_E_INVAL);
+    }
+    for (const char* f : { "/mtp-copy.gguf", "/mtp-type.gguf", "/mtp-shape.gguf", "/mtp-key.gguf",
+                           "/mtp-trunk.gguf" }) {
+        Checkpoint ck;
+        open_split(ck, dir);
+        if (ck.add_file(dir + f) != RAD_E_FORMAT) {
+            fprintf(stderr, "    %s was not refused\n", f);
+            CHECK(false);
+        }
+    }
+    /* --mtp-trunk-copies: a differing copy of the trunk's shape is left out, named, and the
+     * trunk's read; another shape, a differing key and a trunk layer's tensor are still refused. */
+    for (const char* f : { "/mtp-copy.gguf", "/mtp-type.gguf" }) {
+        Checkpoint ck;
+        open_split(ck, dir);
+        ck.set_mtp_trunk_copies(true);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + f); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(has(log, "'token_embd.weight' ("));
+        CHECK(has(log, "the MTP head reads the trunk's"));
+        CHECK(has(log, "differing, the trunk's read in their place: token_embd.weight"));
+        const SrcTensor* t = ck.find("token_embd.weight");
+        REQUIRE(t != nullptr);
+        CHECK(t->bytes == (int64_t)te.bytes.size() && std::memcmp(t->data, te.bytes.data(), te.bytes.size()) == 0);
+        const char* n = ck.meta().get("mtp_num_hidden_layers");
+        CHECK_EQ(std::string(n ? n : ""), std::string("1"));
+    }
+    for (const char* f : { "/mtp-shape.gguf", "/mtp-key.gguf", "/mtp-trunk.gguf" }) {
+        Checkpoint ck;
+        open_split(ck, dir);
+        ck.set_mtp_trunk_copies(true);
+        if (ck.add_file(dir + f) != RAD_E_FORMAT) {
+            fprintf(stderr, "    %s was not refused with --mtp-trunk-copies\n", f);
+            CHECK(false);
+        }
+    }
+}
+
+/* The MTP file's per-layer tables run one entry past the trunk's (AMD Loom's Qwen4-35B-A3B
+ * recurrent_layers: 40 and 41): the trunk's entries equal and the extra one an attention layer's
+ * are read and named; another prefix, another length, or an MTP block marked recurrent (the plugin
+ * builds it from an attention layer's tensors) are refused by key. */
+TEST(a_qwen4exp_mtp_file_may_extend_per_layer_tables_by_its_block) {
+    const int64_t H = kSplitH;
+    const std::string dir = write_metadata_first_split();
+    auto with_recurrent = [&](std::vector<GKv> kvs, std::vector<int64_t> r) {
+        kvs.push_back({ "qwen4exp.attention.recurrent_layers", 9, 0, {}, std::move(r) });
+        return kvs;
+    };
+    /* The first file again, with a one-entry schedule (the layer is a delta net). */
+    write_gguf(dir + "/m-00001-of-00003.gguf",
+               with_recurrent(with_ratios(qwen4exp_kvs(1, { { "split.no", 4, 0, {} },
+                                                            { "split.count", 4, 3, {} },
+                                                            { "split.tensors.count", 4, 9, {} } }),
+                                          { 4 }), { 1 }), {});
+    const GTensor eh = split_f32("blk.1.nextn.eh_proj.weight", { (uint64_t)(2 * H), (uint64_t)H }, {});
+    auto mtp = [&](const char* name, std::vector<int64_t> r) {
+        std::vector<GKv> kvs = with_ratios(qwen4exp_kvs(2, { { "qwen4exp.nextn_predict_layers", 4, 1, {} } }),
+                                           { 4, 4 });
+        write_gguf(dir + name, with_recurrent(kvs, std::move(r)), { eh });
+    };
+    mtp("/ok.gguf", { 1, 0 });
+    mtp("/prefix.gguf", { 0, 0 });
+    mtp("/short.gguf", { 1 });
+    mtp("/long.gguf", { 1, 0, 0 });
+    mtp("/recurrent.gguf", { 1, 1 });
+    {
+        Checkpoint ck;
+        open_split(ck, dir);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + "/ok.gguf"); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(has(log, "qwen4exp.attention.recurrent_layers (1 extra entry: 0)"));
+        CHECK(has(log, "qwen4exp.attention.compress_ratios (1 extra entry: 4)"));
+        const char* n = ck.meta().get("mtp_num_hidden_layers");
+        CHECK_EQ(std::string(n ? n : ""), std::string("1"));
+    }
+    for (const char* f : { "/prefix.gguf", "/short.gguf", "/long.gguf" }) {
+        Checkpoint ck;
+        open_split(ck, dir);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + f); });
+        if (rc != RAD_E_FORMAT || !has(log, "differ from") || !has(log, "qwen4exp.attention.recurrent_layers")) {
+            fprintf(stderr, "    %s was not refused by name (rc %d)\n", f, rc);
+            CHECK(false);
+        }
+    }
+    {
+        Checkpoint ck;
+        open_split(ck, dir);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + "/recurrent.gguf"); });
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+        CHECK(has(log, "qwen4exp.attention.recurrent_layers marks the MTP block"));
+    }
+}
+
 namespace {
 
 /* A qwen35 GGUF's header as llama.cpp's converter writes Qwen3.5 (prism-ml's Ternary Bonsai 2 and
@@ -7996,6 +8231,129 @@ TEST(a_qwen35_gguf_keeps_a_grouped_hadamard_folded_ssm_out_and_regroups_the_rest
     }
 }
 
+/* Bonsai 2.5 27B's MTP block (blk.64 after its 64 trunk blocks) cut to blk.1 after a trunk of one
+ * delta net with three value heads a key head (Hk = 2, Hv = 6): llama.cpp's nextn.* tensors and a
+ * full-attention layer's, Q4_0 linears and F32 vectors, none in prism.hadamard's list. The reader
+ * counts the trunk alone and keeps the block's tensors as stored, while the delta net's value
+ * heads beside them are regrouped (the control): the block holds no value heads. Under the names
+ * qwen35_fp8 declares the GGUF's draft head by (rad_block_mtp_q.h), each linear resolves as
+ * imported Q4_0 blocks with no transform, gate|up joined, and each norm as a kept float. */
+TEST(a_qwen35_gguf_keeps_its_mtp_block_as_stored_and_resolves_it_for_the_draft_head) {
+    const int64_t hk = 2, hv = 6, H = 64;
+    std::vector<GTensor> ts = qwen35_gdn_layer(hk, hv);
+    const size_t n_trunk = ts.size();
+    auto q4 = [](const char* name, int64_t rows, int64_t cols, int salt) {
+        GTensor t{ name, 2, { (uint64_t)cols, (uint64_t)rows }, {} };
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t blk = 0; blk < cols / 32; ++blk) {
+                const uint16_t d = h16(0.03125f * (float)(1 + (r + blk + salt) % 5));
+                t.bytes.push_back((uint8_t)d);
+                t.bytes.push_back((uint8_t)(d >> 8));
+                for (int j = 0; j < 16; ++j)
+                    t.bytes.push_back((uint8_t)((r * 13 + blk * 7 + j * 3 + salt) & 0xff));
+            }
+        return t;
+    };
+    auto vec = [](const char* name, int64_t n, int salt) {
+        GTensor t{ name, 0, { (uint64_t)n }, {} };
+        for (int64_t i = 0; i < n; ++i) {
+            const float v = 1.0f + 0.0625f * (float)((i * 5 + salt) % 11 - 5);
+            const uint8_t* p = (const uint8_t*)&v;
+            t.bytes.insert(t.bytes.end(), p, p + 4);
+        }
+        return t;
+    };
+    const int64_t hd = 32, nq = 2, nkv = 1, ff = 128;
+    ts.push_back(q4("blk.1.nextn.eh_proj.weight", H, 2 * H, 1));
+    ts.push_back(vec("blk.1.nextn.enorm.weight", H, 2));
+    ts.push_back(vec("blk.1.nextn.hnorm.weight", H, 3));
+    ts.push_back(vec("blk.1.nextn.shared_head_norm.weight", H, 4));
+    ts.push_back(vec("blk.1.attn_norm.weight", H, 5));
+    ts.push_back(q4("blk.1.attn_q.weight", 2 * nq * hd, H, 6));
+    ts.push_back(q4("blk.1.attn_k.weight", nkv * hd, H, 7));
+    ts.push_back(q4("blk.1.attn_v.weight", nkv * hd, H, 8));
+    ts.push_back(vec("blk.1.attn_q_norm.weight", hd, 9));
+    ts.push_back(vec("blk.1.attn_k_norm.weight", hd, 10));
+    ts.push_back(q4("blk.1.attn_output.weight", H, nq * hd, 11));
+    ts.push_back(vec("blk.1.post_attention_norm.weight", H, 12));
+    ts.push_back(q4("blk.1.ffn_gate.weight", ff, H, 13));
+    ts.push_back(q4("blk.1.ffn_up.weight", ff, H, 14));
+    ts.push_back(q4("blk.1.ffn_down.weight", H, ff, 15));
+    ts.push_back(q8_tensor("token_embd.weight", 4, H, 16));
+    ts.push_back(q8_tensor("output.weight", 4, H, 17));
+    const size_t n_mtp_end = ts.size() - 2;
+
+    /* The 27B's metadata (version 1, its own folded head, explicit signs, grouped value heads), at
+     * a 32-wide block for the cut model. */
+    Prism pr;
+    pr.names = { "output.weight", "blk.0.attn_qkv.weight" };
+    pr.inverse = { "token_embd.weight" };
+    pr.grouped = true;
+    pr.signs_for({ H });
+    std::vector<GKv> more;
+    for (const GKv& kv : pr.kvs())
+        if (kv.key.rfind("prism.hadamard.", 0) == 0) more.push_back(kv);
+    more.push_back({ "qwen35.nextn_predict_layers", 4, 1, {} });
+    const std::string p = fresh_dir() + "/q35-mtp.gguf";
+    write_gguf(p, qwen35_kvs(2, hk, hv, more), ts);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(p), RAD_OK);
+    CHECK_EQ(ck.meta().m.n_layers, (int64_t)1);
+    const char* mtp = ck.meta().get("mtp_num_hidden_layers");
+    CHECK_EQ(std::string(mtp ? mtp : ""), std::string("1"));
+
+    /* The control: the trunk's value-indexed rows moved. */
+    {
+        const SrcTensor* t = ck.find("blk.0.attn_gate.weight");
+        REQUIRE(t != nullptr);
+        CHECK(std::memcmp(t->data, ts[1].bytes.data(), ts[1].bytes.size()) != 0);
+    }
+    /* The block: every tensor present, its type and bytes as written. */
+    for (size_t i = n_trunk; i < n_mtp_end; ++i) {
+        const SrcTensor* t = ck.find(ts[i].name);
+        if (!t) fprintf(stderr, "    %s is not read\n", ts[i].name.c_str());
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->ggml, ts[i].type);
+        REQUIRE_EQ(t->bytes, (int64_t)ts[i].bytes.size());
+        CHECK(std::memcmp(t->data, ts[i].bytes.data(), ts[i].bytes.size()) == 0);
+    }
+
+    Program prog;
+    prog.name_map.push_back(map("mtp.fc.weight", RAD_MAP_COPY, { "blk.1.nextn.eh_proj.weight" }));
+    prog.name_map.push_back(map("mtp.pre_fc_norm_embedding.weight", RAD_MAP_COPY,
+                                { "blk.1.nextn.enorm.weight" }));
+    prog.name_map.push_back(map("mtp.norm.weight", RAD_MAP_COPY,
+                                { "blk.1.nextn.shared_head_norm.weight" }));
+    prog.name_map.push_back(map("blk.1.attn_qg.weight", RAD_MAP_COPY, { "blk.1.attn_q.weight" }));
+    prog.name_map.push_back(map("blk.1.attn_output.weight", RAD_MAP_COPY,
+                                { "blk.1.attn_output.weight" }));
+    prog.name_map.push_back(map("blk.1.ffn_gate_up.weight", RAD_MAP_CONCAT,
+                                { "blk.1.ffn_gate.weight", "blk.1.ffn_up.weight" }));
+    prog.name_map.push_back(map("blk.1.ffn_down.weight", RAD_MAP_COPY, { "blk.1.ffn_down.weight" }));
+    const RadEncoding q4e = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q4_0);
+    std::string why;
+    const struct { const char* name; int64_t rows, cols; } lin[] = {
+        { "mtp.fc.weight", H, 2 * H },          { "blk.1.attn_qg.weight", 2 * nq * hd, H },
+        { "blk.1.attn_output.weight", H, nq * hd }, { "blk.1.ffn_gate_up.weight", 2 * ff, H },
+        { "blk.1.ffn_down.weight", H, ff },
+    };
+    for (const auto& l : lin) {
+        CkptWeight w;
+        const int rc = ckpt_resolve(ck, prog, l.name, false, &w, &why);
+        if (rc != RAD_OK) fprintf(stderr, "    %s: %s\n", l.name, why.c_str());
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(w.imported && w.ggml_blocks && !w.had && !w.enc.transform[0]);
+        CHECK(rad_enc_equal(&w.enc, &q4e));
+        CHECK_EQ(w.rows, l.rows);
+        CHECK_EQ(w.cols, l.cols);
+    }
+    for (const char* n : { "mtp.pre_fc_norm_embedding.weight", "mtp.norm.weight" }) {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, n, false, &w, &why), RAD_OK);
+        CHECK(w.trivial && !w.had && !w.ggml_blocks);
+    }
+}
+
 /* The 2B's delta net has as many value heads as key heads (R = 1): llama.cpp's tiled order is the
  * grouped one, so nothing moves, a folded ssm_out needs no gdn_v_grouped, and A_log is still
  * derived from ssm_a. */
@@ -8037,3 +8395,129 @@ TEST(a_qwen35_gguf_whose_layer_schedule_disagrees_with_its_interval_is_refused) 
     CHECK_EQ(open({ 1, 0, 1, 1 }, 0), (int)RAD_E_UNSUPPORTED);
 }
 
+/* A GGUF added beside a GGUF (rad-convert --add) joins its tensors to the namespace: a split's
+ * second file, or Qwen4-35B-A3B's engram file, whose only tensor is the n-gram table. llama.cpp
+ * states no padding divisor for that table, so the reader takes it from the table's rows (the
+ * hash's 300 + 301 rows padded to 1024 is 512), whichever file the table is in. A table no padding
+ * of the hash gives, a file that is not a GGUF and a tensor already present are refused. */
+TEST(a_gguf_added_beside_a_gguf_joins_its_namespace_and_states_the_table_divisor) {
+    const std::string dir = fresh_dir();
+    const std::vector<GKv> ple = {
+        { "qwen4exp.ple.layers", 9, 0, {}, { 1 } },
+        { "qwen4exp.ple.layer_multipliers", 9, 0, {}, { 3, 5, 7 } },
+        { "qwen4exp.ple.head_vocab_sizes", 9, 0, {}, { 300, 301 } },
+        { "qwen4exp.ple.head_offsets", 9, 0, {}, { 0, 300 } },
+    };
+    auto table = [](int64_t rows) {
+        return GTensor{ "per_layer_token_embd.weight", 0, { 4, (uint64_t)rows },
+                        std::vector<uint8_t>((size_t)(rows * 16), 0) };
+    };
+    auto divisor = [](const Checkpoint& ck) {
+        const char* d = ck.meta().get("qwen4exp.make_ngram_vocab_size_divisible_by");
+        return d ? std::string(d) : std::string();
+    };
+    write_gguf(dir + "/part1.gguf", qwen4exp_kvs(2, ple), {});
+    write_gguf(dir + "/table.gguf_file", {}, { table(1024) });
+    write_gguf(dir + "/other.gguf_file", {}, { table(1000) });
+    write_gguf(dir + "/both.gguf", qwen4exp_kvs(2, ple), { table(1024) });
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/part1.gguf"), RAD_OK);
+        CHECK(ck.find("per_layer_token_embd.weight") == nullptr);
+        CHECK_EQ(divisor(ck), std::string("128"));
+        REQUIRE_EQ(ck.add_file(dir + "/table.gguf_file"), RAD_OK);
+        const SrcTensor* t = ck.find("per_layer_token_embd.weight");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->shape[0], (int64_t)1024);
+        CHECK_EQ(t->shape[1], (int64_t)4);
+        CHECK_EQ(divisor(ck), std::string("512"));
+        /* The same tensor again. */
+        CHECK_EQ(ck.add_file(dir + "/table.gguf_file"), (int)RAD_E_INVAL);
+    }
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/part1.gguf"), RAD_OK);
+        CHECK_EQ(ck.add_file(dir + "/other.gguf_file"), (int)RAD_E_FORMAT);
+    }
+    {
+        std::ofstream(dir + "/junk.gguf_file") << "not a gguf";
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/part1.gguf"), RAD_OK);
+        CHECK_EQ(ck.add_file(dir + "/junk.gguf_file"), (int)RAD_E_FORMAT);
+    }
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/both.gguf"), RAD_OK);
+        CHECK_EQ(divisor(ck), std::string("512"));
+    }
+}
+
+/* A table added beside a GGUF that holds its own takes that one's place, as llama.cpp's loader
+ * lets an external PLE file do: LeanQwen-35B-A3B's Q4_K_M keeps its table as Q5_0, and the
+ * release's Q8_0 table is used instead. The log names both files
+ * and types, and the divisor follows the added table's rows (640 is the hash's 601 rows padded to
+ * 128, 1024 to 512). Only a file that holds the table alone replaces, and only the first file's
+ * table: a second table after it, a file with more than the table, and any other name already
+ * present are refused, the error naming the file that holds it. */
+TEST(a_table_added_beside_a_gguf_that_holds_one_takes_its_place) {
+    const std::string dir = fresh_dir();
+    const std::vector<GKv> ple = {
+        { "qwen4exp.ple.layers", 9, 0, {}, { 1 } },
+        { "qwen4exp.ple.layer_multipliers", 9, 0, {}, { 3, 5, 7 } },
+        { "qwen4exp.ple.head_vocab_sizes", 9, 0, {}, { 300, 301 } },
+        { "qwen4exp.ple.head_offsets", 9, 0, {}, { 0, 300 } },
+    };
+    /* Rows of 32 values: 22 bytes a row in Q5_0, 34 in Q8_0. */
+    auto table = [](uint32_t type, size_t row_bytes, int64_t rows, uint8_t fill) {
+        return GTensor{ "per_layer_token_embd.weight", type, { 32, (uint64_t)rows },
+                        std::vector<uint8_t>((size_t)rows * row_bytes, fill) };
+    };
+    const GTensor embd{ "token_embd.weight", 0, { 64, 4 }, std::vector<uint8_t>(64 * 4 * 4, 0) };
+    auto divisor = [](const Checkpoint& ck) {
+        const char* d = ck.meta().get("qwen4exp.make_ngram_vocab_size_divisible_by");
+        return d ? std::string(d) : std::string();
+    };
+    write_gguf(dir + "/lean.gguf", qwen4exp_kvs(2, ple), { embd, table(6, 22, 640, 0x55) });
+    write_gguf(dir + "/q8.gguf_file", {}, { table(8, 34, 1024, 0x77) });
+    write_gguf(dir + "/q8b.gguf_file", {}, { table(8, 34, 1024, 0x99) });
+    write_gguf(dir + "/more.gguf_file", {}, { table(8, 34, 1024, 0x77), embd });
+    write_gguf(dir + "/embd.gguf_file", {}, { embd });
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/lean.gguf"), RAD_OK);
+        const SrcTensor* t = ck.find("per_layer_token_embd.weight");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->ggml, 6u);
+        CHECK_EQ(divisor(ck), std::string("128"));
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + "/q8.gguf_file"); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(log.find(dir + "/q8.gguf_file: 'per_layer_token_embd.weight' (q8_0) replaces the "
+                       "one " + dir + "/lean.gguf holds (q5_0)") != std::string::npos);
+        t = ck.find("per_layer_token_embd.weight");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->ggml, 8u);
+        CHECK_EQ(t->shape[0], (int64_t)1024);
+        CHECK_EQ(t->shape[1], (int64_t)32);
+        CHECK_EQ(t->bytes, (int64_t)(1024 * 34));
+        CHECK_EQ(((const uint8_t*)t->data)[0], 0x77);
+        CHECK_EQ(divisor(ck), std::string("512"));
+        CHECK(ck.find("token_embd.weight") != nullptr);
+        /* A second table: the first added file's is not the GGUF's own. */
+        const std::string again = stderr_of([&] { rc = ck.add_file(dir + "/q8b.gguf_file"); });
+        CHECK_EQ(rc, (int)RAD_E_INVAL);
+        CHECK(again.find("is already in " + dir + "/q8.gguf_file") != std::string::npos);
+        CHECK_EQ(((const uint8_t*)ck.find("per_layer_token_embd.weight")->data)[0], 0x77);
+    }
+    for (const char* f : { "/more.gguf_file", "/embd.gguf_file" }) {
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/lean.gguf"), RAD_OK);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + f); });
+        CHECK_EQ(rc, (int)RAD_E_INVAL);
+        CHECK(log.find("is already in " + dir + "/lean.gguf") != std::string::npos);
+    }
+    log_set_level(was);
+}
