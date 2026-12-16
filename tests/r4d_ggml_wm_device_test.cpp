@@ -22,6 +22,7 @@
 #include "lq_ggml_dequant.h"
 #include "lq_ggml_planes.h"
 #include <algorithm>
+#include <cstddef>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -66,6 +67,12 @@ struct Wt {
                     const uint16_t d = (uint16_t)(0x1c00u + g() % 0x0800u);
                     p[0] = (uint8_t)(d & 0xffu);
                     p[1] = (uint8_t)(d >> 8);
+                }
+        if (ty.type == 29)   /* iq1_m has no d field: its top nibbles are in the scale words; a normal small f16 */
+            for (int n = 0; n < N; ++n)
+                for (int b = 0; b < K / qk; ++b) {
+                    uint8_t& hi = w[(size_t)n * rb + (size_t)b * bb + offsetof(lq::ggml::block_iq1_m, scales) + 7];
+                    hi = (uint8_t)((hi & 0x0Fu) | 0x10u);
                 }
         v.resize((size_t)N * K);
         for (int n = 0; n < N; ++n) dq(&w[(size_t)n * rb], &v[(size_t)n * K], K);
@@ -239,6 +246,12 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         { "q5_1", 7,  { 0, 2 } },   /* Unsloth's Qwen3.8-Flash-Next UD-Q4_K_XL: most down experts */
         { "q5_0", 6,  { 0 } },      /* Swift 1.5 Flash-Next Q4_K_M: down experts where Q4_K was asked */
         { "q4_1", 3,  { 0, 2 } },   /* Q4_1 files and the Q4_K_M mixes' small tensors */
+        { "q2_K", 10, { 80, 82 } },
+        { "q3_K", 11, { 108 } },
+        { "iq2_xs", 17, { 0 } },
+        { "iq2_s", 22, { 0 } },
+        { "iq3_s", 21, { 0 } },
+        { "iq1_m", 29, {} },        /* d in the scale words' top nibbles (Wt sets them) */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
@@ -275,7 +288,10 @@ TEST(ggml_device_rows_in_the_decode_bands_match_the_dequant) {
         { "q2_0", 42, { 0 } },  { "q1_0", 41, { 0 } },    /* Prism's Bonsai files */
         { "q5_1", 7,  { 0, 2 } },                         /* Flash-Next's down experts */
         { "q5_0", 6,  { 0 } },                            /* Swift 1.5 Flash-Next's (Q4_K_M) */
-        { "q4_1", 3,  { 0, 2 } },
+        { "q4_1", 3,  { 0, 2 } },                         { "q2_K", 10, { 80, 82 } },
+        { "q3_K", 11, { 108 } },                          { "iq2_xs", 17, { 0 } },
+        { "iq2_s", 22, { 0 } },                           { "iq3_s", 21, { 0 } },
+        { "iq1_m", 29, {} },
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
