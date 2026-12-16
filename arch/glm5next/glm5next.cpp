@@ -5,6 +5,12 @@
  * its vision tower is declared when the container carries it and the deployment asks for an
  * encoder. docs/ARCHITECTURES.md describes the model and its traps.
  *
+ * A llama.cpp GGUF (`glm5-next`, the `gguf_source` meta) is served from its blocks: the reader
+ * re-spells its tensors under the release's names and rebuilds kv_b and A_log
+ * (Checkpoint::glm5next_layouts), so the same declaration reads it. Its linears are llama.cpp's
+ * blocks (LinearQ's ggml branch), its experts the file's stacks (moe_gemm_ggml), its embedding and
+ * head embed_lookup_ggml and logits_gemm_ggml. Its MTP block is not served as a draft head.
+ *
  * The blocks live in arch/common (installed as <arch/...>), one a file:
  *
  *   rad_block_glm_mhc.h       ManifoldConn   the four-stream residual read and write
@@ -74,6 +80,11 @@ struct Model {
      * plane. */
     bool trunk_rot = false;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
+    /* A llama.cpp GGUF (the reader's `gguf_source`): the routed experts are its stacks, and the
+     * embedding and head are read as the blocks they are stored in where they are (tok_ggml,
+     * head_ggml: ggml_type_of's name, null otherwise). */
+    bool gguf = false;
+    const char *tok_ggml = nullptr, *head_ggml = nullptr;
     bool norm_fed = false;
     rad_kvgroup latent = 0, index = 0, tail = 0, state = 0, conv = 0;
     /* The KDA state cache's element type (RadBuildCtx::state_dtype): f32, or f16 under
@@ -406,7 +417,16 @@ static MoeQ::Src moe_source(const Model& m, Names& nm, int l) {
     s.norm = nm.ckpt("%s.post_attention_layernorm.weight", pre);
     s.router = nm.ckpt("%s.mlp.gate.weight", pre);
     s.router_bias = nm.ckpt("%s.mlp.gate.e_score_correction_bias", pre);
-    s.experts = nm.ckpt("%s.mlp.experts", pre);
+    if (m.gguf) {
+        /* llama.cpp's stacks, gate and up apart ([288, 2048, 4096] each, [288, 4096, 2048] down),
+         * one expert a dim-0 slice; the release has no stacked spelling, so the reader keeps
+         * llama.cpp's names for them. */
+        s.experts_gate = nm.ckpt("blk.%d.ffn_gate_exps.weight", l);
+        s.experts_up = nm.ckpt("blk.%d.ffn_up_exps.weight", l);
+        s.experts_down = nm.ckpt("blk.%d.ffn_down_exps.weight", l);
+    } else {
+        s.experts = nm.ckpt("%s.mlp.experts", pre);
+    }
     s.shared = nm.ckpt("%s.mlp.shared_experts", pre);
     // EXPERT PARALLELISM AT TP: each rank owns 288/world WHOLE experts (the contiguous
     // window [expert_base, expert_base+n_expert) of the checkpoint's numbering), which the
@@ -620,8 +640,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto& nm = m.nm;
     m.form = ctx->tp_attn_rows ? GlmMla::Form::rows : GlmMla::Form::heads;
     RAD_ARCH_TRY(geometry(g, meta, ctx, world));
+    m.gguf = cfg(meta, "gguf_source", 0) != 0;
     const bool want_mtp = rad_ctx_draft_head(ctx) != 0;
-    m.whole_experts = world == 2 || (world > 2 && (ctx->expert_file_tier ||
+    /* The draft head reads a bf16 embedding and eh_proj (GlmMtp), and a GGUF's are Q8_0 blocks;
+     * its MTP block stays in the container unread. */
+    if (m.gguf && want_mtp) {
+        fprintf(stderr, "radiance: glm5next: the GGUF's MTP block (blk.45) is not served as a "
+                        "draft head; serve with num-speculative-tokens: 0\n");
+        return RAD_E_UNSUPPORTED;
+    }
+    /* A GGUF's experts are llama.cpp's blocks, which moe_gemm_ggml reads whole (MoeQ refuses a
+     * width slice of them): whole on their rank at every world, one rank included. */
+    m.whole_experts = m.gguf || world == 2 || (world > 2 && (ctx->expert_file_tier ||
                                                    !experts_split_by_width(
                                                        b, nm, world,
                                                        want_mtp ? &m.mtp.nm : nullptr)));
@@ -717,19 +747,44 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("lm_head.weight")));
     RAD_ARCH_TRY(
         map_copy(b, nm.f("output_norm.weight"), nm.ckpt("model.language_model.norm.weight")));
-    m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, 4096 }, RAD_ACCESS_VOCAB,
-                     RAD_SHARD_ROW, grp_model());
-    m.head = decl_w(b, nm.f("output.weight"), RAD_BF16, { g.n_vocab, 4096 }, RAD_ACCESS_VOCAB,
-                    RAD_SHARD_ROW, grp_model());
+    /* A GGUF's embedding and head (Q8_0 in llama.cpp's files) are read as the blocks they are
+     * stored in, by embed_lookup_ggml and logits_gemm_ggml, as qwen4exp reads its own. A block's
+     * values run along n_embd, so the vocabulary's row split is unchanged. */
+    {
+        RadEncoding te{}, he{};
+        int64_t tb = 0, hb = 0;
+        if (weight_enc(b, nm.f("token_embd.weight"), &te)) m.tok_ggml = ggml_type_of(te, &tb);
+        if (weight_enc(b, nm.f("output.weight"), &he)) m.head_ggml = ggml_type_of(he, &hb);
+        if ((m.tok_ggml && 4096 % tb) || (m.head_ggml && 4096 % hb)) {
+            fprintf(stderr, "radiance: glm5next: the embedding or head is GGUF %s, whose blocks do "
+                            "not divide 4096\n", m.tok_ggml ? m.tok_ggml : m.head_ggml);
+            return RAD_E_SHAPE;
+        }
+        m.token = decl_w(b, nm.f("token_embd.weight"),
+                         m.tok_ggml ? ggml_codes_dtype(te) : (uint32_t)RAD_BF16, { g.n_vocab, 4096 },
+                         RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+        m.head = decl_w(b, nm.f("output.weight"),
+                        m.head_ggml ? ggml_codes_dtype(he) : (uint32_t)RAD_BF16, { g.n_vocab, 4096 },
+                        RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    }
     m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { 4096 }, RAD_ACCESS_PER_TOKEN,
                           RAD_SHARD_NONE, grp_model());
-    m.embed = rw(b,
-                 RAD_OP(b, "embed_lookup",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", 4096),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
-                                   RAD_INT("vocab_offset", g.vocab_off)),
-                        RAD_WEIGHTS(m.token)),
-                 {}, { m.x });
+    m.embed = m.tok_ggml
+                  ? rw(b,
+                       RAD_OP(b, "embed_lookup_ggml",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", 4096),
+                                         RAD_INT("n_vocab", g.n_vocab), RAD_STR("type", m.tok_ggml),
+                                         RAD_STR("dtype", "bf16"),
+                                         RAD_INT("vocab_offset", g.vocab_off)),
+                              RAD_WEIGHTS(m.token)),
+                       {}, { m.x })
+                  : rw(b,
+                       RAD_OP(b, "embed_lookup",
+                              RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", 4096),
+                                         RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
+                                         RAD_INT("vocab_offset", g.vocab_off)),
+                              RAD_WEIGHTS(m.token)),
+                       {}, { m.x });
     // The encoder's rows overwrite the lookup before its reduction (MediaRows).
     m.media = GlmVision::present(meta) && ctx->max_enc_patches > 0;
     if (m.media) RAD_ARCH_TRY(m.mrows.declare(b, g.max_tok, 4096, m.x));
@@ -755,12 +810,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                          RAD_NOWEIGHTS),
                   { m.final_hidden }, { m.logit_input });
     m.head_op =
-        rw(b,
-           RAD_OP(b, "logits_gemm",
-                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows), RAD_INT("n_vocab", g.n_vocab),
-                             RAD_INT("n_embd", 4096), RAD_STR("dtype", "bf16")),
-                  RAD_WEIGHTS(m.head)),
-           { m.logit_input }, { m.logits });
+        m.head_ggml
+            ? rw(b,
+                 RAD_OP(b, "logits_gemm_ggml",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                   RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", 4096),
+                                   RAD_STR("type", m.head_ggml), RAD_STR("dtype", "bf16")),
+                        RAD_WEIGHTS(m.head)),
+                 { m.logit_input }, { m.logits })
+            : rw(b,
+                 RAD_OP(b, "logits_gemm",
+                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                   RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", 4096),
+                                   RAD_STR("dtype", "bf16")),
+                        RAD_WEIGHTS(m.head)),
+                 { m.logit_input }, { m.logits });
     if (rad_ctx_draft_head(ctx)) {
         GlmMtp::Wire tw{ m.final_hidden, m.logits, m.token, m.head };
         RAD_ARCH_TRY(m.mtp.declare_inputs(b, g, tw, m.media));
@@ -774,7 +838,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     rad_note(b,
              "GLM-5.3: TP%d, 45 mHC layers, 34 KDA + 11 sparse MLA, %s trunk, native MTP "
              "%s, vision %s",
-             world, m.trunk_rot ? "IQ8R" : "bf16", m.have_mtp ? "enabled" : "disabled",
+             world, m.trunk_rot ? "IQ8R" : m.gguf ? "GGUF-block" : "bf16",
+             m.have_mtp ? "enabled" : "disabled",
              m.media ? "enabled" : "disabled");
     return RAD_OK;
 }
@@ -850,7 +915,9 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     /* The MLA block declares the streamed store and the resolve (rad_block_glm_mla.h). */
     out->kv_stream_ok = 1;
-    if (cfg(meta, "num_nextn_predict_layers", 0) == 1) out->draft_depth = GlmMtp::kDepth;
+    /* A GGUF's MTP block is not served as a draft head (declare refuses it). */
+    if (cfg(meta, "num_nextn_predict_layers", 0) == 1 && !cfg(meta, "gguf_source", 0))
+        out->draft_depth = GlmMtp::kDepth;
     // The tower's merged block, so a pass size the core picks itself is whole output rows.
     if (GlmVision::present(meta)) {
         const int64_t k = rad_meta_geti(meta, "vision_config.spatial_merge_size", 0);
@@ -875,6 +942,15 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_PROBE(glm5next)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(glm5next, "glm5next", "", "0.1.0",
-                "GLM-5.3-Flash mixed MXFP4/FP8, mHC/KDA/MLA and native serial MTP")
+/* A GGUF's general.file_type names only its quantiser's base type; each weight is served by the
+ * encoding it is stored in. 15 is llama.cpp's Q4_K_M (Unsloth's UD-Q4_K_XL says 15); 7, 17 and 18
+ * (Q8_0, Q5_K_M, Q6_K) are block types the ggml ops read, untested with this model. */
+RAD_ARCH_PLUGIN_CLAIMS(glm5next, "0.1.0",
+                       "GLM-5.3-Flash mixed MXFP4/FP8, mHC/KDA/MLA and native serial MTP, or a "
+                       "llama.cpp GGUF from its blocks",
+                       { "glm5next", "",              0,                         0 },
+                       { "glm5next", "gguf_ftype_7",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "glm5next", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "glm5next", "gguf_ftype_17", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "glm5next", "gguf_ftype_18", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
 #endif
