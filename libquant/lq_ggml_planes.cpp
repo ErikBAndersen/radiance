@@ -30,12 +30,16 @@
  *            zero bf16 [1x32] = -delta
  *   iq1_m    codes u11 [1x8]; grid i8 {2048x8}; scale u4 [1x16] = 2ls+1; scale.1 f16 [1x256] = d
  *            (assembled from the scale words' top nibbles); zero bf16 [1x8] = -delta
+ *   q2_0     codes u2 = q; table i8 {1x4} = {-1, 0, 1, 2}; scale f16 [1x64] = d
+ *   q1_0     codes u1 = the bit; table i8 {1x2} = {-1, +1}; scale f16 [1x128] = d
  *
  * Each line is llama.cpp's dequantize_row_<type> rewritten in the affine order (q = code | grid |
  * table, negated by its sign, less its zero, times every scale level, less every min level):
- * q4_1's `q*d + m` is `q*d - (-m)`, iq1's `dl*(grid + delta)` is `(grid - (-delta))*scale*d`, and
- * the IQ2/IQ3 `d*(0.5 + ls)*0.25` is `(2ls+1)*d/8`. Nothing is rounded: every plane holds a block
- * value exactly, so the planes convert back to the same GGUF blocks.
+ * q4_1's `q*d + m` is `q*d - (-m)`, iq1's `dl*(grid + delta)` is `(grid - (-delta))*scale*d`, the
+ * IQ2/IQ3 `d*(0.5 + ls)*0.25` is `(2ls+1)*d/8`, q2_0's `(q - 1)*d` is `table[q]*d` and q1_0's
+ * `bit ? d : -d` is `table[bit]*d` (q2_0's table keeps the code for +2, which Prism's ternary files
+ * never write, so any block comes back). Nothing is rounded: every plane holds a block value
+ * exactly, so the planes convert back to the same GGUF blocks.
  *
  * The 1/8 and 1/4 are a per-tensor level, not folded into d. d/8 in f16 is exact only while it
  * stays normal (d >= 2^-11), and an IQ2 d is about a super-block's largest value over 155. On
@@ -334,6 +338,24 @@ void unpack_iq4_xs(const void* v, int64_t nb, uint8_t* const* row) {
     s.flush();
 }
 
+/* q2_0 and q1_0: value j's two bits (one bit) are where the u2 (u1) plane keeps element j, so a
+ * block's codes are its qs bytes as they are. */
+void unpack_q2_0(const void* v, int64_t nb, uint8_t* const* row) {
+    const block_q2_0* b = (const block_q2_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        std::memcpy(row[0] + (QK2_0 / 4) * i, b[i].qs, QK2_0 / 4);
+        put16(row[2], i, b[i].d);
+    }
+}
+
+void unpack_q1_0(const void* v, int64_t nb, uint8_t* const* row) {
+    const block_q1_0* b = (const block_q1_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        std::memcpy(row[0] + (QK1_0 / 8) * i, b[i].qs, QK1_0 / 8);
+        put16(row[2], i, b[i].d);
+    }
+}
+
 /* IQ2 and IQ3: a sign byte covers eight values, bit j for value j. That is the u1 plane's own
  * order, so a group of eight's signs is one byte of it. */
 void unpack_iq2_xxs(const void* v, int64_t nb, uint8_t* const* row) {
@@ -529,11 +551,99 @@ void pack_q8_0(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+/* q4_0's codes are q - 8 in four bits (unpack_q4_0's q ^ 8), its scale the second plane. */
+void pack_q4_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q4_0* b = (block_q4_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int j = 0; j < 16; ++j)
+            b[i].qs[j] = (uint8_t)((nib(row[0], 32 * i + j) ^ 8) | (nib(row[0], 32 * i + j + 16) ^ 8) << 4);
+        b[i].d = get16(row[1], i);
+    }
+}
+
+/* q5_0: unpack_q5_0 run backwards. Its codes are q - 16 in five bits, so q is the code with the
+ * top bit flipped; value j's four low bits go to qs[j % 16] (j < 16 low nibble, else high), its
+ * fifth to bit j of qh; d is the scale plane. */
+void pack_q5_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q5_0* b = (block_q5_0*)v;
+    BitsIn c(row[0]);
+    uint8_t q[QK5_0];
+    for (int64_t i = 0; i < nb; ++i) {
+        uint32_t qh = 0;
+        for (int j = 0; j < QK5_0; ++j) {
+            q[j] = (uint8_t)(c.get(5) ^ 16u);
+            qh |= (uint32_t)(q[j] >> 4) << j;
+        }
+        for (int j = 0; j < QK5_0 / 2; ++j)
+            b[i].qs[j] = (uint8_t)((q[j] & 15) | (q[j + QK5_0 / 2] & 15) << 4);
+        for (int k = 0; k < 4; ++k) b[i].qh[k] = (uint8_t)(qh >> (8 * k));
+        b[i].d = get16(row[1], i);
+    }
+}
+
+/* q5_1: unpack_q5_1 run backwards. Value j's four low bits go to qs[j % 16] (j < 16 low nibble,
+ * else high), its fifth to bit j of qh; d is the scale plane, m the min plane's negation. */
+void pack_q5_1(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q5_1* b = (block_q5_1*)v;
+    BitsIn c(row[0]);
+    uint8_t q[QK5_1];
+    for (int64_t i = 0; i < nb; ++i) {
+        uint32_t qh = 0;
+        for (int j = 0; j < QK5_1; ++j) {
+            q[j] = (uint8_t)c.get(5);
+            qh |= (uint32_t)(q[j] >> 4) << j;
+        }
+        for (int j = 0; j < QK5_1 / 2; ++j)
+            b[i].qs[j] = (uint8_t)((q[j] & 15) | (q[j + QK5_1 / 2] & 15) << 4);
+        for (int k = 0; k < 4; ++k) b[i].qh[k] = (uint8_t)(qh >> (8 * k));
+        b[i].d = get16(row[1], i);
+        b[i].m = (uint16_t)(get16(row[2], i) ^ 0x8000u);
+    }
+}
+
 void pack_iq4_nl(const uint8_t* const* row, int64_t nb, void* v) {
     block_iq4_nl* b = (block_iq4_nl*)v;
     for (int64_t i = 0; i < nb; ++i) {
         for (int j = 0; j < 16; ++j)
             b[i].qs[j] = (uint8_t)(nib(row[0], 32 * i + j) | nib(row[0], 32 * i + j + 16) << 4);
+        b[i].d = get16(row[2], i);
+    }
+}
+
+/* iq4_xs: eight iq4_nl sub-blocks' nibbles; sub-block ib's 6-bit scale ls (the plane holds
+ * ls - 32) back into nibble ib % 2 of scales_l[ib / 2] and bits 2 ib of scales_h. */
+void pack_iq4_xs(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq4_xs* b = (block_iq4_xs*)v;
+    BitsIn s(row[2]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_iq4_xs& x = b[i];
+        uint32_t sh = 0;
+        std::memset(x.scales_l, 0, sizeof x.scales_l);
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            const int64_t k0 = (int64_t)QK_K * i + 32 * ib;
+            for (int j = 0; j < 16; ++j)
+                x.qs[16 * ib + j] = (uint8_t)(nib(row[0], k0 + j) | nib(row[0], k0 + j + 16) << 4);
+            const uint32_t ls = (s.get(6) + 32u) & 63u;
+            x.scales_l[ib / 2] |= (uint8_t)((ls & 15u) << 4 * (ib % 2));
+            sh |= (ls >> 4) << 2 * ib;
+        }
+        x.scales_h = (uint16_t)sh;
+        x.d = get16(row[3], i);
+    }
+}
+
+void pack_q2_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q2_0* b = (block_q2_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        std::memcpy(b[i].qs, row[0] + (QK2_0 / 4) * i, QK2_0 / 4);
+        b[i].d = get16(row[2], i);
+    }
+}
+
+void pack_q1_0(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q1_0* b = (block_q1_0*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        std::memcpy(b[i].qs, row[0] + (QK1_0 / 8) * i, QK1_0 / 8);
         b[i].d = get16(row[2], i);
     }
 }
@@ -563,6 +673,28 @@ void pack_q5_K(const uint8_t* const* row, int64_t nb, void* v) {
             uint8_t& lo = x.qs[32 * (k / 64) + k % 32];
             lo |= (uint8_t)((k % 64) < 32 ? (q & 15) : (q & 15) << 4);
             x.qh[k % 32] |= (uint8_t)(((q >> 4) & 1u) << (k / 32));
+        }
+        for (int j = 0; j < QK_K / 32; ++j) {
+            const uint32_t sc = s.get(6), mn = m.get(6);
+            k4_put_scale_min(j, sc, mn, x.scales);
+        }
+        x.d = get16(row[2], i);
+        x.dmin = get16(row[4], i);
+    }
+}
+
+/* q4_K: q5_K without the fifth bit; its codes a nibble row (unpack_q4_K's put_nibbles). */
+void pack_q4_K(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q4_K* b = (block_q4_K*)v;
+    BitsIn s(row[1]), m(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_q4_K& x = b[i];
+        std::memset(x.qs, 0, sizeof x.qs);
+        std::memset(x.scales, 0, sizeof x.scales);
+        for (int k = 0; k < QK_K; ++k) {
+            const uint32_t q = nib(row[0], (int64_t)QK_K * i + k);
+            uint8_t& lo = x.qs[32 * (k / 64) + k % 32];
+            lo |= (uint8_t)((k % 64) < 32 ? q : q << 4);
         }
         for (int j = 0; j < QK_K / 32; ++j) {
             const uint32_t sc = s.get(6), mn = m.get(6);
@@ -649,16 +781,190 @@ void pack_iq1_s(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+/* q4_1: unpack_q4_1 run backwards (q4_0's nibble walk without the centring); m is the min plane's
+ * negation. */
+void pack_q4_1(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q4_1* b = (block_q4_1*)v;
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int j = 0; j < 16; ++j)
+            b[i].qs[j] = (uint8_t)(nib(row[0], 32 * i + j) | nib(row[0], 32 * i + j + 16) << 4);
+        b[i].d = get16(row[1], i);
+        b[i].m = (uint16_t)(get16(row[2], i) ^ 0x8000u);
+    }
+}
+
+/* q2_K: unpack_q2_K run backwards. Value k's two bits go to bits 2 ((k % 128) / 32) of
+ * qs[32 (k / 128) + k % 32]; sub-block j's scale and min are the nibbles of scales[j]. */
+void pack_q2_K(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q2_K* b = (block_q2_K*)v;
+    BitsIn c(row[0]), s(row[1]), m(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_q2_K& x = b[i];
+        std::memset(x.qs, 0, sizeof x.qs);
+        for (int k = 0; k < QK_K; ++k)
+            x.qs[32 * (k / 128) + k % 32] |= (uint8_t)(c.get(2) << (2 * ((k % 128) / 32)));
+        for (int j = 0; j < QK_K / 16; ++j) {
+            const uint32_t sc = s.get(4), mn = m.get(4);
+            x.scales[j] = (uint8_t)(sc | mn << 4);
+        }
+        x.d = get16(row[2], i);
+        x.dmin = get16(row[4], i);
+    }
+}
+
+/* q3_K: unpack_q3_K run backwards. A code is q - 4 in three bits: its low two bits are the value's,
+ * its top bit the hmask bit inverted (bit k / 32 of hmask[k % 32]). Scale j (the plane holds sc - 32)
+ * goes to the low nibble of scales[j] (j < 8) or the high nibble of scales[j - 8], its top two bits
+ * to bits 2 (j / 4) of scales[8 + j % 4]. */
+void pack_q3_K(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q3_K* b = (block_q3_K*)v;
+    BitsIn c(row[0]), s(row[1]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_q3_K& x = b[i];
+        std::memset(x.qs, 0, sizeof x.qs);
+        std::memset(x.hmask, 0, sizeof x.hmask);
+        std::memset(x.scales, 0, sizeof x.scales);
+        for (int k = 0; k < QK_K; ++k) {
+            const uint32_t code = c.get(3);
+            x.qs[32 * (k / 128) + k % 32] |= (uint8_t)((code & 3u) << (2 * ((k % 128) / 32)));
+            x.hmask[k % 32] |= (uint8_t)((((code >> 2) & 1u) ^ 1u) << (k / 32));
+        }
+        for (int j = 0; j < QK_K / 16; ++j) {
+            const uint32_t sc = (s.get(6) + 32u) & 63u;
+            if (j < 8) x.scales[j] |= (uint8_t)(sc & 15u);
+            else x.scales[j - 8] |= (uint8_t)((sc & 15u) << 4);
+            x.scales[8 + j % 4] |= (uint8_t)((sc >> 4) << (2 * (j / 4)));
+        }
+        x.d = get16(row[2], i);
+    }
+}
+
+/* iq2_xs: unpack_iq2_xs run backwards: a 9-bit code and the seven-bit sign index (the sign byte's low
+ * bits) a u16; scales[ib32] the two (2 ls + 1) planes' ls. */
+void pack_iq2_xs(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq2_xs* b = (block_iq2_xs*)v;
+    BitsIn c(row[0]), s(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            for (int l = 0; l < 4; ++l)
+                b[i].qs[4 * ib32 + l] =
+                    (uint16_t)(c.get(9) | (uint32_t)(row[2][32 * i + 4 * ib32 + l] & 127u) << 9);
+            const uint32_t lo = (s.get(5) - 1u) / 2u, hi = (s.get(5) - 1u) / 2u;
+            b[i].scales[ib32] = (uint8_t)((lo & 15u) | (hi & 15u) << 4);
+        }
+        b[i].d = get16(row[4], i);
+    }
+}
+
+/* iq2_s: unpack_iq2_s run backwards: the 10-bit code's low byte to qs[4 ib32 + l], its top two bits to
+ * bits 2 l of qh[ib32]; the sign bytes are qs[32 + ...]. */
+void pack_iq2_s(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq2_s* b = (block_iq2_s*)v;
+    BitsIn c(row[0]), s(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_iq2_s& x = b[i];
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            uint32_t h = 0;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t code = c.get(10);
+                x.qs[4 * ib32 + l] = (uint8_t)code;
+                h |= ((code >> 8) & 3u) << (2 * l);
+                x.qs[QK_K / 8 + 4 * ib32 + l] = row[2][32 * i + 4 * ib32 + l];
+            }
+            x.qh[ib32] = (uint8_t)h;
+            const uint32_t lo = (s.get(5) - 1u) / 2u, hi = (s.get(5) - 1u) / 2u;
+            x.scales[ib32] = (uint8_t)((lo & 15u) | (hi & 15u) << 4);
+        }
+        x.d = get16(row[4], i);
+    }
+}
+
+/* iq3_s: unpack_iq3_s run backwards: 9-bit codes, the ninth of 4-group g to bit g % 8 of qh[g / 8];
+ * the sign plane is the signs bytes; sub-block ib32's (2 ls + 1) to nibble ib32 % 2 of scales[ib32 / 2]. */
+void pack_iq3_s(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq3_s* b = (block_iq3_s*)v;
+    BitsIn c(row[0]), s(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_iq3_s& x = b[i];
+        std::memset(x.qh, 0, sizeof x.qh);
+        std::memset(x.scales, 0, sizeof x.scales);
+        for (int g = 0; g < QK_K / 4; ++g) {
+            const uint32_t code = c.get(9);
+            x.qs[g] = (uint8_t)code;
+            x.qh[g / 8] |= (uint8_t)((code >> 8) << (g % 8));
+        }
+        std::memcpy(x.signs, row[2] + (QK_K / 8) * i, QK_K / 8);
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32)
+            x.scales[ib32 / 2] |= (uint8_t)((((s.get(5) - 1u) / 2u) & 15u) << (4 * (ib32 % 2)));
+        x.d = get16(row[4], i);
+    }
+}
+
+/* iq1_m: unpack_iq1_m run backwards. Sub-block ib's four 11-bit codes: low bytes to qs[4 ib + l], the
+ * top three bits of l = 0, 1 to bits 0-2 and 4-6 of qh[2 ib], of l = 2, 3 to qh[2 ib + 1]; a group's
+ * delta sign (zero plane) to bit 3 or 7. The two scales (2 s + 1, 4 bits) of ib are the 3-bit
+ * fields 6 (ib % 2) and 6 (ib % 2) + 3 of word ib / 2, whose top nibbles carry d's four nibbles. */
+void pack_iq1_m(const uint8_t* const* row, int64_t nb, void* v) {
+    block_iq1_m* b = (block_iq1_m*)v;
+    BitsIn c(row[0]), s(row[2]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_iq1_m& x = b[i];
+        uint16_t sc[4] = { 0, 0, 0, 0 };
+        const uint16_t d = get16(row[3], i);
+        for (int ib = 0; ib < QK_K / 32; ++ib) {
+            uint32_t code[4];
+            for (int l = 0; l < 4; ++l) {
+                code[l] = c.get(11);
+                x.qs[4 * ib + l] = (uint8_t)code[l];
+            }
+            const int64_t g = (QK_K / 8) * i + 4 * ib;
+            uint32_t h0 = ((code[0] >> 8) & 7u) | ((code[1] >> 8) & 7u) << 4;
+            uint32_t h1 = ((code[2] >> 8) & 7u) | ((code[3] >> 8) & 7u) << 4;
+            if (get16(row[4], g + 0) == iq1_zero(true)) h0 |= 0x08u;
+            if (get16(row[4], g + 1) == iq1_zero(true)) h0 |= 0x80u;
+            if (get16(row[4], g + 2) == iq1_zero(true)) h1 |= 0x08u;
+            if (get16(row[4], g + 3) == iq1_zero(true)) h1 |= 0x80u;
+            x.qh[2 * ib] = (uint8_t)h0;
+            x.qh[2 * ib + 1] = (uint8_t)h1;
+            const uint32_t f1 = ((s.get(4) - 1u) / 2u) & 7u, f2 = ((s.get(4) - 1u) / 2u) & 7u;
+            sc[ib / 2] |= (uint16_t)(f1 << (6 * (ib % 2)) | f2 << (6 * (ib % 2) + 3));
+        }
+        for (int k = 0; k < 4; ++k) {
+            const uint16_t w = (uint16_t)(sc[k] | ((d >> (4 * k)) & 0xfu) << 12);
+            x.scales[2 * k] = (uint8_t)w;
+            x.scales[2 * k + 1] = (uint8_t)(w >> 8);
+        }
+    }
+}
+
 struct PackEntry { ggml_type type; PackFn fn; };
 const PackEntry kPacks[] = {
     { GGML_TYPE_Q8_0,    pack_q8_0 },
     { GGML_TYPE_Q5_K,    pack_q5_K },
+    { GGML_TYPE_Q4_K,    pack_q4_K },
     { GGML_TYPE_Q6_K,    pack_q6_K },
     { GGML_TYPE_IQ4_NL,  pack_iq4_nl },
+    { GGML_TYPE_IQ4_XS,  pack_iq4_xs },
+    { GGML_TYPE_Q4_0,    pack_q4_0 },
+    { GGML_TYPE_Q5_0,    pack_q5_0 },
+    { GGML_TYPE_Q5_1,    pack_q5_1 },
     { GGML_TYPE_IQ2_XXS, pack_iq2_xxs },
     { GGML_TYPE_IQ3_XXS, pack_iq3_xxs },
     { GGML_TYPE_IQ1_S,   pack_iq1_s },
+    { GGML_TYPE_Q4_1,    pack_q4_1 },
+    { GGML_TYPE_Q2_K,    pack_q2_K },
+    { GGML_TYPE_Q3_K,    pack_q3_K },
+    { GGML_TYPE_IQ2_XS,  pack_iq2_xs },
+    { GGML_TYPE_IQ2_S,   pack_iq2_s },
+    { GGML_TYPE_IQ3_S,   pack_iq3_s },
+    { GGML_TYPE_IQ1_M,   pack_iq1_m },
+    { GGML_TYPE_Q2_0,    pack_q2_0 },
+    { GGML_TYPE_Q1_0,    pack_q1_0 },
 };
+
+/* q2_0's and q1_0's levels: the values their codes stand for, before d. */
+const int8_t kQ2_0Levels[4] = { -1, 0, 1, 2 };
+const int8_t kQ1_0Levels[2] = { -1, 1 };
 
 }  /* namespace */
 
@@ -684,6 +990,8 @@ const PlaneKind kPlaneKinds[] = {
     { "iq3_s",   GGML_TYPE_IQ3_S,   QK_K,   sizeof(block_iq3_s),   unpack_iq3_s },
     { "iq1_s",   GGML_TYPE_IQ1_S,   QK_K,   sizeof(block_iq1_s),   unpack_iq1_s },
     { "iq1_m",   GGML_TYPE_IQ1_M,   QK_K,   sizeof(block_iq1_m),   unpack_iq1_m },
+    { "q2_0",    GGML_TYPE_Q2_0,    QK2_0,  sizeof(block_q2_0),    unpack_q2_0 },
+    { "q1_0",    GGML_TYPE_Q1_0,    QK1_0,  sizeof(block_q1_0),    unpack_q1_0 },
 };
 
 PackFn pack_of(uint32_t type) {
@@ -789,19 +1097,30 @@ RadEncoding encoding_of(ggml_type t) {
             plane("scale.1", RAD_F16, 256);
             plane("zero", RAD_BF16, t == GGML_TYPE_IQ1_S ? 32 : 8);
             break;
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q1_0: {
+            const bool two = t == GGML_TYPE_Q2_0;
+            plane("codes", two ? RAD_U2 : RAD_U1, 1);
+            rad_enc_add_table(&e, "table", RAD_I8, 1, two ? 4 : 2);
+            plane("scale", RAD_F16, two ? QK2_0 : QK1_0);
+            break;
+        }
     }
     return e;
 }
 
-/* The planes all rows share (a codebook, IQ4's levels, IQ2/IQ3's 1/8 or 1/4). Every call writes
- * them in full, because rad-convert decodes each call's rows as soon as they are written. */
+/* The planes all rows share (a codebook, IQ4's, q2_0's or q1_0's levels, IQ2/IQ3's 1/8 or 1/4).
+ * Every call writes them in full, because rad-convert decodes each call's rows as soon as they are
+ * written. */
 void write_shared(ggml_type t, const RadEncoding& e, void* const* planes) {
     for (int i = 0; i < e.n_planes; ++i) {
         const RadEncPlane& p = e.plane[i];
         uint8_t* out = (uint8_t*)planes[i];
         if (!out) continue;
         if (!std::strcmp(p.role, "table")) {
-            std::memcpy(out, kvalues_iq4nl, 16);
+            if (t == GGML_TYPE_Q2_0) std::memcpy(out, kQ2_0Levels, sizeof kQ2_0Levels);
+            else if (t == GGML_TYPE_Q1_0) std::memcpy(out, kQ1_0Levels, sizeof kQ1_0Levels);
+            else std::memcpy(out, kvalues_iq4nl, 16);
         } else if (!std::strcmp(p.role, "grid")) {
             switch (t) {
                 case GGML_TYPE_IQ2_XXS: fill_grid(out, iq2xxs_grid, 256); break;

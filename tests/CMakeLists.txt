@@ -46,9 +46,9 @@ set(RAD_SUITE_TEXT_TESTS
     precompiled_test readout_test spark25_chat_test text_split_test text_test tokenizer_regex_test
     trigger_test wire_test)
 set(RAD_SUITE_FORMAT_TESTS
-    checkpoint_test encoding_test format_test gen_config_test gen_lora_test hf_model_test
-    lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test quant_test
-    radfile_keep_test recipe_test torch_zip_test)
+    checkpoint_test encoding_test format_test gen_config_test gen_lora_test ggml_dequant_test
+    hf_model_test lora_ops_test lora_test quant_algo_test quant_ggml_test quant_m2xfp_test
+    quant_test radfile_keep_test recipe_test torch_zip_test)
 set(RAD_SUITE_MISC_TESTS
     clef_test history_test hsdecide_test inkling2_vision_test kandinsky6sr_test laya_test mica_test
     mm_test mtp_couple_plan_test projection_test seedvr2_parity_test spechub_accept_test
@@ -83,7 +83,7 @@ set(RAD_GROUPED_TESTS
 # `gpu` (never as host-skipping `fast;unit` entries).
 set(RAD_TESTS_GPU_ONLY
     spechub_device_test r4d_swiglu_rows_device_test nemotron35_device_test
-    r4d_ggml_wmma_device_test r4d_bf16_capacity_test glm_device_test
+    r4d_ggml_wmma_device_test r4d_ggml_wm_device_test r4d_bf16_capacity_test glm_device_test
     quant_ggml_gpu_test quant_tcq_gpu_test)
 
 # kbench_mutant_test runs rad-kbench itself against known-bad kernel libraries and exports core
@@ -1370,6 +1370,34 @@ if(TARGET r4d_ggml_wmma_device_test)
     set_tests_properties(r4d_ggml_wmma_device_test_card PROPERTIES LABELS "gpu"
       SKIP_RETURN_CODE 77 ENVIRONMENT "${RAD_TEST_CARD_ENV};RAD_TEST_CPU_BUDGET=0" TIMEOUT 600)
   endif()
+endif()
+
+# The ggml rows past their decode bands, where the WMMA kernel serves them (gg_wm_kernel): random llama.cpp
+# blocks of each type it reads that way, held to a double reference over libquant's dequantiser (rad_core
+# compiles libquant/lq_ggml_*.cpp; the test needs only the headers).
+if(TARGET r4d_ggml_wm_device_test)
+  set_target_properties(r4d_ggml_wm_device_test PROPERTIES ENABLE_EXPORTS ON)
+  target_include_directories(r4d_ggml_wm_device_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
+  if(TARGET libr4d)
+    add_dependencies(r4d_ggml_wm_device_test libr4d)
+    add_test(NAME r4d_ggml_wm_device_test_card COMMAND r4d_ggml_wm_device_test)
+    set_tests_properties(r4d_ggml_wm_device_test_card PROPERTIES LABELS "gpu"
+      SKIP_RETURN_CODE 77 ENVIRONMENT "${RAD_TEST_CARD_ENV};RAD_TEST_CPU_BUDGET=0" TIMEOUT 600)
+  endif()
+endif()
+
+# r4d_ggml_wm_ab <libr4d.so> [<baseline libr4d.so>] [case]: moe_gemm_ggml and gemm_nt_ggml at
+# Qwen3.8-Flash-Next's prefill shapes (q5_1 and q8_0 downs at K = 640, q4_K gate/up at K = 2560), each
+# library held to a double reference over libquant's dequantiser, the two compared, and timed. A card
+# bench run by hand, not a ctest entry.
+if(RAD_HIP_FOUND AND TARGET libr4d)
+  add_executable(r4d_ggml_wm_ab r4d_ggml_wm_ab.cpp)
+  target_link_libraries(r4d_ggml_wm_ab PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
+  target_include_directories(r4d_ggml_wm_ab PRIVATE ${CMAKE_SOURCE_DIR}/libquant ${CMAKE_SOURCE_DIR}/core
+                                                    ${CMAKE_SOURCE_DIR}/abi ${CMAKE_BINARY_DIR}/rad_include)
+  set_target_properties(r4d_ggml_wm_ab PROPERTIES ENABLE_EXPORTS ON
+                                                  RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
+  add_dependencies(r4d_ggml_wm_ab libr4d)
 endif()
 
 # Large BF16 GEMMs require real device memory; ordinary host entries skip them.

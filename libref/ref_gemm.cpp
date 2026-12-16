@@ -707,10 +707,11 @@ int ref_embed_lookup(const RadArgs* a, RadStream) {
  *
  *   x[m, i] = v * scale[id, i / group] * mult,  v = table[code] with a table, else the code.
  *
- * Codes are i8 or u8, or 4-bit (u4 an unsigned index, i4 signed) elements of a bit stream along the
- * row, lowest bits first (rad_encoding.h). This is how llama.cpp's Q8_0, Q4_0 and IQ4_NL blocks
- * decode once imported as planes (libquant/lq_ggml_planes.h), product for product. Padding, bounds
- * and `vocab_offset` behave as embed_lookup's. */
+ * Codes are i8 or u8, or narrower elements of a bit stream along the row, lowest bits first
+ * (rad_encoding.h): u4 an unsigned index, i4 and i5 signed, any packed width up to 7 bits. This is
+ * how llama.cpp's Q8_0, Q4_0, Q5_0 and IQ4_NL blocks decode once imported as planes
+ * (libquant/lq_ggml_planes.h), product for product. Padding, bounds and `vocab_offset` behave as
+ * embed_lookup's. */
 int ref_embed_lookup_planes(const RadArgs* a, RadStream) {
     if (a->n_t < 5 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) ||
         !rad_arg_in(a, 4))
@@ -724,11 +725,12 @@ int ref_embed_lookup_planes(const RadArgs* a, RadStream) {
         cd.shape[1] != E || sc.rank != 2 || sc.shape[0] < V || sc.shape[1] != E / G)
         return RAD_E_SHAPE;
     const uint32_t cdt = cd.dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8
-        : 0;
-    if (!bits) return RAD_E_DTYPE;
+    int sgn = 0;
+    const int bits = (cdt == RAD_U8 || cdt == RAD_I8) ? 8 : rad_dtype_packed_int(cdt, &sgn);
+    if (bits < 1 || bits > 8) return RAD_E_DTYPE;
+    const bool is_signed = cdt == RAD_I8 || (bits < 8 && sgn);
     /* A table is indexed by an unsigned code and must hold every one of them. */
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || numel(&tb) < (int64_t)1 << bits))
+    if (tab && (is_signed || numel(&tb) < (int64_t)1 << bits))
         return RAD_E_DTYPE;
     const int64_t rb = rad_dtype_bytes(cdt, E);
     const int64_t M = numel(&x) / E;
@@ -751,8 +753,8 @@ int ref_embed_lookup_planes(const RadArgs* a, RadStream) {
             if (bits == 8) {
                 code = cdt == RAD_I8 ? (int)(int8_t)row[i] : (int)row[i];
             } else {
-                const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
-                code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
+                const int u = (int)rad_load_bits(row, bits, i), h = 1 << (bits - 1);
+                code = is_signed ? (u ^ h) - h : u;
             }
             const float v = tab ? ld_dt(tb.dtype, tb.data, code) : (float)code;
             stt(&x, xb + i * xs, v * ldt(&sc, sb + (i / G) * ss) * mult);

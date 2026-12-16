@@ -1317,7 +1317,8 @@ AVX_KERNEL(embed_lookup)   { return embed_impl<false>(a); }
  * a 16-entry table and a scale per 32 values. At AVX-512 that form decodes 16 codes at a time: the
  * call's table, widened to f32 once, sits in one register; eight code bytes, each repeated, widen
  * to sixteen dwords whose odd lanes shift down a nibble, and vpermps looks the codes up. Every
- * other form, and every level below, takes the element loop. The row's pages are libref's either
+ * other form (i8, u8, and packed codes of any width to 7 bits: i4, and Q5_0's i5), and every level
+ * below, takes the element loop. The row's pages are libref's either
  * way: the core reads them ahead (core/runtime/rowprefetch.cpp). */
 static int embed_planes_impl(const RadArgs* a) {
     if (a->n_t < 5 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) ||
@@ -1336,11 +1337,12 @@ static int embed_planes_impl(const RadArgs* a) {
         cd->shape[1] != E || sc->rank != 2 || sc->shape[0] < V || sc->shape[1] != E / G)
         return RAD_E_SHAPE;
     const uint32_t cdt = cd->dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4 : (cdt == RAD_U8 || cdt == RAD_I8) ? 8
-        : 0;
-    if (!bits) return RAD_E_DTYPE;
+    int sgn = 0;
+    const int bits = (cdt == RAD_U8 || cdt == RAD_I8) ? 8 : rad_dtype_packed_int(cdt, &sgn);
+    if (bits < 1 || bits > 8) return RAD_E_DTYPE;
+    const bool is_signed = cdt == RAD_I8 || (bits < 8 && sgn);
     /* A table is indexed by an unsigned code and must hold every one of them. */
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || numel(tb) < (int64_t)1 << bits))
+    if (tab && (is_signed || numel(tb) < (int64_t)1 << bits))
         return RAD_E_DTYPE;
     const int64_t rb = rad_dtype_bytes(cdt, E);
     const int64_t M = numel(x) / E;
@@ -1427,8 +1429,8 @@ static int embed_planes_impl(const RadArgs* a) {
             if (bits == 8) {
                 code = cdt == RAD_I8 ? (int)(int8_t)row[i] : (int)row[i];
             } else {
-                const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
-                code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
+                const int u = (int)rad_load_bits(row, bits, i), h = 1 << (bits - 1);
+                code = is_signed ? (u ^ h) - h : u;
             }
             const float v = tab ? lut[code] : (float)code;
             s[i] = v * ldt(sc, sb + (i / G) * ss) * mult;
