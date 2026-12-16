@@ -10,6 +10,8 @@
 #include <thread>
 #include <vector>
 
+struct RadCpuTail;   /* abi/rad_runtime.h */
+
 namespace rad {
 
 /* A routed layer as the tail knows it: its class widths and whether its map is bound. */
@@ -27,6 +29,10 @@ struct CtState {
     std::vector<int> cpus;             /* default placement: worker id -> CPU (-1: unpinned); empty: none */
     int      cap = kCtMaxJobs;
     int      check = 0;
+    /* The reasons a layer or an expert stayed on the card that this rank has logged, a bit
+     * each (ct_post_refusal's numbers, then Ctx::ct_post's and Ctx::ct_bind's own): each is
+     * said once. */
+    uint32_t told = 0;
     CtPools  pools{};
     /* Pinned host memory (same address on the card). */
     CtBox*    box = nullptr;
@@ -117,6 +123,13 @@ void ct_worker(CtState& x, int id);
 
 /* Stops and joins all workers in `x`, waking sleeping threads without waiting for idle timeouts. */
 void ct_stop_workers(CtState& x);
+
+/* Why Ctx::ct_post leaves a layer on the card before binding it: 0 when `d` is within every limit
+ * the post, the workers and the merge's on-card fallback hold a layer to, else the number of the
+ * first one it breaks (1..kCtPostLimits, in ct_post's order), and with `why` a line naming that
+ * limit and the values. The post says each number once a rank. */
+constexpr int kCtPostLimits = 14;
+int ct_post_refusal(const RadCpuTail& d, std::string* why);
 
 /* CPU core to pin worker `id` of `rank` (`nthr` workers per rank) to under RADIANCE_CPU_TAIL_CPU0
  * (`base`: rank r takes base + r * nthr on), or -1 to leave unpinned: also when `base < 0`, because

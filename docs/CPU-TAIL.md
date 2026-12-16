@@ -77,6 +77,10 @@ the E-cores (`/sys/devices/cpu_atom/cpus`), or to the P-cores with `RADIANCE_CPU
 `RADIANCE_CPU_TAIL_CPU0` still overrides both. Where MWAITX is missing, the workers nap with
 UMONITOR/UMWAIT (WAITPKG) instead. The other requirements: a card that addresses the host pool at
 its host address, and a layer of at most 2560 x 384 per rank (the merge's on-card fallback tile); larger layers stay on the card.
+A 35B-A3B's 512-wide experts are past it at `--tp 1` (256 a rank at `--tp 2` are within it). A
+layer the tail does not serve says why, once a rank and reason, e.g. `rank 0: cpu tail: layer 0
+stays on the card: wmax 512 > kCtFbFf 384, ...`; so does a bound layer whose experts' weights the
+CPU cannot read (`layer N binds, but K of M experts stay on the card: ...`).
 
 ## Placement
 
