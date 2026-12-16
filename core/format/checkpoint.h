@@ -31,6 +31,7 @@
 #include <deque>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -70,6 +71,8 @@ struct SrcTensor {
     std::vector<int64_t> shape;                        /* row-major */
     const void*          data = nullptr;
     int64_t              bytes = 0;
+    /* Read from a GGUF file, whatever the checkpoint's own format (add_file). */
+    bool                 from_gguf = false;
     /* Owned payload for a derived tensor: a checkpoint's layout rebuilt at load time (the Ling
      * GGUF's head-last k_b/v_b fused into the plugin's interleaved kv_b, its expert-last stacks
      * regrouped per expert). When non-empty `data` points here and `rad_dtype` is RAD_F32. */
@@ -191,8 +194,18 @@ public:
     int add_draft(const std::string& dir, const std::string& prefix);
     /* Merge one more safetensors or torch.save file (.pt, .pth), its tensor names kept: a release
      * that ships its networks as separate single files (ComfyUI's split_files: a diffusion model,
-     * a text encoder and a VAE). A name already present is refused. */
+     * a text encoder and a VAE). Beside a GGUF, one more GGUF's tensors (a split's other file,
+     * Qwen4-35B-A3B's engram table published on its own, or llama.cpp's MTP-only file, whose block
+     * count becomes mtp_num_hidden_layers). A name already present is refused, except that a GGUF
+     * holding the n-gram table alone replaces the table the first GGUF holds, and says so, and an
+     * MTP file's copy of a trunk tensor equal byte for byte is read from the trunk. */
     int add_file(const std::string& path);
+    int add_gguf_to_safet(const std::string& path);
+    /* Before add_file(): an MTP file's copy of a trunk tensor (token_embd, output) that is the
+     * trunk's shape but not its bytes -- the MTP file of the base model beside a fine-tune, or one
+     * quantised to another type -- is left out and the head reads the trunk's, each named in a
+     * warning, instead of the file being refused (rad-convert --mtp-trunk-copies). */
+    void set_mtp_trunk_copies(bool on) { mtp_trunk_copies_ = on; }
     /* Every tensor whose name starts with `from` renamed to start with `to` instead: a release
      * saved from the bare model (transformers' Qwen3_5Model writes `language_model.*`) read under
      * the names its full model's checkpoint has (`model.language_model.*`). A name it would land on
@@ -236,6 +249,8 @@ public:
     const std::vector<SrcTensor>& tensors() const { return tensors_; }
     size_t             owned_bytes() const { return owned_bytes_; }
     bool               is_gguf() const { return kind_ == Gguf; }
+    /* Tensors came from a GGUF: the checkpoint itself, or one added beside a safetensors one. */
+    bool               has_gguf_tensors() const { return kind_ == Gguf || !extra_gguf_.empty(); }
     GgufFile&          gguf() { return gguf_; }
     const std::string& path() const { return path_; }
     const std::string& dir() const { return dir_; }   /* where config.json and tokenizer.json sit */
@@ -370,8 +385,22 @@ private:
     int open_gguf(const std::string& path);
     /* A GGUF split's other parts, opened beside its first and read with it as one checkpoint. */
     int open_gguf_parts(const std::string& path);
-    /* `g`'s tensors into the namespace, row-major, pointing into its mapping. */
-    int add_gguf_tensors(const GgufFile& g);
+    /* `g`'s tensors into the namespace, row-major, pointing into its mapping; the names in `skip`
+     * (copies already checked equal to the ones held) are left out. */
+    int add_gguf_tensors(const GgufFile& g, const std::string& path,
+                         const std::set<std::string>* skip = nullptr);
+    /* llama.cpp's MTP-only GGUF beside the trunk (add_file): its MTP blocks join the namespace,
+     * its copies of the trunk's tensors are checked equal, and nextn_predict_layers becomes
+     * mtp_num_hidden_layers. */
+    int add_gguf_mtp(const GgufFile& g, const std::string& path, int64_t nextn);
+    /* The GGUF layouts the architecture's plugin needs (qwen4exp_layouts, qwen35_layouts), once the
+     * namespace holds every tensor they rebuild (delta_net_ready): at open, or after the added
+     * file that completes a split whose first file holds no layer (unsloth's splits keep the
+     * metadata alone in the first). */
+    int gguf_layouts();
+    bool delta_net_ready(const std::string& arch) const;
+    bool gguf_layouts_pending_ = false;
+    bool mtp_trunk_copies_ = false;
     void detect_import();
     /* Inkling 2 stores each expert's gate and up rows interleaved (row 2i gate, 2i+1 up); the
      * engine reads [gate; up]. Permutes w13 and its scale rows, owned, before anything reads them. */
@@ -419,6 +448,8 @@ private:
     std::string path_, dir_, tok_dir_, meta_dir_;
     GgufFile    gguf_;
     std::vector<std::unique_ptr<GgufFile>> gguf_parts_;   /* a split's parts after the first */
+    /* GGUFs add_file merged beside gguf_: their tensors point into these mappings. */
+    std::vector<std::unique_ptr<GgufFile>> extra_gguf_;
     MetaOwn     meta_;
     std::vector<std::unique_ptr<SafeTensorsFile>> shards_;
     std::vector<std::unique_ptr<SafeTensorsFile>> lora_files_;

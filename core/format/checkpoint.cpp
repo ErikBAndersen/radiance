@@ -716,9 +716,10 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         m.n_ff = gi("expert_feed_forward_length", m.n_ff);
         out->kv("gguf_source", "1");
         /* llama.cpp's converter counts the MTP block in block_count: `nextn_predict_layers` blocks
-         * after the trunk (blk.40 of Qwen4-35B-A3B's 41). No mtp_num_hidden_layers is spelled
-         * here, so the trunk is the blocks before it; counted in, the MTP block would be read as
-         * one more trunk layer. Its tensors are named as unread. */
+         * after the trunk (blk.40 of Qwen4-35B-A3B's 41). The trunk is the blocks before it (counted
+         * in, the MTP block would be read as one more trunk layer), and the count is spelled as the
+         * checkpoint's mtp_num_hidden_layers, from which the plugin declares its MTP head over
+         * blk.<n_layers> when the deployment speculates. */
         if (const int64_t nextn = gi("nextn_predict_layers", 0); nextn != 0) {
             if (nextn < 0 || nextn >= m.n_layers) {
                 RAD_ERR("qwen4exp: nextn_predict_layers %lld leaves no trunk of block_count %lld",
@@ -726,6 +727,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
                 return RAD_E_FORMAT;
             }
             m.n_layers -= nextn;
+            out->kv("mtp_num_hidden_layers", fmt("%lld", (long long)nextn));
         }
 
         /* The plugin reads the checkpoint's Hugging Face config names; llama.cpp spells the same
@@ -801,7 +803,8 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
          * vocabulary size is the base the prime search starts from. The plugin derives the row
          * count, so check the source table against the stated divisor here. llama.cpp's file
          * states none; its table's row count implies it (qwen4exp_table_divisor), and 128 stands
-         * where it does not. */
+         * where it does not; a table in a file added beside this one derives it there
+         * (Checkpoint::add_file). */
         int64_t ngram_div = gi("make_ngram_vocab_size_divisible_by", 0);
         if (const GgufTensor* table = tensor("per_layer_token_embd.weight");
             ngram_div == 0 && table && table->n_dims >= 2)
@@ -1245,10 +1248,26 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
 
 /* ================================================================== the checkpoint */
 
-int Checkpoint::add_gguf_tensors(const GgufFile& g) {
+int Checkpoint::add_gguf_tensors(const GgufFile& g, const std::string& path,
+                                 const std::set<std::string>* skip) {
+    /* A part of a GGUF split (open_gguf_parts) lists a name once, as one file does. */
+    bool is_part = false;
+    for (const auto& p : gguf_parts_) is_part = is_part || p.get() == &g;
+    /* An n-gram table published on its own (an added GGUF whose one tensor is
+     * per_layer_token_embd.weight, as Qwen4-35B-A3B's engram files are) takes the place of the
+     * table the first file carries, as llama.cpp's loader lets an external PLE file do. Some
+     * quantisers keep the table in part 1 in a type the importer does not read (LeanQwen-35B-A3B's
+     * Q4_K_M holds it as Q5_0). Only the first file's own table is replaced: one an earlier added
+     * file brought, and any other name already present, is refused. */
+    const bool table_alone = &g != &gguf_ && !is_part && g.tensors().size() == 1 &&
+                             g.tensors().front().name == "per_layer_token_embd.weight";
+    auto type_name = [](uint32_t ggml) {
+        const GgufDtype* d = gguf_dtype(ggml);
+        return d ? std::string(d->name) : fmt("ggml type %u", ggml);
+    };
     for (const GgufTensor& t : g.tensors()) {
-        /* One file lists a name once (GgufFile refuses it twice); a split's parts must too. */
-        if (index_.count(t.name)) {
+        if (skip && skip->count(t.name)) continue;
+        if (is_part && index_.count(t.name)) {
             const GgufFile* had = &gguf_;
             for (const auto& p : gguf_parts_)
                 if (p.get() != &g && p->tensor(t.name)) had = p.get();
@@ -1258,6 +1277,7 @@ int Checkpoint::add_gguf_tensors(const GgufFile& g) {
         }
         SrcTensor s;
         s.name  = t.name;
+        s.from_gguf = true;
         s.ggml  = t.ggml_type;
         s.rad_dtype = gguf_to_rad_dtype(t.ggml_type);
         /* GGUF is fastest-first; everything from here on is row-major. */
@@ -1267,6 +1287,24 @@ int Checkpoint::add_gguf_tensors(const GgufFile& g) {
         if (!s.data) {
             RAD_ERR("%s: '%s' has no readable extent", g.path().c_str(), t.name.c_str());
             return RAD_E_FORMAT;
+        }
+        if (auto it = index_.find(s.name); it != index_.end()) {
+            SrcTensor& had = tensors_[it->second];
+            const GgufTensor* own = gguf_.tensor(s.name);
+            if (!table_alone || !own || had.data != gguf_.tensor_data(*own)) {
+                std::string where = path_;
+                for (const auto& e : extra_gguf_)
+                    if (const GgufTensor* et = e.get() == &g ? nullptr : e->tensor(s.name);
+                        et && e->tensor_data(*et) == had.data)
+                        where = e->path();
+                RAD_ERR("%s: '%s' is already in %s", path.c_str(), t.name.c_str(), where.c_str());
+                return RAD_E_INVAL;
+            }
+            RAD_INFO("%s: '%s' (%s) replaces the one %s holds (%s)", path.c_str(),
+                     t.name.c_str(), type_name(s.ggml).c_str(), path_.c_str(),
+                     type_name(had.ggml).c_str());
+            had = std::move(s);
+            continue;
         }
         index_.emplace(s.name, tensors_.size());
         tensors_.push_back(std::move(s));
@@ -1340,7 +1378,7 @@ int Checkpoint::open_gguf_parts(const std::string& path) {
         if (n_other)
             RAD_INFO("%s: %zu key(s) besides split.* are not read (the first part's are): %s",
                      p.c_str(), n_other, other.c_str());
-        RAD_TRY(add_gguf_tensors(g));
+        RAD_TRY(add_gguf_tensors(g, p));
         n += g.tensors().size();
         parts += fmt(", %s (%zu)", std::filesystem::path(p).filename().c_str(),
                      g.tensors().size());
@@ -1355,19 +1393,225 @@ int Checkpoint::open_gguf_parts(const std::string& path) {
     return RAD_OK;
 }
 
+/* llama.cpp's MTP-only GGUF, added beside the model it drafts for (llama.cpp loads it with `-md` for
+ * --spec-type draft-mtp; unsloth ships Qwen3.8-Flash-Next's MTP block this way): the first file's
+ * architecture and geometry, block_count the trunk's plus nextn_predict_layers, the MTP blocks
+ * blk.<n_trunk>.. and copies of tensors the trunk holds (token_embd, output). llama.cpp's MTP
+ * context reads that file's copies; here a copy is read from the trunk only once it is checked
+ * equal byte for byte, and one that differs is refused -- unless set_mtp_trunk_copies() asked for
+ * the trunk's to be read in its place (the base model's MTP file beside a fine-tune whose trunk
+ * holds its own embedding and head, or another quantisation of them): then a copy of the trunk's
+ * shape is left out and named with its type and size against the trunk's, and the head reads
+ * different values than llama.cpp's MTP context would (its drafts are verified either way). The
+ * block count becomes mtp_num_hidden_layers, as meta_from_gguf spells it for a file that carries
+ * the block itself.
+ *
+ * Its keys: every one the first file states too must agree, except general.* (the file's own
+ * name, licence and tags, not read), the per-layer compress_ratios and recurrent_layers (the trunk's entries must agree,
+ * and each extra one be none or a ratio the trunk uses; for recurrent_layers, 0: attention) and tokenizer.chat_template (named when it
+ * differs; the first file's is the one read). Keys only this file states are named, not read. */
+int Checkpoint::add_gguf_mtp(const GgufFile& g, const std::string& path, int64_t nextn) {
+    const std::string& a = meta_.arch;
+    const std::string pre = a + ".";
+    int64_t trunk = -1, blocks = -1;
+    gguf_.get_i64(pre + "block_count", &trunk);
+    g.get_i64(pre + "block_count", &blocks);
+    if (meta_.has("mtp_num_hidden_layers")) {
+        RAD_ERR("%s: an MTP file (%s.nextn_predict_layers %lld), and %s carries an MTP block "
+                "already", path.c_str(), a.c_str(), (long long)nextn, path_.c_str());
+        return RAD_E_INVAL;
+    }
+    if (nextn < 0 || trunk != meta_.m.n_layers || blocks != trunk + nextn) {
+        RAD_ERR("%s: an MTP file of %lld block(s) and nextn_predict_layers %lld, for a trunk of "
+                "%lld blocks (%s); its blocks must be the trunk's plus the MTP ones",
+                path.c_str(), (long long)blocks, (long long)nextn, (long long)trunk,
+                path_.c_str());
+        return RAD_E_FORMAT;
+    }
+    auto same_kv = [](const GgufKV& x, const GgufKV& y) {
+        return x.type == y.type && x.is_array == y.is_array && x.i == y.i && x.f == y.f &&
+               x.s == y.s;
+    };
+    std::string differ, only, general, per_layer;
+    size_t n_differ = 0, n_only = 0, n_general = 0;
+    for (const GgufKV& kv : g.kv()) {
+        if (kv.key == pre + "block_count" || kv.key == pre + "nextn_predict_layers" ||
+            kv.key == "general.architecture")
+            continue;
+        if (kv.key.starts_with("general.")) {
+            general += (n_general++ ? ", " : "") + kv.key;
+            continue;
+        }
+        const GgufKV* own = gguf_.find(kv.key);
+        if (!own) {
+            only += (n_only++ ? ", " : "") + kv.key;
+            continue;
+        }
+        /* The per-layer tables: the trunk's entries in the first file, the trunk's and the MTP
+         * blocks' in this one. The trunk's must agree, the lengths be exactly trunk and blocks, and
+         * each extra entry be one the plugin builds the MTP block by: compress_ratios none or a
+         * ratio the trunk uses; recurrent_layers 0, as the plugin builds the head from a full
+         * attention layer's tensors (a delta net there would be read as attention, unsaid). */
+        const bool is_ratios = kv.key == pre + "attention.compress_ratios";
+        const bool is_recur = kv.key == pre + "attention.recurrent_layers";
+        if (is_ratios || is_recur) {
+            bool ok = own->is_array && kv.is_array && (int64_t)own->i.size() == trunk &&
+                      (int64_t)kv.i.size() == blocks &&
+                      std::equal(own->i.begin(), own->i.end(), kv.i.begin());
+            std::string extra;
+            for (size_t j = own->i.size(); ok && j < kv.i.size(); ++j) {
+                if (is_ratios)
+                    ok = kv.i[j] <= 1 ||
+                         std::find(own->i.begin(), own->i.end(), kv.i[j]) != own->i.end();
+                else if (kv.i[j] != 0) {
+                    RAD_ERR("%s: %s marks the MTP block (entry %zu) recurrent, and the plugin "
+                            "builds it as an attention layer", path.c_str(), kv.key.c_str(), j);
+                    return RAD_E_UNSUPPORTED;
+                }
+                extra += (j > own->i.size() ? ", " : "") + std::to_string((long long)kv.i[j]);
+            }
+            if (!ok) differ += (n_differ++ ? ", " : "") + kv.key;
+            else
+                per_layer += (per_layer.empty() ? "" : "; ") + kv.key + " (" +
+                             std::to_string(blocks - trunk) + " extra entr" +
+                             (blocks - trunk == 1 ? "y: " : "ies: ") + extra + ")";
+            continue;
+        }
+        if (same_kv(kv, *own)) continue;
+        if (kv.key == "tokenizer.chat_template") {
+            RAD_WARN("%s: its tokenizer.chat_template differs from %s's, which is the one read",
+                     path.c_str(), path_.c_str());
+            continue;
+        }
+        differ += (n_differ++ ? ", " : "") + kv.key;
+    }
+    if (n_differ) {
+        RAD_ERR("%s: an MTP file whose %zu key(s) differ from %s's: %s", path.c_str(), n_differ,
+                path_.c_str(), differ.c_str());
+        return RAD_E_FORMAT;
+    }
+    if (!per_layer.empty())
+        RAD_INFO("%s: per-layer key(s) hold the MTP block's entries after the trunk's %lld, the "
+                 "trunk's equal to %s's: %s", path.c_str(), (long long)trunk, path_.c_str(),
+                 per_layer.c_str());
+    if (n_general)
+        RAD_INFO("%s: %zu general.* key(s) describe the file and are not read: %s", path.c_str(),
+                 n_general, general.c_str());
+    if (n_only)
+        RAD_INFO("%s: %zu key(s) only it states, not read: %s", path.c_str(), n_only,
+                 only.c_str());
+    /* Its tensors: the MTP blocks', and copies of the trunk's. */
+    std::set<std::string> same;
+    std::string same_list, trunk_list;
+    int64_t n_blk = 0;
+    for (const GgufTensor& t : g.tensors()) {
+        if (long long l = -1; std::sscanf(t.name.c_str(), "blk.%lld.", &l) == 1) {
+            if (l < trunk || l >= blocks) {
+                RAD_ERR("%s: '%s' is not an MTP block's (blk.%lld to blk.%lld)", path.c_str(),
+                        t.name.c_str(), (long long)trunk, (long long)(blocks - 1));
+                return RAD_E_FORMAT;
+            }
+            ++n_blk;
+            continue;
+        }
+        const SrcTensor* had = find(t.name);
+        std::vector<int64_t> shape;
+        for (int d = (int)t.n_dims - 1; d >= 0; --d) shape.push_back(t.ne[d]);
+        const void* data = g.tensor_data(t);
+        if (!had) {
+            RAD_ERR("%s: '%s' is neither an MTP block's nor one the files added so far hold (add "
+                    "the MTP file after the model's)", path.c_str(), t.name.c_str());
+            return RAD_E_FORMAT;
+        }
+        if (had->ggml != t.ggml_type || had->rad_dtype != gguf_to_rad_dtype(t.ggml_type) ||
+            had->shape != shape || had->bytes != (int64_t)t.bytes || !had->data || !data ||
+            std::memcmp(had->data, data, (size_t)t.bytes) != 0) {
+            if (!mtp_trunk_copies_ || had->shape != shape) {
+                RAD_ERR("%s: its '%s' is not the trunk's %s; the MTP head would read another "
+                        "tensor than llama.cpp's MTP context does%s", path.c_str(),
+                        t.name.c_str(), had->shape != shape ? "shape" : "byte for byte",
+                        had->shape != shape ? "" : " (--mtp-trunk-copies reads the trunk's)");
+                return RAD_E_FORMAT;
+            }
+            auto tname = [](uint32_t ggml) {
+                const GgufDtype* d = gguf_dtype(ggml);
+                return d ? std::string(d->name) : fmt("ggml type %u", ggml);
+            };
+            RAD_WARN("%s: its '%s' (%s, %lld bytes) is not the trunk's (%s, %lld bytes); left out, "
+                     "the MTP head reads the trunk's (--mtp-trunk-copies), where llama.cpp's MTP "
+                     "context reads this file's", path.c_str(), t.name.c_str(),
+                     tname(t.ggml_type).c_str(), (long long)t.bytes, tname(had->ggml).c_str(),
+                     (long long)had->bytes);
+            same.insert(t.name);
+            trunk_list += (trunk_list.empty() ? "" : ", ") + t.name;
+            continue;
+        }
+        same.insert(t.name);
+        same_list += (same_list.empty() ? "" : ", ") + t.name;
+    }
+    RAD_TRY(add_gguf_tensors(g, path, &same));
+    meta_.set("mtp_num_hidden_layers", fmt("%lld", (long long)nextn));
+    RAD_INFO("%s: MTP block(s) blk.%lld..%lld, %lld tensor(s), as mtp_num_hidden_layers %lld; %s "
+             "equal the trunk's byte for byte and are read from it%s%s", path.c_str(),
+             (long long)trunk, (long long)(blocks - 1), (long long)n_blk, (long long)nextn,
+             same_list.empty() ? "no copies" : same_list.c_str(),
+             trunk_list.empty() ? "" : "; differing, the trunk's read in their place: ",
+             trunk_list.c_str());
+    return RAD_OK;
+}
+
 int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(gguf_.open(path.c_str()));
     kind_ = Gguf;
-    RAD_TRY(add_gguf_tensors(gguf_));
+    RAD_TRY(add_gguf_tensors(gguf_, path));
     RAD_TRY(open_gguf_parts(path));
     std::vector<const GgufFile*> parts;
     for (const auto& p : gguf_parts_) parts.push_back(p.get());
     RAD_TRY(meta_from_gguf(gguf_, &meta_, parts));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
-    if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
-    if (meta_.arch == "qwen35") RAD_TRY(qwen35_layouts());
     if (meta_.arch == "glm5next") RAD_TRY(glm5next_layouts());
+    if (meta_.arch != "qwen4exp" && meta_.arch != "qwen35") return RAD_OK;
+    /* A split's first file without every layer's delta net waits for the others (add_file); any
+     * other file is laid out now, whatever it holds. */
+    if (int64_t parts = 0, total = 0;
+        gguf_.get_i64("split.count", &parts) && parts > 1 &&
+        gguf_.get_i64("split.tensors.count", &total) &&
+        total > (int64_t)gguf_.tensors().size() && !delta_net_ready(meta_.arch)) {
+        gguf_layouts_pending_ = true;
+        RAD_INFO("%s holds the delta net of not every layer; its value heads are regrouped and "
+                 "A_log derived once the files holding them are added", path.c_str());
+        return RAD_OK;
+    }
+    return gguf_layouts();
+}
+
+int Checkpoint::gguf_layouts() {
+    gguf_layouts_pending_ = false;
+    if (meta_.arch == "qwen4exp") return qwen4exp_layouts();
+    if (meta_.arch == "qwen35") return qwen35_layouts();
     return RAD_OK;
+}
+
+/* Whether every tensor delta_net_layouts rebuilds is in the namespace: each delta-net layer's (by
+ * the interval rule the plugins build the trunk by) ssm_out, ssm_conv1d, ssm_a, ssm_dt.bias, the
+ * value projections (attn_qkv and attn_gate, or attn_qkv_gate) and the gates (ssm_alpha and
+ * ssm_beta, or ssm_beta_alpha). The layouts regroup a layer only if its ssm_out is there and
+ * derive A_log only where ssm_a is, so run over part of a split they would leave the rest in
+ * llama.cpp's tiled order with nothing said. */
+bool Checkpoint::delta_net_ready(const std::string& arch) const {
+    int64_t interval = 4;
+    gguf_.get_i64(arch + ".full_attention_interval", &interval);
+    for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
+        if (interval > 0 && (l + 1) % interval == 0) continue;
+        const std::string p = fmt("blk.%lld.", (long long)l);
+        auto has = [&](const char* n) { return find(p + n) != nullptr; };
+        if (!has("ssm_out.weight") || !has("ssm_conv1d.weight") || !has("ssm_a") ||
+            !has("ssm_dt.bias") ||
+            !((has("attn_qkv.weight") && has("attn_gate.weight")) || has("attn_qkv_gate.weight")) ||
+            !((has("ssm_alpha.weight") && has("ssm_beta.weight")) || has("ssm_beta_alpha.weight")))
+            return false;
+    }
+    return true;
 }
 
 int Checkpoint::add_shard(const std::string& p, const std::string& prefix,
@@ -5455,9 +5699,130 @@ int Checkpoint::add_lora(const std::string& path, double strength,
     return RAD_OK;
 }
 
+/* Whether the file starts with GGUF's magic. The files published beside a release are named
+ * `.gguf_file`, so the format is the content's, not the name's or the main input's. */
+static bool file_has_gguf_magic(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    char m[4] = {};
+    const bool ok = std::fread(m, 1, 4, f) == 4 && std::memcmp(m, "GGUF", 4) == 0;
+    std::fclose(f);
+    return ok;
+}
+
+/* The name a tensor of a GGUF added beside a safetensors checkpoint is read under: the
+ * checkpoint's own spelling, which the architecture's plugin reads it by. Only what a plugin
+ * takes from a GGUF in place of a safetensors tensor is mapped; there is no general llama.cpp to
+ * Hugging Face name map (layouts differ too), so any other tensor is refused by name. qwen4exp's
+ * n-gram table is one weight in llama.cpp's file (per_layer_token_embd.weight) and shards in the
+ * release; the plugin reads the one when the checkpoint holds it. */
+static bool safet_name_of_gguf(const std::string& arch, const std::string& name) {
+    return arch == "qwen4exp" && name == "per_layer_token_embd.weight";
+}
+
+int Checkpoint::add_gguf_to_safet(const std::string& path) {
+    extra_gguf_.push_back(std::make_unique<GgufFile>());
+    GgufFile& g = *extra_gguf_.back();
+    RAD_TRY(g.open(path.c_str()));
+    for (const GgufTensor& t : g.tensors()) {
+        if (!safet_name_of_gguf(meta_.arch, t.name)) {
+            RAD_ERR("%s: GGUF tensor '%s' has no name in the %s checkpoint %s: only a GGUF's "
+                    "n-gram table (qwen4exp's per_layer_token_embd.weight) can be added beside a "
+                    "safetensors checkpoint, so '%s' is refused rather than dropped",
+                    path.c_str(), t.name.c_str(), meta_.arch.c_str(), path_.c_str(),
+                    t.name.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        if (t.n_dims != 2) {
+            RAD_ERR("%s: '%s' has %u dimension(s); the n-gram table is [rows, width]",
+                    path.c_str(), t.name.c_str(), (unsigned)t.n_dims);
+            return RAD_E_FORMAT;
+        }
+        /* The table's width is the embedding over the heads the gather reads; the rows follow
+         * from the hash and are checked where the plugin declares the weight. */
+        auto geti = [&](const char* k) -> int64_t {
+            const char* v = meta_.get(std::string("qwen4exp.") + k);
+            if (!v) v = meta_.get(k);
+            return v ? (int64_t)std::strtoll(v, nullptr, 10) : 0;
+        };
+        const int64_t per = geti("heads_per_ngram");
+        const int64_t ng  = geti("ngram_size");
+        const int64_t emb = geti("ple_embed_dim");
+        const int64_t heads = (ng - 1) * per;
+        if (heads > 0 && emb > 0 && emb % heads == 0 && (int64_t)t.ne[0] != emb / heads) {
+            RAD_ERR("%s: '%s' is %lld wide; %s's config makes the n-gram table %lld wide "
+                    "(ple_embed_dim %lld over %lld heads)", path.c_str(), t.name.c_str(),
+                    (long long)t.ne[0], path_.c_str(), (long long)(emb / heads),
+                    (long long)emb, (long long)heads);
+            return RAD_E_FORMAT;
+        }
+        if (index_.count(t.name)) {
+            RAD_ERR("%s: '%s' is already in %s", path.c_str(), t.name.c_str(), path_.c_str());
+            return RAD_E_INVAL;
+        }
+    }
+    RAD_TRY(add_gguf_tensors(g, path));
+    /* Told to the plugin, which reads the one table in place of the release's shards. */
+    meta_.set("qwen4exp.ngram_table_gguf", "1");
+    RAD_INFO("%s: GGUF tensor(s) read beside the safetensors checkpoint under the names the %s "
+             "plugin reads them by", path.c_str(), meta_.arch.c_str());
+    meta_.finish();
+    return RAD_OK;
+}
+
 int Checkpoint::add_file(const std::string& path) {
+    /* Beside a GGUF, another GGUF: a split's other file, a tensor published on its own (the
+     * engram files beside Qwen4-35B-A3B's release hold only per_layer_token_embd.weight, the table
+     * a split's second file would), or llama.cpp's MTP-only file (add_gguf_mtp). Its tensors join
+     * by name; but for an MTP file's block count its metadata describes no model and is not read,
+     * so the model is the first file's. Such a table also replaces one the first file holds
+     * (add_gguf_tensors). Told apart by content, not name, since those files are named
+     * `.gguf_file`. */
+    if (kind_ == Gguf) {
+        extra_gguf_.push_back(std::make_unique<GgufFile>());
+        GgufFile& g = *extra_gguf_.back();
+        if (g.open(path.c_str()) < 0) {
+            RAD_ERR("%s is added to the GGUF %s, and is not a GGUF itself", path.c_str(),
+                    path_.c_str());
+            return RAD_E_FORMAT;
+        }
+        /* llama.cpp's MTP-only file (`-md` for --spec-type draft-mtp): the first file's
+         * architecture, and an MTP block count. A split's other files state neither. */
+        std::string garch;
+        int64_t nextn = 0;
+        if (g.get_str("general.architecture", &garch) && garch == meta_.arch &&
+            g.get_i64(garch + ".nextn_predict_layers", &nextn) && nextn != 0)
+            RAD_TRY(add_gguf_mtp(g, path, nextn));
+        else
+            RAD_TRY(add_gguf_tensors(g, path));
+        if (gguf_layouts_pending_ && delta_net_ready(meta_.arch)) {
+            RAD_INFO("%s completes the delta net's layers: value heads regrouped, A_log derived",
+                     path.c_str());
+            RAD_TRY(gguf_layouts());
+        }
+        /* The n-gram table from a file of its own: the divisor its rows imply, as meta_from_gguf
+         * takes it from a table in the first file (and in place of that one's, when it replaced
+         * it). One that no padding of the hash's vocabulary gives is another model's table. */
+        if (const GgufTensor* table = g.tensor("per_layer_token_embd.weight");
+            meta_.arch == "qwen4exp" && table && table->n_dims >= 2 &&
+            !gguf_.find("qwen4exp.make_ngram_vocab_size_divisible_by")) {
+            const int64_t d = qwen4exp_table_divisor(gguf_, (int64_t)table->ne[1]);
+            if (d == 0) {
+                RAD_ERR("%s: per_layer_token_embd.weight has %lld rows, which is no padding of the "
+                        "n-gram hash's vocabulary in %s", path.c_str(), (long long)table->ne[1],
+                        path_.c_str());
+                return RAD_E_FORMAT;
+            }
+            meta_.set("qwen4exp.make_ngram_vocab_size_divisible_by", fmt("%lld", (long long)d));
+        }
+        /* A glm5-next split's other files: their tensors re-spelled and rebuilt as the first's. */
+        if (meta_.arch == "glm5next") RAD_TRY(glm5next_layouts());
+        meta_.finish();
+        return RAD_OK;
+    }
+    if (kind_ == SafeT && file_has_gguf_magic(path)) return add_gguf_to_safet(path);
     if (kind_ != SafeT) {
-        RAD_ERR("%s is merged into a safetensors checkpoint's namespace; %s is not one",
+        RAD_ERR("%s is merged into a safetensors or GGUF checkpoint's namespace; %s is neither",
                 path.c_str(), path_.c_str());
         return RAD_E_UNSUPPORTED;
     }
