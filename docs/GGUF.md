@@ -34,8 +34,8 @@ Q3_K, IQ2_XS, IQ2_S, IQ3_S, IQ1_M, and the Q2_K / Q3_K_M / IQ1_M / IQ2_M / IQ3_M
 These merge into `gguf-onramp` once they pass. Not served yet: TQ1_0, TQ2_0.
 
 Architectures GPU-tested on an R9700: Qwen3 (Bonsai), Qwen4-35B-A3B and its fine-tunes,
-Qwen3.8-Flash-Next. The Qwen3.5/3.6, Llama, Nemotron-H and DeepSeek V4.1 plugins read GGUF too, but
-are not yet tested here.
+Qwen3.8-Flash-Next. The Qwen3.5/3.6, Llama, Nemotron-H, GLM-5.x and DeepSeek V4.1 plugins read GGUF too,
+but are not yet tested here.
 
 A dense Qwen3 GGUF repacks without requantisation: every linear and the token table are imported as
 their block type's planes, bit for bit, and the norms stay f32 as stored. Not served: an embedding
@@ -228,9 +228,10 @@ with no recipe. Top-1 is the greedy next token equal to llama.cpp's at 40 positi
 | Q6_K | 40/40 | 201.9 | 211.7 |
 | Q8_0 | 40/40 | 189.8 | 184.2 |
 
-Radiance decodes faster on 10 of the 14; Q4_K, Q4_K_M, Q5_K and Q6_K are still slower and are
+Radiance decodes faster than llama.cpp HIP on 10 of the 14; Q4_K, Q4_K_M, Q5_K and Q6_K are still slower and are
 being worked on. A 1.7B model's decode is partly launch overhead, so these figures say more about
-correctness than about speed.
+correctness than about speed. llama.cpp's Vulkan backend is often faster than its HIP backend on
+RDNA4 for MoE decode; a comparison against Vulkan on the same files is next.
 
 ## 5. Large models (MoE bigger than the card)
 
@@ -261,13 +262,13 @@ Radiance decodes at about 35 tok/s (44 with its MTP head) against llama.cpp's be
 - TQ1_0 and TQ2_0 are not served yet.
 - Q4_1, Q2_K, Q3_K, IQ2_XS, IQ2_S, IQ3_S, IQ1_M and the `_M`/`_XS` mixes are CPU-tested only
   (branch `gguf-quants`), not in a release.
-- Q4_K, Q4_K_M, Q5_K and Q6_K decode slower than llama.cpp today; the other ten measured types
+- Q4_K, Q4_K_M, Q5_K and Q6_K decode slower than llama.cpp HIP today; the other ten measured types
   decode faster (section 4).
 - `draft-suffix-max` on 2.9.0: with `draft-suffix: on`, every value from 16 up to the allowed 32
   changes greedy output on Qwen4 — wrong from the first line, deterministic. 15 and below give the
   same text as `draft-suffix` off. Keep it at 15 or less. This is an upstream bug, not
   GGUF-specific; fixed by upstream PR #1319, not yet merged.
-- The Qwen3.5/3.6, Llama, Nemotron-H and DeepSeek V4.1 plugins read GGUF but are untested here.
+- The Qwen3.5/3.6, Llama, Nemotron-H, GLM-5.x and DeepSeek V4.1 plugins read GGUF but are untested here.
 - A dense Qwen3 GGUF carries no drafter, embedding/reranking GGUFs and `qwen3moe` are refused, and
   float GGUFs (file type 0, 1, 32) are not claimed (section 1).
 - No prebuilt Docker image of this fork; upstream images do not read GGUF.
