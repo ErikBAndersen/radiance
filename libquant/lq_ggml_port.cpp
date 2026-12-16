@@ -146,6 +146,8 @@ static size_t ggml_type_size(enum ggml_type type) {
         case GGML_TYPE_IQ2_S:   return sizeof(block_iq2_s);
         case GGML_TYPE_IQ4_XS:  return sizeof(block_iq4_xs);
         case GGML_TYPE_IQ1_M:   return sizeof(block_iq1_m);
+        case GGML_TYPE_Q1_0:    return sizeof(block_q1_0);
+        case GGML_TYPE_Q2_0:    return sizeof(block_q2_0);
     }
     GGML_ABORT("not a type this port quantises");
 }
@@ -158,6 +160,8 @@ static int64_t ggml_blck_size(enum ggml_type type) {
         case GGML_TYPE_Q5_1:   return QK5_1;
         case GGML_TYPE_Q8_0:   return QK8_0;
         case GGML_TYPE_IQ4_NL: return QK4_NL;
+        case GGML_TYPE_Q1_0:   return QK1_0;
+        case GGML_TYPE_Q2_0:   return QK2_0;
         default:               return QK_K;
     }
 }

@@ -10,6 +10,7 @@
 //   entry_store          one entry a block into a paged cache              (ref_sparse_kv.cpp)
 //   router_scored_topk   correction-bias routing over named scores         (ref_glm.cpp)
 //   embed_lookup_planes  gather from affine code/scale(/table) planes      (ref_gemm.cpp)
+//                        (i8/u8, 4-bit, or other packed codes to 7 bits: q5_0's i5)
 //
 // Every product and sum is the one libref forms, unfused (-ffp-contract=off), in f32; only the
 // order of a long sum differs (a lane's strided partial, then a fixed butterfly). Stores narrow as
@@ -1655,10 +1656,12 @@ int router_scored_vl_body(const RadArgs* a, RadStream stream) {
     }
 }
 
+/* `cb` and `csg`: the width and signedness of a packed code other than 4 or 8 bits (Q5_0's i5),
+ * read from the row's bit stream lowest bits first; 0 for the others. */
 #define DS_EMBED_PLANES_PARAMS                                                                     \
-    const int32_t* tok, long ts, const uint8_t* codes, long rb, uint32_t cdt, const void* scale,   \
-    uint32_t sdt, long sp, long ss, const void* table, uint32_t tdt, uint16_t* x, long xp, int E,  \
-    int G, long V, long voff, float mult, long M
+    const int32_t* tok, long ts, const uint8_t* codes, long rb, uint32_t cdt, int cb, int csg,     \
+    const void* scale, uint32_t sdt, long sp, long ss, const void* table, uint32_t tdt,            \
+    uint16_t* x, long xp, int E, int G, long V, long voff, float mult, long M
 __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= E) return;
@@ -1672,9 +1675,16 @@ __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
                 code = (int)(int8_t)row[i];
             } else if (cdt == RAD_U8 || cdt == RAD_F8E4M3) {
                 code = (int)row[i];
-            } else {
+            } else if (cb == 0) {
                 const int u = (row[i >> 1] >> ((i & 1) * 4)) & 15;
                 code = cdt == RAD_I4 ? (u ^ 8) - 8 : u;
+            } else {
+                const long o = (long)i * cb;
+                const int sh = (int)(o & 7), h = 1 << (cb - 1);
+                uint32_t w = row[o >> 3];
+                if (sh + cb > 8) w |= (uint32_t)row[(o >> 3) + 1] << 8;
+                const int u = (int)((w >> sh) & ((1u << cb) - 1u));
+                code = csg ? (u ^ h) - h : u;
             }
             const float v = table ? ds_ld(tdt, table, code)
                 : cdt == RAD_F8E4M3 ? ds_e4m3((uint32_t)code) : (float)code;
@@ -1686,8 +1696,8 @@ __device__ __forceinline__ void embed_planes_run(DS_EMBED_PLANES_PARAMS) {
 template <class CH>
 __global__ __launch_bounds__(256) void embed_planes_kernel(DS_EMBED_PLANES_PARAMS) {
     if (CH::on) r4d_chain_wait_vec();
-    embed_planes_run(tok, ts, codes, rb, cdt, scale, sdt, sp, ss, table, tdt, x, xp, E, G, V, voff,
-        mult, M);
+    embed_planes_run(tok, ts, codes, rb, cdt, cb, csg, scale, sdt, sp, ss, table, tdt, x, xp, E, G, V,
+        voff, mult, M);
     if (CH::on) r4d_chain_done();
 }
 #undef DS_EMBED_PLANES_PARAMS
@@ -1713,12 +1723,14 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
         sc.shape[1] != E / G)
         return R4D_NO(RAD_E_SHAPE);
     const uint32_t cdt = cd.dtype;
-    const int bits = (cdt == RAD_U4 || cdt == RAD_I4) ? 4
-        : (cdt == RAD_U8 || cdt == RAD_I8 || cdt == RAD_F8E4M3) ? 8 : 0;
-    if (!bits) return R4D_NO(RAD_E_DTYPE);
-    if (tab && (cdt == RAD_I4 || cdt == RAD_I8 || cdt == RAD_F8E4M3 ||
-                rad_tensor_numel(&tb) < (int64_t)1 << bits))
+    int sgn = 0;
+    const bool fp8c = cdt == RAD_F8E4M3;
+    const int bits = (cdt == RAD_U8 || cdt == RAD_I8 || fp8c) ? 8 : rad_dtype_packed_int(cdt, &sgn);
+    if (bits < 1 || bits > 8) return R4D_NO(RAD_E_DTYPE);
+    const bool is_signed = cdt == RAD_I8 || (bits < 8 && sgn);
+    if (tab && (is_signed || fp8c || rad_tensor_numel(&tb) < (int64_t)1 << bits))
         return R4D_NO(RAD_E_DTYPE);
+    const int cb = bits == 4 || bits == 8 ? 0 : bits;
     if (!float_plane_dt(sc.dtype) || (tab && !table_dt(tb.dtype)) || tok.dtype != RAD_I32 ||
         x.dtype != RAD_BF16)
         return R4D_NO(RAD_E_DTYPE);
@@ -1739,8 +1751,9 @@ int embed_planes_body(const RadArgs* a, RadStream stream) {
     if (rad_tensor_numel(&tok) < M || !lin_step(tok, &ts)) return R4D_NO(RAD_E_SHAPE);
     return R4D_CH_EMIT(ds_chain(a, M), stream, embed_planes_kernel<CH>,
                        dim3((unsigned)((E + 255) / 256), grid_rows(M)), dim3(256), 0,
-                       (const int32_t*)tok.data, ts, (const uint8_t*)cd.data, rb, cdt,
-                       (const void*)sc.data, sc.dtype, (long)sc.stride[0], (long)sc.stride[1],
+                       (const int32_t*)tok.data, ts, (const uint8_t*)cd.data, rb, cdt, cb,
+                       is_signed ? 1 : 0, (const void*)sc.data, sc.dtype, (long)sc.stride[0],
+                       (long)sc.stride[1],
                        tab ? (const void*)tb.data : nullptr, tab ? tb.dtype : 0u,
                        (uint16_t*)x.data, xp, (int)E, (int)G, V, voff, mult, M);
 }

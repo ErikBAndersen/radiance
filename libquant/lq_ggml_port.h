@@ -67,8 +67,9 @@ namespace lq::ggml {
 typedef uint16_t ggml_half;
 typedef uint16_t ggml_fp16_t;
 
-/* The subset of ggml_type this port quantises. The values are ggml.h's, so a type read out of a
- * GGUF names the same thing here. */
+/* The subset of ggml_type this port quantises, and Q1_0 and Q2_0, which it only reads (planes,
+ * pack and dequant; no quantiser). The values are ggml.h's, so a type read out of a GGUF names the
+ * same thing here. */
 enum ggml_type {
     GGML_TYPE_Q4_0    = 2,
     GGML_TYPE_Q4_1    = 3,
@@ -89,6 +90,8 @@ enum ggml_type {
     GGML_TYPE_IQ2_S   = 22,
     GGML_TYPE_IQ4_XS  = 23,
     GGML_TYPE_IQ1_M   = 29,
+    GGML_TYPE_Q1_0    = 41,
+    GGML_TYPE_Q2_0    = 42,
 };
 
 /* ================================================================== ggml-common.h's blocks */
@@ -134,6 +137,23 @@ struct block_q8_0 {
     int8_t  qs[QK8_0]; // quants
 };
 static_assert(sizeof(block_q8_0) == sizeof(ggml_half) + QK8_0, "wrong q8_0 block size/padding");
+
+/* Q1_0 and Q2_0 came to ggml-common.h after 06938ac12 (transcribed at llama.cpp 1f48d0c2d); Prism's
+ * Bonsai GGUFs are made of them. Value j's bit (Q1_0) or two bits (Q2_0) sit at bit j % 8 of
+ * qs[j / 8] (bits 2 (j % 4) of qs[j / 4]), lowest first. */
+constexpr int QK1_0 = 128;
+struct block_q1_0 {
+    ggml_half d;           // delta
+    uint8_t qs[QK1_0 / 8]; // bits / quants
+};
+static_assert(sizeof(block_q1_0) == sizeof(ggml_half) + QK1_0 / 8, "wrong q1_0 block size/padding");
+
+constexpr int QK2_0 = 64;
+struct block_q2_0 {
+    ggml_half d;              // delta (scale)
+    uint8_t qs[QK2_0 / 4];   // 2 bits per element
+};
+static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
 // 2-bit quantization
 // weight is represented as x = a * q + b

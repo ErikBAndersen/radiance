@@ -35,15 +35,17 @@ const PlaneKind* plane_kind(uint32_t type);
 /* The inverse of a type's UnpackFn: plane i's row at row[i] -> the `nb` native blocks of one row,
  * every byte written, so unpack then pack returns any block's bytes unchanged. A kernel that reads
  * llama.cpp's block layout relayouts a container's planes with it at load. Null for a type with no
- * pack (the types with one: q8_0, q5_K, q6_K, iq4_nl, iq2_xxs, iq3_xxs, iq1_s). */
+ * pack (the types with one: q4_0, q4_1, q5_0, q5_1, q8_0, q2_K, q3_K, q4_K, q5_K, q6_K, iq4_nl, iq4_xs, iq2_xxs,
+ * iq2_xs, iq2_s, iq3_xxs, iq3_s, iq1_s, iq1_m, q2_0, q1_0). */
 typedef void (*PackFn)(const uint8_t* const* row, int64_t nb, void* blocks);
 PackFn pack_of(uint32_t type);
 
 /* The encoding a type writes, plane for plane as lq_ggml_planes.cpp lists them. */
 RadEncoding encoding_of(ggml_type t);
 
-/* The planes every row shares (an IQ codebook, IQ4's levels, IQ2/IQ3's 1/8 or 1/4), into planes[i]
- * for each such plane i of `e`; the other slots are not touched and may be null. */
+/* The planes every row shares (an IQ codebook, IQ4's, q2_0's or q1_0's levels, IQ2/IQ3's 1/8 or
+ * 1/4), into planes[i] for each such plane i of `e`; the other slots are not touched and may be
+ * null. */
 void write_shared(ggml_type t, const RadEncoding& e, void* const* planes);
 
 }  /* namespace lq::ggml */

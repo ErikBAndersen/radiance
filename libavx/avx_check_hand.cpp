@@ -1425,8 +1425,9 @@ bool anchor_replays_per_candidate(const Check& ck, int64_t K, int64_t V, int64_t
 /* embed_lookup_planes over the forms libref's description does not draw (it draws i8 codes and no
  * table): u4 codes through a 16-entry table, the served form libavx decodes sixteen at a time,
  * with group 32 and 16, a multiplier, a padded and out-of-slice id; u4 without a table and i4
- * (signed, element loop); a group of 8 (element loop); E4M3 codes (no table, every code but the
- * NaNs) under an e8m0 scale per 32 from 2^-127 to 2^7, DeepSeek-V4.1-Flash-1214's Engram table.
+ * (signed, element loop); i5 (Q5_0's codes: five bits straddling bytes, signed); a group of 8
+ * (element loop); E4M3 codes (no table, every code but the NaNs) under an e8m0 scale per 32 from
+ * 2^-127 to 2^7, DeepSeek-V4.1-Flash-1214's Engram table.
  * Bit for bit: both sides multiply the same f32 operands in the same order. */
 void planes_gather_cases(std::vector<Hand>& hs) {
     static const float kNl[16] = { -127, -104, -83, -65, -49, -35, -22, -10,
@@ -1437,13 +1438,14 @@ void planes_gather_cases(std::vector<Hand>& hs) {
         { "u4 + table, group 16, mult, vocab slice", RAD_U4, true, 64, 16, 5, 0.375f },
         { "u4, no table", RAD_U4, false, 64, 32, 0, 1.0f },
         { "i4, no table", RAD_I4, false, 64, 32, 0, 2.0f },
+        { "i5, no table (q5_0's)", RAD_I5, false, 160, 32, 0, 1.0f },
         { "u4 + table, group 8 (element loop)", RAD_U4, true, 64, 8, 0, 1.0f },
         { "fp8_e4m3, e8m0 scale per 32", RAD_F8E4M3, false, 256, 32, 0, 1.0f },
     };
     for (const F& f : fs) {
         const int64_t V = 61, M = 37;
         const bool fp8 = f.cdt == RAD_F8E4M3;
-        std::vector<uint8_t> codes(dt_bytes(f.cdt, V * f.E));
+        std::vector<uint8_t> codes((size_t)(V * rad_dtype_bytes(f.cdt, f.E)));
         uint32_t st = 0x9e3779b9u ^ (uint32_t)f.E;
         for (auto& c : codes) {
             st = st * 1664525u + 1013904223u;
@@ -4975,8 +4977,18 @@ void ds41_cases(std::vector<Hand>& hs) {
         { "q5_K",    256, 176, { 0, 2 } },
         { "q6_K",    256, 210, { 208 } },
         { "iq4_nl",  32,  18,  { 0 } },
+        { "iq4_xs",  256, 136, { 0 } },
         { "iq2_xxs", 256, 66,  { 0 } },
         { "iq1_s",   256, 50,  { 0 } },
+        { "q5_1",    32,  24,  { 0, 2 } },
+        { "q5_0",    32,  22,  { 0 } },
+        { "q4_1",    32,  20,  { 0, 2 } },
+        { "q2_K",    256, 84,  { 80, 82 } },
+        { "q3_K",    256, 110, { 108 } },
+        { "iq2_xs",  256, 74,  { 0 } },
+        { "iq2_s",   256, 82,  { 0 } },
+        { "iq3_s",   256, 110, { 0 } },
+        { "iq1_m",   256, 56,  {} },   /* d is the top nibbles of its scale words: set below */
     };
     uint64_t seed = 0x2545F4914F6CDD1Dull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
@@ -4988,6 +5000,10 @@ void ds41_cases(std::vector<Hand>& hs) {
             for (int64_t off : ty.f16_at) {
                 const uint16_t h = (uint16_t)((rnd() & 0x8000u) | ((8u + rnd() % 8u) << 10) | (rnd() & 0x3FFu));
                 std::memcpy(b.data() + i * ty.bytes + off, &h, 2);
+            }
+            if (!std::strcmp(ty.name, "iq1_m")) {   /* d's top nibble 5: a normal f16 whatever the rest */
+                uint8_t& hi = b[(size_t)(i * ty.bytes + 55)];
+                hi = (uint8_t)((hi & 0x0Fu) | 0x50u);
             }
         }
         return b;

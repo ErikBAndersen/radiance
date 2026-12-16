@@ -13,9 +13,16 @@ namespace {
 int64_t ds41_ggml_block(const RadParam* p, int n_p) {
     const char* s = r4d_pgets(p, n_p, "type");
     if (!s) return 0;
-    if (!std::strcmp(s, "q8_0") || !std::strcmp(s, "iq4_nl")) return 32;
-    if (!std::strcmp(s, "q5_K") || !std::strcmp(s, "q6_K") || !std::strcmp(s, "iq2_xxs") ||
-        !std::strcmp(s, "iq1_s") || !std::strcmp(s, "iq3_xxs"))
+    if (!std::strcmp(s, "q8_0") || !std::strcmp(s, "iq4_nl") || !std::strcmp(s, "q4_0") ||
+        !std::strcmp(s, "q5_0") || !std::strcmp(s, "q5_1") || !std::strcmp(s, "q4_1"))
+        return 32;
+    if (!std::strcmp(s, "q2_0")) return 64;
+    if (!std::strcmp(s, "q1_0")) return 128;
+    if (!std::strcmp(s, "q4_K") || !std::strcmp(s, "q5_K") || !std::strcmp(s, "q6_K") ||
+        !std::strcmp(s, "iq2_xxs") || !std::strcmp(s, "iq1_s") || !std::strcmp(s, "iq3_xxs") ||
+        !std::strcmp(s, "iq4_xs") || !std::strcmp(s, "q2_K") || !std::strcmp(s, "q3_K") ||
+        !std::strcmp(s, "iq2_xs") || !std::strcmp(s, "iq2_s") || !std::strcmp(s, "iq3_s") ||
+        !std::strcmp(s, "iq1_m"))
         return 256;
     return 0;
 }
