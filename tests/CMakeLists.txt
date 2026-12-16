@@ -1010,7 +1010,7 @@ endif()
 
 # ================================================================== whole models on the CPU
 set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 lfm3_bf16 gemma4 gemma4_bf16
-                 llama_fp8 qwenimage21 qwen3_embed qwen3asr_bf16 spark25_bf16 clef laya readout_bf16 modernbert inkling2)
+                 llama_fp8 qwen3 qwenimage21 qwen3_embed qwen3asr_bf16 spark25_bf16 clef laya readout_bf16 modernbert inkling2)
 if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
 endif()

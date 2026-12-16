@@ -188,6 +188,48 @@ int read_text_file(const std::string& path, std::string& out, size_t cap) {
     return read_regular_file_capped(path, &out, cap);
 }
 
+/* Held output: stderr is pointed at an unlinked temporary file, so a plugin's own writes to it are
+ * kept with the log's. */
+static int g_hold_saved = -1, g_hold_file = -1;
+void log_hold() {
+    if (g_hold_saved >= 0) return;
+    char tmpl[] = "/tmp/rad-held-XXXXXX";
+    const int fd = mkstemp(tmpl);
+    if (fd < 0) return;
+    ::unlink(tmpl);
+    fflush(stderr);
+    g_hold_saved = ::dup(2);
+    if (g_hold_saved < 0 || ::dup2(fd, 2) < 0) {
+        if (g_hold_saved >= 0) ::close(g_hold_saved);
+        g_hold_saved = -1;
+        ::close(fd);
+        return;
+    }
+    g_hold_file = fd;
+}
+void log_release(bool replay) {
+    if (g_hold_saved < 0) return;
+    fflush(stderr);
+    ::dup2(g_hold_saved, 2);
+    ::close(g_hold_saved);
+    g_hold_saved = -1;
+    if (replay) {
+        char buf[8192];
+        ssize_t n;
+        off_t at = 0;
+        while ((n = ::pread(g_hold_file, buf, sizeof buf, at)) > 0) {
+            at += n;
+            for (ssize_t off = 0; off < n;) {
+                const ssize_t w = ::write(2, buf + off, (size_t)(n - off));
+                if (w <= 0) break;
+                off += w;
+            }
+        }
+    }
+    ::close(g_hold_file);
+    g_hold_file = -1;
+}
+
 void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
     const char* base = std::strrchr(file, '/');
     base = base ? base + 1 : file;
