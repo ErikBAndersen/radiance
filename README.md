@@ -42,7 +42,9 @@ Llama, Nemotron-H, GLM-5.x and DeepSeek V4.1 plugins read GGUF too, but are not 
 
 ## Radiance vs llama.cpp on the same file
 
-One Radeon AI PRO R9700 (32 GB), llama.cpp HIP b9fcf77a4 with flash attention, greedy decoding.
+One Radeon AI PRO R9700 (32 GB), llama.cpp HIP b9fcf77a4 with flash attention, greedy decoding. These are comparisons
+with llama.cpp's HIP backend. Its Vulkan backend is often faster on RDNA4 for MoE decode; a comparison against
+Vulkan on the same files is next.
 
 **Bonsai-1.7B, one GGUF per block type** (top-1: greedy next token equal to llama.cpp's at 40 positions):
 
@@ -63,7 +65,7 @@ One Radeon AI PRO R9700 (32 GB), llama.cpp HIP b9fcf77a4 with flash attention, g
 | Q6_K | 40/40 | 201.9 | 211.7 |
 | Q8_0 | 40/40 | 189.8 | 184.2 |
 
-Radiance decodes faster on 10 of the 14; Q5_K, Q6_K, Q4_K_M and Q4_K are still slower and are being worked on. A
+Radiance decodes faster than llama.cpp HIP on 10 of the 14; Q5_K, Q6_K, Q4_K_M and Q4_K are still slower and are being worked on. A
 1.7B model's decode is partly launch overhead, so these figures say more about correctness than about speed.
 
 **Qwen3.8-Flash-Next UD-Q4_K_XL** (larger than the card, experts partly in host memory): Radiance decodes at about
