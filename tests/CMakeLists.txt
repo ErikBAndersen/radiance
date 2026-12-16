@@ -670,22 +670,27 @@ if(TARGET rad_suite_server AND RAD_PDFIUM_FOUND)
 endif()
 
 # rad_core already includes libquant/lq_ggml_{planes,dequant,tables}.cpp, so ref_test only needs
-# the libquant include path (rad_suite_format already carries it). Only nemotronh_test (NO_CORE)
-# needs rad_test_lq_ggml.
+# the libquant include path (rad_suite_format already carries it). The NO_CORE tests that declare
+# a plugin built with the GGML block definitions (nemotronh_test; arch_test, for qwen4exp's GGUF
+# blocks) need rad_test_lq_ggml.
 if(TARGET ref_test)
   target_include_directories(ref_test PRIVATE ${CMAKE_SOURCE_DIR}/libquant)
 endif()
 
-if(TARGET nemotronh_test)
+if(TARGET nemotronh_test OR TARGET arch_test)
   add_library(rad_test_lq_ggml STATIC
     ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_planes.cpp
     ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_dequant.cpp
     ${CMAKE_SOURCE_DIR}/libquant/lq_ggml_tables.cpp)
   target_include_directories(rad_test_lq_ggml PUBLIC
     ${CMAKE_SOURCE_DIR}/libquant ${CMAKE_SOURCE_DIR}/abi ${CMAKE_SOURCE_DIR}/core)
-  target_link_libraries(nemotronh_test PRIVATE rad_test_lq_ggml)
-  target_compile_definitions(nemotronh_test PRIVATE RAD_ARCH_HAVE_GGML=1)
 endif()
+foreach(t nemotronh_test arch_test)
+  if(TARGET ${t})
+    target_link_libraries(${t} PRIVATE rad_test_lq_ggml)
+    target_compile_definitions(${t} PRIVATE RAD_ARCH_HAVE_GGML=1)
+  endif()
+endforeach()
 
 # mtp_rrs_test runs 14 chi-square Monte Carlo shards (~5 CPU minutes total): keep it in host/full
 # CI (unit;slow) rather than the fast inner loop.
