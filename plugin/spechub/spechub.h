@@ -139,6 +139,21 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
             s.count = 0;
             for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
         }
+    } else if (s.draw.card == c.card[row]) {
+        /* A greedy row keeps column 0 (status 0, nothing is drawn or coupled). Q is still stored
+         * from the same top eight, as the confidence statistic of --draft-depth adaptive
+         * (sched/draft_depth.h): the host reads it, no verify does (they all need status 1). A
+         * shortlist that does not build leaves count 0, which reads as "no statistic". */
+        const float* val = c.val + row * c.ld_val;
+        float kv[8];
+        if (c.q_temp != 1.0f) {
+            for (int i = 0; i < 8; ++i) kv[i] = val[i] / c.q_temp;
+            val = kv;
+        }
+        if (!rad_mtp_couple_build_q(idx, val, c.vocab, &s)) {
+            s.count = 0;
+            for (int i = 0; i < 8; ++i) { s.ids[i] = -1; s.q[i] = 0; }
+        }
     }
     *reinterpret_cast<RadMtpCoupleState*>(c.state + (c.round - 1) * c.st_round + row * c.st_row) = s;
     if (c.tokens) c.tokens[row * c.ld_tok] = s.x;

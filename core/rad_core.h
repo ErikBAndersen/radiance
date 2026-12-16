@@ -1388,7 +1388,9 @@ struct Config {
     double      draft_depth_stop = 0.85;
     /* --draft-depth-lawless N: on a coupled block drafter under --draft-depth adaptive, cap the
      * verified drafts of a row with no law (such as a greedy row) via draft_depth_block_cut.
-     * 0 (default): off (verify all drafts produced by the block). */
+     * 0 (default): off (verify all drafts produced by the block). On a serial head the same key
+     * is the fixed depth of a greedy row and turns off the head's own gate for greedy rows (they
+     * are gated by the top-eight statistic when it is 0). */
     int         draft_depth_lawless = 0;
     /* --draft-depth-load on|off (core/sched/draft_depth.h): the load-aware depth rule. A step that
      * drafts for draft_depth_load_from sequences or more runs round j only for the rows whose

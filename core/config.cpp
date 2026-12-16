@@ -1253,8 +1253,9 @@ const std::vector<ConfigOpt>& config_opts() {
                 "--draft-depth adaptive: top (default, each round's largest\n"
                 "probability) | path (the probability of the token it drew)", &Config::draft_depth_stat, "top", "path"),
         opt_int_z("--draft-depth-lawless", "N",
-                "--draft-depth adaptive on a coupled block drafter: drafts verified\n"
-                "for a row with no law (default 0 = off, verify all drafts)",
+                "--draft-depth adaptive: on a coupled block drafter, drafts verified\n"
+                "for a row with no law (default 0 = off, verify all drafts); on a serial\n"
+                "head, a fixed depth for greedy rows instead of the head's top-eight gate",
                 &Config::draft_depth_lawless, 0, RAD_MTP_COUPLE_MAX_ROUNDS, "off"),
         opt_bool("--draft-depth-load", "MODE",
                 "off (default) | on -- --draft-depth adaptive with several sequences\n"

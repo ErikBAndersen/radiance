@@ -177,13 +177,19 @@ int Engine::step_state_init() {
          * with no law (such as every greedy row) verifies N of its drafts via
          * draft_depth_block_cut instead of all of them. 0: off. */
         df2_lawless_ = 0;
+        /* A serial head's greedy row reads the statistic of its top eight (the propose op stores
+         * it, spechub.h) and gates like a sampled row. --draft-depth-lawless N turns that off: the
+         * greedy rows draft N rounds each, the fixed depth they had before. */
+        depth_greedy_stat_ = drafter_.kind == RAD_DRAFT_SERIAL && cfg_.draft_depth_lawless <= 0;
         if (cfg_.draft_depth_lawless > 0) {
             if (drafter_.kind == RAD_DRAFT_BLOCK && !tree_) {
                 df2_lawless_ = cfg_.draft_depth_lawless;
                 depth_cfg_.lawless = std::min(df2_lawless_, depth_cfg_.max);
+            } else if (drafter_.kind == RAD_DRAFT_SERIAL) {
+                depth_cfg_.lawless = std::min(cfg_.draft_depth_lawless, depth_cfg_.max);
             } else {
-                RAD_WARN("--draft-depth-lawless is for a coupled block drafter with no tree; "
-                         "this drafter ignores it");
+                RAD_WARN("--draft-depth-lawless is for a coupled block drafter with no tree or a "
+                         "serial head; this drafter ignores it");
             }
         }
         /* --draft-depth-load: the rule's tables (built in, or the configured lists) and the online
@@ -231,9 +237,10 @@ int Engine::step_state_init() {
         depth_of_.assign((size_t)n_slot, 0);
         RAD_INFO("draft depth adaptive: 1..%d draft(s) a step, the chain goes on while the product of "
                  "the head's %s probabilities is >= %.3f (decided %d round(s) behind, %d round(s) "
-                 "always run); a row with no law drafts %d",
+                 "always run); a row with no law drafts %d%s",
                  depth_cfg_.max, depth_cfg_.stat == DRAFT_DEPTH_PATH ? "drawn-token" : "top",
-                 depth_cfg_.stop, depth_cfg_.lag, depth_cfg_.min, depth_cfg_.lawless);
+                 depth_cfg_.stop, depth_cfg_.lag, depth_cfg_.min, depth_cfg_.lawless,
+                 depth_greedy_stat_ ? "; a greedy row is gated by its top-eight statistic" : "");
         if (depth_cfg_.load)
             RAD_INFO("draft depth load-aware: a step drafting for %d sequence(s) or more runs a round "
                      "for the rows whose expected accepted drafts pay their verify rows, the tile "
@@ -725,7 +732,8 @@ int Engine::issue_serial_drafter(int step, StepOut& so) {
         depth_seen_ = 0;
         for (bool& b : depth_issued_) b = false;
         for (int i = 0; i < n; ++i) {
-            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i], couple_draw_stage_[(size_t)i].mode != 1);
+            draft_depth_begin(depth_cfg_, &depth_row_[(size_t)i],
+                              couple_draw_stage_[(size_t)i].mode != 1 && !depth_greedy_stat_);
             depth_of_[(size_t)i] = 0;
         }
         /* --draft-depth-load: the next verify's rows beside the drafting sequences' (the plan's
@@ -941,7 +949,7 @@ int Engine::finish_serial_drafter(const StepOut& so) {
         /* --draft-depth-load: the chain as the next verify will settle it -- its depth, the round
          * the rule sent it to, and the statistics of the rounds that ran for it. */
         if (depth_online_on_ && rc == RAD_OK && mtp_couple_ && couple_readback_ && row_nodes >= 1 &&
-            !depth_row_[(size_t)i].lawless) {
+            !depth_row_[(size_t)i].lawless && couple_draw_stage_[(size_t)i].mode == 1) {
             const int32_t card = serial_row_[(size_t)i].card;
             if (card >= 0 && (size_t)card < depth_pend_.size()) {
                 DepthPend& pd = depth_pend_[(size_t)card];

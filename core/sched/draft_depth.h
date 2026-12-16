@@ -137,10 +137,14 @@ struct DraftDepthRow {
     int    rule   = 1;       /* the round the load-aware rule sent the chain to (the late choice may cut it) */
 };
 
-/* Round `round`'s statistic from its state, or a negative number when the state carries no law
- * (status != 1: a greedy row or a shortlist the proposer could not turn into Q). */
+/* Round `round`'s statistic from its state, or a negative number when the state carries none: a
+ * shortlist the proposer could not turn into Q, or a greedy row whose proposer stored no Q (the
+ * block drafter's). A greedy row of the serial MTP head (status 0, mode 0) carries its top eight's
+ * Q: the proposal is its column 0 whatever the stop rule says, and the verify emits the target's
+ * own argmax, so a stop decided from it changes the speed and never the output. */
 inline double draft_depth_stat(const RadMtpCoupleState& s, int round, int stat) {
-    if (s.status != 1 || s.round != round || s.count < 1 || s.count > 8) return -1.0;
+    const bool law = s.status == 1 || (s.status == 0 && s.draw.mode == 0);
+    if (!law || s.round != round || s.count < 1 || s.count > 8) return -1.0;
     double top = 0.0, own = -1.0;
     for (int i = 0; i < s.count; ++i) {
         const double q = s.q[i];

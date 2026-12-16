@@ -106,3 +106,5 @@ On one R9700 at tp 1, the IQ4R-V4 build decoded fastest with MTP depth 2. Mean d
 | Decode (tok/s) | 138 | 215 | 204 | 192 | 173 |
 
 Set `num-speculative-tokens: 2` for this model rather than leaving it at `auto`.
+
+Each extra draft round costs time, so a fixed depth above 2 loses speed when the head is unsure. With `draft-depth: adaptive` (and a `draft-depth-max` such as 5) the head's chain stops early at a position where its top-eight probability is low and goes deeper while it is high. This applies to temperature-0 requests too: the head's confidence is read from its top-eight scores, and the target model still verifies every draft, so the output is the same with the gate on or off.

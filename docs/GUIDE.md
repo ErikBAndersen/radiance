@@ -140,7 +140,8 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `num-speculative-tokens` | `auto` | Draft depth (`0` disables drafter; `auto` uses container's drafter) |
 | `draft-window` | `fixed` | `fixed` or `adaptive` speculative window |
 | `draft-coupling` | `false` | Enable `plugin/spechub` maximal-coupling verification |
-| `draft-depth-lawless` | `0` (off) | Cap per-row verify depth on a coupled block drafter with no draft tree (`1..16`) |
+| `draft-depth` | `fixed` | `fixed` or `adaptive`: a coupled serial chain stops within the step once its confidence falls below `draft-depth-stop`; tune with `draft-depth-max`, `draft-depth-min`, `draft-depth-lag`, `draft-depth-stop`. On a serial MTP head, a temperature-0 row is gated by the head's own top-eight probability, like a sampled row. Output is unchanged; only speed moves |
+| `draft-depth-lawless` | `0` (off) | Cap per-row verify depth on a coupled block drafter with no draft tree (`1..16`). On a serial MTP head under `draft-depth: adaptive`, set it to draft a fixed `N` rounds for temperature-0 rows instead of gating them |
 | `spec-ngram` / `spec-ngram-max` | `0` | Prompt-lookup n-gram drafting |
 | `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
 | `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |

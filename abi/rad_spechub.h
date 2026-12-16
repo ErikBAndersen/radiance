@@ -28,7 +28,9 @@ typedef struct RadMtpCoupleDraw {
     int32_t  card;
     uint32_t mode;
 } RadMtpCoupleDraw;
-/* status 1: x sampled from the exact q[] stored here; 0: greedy proposal kept; -1: malformed
+/* status 1: x sampled from the exact q[] stored here; 0: greedy proposal kept (the serial MTP
+ * propose also stores q[] of its top eight there, count >= 1, as a draft-depth statistic only; no
+ * verify reads it, they all need status 1); -1: malformed
  * shortlist or row identity, greedy proposal kept. `pos` is the verify row's output position, bound
  * by the host after commit; the device writes 0. ids[count..7] = -1, q[count..7] = 0. */
 typedef struct RadMtpCoupleState {

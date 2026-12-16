@@ -1046,6 +1046,7 @@ private:
      * verify with draft_depth_block_cut (a row with no law verifies N drafts). 0: off, verify all
      * drafts the block produced. */
     int                        df2_lawless_ = 0;
+    bool                       depth_greedy_stat_ = false;   /* a serial head's greedy rows gate by the top-eight statistic */
     int           depth_seen_ = 0;                      /* rounds observed this step */
     static constexpr int64_t kDepthSpinUs = 3000;      /* poll this long for a round, then block */
     struct DepthStats {

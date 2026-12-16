@@ -1284,8 +1284,96 @@ TEST(draft_depth_rule_decides_each_round_from_the_rounds_it_may_read) {
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) == 0.6);
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_PATH) == 0.3);
     CHECK(draft_depth_stat(st, 1, DRAFT_DEPTH_TOP) < 0);   /* another round's state */
+    /* a greedy row (status 0, mode 0): the serial head's propose stores its Q as a statistic only;
+     * a block drafter's greedy state stores none (count 0) and stays without a law */
     st.status = 0;
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) == 0.6);
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_PATH) == 0.3);
+    st.count = 0;
     CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) < 0);
+    st.count = 3; st.status = -1;
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) < 0);   /* malformed shortlist */
+    st.status = 0; st.draw.mode = 1;
+    CHECK(draft_depth_stat(st, 2, DRAFT_DEPTH_TOP) < 0);   /* a sampled row that kept the greedy proposal */
+}
+
+/* Temperature-0 rows of a serial MTP head: the propose row stores the top eight's Q in the greedy
+ * state, the statistic reads it, and the chain stops at the first low-confidence position, goes
+ * deeper while the head is confident, stops at max, and is the fixed depth when the statistic is
+ * switched off (draft-depth-lawless). The tokens never enter the rule. */
+TEST(serial_head_greedy_rows_are_gated_by_the_top_eight_statistic) {
+    const int32_t ids[8] = { 11, 12, 13, 14, 15, 16, 17, 18 };
+    auto state = [&](int round, float top_gap) {
+        /* top score `top_gap` above seven equal scores: q0 = e^g / (e^g + 7) */
+        RadMtpCoupleProposeCall c{};
+        RadMtpCoupleDraw d{};
+        d.mode = 0; d.card = 3; d.seq = 9;
+        int32_t card = 3, idx[8];
+        float val[8];
+        for (int i = 0; i < 8; ++i) { idx[i] = ids[i]; val[i] = i ? 0.0f : top_gap; }
+        std::vector<uint32_t> out(RAD_MTP_COUPLE_STATE_WORDS, 0);
+        c.idx = idx; c.val = val; c.card = &card;
+        c.draw = reinterpret_cast<const uint32_t*>(&d);
+        c.state = out.data();
+        c.M = 1; c.vocab = 1000; c.round = round; c.q_temp = 1.0f;
+        c.ld_idx = 8; c.ld_val = 8; c.ld_draw = 8; c.st_round = 0; c.st_row = 0;
+        rad_mtp_couple_propose_row(c, 0);
+        RadMtpCoupleState s;
+        std::memcpy(&s, out.data(), sizeof s);
+        return s;
+    };
+    /* the row kept column 0, as status 0; nothing a verify reads */
+    const RadMtpCoupleState one = state(1, 5.0f);
+    CHECK_EQ(one.status, 0); CHECK_EQ(one.x, 11); CHECK_EQ(one.count, 8);
+    CHECK(!rad_mtp_couple_state_valid(one, 1000));
+    const double conf = std::exp(5.0) / (std::exp(5.0) + 7.0);
+    CHECK(std::fabs(draft_depth_stat(one, 1, DRAFT_DEPTH_TOP) - conf) < 1e-12);
+    /* a shortlist that does not build (a duplicate id) leaves no statistic */
+    {
+        RadMtpCoupleProposeCall c{};
+        RadMtpCoupleDraw d{};
+        int32_t card = 0, idx[8] = { 5, 5, 6, 7, 8, 9, 10, 11 };
+        float val[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+        std::vector<uint32_t> out(RAD_MTP_COUPLE_STATE_WORDS, 0);
+        c.idx = idx; c.val = val; c.card = &card; c.draw = reinterpret_cast<const uint32_t*>(&d);
+        c.state = out.data(); c.M = 1; c.vocab = 1000; c.round = 1; c.q_temp = 1.0f;
+        c.ld_idx = 8; c.ld_val = 8; c.ld_draw = 8;
+        rad_mtp_couple_propose_row(c, 0);
+        RadMtpCoupleState s;
+        std::memcpy(&s, out.data(), sizeof s);
+        CHECK_EQ(s.count, 0);
+        CHECK(draft_depth_stat(s, 1, DRAFT_DEPTH_TOP) < 0);
+    }
+    /* the chain: each round's statistic from its own state, gated at lag 0 (round j reads 1 .. j-1) */
+    auto chain = [&](const float* gaps, int n, DraftDepthCfg c) {
+        DraftDepthRow r;
+        draft_depth_begin(c, &r, false);
+        for (int j = 2; j <= c.max; ++j) {
+            const int need = draft_depth_need(c, j);
+            while (r.seen < need && r.seen < n)
+                draft_depth_observe(&r, r.seen + 1,
+                                    draft_depth_stat(state(r.seen + 1, gaps[r.seen]), r.seen + 1, c.stat));
+            if (!draft_depth_go(c, &r, j)) break;
+        }
+        return r.depth;
+    };
+    DraftDepthCfg c = depth_cfg(5, 0, DRAFT_DEPTH_TOP, 0.5);
+    const float sure[5] = { 9, 9, 9, 9, 9 };               /* q0 ~ 0.999 a round */
+    const float unsure[5] = { 9, 9, 0.5f, 9, 9 };          /* round 3 at q0 ~ 0.19 */
+    const float doubt[5] = { 0.0f, 9, 9, 9, 9 };           /* round 1 at q0 = 1/8 */
+    CHECK_EQ(chain(sure, 5, c), 5);                        /* deeper while confident, up to max */
+    CHECK_EQ(chain(unsure, 5, c), 3);                      /* round 4 needs conf(3) < stop: it stops */
+    CHECK_EQ(chain(doubt, 5, c), 1);                       /* low at round 1: no second draft */
+    c.max = 3;
+    CHECK_EQ(chain(sure, 5, c), 3);                        /* max bounds it */
+    /* with the statistic off the row is lawless: the fixed depth, whatever the head thought */
+    DraftDepthCfg f = depth_cfg(5, 0, DRAFT_DEPTH_TOP, 0.5);
+    f.lawless = 3;
+    DraftDepthRow fr;
+    draft_depth_begin(f, &fr, true);
+    int d = 1;
+    for (int j = 2; j <= f.max; ++j) { if (!draft_depth_go(f, &fr, j)) break; d = j; }
+    CHECK_EQ(d, 3);
 }
 
 /* The coupled block drafter's cut under --draft-depth-lawless (draft_depth_block_cut): the stop
