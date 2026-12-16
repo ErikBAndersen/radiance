@@ -126,8 +126,9 @@ public:
     bool    enabled() const { return !layers_.empty(); }
     int64_t ring_bytes() const { return ring_; }
     /* The smallest pass, in tokens, the stager arms for; smaller steps read pooled experts in
-     * place. The scheduler keeps a held-back prefill chunk at or above it
-     * (Scheduler::set_stage_rows). */
+     * place. A lone prefill step under the arena's top level is run at the full plan from here on
+     * (--prefill-stage-min, Engine::arena_step); the scheduler keeps a held-back prefill chunk at
+     * or above the top level's rows (Scheduler::set_stage_rows). */
     int64_t min_rows() const { return min_rows_; }
     size_t  n_layers() const { return layers_.size(); }
     static constexpr int32_t lead() { return kLead; }
