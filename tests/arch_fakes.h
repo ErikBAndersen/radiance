@@ -20,6 +20,8 @@
 #include "rad_device.h"
 #include "rad_encoding.h"
 #include "rad_runtime.h"
+/* libr4d's had_rotate operand check, host-side, which the step lint applies (had_rotate_refusal). */
+#include "../libr4d/r4d_had_rotate.h"
 
 #include <algorithm>
 #include <cstdarg>
@@ -1075,6 +1077,79 @@ bool in(const std::vector<rad_buf>& v, rad_buf h) {
     return std::find(v.begin(), v.end(), h) != v.end();
 }
 
+/* A buffer or weight operand as issue.cpp hands it to a kernel: the declared dtype and shape at
+ * packed strides, `rows` narrowing the first axis and `cols` the last. Its data pointer is only
+ * non-null (a launch's own check reads no bytes); any other operand is the null tensor an absent
+ * one is. */
+RadTensor issued_tensor(const RadBuilder& b, const RadOperand& od) {
+    RadTensor t{};
+    if (od.kind == RAD_OPK_BUF && od.handle && od.handle <= b.bufs.size()) {
+        const RadBufDecl& d = b.bufs[od.handle - 1].d;
+        t.dtype = d.dtype;
+        t.rank = d.rank;
+        for (uint32_t i = 0; i < d.rank; ++i) t.shape[i] = d.shape[i];
+    } else if (od.kind == RAD_OPK_WEIGHT && od.handle && od.handle <= b.weights.size()) {
+        const RadWeightDecl& d = b.weights[od.handle - 1].d;
+        t.dtype = d.dtype;
+        t.rank = d.rank;
+        for (uint32_t i = 0; i < d.rank; ++i) t.shape[i] = d.shape[i];
+    } else {
+        return t;
+    }
+    rad_tensor_pack(&t);
+    if (od.rows > 0 && t.rank >= 1) t.shape[0] = od.rows;
+    if (od.cols > 0 && t.rank >= 1) t.shape[t.rank - 1] = od.cols;
+    t.data = const_cast<RadBuilder*>(&b);
+    return t;
+}
+
+std::string tensor_str(const RadTensor& t) {
+    std::string s = "[";
+    for (uint32_t i = 0; i < t.rank; ++i) s += (i ? ", " : "") + std::to_string(t.shape[i]);
+    s += "] strides [";
+    for (uint32_t i = 0; i < t.rank; ++i) s += (i ? ", " : "") + std::to_string(t.stride[i]);
+    return s + "]";
+}
+
+/* Why the card's had_rotate (libr4d's had_rotate_bf16) would refuse this issue of op `o`: its
+ * launch's own check (libr4d/r4d_had_rotate.h) over the operands as issue.cpp passes them. Empty
+ * when it takes them. A refusal there stops the engine at that step, and a plan the host kernels
+ * run is not evidence against it (they read rows by rowoff, it by one pitch). */
+std::string had_rotate_refusal(const RadBuilder& b, const RecOp& o, const RecIssue& is) {
+    std::vector<RadTensor> t;
+    for (const RadOperand& od : is.opd) t.push_back(issued_tensor(b, od));
+    std::vector<RadParam> p;
+    for (const RecParam& q : o.p) {
+        RadParam r{};
+        r.key = q.key.c_str();
+        r.kind = q.kind;
+        r.ival = q.ival;
+        r.ihi = q.ihi;
+        r.sval = q.sval.c_str();
+        r.dval = q.dval;
+        p.push_back(r);
+    }
+    RadArgs a{};
+    a.t = t.data();
+    a.n_t = (int)t.size();
+    a.p = p.data();
+    a.n_p = (int)p.size();
+    R4dHadRotate g;
+    const int rc = r4d_had_rotate_args(&a, &g);
+    if (rc == RAD_OK) return std::string();
+    std::string why = "libr4d's had_rotate refuses it (" + std::string(rad_strerror(rc)) + "):";
+    const char* role[] = { "x", "signs", "y" };
+    for (size_t i = 0; i < is.opd.size() && i < 3; ++i) {
+        const RadOperand& od = is.opd[i];
+        if (!t[i].data) continue;
+        why += std::string(" ") + role[i] + " '" +
+               (od.kind == RAD_OPK_BUF ? b.bufs[od.handle - 1].name
+                                       : b.weights[od.handle - 1].name) +
+               "' " + tensor_str(t[i]);
+    }
+    return why;
+}
+
 std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const RadCtx*>& passes) {
     std::vector<std::string> bad;
     const std::vector<Live> L = liveness(b);
@@ -1100,6 +1175,10 @@ std::vector<std::string> lint_step(const RadBuilder& b, const std::vector<const 
             std::snprintf(where, sizeof where, "pass %zu issue %zu (%s, op %u)", pi, ii,
                           o ? o->op.c_str() : "<null>", (unsigned)is.op);
             if (!o) { bad.push_back(std::string(where) + ": null op issued"); continue; }
+            if (o->op == "had_rotate") {
+                const std::string why = had_rotate_refusal(b, *o, is);
+                if (!why.empty()) bad.push_back(std::string(where) + ": " + why);
+            }
             std::vector<rad_buf> rd, wr;
             for (size_t k = 0; k < is.opd.size(); ++k) {
                 const RadOperand& od = is.opd[k];

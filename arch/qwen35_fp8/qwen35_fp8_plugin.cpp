@@ -81,9 +81,19 @@ static int probe(const RadModelMeta* m, RadArchProbe* out) {
 
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PROBE(qwen35_dispatch)
+/* A llama.cpp GGUF of the dense architecture goes to variant 0 (pick()), which reads its blocks as
+ * stored. general.file_type names only the quantiser's base type; each weight is served by the
+ * encoding it is stored in. 7, 15, 17 and 18 are llama.cpp's Q8_0, Q4_K_M, Q5_K_M and Q6_K; 41 is
+ * Q2_0, prism-ml's Ternary Bonsai. */
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(qwen35_dispatch, "qwen35_fp8", "0.1.0",
-    "Qwen3.5 / 3.6 / 3.8 dense and MoE, block-scaled fp8 and rotated int8 (w8a8_fwht128)",
+    "Qwen3.5 / 3.6 / 3.8 dense and MoE, block-scaled fp8 and rotated int8 (w8a8_fwht128); dense "
+    "from a llama.cpp GGUF",
     { "qwen35",    "fp8_e4m3",     0,                         0 },
     { "qwen35moe", "fp8_e4m3",     0,                         0 },
     { "qwen35",    "w8a8_fwht128", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
-    { "qwen35moe", "w8a8_fwht128", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
+    { "qwen35moe", "w8a8_fwht128", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+    { "qwen35",    "gguf_ftype_7",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+    { "qwen35",    "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+    { "qwen35",    "gguf_ftype_17", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+    { "qwen35",    "gguf_ftype_18", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+    { "qwen35",    "gguf_ftype_41", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
