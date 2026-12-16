@@ -249,6 +249,8 @@ extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncodin
     }
     return RAD_E_NOTFOUND;
 }
+/* The refusal is the plugin's return value; the fake keeps no record of it. */
+extern "C" int rad_decl_dtype_wanted(RadBuilder*, const char*, uint32_t) { return RAD_E_DTYPE; }
 extern "C" rad_buf rad_decl_buffer(RadBuilder* b, const char* name, const RadBufDecl* d) {
     if (name && b->seen_bufs.count(name)) {
         fprintf(stderr, "radiance: buffer '%s' declared twice\n", name);

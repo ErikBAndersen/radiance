@@ -113,6 +113,8 @@ public:
                               int64_t row_off);
     int         weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                                 uint32_t* rank);
+    /* rad_decl_dtype_wanted: records a refusal for rad-convert (Program::dtype_refusals). */
+    int dtype_wanted(const char* source, uint32_t dtype);
     rad_buf     decl_buffer  (const char* name, const RadBufDecl* d);
     rad_kvgroup decl_kv_group(const char* name, const RadKVGroupDecl* d);
     int64_t     kv_block_size(rad_kvgroup g);

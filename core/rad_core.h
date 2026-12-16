@@ -589,6 +589,16 @@ public:
         std::string line() const; /* "op  geometry  [domain] -> why", the full-detail rendering */
     };
     std::vector<Miss> misses;
+    /* Weights declare refused because the source's encoding is not the declared dtype and no
+     * exact load-time conversion reaches it (Builder::decl_weight, RAD_E_DTYPE): the checkpoint
+     * tensor and the dtype the op declares. rad_tools_declare returns them on failure too, so
+     * rad-convert can add the cast a recipe would otherwise spell (auto_cast_rules). */
+    struct DtypeRefusal {
+        std::string source;
+        uint32_t    dtype = 0;
+        std::string weight;       /* the declared weight's name */
+    };
+    std::vector<DtypeRefusal> dtype_refusals;
     /* The device misses a request can hit, in `misses` order: device bands no kernel serves and no
      * host kernel stands in for. On the host backend a host kernel for the band stands in, since
      * every op without a device row runs on the host (Ctx::bind_ops). On a card it stands in only
