@@ -14,7 +14,7 @@ int64_t ds41_ggml_block(const RadParam* p, int n_p) {
     const char* s = r4d_pgets(p, n_p, "type");
     if (!s) return 0;
     if (!std::strcmp(s, "q8_0") || !std::strcmp(s, "iq4_nl") || !std::strcmp(s, "q4_0") ||
-        !std::strcmp(s, "q5_1"))
+        !std::strcmp(s, "q5_0") || !std::strcmp(s, "q5_1"))
         return 32;
     if (!std::strcmp(s, "q2_0")) return 64;
     if (!std::strcmp(s, "q1_0")) return 128;

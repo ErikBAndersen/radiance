@@ -2702,6 +2702,8 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     std::vector<float> w8, w51, w40, w4nl;
     const GTensor q8 = legacy_blocks("t.q8_0", 8, &w8);
     const GTensor q51 = legacy_blocks("t.q5_1", 7, &w51);
+    std::vector<float> w50;
+    const GTensor q50 = legacy_blocks("t.q5_0", 6, &w50);
     const GTensor g = k_blocks("g", 12, 2, 512, 1), u = k_blocks("u", 12, 3, 512, 2);
     const GTensor s = k_blocks("s", 12, 2, 256, 3), k6 = k_blocks("k6", 14, 2, 256, 4);
     const GTensor q40 = legacy_blocks("t.q4_0", 2, &w40);
@@ -2710,7 +2712,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     const GTensor x4 = k_blocks("t.iq4_xs", 23, 3, 512, 7);
     const GTensor b2 = bonsai_blocks("t.q2_0", 42, 3, 256, 8);
     const GTensor b1 = bonsai_blocks("t.q1_0", 41, 2, 384, 9);
-    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q40, q41, nl, x4, b2, b1 });
+    write_gguf(path, llama_kvs(15), { q8, q51, q50, g, u, s, k6, q40, q41, nl, x4, b2, b1 });
     Checkpoint ck;
     REQUIRE_EQ(ck.open(path), RAD_OK);
     Program prog;
@@ -2723,6 +2725,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     prog.name_map.push_back(map("t.q4_0", RAD_MAP_COPY, { "t.q4_0" }));
     prog.name_map.push_back(map("t.q4_1", RAD_MAP_COPY, { "t.q4_1" }));
     prog.name_map.push_back(map("t.q5_1", RAD_MAP_COPY, { "t.q5_1" }));
+    prog.name_map.push_back(map("t.q5_0", RAD_MAP_COPY, { "t.q5_0" }));
     prog.name_map.push_back(map("t.iq4_nl", RAD_MAP_COPY, { "t.iq4_nl" }));
     prog.name_map.push_back(map("t.iq4_xs", RAD_MAP_COPY, { "t.iq4_xs" }));
     prog.name_map.push_back(map("t.q2_0", RAD_MAP_COPY, { "t.q2_0" }));
@@ -2770,6 +2773,25 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(planes[2].size(), (size_t)(8 * 2));
         int differ = 0;
         for (size_t i = 0; i < w51.size(); ++i) differ += f[i] != w51[i];
+        CHECK_EQ(differ, 0);
+    }
+
+    /* Q5_0 (a Q4_K_M file's 640-wide down experts and n-gram table): the codes q - 16 in five bits,
+     * d as the scale plane. */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q5_0", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        REQUIRE(rad_enc_valid(&w.enc));
+        REQUIRE_EQ(w.enc.n_planes, 2);
+        check_planes_decode_by_definition(w);
+        std::vector<std::vector<uint8_t>> planes;
+        std::vector<float> f;
+        read_planes(w, &planes, &f);
+        REQUIRE_EQ(planes[0].size(), (size_t)(8 * 20));
+        REQUIRE_EQ(planes[1].size(), (size_t)(8 * 2));
+        int differ = 0;
+        for (size_t i = 0; i < w50.size(); ++i) differ += f[i] != w50[i];
         CHECK_EQ(differ, 0);
     }
 
@@ -2949,6 +2971,16 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(ckpt_resolve(ck, prog, "mix", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "different block types"));
+        /* Not imported, but still read as values, which a recipe's cast or rtn rule then stores
+         * (Swift 1.5 Flash-Next's ssm_inz: a Q6_K attn_qkv joined with a Q4_K attn_gate): each
+         * piece decoded by its own type, here rows 1-2 across the join. */
+        CHECK_EQ(w.rows, (int64_t)4);
+        CHECK_EQ(w.cols, (int64_t)256);
+        std::vector<float> want((size_t)(4 * 256)), got((size_t)(2 * 256));
+        lq::ggml::dequant_of(12)(s.bytes.data(), want.data(), 2 * 256);
+        lq::ggml::dequant_of(14)(k6.bytes.data(), want.data() + 2 * 256, 2 * 256);
+        REQUIRE_EQ(ckpt_rows_f32(w, 1, 2, got.data(), &why), RAD_OK);
+        CHECK_EQ(std::memcmp(got.data(), want.data() + 256, got.size() * 4), 0);
         REQUIRE_EQ(ckpt_resolve(ck, prog, "across", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "joined along a column"));
@@ -5055,7 +5087,7 @@ TEST(ggml_pack_inverts_unpack_for_every_block) {
     const uint32_t types[] = { 8 /* q8_0 */, 13 /* q5_K */, 14 /* q6_K */, 20 /* iq4_nl */,
                                16 /* iq2_xxs */, 19 /* iq1_s */, 18 /* iq3_xxs */, 2 /* q4_0 */,
                                12 /* q4_K */, 23 /* iq4_xs */, 42 /* q2_0 */, 41 /* q1_0 */,
-                               7 /* q5_1 */ };
+                               7 /* q5_1 */, 6 /* q5_0 */ };
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (uint32_t ty : types) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty);
@@ -5145,6 +5177,7 @@ TEST(ggml_native_dequant_equals_the_plane_decode) {
         { 42, { offsetof(lq::ggml::block_q2_0, d) } },
         { 41, { offsetof(lq::ggml::block_q1_0, d) } },
         { 7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
+        { 6,  { offsetof(lq::ggml::block_q5_0, d) } },
     };
     uint64_t seed = 0xD1B54A32D192ED03ull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
@@ -7318,6 +7351,12 @@ TEST(a_qwen4exp_gguf_takes_llama_cpp_mtp_only_file_beside_it) {
     write_gguf(dir + "/mtp.gguf", mtp_kvs({ { "tokenizer.chat_template", 8, 0, { "x" } } }),
                { te, eh });
     write_gguf(dir + "/mtp-copy.gguf", mtp_kvs({}), { te_other, eh });
+    /* The base model's MTP file beside a fine-tune: its copy another type (F16 for the trunk's
+     * F32), and one of another vocabulary (shape). */
+    GTensor te_f16{ "token_embd.weight", 1, te.ne, std::vector<uint8_t>(te.bytes.size() / 2) };
+    write_gguf(dir + "/mtp-type.gguf", mtp_kvs({}), { te_f16, eh });
+    write_gguf(dir + "/mtp-shape.gguf", mtp_kvs({}),
+               { split_f32("token_embd.weight", { (uint64_t)H, 5 }, {}), eh });
     std::vector<GKv> other = mtp_kvs({});
     for (GKv& kv : other)
         if (kv.key == "qwen4exp.ssm.state_size") kv.num = 64;
@@ -7339,11 +7378,39 @@ TEST(a_qwen4exp_gguf_takes_llama_cpp_mtp_only_file_beside_it) {
         /* An MTP block counted twice. */
         CHECK_EQ(ck.add_file(dir + "/mtp.gguf"), (int)RAD_E_INVAL);
     }
-    for (const char* f : { "/mtp-copy.gguf", "/mtp-key.gguf", "/mtp-trunk.gguf" }) {
+    for (const char* f : { "/mtp-copy.gguf", "/mtp-type.gguf", "/mtp-shape.gguf", "/mtp-key.gguf",
+                           "/mtp-trunk.gguf" }) {
         Checkpoint ck;
         open_split(ck, dir);
         if (ck.add_file(dir + f) != RAD_E_FORMAT) {
             fprintf(stderr, "    %s was not refused\n", f);
+            CHECK(false);
+        }
+    }
+    /* --mtp-trunk-copies: a differing copy of the trunk's shape is left out, named, and the
+     * trunk's read; another shape, a differing key and a trunk layer's tensor are still refused. */
+    for (const char* f : { "/mtp-copy.gguf", "/mtp-type.gguf" }) {
+        Checkpoint ck;
+        open_split(ck, dir);
+        ck.set_mtp_trunk_copies(true);
+        int rc = -1;
+        const std::string log = stderr_of([&] { rc = ck.add_file(dir + f); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK(has(log, "'token_embd.weight' ("));
+        CHECK(has(log, "the MTP head reads the trunk's"));
+        CHECK(has(log, "differing, the trunk's read in their place: token_embd.weight"));
+        const SrcTensor* t = ck.find("token_embd.weight");
+        REQUIRE(t != nullptr);
+        CHECK(t->bytes == (int64_t)te.bytes.size() && std::memcmp(t->data, te.bytes.data(), te.bytes.size()) == 0);
+        const char* n = ck.meta().get("mtp_num_hidden_layers");
+        CHECK_EQ(std::string(n ? n : ""), std::string("1"));
+    }
+    for (const char* f : { "/mtp-shape.gguf", "/mtp-key.gguf", "/mtp-trunk.gguf" }) {
+        Checkpoint ck;
+        open_split(ck, dir);
+        ck.set_mtp_trunk_copies(true);
+        if (ck.add_file(dir + f) != RAD_E_FORMAT) {
+            fprintf(stderr, "    %s was not refused with --mtp-trunk-copies\n", f);
             CHECK(false);
         }
     }
@@ -7679,8 +7746,8 @@ TEST(a_gguf_added_beside_a_gguf_joins_its_namespace_and_states_the_table_divisor
 }
 
 /* A table added beside a GGUF that holds its own takes that one's place, as llama.cpp's loader
- * lets an external PLE file do: LeanQwen-35B-A3B's Q4_K_M keeps its table as Q5_0, which the
- * importer does not read, and the release's Q8_0 table is used instead. The log names both files
+ * lets an external PLE file do: LeanQwen-35B-A3B's Q4_K_M keeps its table as Q5_0, and the
+ * release's Q8_0 table is used instead. The log names both files
  * and types, and the divisor follows the added table's rows (640 is the hash's 601 rows padded to
  * 128, 1024 to 512). Only a file that holds the table alone replaces, and only the first file's
  * table: a second table after it, a file with more than the table, and any other name already

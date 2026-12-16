@@ -237,6 +237,7 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         { "q2_0", 42, { 0 } },      /* Ternary Bonsai (every code, the unused +2 too) */
         { "q1_0", 41, { 0 } },      /* Bonsai */
         { "q5_1", 7,  { 0, 2 } },   /* Unsloth's Qwen3.8-Flash-Next UD-Q4_K_XL: most down experts */
+        { "q5_0", 6,  { 0 } },      /* Swift 1.5 Flash-Next Q4_K_M: down experts where Q4_K was asked */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
@@ -246,8 +247,8 @@ TEST(ggml_wm_device_rows_past_the_decode_bands_match_the_dequant) {
         grouped(km, kg, ty, s);
         /* Whole blocks, not a multiple of 256: an odd count of 128-value slabs, which the WMMA kernel
          * takes for q8_0 and q5_1 (Flash-Next's down projections are K = 640; K = 128 is a lone slab),
-         * and the tiled kernel for q2_0 and q1_0. */
-        if (ty.type == 42 || ty.type == 41 || ty.type == 7 || ty.type == 8) {
+         * and the tiled kernel for q2_0, q1_0 and q5_0 (no WMMA form; Swift 1.5's q5_0 downs). */
+        if (ty.type == 42 || ty.type == 41 || ty.type == 7 || ty.type == 8 || ty.type == 6) {
             dense(kg, ty, s, 64, 640);
             grouped(km, kg, ty, s, 160, 640);
         }
@@ -272,6 +273,7 @@ TEST(ggml_device_rows_in_the_decode_bands_match_the_dequant) {
         { "q4_0", 2,  { 0 } },  { "q4_K", 12, { 0, 2 } }, { "iq4_xs", 23, { 0 } },
         { "q2_0", 42, { 0 } },  { "q1_0", 41, { 0 } },    /* Prism's Bonsai files */
         { "q5_1", 7,  { 0, 2 } },                         /* Flash-Next's down experts */
+        { "q5_0", 6,  { 0 } },                            /* Swift 1.5 Flash-Next's (Q4_K_M) */
     };
     for (const Ty& ty : types) {
         const bool k256 = lq::ggml::plane_kind(ty.type)->block == 256;
@@ -279,6 +281,79 @@ TEST(ggml_device_rows_in_the_decode_bands_match_the_dequant) {
         auto* km = lib.row_or_throw(k256 ? "moe_gemm_ggml_qk256_gemv" : "moe_gemm_ggml_qk32_gemv");
         dense(kg, ty, s, 4);
         grouped(km, kg, ty, s, 8);
+    }
+}
+
+/* embed_lookup_planes_bf16 over a table as rad-convert imports llama.cpp's blocks (the codes plane and
+ * an f16 scale a 32): Q5_0's i5 codes, five bits that straddle bytes (Swift 1.5 Flash-Next Q4_K_M's
+ * n-gram table, 160 values a row), beside Q4_0's i4 and Q8_0's i8. Each gathered row is the
+ * dequantiser's values (llama.cpp's formula, in f32) rounded once to bf16; an id outside the
+ * vocabulary gives a zero row. A misread code moves a value by a whole step of d, far past the
+ * one-ulp bound; the count equal bit for bit is reported. */
+TEST(embed_lookup_planes_reads_packed_codes_as_the_dequant) {
+    if (!rad_has_device()) SKIP("explicit R9700 card run required");
+    KernelPlugin lib;
+    lib.open_named_or_throw("libr4d", false);
+    RadStreamGuard s;
+    auto* ke = lib.row_or_throw("embed_lookup_planes_bf16");
+    const Ty types[] = { { "q5_0", 6, { 0 } }, { "q4_0", 2, { 0 } }, { "q8_0", 8, { 0 } } };
+    for (const Ty& ty : types) {
+        const int V = 37, E = 160, M = 6;
+        const Wt W(ty, V, E, 0xE5u + ty.type);
+        const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty.type);
+        const RadEncoding e = lq::ggml::encoding_of(k->type);
+        std::vector<std::vector<uint8_t>> planes((size_t)e.n_planes);
+        std::vector<int64_t> prb((size_t)e.n_planes, 0);
+        for (int i = 0; i < e.n_planes; ++i) {
+            int64_t pr = 0, pc = 0;
+            rad_enc_plane_dims(&e.plane[i], V, E, &pr, &pc);
+            prb[(size_t)i] = rad_enc_row_bytes(e.plane[i].dtype, pc);
+            planes[(size_t)i].assign((size_t)(pr * prb[(size_t)i] + 8), 0);
+        }
+        std::vector<uint8_t*> row((size_t)e.n_planes);
+        for (int r = 0; r < V; ++r) {
+            for (int i = 0; i < e.n_planes; ++i) row[(size_t)i] = planes[(size_t)i].data() + r * prb[(size_t)i];
+            k->unpack(W.w.data() + (size_t)r * W.rb, E / (int64_t)k->block, row.data());
+        }
+        const int ic = rad_enc_find(&e, "codes"), is = rad_enc_find(&e, "scale");
+        REQUIRE(ic >= 0 && is >= 0 && e.n_planes == 2);
+        const int G = (int)e.plane[is].block[1];
+        const std::vector<int32_t> ids = { 3, 36, -1, 0, 37, 17 };
+        Dev d;
+        void* dt = d.put(ids.data(), ids.size() * 4, s);
+        void* dc = d.put(planes[(size_t)ic].data(), planes[(size_t)ic].size(), s);
+        void* ds = d.put(planes[(size_t)is].data(), planes[(size_t)is].size(), s);
+        void* dx = d.put(nullptr, (size_t)M * E * 2, s);
+        RadTensor t[5] = { rad_tensor_2d(dt, RAD_I32, 1, M), rad_tensor_2d(dc, e.plane[ic].dtype, V, E),
+                           rad_tensor_2d(ds, e.plane[is].dtype, V, E / G), RadTensor{},
+                           rad_tensor_2d(dx, RAD_BF16, M, E) };
+        std::vector<RadParam> p = { RAD_INT("M", M), RAD_INT("n_embd", E), RAD_INT("n_vocab", V),
+                                    RAD_INT("group", G), RAD_STR("dtype", "bf16") };
+        RadArgs a{};
+        a.t = t;
+        a.n_t = 5;
+        a.p = p.data();
+        a.n_p = p.size();
+        ENSURE_OK(ke->launch(&a, s));
+        std::vector<uint16_t> y((size_t)M * E);
+        ENSURE_OK(rad_memcpy_async(y.data(), dx, y.size() * 2, s));
+        ENSURE_OK(rad_stream_sync(s));
+        int exact = 0, bad = 0;
+        for (int m = 0; m < M; ++m)
+            for (int i = 0; i < E; ++i) {
+                const int id = ids[(size_t)m];
+                const float r = id >= 0 && id < V ? W.v[(size_t)id * E + i] : 0.0f;
+                const uint16_t want = rad_f32_to_bf16(r), got = y[(size_t)m * E + i];
+                const float g = rad_bf16_to_f32(got);
+                exact += got == want;
+                if (!(std::fabs(g - r) <= 0x1p-8f * std::fabs(r))) {
+                    if (++bad <= 4)
+                        fprintf(stderr, "    %s id %d col %d: got %.6g, want %.6g\n", ty.name, id, i, g, r);
+                }
+            }
+        CHECK_EQ(bad, 0);
+        fprintf(stderr, "    embed_lookup_planes %s (%s codes): %d of %d values bit for bit, %d outside one bf16 ulp\n",
+                ty.name, rad_dtype_name(e.plane[ic].dtype), exact, M * E, bad);
     }
 }
 

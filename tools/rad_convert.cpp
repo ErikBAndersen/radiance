@@ -236,6 +236,10 @@ void usage() {
         "                       more GGUF: a split's other file, or a table published on its\n"
         "                       own (Qwen4-35B-A3B's engram file), which replaces a table the\n"
         "                       GGUF holds and says so. Repeatable\n"
+        "      --mtp-trunk-copies  an --add'ed llama.cpp MTP file whose copies of the trunk's\n"
+        "                       token_embd/output differ from the trunk's (the base model's MTP\n"
+        "                       file beside a fine-tune): the head reads the trunk's, each named\n"
+        "                       in a warning, instead of the file being refused\n"
         "      --config DIR     read config.json, generation_config.json and tokenizer.json from\n"
         "                       DIR, for a single-file checkpoint that ships none of them\n"
         "      --imatrix F      llama.cpp imatrix: the expert-popularity profile, the column\n"
@@ -399,6 +403,7 @@ int main(int argc, char** argv) {
     std::vector<int> gpus;           /* --gpus: the cards the quantisers may run on */
     int gpu_workers = 0;             /* 0: the original shared OpenMP job queue */
     bool        force_cpu = false;   /* --cpu: the host path, even with --gpus */
+    bool        mtp_trunk_copies = false;   /* --mtp-trunk-copies */
     int64_t     large_f32_bytes = (int64_t)32 << 20;   /* --large-f32-bytes */
 
     for (int i = 1; i < argc; ++i) {
@@ -421,6 +426,7 @@ int main(int argc, char** argv) {
         else if (a == "--tokenizer") tokjson = next("--tokenizer");
         else if (a == "--tokenizer2") tokjson2 = next("--tokenizer2");
         else if (a == "--add")       add_files.push_back(next("--add"));
+        else if (a == "--mtp-trunk-copies") mtp_trunk_copies = true;
         else if (a == "--config")    config_dir = next("--config");
         else if (a == "--imatrix")   imat_path = next("--imatrix");
         else if (a == "--chat-template") chat_tmpl = next("--chat-template");
@@ -700,6 +706,7 @@ int main(int argc, char** argv) {
     meta_record_reads(&meta_reads);
     if (ck.open(in) < 0) return 1;
     if (laya_dir) ck.meta().arch = "laya";
+    ck.set_mtp_trunk_copies(mtp_trunk_copies);
     for (const std::string& f : add_files) {
         if (ck.add_file(f) < 0) return 1;
         RAD_INFO("added    %s", f.c_str());
@@ -1775,6 +1782,7 @@ int main(int argc, char** argv) {
                                ";imat=" + imat_path + ";lmap=" + lora_map +
                                ";lstr=" + std::to_string(lora_strength);
         for (const auto& s : add_files) extra_fp += ";add=" + s;
+        if (mtp_trunk_copies) extra_fp += ";mtp_trunk_copies";
         for (const auto& s : lora_paths) extra_fp += ";lora=" + s;
         std::vector<std::string> sorted_changed(changed.begin(), changed.end());
         std::sort(sorted_changed.begin(), sorted_changed.end());

@@ -1051,8 +1051,13 @@ int Checkpoint::add_gguf_tensors(const GgufFile& g, const std::string& path,
  * architecture and geometry, block_count the trunk's plus nextn_predict_layers, the MTP blocks
  * blk.<n_trunk>.. and copies of tensors the trunk holds (token_embd, output). llama.cpp's MTP
  * context reads that file's copies; here a copy is read from the trunk only once it is checked
- * equal byte for byte, and one that differs is refused. The block count becomes
- * mtp_num_hidden_layers, as meta_from_gguf spells it for a file that carries the block itself.
+ * equal byte for byte, and one that differs is refused -- unless set_mtp_trunk_copies() asked for
+ * the trunk's to be read in its place (the base model's MTP file beside a fine-tune whose trunk
+ * holds its own embedding and head, or another quantisation of them): then a copy of the trunk's
+ * shape is left out and named with its type and size against the trunk's, and the head reads
+ * different values than llama.cpp's MTP context would (its drafts are verified either way). The
+ * block count becomes mtp_num_hidden_layers, as meta_from_gguf spells it for a file that carries
+ * the block itself.
  *
  * Its keys: every one the first file states too must agree, except general.* (the file's own
  * name, licence and tags, not read), the per-layer compress_ratios (the trunk's entries must agree,
@@ -1126,7 +1131,7 @@ int Checkpoint::add_gguf_mtp(const GgufFile& g, const std::string& path, int64_t
                  only.c_str());
     /* Its tensors: the MTP blocks', and copies of the trunk's. */
     std::set<std::string> same;
-    std::string same_list;
+    std::string same_list, trunk_list;
     int64_t n_blk = 0;
     for (const GgufTensor& t : g.tensors()) {
         if (long long l = -1; std::sscanf(t.name.c_str(), "blk.%lld.", &l) == 1) {
@@ -1150,10 +1155,25 @@ int Checkpoint::add_gguf_mtp(const GgufFile& g, const std::string& path, int64_t
         if (had->ggml != t.ggml_type || had->rad_dtype != gguf_to_rad_dtype(t.ggml_type) ||
             had->shape != shape || had->bytes != (int64_t)t.bytes || !had->data || !data ||
             std::memcmp(had->data, data, (size_t)t.bytes) != 0) {
-            RAD_ERR("%s: its '%s' is not the trunk's byte for byte; the MTP head would read "
-                    "another tensor than llama.cpp's MTP context does", path.c_str(),
-                    t.name.c_str());
-            return RAD_E_FORMAT;
+            if (!mtp_trunk_copies_ || had->shape != shape) {
+                RAD_ERR("%s: its '%s' is not the trunk's %s; the MTP head would read another "
+                        "tensor than llama.cpp's MTP context does%s", path.c_str(),
+                        t.name.c_str(), had->shape != shape ? "shape" : "byte for byte",
+                        had->shape != shape ? "" : " (--mtp-trunk-copies reads the trunk's)");
+                return RAD_E_FORMAT;
+            }
+            auto tname = [](uint32_t ggml) {
+                const GgufDtype* d = gguf_dtype(ggml);
+                return d ? std::string(d->name) : fmt("ggml type %u", ggml);
+            };
+            RAD_WARN("%s: its '%s' (%s, %lld bytes) is not the trunk's (%s, %lld bytes); left out, "
+                     "the MTP head reads the trunk's (--mtp-trunk-copies), where llama.cpp's MTP "
+                     "context reads this file's", path.c_str(), t.name.c_str(),
+                     tname(t.ggml_type).c_str(), (long long)t.bytes, tname(had->ggml).c_str(),
+                     (long long)had->bytes);
+            same.insert(t.name);
+            trunk_list += (trunk_list.empty() ? "" : ", ") + t.name;
+            continue;
         }
         same.insert(t.name);
         same_list += (same_list.empty() ? "" : ", ") + t.name;
@@ -1161,9 +1181,11 @@ int Checkpoint::add_gguf_mtp(const GgufFile& g, const std::string& path, int64_t
     RAD_TRY(add_gguf_tensors(g, path, &same));
     meta_.set("mtp_num_hidden_layers", fmt("%lld", (long long)nextn));
     RAD_INFO("%s: MTP block(s) blk.%lld..%lld, %lld tensor(s), as mtp_num_hidden_layers %lld; %s "
-             "equal the trunk's byte for byte and are read from it", path.c_str(),
+             "equal the trunk's byte for byte and are read from it%s%s", path.c_str(),
              (long long)trunk, (long long)(blocks - 1), (long long)n_blk, (long long)nextn,
-             same_list.empty() ? "no copies" : same_list.c_str());
+             same_list.empty() ? "no copies" : same_list.c_str(),
+             trunk_list.empty() ? "" : "; differing, the trunk's read in their place: ",
+             trunk_list.c_str());
     return RAD_OK;
 }
 
@@ -5082,13 +5104,16 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
  * routed experts of a Q5_K_M file and Q4_0 its MTP block, which gemm_nt_ggml / moe_gemm_ggml serve
  * as they are; IQ4_NL the token table of Unsloth's UD-Q4_K_XL, which embed_lookup_ggml reads; IQ4_XS
  * the expert gates and ups of several Q4_K_M files (Unsloth's UD-Q4_K_M among them) and some files'
- * ssm_out; Q2_0 and Q1_0 the linears of Prism's Ternary Bonsai and Bonsai files. */
+ * ssm_out; Q2_0 and Q1_0 the linears of Prism's Ternary Bonsai and Bonsai files; Q5_0 what a
+ * Q4_K_M file holds where a row is not whole 256-value blocks (llama.cpp's fallback from Q4_K: a
+ * Qwen4 file's 640-wide down experts and its n-gram table). */
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
     if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
         ggml_type != lq::ggml::GGML_TYPE_Q4_0 && ggml_type != lq::ggml::GGML_TYPE_IQ4_NL &&
         ggml_type != lq::ggml::GGML_TYPE_IQ4_XS &&
         ggml_type != lq::ggml::GGML_TYPE_Q5_K && ggml_type != lq::ggml::GGML_TYPE_Q6_K &&
         ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS && ggml_type != lq::ggml::GGML_TYPE_Q5_1 &&
+        ggml_type != lq::ggml::GGML_TYPE_Q5_0 &&
         ggml_type != lq::ggml::GGML_TYPE_Q2_0 && ggml_type != lq::ggml::GGML_TYPE_Q1_0)
         return false;
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
