@@ -41,14 +41,18 @@ static inline int64_t ggml_row_len(const RadParam* p, int n_p) {
     return K > 0 ? K : ggml_pint(p, n_p, "n_embd");
 }
 
-/* The selection must be exactly the type's encoding, every plane in order. */
+/* The selection must be exactly the type's encoding, every plane in order. A weight stored under a
+ * "hadN" transform (prism-ml's Walsh-Hadamard basis) is its type's planes with the rotation left
+ * to the activation (had_rotate), so it is compared with the transform taken off; its sign table
+ * comes after the type's planes and is not selected. */
 static inline int ggml_check(const RadParam* p, int n_p, int operand, const RadEncoding* enc,
                              const int* sel, int n_planes, const PlaneKind** out) {
     const RadParam* t = rad_param_find(p, n_p, "type");
     const PlaneKind* k = ggml_kind_named(t && t->kind == RAD_P_STR ? t->sval : nullptr);
     if (operand != 1 || !k || !enc || !sel) return RAD_E_DTYPE;
     const RadEncoding want = encoding_of(k->type);
-    if (!rad_enc_equal(enc, &want) || n_planes != want.n_planes) return RAD_E_DTYPE;
+    const RadEncoding bare = rad_enc_had(enc) > 0 ? rad_enc_untransformed(enc) : *enc;
+    if (!rad_enc_equal(&bare, &want) || n_planes != want.n_planes) return RAD_E_DTYPE;
     for (int i = 0; i < n_planes; ++i)
         if (sel[i] != i) return RAD_E_SHAPE;
     *out = k;
@@ -116,13 +120,13 @@ static inline int lq_ggml_unrelayout(const RadParam* p, int n_p, int operand,
     const int64_t nb = K / k->block, rb = nb * (int64_t)k->block_bytes;
     if (K <= 0 || K % k->block || rows <= 0 || src_bytes < rows * rb) return RAD_E_SHAPE;
     uint8_t* row[RAD_ENC_MAX_PLANES];
-    void* all[RAD_ENC_MAX_PLANES];
+    void* all[RAD_ENC_MAX_PLANES] = { nullptr };
     for (int i = 0; i < n_planes; ++i) all[i] = planes[i].data;
     for (int64_t r = 0; r < rows; ++r) {
         for (int i = 0; i < n_planes; ++i) row[i] = ggml_plane_row(enc, planes, i, r);
         k->unpack((const uint8_t*)src + r * rb, nb, row);
     }
-    write_shared(k->type, *enc, all);
+    write_shared(k->type, rad_enc_untransformed(enc), all);
     return RAD_OK;
 }
 

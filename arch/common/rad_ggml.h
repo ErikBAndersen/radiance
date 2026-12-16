@@ -21,15 +21,28 @@ namespace rad::arch {
 /* llama.cpp's spelling of the GGUF type whose encoding `e` is exactly ("iq1_s", "q6_K"), the
  * spelling the ggml ops' `type` parameter takes, and in `block` the values one of its blocks
  * covers along K; null for any other encoding. Only types whose native blocks the loader can
- * rebuild from the planes (pack_of) are named. */
-inline const char* ggml_type_of(const RadEncoding& e, int64_t* block = nullptr) {
+ * rebuild from the planes (pack_of) are named.
+ *
+ * `had`, when given, also names the type of planes stored under a "hadN" transform (prism-ml's
+ * Walsh-Hadamard basis, abi/rad_encoding.h): the encoding is compared with the transform taken off
+ * (rad_enc_untransformed), and `had` receives N, or 0 for an encoding with no transform. Such a
+ * weight is read as its type's planes by a reader that rotates its input first (rad_had.h:
+ * HadRotate, LinearQ). Without `had` a transformed encoding names no type, so a reader that does
+ * not rotate is never handed rotated values as plain ones. */
+inline const char* ggml_type_of(const RadEncoding& e, int64_t* block = nullptr,
+                                int64_t* had = nullptr) {
+    if (had) *had = 0;
 #ifdef RAD_ARCH_HAVE_GGML
+    const int64_t n = rad_enc_had(&e);
+    if (n < 0 || (n > 0 && (!had || !rad_enc_valid(&e)))) return nullptr;
+    const RadEncoding bare = n > 0 ? rad_enc_untransformed(&e) : e;
     for (uint32_t t = 0; t < 64; ++t) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(t);
         if (!k || !lq::ggml::pack_of(t)) continue;
         const RadEncoding want = lq::ggml::encoding_of(k->type);
-        if (rad_enc_equal(&e, &want)) {
+        if (rad_enc_equal(&bare, &want)) {
             if (block) *block = k->block;
+            if (had) *had = n;
             return k->name;
         }
     }
