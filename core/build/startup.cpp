@@ -203,6 +203,24 @@ static int pick_arch(Registry& r, const std::string& home, const std::string& ar
         }
     }
 
+    /* A float GGUF (file type 0, 1, 32, or none stated) of an architecture whose plugins list no
+     * GGUF file type: the claim with no quantisation, as such a file was selected before the
+     * reader named float file types too. */
+    if (out->arch_plugin.empty() && !arch_id.empty() &&
+        (quant == "gguf_ftype_0" || quant == "gguf_ftype_1" || quant == "gguf_ftype_32" ||
+         quant == "gguf_ftype_unknown")) {
+        for (const Plugin& p : r.plugins()) {
+            if (p.kind != RAD_PLUGIN_ARCH || !out->arch_plugin.empty()) continue;
+            for (const Plugin::ArchClaim& c : p.arch_claims)
+                if (out->arch_plugin.empty() && c.arch_id == arch_id && c.quant.empty()) {
+                    out->arch_plugin  = p.name;
+                    out->arch_version = p.version;
+                    out->arch_id      = c.arch_id;
+                    out->arch_quant   = c.quant;
+                }
+        }
+    }
+
     /* An imported quantisation is served by the family's quantised plugin (startup.h). A claim
      * that declines imports (RAD_ARCH_CLAIM_NO_IMPORTS / rad_arch_serves_imports) is left out of
      * the family here: neither counted as a second quantised claim nor picked as the only one.
