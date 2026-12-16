@@ -143,6 +143,7 @@ private:
     std::vector<Layer>   layers_;      /* the routed layers, in first-op order */
     std::vector<int32_t> first_of_;    /* by op: the layer whose first op it is, or -1 */
     std::vector<int32_t> last_of_;     /* by op: the layer whose last op it is, or -1 */
+    std::vector<int32_t> span_of_;     /* by op: the layer whose [first op, last op] holds it, or -1 */
 
     /* One layer's place in the ring. [beg, end) is in bytes handed out since bring-up; the region
      * offset is beg modulo its size, and a place never straddles the region's end. */

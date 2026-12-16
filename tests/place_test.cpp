@@ -2971,7 +2971,7 @@ struct PrefillRig {
     int64_t most = 0;
 
     void init(int layers, int experts, int64_t vram_mib, int64_t host_mib,
-              bool with_serial_drafter = false) {
+              bool with_serial_drafter = false, bool two_forms = false) {
         const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
         f.op("embed", {emb}, false);
         lw.resize((size_t)layers);
@@ -2984,6 +2984,9 @@ struct PrefillRig {
         for (int l = 0; l < layers; ++l) {
             f.op("attn" + std::to_string(l), {}, false);
             f.op("moe" + std::to_string(l), lw[(size_t)l], false);
+            /* A second form of the same projection over the same experts, declared after the
+             * first (rad_block_moe_q.h's moe_gemm_q, then moe_gemm_q_gated). */
+            if (two_forms) f.op("moe_fused" + std::to_string(l), lw[(size_t)l], false);
         }
         if (with_serial_drafter) {
             f.prog.drafter.kind = RAD_DRAFT_SERIAL;
@@ -3147,6 +3150,54 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     CHECK(at_home(p0));
     CHECK(at_home(p1));
     /* The copies are the mover stream's, and the region is this test's. */
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+}
+
+/* A block may declare two forms of a layer's routed projection and issue only one of them on a pass
+ * (rad_block_moe_q.h declares moe_gemm_q ahead of moe_gemm_q_gated and issues the fused op in its
+ * place). The layer's span still starts at the declared first form, so the first op issued inside
+ * the span must enter the layer as that op would: give the layer before back and wait on this
+ * layer's copies. Ops: 0 embed, 1 attn0, 2 moe0, 3 moe_fused0, 4 attn1, 5 moe1, 6 moe_fused1; the
+ * pass issues the fused forms only. */
+TEST(the_stager_enters_a_layer_at_its_first_issued_op_when_the_declared_first_is_skipped) {
+    PrefillRig r;
+    r.init(2, 8, 12, 64, /*with_serial_drafter=*/false, /*two_forms=*/true);
+    const std::vector<rad_weight>& p0 = r.pw[0], &p1 = r.pw[1];
+    REQUIRE(!p0.empty() && !p1.empty());
+    Mover& m = r.rig.m;
+    RadStream compute = r.rig.s;
+    const int64_t each = align_up(1 * MiB, RAD_ALIGN_UNIT);
+    const int64_t half = each * 8;
+    std::vector<char> region((size_t)(2 * half));
+    auto in_ring = [&](const std::vector<rad_weight>& ws) {
+        return r.in_span(ws, region.data(), 2 * half);
+    };
+
+    PrefillStager st;
+    CHECK_OK(st.init(r.f.prog, r.plan, &m, region.data(), nullptr, 2 * half, 64));
+    REQUIRE(st.enabled());
+    CHECK_EQ(st.n_layers(), (size_t)2);
+    RadBatch b{};
+    b.n_tok = 128;
+    st.set_ring(st.ring_full());
+    CHECK(st.begin_pass(&b));
+
+    bool resync = false;
+    CHECK_OK(st.before_op(0, compute, &resync));      /* embed: both layers go out */
+    CHECK(in_ring(p0));
+    CHECK(in_ring(p1));
+    CHECK_OK(st.before_op(1, compute, &resync));      /* attn0 */
+    CHECK_OK(st.before_op(3, compute, &resync));      /* moe_fused0, moe0 not issued */
+    CHECK_OK(st.after_op(3, compute));                /* layer 0's last op */
+    CHECK_OK(st.before_op(4, compute, &resync));      /* attn1 */
+    CHECK(in_ring(p0));
+    CHECK_OK(st.before_op(6, compute, &resync));      /* moe_fused1 enters layer 1... */
+    CHECK(r.at_home(p0));                             /* ...so layer 0 is given back */
+    CHECK(in_ring(p1));
+    CHECK_OK(st.after_op(6, compute));
+    CHECK_OK(st.end_pass(compute));
+    CHECK(r.at_home(p1));
+    CHECK_EQ(m.stats().stage_overflow, (uint64_t)0);
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
 }
 

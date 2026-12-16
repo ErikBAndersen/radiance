@@ -71,9 +71,14 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
 
     first_of_.assign(prog.ops.size(), -1);
     last_of_.assign(prog.ops.size(), -1);
+    span_of_.assign(prog.ops.size(), -1);
     for (size_t i = 0; i < layers_.size(); ++i) {
         if ((size_t)layers_[i].first_op < first_of_.size()) first_of_[(size_t)layers_[i].first_op] = (int32_t)i;
         if ((size_t)layers_[i].last_op < last_of_.size()) last_of_[(size_t)layers_[i].last_op] = (int32_t)i;
+        /* Spans do not interleave (checked above), so an op is in at most one. */
+        for (int32_t op = std::max<int32_t>(layers_[i].first_op, 0);
+             op <= layers_[i].last_op && (size_t)op < span_of_.size(); ++op)
+            span_of_[(size_t)op] = (int32_t)i;
     }
 
     mover_ = mover;
@@ -313,8 +318,18 @@ int PrefillStager::before_op(rad_op h, RadStream s, bool* resync) {
     }
 
     if ((size_t)h >= first_of_.size()) return RAD_OK;
-    const int32_t li = first_of_[(size_t)h];
-    if (li < 0) return RAD_OK;
+    int32_t li = first_of_[(size_t)h];
+    /* The layer's declared first op need not be issued: a block may declare two forms of one
+     * projection and issue one of them per pass (rad_block_moe_q.h declares the unfused routed
+     * gate_up, moe_gemm_q, ahead of the fused moe_gemm_q_gated and issues only the fused one where
+     * it serves). Then the first op issued inside the layer's span enters the layer instead;
+     * without this nothing waits on the layer's copies (published settled, Mover::stage_units),
+     * and its GEMMs read ring places the DMA engine may still be writing. */
+    if (li < 0) {
+        const int32_t sl = span_of_[(size_t)h];
+        if (sl < 0 || sl == last_li_) return RAD_OK;
+        li = sl;
+    }
     /* A layer started again after a later one (a looped trunk runs a range of layers twice): the
      * layers retired in between are published at their pool slots, but an op table takes that
      * only at a resync, and without one the second run would read ring places a later copy may
