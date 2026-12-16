@@ -1,0 +1,28 @@
+# glm53-gguf-native.recipe -- a llama.cpp GLM-5.3-Flash GGUF (arch glm5-next, Unsloth's UD-Q4_K_XL
+# among them) repacked as it is. No rule names a linear, so every block tensor a linear reads is
+# imported as its type's planes, bit for bit, and served by the ggml kernels (gemm_nt_ggml,
+# moe_gemm_ggml, embed_lookup_ggml, logits_gemm_ggml); float tensors are kept as stored. The reader
+# re-spells the file's tensors under the release's names and rebuilds kv_b (from k_b and v_b) and
+# A_log (from ssm_a = -exp(A_log)) in f32 (Checkpoint::glm5next_layouts). Every file of the split
+# is named, the first as the input and the others with --add:
+#
+#   rad-convert GLM-5.3-Flash-UD-Q4_K_XL-00001-of-00006.gguf \
+#       --add GLM-5.3-Flash-UD-Q4_K_XL-00002-of-00006.gguf ... --add ...-00006-of-00006.gguf \
+#       --recipe data/recipes/glm53-gguf-native.recipe --max-ctx 65536 --max-spec 0 -o model.rad
+#
+# --max-spec 0: the file's MTP block (blk.45) is not served as a draft head, and rad-convert names
+# its tensors as read by no weight. --max-ctx bounds the indexer's score plane, which the GGUF's
+# 1M context would overrun; the container does not record it.
+#
+# Three steps decode what the plugin reads in another form than the file stores:
+#   - The mHC mixing matrices (hc_attn_fn, hc_ffn_fn) are Q8_0 in the file and read as f32 by
+#     mhc_pre: widened exactly (a Q8_0 value is an f16 scale times an int8).
+#   - The KDA convolution taps are F32 in the file and read as bf16 by ple_conv: narrowed (exact
+#     where the file's values are bf16 upcasts; the error report says).
+#   - The MLA's kv_b, rebuilt in f32 from the Q8_0 k_b and v_b, is read as bf16 by mla_project, as
+#     the release's FP8 kv_b is decoded (glm53-mxfp4.recipe): rounded where a value needs more
+#     than bf16's 8 mantissa bits. The one lossy step.
+blk.*.hc_attn.fn            cast dtype=f32
+blk.*.hc_ffn.fn             cast dtype=f32
+blk.*.ssm_conv.weight       cast dtype=bf16
+blk.*.attn_kv_b.weight      cast dtype=bf16

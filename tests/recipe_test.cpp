@@ -947,6 +947,66 @@ TEST(the_qwen4_35b_a3b_recipes_decide_the_model_they_were_written_for) {
     }
 }
 
+/* The native recipe for a llama.cpp Qwen4 GGUF (qwen4exp-gguf-native) names no block tensor, so
+ * each is imported as its type's planes; it casts the tensors read as bf16 that files keep in
+ * another type. The QSA indexer's projection is one of them (F32 in LeanQwen-35B-A3B's files), in
+ * every full-attention layer and the MTP block (layer 40). */
+TEST(the_qwen4exp_gguf_native_recipe_casts_the_indexer_and_names_no_block_tensor) {
+    const std::string dir = std::string(__FILE__).substr(
+                                0, std::string(__FILE__).find_last_of('/')) + "/../data/recipes";
+    std::ifstream in(dir + "/qwen4exp-gguf-native.recipe");
+    REQUIRE(in.good());
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    Recipe r;
+    std::string why;
+    REQUIRE_EQ(r.add_text(text, "qwen4exp-gguf-native.recipe", &why), RAD_OK);
+    auto expect = [&](const std::string& name, const std::string& wanted) {
+        const RecipeRule* m = r.match(name);
+        const std::string actual = m ? m->quantizer + ":" + m->options_text() : "<no rule>";
+        CHECK_EQ("native " + name + ": " + actual, "native " + name + ": " + wanted);
+    };
+    for (int l : { 3, 7, 39, 40 })
+        expect("blk." + std::to_string(l) + ".qsa_qk.weight", "cast:dtype=bf16");
+    expect("blk.1.ple_conv.weight", "cast:dtype=bf16");
+    for (int l : { 0, 3, 39, 40 }) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        for (const char* n : { "ffn_gate_up_exps.0.weight", "ffn_gate_exps.255.weight",
+                               "ffn_up_exps.255.weight", "ffn_down_exps.0.weight",
+                               "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                               "ssm_tiled_out.weight", "ffn_gate_up_shexp.weight",
+                               "ffn_down_shexp.weight", "ffn_gate_inp.weight" })
+            expect(b + n, "<no rule>");
+    }
+    for (const char* n : { "blk.1.ple_key.weight", "blk.1.ple_value.weight",
+                           "blk.1.ple_ngram.weight", "token_embd.weight", "output.weight" })
+        expect(n, "<no rule>");
+}
+
+/* The native recipe for a llama.cpp Qwen3.5 GGUF (qwen35-gguf-native; prism-ml's Ternary Bonsai
+ * among them) names no block tensor, so each is imported as its type's planes, in a delta-net
+ * layer, an attention layer and the vocabulary edges alike; it casts the delta net's a|b, which the
+ * plugin reads as bf16 and a stock file quantises. */
+TEST(the_qwen35_gguf_native_recipe_casts_ssm_ab_and_names_no_block_tensor) {
+    Recipe r;
+    REQUIRE(load_shipped("qwen35-gguf-native.recipe", &r));
+    auto expect = [&](const std::string& name, const std::string& wanted) {
+        const RecipeRule* m = r.match(name);
+        const std::string actual = m ? m->quantizer + ":" + m->options_text() : "<no rule>";
+        CHECK_EQ("native " + name + ": " + actual, "native " + name + ": " + wanted);
+    };
+    for (int l : { 0, 3, 23, 62, 63 }) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        expect(b + "ssm_ab.weight", "cast:dtype=bf16");
+        for (const char* n : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                               "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                               "ssm_tiled_out.weight", "ssm_conv1d.weight", "ffn_gate_up.weight",
+                               "ffn_down.weight" })
+            expect(b + n, "<no rule>");
+    }
+    for (const char* n : { "token_embd.weight", "output.weight" }) expect(n, "<no rule>");
+}
+
 /* The Raon-1-mini DFlash2 container (data/recipes/raon-1-mini-df2-i8.recipe): the trunk is the
  * full-iq8r recipe's rotated int8, the drafter's linears the same rotated grid, with an int8 draft
  * head. The trunk's head stays where the parent recipe keeps it, and the selector, the convolution
