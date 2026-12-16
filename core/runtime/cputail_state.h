@@ -19,6 +19,7 @@ struct CtLayer {
     std::vector<int32_t> slots;       /* the weight tables its four parts live in */
     int64_t wq[2] = { 0, 0 };
     int64_t wmax = 0;
+    int64_t n_ok = 0;                 /* experts the bound map lets the CPU serve */
     bool    bound = false;
     bool    seen = false;
 };
@@ -130,6 +131,14 @@ void ct_stop_workers(CtState& x);
  * limit and the values. The post says each number once a rank. */
 constexpr int kCtPostLimits = 14;
 int ct_post_refusal(const RadCpuTail& d, std::string* why);
+
+/* Ctx::ct_post's record of what Ctx::ct_bind found: `all` false is a table not made yet, and the
+ * layer stays unbound, to be bound at a later issue. Otherwise the layer is bound for good with
+ * `n_ok` experts the CPU can serve: what decides that is declared, so it does not change. */
+void ct_layer_bind(CtLayer& L, bool all, int64_t n_ok);
+/* Whether the layer is posted. One whose map serves no expert is not: posting it would only take
+ * the routed GEMM's fused form away and add the post and the merge, for nothing. */
+inline bool ct_layer_posts(const CtLayer& L) { return L.bound && L.n_ok > 0; }
 
 /* CPU core to pin worker `id` of `rank` (`nthr` workers per rank) to under RADIANCE_CPU_TAIL_CPU0
  * (`base`: rank r takes base + r * nthr on), or -1 to leave unpinned: also when `base < 0`, because

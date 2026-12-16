@@ -825,4 +825,23 @@ TEST(a_layer_the_tail_cannot_serve_names_the_limit_and_the_values) {
     CHECK(ct_post_refusal(layer(4096, 640, 640, 640), &why) == 12);
 }
 
+/* A layer whose map serves no expert is bound for good but never posted, so it keeps the routed
+ * GEMM it has with the tail off (2.10.1's fused gate_up op, whose table holds every expert's
+ * gate_up weights a second time). A table not made yet leaves it unbound, to bind later. */
+TEST(a_layer_bound_with_no_servable_expert_is_not_posted) {
+    CtLayer L;
+    CHECK(!ct_layer_posts(L));
+    ct_layer_bind(L, false, 256);
+    CHECK(!L.bound);
+    CHECK(!ct_layer_posts(L));
+    ct_layer_bind(L, true, 0);
+    CHECK(L.bound);
+    CHECK(!ct_layer_posts(L));
+
+    CtLayer M;
+    ct_layer_bind(M, true, 1);
+    CHECK(M.bound);
+    CHECK(ct_layer_posts(M));
+}
+
 RAD_TEST_MAIN()

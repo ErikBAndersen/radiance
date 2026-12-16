@@ -1015,11 +1015,18 @@ int ct_post_refusal(const RadCpuTail& d, std::string* why) {
     return 0;
 }
 
-/* The layer's map from expert place to its four table entries; false until every table is bound.
- * Host memory only, so it may run inside a recorded pass. An expert whose weights the CPU cannot
- * read stays on the card (a null entry): once the layer binds, the first such reason is said once
- * a rank with the count. */
-bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
+void ct_layer_bind(CtLayer& L, bool all, int64_t n_ok) {
+    if (!all) return;
+    L.bound = true;
+    L.n_ok = n_ok;
+}
+
+/* The layer's map from expert place to its four table entries; false until every table is bound,
+ * and `n_ok` the experts it serves. Host memory only, so it may run inside a recorded pass. An
+ * expert whose weights the CPU cannot read stays on the card (a null entry): once the layer binds,
+ * the first such reason is said once a rank with the count, and when it is every expert, that the
+ * layer is not posted (ct_layer_posts). */
+bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
     CtState& x = *ct_;
     void** map = x.maps + (size_t)layer * kCtMaxNe * 4;
     bool all = true;
@@ -1096,6 +1103,7 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
             part_slots[k] = m.slot;
         }
         if (usable) {
+            ++*n_ok;
             std::vector<int32_t>& sl = x.layers[(size_t)layer].slots;
             for (int k = 0; k < 4; ++k)
                 if (part_slots[k] >= 0 && std::find(sl.begin(), sl.end(), part_slots[k]) == sl.end())
@@ -1105,10 +1113,16 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
             __atomic_store_n(&map[e * 4 + k], usable ? (void*)ent[k] : nullptr, __ATOMIC_RELAXED);
     }
     /* A table not made yet is no reason: the layer binds at a later issue and is counted then. */
-    if (all && off_no && ct_first(x, off_no))
-        RAD_WARN("rank %d: cpu tail: layer %d binds, but %lld of %lld experts stay on the card: "
-                 "%s (said once a rank and reason)", x.rank, layer, (long long)n_off,
-                 (long long)d.n_reg, off_why.c_str());
+    if (all && off_no && ct_first(x, off_no)) {
+        if (*n_ok == 0)
+            RAD_WARN("rank %d: cpu tail: layer %d stays on the card: none of its %lld experts can "
+                     "be served: %s (said once a rank and reason)", x.rank, layer,
+                     (long long)d.n_reg, off_why.c_str());
+        else
+            RAD_WARN("rank %d: cpu tail: layer %d binds, but %lld of %lld experts stay on the "
+                     "card: %s (said once a rank and reason)", x.rank, layer, (long long)n_off,
+                     (long long)d.n_reg, off_why.c_str());
+    }
     return all;
 }
 
@@ -1183,14 +1197,16 @@ int Ctx::ct_post(const RadCpuTail* d) {
     }
     if (!L.bound) {
         L.slots.clear();
-        L.bound = ct_bind(d->layer, *d);
+        int64_t n_ok = 0;
+        const bool all = ct_bind(d->layer, *d, &n_ok);
+        ct_layer_bind(L, all, n_ok);
         if (!L.bound) {
             /* Before the GEMMs' first issue: the pass stays on the card, and no recording of it is
              * kept (the next issue refreshes and posts; see ct_unready_). */
             ct_unready_ = true;
             return 0;
         }
-        if (!x.started) {
+        if (ct_layer_posts(L) && !x.started) {
             x.started = true;
             CtState* xs = &x;
             ct_choose_cpus(*xs, device_);
@@ -1199,6 +1215,9 @@ int Ctx::ct_post(const RadCpuTail* d) {
                      d->layer);
         }
     }
+    /* No expert of this layer can be served (ct_bind said why): the layer stays on the card as if
+     * the tail were off, its routed GEMM in whichever form it would take. */
+    if (!ct_layer_posts(L)) return 0;
     /* The card's entries as the mover has them now, not as the last pass left them (an expert
      * promoted out of the pool since may have its old slot refilled): a table is otherwise
      * refreshed only at its GEMM's issue, after this post. A host step on a tape (kTapeCtTable).
