@@ -58,10 +58,10 @@ prompt; no drafter except where a column names one):
 
 On Bonsai-1.7B (27 block types, one GGUF each, converted with no recipe), Radiance decodes faster than llama.cpp
 HIP on 19 of the 27 types, and faster than Vulkan on 5 of the 6 types also run on Vulkan. The 8 where llama.cpp
-HIP decodes faster are Q2_K, Q3_K_M-mix, Q4_K, Q4_K_M-mix, Q5_K, Q6_K, IQ1_M and IQ1_M-mix — the K-quant types
-and the two IQ1_M variants; at 16K-context decode Vulkan is faster than Radiance on all 6 shared types.
-Radiance reads the 16K prompt faster than either backend on every type measured. A 1.7B model's decode is partly
-launch overhead, so the Bonsai figures say more about correctness than about speed. Full tables, per-type top-1
+HIP decodes faster are Q2_K, Q3_K_M-mix, Q4_K, Q4_K_M-mix, Q5_K, Q6_K, IQ1_M and IQ1_M-mix — mostly K-quant types
+and the two IQ1_M variants; at 16K-context decode Vulkan is faster than Radiance on 5 of the 6 shared types (Q8_0 is
+a tie: 122.8 against 122.7).
+Radiance reads the 16K prompt faster than either backend on every type measured. Full tables, per-type top-1
 and KL agreement, and how it was measured: [docs/GGUF.md](docs/GGUF.md).
 
 **Qwen3.8-Flash-Next UD-Q4_K_XL** (larger than the card, experts partly in host memory): Radiance decodes at about

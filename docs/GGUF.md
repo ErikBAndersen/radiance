@@ -286,7 +286,7 @@ between the two tables (Q4_0 is 40/40 above, 39/40 here).
 | Q8_0 | llama.cpp Vulkan | 173.4 | 122.7 | 4922.7 | 39/40 |
 
 On short decode Radiance is fastest on IQ4_XS, Q4_0 and Q8_0, and llama.cpp HIP on Q4_K, Q5_K and
-Q6_K. At 16K decode llama.cpp Vulkan is fastest on all six, with Radiance ahead of HIP on four
+Q6_K. At 16K decode llama.cpp Vulkan is fastest on five of the six (Q8_0 is a tie: Radiance 122.8, Vulkan 122.7), with Radiance ahead of HIP on four
 (IQ4_XS, Q4_0, Q4_K, Q8_0). On 16K prefill Radiance is fastest on all six, at more than twice
 llama.cpp HIP.
 
