@@ -29,6 +29,7 @@
 #include "rad_had.h"
 
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace rad {
@@ -1046,6 +1047,15 @@ struct LinearQ {
      * activation like `bf16`: the type's name, and the values one block covers along K. */
     const char* ggml = nullptr;
     int64_t    ggml_block = 0;
+    /* A fused GGUF weight whose parts are of different block types, as llama.cpp's mixes write
+     * them (Q4_K_M keeps half the layers' attn_v at q6_K beside q4_K attn_q and attn_k): each part
+     * is a weight of its own, `<base>.part<i>.weight`, read by a `gemm_nt_ggml` of its own into
+     * its columns of `y`, so the file is served as it is. No parts for any other weight. */
+    struct Part { rad_weight w = 0; rad_op op = 0; int64_t col = 0, n = 0; };
+    static constexpr int kMaxParts = 8;
+    Part       part[kMaxParts]{};
+    int        n_parts = 0;
+    bool       parts_mapped = false;   /* the parts' name maps are made once */
     /* With `ggml`: a weight stored in prism-ml's Walsh-Hadamard basis (encoding "hadN",
      * rad_had.h). Its input is rotated by `had` into a buffer of its own before the GEMM, which
      * reads the type's planes as they are; op 0 for a weight that is not rotated. */
@@ -1125,6 +1135,15 @@ struct LinearQ {
      * are the same as for declare(). */
     int  probe(RadBuilder* b, Names& nm, const Geom& g, const char* base,
                std::initializer_list<const char*> src);
+
+    /* Whether `src` names several GGUF block tensors not all of one type, each then mapped as
+     * `<base>.part<i>.weight`, with its encoding in `enc[i]` and its rows in `rows[i]`. */
+    bool mixed_parts(RadBuilder* b, Names& nm, const char* base,
+                     std::initializer_list<const char*> src, RadEncoding* enc, int64_t* rows);
+    /* declare() over such parts. */
+    int  declare_parts(RadBuilder* b, Names& nm, const Geom& g, const char* base, int shard,
+                       RadWeightGroup grp, const ActQ& a, rad_buf y, int64_t max_rows,
+                       int64_t span_hi, const RadEncoding* enc, const int64_t* rows, int n);
 
     /* Zero-copy row-sharded alias over a whole weight declared by `whole`, issuing over `[min_r,
      * max_r]` rows of `y`. Only bf16, i8a8/i8a8h, and block-fp8 single-part weights are supported. */
@@ -1521,6 +1540,105 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
     const bool blocks = known && ggml_type_of(enc, nullptr, &had_n);
     reads_x = g.w_bf16 || plain || view || probed_i8 || blocks ||
               (known && (linear_is_w4(enc) || linear_is_row_i8(enc)));
+    if (!known && src.size() > 1) {
+        RadEncoding pe[kMaxParts]{};
+        int64_t rows[kMaxParts]{};
+        if (mixed_parts(b, nm, base, src, pe, rows)) reads_x = true;
+    }
+    return RAD_OK;
+}
+
+inline bool LinearQ::mixed_parts(RadBuilder* b, Names& nm, const char* base,
+                                 std::initializer_list<const char*> src, RadEncoding* enc,
+                                 int64_t* rows) {
+    if (src.size() < 2 || src.size() > (size_t)kMaxParts) return false;
+    /* Only with a model behind the builder: a fused weight rad-convert finds and cannot plan, or a
+     * container holding the parts. A builder with no model maps nothing, so its graph is as it
+     * was. */
+    if (!parts_mapped) {
+        RadEncoding e{};
+        if (rad_weight_encoding(b, nm.f("%s.weight", base), &e, nullptr, nullptr) ==
+                RAD_E_NOTFOUND &&
+            rad_weight_encoding(b, nm.f("%s.part0.weight", base), &e, nullptr, nullptr) != RAD_OK)
+            return false;
+    }
+    int i = 0;
+    bool differ = false;
+    const char* t0 = nullptr;
+    for (const char* s : src) {
+        const char* pn = nm.f("%s.part%d.weight", base, i);
+        if (!parts_mapped && map_copy(b, pn, s) != RAD_OK) return false;
+        int64_t shape[RAD_MAX_RANK] = {};
+        uint32_t rank = 0;
+        if (rad_weight_encoding(b, pn, &enc[i], shape, &rank) != RAD_OK || rank != 2) {
+            parts_mapped = true;
+            return false;
+        }
+        const char* t = ggml_type_of(enc[i]);
+        if (!t) { parts_mapped = true; return false; }
+        if (i == 0) t0 = t;
+        else if (std::strcmp(t, t0) != 0) differ = true;
+        rows[i++] = shape[0];
+    }
+    parts_mapped = true;
+    return differ;
+}
+
+inline int LinearQ::declare_parts(RadBuilder* b, Names& nm, const Geom& g, const char* base,
+                                  int shard, RadWeightGroup grp, const ActQ& a, rad_buf y,
+                                  int64_t max_rows, int64_t span_hi, const RadEncoding* enc,
+                                  const int64_t* rows, int n) {
+    const char* wn = nm.f("%s.weight", base);
+    if (g.world > 1 || span_hi > 0 || a_full_k > K) {
+        fprintf(stderr, "radiance: '%s' is GGUF blocks of different types part by part, which "
+                        "are served on one rank over a whole input row only\n", wn);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (!a.x) {
+        fprintf(stderr, "radiance: '%s' is llama.cpp's blocks and its input has no bf16 plane in "
+                        "this model\n", wn);
+        return RAD_E_DTYPE;
+    }
+    const int64_t lo = min_rows > 1 ? min_rows : 1;
+    const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
+    std::string types;
+    int64_t col = 0;
+    for (int i = 0; i < n; ++i) {
+        int64_t blk = 0;
+        const char* t = ggml_type_of(enc[i], &blk);
+        /* A part's columns of `y` start 16-byte aligned for the GEMM's stores. */
+        if (!t || blk <= 0 || K % blk || col % 8) {
+            fprintf(stderr, "radiance: '%s': part %d (%s) starts at column %lld and its blocks "
+                            "cover %lld of K = %lld\n", wn, i, t ? t : "?", (long long)col,
+                    (long long)blk, (long long)K);
+            return RAD_E_INVAL;
+        }
+        Part& p = part[i];
+        p.w = decl_w_n(b, nm.f("%s.part%d.weight", base, i), ggml_codes_dtype(enc[i]),
+                       { rows[i], K }, access, shard, grp, 0, nullptr, 0);
+        if (!p.w) return RAD_E_INVAL;
+        p.op = rw(b, RAD_OP(b, "gemm_nt_ggml",
+                     RAD_PARAMS(RAD_RANGE("M", lo, hi), RAD_INT("N", rows[i]), RAD_INT("K", K),
+                                RAD_STR("type", t), RAD_STR("dtype", g.dtype)),
+                     RAD_WEIGHTS(p.w)),
+                  { a.x }, { y });
+        if (!p.op) return RAD_E_INVAL;
+        p.col = col;
+        p.n = rows[i];
+        col += rows[i];
+        if (i) types += ", ";
+        types += t;
+    }
+    if (col != N) {
+        fprintf(stderr, "radiance: '%s': its parts hold %lld rows, and it is declared with %lld\n",
+                wn, (long long)col, (long long)N);
+        return RAD_E_SHAPE;
+    }
+    n_parts = n;
+    w = part[0].w;
+    op = part[0].op;
+    ggml = ggml_type_of(enc[0], &ggml_block);
+    fprintf(stderr, "radiance: '%s' is GGUF %s by part: a GEMM a part\n", wn, types.c_str());
     return RAD_OK;
 }
 
@@ -1610,6 +1728,16 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
     /* A quantised linear inside a model that also holds bf16 linears (DeepSeek's mixed trunk)
      * takes its own form; only an unquantised weight is read at bf16. */
     const bool quant = known && (linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_wnh(enc));
+
+    /* ---- A fused weight whose parts are GGUF blocks of different types (n_parts). */
+    n_parts = 0;
+    if (!known && !stored && src.size() > 1) {
+        RadEncoding pe[kMaxParts]{};
+        int64_t prow[kMaxParts]{};
+        if (mixed_parts(b, nm, base, src, pe, prow))
+            return declare_parts(b, nm, g, base, shard, grp, a, y, max_rows, span_hi, pe, prow,
+                                 (int)src.size());
+    }
 
     /* ---- A GGUF weight, imported as its type's planes: `gemm_nt_ggml` over `a.x`, the planes
      * relayouted into llama.cpp's native blocks at load (docs/OPS.md). Ahead of the bf16 branch,
@@ -2067,6 +2195,12 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
         return a_full_k > K ? bcol_at(h, r0, a_full_k / div, a_col_off / div, K / div, rows)
                             : brow_slice(h, r0, rows, K / div);
     };
+    if (n_parts) {
+        for (int i = 0; i < n_parts; ++i)
+            RAD_ISSUE_N(c, part[i].op, rows, brow_slice(a.x, r0, rows, K), RAD_W(part[i].w),
+                        bcol_at(y, yr, N, part[i].col, part[i].n, rows));
+        return;
+    }
     if (row_i8) {
         RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K),
                     brow_slice(row_q, 0, rows, K), brow_slice(row_scale, 0, rows, 1), RAD_NONE);

@@ -1297,7 +1297,49 @@ bool write_llama_q8_norm_gguf(const World& w, const std::string& path) {
     return ggufw::write_gguf(path, kvs, ts);
 }
 
+/* The tiny LLaMA as one GGUF whose layer-0 attention projections are blocks of two types, as
+ * llama.cpp's Q4_K_M mixes write them: q_proj and k_proj Q8_0, v_proj Q4_0 (d = 1, small codes). */
+bool write_llama_mixed_qkv_gguf(const World& w, const std::string& path) {
+    const std::vector<ggufw::GKv> kvs = llama_gguf_kvs();
+    const std::string l0 = "model.layers.0.self_attn.";
+    std::vector<ggufw::GTensor> ts;
+    for (ggufw::GTensor& g : llama_gguf_tensors(w)) {
+        const bool qk = g.name == l0 + "q_proj.weight" || g.name == l0 + "k_proj.weight";
+        const bool v = g.name == l0 + "v_proj.weight";
+        if (qk || v) {
+            g.type = qk ? 8u : 2u;
+            g.bytes.clear();
+            const uint64_t blocks = g.ne[0] / 32 * g.ne[1];
+            for (uint64_t b = 0; b < blocks; ++b) {
+                g.bytes.insert(g.bytes.end(), { 0x00, 0x1C });   /* d = 1/256 in f16 */
+                for (int i = 0; i < (qk ? 32 : 16); ++i)
+                    g.bytes.push_back((uint8_t)(qk ? (b + i) % 7 : 0x98));
+            }
+        }
+        ts.push_back(std::move(g));
+    }
+    return ggufw::write_gguf(path, kvs, ts);
+}
+
 }  // namespace
+
+/* A fused weight whose parts are GGUF blocks of different types is served part by part, each its
+ * own weight and GEMM, with no recipe: what llama.cpp's Q4_K_M files hold in half their layers'
+ * attn_qkv. The fused weight, asked about and not declared, is not an error. */
+TEST(a_fused_gguf_weight_of_mixed_block_types_is_stored_part_by_part) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_gguf_mixed");
+    REQUIRE(write_llama_mixed_qkv_gguf(w, d / "llama.gguf"));
+    std::string log;
+    const std::string tok = w.ckpt + "/tokenizer.json";
+    const int rc = convert(d / "llama.gguf", { "-o", d / "g.rad", "--tokenizer", tok }, &log);
+    if (rc != 0) std::fprintf(stderr, "%s\n", log.c_str());
+    CHECK_EQ(rc, 0);
+    CHECK(log.find("'blk.0.attn_qkv.weight' is GGUF q8_0, q8_0, q4_0 by part") != std::string::npos);
+    CHECK(log.find("'blk.0.attn_qkv.weight' was asked about and not declared") != std::string::npos);
+    CHECK(exists(d / "g.rad"));
+}
 
 /* A rule that declines a GGUF block tensor stops the run rather than keep the tensor's planes: the
  * first attn_norm in Q8_0, under an `rtn` rule, which declines a rank-1 tensor. */

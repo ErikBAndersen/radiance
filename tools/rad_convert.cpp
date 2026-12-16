@@ -184,6 +184,11 @@ struct Logical {
     std::string     why;
     /* from the declarations that take it */
     bool    declared = false;
+    /* A declaration takes it, planned or not. A weight a plugin only asked about (its encoding, to
+     * choose a form) and then did not declare is never written, so a failure to plan it is not an
+     * error: a fused GGUF weight whose parts are of different block types is declared part by
+     * part (LinearQ). */
+    bool    taken = false;
     int32_t layer = -1, expert = -1, slot = 0;
     std::string first_decl;
     /* the report */
@@ -1126,10 +1131,14 @@ int main(int argc, char** argv) {
         for (int i = 0; i < RAD_MAX_RANK; ++i) ws->shape[i] = L->src.shape[i];
         return RAD_OK;
     };
-    auto planning_errors = [&]() {
+    /* With `taken_only`, the weights no declaration took are named as such, not counted. */
+    auto planning_errors = [&](bool taken_only = false) {
         int n = 0;
         for (const auto& [name, L] : logical)
-            if (L.status != RAD_OK) {
+            if (L.status != RAD_OK && taken_only && !L.taken) {
+                RAD_INFO("'%s' was asked about and not declared, so it is not written (%s)",
+                         name.c_str(), L.why.c_str());
+            } else if (L.status != RAD_OK) {
                 RAD_ERR("  '%s': %s", name.c_str(), L.why.c_str());
                 ++n;
             }
@@ -1312,6 +1321,7 @@ int main(int argc, char** argv) {
         const WeightInfo& w = prog.weights[h];
         Logical* L = nullptr;
         const int st = plan_weight(w.source, prog, w.decl.optional != 0, &L);
+        if (L) L->taken = true;
         if (st == RAD_E_NOTFOUND && w.decl.optional) continue;
         if (st == RAD_E_NOTFOUND) {
             CkptWeight cw;
@@ -1344,7 +1354,7 @@ int main(int argc, char** argv) {
             ++bad;
         }
     }
-    bad += planning_errors();
+    bad += planning_errors(true);
     if (bad) return 1;
 
     std::vector<Logical*> plan;
