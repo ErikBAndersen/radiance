@@ -2213,6 +2213,22 @@ TEST(gguf_vocabularies_are_rebuilt_from_the_pre_name) {
         }
     }
     {
+        /* qwen4 splits as qwen35 and also takes whole pre-tokens from the vocab unmerged. */
+        TokGguf t4 = tok_gguf("gpt2", "qwen4"), t35 = tok_gguf("gpt2", "qwen35");
+        VocabBuild v4, v35;
+        CHECK_OK(t4.build(&v4));
+        CHECK_OK(t35.build(&v35));
+        REQUIRE_EQ(v4.steps.size(), (size_t)3);
+        CHECK_EQ(v4.steps[0].kind, (uint32_t)RAD_PRE_SPLIT);
+        CHECK(v4.steps[0].arg0 == v35.steps[0].arg0);
+        CHECK_EQ(v4.steps[1].kind, (uint32_t)RAD_PRE_BYTELEVEL);
+        CHECK_EQ(v4.steps[2].kind, (uint32_t)RAD_DEC_BYTELEVEL);
+        CHECK(v4.ignore_merges);
+        REQUIRE_EQ(v35.steps.size(), (size_t)3);
+        CHECK(v35.steps[0].arg0.find("\\p{L}\\p{M}") != std::string::npos);   /* the qwen35 split */
+        CHECK(!v35.ignore_merges);
+    }
+    {
         TokGguf t = tok_gguf("gpt2", "no-such-pre");
         VocabBuild vb;
         const std::string err = stderr_of([&] { CHECK_EQ(t.build(&vb), RAD_E_UNSUPPORTED); });
