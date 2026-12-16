@@ -29,6 +29,7 @@
 #include "../text/gguf.h"
 
 #include <deque>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -157,6 +158,23 @@ int meta_merge_config_json(const std::string& dir, const std::string& prefix, Me
 int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts = {});
 
 /* ================================================================== the checkpoint */
+/* prism-ml's Walsh-Hadamard basis, as a GGUF's prism.hadamard.* metadata states it (the Ternary
+ * Bonsai releases; llama.cpp's load_hparams_hadamard, src/llama-model.cpp): which tensors are
+ * stored W . D . H, the rotation's block, and the +-1 signs D for each input width. Read and checked
+ * once (Checkpoint::hadamard); the importer gives each such tensor the "hadN" transform and its
+ * sign table (abi/rad_encoding.h). */
+struct HadamardMeta {
+    int64_t version = 0;                 /* 1 (an output head of its own) or 2 (tied_output) */
+    int64_t block = 0;                   /* the rotation's width, a power of two */
+    bool    tied_output = false;         /* v2: token_embd is the head as well */
+    bool    gdn_v_grouped = false;       /* ssm_out's input columns in grouped head order */
+    bool    explicit_signs = false;      /* sign_mode explicit; identity has no table */
+    /* Every tensor stored rotated -> whether it is a lookup table (inverse_weight_names). */
+    std::unordered_map<std::string, bool> tensors;
+    /* Input width -> its signs (explicit mode). */
+    std::map<int64_t, std::vector<int8_t>> signs;
+};
+
 class Checkpoint {
 public:
     Checkpoint() = default;
@@ -226,6 +244,13 @@ public:
     const std::string& tok_dir() const { return tok_dir_.empty() ? dir_ : tok_dir_; }
     MetaOwn&           meta() { return meta_; }
     const MetaOwn&     meta() const { return meta_; }
+    /* A GGUF's prism.hadamard metadata, read and checked on first use as llama.cpp checks it
+     * (version against tied_output, the transform, axis and sign mode, each sign width a multiple
+     * of the block and every sign +-1, each named tensor present and its width a multiple of the
+     * block with a sign vector of that width). RAD_OK with `*out` null for a checkpoint that has
+     * none; the refusal, with `why`, for metadata that does not check (every later call gives the
+     * same answer). */
+    int hadamard(const HadamardMeta** out, std::string* why);
 
     /* Sub-tensor `index` along dim 0 of a stacked (rank >= 2) tensor, as a view owned here and
      * valid for the checkpoint's life. Null, with the reason logged, if there is no such slice. */
@@ -288,6 +313,14 @@ public:
                                                                                   : import_;
     }
     const std::string& import_refusal() const { return import_why_; }
+
+    /* The source tensors a tensor the reader rebuilt is computed from (glm5next_layouts' kv_b
+     * from k_b and v_b, A_log from ssm_a), so a report of what no weight reads counts them as
+     * read through it; null for a tensor read as the file holds it. */
+    const std::vector<std::string>* derived_from(const std::string& name) const {
+        const auto it = glm5_derived_.find(name);
+        return it == glm5_derived_.end() ? nullptr : &it->second;
+    }
 
     /* The pieces an imported `name` (a `.weight`) is read from, as views owned here: GPTQ-packed
      * codes and their scales, Quark's codes and exponents as RAD dtypes, or NVFP4's codes as fp4
@@ -355,6 +388,18 @@ private:
      * multipliers, the per-head vocabulary sizes and their prefix-sum offsets. The plugin reads
      * them as int64 weights, so this adds the three small tensors under the names it declares. */
     int qwen4exp_layouts();
+    /* A Qwen3.5 / 3.6 / 3.8 dense GGUF's (prism-ml's Ternary Bonsai among them): the delta net as
+     * Qwen4-Exp's, after the file's layer schedule is checked against the interval rule. */
+    int qwen35_layouts();
+    /* Both: the value-indexed tensors regrouped from llama.cpp's tiled order (a Hadamard-folded
+     * ssm_out the file calls grouped kept as it is), A_log derived from ssm_a, under `arch`'s
+     * ssm.* keys. */
+    int delta_net_layouts(const std::string& arch);
+    /* The GLM-5.3-Flash GGUF (llama.cpp's glm5-next) under the release's names, which
+     * arch/glm5next reads: every tensor the release spells re-spelled (bytes untouched), kv_b
+     * and A_log rebuilt in f32 from llama.cpp's k_b/v_b and ssm_a, the expert stacks kept as
+     * llama.cpp names them. Runs once a file of the split (add_file). */
+    int glm5next_layouts();
     /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
      * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
      * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the
@@ -381,6 +426,8 @@ private:
     std::vector<std::unique_ptr<OnnxFile>>        onnx_;
     std::vector<SrcTensor> tensors_;
     std::unordered_map<std::string, size_t> index_;
+    /* glm5next_layouts' rebuilt tensors and the source tensors each is computed from. */
+    std::unordered_map<std::string, std::vector<std::string>> glm5_derived_;
     std::unordered_map<std::string, size_t> index_shard_;   /* name -> shards_ position */
     std::deque<SrcTensor> sliced_;            /* views; a deque never moves what it holds */
     /* Bytes a view's data points at when they are derived, not mapped (NVFP4's f32 scale
@@ -410,6 +457,11 @@ private:
     /* The per-tensor form's refusal, when the file's groups name a form this reader does not take
      * for an expert stack (its message goes to import_why_). */
     bool detect_per_tensor();
+    /* hadamard()'s answer, read once: 1 not yet read, else its status and reason. */
+    int read_hadamard();
+    int         had_rc_ = 1;
+    std::string had_why_;
+    std::unique_ptr<HadamardMeta> had_;
 };
 
 /* ================================================================== logical weights */
@@ -462,6 +514,11 @@ struct CkptWeight {
     /* GGUF Q8_0, Q4_K or Q6_K blocks (also `imported`): ckpt_plane_rows splits each row's blocks
      * into the planes of `enc` (lq_ggml_planes.h), and ckpt_rows_f32 dequantises them. */
     bool        ggml_blocks = false;
+    /* GGUF blocks stored in prism-ml's Walsh-Hadamard basis (also `ggml_blocks`): `enc` carries
+     * the "hadN" transform and, in explicit sign mode, the TABLE "t.signs" these are the row of
+     * (ckpt_plane_rows). Null for every other weight. ckpt_rows_f32 refuses such a weight. */
+    const std::vector<int8_t>* had_signs = nullptr;
+    bool        had = false;
     /* A weight-normalised tensor (RAD_MAP_WNORM): `pieces` is its direction v alone, and every
      * element of v with first index i reads times wnorm_scale[i] = g_i / ||v_i||. Not trivial
      * (the values change), so a recipe rule stores it. */
