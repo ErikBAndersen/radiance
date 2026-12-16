@@ -134,6 +134,16 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
 constexpr int kMergeThreads = 256;
 constexpr int kMergeBlocks = 16;
 
+/* The fallback's tile, from the widest layer it serves (cputail.h): 128-blocks of K in an
+ * activation row and of an expert's class slice. */
+constexpr int kFbEmbdBlk = rad::kCtFbEmbd / 128;
+constexpr int kFbFfBlk   = rad::kCtFbFf / 128;
+static_assert(rad::kCtFbEmbd % 128 == 0 && rad::kCtFbFf % 128 == 0,
+              "the fallback's tile is whole 128-blocks");
+/* After gate_up, the silu x up rows (f32, [kCtMaxRows][kCtFbFf]) reuse the activation codes' bytes
+ * (int8, [kCtMaxRows][kCtFbEmbd]). */
+static_assert(4 * rad::kCtFbFf <= rad::kCtFbEmbd, "the f32 gated rows fit in the activation tile");
+
 __device__ __forceinline__ float ct_bf(uint16_t h) { return __uint_as_float((uint32_t)h << 16); }
 __device__ __forceinline__ uint16_t ct_f2bf(float f) {
     uint32_t u = __float_as_uint(f);
@@ -163,13 +173,13 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
     int8_t* s_a = (int8_t*)lds;                                   /* [16][kCtFbEmbd] */
     float*  s_v = (float*)lds;                                    /* [16][kCtFbFf], after phase 1 */
     int8_t* s_q = (int8_t*)(lds + rad::kCtMaxRows * rad::kCtFbEmbd);   /* [16][kCtFbFf] */
-    float*  s_as = (float*)(s_q + rad::kCtMaxRows * rad::kCtFbFf);     /* [16][20] */
-    float*  s_qs = s_as + rad::kCtMaxRows * (rad::kCtFbEmbd / 128);    /* [16][kCtFbFf/128] */
+    float*  s_as = (float*)(s_q + rad::kCtMaxRows * rad::kCtFbFf);     /* [16][kFbEmbdBlk] */
+    float*  s_qs = s_as + rad::kCtMaxRows * kFbEmbdBlk;                /* [16][kFbFfBlk] */
     for (int r = 0; r < nr; ++r) {
         const int t = box->slot[jb.row0 + r] / top_k;
         const uint4* src = (const uint4*)(box->aq + (size_t)t * n_embd);
         for (int i = tid; i < n_embd / 16; i += nt) ((uint4*)(s_a + r * rad::kCtFbEmbd))[i] = src[i];
-        for (int i = tid; i < n_as; i += nt) s_as[r * (rad::kCtFbEmbd / 128) + i] = box->as[t * n_as + i];
+        for (int i = tid; i < n_as; i += nt) s_as[r * kFbEmbdBlk + i] = box->as[t * n_as + i];
     }
     __syncthreads();
     const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
@@ -191,7 +201,7 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
             const float ws = ct_bf(WS[(size_t)o * nb + b]);
 #pragma unroll
             for (int r = 0; r < rad::kCtMaxRows; ++r)
-                if (r < nr) acc[r] += (float)id[r] * (s_as[r * (rad::kCtFbEmbd / 128) + (b >> ash)] * ws);
+                if (r < nr) acc[r] += (float)id[r] * (s_as[r * kFbEmbdBlk + (b >> ash)] * ws);
         }
         const int col = (o / fc) * wmax + (o % fc);
         for (int r = 0; r < nr; ++r)
@@ -217,7 +227,7 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
             const float c = fminf(fmaxf(v[i] * inv, -127.f), 127.f);
             s_q[r * rad::kCtFbFf + b0 + i] = (int8_t)__float2int_rn(c);
         }
-        s_qs[r * (rad::kCtFbFf / 128) + b0 / 128] = sc;
+        s_qs[r * kFbFfBlk + b0 / 128] = sc;
     }
     __syncthreads();
     const int8_t* D = (const int8_t*)(uintptr_t)jb.dn;
@@ -239,7 +249,7 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
             const float ws = ct_bf(DS[(size_t)o * nbk + b]);
 #pragma unroll
             for (int r = 0; r < rad::kCtMaxRows; ++r)
-                if (r < nr) acc[r] += (float)id[r] * (s_qs[r * (rad::kCtFbFf / 128) + b] * ws);
+                if (r < nr) acc[r] += (float)id[r] * (s_qs[r * kFbFfBlk + b] * ws);
         }
         for (int r = 0; r < nr; ++r) edn[(size_t)(jb.row0 + r) * n_embd + o] = ct_f2bf(acc[r]);
     }
@@ -247,7 +257,12 @@ __device__ void ct_fallback_job(const rad::CtBox* box, const rad::CtJob& jb, flo
 }
 
 constexpr int kFbLds = rad::kCtMaxRows * rad::kCtFbEmbd + rad::kCtMaxRows * rad::kCtFbFf +
-                       4 * rad::kCtMaxRows * (rad::kCtFbEmbd / 128 + rad::kCtFbFf / 128);
+                       4 * rad::kCtMaxRows * (kFbEmbdBlk + kFbFfBlk);
+/* All of the merge's LDS (the tile, the verdict word, check mode's per-wave sums) within the 64 KiB
+ * a workgroup may hold on gfx11 and gfx12: 50884 bytes at 2560 x 512 (48772 at 2560 x 384). */
+constexpr int kMergeLds = kFbLds + (int)sizeof(int) +
+                          3 * (kMergeThreads / 32) * (int)sizeof(double);
+static_assert(kMergeLds <= 64 * 1024, "the merge's LDS exceeds 64 KiB a workgroup");
 
 __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, const uint32_t* done,
                                                           const uint16_t* plane, uint16_t* edn,

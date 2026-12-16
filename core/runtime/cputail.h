@@ -56,8 +56,10 @@ constexpr int kCtMaxEmbd  = 4096;
 constexpr int kCtMaxFf    = 1024;    /* widest class slice of an expert on a rank */
 constexpr int kCtMaxPools = 4;
 constexpr int kCtMaxLayers = 128;
-/* The largest layer the merge's on-card fallback serves (its LDS tile); ct_post engages only
- * layers within it, so a timeout always has the fallback. */
+/* The largest layer the merge's on-card fallback serves (its LDS tile, sized in cputail.hip from
+ * these two); ct_post engages only layers within it, so a timeout always has the fallback.
+ * 2560 x 512 holds Flash-Next's widest class at two ranks (384) and a 35B-A3B's whole 512-wide
+ * experts at one. */
 constexpr int kCtFbEmbd = 2560;
 constexpr int kCtFbFf   = 512;
 
