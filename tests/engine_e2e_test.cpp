@@ -26,6 +26,7 @@
 #include "mm/media.h"
 #include "server/oai.h"
 #include "format/radfile.h"
+#include "gguf_writer.h"
 
 #include <sys/stat.h>
 
@@ -4474,6 +4475,84 @@ TEST(a_weight_sidecar_serves_its_entries_in_place_of_the_containers) {
     Ran s5 = radiance(w.llama_rad, with_side(d / "added.rad"));
     REQUIRE_RAN(s5);
     CHECK(has(s5.log, "1 entries the container lacks"));
+}
+
+/* --ngram-table names a GGUF whose one tensor stands in for the container's n-gram table of its
+ * shape. The llama has no n-gram table, so every start here is refused, each by the check that owns
+ * it: a checkpoint model; a file that is not one table of a served type; a shape no entry has, or
+ * two have (its head and its token embedding are both vocab x hidden); a plain bf16 entry of a shape
+ * of its own, which no n-gram gather reads (after declare); the container's own table files beside
+ * it. What the gathers read from such a file is runtime_test's
+ * (an_ngram_table_file_is_what_the_host_gathers_read). */
+TEST(an_ngram_table_file_is_refused_where_it_replaces_no_ngram_table) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("e2e_ngt");
+    REQUIRE(d.ok());
+    rad::RadFile f;
+    REQUIRE_EQ(f.open(w.llama_rad.c_str()), 0);
+    const RadFileEntry* emb = f.find("token_embd.weight");
+    REQUIRE(emb != nullptr && emb->rank == 2);
+    /* A one-tensor GGUF of `type` (bf16 30, f16 1) shaped [rows, cols], of zeros. */
+    auto table = [&](const std::string& path, uint32_t type, int64_t rows, int64_t cols) {
+        ggufw::GTensor t{ "per_layer_token_embd.weight", type, { (uint64_t)cols, (uint64_t)rows },
+                          std::vector<uint8_t>((size_t)(rows * cols * 2), 0) };
+        return ggufw::write_gguf(path, {}, { t });
+    };
+    auto args = [&](std::vector<std::string> more) {
+        std::vector<std::string> v = { "--max-num-batched-tokens", "256", "--max-num-seqs", "1" };
+        v.insert(v.end(), more.begin(), more.end());
+        return v;
+    };
+    auto refused = [&](const std::string& model, std::vector<std::string> more,
+                       const std::string& says) {
+        const Ran r = radiance(model, args(std::move(more)));
+        const bool ok = r.status != 0 && has(r.log, says);
+        if (!ok) fprintf(stderr, "    exited %d, wanted \"%s\":\n%s\n", r.status, says.c_str(),
+                         tail(r.log).c_str());
+        return ok;
+    };
+    const std::string vh = d / "vocab_by_hidden.gguf";
+    REQUIRE(table(vh, 30, emb->shape[0], emb->shape[1]));
+
+    CHECK(refused(w.llama, { "--ngram-table", vh }, "is a checkpoint"));
+    CHECK(refused(w.llama_rad, { "--ngram-table", vh }, "entries of " + w.llama_rad + " have that shape"));
+    REQUIRE(table(d / "odd.gguf", 30, 3, 64));
+    CHECK(refused(w.llama_rad, { "--ngram-table", d / "odd.gguf" }, "no entry of"));
+    REQUIRE(table(d / "f16.gguf", 1, emb->shape[0], emb->shape[1]));
+    CHECK(refused(w.llama_rad, { "--ngram-table", d / "f16.gguf" }, "bf16, q8_0, iq4_nl or q4_0"));
+    REQUIRE(tiny::write_text(d / "text.gguf", "not a table\n"));
+    CHECK(refused(w.llama_rad, { "--ngram-table", d / "text.gguf" }, "not a GGUF file"));
+    CHECK(refused(w.llama_rad, { "--ngram-table", vh, "--ngram-placement", "ram=" + d.path },
+                  "which --ngram-table replaces"));
+
+    /* A plain bf16 entry no other entry shares a shape with (the llama has none; the toy 31B's
+     * drafter has its selector, 16 x 256): the file binds to it, and declare reads it as before,
+     * but no n-gram gather does. */
+    for (const std::string& model : { w.llama_rad, w.g31_df2 }) {
+        rad::RadFile m;
+        REQUIRE_EQ(m.open(model.c_str()), 0);
+        const RadFileEntry* lone = nullptr;
+        for (int64_t i = 0; i < m.entry_count() && !lone; ++i) {
+            const RadFileEntry& e = m.entry(i);
+            const RadEncoding& en = m.encoding(e);
+            if (!rad_enc_is(&en, "plain") || en.n_planes != 1 || en.plane[0].dtype != RAD_BF16 ||
+                e.rank != 2)
+                continue;
+            int same = 0;
+            for (int64_t k = 0; k < m.entry_count(); ++k) {
+                const RadFileEntry& o = m.entry(k);
+                same += o.rank == e.rank && o.shape[0] == e.shape[0] && o.shape[1] == e.shape[1];
+            }
+            if (same == 1) lone = &e;
+        }
+        if (!lone) continue;
+        REQUIRE(table(d / "lone.gguf", 30, lone->shape[0], lone->shape[1]));
+        CHECK(refused(model, { "--ngram-table", d / "lone.gguf" },
+                      "stands in for '" + std::string(m.str(lone->name)) + "'"));
+        return;
+    }
+    CHECK(!"no container here has a bf16 entry of a shape of its own");
 }
 
 /* ================================================================== E2E streaming, cancel, TP4, corrupt load */

@@ -669,6 +669,28 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
 
     TablePlacement ng = cfg_.ngram_placement;
     std::string ng_why;
+    /* --ngram-table: the file's table is gathered on the host in this release, from the file or a
+     * locked copy of it, even where a device kernel could read the container's form: a copy on or
+     * for a card would have to be filled from that file, which nothing here does yet. The block
+     * types have no form to read in place (each block's scale sits among its codes), so they are
+     * held unpacked in locked memory: ram, or auto where that fits. */
+    const bool ext = ngt_ && ngram_bytes > 0;
+    const bool ext_planes = ext && ngt_->planes();
+    if (ext) {
+        if (ng == TablePlacement::Vram) {
+            RAD_ERR("--ngram-placement vram: the n-gram table from --ngram-table %s is gathered on "
+                    "the host, from that file or a locked copy of it; use auto, ram or disk",
+                    ngt_->path().c_str());
+            return RAD_E_INVAL;
+        }
+        if (ng == TablePlacement::Disk && ext_planes) {
+            RAD_ERR("--ngram-placement disk: the n-gram table in --ngram-table %s is %s, whose "
+                    "blocks the gather reads only as their planes, unpacked into locked memory at "
+                    "load; use ram or auto", ngt_->path().c_str(), ngt_->type_name());
+            return RAD_E_INVAL;
+        }
+        ngram_device = false;
+    }
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
     const int64_t still = (int64_t)cfg_.tp * cfg_.host_pool_total_mib() * MiB +
@@ -797,6 +819,12 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
             ng_why = fmt("%sthe memory%s and the cgroups allow %s",
                          ngram_device ? (card_why + "; ").c_str() : "",
                          ngram_device ? "" : ", the memlock limit", copy);
+        } else if (ext_planes) {
+            RAD_ERR("--ngram-placement auto: the n-gram table in --ngram-table %s (%s, %s) is "
+                    "unpacked into locked memory at load, and %s does not fit: %s",
+                    ngt_->path().c_str(), ngt_->type_name(), humanb(ngram_bytes).c_str(), copy,
+                    ram_why.c_str());
+            return RAD_E_NOMEM;
         } else if (ngram_host) {
             ng = TablePlacement::Disk;
             ng_why = fmt("%s%s does not fit: %s", ngram_device ? (card_why + "; ").c_str() : "",
@@ -858,16 +886,125 @@ bool is_container(const std::string& path) {
 }  /* namespace */
 
 WeightSourceFn Engine::sources() const {
+    WeightSourceFn base;
     /* --weight-sidecar: a sidecar's entry answers before the container's of the same name. */
     if (file_ && side_) {
         const WeightSourceFn side = rad_container_sources(*side_), main = rad_container_sources(*file_);
-        return [side, main](const std::string& name, const Program& prog, WeightSource* out) {
+        base = [side, main](const std::string& name, const Program& prog, WeightSource* out) {
             const int st = side(name, prog, out);
             return st == RAD_E_NOTFOUND ? main(name, prog, out) : st;
         };
+    } else if (file_) {
+        base = rad_container_sources(*file_);
+    } else if (ckpt_src_) {
+        base = ckpt_src_->fn();
     }
-    if (file_) return rad_container_sources(*file_);
-    return ckpt_src_ ? ckpt_src_->fn() : WeightSourceFn{};
+    if (!ngt_) return base;
+    /* --ngram-table: the file's table answers for the entry it stands in for, in the file's
+     * encoding; open_ngram_table refused a sidecar replacing the same entry. */
+    const NgramTable* t = ngt_.get();
+    return [t, base](const std::string& name, const Program& prog, WeightSource* out) {
+        if (name != t->entry()) return base ? base(name, prog, out) : (int)RAD_E_NOTFOUND;
+        out->enc = t->encoding();
+        out->rank = t->rank();
+        for (int i = 0; i < RAD_MAX_RANK; ++i) out->shape[i] = t->shape()[i];
+        return (int)RAD_OK;
+    };
+}
+
+/* --ngram-table FILE: a GGUF holding a model's n-gram embedding table as its only tensor (the
+ * engram files published beside Qwen4-35B-A3B's GGUF release), served in the file's own encoding
+ * instead of the container's table of the same shape: no conversion and no second quantisation,
+ * so a table can be served in a form its container was not converted with. Which entry it replaces
+ * is found by shape (format/ngram_table.h). Refused at open: a checkpoint model (the table stands in
+ * for a container's entry, and only a container has the mapped tier the table is placed on), a
+ * file that is not a GGUF, holds more than one tensor or a type no host gather serves, no entry or
+ * several of its shape, an entry a weight sidecar also replaces. After declare, unless the entry is
+ * what an n-gram gather reads (check_ngram_table). The table is gathered on the host in this
+ * release: from the file's mapping, or from locked memory (a copy, or the block types unpacked into
+ * their planes), never a card's copy (resolve_table_placement). */
+int Engine::open_ngram_table() {
+    ngt_.reset();
+    if (cfg_.ngram_table.empty()) return RAD_OK;
+    const char* path = cfg_.ngram_table.c_str();
+    if (!file_) {
+        RAD_ERR("--ngram-table %s: the table stands in for an entry of a .rad container, and %s is "
+                "a checkpoint; convert it to a container", path, cfg_.model.c_str());
+        return RAD_E_INVAL;
+    }
+    auto t = std::make_unique<NgramTable>();
+    std::string why;
+    if (const int rc = t->open(path, *file_, &why); rc != RAD_OK) {
+        RAD_ERR("--ngram-table %s: %s", path, why.c_str());
+        return rc;
+    }
+    if (side_ && side_->find(t->entry())) {
+        RAD_ERR("--ngram-table %s and --weight-sidecar %s both replace '%s'; give one", path,
+                side_->path(), t->entry().c_str());
+        return RAD_E_INVAL;
+    }
+    const RadFileEntry* e = file_->find(t->entry());
+    char have[160] = "";
+    if (e) rad_enc_format(&file_->encoding(*e), have, sizeof have);
+    const std::string what =
+        fmt("'%s' (%s, %s) in place of the container's '%s' (%s, %s)", t->tensor().c_str(),
+            t->type_name(), humanb(t->bytes()).c_str(), t->entry().c_str(), have,
+            humanb(e ? (int64_t)e->bytes : 0).c_str());
+    RAD_INFO("n-gram table: %s, from %s (--ngram-table)%s", what.c_str(), path,
+             t->planes() ? "; its blocks are unpacked into their planes in locked memory at load"
+                         : "");
+    decide("--ngram-table", path, what);
+    ngt_ = std::move(t);
+    return RAD_OK;
+}
+
+int Engine::check_ngram_table() const {
+    if (!ngt_) return RAD_OK;
+    for (const auto& r : ranks_) {
+        std::string why;
+        if (ngram_table_source_check(r->program, ngt_->entry(), &why) != RAD_OK) {
+            RAD_ERR("--ngram-table %s stands in for '%s': %s", ngt_->path().c_str(),
+                    ngt_->entry().c_str(), why.c_str());
+            return RAD_E_INVAL;
+        }
+    }
+    return RAD_OK;
+}
+
+/* Once for every rank, before the walk publishes it. BF16 under --ngram-placement disk is read in
+ * place, as the container's table would be; a BF16 copy auto chose that cannot be made leaves the
+ * table in the file, as auto does for the container's. The block types have only locked memory. */
+int Engine::hold_ngram_table() {
+    const auto t0 = std::chrono::steady_clock::now();
+    const char* path = ngt_->path().c_str();
+    const bool ram = cfg_.ngram_resolved == TablePlacement::Ram;
+    std::string why;
+    int rc = ngt_->hold(ram || ngt_->planes(), &why);
+    if (rc != RAD_OK && ram && !ngt_->planes() && cfg_.ngram_placement == TablePlacement::Auto) {
+        RAD_WARN("--ngram-placement auto: the n-gram table could not be copied into locked memory "
+                 "(%s); it is read from %s", why.c_str(), path);
+        cfg_.ngram_resolved = TablePlacement::Disk;
+        decide("--ngram-placement", "disk",
+               fmt("auto chose a locked copy in RAM, which could not be made (%s); the rows are "
+                   "read from %s", why.c_str(), path));
+        rc = ngt_->hold(false, &why);
+    }
+    if (rc != RAD_OK) {
+        RAD_ERR("--ngram-table %s: the table could not be held in %s: %s", path,
+                ngt_->planes() || ram ? "locked memory" : "place", why.c_str());
+        return rc;
+    }
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (ngt_->planes())
+        RAD_INFO("placement: n-gram table unpacked from %s into its planes in locked memory, %s "
+                 "in %.1f s", path, humanb(ngt_->bytes()).c_str(), s);
+    else if (ngt_->locked())
+        RAD_INFO("placement: n-gram table copied from %s into locked memory, %s in %.1f s", path,
+                 humanb(ngt_->bytes()).c_str(), s);
+    else
+        RAD_INFO("placement: n-gram table read in place from %s by the host gather (%s)", path,
+                 humanb(ngt_->bytes()).c_str());
+    return RAD_OK;
 }
 
 /* --weight-sidecar FILE, a container rad-sidecar wrote from the model's container: each of its
@@ -972,7 +1109,8 @@ int Engine::open_weight_sidecar() {
 int Engine::read_metadata() {
     if (!is_container(cfg_.model)) {
         RAD_TRY(read_checkpoint_metadata());
-        return open_weight_sidecar();   /* --weight-sidecar: refused for a checkpoint; nothing when empty */
+        RAD_TRY(open_weight_sidecar());   /* --weight-sidecar: refused for a checkpoint; nothing when empty */
+        return open_ngram_table();        /* --ngram-table: the same */
     }
     file_ = std::make_unique<RadFile>();
     RAD_TRY(file_->open(cfg_.model.c_str()));
@@ -1040,7 +1178,8 @@ int Engine::read_metadata() {
              meta_.name && *meta_.name ? meta_.name : "(unnamed)",
              meta_.arch_id, meta_.quant && *meta_.quant ? meta_.quant : "bf16",
              (long long)meta_.n_layers, (long long)meta_.n_ctx_train);
-    return open_weight_sidecar();   /* --weight-sidecar; empty = RAD_OK, nothing opened */
+    RAD_TRY(open_weight_sidecar());   /* --weight-sidecar; empty = RAD_OK, nothing opened */
+    return open_ngram_table();        /* --ngram-table, after the sidecar it must not overlap */
 }
 
 /* A checkpoint served directly (spec §4.3): config.json or the GGUF header is the metadata, read
@@ -3419,6 +3558,7 @@ int Engine::start() {
     }
 
     RAD_TRY(declare());
+    RAD_TRY(check_ngram_table());
 
     /* --debug-graph stops here: everything it prints is known after declare, and it must work on
      * a machine where the model does not fit. */

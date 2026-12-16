@@ -3845,6 +3845,15 @@ std::string Engine::prefix_file_identity() const {
     } else {
         id += "; sidecar none";
     }
+    /* --ngram-table: another table makes other KV. Named only when given, so a server without one
+     * keeps the identity it had. */
+    if (ngt_) {
+        struct stat nst{};
+        char nreal[PATH_MAX];
+        if (!::realpath(ngt_->path().c_str(), nreal) || ::stat(nreal, &nst) != 0) return std::string();
+        id += fmt("; ngram-table %s %lld bytes, changed %lld.%09lld", nreal, (long long)nst.st_size,
+                  (long long)nst.st_mtim.tv_sec, (long long)nst.st_mtim.tv_nsec);
+    }
     id += fmt("; %s %s; tp %d; kv %s, state %s, ckpt %s, rope %s; interval %lld; resume %s grid %lld",
               meta_.name ? meta_.name : "", meta_.quant ? meta_.quant : "", cfg_.tp,
               cfg_.kv_cache_dtype.c_str(), cfg_.state_cache_dtype.c_str(),

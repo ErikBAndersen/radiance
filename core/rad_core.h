@@ -1718,6 +1718,10 @@ struct Config {
     /* --weight-sidecar FILE: a container whose entries replace the model container's of the same
      * name and logical shape in another encoding (Engine::open_weight_sidecar); empty is none. */
     std::string weight_sidecar;
+    /* --ngram-table FILE: a GGUF whose one tensor is the model's n-gram embedding table, served
+     * from that file in its own encoding in place of the container's entry of its shape
+     * (Engine::open_ngram_table, format/ngram_table.h); empty is the container's. */
+    std::string ngram_table;
     /* --expert-pin-top F: pin the hottest F of the routed experts (0 < F <= 1) by the profile's
      * share, keeping them resident: heat never demotes them. 0 is off. */
     float   expert_pin_top = 0.0f;

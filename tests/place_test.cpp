@@ -4178,6 +4178,73 @@ TEST(an_ngram_table_with_no_host_kernel_cannot_stay_on_disk) {
     CHECK(!fp.ngram_host);
 }
 
+/* --ngram-table: a table served from its own file is gathered on the host even where a device
+ * kernel reads it too (stage 1 makes no copy for a card), so ram is a locked copy at the host site,
+ * not a pinned one for the card, and disk reads that file; both say so. Without the file, ram is the
+ * card's pinned copy as before. */
+TEST(an_ngram_table_from_its_own_file_is_gathered_on_the_host) {
+    Fixture f;
+    build_dense_lookup(f, /*layers=*/1, /*per_layer=*/4 * MiB);
+    const rad_weight t = f.weight("ngram.weight", 8 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed_lookup_q", {t}, /*host_kernel=*/true);
+    Config cfg = base_config();
+    cfg.placement = "all_vram";
+    cfg.ngram_table = "/m/engram-BF16.gguf";
+    PlannerInput in{&f.prog, &cfg, 0, 1, nullptr, 0};
+
+    cfg.ngram_resolved = TablePlacement::Ram;
+    Plan in_ram;
+    CHECK_OK(Planner(in).plan(&in_ram));
+    CHECK(in_ram.weight[t].tier == Tier::Mapped);
+    CHECK(in_ram.weight[t].site == Site::Host);
+    CHECK(!in_ram.ngram_copy_card);
+    CHECK_EQ(in_ram.ngram_copy_bytes, 8 * MiB);
+    CHECK(std::string(in_ram.weight[t].reason).find("--ngram-table: held in locked RAM") !=
+          std::string::npos);
+
+    cfg.ngram_resolved = TablePlacement::Disk;
+    Plan on_disk;
+    CHECK_OK(Planner(in).plan(&on_disk));
+    CHECK(on_disk.weight[t].tier == Tier::Mapped);
+    CHECK(on_disk.weight[t].site == Site::Host);
+    CHECK_EQ(on_disk.ngram_copy_bytes, 0ll);
+    CHECK(std::string(on_disk.weight[t].reason).find("--ngram-table: the host gather reads it "
+                                                     "from that file") != std::string::npos);
+
+    cfg.ngram_table.clear();
+    cfg.ngram_resolved = TablePlacement::Ram;
+    Plan card;
+    CHECK_OK(Planner(in).plan(&card));
+    CHECK(card.weight[t].site == Site::DeviceZeroCopy);
+    CHECK(card.ngram_copy_card);
+}
+
+/* The entry a table file stands in for must be declared, and only as n-gram tables: model-level
+ * weights read only by embed_lookup_q or embed_lookup_planes (a planes table is several views over
+ * the one entry). A token embedding or a head of that shape, or a table in a layer's group, is
+ * refused by name. */
+TEST(an_ngram_table_file_replaces_only_an_ngram_table) {
+    Fixture f;
+    build_dense_lookup(f, /*layers=*/1, /*per_layer=*/4 * MiB);
+    const rad_weight codes = f.weight("blk.1.ple_ngram.weight", 8 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    const rad_weight scale = f.weight("blk.1.ple_ngram.scale", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.host_op("embed_lookup_planes", { codes, scale });
+    f.prog.weights[codes].source = f.prog.weights[scale].source = "blk.1.ple_ngram.weight";
+    for (size_t i = 1; i < f.prog.weights.size(); ++i)
+        if (f.prog.weights[i].source.empty()) f.prog.weights[i].source = f.prog.weights[i].name;
+    std::string why;
+    CHECK_OK(ngram_table_source_check(f.prog, "blk.1.ple_ngram.weight", &why));
+    CHECK_EQ(ngram_table_source_check(f.prog, "no.such.weight", &why), RAD_E_NOTFOUND);
+    CHECK(has(why, "declares no weight over it"));
+    for (const char* other : { "token_embd.weight", "output.weight", "blk.0.ffn_down.weight" }) {
+        CHECK_EQ(ngram_table_source_check(f.prog, other, &why), RAD_E_INVAL);
+        CHECK(has(why, "'" + std::string(other) + "'"));
+    }
+    f.prog.weights[scale].decl.group.layer = 1;
+    CHECK_EQ(ngram_table_source_check(f.prog, "blk.1.ple_ngram.weight", &why), RAD_E_INVAL);
+    CHECK(has(why, "'blk.1.ple_ngram.scale'"));
+}
+
 TEST(an_empty_program_has_an_empty_footprint) {
     Fixture f;
     WeightFootprint fp;

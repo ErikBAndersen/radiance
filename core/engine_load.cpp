@@ -1731,6 +1731,9 @@ int Engine::load_weights() {
     std::vector<StagedWeight> staged;
     int64_t n_out = 0;      /* destination overruns reported, capped */
 
+    /* --ngram-table: the file's table, once for every rank, before the walk publishes it. */
+    if (ngt_) RAD_TRY(hold_ngram_table());
+
     /* ============================================================== the walk */
     for (auto& r : ranks_) {
         LogRank lr(r->index);
@@ -1785,11 +1788,15 @@ int Engine::load_weights() {
             /* The planes' source: a container entry or the checkpoint tensors declare resolved,
              * giving the encoding and logical shape the share is cut in. With --weight-sidecar, a weight
              * sidecar's entry stands in for the container's of the same name (open_weight_sidecar);
-             * its planes are staged like a checkpoint's, read by the workers, not the sweep. */
-            const RadFileEntry* se = side_ ? side_->find(w.source) : nullptr;
-            const RadFileEntry* e = se ? nullptr : file_ ? file_->find(w.source) : nullptr;
+             * its planes are staged like a checkpoint's, read by the workers, not the sweep. With
+             * --ngram-table, the file's table stands in for the entry of its shape
+             * (open_ngram_table), published below from that file or locked memory, never read by
+             * the sweep. */
+            const bool xt = ngt_ && w.source == ngt_->entry();
+            const RadFileEntry* se = !xt && side_ ? side_->find(w.source) : nullptr;
+            const RadFileEntry* e = xt || se ? nullptr : file_ ? file_->find(w.source) : nullptr;
             const CkptWeight* cw = ckpt_src_ ? ckpt_src_->find(w.source) : nullptr;
-            if (!e && !cw && !se) {
+            if (!e && !cw && !se && !xt) {
                 if (w.decl.optional) continue;
                 const std::string why = ckpt_src_ ? ckpt_src_->missing(w.source) : std::string();
                 if (!why.empty())
@@ -1801,9 +1808,10 @@ int Engine::load_weights() {
                 ++n_missing;
                 continue;
             }
-            const RadEncoding& src_enc = se ? side_->encoding(*se) : e ? file_->encoding(*e) : cw->enc;
-            const uint32_t src_rank = se ? se->rank : e ? e->rank : cw->rank;
-            const int64_t* src_shape = se ? se->shape : e ? e->shape : cw->shape;
+            const RadEncoding& src_enc = xt ? ngt_->encoding()
+                                       : se ? side_->encoding(*se) : e ? file_->encoding(*e) : cw->enc;
+            const uint32_t src_rank = xt ? ngt_->rank() : se ? se->rank : e ? e->rank : cw->rank;
+            const int64_t* src_shape = xt ? ngt_->shape() : se ? se->shape : e ? e->shape : cw->shape;
 
             /* The source must hold the encoding declare saw (rad_weight_encoding) and every layout
              * hook answered for; otherwise refuse rather than relayout the wrong bytes. */
@@ -1813,7 +1821,7 @@ int Engine::load_weights() {
                 rad_enc_format(&src_enc, have, sizeof have);
                 RAD_ERR("rank %d: '%s' was declared against '%s' as %s, and %s holds it as %s",
                         r->index, w.name.c_str(), w.source.c_str(), want,
-                        se ? side_->path() : cfg_.model.c_str(), have);
+                        xt ? ngt_->path().c_str() : se ? side_->path() : cfg_.model.c_str(), have);
                 return RAD_E_FORMAT;
             }
 
@@ -1841,7 +1849,14 @@ int Engine::load_weights() {
                         tier_name(w.tier));
                 return RAD_E_STATE;
             }
-            if ((w.tier == Tier::Mapped && (!direct || !e)) ||
+            if (xt && (w.tier != Tier::Mapped || w.site != Site::Host)) {
+                RAD_ERR("rank %d: '%s' comes from --ngram-table %s and was placed on the %s tier "
+                        "at the %s site; that table is gathered on the host, from the file or a "
+                        "locked copy of it", r->index, w.name.c_str(), ngt_->path().c_str(),
+                        tier_name(w.tier), w.site == Site::Host ? "host" : "card's");
+                return RAD_E_STATE;
+            }
+            if ((w.tier == Tier::Mapped && (!direct || (!e && !xt))) ||
                 (w.tier == Tier::SSD && ((!direct && !relaid) || !e))) {
                 RAD_ERR("rank %d: '%s' was placed on the %s tier, which reads the container where "
                         "it lies, and its stored form is not the container's (%s)", r->index,
@@ -1870,6 +1885,32 @@ int Engine::load_weights() {
              * engine's life (core/format/radfile.cpp), and the sweep never reads these bytes.
              * Publish through the residency table too, not only WeightInfo::ptr, because
              * Ctx::resolve_weight reads the table whenever a mover exists. */
+            if (w.tier == Tier::Mapped && xt) {
+                /* --ngram-table: the plane hold_ngram_table made addressable, in the file's
+                 * mapping or in locked memory, one for every rank (the table is replicated). */
+                const uint8_t* p = ngt_->plane_data(w.sel[0]);
+                const int64_t n = ngt_->plane_bytes(w.sel[0]);
+                if (!p || w.n_sel != 1 || n != w.stored_bytes) {
+                    RAD_ERR("'%s': the '%s' plane of --ngram-table %s has %lld bytes, the "
+                            "declaration wants %lld", w.name.c_str(),
+                            ngt_->encoding().plane[w.sel[0]].role, ngt_->path().c_str(),
+                            (long long)n, (long long)w.stored_bytes);
+                    return RAD_E_FORMAT;
+                }
+                w.ptr = const_cast<uint8_t*>(p);
+                w.host_ptr = w.ptr;
+                /* As the container's mapped table: no readahead for a gather of a few rows. A
+                 * locked copy is all resident. The tensor starts at the GGUF's 32-byte alignment,
+                 * and the advice takes a page-aligned start. */
+                if (!ngt_->locked()) {
+                    const uintptr_t pg = (uintptr_t)::sysconf(_SC_PAGESIZE);
+                    const uintptr_t lo = (uintptr_t)p & ~(pg - 1);
+                    posix_madvise((void*)lo, (size_t)((uintptr_t)p + (uintptr_t)n - lo),
+                                  POSIX_MADV_RANDOM);
+                }
+                r->mover.publish_mapped((rad_weight)i, w.ptr);
+                continue;   /* reported once, by hold_ngram_table, and not as the container's */
+            }
             if (w.tier == Tier::Mapped) {
                 const RadFilePlane& p0 = file_->plane(*e, w.sel[0]);
                 const int64_t n = (int64_t)p0.bytes;
