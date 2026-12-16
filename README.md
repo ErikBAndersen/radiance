@@ -43,31 +43,26 @@ Llama, Nemotron-H, GLM-5.x and DeepSeek V4.1 plugins read GGUF too, but are not 
 
 ## Radiance vs llama.cpp on the same file
 
-One Radeon AI PRO R9700 (32 GB), llama.cpp HIP b9fcf77a4 with flash attention, greedy decoding. These are comparisons
-with llama.cpp's HIP backend. Its Vulkan backend is often faster on RDNA4 for MoE decode; a comparison against
-Vulkan on the same files is next.
+Measured 2026-12-16 on one R9700 (32 GB): Radiance on this branch (`gguf-onramp`, upstream 2.9.0) against llama.cpp
+on the same GGUF files, greedy decoding, one sequence — llama.cpp's HIP backend, and its Vulkan backend run on the
+host with Mesa RADV. Versions and method: [docs/GGUF.md](docs/GGUF.md).
 
-**Bonsai-1.7B, one GGUF per block type** (top-1: greedy next token equal to llama.cpp's at 40 positions):
+**Qwen4-35B-A3B UD-Q4_K_XL** (tok/s; decode is 256 tokens from a short prompt, prefill is an about-16K-token
+prompt; no drafter except where a column names one):
 
-| Type | top-1 | decode tok/s Radiance | llama.cpp |
+| Engine | decode | decode, MTP 2 | prefill 16K |
 |---|---|---|---|
-| IQ1_S | 39/40 | 241.0 | 215.7 |
-| IQ2_XXS | 40/40 | 286.1 | 200.1 |
-| IQ3_XXS | 40/40 | 219.7 | 211.9 |
-| IQ4_NL | 39/40 | 251.0 | 235.2 |
-| IQ4_XS | 40/40 | 250.3 | 229.8 |
-| Q1_0 | 40/40 | 260.6 | 239.1 |
-| Q4_0 | 40/40 | 253.8 | 241.9 |
-| Q4_K | 40/40 | 227.3 | 230.0 |
-| Q4_K_M | 40/40 | 217.6 | 222.1 |
-| Q5_0 | 39/40 | 228.3 | 223.3 |
-| Q5_1 | 39/40 | 229.7 | 217.8 |
-| Q5_K | 40/40 | 198.8 | 219.9 |
-| Q6_K | 40/40 | 201.9 | 211.7 |
-| Q8_0 | 40/40 | 189.8 | 184.2 |
+| Radiance | 100.5 | 124.8 | 6478.5 |
+| llama.cpp HIP | 61.6 | 84.4 | 3024.4 |
+| llama.cpp Vulkan | 73.3 | 70.5 | 2333.2 |
 
-Radiance decodes faster than llama.cpp HIP on 10 of the 14; Q5_K, Q6_K, Q4_K_M and Q4_K are still slower and are being worked on. A
-1.7B model's decode is partly launch overhead, so these figures say more about correctness than about speed.
+On Bonsai-1.7B (27 block types, one GGUF each, converted with no recipe), Radiance decodes faster than llama.cpp
+HIP on 19 of the 27 types, and faster than Vulkan on 5 of the 6 types also run on Vulkan. The 8 where llama.cpp
+HIP decodes faster are Q2_K, Q3_K_M-mix, Q4_K, Q4_K_M-mix, Q5_K, Q6_K, IQ1_M and IQ1_M-mix — the K-quant types
+and the two IQ1_M variants; at 16K-context decode Vulkan is faster than Radiance on all 6 shared types.
+Radiance reads the 16K prompt faster than either backend on every type measured. A 1.7B model's decode is partly
+launch overhead, so the Bonsai figures say more about correctness than about speed. Full tables, per-type top-1
+and KL agreement, and how it was measured: [docs/GGUF.md](docs/GGUF.md).
 
 **Qwen3.8-Flash-Next UD-Q4_K_XL** (larger than the card, experts partly in host memory): Radiance decodes at about
 35 tok/s (44 with its MTP head) against llama.cpp's best setting at 19.7 (28.8), about 1.6x; llama.cpp reads the
