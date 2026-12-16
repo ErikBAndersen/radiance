@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <thread>
@@ -23,6 +24,7 @@ struct CtLayer {
 struct CtState {
     int      rank = 0;
     int      nthr = 0;
+    std::vector<int> cpus;             /* default placement: worker id -> CPU (-1: unpinned); empty: none */
     int      cap = kCtMaxJobs;
     int      check = 0;
     CtPools  pools{};
@@ -116,8 +118,9 @@ void ct_worker(CtState& x, int id);
 /* Stops and joins all workers in `x`, waking sleeping threads without waiting for idle timeouts. */
 void ct_stop_workers(CtState& x);
 
-/* CPU core to pin worker `id` of `rank` (`nthr` workers per rank) to, or -1 to leave unpinned.
- * `base >= 0` reflects RADIANCE_CPU_TAIL_CPU0; `ncpus > 0` is the host's online CPU count. */
+/* CPU core to pin worker `id` of `rank` (`nthr` workers per rank) to under RADIANCE_CPU_TAIL_CPU0
+ * (`base`: rank r takes base + r * nthr on), or -1 to leave unpinned: also when `base < 0`, because
+ * the default placement is ct_place_cpus. `ncpus > 0` is the host's online CPU count. */
 int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus);
 
 /* The kernels the workers run: 2 AVX-512 F/BW/VNNI, 1 AVX2 + FMA + AVX-VNNI (256-bit), 3 AVX2 + FMA
@@ -131,8 +134,26 @@ int ct_isa();
 void ct_dot_test(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* a,
                  const float* const* asc, int nr, float* out);
 
+/* "NUMA node of a card" from its PCI address ("0000:05:00.0"), -1 when sysfs has none. */
+int ct_pci_numa_node(const std::string& bus);
+
 /* "0-3,8,10-11" -> {0,1,2,3,8,10,11}; stops at the first malformed entry. */
 std::vector<int> ct_parse_cpulist(const std::string& s);
+
+/* What the default placement needs to know about the host. */
+struct CtTopo {
+    std::vector<int> allowed;        /* CPUs the process may run on (sched_getaffinity) */
+    int              node = -1;      /* NUMA node of the rank's card, -1 when unknown */
+    std::vector<int> node_cpus;      /* CPUs of that node */
+    std::map<int,int> core;          /* cpu -> lowest CPU of its core (SMT siblings share it) */
+};
+
+/* The CPUs for the `nthr` workers of the rank that is number `slot` among the ranks sharing the
+ * card's node (0 for the first). Only allowed CPUs, on the card's node when it has any, one thread
+ * a core before any SMT sibling, the node's first core left to the engine's own threads when more
+ * than `nthr` cores exist, and a disjoint slice per slot. Fewer than `nthr` entries are -1 (left
+ * unpinned). `how` gets the reason: "node N", "node N has no allowed CPU (remote)" or "node unknown". */
+std::vector<int> ct_place_cpus(const CtTopo& t, int slot, int nthr, std::string* how);
 
 /* Worker `id` of `rank` on `cpus` (a hybrid host's core list), or -1 past its end. */
 int ct_worker_cpu_list(const std::vector<int>& cpus, int rank, int nthr, int id);
