@@ -113,6 +113,8 @@ public:
                               int64_t row_off);
     int         weight_encoding(const char* source, RadEncoding* out, int64_t* shape,
                                 uint32_t* rank);
+    /* rad_decl_dtype_wanted: records a refusal for rad-convert (Program::dtype_refusals). */
+    int dtype_wanted(const char* source, uint32_t dtype);
     rad_buf     decl_buffer  (const char* name, const RadBufDecl* d);
     rad_kvgroup decl_kv_group(const char* name, const RadKVGroupDecl* d);
     int64_t     kv_block_size(rad_kvgroup g);
@@ -289,5 +291,10 @@ std::string dump_graph_str(const Program& p, const std::vector<std::string>* err
 /* `reg` is the registry the program was selected through (an engine's share), null for the process
  * registry; the dump replays selections against its device facts. */
 std::string dump_graph_json(const Program& p, Registry* reg = nullptr);
+
+/* While `into` is set, every free-form metadata key a rad_meta_get* lookup finds is added to it:
+ * rad-convert names the GGUF keys neither the reader nor the plugin read. One caller at a time;
+ * null stops. */
+void meta_record_reads(std::set<std::string>* into);
 
 }  /* namespace rad */
