@@ -51,6 +51,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <regex>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -329,6 +330,10 @@ void usage() {
         "                       thread (and with --gpus a card each), a smaller one on one\n"
         "                       thread. Default 33554432 (32 MiB)\n"
         "      --plan-only      declare, plan every weight's encoding, print the plan, and stop\n"
+        "      --no-auto-cast   refuse a GGUF whose block type no kernel reads for some op,\n"
+        "                       instead of adding a `cast dtype=bf16` rule for those weights\n"
+        "                       (the default; each added rule is logged and recorded in the\n"
+        "                       container's recipe)\n"
         "                       before writing anything\n"
         "      --sources FILE   one JSON line a planned weight: its logical shape, the encoding\n"
         "                       planned, how it is stored, and the checkpoint tensors (and rows\n"
@@ -388,6 +393,7 @@ int main(int argc, char** argv) {
     int      report_n = 20;
     bool     no_error = false;
     bool     verbose = false, plan_only = false, list_quant = false;
+    bool     no_auto_cast = false;   /* --no-auto-cast: see auto_cast_rules */
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
     std::string reuse_path, changed_path, vision_base, sources_path, dump_spec, dump_out;
@@ -456,6 +462,7 @@ int main(int argc, char** argv) {
             vision_base = path;
         }
         else if (a == "--plan-only") plan_only = true;
+        else if (a == "--no-auto-cast") no_auto_cast = true;
         else if (a == "--resume")    resume_mode = 1;
         else if (a == "--no-resume") resume_mode = -1;
         else if (a == "--checkpoint-at") checkpoint_at = num("--checkpoint-at", 1, INT64_MAX);
@@ -930,23 +937,32 @@ int main(int argc, char** argv) {
 
     std::map<const RecipeRule*, const CompiledRule*> by_rule;
     std::map<const RecipeRule*, ImportForm> import_forms;
-    for (const RecipeRule& r : recipe.rules()) {
-        std::string why;
-        /* rad-convert's own rule: the numbers a checkpoint ships in another spelling
-         * (ckpt_import_form) instead of a quantiser's. */
-        if (r.quantizer == kImportRule) {
-            ImportForm f;
-            if (ckpt_import_form_parse(r.options, &f, &why) < 0) {
-                RAD_ERR("%s: %s", r.origin.c_str(), why.c_str());
-                return 2;
+    /* Keyed by the recipe's rules, so built again whenever rules are added (auto_cast_rules):
+     * adding may move them. */
+    auto compile_rules = [&]() -> int {
+        by_rule.clear();
+        import_forms.clear();
+        compiled.clear();
+        for (const RecipeRule& r : recipe.rules()) {
+            std::string why;
+            /* rad-convert's own rule: the numbers a checkpoint ships in another spelling
+             * (ckpt_import_form) instead of a quantiser's. */
+            if (r.quantizer == kImportRule) {
+                ImportForm f;
+                if (ckpt_import_form_parse(r.options, &f, &why) < 0) {
+                    RAD_ERR("%s: %s", r.origin.c_str(), why.c_str());
+                    return 2;
+                }
+                import_forms[&r] = f;
+                continue;
             }
-            import_forms[&r] = f;
-            continue;
+            compiled.emplace_back();
+            if (compiled.back().build(r, reg, &why) < 0) { RAD_ERR("%s", why.c_str()); return 2; }
+            by_rule[&r] = &compiled.back();
         }
-        compiled.emplace_back();
-        if (compiled.back().build(r, reg, &why) < 0) { RAD_ERR("%s", why.c_str()); return 2; }
-        by_rule[&r] = &compiled.back();
-    }
+        return 0;
+    };
+    if (const int rc = compile_rules(); rc) return rc;
     if (!recipe.empty()) RAD_INFO("recipe   %zu rule(s)", recipe.rules().size());
 
     ImatrixFile im;
@@ -1077,6 +1093,64 @@ int main(int argc, char** argv) {
         }
         return n;
     };
+    /* A GGUF's blocks that no kernel reads for some op: small tensors the graph reads in bf16 by
+     * design (Qwen4-Exp's ssm_ab, the hyper-connection mixers, an MTP fc, ...), the same facts a
+     * GGUF recipe would otherwise spell out per model. Each weight a dead op takes that is imported
+     * as GGUF blocks and that no rule of the caller's names gets a `cast` to the dtype the op
+     * declares it at (f32 or f16 if so, else bf16): one rule per name with its layer number as `*`
+     * when every weight of that spelling is such a weight, else one per name. Returns the rules'
+     * text (empty: nothing to add) and logs each rule. A GGUF's blocks are otherwise written as
+     * stored; --no-auto-cast refuses instead. */
+    auto auto_cast_rules = [&](const Program& p) -> std::string {
+        if (!ck.is_gguf()) return {};
+        static const std::regex layer_num(R"((^|\.)[0-9]+\.)");
+        auto spelling = [](const std::string& n) {
+            return std::regex_replace(n, layer_num, "$1*.");
+        };
+        struct Why { std::string dtype, what; };      /* the cast's dtype, "<encoding> for <op>" */
+        std::map<std::string, Why> why_of;
+        for (size_t i = 1; i < p.ops.size(); ++i) {
+            bool any = false;
+            for (const Band& bd : p.ops[i].bands)
+                for (int d = 0; d < RAD_N_DOMAINS && !any; ++d) if (bd.dom[d]) any = true;
+            if (any) continue;
+            for (const rad_weight h : p.ops[i].weights) {
+                if (h == 0 || h >= p.weights.size()) continue;
+                const auto it = logical.find(p.weights[h].source);
+                if (it == logical.end()) continue;
+                const Logical& L = it->second;
+                if (L.status != RAD_OK || !L.src.ggml_blocks || L.rule || L.import_rule) continue;
+                const uint32_t dt = p.weights[h].decl.dtype;
+                why_of.emplace(it->first,
+                               Why{ dt == RAD_F32 ? "f32" : dt == RAD_F16 ? "f16" : "bf16",
+                                    enc_name(L.enc) + " for " + p.ops[i].op });
+            }
+        }
+        if (why_of.empty()) return {};
+        std::map<std::string, size_t> all;            /* spelling -> weights declared under it */
+        std::set<std::string> seen;
+        for (size_t h = 1; h < p.weights.size(); ++h)
+            if (seen.insert(p.weights[h].source).second) ++all[spelling(p.weights[h].source)];
+        /* One spelling, one dtype: a spelling whose weights the ops declare at two dtypes is
+         * written name by name. */
+        std::map<std::string, std::vector<std::string>> by_spelling;
+        for (const auto& [n, w] : why_of) by_spelling[spelling(n)].push_back(n);
+        std::string text;
+        for (const auto& [sp, names] : by_spelling) {
+            bool whole = all[sp] == names.size();
+            for (const std::string& n : names)
+                whole = whole && why_of[n].dtype == why_of[names[0]].dtype;
+            for (size_t i = 0; i < (whole ? 1 : names.size()); ++i) {
+                const std::string pat = whole ? sp : names[i];
+                const Why& w = why_of[names[i]];
+                text += pat + " cast dtype=" + w.dtype + "\n";
+                RAD_INFO("auto-cast %s -> %s (%zu weight(s)): no kernel reads %s", pat.c_str(),
+                         w.dtype.c_str(), whole ? names.size() : (size_t)1, w.what.c_str());
+            }
+        }
+        return text;
+    };
+
     /* The KV cache width is a serve-time choice the container does not record; only the kernels
      * differ (an int8-cache attention may have no bf16 form). Without --kv-cache-dtype, check
      * against the first width at which every op resolves, else report the one with fewest holes. */
@@ -1086,27 +1160,43 @@ int main(int argc, char** argv) {
     auto width_name = [](int dt) { return dt == RAD_I8 ? "i8" : "bf16"; };
     Program prog;
     size_t dead = 0;
-    for (size_t k = 0; k < widths.size(); ++k) {
-        Program trial;
-        ctx.kv_dtype = widths[k];
-        if (rad_tools_declare(plugins, meta.m, ctx, &trial, {}, nullptr, provide,
-                              /*instances=*/false) < 0) {
-            if (planning_errors())
-                RAD_ERR("the weights above could not be planned, and declare saw each of them as "
-                        "the plain dtype it was declared at -- fix those first");
+    /* A pass per auto_cast_rules addition: declare again under the added rules. */
+    for (int pass = 0;; ++pass) {
+        prog = Program{};
+        dead = 0;
+        for (size_t k = 0; k < widths.size(); ++k) {
+            Program trial;
+            ctx.kv_dtype = widths[k];
+            if (rad_tools_declare(plugins, meta.m, ctx, &trial, {}, nullptr, provide,
+                                  /*instances=*/false) < 0) {
+                if (planning_errors())
+                    RAD_ERR("the weights above could not be planned, and declare saw each of "
+                            "them as the plain dtype it was declared at -- fix those first");
+                return 1;
+            }
+            const size_t d = dead_ops(trial);
+            if (k > 0 && d == 0)
+                RAD_INFO("checked at --kv-cache-dtype %s: at %s, %zu op(s) have no kernel",
+                         width_name(widths[k]), width_name(widths[0]), dead);
+            if (k == 0 || d < dead) { prog = std::move(trial); dead = d; }
+            if (dead == 0) break;
+        }
+        if (!dead || no_auto_cast || pass >= 4) break;
+        const std::string cast_text = auto_cast_rules(prog);
+        if (cast_text.empty()) break;
+        if (std::string why; recipe.add_text(cast_text, "auto-cast (built in)", &why) < 0) {
+            RAD_ERR("auto-cast: %s", why.c_str());
             return 1;
         }
-        const size_t d = dead_ops(trial);
-        if (k > 0 && d == 0)
-            RAD_INFO("checked at --kv-cache-dtype %s: at %s, %zu op(s) have no kernel",
-                     width_name(widths[k]), width_name(widths[0]), dead);
-        if (k == 0 || d < dead) { prog = std::move(trial); dead = d; }
-        if (dead == 0) break;
+        if (const int rc = compile_rules(); rc) return rc;
+        logical.clear();
     }
     if (dead) {
         RAD_ERR("%zu op(s) resolved to no kernel in any domain at --kv-cache-dtype %s, so nothing "
                 "can read the weights they take:", dead, width_name(prog.ctx.kv_dtype));
         for (const auto& m : prog.misses) RAD_ERR("    %s", m.line().c_str());
+        if (no_auto_cast && ck.is_gguf())
+            RAD_ERR("(--no-auto-cast: without it, GGUF blocks no kernel reads are cast to bf16)");
         return 1;
     }
 

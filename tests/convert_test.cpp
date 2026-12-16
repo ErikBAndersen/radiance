@@ -1234,13 +1234,10 @@ TEST(a_recipe_or_flag_that_cannot_be_honoured_is_refused_before_writing) {
     }
 }
 
-/* A rule that declines a GGUF block tensor stops the run rather than keep the tensor's planes: the
- * tiny LLaMA as a GGUF with its first attn_norm in Q8_0, under an `rtn` rule, which declines a
- * rank-1 tensor. */
-TEST(a_rule_that_declines_a_gguf_block_tensor_is_an_error) {
-    World& w = world();
-    REQUIRE(w.ok);
-    tiny::TempDir d("convert_gguf");
+namespace {
+
+/* The tiny LLaMA as a GGUF with its first attn_norm in Q8_0 (every value 1), at `path`. */
+bool write_llama_q8_norm_gguf(const World& w, const std::string& path) {
     const tiny::Llama s;
     const std::vector<ggufw::GKv> kvs = {
         { "general.architecture", 8, 0, { "llama" } },
@@ -1267,13 +1264,41 @@ TEST(a_rule_that_declines_a_gguf_block_tensor_is_an_error) {
         }
         ts.push_back(std::move(g));
     }
-    REQUIRE(ggufw::write_gguf(d / "llama.gguf", kvs, ts));
+    return ggufw::write_gguf(path, kvs, ts);
+}
+
+}  // namespace
+
+/* A rule that declines a GGUF block tensor stops the run rather than keep the tensor's planes: the
+ * first attn_norm in Q8_0, under an `rtn` rule, which declines a rank-1 tensor. */
+TEST(a_rule_that_declines_a_gguf_block_tensor_is_an_error) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_gguf");
+    REQUIRE(write_llama_q8_norm_gguf(w, d / "llama.gguf"));
     std::string log;
     CHECK(convert(d / "llama.gguf",
                   { "-o", d / "g.rad", "--recipe", w.recipe, "--quant",
                     "blk.0.attn_norm.weight=rtn:codes=i8,group=32,scale=bf16" },
                   &log) != 0);
     CHECK(!exists(d / "g.rad"));
+}
+
+/* With no recipe, a GGUF block tensor no kernel reads gets a `cast` rule to the dtype its op
+ * declares, logged and recorded with the container's recipe; --no-auto-cast refuses the file. */
+TEST(a_gguf_block_tensor_no_kernel_reads_is_cast_to_its_declared_dtype) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_gguf_cast");
+    REQUIRE(write_llama_q8_norm_gguf(w, d / "llama.gguf"));
+    std::string log;
+    CHECK_EQ(convert(d / "llama.gguf", { "-o", d / "g.rad" }, &log), 0);
+    CHECK(log.find("auto-cast blk.0.attn_norm.weight -> f32 (1 weight(s)): no kernel reads ") !=
+          std::string::npos);
+    CHECK(exists(d / "g.rad"));
+    CHECK(convert(d / "llama.gguf", { "-o", d / "n.rad", "--no-auto-cast" }, &log) != 0);
+    CHECK(log.find("--no-auto-cast") != std::string::npos);
+    CHECK(!exists(d / "n.rad"));
 }
 
 /* ================================================================== an int4 release */
