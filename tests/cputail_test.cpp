@@ -783,4 +783,46 @@ TEST(the_plain_avx2_dot_is_exact_over_the_full_int8_range) {
     if (ct_isa() > 0 && ct_isa() != 3) check_exact_dot(ct_isa(), "active level");
 }
 
+/* The limits ct_post holds a layer to, and the line that names the one it breaks. A 35B-A3B layer
+ * (2048 x 512, 256 experts, top-8) is within the fallback at one rank and at two; Flash-Next
+ * (2560 x 640, top-10) at two ranks (classes 384 and 256), not at one. */
+TEST(a_layer_the_tail_cannot_serve_names_the_limit_and_the_values) {
+    const rad_weight parts[4] = { 1, 2, 3, 4 };
+    auto layer = [&](int64_t n_embd, int64_t wq0, int64_t wq1, int64_t wmax) {
+        RadCpuTail d{};
+        d.layer = 3; d.rows = 1; d.top_k = 8; d.n_reg = 256; d.a_group = 128;
+        d.n_embd = n_embd; d.wq[0] = wq0; d.wq[1] = wq1; d.wmax = wmax;
+        d.parts = parts;
+        return d;
+    };
+    std::string why = "unchanged";
+    CHECK(ct_post_refusal(layer(2048, 256, 256, 256), &why) == 0);
+    CHECK(why == "unchanged");
+    CHECK(ct_post_refusal(layer(2560, 384, 256, 384), nullptr) == 0);
+    CHECK(ct_post_refusal(layer(2048, 512, 512, kCtFbFf), &why) == 0);
+    CHECK(why == "unchanged");
+
+    RadCpuTail fn1 = layer(2560, 640, 640, 640);
+    fn1.top_k = 10;
+    CHECK(ct_post_refusal(fn1, nullptr) == 13);
+    CHECK(ct_post_refusal(fn1, &why) == 13);
+    CHECK(why.find("wmax 640 > kCtFbFf 512") != std::string::npos);
+
+    CHECK(ct_post_refusal(layer(4096, 256, 256, 256), &why) == 12);
+    CHECK(why.find("n_embd 4096 > kCtFbEmbd 2560") != std::string::npos);
+    RadCpuTail d = layer(2048, 256, 256, 256);
+    d.a_group = 64;
+    CHECK(ct_post_refusal(d, &why) == 7);
+    CHECK(why.find("a_group 64") != std::string::npos);
+    d = layer(2048, 256, 256, 256);
+    d.rows = 16; d.top_k = 32;
+    CHECK(ct_post_refusal(d, &why) == 3);
+    CHECK(why.find("16 x top_k 32 = 512 > kCtMaxSlots 256") != std::string::npos);
+    d = layer(2048, 256, 256, 256);
+    d.parts = nullptr;
+    CHECK(ct_post_refusal(d, nullptr) == 11);
+    /* The first limit broken is the one named, in ct_post's order. */
+    CHECK(ct_post_refusal(layer(4096, 640, 640, 640), &why) == 12);
+}
+
 RAD_TEST_MAIN()

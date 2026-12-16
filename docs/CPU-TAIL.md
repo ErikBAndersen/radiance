@@ -76,7 +76,12 @@ the tail stays off. So an AVX-512 host can test the 256-bit paths. On a hybrid I
 the E-cores (`/sys/devices/cpu_atom/cpus`), or to the P-cores with `RADIANCE_CPU_TAIL_CORES=p`;
 `RADIANCE_CPU_TAIL_CPU0` still overrides both. Where MWAITX is missing, the workers nap with
 UMONITOR/UMWAIT (WAITPKG) instead. The other requirements: a card that addresses the host pool at
-its host address, and a layer of at most 2560 x 384 per rank (the merge's on-card fallback tile); larger layers stay on the card.
+its host address, and a layer of at most 2560 x 512 per rank (the merge's on-card fallback tile,
+50.9 kB of LDS); larger layers stay on the card. A 35B-A3B (2048 x 512) is within it at `--tp 1`,
+Flash-Next (2560 x 640) at `--tp 2` (384 a rank) but not at `--tp 1`. A layer the tail does not
+serve says why, once a rank and reason, e.g. `rank 0: cpu tail: layer 0 stays on the card: wmax
+640 > kCtFbFf 512, ...`; so does a bound layer whose experts' weights the CPU cannot read
+(`layer N binds, but K of M experts stay on the card: ...`).
 
 ## Placement
 

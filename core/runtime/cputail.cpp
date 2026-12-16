@@ -946,22 +946,114 @@ void Ctx::ct_close() {
     ct_.reset();
 }
 
+namespace {
+/* The reasons past ct_post_refusal's numbers: the pass's buffers (Ctx::ct_post), then
+ * Ctx::ct_bind's per expert, kCtWhyBind + 0..5. One bit each in CtState::told. */
+constexpr int kCtWhyBufs = kCtPostLimits + 1;
+constexpr int kCtWhyBind = kCtPostLimits + 2;
+static_assert(kCtWhyBind + 5 < 32, "CtState::told has a bit a reason");
+
+/* True the first time this rank meets reason `no`: a reason is said once. */
+bool ct_first(CtState& x, int no) {
+    const uint32_t bit = 1u << no;
+    if (x.told & bit) return false;
+    x.told |= bit;
+    return true;
+}
+}  // namespace
+
+int ct_post_refusal(const RadCpuTail& d, std::string* why) {
+    const long long l = d.layer, r = d.rows, k = d.top_k, ne = d.n_reg, e = d.n_embd,
+                    ag = d.a_group, w = d.wmax, q0 = d.wq[0], q1 = d.wq[1];
+    /* The line is made only when asked for: a refused layer is refused at every issue. */
+    auto no = [why](int n, auto&& say) {
+        if (why) *why = say();
+        return n;
+    };
+    if (l < 0 || l >= kCtMaxLayers)
+        return no(1, [&] {
+            return fmt("layer %lld is outside [0, kCtMaxLayers %d)", l, kCtMaxLayers);
+        });
+    if (r <= 0 || r > kCtMaxRows)
+        return no(2, [&] { return fmt("rows %lld is outside [1, kCtMaxRows %d]", r, kCtMaxRows); });
+    if (r * k > kCtMaxSlots)
+        return no(3, [&] {
+            return fmt("rows %lld x top_k %lld = %lld > kCtMaxSlots %d", r, k, r * k, kCtMaxSlots);
+        });
+    if (ne <= 0 || ne > kCtMaxNe)
+        return no(4, [&] { return fmt("n_reg %lld is outside [1, kCtMaxNe %d]", ne, kCtMaxNe); });
+    if (e > kCtMaxEmbd)
+        return no(5, [&] { return fmt("n_embd %lld > kCtMaxEmbd %d", e, kCtMaxEmbd); });
+    if (e % 128)
+        return no(6, [&] { return fmt("n_embd %lld is not a multiple of 128", e); });
+    if (ag != 128 && ag != 256)
+        return no(7, [&] { return fmt("a_group %lld is neither 128 nor 256", ag); });
+    if (e % ag)
+        return no(8, [&] { return fmt("n_embd %lld is not a multiple of a_group %lld", e, ag); });
+    if (w > kCtMaxFf)
+        return no(9, [&] { return fmt("wmax %lld > kCtMaxFf %d", w, kCtMaxFf); });
+    if (q0 % 128 || q1 % 128)
+        return no(10, [&] {
+            return fmt("class widths %lld and %lld are not multiples of 128", q0, q1);
+        });
+    if (!d.parts)
+        return no(11, [&] { return fmt("layer %lld passed no expert handles", l); });
+    if (e > kCtFbEmbd)
+        return no(12, [&] {
+            return fmt("n_embd %lld > kCtFbEmbd %d, the widest the merge's on-card fallback serves",
+                       e, kCtFbEmbd);
+        });
+    if (w > kCtFbFf)
+        return no(13, [&] {
+            return fmt("wmax %lld > kCtFbFf %d, the widest expert class on a rank the merge's "
+                       "on-card fallback serves; more ranks narrow it", w, kCtFbFf);
+        });
+    if (q0 > w || q1 > w)
+        return no(14, [&] {
+            return fmt("class widths %lld and %lld are not within wmax %lld", q0, q1, w);
+        });
+    return 0;
+}
+
 /* The layer's map from expert place to its four table entries; false until every table is bound.
- * Host memory only, so it may run inside a recorded pass. */
+ * Host memory only, so it may run inside a recorded pass. An expert whose weights the CPU cannot
+ * read stays on the card (a null entry): once the layer binds, the first such reason is said once
+ * a rank with the count. */
 bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
     CtState& x = *ct_;
     void** map = x.maps + (size_t)layer * kCtMaxNe * 4;
     bool all = true;
+    static const char* const kPart[4] = { "gate_up codes", "gate_up scales", "down codes",
+                                          "down scales" };
+    int64_t n_off = 0;
+    int off_no = 0;
+    std::string off_why;
+    auto off = [&](int no, int64_t e, int k, auto&& say) {
+        ++n_off;
+        if (!off_no && !((x.told >> (kCtWhyBind + no)) & 1u)) {
+            off_no = kCtWhyBind + no;
+            off_why = fmt("expert %lld's %s: %s", (long long)e, k >= 0 ? kPart[k] : "weights",
+                          say().c_str());
+        }
+    };
     for (int64_t e = 0; e < d.n_reg; ++e) {
         void** ent[4] = {};
         int32_t part_slots[4] = { -1, -1, -1, -1 };
         const int64_t fc = d.wq[e & 1];
         bool usable = fc > 0 && d.n_embd > 0 && program_ != nullptr;
+        if (!usable)
+            off(0, e, -1, [&] {
+                return fmt("class width %lld, n_embd %lld%s", (long long)fc, (long long)d.n_embd,
+                           program_ ? "" : ", no program");
+            });
         for (int k = 0; k < 4 && usable; ++k) {
             const rad_weight w = d.parts[e * 4 + k];
             if (!w || (size_t)w >= wmemb_head_.size() || wmemb_head_[w] < 0 ||
                 (size_t)w >= program_->weights.size()) {
                 usable = false;
+                off(1, e, k, [&] {
+                    return fmt("weight %u is not in a weight table", (unsigned)w);
+                });
                 break;
             }
             /* Only plain row-major int8 codes + bf16 1x128 scales (no relayout / bit-packed
@@ -975,10 +1067,29 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
             const int64_t got_b = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
             if (!wi.layout_tag.empty() || wi.decl.dtype != want_dt || got_b != want_b) {
                 usable = false;
+                if (!wi.layout_tag.empty())
+                    off(2, e, k, [&] {
+                        return fmt("laid out for its kernel ('%s'); the CPU reads plain row-major "
+                                   "int8 codes and bf16 1x128 scales", wi.layout_tag.c_str());
+                    });
+                else if (wi.decl.dtype != want_dt)
+                    off(3, e, k, [&] {
+                        return fmt("%s, the CPU reads %s", rad_dtype_name(wi.decl.dtype),
+                                   rad_dtype_name(want_dt));
+                    });
+                else
+                    off(4, e, k, [&] {
+                        return fmt("%lld bytes, the CPU reads %lld", (long long)got_b,
+                                   (long long)want_b);
+                    });
                 break;
             }
             const WMemb& m = wmemb_[(size_t)wmemb_head_[w]];
-            if (m.next >= 0) { usable = false; break; }
+            if (m.next >= 0) {
+                usable = false;
+                off(5, e, k, [&] { return std::string("in more than one weight table"); });
+                break;
+            }
             const WeightTable& t = wtabs_[(size_t)m.slot];
             if (!t.dev || !t.checked) { all = false; usable = false; break; }
             ent[k] = (void**)t.dev + m.entry;
@@ -993,6 +1104,11 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d) {
         for (int k = 0; k < 4; ++k)
             __atomic_store_n(&map[e * 4 + k], usable ? (void*)ent[k] : nullptr, __ATOMIC_RELAXED);
     }
+    /* A table not made yet is no reason: the layer binds at a later issue and is counted then. */
+    if (all && off_no && ct_first(x, off_no))
+        RAD_WARN("rank %d: cpu tail: layer %d binds, but %lld of %lld experts stay on the card: "
+                 "%s (said once a rank and reason)", x.rank, layer, (long long)n_off,
+                 (long long)d.n_reg, off_why.c_str());
     return all;
 }
 
@@ -1051,13 +1167,15 @@ int Ctx::ct_refresh_slot(int32_t slot) {
 int Ctx::ct_post(const RadCpuTail* d) {
     if (!ct_ || !d) return 0;
     CtState& x = *ct_;
-    if (d->layer < 0 || d->layer >= kCtMaxLayers || d->rows <= 0 || d->rows > kCtMaxRows ||
-        d->rows * d->top_k > kCtMaxSlots || d->n_reg <= 0 || d->n_reg > kCtMaxNe ||
-        d->n_embd > kCtMaxEmbd || d->n_embd % 128 || (d->a_group != 128 && d->a_group != 256) ||
-        d->n_embd % d->a_group ||
-        d->wmax > kCtMaxFf || d->wq[0] % 128 || d->wq[1] % 128 || !d->parts ||
-        d->n_embd > kCtFbEmbd || d->wmax > kCtFbFf || d->wq[0] > d->wmax || d->wq[1] > d->wmax)
-        return 0;   /* outside what the merge's fallback serves: the layer stays on the card */
+    /* Outside what the merge's fallback serves: the layer stays on the card, and the first layer
+     * refused for a reason says it. */
+    if (const int no = ct_post_refusal(*d, nullptr)) {
+        std::string why;
+        if (ct_first(x, no) && ct_post_refusal(*d, &why))
+            RAD_WARN("rank %d: cpu tail: layer %d stays on the card: %s (said once a rank and "
+                     "reason)", rank_, d->layer, why.c_str());
+        return 0;
+    }
     CtLayer& L = x.layers[(size_t)d->layer];
     if (!L.seen) {
         L.wq[0] = d->wq[0]; L.wq[1] = d->wq[1]; L.wmax = d->wmax;
@@ -1090,7 +1208,13 @@ int Ctx::ct_post(const RadCpuTail* d) {
     int32_t* sorted = (int32_t*)buf_ptr(d->sorted);
     const char* aq = (const char*)buf_ptr(d->aq);
     const char* as = (const char*)buf_ptr(d->as);
-    if (!eoff || !sorted || !aq || !as) return 0;
+    if (!eoff || !sorted || !aq || !as) {
+        if (ct_first(x, kCtWhyBufs))
+            RAD_WARN("rank %d: cpu tail: layer %d stays on the card: the pass's %s buffer has no "
+                     "address (said once a rank and reason)", rank_, d->layer,
+                     !eoff ? "eoff" : !sorted ? "sorted" : !aq ? "aq" : "as");
+        return 0;
+    }
     const int64_t n_as = d->n_embd / d->a_group;
     if (rad_ct_post_launch(eoff, sorted, (int)(d->rows * d->top_k), (int)d->n_reg,
                            (void* const*)(x.maps + (size_t)d->layer * kCtMaxNe * 4), x.pools,
