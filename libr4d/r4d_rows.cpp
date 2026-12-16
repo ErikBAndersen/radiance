@@ -2134,6 +2134,10 @@ static const RadConstraint cQuantActFp8G32[] = {
 /* The rotated form needs n divisible by the group, not just by 4: a rotation block cannot
  * straddle the end of a row (a zero-padded ragged tail would mix real values and padding in one
  * butterfly, matching no rotated weight block). */
+/* had_rotate (r4d_had_rotate.hip): the block widths r4d_fwht_wave is instantiated at. */
+static const RadConstraint cHadRotate[] = {
+    C_IN("block", "128 256 512 1024"), C_DIV("n", 128), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cHadQuantActFp8[] = {
     C_DIV("n", R4D_I8_GROUP), C_EQ("group", R4D_I8_GROUP), C_IN("dtype", "bf16"),
 };
@@ -5567,6 +5571,12 @@ ROW_DEV_NOTUNE("had_quant_act_iq8r", "had_quant_act_i8g", "quant",
     "n a multiple of 256 and group 256",
     "bf16 in, int8 out in PLAIN ROW-MAJOR order with an f32 scale of amax/127 per (row, 256 columns); the factor of 128 is left to the weight's stored scale",
     R4D_PRIO_ONLY, cHadQuantActIq8r, r4d_rad_had_quant_act_i8g),
+
+ROW_DEV_NOTUNE("had_rotate_bf16", "had_rotate", "quant",
+    "the orthonormal Walsh-Hadamard rotation of prism-ml's basis, the signs before it (or after it, inverse); libref's bits",
+    "any M; block 128/256/512/1024 dividing n; a wave a (row, block), r4d_fwht_wave in registers; y may be x",
+    "bf16 x and y, each [rows..., n] or a per-head [rows, heads, n / heads] at any row pitch (r4d_had_rotate.h), i8 signs, f32 inside",
+    R4D_PRIO_ONLY, cHadRotate, r4d_rad_had_rotate, nullptr, nullptr, nullptr, r4d_shape_had_rotate),
 
 ROW_DEV_NOTUNE("dflash_conv_had_quant_i8g_bf16", "dflash_conv_had_quant_i8g", "dflash",
     "fused DFlash2 prepare conv, 128-wide FWHT and symmetric int8 activation quantisation",

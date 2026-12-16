@@ -213,6 +213,22 @@ __global__ __launch_bounds__(kThreads) void scatter_rows_u8_kernel(
     for (uint32_t i = threadIdx.x; i < n4; i += kThreads) dst[i] = src[i];
 }
 
+// ---------------------------------------------------------------------------- unit_transpose
+// ref_unit_transpose. Each row is an [outer, inner] grid of n-wide units, written transposed:
+// y[m, j, i, :] = x[m, i, j, :]. A copy, so bit for bit. One thread an element of y, which reads
+// its unit's run of x: a delta net's step moves only T x n_head_v x head_v values.
+__global__ __launch_bounds__(kThreads) void unit_transpose_kernel(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ y, uint32_t n, uint32_t outer,
+    uint32_t inner, uint32_t x_ld, uint32_t y_ld, uint64_t total) {
+    const uint64_t t = (uint64_t)blockIdx.x * kThreads + threadIdx.x;
+    if (t >= total) return;
+    const uint32_t W = n * outer * inner;
+    const uint64_t m = t / W;
+    const uint32_t e = (uint32_t)(t % W), u = e / n, c = e % n;
+    const uint32_t j = u / outer, i = u % outer;
+    y[m * y_ld + e] = x[m * x_ld + (i * inner + j) * n + c];
+}
+
 // ---------------------------------------------------------------------------- rmsnorm
 // ref_rmsnorm: y = x * rsqrt(mean(x^2) + eps) * (w + wadd).
 //
@@ -759,6 +775,17 @@ static int gather_rows_bf16_emit(long x, long idx, long y, int M, int n, int src
                             (uint32_t)x_ld, (uint32_t)y_ld));
 }
 
+static int unit_transpose_bf16_emit(long x, long y, int M, int n, int outer, int inner, int x_ld,
+                                    int y_ld, RadStream stream) {
+    if (!x || !y) return -1;
+    if (M <= 0 || n <= 0 || outer <= 0 || inner <= 0) return -2;
+    const uint64_t total = (uint64_t)M * (uint64_t)n * (uint64_t)outer * (uint64_t)inner;
+    return emit_rc(gen_emit(stream, unit_transpose_kernel,
+                            dim3((uint32_t)((total + kThreads - 1) / kThreads)), dim3(kThreads), 0,
+                            (const uint16_t*)x, (uint16_t*)y, (uint32_t)n, (uint32_t)outer,
+                            (uint32_t)inner, (uint32_t)x_ld, (uint32_t)y_ld, total));
+}
+
 template <bool SCATTER>
 static int rows_u8_emit(long a, long idx, long b, int M, int n, int other_rows,
                         int a_ld, int b_ld, RadStream stream) {
@@ -1155,6 +1182,21 @@ extern "C" int gen_rad_gather_rows_f32(const RadArgs* a, RadStream stream) {
     return rows_u8_emit<false>(gen_addr(x), gen_addr(idx), gen_addr(y), (int)M, (int)(4 * n),
                                (int)src, (int)(4 * x_ld), (int)(4 * y_ld), stream) == 0
                ? RAD_OK : RAD_E_DEVICE;
+}
+
+extern "C" int gen_rad_unit_transpose(const RadArgs* a, RadStream stream) {
+    const RadTensor* x = gen_opt(a, 0), *y = gen_opt(a, 1);
+    if (!x || !y) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(dt_bf16(x)); GEN_NEED(dt_bf16(y));
+    const long long n = gen_geti_or(a, "n", 0), O = gen_geti_or(a, "outer", 0),
+                    I = gen_geti_or(a, "inner", 0);
+    if (n <= 0 || O <= 0 || I <= 0 || n * O * I > INT32_MAX) return GEN_NO(RAD_E_SHAPE);
+    long long rx = 0, ry = 0;
+    const long long x_ld = gen_rows_pitch(x, n * O * I, &rx), y_ld = gen_rows_pitch(y, n * O * I, &ry);
+    if (x_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    if (ry <= 0 || rx < ry || ry > INT32_MAX) return GEN_NO(RAD_E_SHAPE);
+    return unit_transpose_bf16_emit(gen_addr(x), gen_addr(y), (int)ry, (int)n, (int)O, (int)I,
+                                    (int)x_ld, (int)y_ld, stream) == 0 ? RAD_OK : RAD_E_DEVICE;
 }
 
 extern "C" int gen_rad_scatter_rows_u8(const RadArgs* a, RadStream stream) {

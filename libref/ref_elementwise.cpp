@@ -1457,6 +1457,31 @@ static int gather_scatter_rows(const RadArgs* a, bool scatter) {
 
 int ref_gather_rows(const RadArgs* a, RadStream) { return gather_scatter_rows(a, false); }
 int ref_scatter_rows(const RadArgs* a, RadStream) { return gather_scatter_rows(a, true); }
+/* ------------------------------------------------------------------ unit_transpose */
+/* Each row of x an [outer, inner] grid of n-wide units, written to y as its [inner, outer]
+ * transpose: y[m, j, i, :] = x[m, i, j, :], a copy (each unit keeps its values in order). A delta
+ * net's value heads from the grouped order (outer the key heads, inner the value heads of each)
+ * to llama.cpp's tiled one, the order of a GGUF ssm_out's columns that the reader cannot regroup
+ * (core/format/checkpoint.cpp, qwen4exp_layouts). */
+int ref_unit_transpose(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t n = p_int(a, "n", 0), O = p_int(a, "outer", 0), I = p_int(a, "inner", 0);
+    int64_t W = 0;
+    if (!mul3_ok(n, O, I, &W)) return RAD_E_SHAPE;
+    const int64_t rows = rows_of(y, W);
+    if (rows <= 0 || rows_of(x, W) < rows) return RAD_E_SHAPE;
+    const int64_t xs = laststride(x), ys = laststride(y);
+    REF_PAR_FOR(rows * W)
+    for (int64_t m = 0; m < rows; ++m) {
+        const int64_t xb = rowoff(x, m, W), yb = rowoff(y, m, W);
+        for (int64_t j = 0; j < I; ++j)
+            for (int64_t i = 0; i < O; ++i)
+                for (int64_t c = 0; c < n; ++c)
+                    stt(y, yb + ((j * O + i) * n + c) * ys, ldt(x, xb + ((i * I + j) * n + c) * xs));
+    }
+    return RAD_OK;
+}
 /* ------------------------------------------------------------------ cast */
 /* `from` and `to` exist for the selector (each dtype pair is a different kernel). Ref ignores them
  * and uses the tensors' own dtypes, which describe the bytes. */
