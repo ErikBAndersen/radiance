@@ -108,9 +108,11 @@
 #define RAD_BLOCK_DFLASH2_H
 
 #include "rad_block_dflash_common.h"
+#include "rad_ggml.h"       /* ggml_type_of: a GGUF head is not reranked */
 #include "rad_spechub.h"   /* RAD_MTP_COUPLE_*: the coupling wire (--draft-coupling) */
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 
 namespace rad {
@@ -142,6 +144,10 @@ struct Dflash2 {
         /* The target's embedding scale, applied to the query block as the drafter was trained
          * (dflash_config.input_embedding_scale): 1 for Qwen, sqrt(hidden) in bf16 for Gemma. */
         double  escale   = 1.0;
+        /* The target's token table as a GGUF's own blocks: their type ("q8_0"), which
+         * embed_lookup_ggml reads as the trunk's embedding does; null for a plain or quantised
+         * table (embed_lookup). From Dflash2MetaOpts::tok_ggml. */
+        const char* tok_ggml = nullptr;
         /* The drafter's logit transform: `omul` multiplies the final norm's output, `scap` > 0 is
          * a tanh soft cap on the draft logits. 1 and 0 leave the logits as the head gives them. */
         double  omul     = 1.0;
@@ -728,7 +734,7 @@ inline int Dflash2::declare(RadBuilder* b, Names& nm, const Geom& geom, const Co
     op_cstore = dflash_decl_kv_store(b, g, kv, crows, g.n_head_kv, w.ck, w.cv);
 
     /* ---------------------------------------------------------------- the query pass */
-    op_embed = dflash_decl_embed(b, g, qrows, cfg.escale, g.dtype, w_tok, w.x);
+    op_embed = dflash_decl_embed(b, g, qrows, cfg.escale, g.dtype, w_tok, w.x, cfg.tok_ggml);
     if (g.world > 1)
         op_embed_ar = decl_all_reduce_exact(b, g, w.x, g.n_embd, qrows, g.dtype);
     op_qh2 = dflash_decl_quant(b, qop, qrows, g.n_embd, qgr, g.dtype, w.h2,   w.h2q, w.h2s);
@@ -1524,6 +1530,25 @@ inline void Dflash2::step(RadCtx* c, const RadBatch* batch) const {
                     RAD_B(w.couple_state));
 }
 
+/* Whether a registered logit_rerank kernel reads a target head stored as `e`: the codes of one
+ * value each, int8 or E4M3, under a scale a 1 or 128 rows by a 64, 128 or 256 of K (libgeneric's
+ * int8 rows and E4M3 128x128 blocks, its IQR rows, libcdna's scaled rows), or with `bf16` a plain
+ * bf16 head. A GGUF head imported as its blocks' planes (Q8_0: an f16 scale a 32 of K) is none of
+ * them: logits_gemm_ggml reads those blocks and no logit_rerank does, so declaring the rerank
+ * over one leaves a device hole the host cannot fill. A rotated head and a scale of another shape
+ * are refused the same way; plain int8 or E4M3 codes with no scale were never read either. */
+inline bool dflash2_rerank_reads(const RadEncoding& e, bool bf16) {
+    if (e.transform[0] || ggml_type_of(e)) return false;
+    if (rad_enc_is(&e, "plain")) return bf16 && e.n_planes > 0 && e.plane[0].dtype == RAD_BF16;
+    const RadEncPlane* c = rad_enc_plane(&e, "codes");
+    const RadEncPlane* sc = rad_enc_plane(&e, "scale");
+    if (!c || !sc || c->kind != RAD_PLANE_TILED || c->block[0] != 1 || c->block[1] != 1 ||
+        (c->dtype != RAD_F8E4M3 && c->dtype != RAD_I8))
+        return false;
+    return sc->kind == RAD_PLANE_TILED && (sc->block[0] == 1 || sc->block[0] == 128) &&
+           (sc->block[1] == 64 || sc->block[1] == 128 || sc->block[1] == 256);
+}
+
 /* Shared declaration driver for the standard DFlash2 drafter wiring: reads `draft.*` metadata,
  * validates geometry/scalars, declares the drafter KV group and activation buffers, invokes
  * Dflash2::declare(), and registers the drafter with the core. */
@@ -1537,6 +1562,9 @@ struct Dflash2MetaOpts {
     int64_t     trained_blk  = 0;        /* > 0 overrides draft.dflash_config.block_size */
     rad_buf     src_buf      = 0;
     rad_weight  tok_embd     = 0;
+    /* The target's token table is GGUF blocks of this type (the plugin's tok_ggml, as its trunk
+     * embeds): the query block embeds by embed_lookup_ggml. Null: embed_lookup. */
+    const char* tok_ggml     = nullptr;
     rad_weight  head_w       = 0;        /* non-zero enables logit_rerank probe on output.weight */
     bool        rerank_bf16  = false;    /* also allow RAD_BF16 output.weight for logit_rerank */
     bool        kv_repl_ok   = false;
@@ -1667,6 +1695,7 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
         return RAD_E_UNSUPPORTED;
     }
     dc.escale = escale;
+    dc.tok_ggml = o.tok_ggml;
     if (o.allow_logits) {
         dc.omul = omul;
         dc.scap = scap;
@@ -1725,8 +1754,22 @@ inline int declare_dflash2_from_meta(RadBuilder* b, Names& nm, const RadModelMet
     dw.dlog    = decl_b(b, nm.f("df_dlog"), dg.act_dtype, {sr, Dflash2::head_rows(dg)});
 
     if (o.head_w) {
-        const uint32_t hd = weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16);
-        const bool ok_dt = hd == RAD_F8E4M3 || hd == RAD_I8 || (o.rerank_bf16 && hd == RAD_BF16);
+        /* Only a head some logit_rerank kernel reads (dflash2_rerank_reads); any other leaves the
+         * draft head's own top-K, and says so once. An unknown encoding reads as bf16. */
+        RadEncoding he{};
+        const bool known = weight_enc(b, nm.f("output.weight"), &he);
+        const bool ok_dt = known ? dflash2_rerank_reads(he, o.rerank_bf16) : o.rerank_bf16;
+        if (known && !ok_dt) {
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true)) {
+                char en[256];
+                rad_enc_format(&he, en, sizeof en);
+                fprintf(stderr, "I speculation: %s runs without the logit rerank: the target's head "
+                                "(output.weight) is %s, which no logit_rerank kernel reads, so "
+                                "its candidates are the draft head's own top %lld\n",
+                        o.tag, en, (long long)dc.sel_topk);
+            }
+        }
         if (ok_dt && (Dflash2::head_sharded(dg) || dg.world <= 1)) {
             df->w_lm  = o.head_w;
             df->top_w = Dflash2::kRerankR;

@@ -22270,6 +22270,58 @@ TEST(qwen4exp_spec_ngram_leaves_a_dflash2_drafter_out) {
     }
 }
 
+/* A DFlash2 drafter merged beside a GGUF target (rad-convert --draft-model over a GGUF), whose
+ * token table and head are imported as their Q8_0 blocks' planes:
+ *   - the query block embeds by embed_lookup_ggml at q8_0, the table read as the trunk reads it
+ *     (embed_lookup over those planes has no card kernel);
+ *   - no logit_rerank is declared over the Q8_0 head, which no logit_rerank kernel reads: the
+ *     candidates are the draft head's own top-K.
+ * An int8 head (i8, a bf16 scale a 128 of K) over a plain table keeps both as they were: the
+ * plain lookup and the rerank. Each declares and lints clean through a verify and the drafter's
+ * context and query passes, the query pass issuing the drafter's lookup. */
+TEST(a_qwen4exp_drafter_reads_a_gguf_table_as_stored_and_reranks_only_a_head_it_can_read) {
+    const RadEncoding q8 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0);
+    for (const bool gguf : { true, false }) {
+        MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+        RadBuilder b;
+        /* The fake matches by substring, first key first: the attention outputs (the trunk's and
+         * the drafter's) stay plain bf16 before "output.weight" names the head. */
+        const RadEncoding bf = rad_enc_plain(RAD_BF16);
+        if (gguf)
+            b.encs = { { "attn_output", bf }, { "token_embd", q8 }, { "output.weight", q8 } };
+        else
+            b.encs = { { "attn_output", bf },
+                       { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
+        declare_qwen4exp(b, *mk.meta(), 0, 1, 64, 4, 7, 200000);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.have_df);
+        const RecOp* e = b.op_of(m.df.op_embed);
+        REQUIRE(e != nullptr);
+        if (gguf) {
+            CHECK_EQ(e->op, std::string("embed_lookup_ggml"));
+            CHECK_EQ(pstr(e, "type"), std::string("q8_0"));
+            CHECK_EQ(count_op(b, "embed_lookup"), 0);
+            CHECK_EQ(count_op(b, "logit_rerank"), 0);
+            CHECK_EQ(m.df.w_lm, (rad_weight)0);
+        } else {
+            CHECK_EQ(e->op, std::string("embed_lookup"));
+            CHECK_EQ(count_op(b, "embed_lookup_ggml"), 0);
+            CHECK_EQ(count_op(b, "logit_rerank"), 1);
+            CHECK_EQ(m.df.w_lm, m.w_lm_head);
+        }
+        auto k_ver = kit(b, { 8 }, {});
+        auto k_ctx = context_pass(b, *k_ver);
+        auto k_qry = query_pass(b, 1, 8, 7);
+        const auto v = run_passes(b, qwen4exp_fp8::step, { k_ver.get(), k_ctx.get(), k_qry.get() });
+        CHECK_PASSES(b, v);
+        int n_embed = 0;
+        for (const auto& c : v)
+            for (const RecIssue& is : c->issues)
+                if (is.op == m.df.op_embed) ++n_embed;
+        CHECK_EQ(n_embed, 1);
+    }
+}
+
 /* ==================================================================== ideogram46 */
 
 namespace {
