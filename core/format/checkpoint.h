@@ -187,8 +187,14 @@ public:
     int open(const std::string& path);
     /* Merge a second checkpoint under `prefix`: a drafter shipped as its own repository (DFlash2)
      * borrows the target's embedding and head, so it goes into the target's container with its
-     * tensors and config.json keys under `draft.`. */
+     * tensors and config.json keys under `draft.`. The target is a safetensors checkpoint or a
+     * GGUF; the drafter is safetensors either way. */
     int add_draft(const std::string& dir, const std::string& prefix);
+    /* Whether `name` is under the prefix add_draft merged a drafter at: one of the drafter's own
+     * safetensors tensors (or a view of one), whatever the target's format. */
+    bool is_draft(const std::string& name) const {
+        return !draft_prefix_.empty() && name.starts_with(draft_prefix_);
+    }
     /* Merge one more safetensors or torch.save file (.pt, .pth), its tensor names kept: a release
      * that ships its networks as separate single files (ComfyUI's split_files: a diffusion model,
      * a text encoder and a VAE). Beside a GGUF, one more GGUF's tensors (a split's other file,
@@ -462,13 +468,15 @@ private:
     int64_t fp8_br_ = 128, fp8_bc_ = 128;
     Import      import_ = Import::None;
     std::string import_why_;
-    /* add_draft's drafter, when it ships a quantisation of its own: the form and the prefix. */
+    /* add_draft's drafter, when it ships a quantisation of its own: the form (its names are those
+     * under draft_prefix_). */
     Import      draft_import_ = Import::None;
     /* ModelOpt MIXED_PRECISION: a layer's base name -> the GGUF type of its `.weight` blocks
      * (IQ2_XXS 16, Q8_0 8), from quantized_layers; retag_modelopt_blocks reads them as GGUF block
      * tensors. */
     std::unordered_map<std::string, uint32_t> mo_blocks_;
     void retag_modelopt_blocks();
+    /* add_draft's prefix (is_draft); imports_at reads it only with draft_import_. */
     std::string draft_prefix_;
     int64_t     ct_group_ = 0;   /* CtInt4: the group every weight's config states */
     bool        ct_asym_  = false;   /* CtInt4: the config states asymmetric weights */
