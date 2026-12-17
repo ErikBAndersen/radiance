@@ -139,6 +139,9 @@ python3 tools/tekken_ref.py tekken.json --selftest --corpus corpus/
 rad-tokcheck tok/tokenizer.json corpus/*.txt --hf-dir corpus/special --roundtrip --no-ref
 rad-tokcheck tok/tokenizer.json corpus/*.txt --hf-dir corpus/user --user --roundtrip --no-ref
 
+# The same for a GGUF's vocab, as rad-convert reads it (ids from llama.cpp's llama-tokenize, no BOS)
+rad-tokcheck --no-ref model.gguf corpus.txt --hf-dir llama_ids/
+
 # Migrate legacy CLI flags to YAML
 rad-yaml --model model.rad --tp 2 --kv-cache-dtype i8 > radiance.yaml
 
