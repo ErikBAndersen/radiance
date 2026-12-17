@@ -400,7 +400,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "%lld\n", (long long)m.n_rot, (long long)g.head_dim);
         return RAD_E_INVAL;
     }
-    RAD_ARCH_TRY(yarn_from(g, meta, "", m.n_rot));
+    /* Llama 3.1-3.3's rope_type llama3 too: every rotary this plugin declares (AttnQ's `rope`)
+     * goes through decl_rotary, which passes it. */
+    RAD_ARCH_TRY(yarn_from(g, meta, "", m.n_rot, /*llama3_ok=*/true));
 
     /* ---- the KV cache. One group: every layer is full attention. */
     RadKVGroupDecl fd{};
@@ -644,6 +646,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     rad_note(b, "q, k and v are one fused [%lld, %lld] projection, rotated in place by `rope` "
                 "(q heads, then k heads); no per-head q/k norm and no output gate",
              (long long)(q_dim + 2 * kv_dim), (long long)g.n_embd);
+    if (g.llama3.factor != 0.0f)
+        rad_note(b, "rotary theta %g with llama3 frequency scaling: factor %g, low_freq_factor "
+                    "%g, high_freq_factor %g, original context %g",
+                 (double)g.theta, (double)g.llama3.factor, (double)g.llama3.low,
+                 (double)g.llama3.high, (double)g.llama3.orig);
     return RAD_OK;
 }
 

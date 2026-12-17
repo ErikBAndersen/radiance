@@ -498,25 +498,41 @@ TEST(qwen35_bf16_yarn_reaches_every_text_rotary_op) {
 }
 
 /* The LLaMA family reads rotary scaling through the same reader. Llama 3.1's `rope_type: llama3`
- * with factor 8, read as a bare factor, would be a linear position divide by 8, so it is refused
- * by name at declare. Linear stays linear and YaRN reaches the rope op. */
+ * (factor 8, low_freq_factor 1, high_freq_factor 4 over 8192, Meta's config) reaches every rope
+ * op as its four parameters, not as a bare factor (which would be a linear position divide by
+ * 8); longrope and dynamic are refused by name at declare. Linear stays linear and YaRN reaches
+ * the rope op. */
 TEST(llama_reads_its_rotary_scaling_by_type) {
     auto declare = [](const char* type, const char* factor, RadBuilder* b) {
         const char* keys[] = {"rope_scaling.rope_type", "rope_scaling.factor",
-                              "rope_scaling.original_max_position_embeddings"};
-        const char* vals[] = {type, factor, "8192"};
+                              "rope_scaling.original_max_position_embeddings",
+                              "rope_scaling.low_freq_factor", "rope_scaling.high_freq_factor"};
+        const char* vals[] = {type, factor, "8192", "1", "4"};
         RadModelMeta m{};
         m.arch_id = "llama"; m.name = "test-llama"; m.quant = "fp8_e4m3";
         m.n_layers = 2; m.n_embd = 1024; m.n_head = 8; m.n_head_kv = 2; m.head_dim = 128;
         m.n_ff = 2048; m.n_vocab = 32000; m.n_ctx_train = 8192;
         m.rms_eps = 1e-5f; m.rope_theta = 5e5f; m.rope_scale = 1.0f;
-        m.n_kv = type ? 3 : 0; m.kv_key = keys; m.kv_val = vals;
+        m.n_kv = type ? 5 : 0; m.kv_key = keys; m.kv_val = vals;
         RadBuildCtx c = build_ctx();
         return llama_fp8::declare(b, &m, &c);
     };
-    for (const char* refused : {"llama3", "longrope", "dynamic"}) {
+    for (const char* refused : {"longrope", "dynamic"}) {
         RadBuilder b;
         CHECK_EQ(declare(refused, "8", &b), RAD_E_UNSUPPORTED);
+    }
+    {
+        RadBuilder b;
+        CHECK_OK(declare("llama3", "8", &b));
+        CHECK(count_op(b, "rope") > 0);
+        for (const auto& op : b.ops) if (op.op == "rope") {
+            CHECK_EQ(pflt(&op, "scale"), 1.0);
+            CHECK_EQ(pflt(&op, "llama3_factor"), 8.0);
+            CHECK_EQ(pflt(&op, "llama3_low"), 1.0);
+            CHECK_EQ(pflt(&op, "llama3_high"), 4.0);
+            CHECK_EQ(pflt(&op, "llama3_orig"), 8192.0);
+            CHECK(!param(&op, "yarn_factor"));
+        }
     }
     {
         RadBuilder b;
