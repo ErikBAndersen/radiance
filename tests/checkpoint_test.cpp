@@ -2867,6 +2867,164 @@ TEST(a_qwen4exp_gguf_regroups_its_tiled_value_heads) {
     CHECK_EQ(ck2.open(kpath), (int)RAD_E_FORMAT);
 }
 
+/* A GGUF split (gguf-split's <prefix>-0000N-of-0000M.gguf) given by its first part reads every
+ * part's tensors as one checkpoint. What would leave a tensor out or read one twice is refused
+ * with one error line: a missing part, a later part named, a part whose split keys disagree, a
+ * tensor in two parts, a total other than split.tensors.count. */
+namespace {
+
+/* The split keys as gguf-split writes them: split.no and split.count u16, split.tensors.count
+ * i32. */
+std::vector<GKv> split_kvs(std::vector<GKv> kvs, int no, int count, int total) {
+    kvs.push_back({ "split.no", 2, (double)no, {} });
+    kvs.push_back({ "split.count", 2, (double)count, {} });
+    kvs.push_back({ "split.tensors.count", 5, (double)total, {} });
+    return kvs;
+}
+
+std::string part_name(int no, int count) {
+    char b[64];
+    std::snprintf(b, sizeof b, "/m-%05d-of-%05d.gguf", no, count);
+    return b;
+}
+
+/* parts[i]'s tensors as part i + 1 in `dir`, the first part with llama_kvs; split.tensors.count
+ * states `total`, by default the tensors written. Returns the first part's path. */
+std::string write_split(const std::string& dir, const std::vector<std::vector<GTensor>>& parts,
+                        int total = -1) {
+    if (total < 0) {
+        total = 0;
+        for (const auto& p : parts) total += (int)p.size();
+    }
+    const int m = (int)parts.size();
+    for (int i = 0; i < m; ++i)
+        write_gguf(dir + part_name(i + 1, m),
+                   split_kvs(i ? std::vector<GKv>{} : llama_kvs(0), i, m, total), parts[i]);
+    return dir + part_name(1, m);
+}
+
+/* A [2, 4] F32 tensor whose element i is tag + i. */
+GTensor tagged(const char* name, float tag) {
+    GTensor t{ name, 0, { 4, 2 }, {} };
+    for (int i = 0; i < 8; ++i) {
+        const float v = tag + (float)i;
+        const uint8_t* b = (const uint8_t*)&v;
+        t.bytes.insert(t.bytes.end(), b, b + 4);
+    }
+    return t;
+}
+
+int error_lines(const std::string& log) {
+    int n = 0;
+    std::istringstream in(log);
+    for (std::string line; std::getline(in, line);) n += line.starts_with("E ");
+    return n;
+}
+
+}  /* namespace */
+
+TEST(a_gguf_split_reads_every_part_from_the_first) {
+    const std::string dir = fresh_dir();
+    /* The first part holds the metadata alone, as gguf-split --no-tensor-first-split writes. */
+    const std::string first = write_split(dir, { {}, { tagged("t.a", 0), tagged("t.b", 100) },
+                                                 { tagged("t.c", 200) } });
+    Checkpoint ck;
+    int rc = RAD_E_INVAL;
+    const std::string log = stderr_of([&] { rc = ck.open(first); });
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK(ck.is_gguf());
+    CHECK_EQ(ck.dir(), dir);
+    CHECK_EQ(ck.meta().arch, std::string("llama"));
+    CHECK_EQ(ck.meta().m.n_layers, (int64_t)3);
+    CHECK_EQ(ck.tensors().size(), (size_t)3);
+    const struct { const char* name; float tag; } want[] = {
+        { "t.a", 0 }, { "t.b", 100 }, { "t.c", 200 } };
+    for (const auto& w : want) {
+        const SrcTensor* t = ck.find(w.name);
+        REQUIRE(t != nullptr);
+        CHECK(t->shape == std::vector<int64_t>({ 2, 4 }));
+        CHECK_EQ(t->bytes, (int64_t)32);
+        CHECK_EQ(((const float*)t->data)[5], w.tag + 5);
+    }
+    CHECK(has(log, first + ": a 3-part GGUF split, read as one checkpoint of 3 tensors: "
+                   "m-00001-of-00003.gguf (0), m-00002-of-00003.gguf (2), "
+                   "m-00003-of-00003.gguf (1)"));
+    CHECK_EQ(error_lines(log), 0);
+
+    /* The first part may hold tensors too. */
+    const std::string dir2 = fresh_dir();
+    Checkpoint ck2;
+    REQUIRE_EQ(ck2.open(write_split(dir2, { { tagged("t.a", 0) }, { tagged("t.b", 100) } })),
+               RAD_OK);
+    CHECK_EQ(ck2.tensors().size(), (size_t)2);
+    CHECK(ck2.find("t.a") != nullptr && ck2.find("t.b") != nullptr);
+}
+
+TEST(a_gguf_split_that_would_lose_or_repeat_a_tensor_is_refused) {
+    auto refused = [](const std::string& path, int want, const std::string& says) {
+        Checkpoint ck;
+        int rc = RAD_OK;
+        const std::string log = stderr_of([&] { rc = ck.open(path); });
+        CHECK_EQ(rc, want);
+        CHECK(has(log, says));
+        CHECK_EQ(error_lines(log), 1);
+    };
+    const std::vector<std::vector<GTensor>> three = {
+        { tagged("t.a", 0) }, { tagged("t.b", 100) }, { tagged("t.c", 200) } };
+    {   /* A part missing. */
+        const std::string dir = fresh_dir();
+        const std::string first = write_split(dir, three);
+        std::remove((dir + part_name(2, 3)).c_str());
+        refused(first, RAD_E_NOTFOUND, "part 2 of this 3-part GGUF split, " + dir +
+                                           part_name(2, 3) + ", is missing");
+    }
+    {   /* A later part named: the first is named back. */
+        const std::string dir = fresh_dir();
+        const std::string first = write_split(dir, three);
+        refused(dir + part_name(2, 3), RAD_E_INVAL,
+                "is part 2 of a 3-part GGUF split; give its first part, " + first);
+    }
+    {   /* A part whose split.count disagrees with the first's. */
+        const std::string dir = fresh_dir();
+        const std::string first = write_split(dir, three);
+        write_gguf(dir + part_name(2, 3), split_kvs({}, 1, 4, 3), { tagged("t.b", 100) });
+        refused(first, RAD_E_FORMAT, "split.no 1, split.count 4 and split.tensors.count 3, but "
+                                     "as part 2 of " + first);
+    }
+    {   /* split.tensors.count other than the parts hold. */
+        const std::string dir = fresh_dir();
+        const std::string first = write_split(dir, three, 4);
+        refused(first, RAD_E_FORMAT,
+                "split.tensors.count is 4, but the 3 parts of its GGUF split hold 3 tensors");
+    }
+    {   /* A tensor in two parts. */
+        const std::string dir = fresh_dir();
+        const std::string first = write_split(
+            dir, { { tagged("t.a", 0) }, { tagged("t.b", 100) }, { tagged("t.b", 300) } });
+        refused(first, RAD_E_FORMAT, "'t.b' is also in " + dir + part_name(2, 3));
+    }
+}
+
+/* A GGUF that is no split, or a split of one part (split.count 1), is read alone as before. */
+TEST(a_gguf_that_is_no_split_is_read_alone) {
+    const std::string dir = fresh_dir();
+    write_gguf(dir + "/m.gguf", llama_kvs(0), { tagged("t.a", 0), tagged("t.b", 100) });
+    write_gguf(dir + part_name(1, 1), split_kvs(llama_kvs(0), 0, 1, 2),
+               { tagged("t.a", 0), tagged("t.b", 100) });
+    for (const std::string& path : { dir + "/m.gguf", dir + part_name(1, 1) }) {
+        Checkpoint ck;
+        int rc = RAD_E_INVAL;
+        const std::string log = stderr_of([&] { rc = ck.open(path); });
+        REQUIRE_EQ(rc, RAD_OK);
+        CHECK_EQ(ck.tensors().size(), (size_t)2);
+        const SrcTensor* b = ck.find("t.b");
+        REQUIRE(b != nullptr);
+        CHECK_EQ(((const float*)b->data)[3], 103.0f);
+        CHECK(!has(log, "GGUF split"));
+        CHECK_EQ(error_lines(log), 0);
+    }
+}
+
 TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
     const std::string path = fresh_dir() + "/hyv3.gguf";
     const std::vector<GKv> kvs = {
@@ -2918,6 +3076,20 @@ TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
     CHECK_EQ(std::string(ck.meta().get("num_experts")), std::string("4"));
     CHECK_EQ(std::string(ck.meta().get("num_experts_per_tok")), std::string("2"));
     CHECK_EQ(ck.meta().get("router_scaling_factor") != nullptr, true);
+
+    /* Split with every tensor in the second part: the keys read from tensors find them there. */
+    const std::string sdir = fresh_dir();
+    write_gguf(sdir + part_name(1, 2), split_kvs(kvs, 0, 2, 6), {});
+    write_gguf(sdir + part_name(2, 2), split_kvs({}, 1, 2, 6),
+               { f32("token_embd.weight", {4, 4}), f32("blk.0.attn_q_norm.weight", {2}),
+                 f32("blk.0.attn_k_norm.weight", {2}), f32("blk.0.ffn_gate.weight", {4, 4}),
+                 f32("blk.1.ffn_gate_inp.weight", {4, 4}), f32("blk.1.exp_probs_b", {4}) });
+    Checkpoint sk;
+    REQUIRE_EQ(sk.open(sdir + part_name(1, 2)), RAD_OK);
+    CHECK_EQ(sk.meta().m.n_vocab, (int64_t)4);
+    CHECK_EQ(std::string(sk.meta().get("qk_norm")), std::string("1"));
+    CHECK_EQ(std::string(sk.meta().get("moe_router_enable_expert_bias")), std::string("1"));
+    CHECK_EQ(std::string(sk.meta().get("first_k_dense_replace")), std::string("1"));
 }
 
 /* ================================================================== a diffusers pipeline

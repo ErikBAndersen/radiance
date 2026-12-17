@@ -146,7 +146,8 @@ int meta_from_config_json(const std::string& dir, MetaOwn* out);
 /* quantization_config's quant_method and fmt as the plugin descriptor ("fp8_e4m3"), "" without. */
 std::string quant_descriptor(const MetaOwn& m);
 int meta_merge_config_json(const std::string& dir, const std::string& prefix, MetaOwn* out);
-int meta_from_gguf(GgufFile& g, MetaOwn* out);
+/* `parts`: a GGUF split's other parts, searched too for the tensors some keys are read from. */
+int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts = {});
 
 /* ================================================================== the checkpoint */
 class Checkpoint {
@@ -156,7 +157,8 @@ public:
     Checkpoint& operator=(const Checkpoint&) = delete;
 
     /* A .gguf, a .safetensors, a model.safetensors.index.json, or the directory holding one,
-     * plus the metadata beside it. */
+     * plus the metadata beside it. Of a GGUF split, the first part: the others are read beside
+     * it (open_gguf_parts). */
     int open(const std::string& path);
     /* Merge a second checkpoint under `prefix`: a drafter shipped as its own repository (DFlash2)
      * borrows the target's embedding and head, so it goes into the target's container with its
@@ -316,6 +318,10 @@ private:
     int add_torch(std::unique_ptr<TorchZipFile> tz, const std::string& prefix);
     int add_onnx_files();
     int open_gguf(const std::string& path);
+    /* A GGUF split's other parts, opened beside its first and read with it as one checkpoint. */
+    int open_gguf_parts(const std::string& path);
+    /* `g`'s tensors into the namespace, row-major, pointing into its mapping. */
+    int add_gguf_tensors(const GgufFile& g);
     void detect_import();
     /* Inkling 2 stores each expert's gate and up rows interleaved (row 2i gate, 2i+1 up); the
      * engine reads [gate; up]. Permutes w13 and its scale rows, owned, before anything reads them. */
@@ -346,6 +352,7 @@ private:
     enum Kind { None, Gguf, SafeT } kind_ = None;
     std::string path_, dir_, tok_dir_, meta_dir_;
     GgufFile    gguf_;
+    std::vector<std::unique_ptr<GgufFile>> gguf_parts_;   /* a split's parts after the first */
     MetaOwn     meta_;
     std::vector<std::unique_ptr<SafeTensorsFile>> shards_;
     std::vector<std::unique_ptr<SafeTensorsFile>> lora_files_;
