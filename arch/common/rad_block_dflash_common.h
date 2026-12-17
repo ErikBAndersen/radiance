@@ -125,8 +125,25 @@ inline rad_op dflash_decl_kv_store(RadBuilder* b, const Geom& g, rad_kvgroup kv,
                  RAD_NOWEIGHTS), {kb, vb}, {});
 }
 
+/* The query block's embedding, from the target's table as it is stored: embed_lookup for a plain
+ * or quantised table, embed_lookup_ggml for a GGUF's own blocks (`tok_ggml` their type, as the
+ * trunk's embedding reads them). Both take the same optional `mult` (docs/OPS.md). */
 inline rad_op dflash_decl_embed(RadBuilder* b, const Geom& g, int64_t rows, double escale,
-                                const char* dtype, rad_weight w_tok, rad_buf dst) {
+                                const char* dtype, rad_weight w_tok, rad_buf dst,
+                                const char* tok_ggml = nullptr) {
+    if (tok_ggml && escale != 1.0)
+        return rw(b, RAD_OP(b, "embed_lookup_ggml",
+                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                                RAD_INT("n_vocab", g.n_vocab), RAD_STR("type", tok_ggml),
+                                RAD_STR("dtype", dtype), RAD_INT("vocab_offset", g.vocab_off),
+                                RAD_F64("mult", escale)),
+                     RAD_WEIGHTS(w_tok)), {}, {dst});
+    if (tok_ggml)
+        return rw(b, RAD_OP(b, "embed_lookup_ggml",
+                     RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),
+                                RAD_INT("n_vocab", g.n_vocab), RAD_STR("type", tok_ggml),
+                                RAD_STR("dtype", dtype), RAD_INT("vocab_offset", g.vocab_off)),
+                     RAD_WEIGHTS(w_tok)), {}, {dst});
     if (escale != 1.0)
         return rw(b, RAD_OP(b, "embed_lookup",
                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n_embd", g.n_embd),

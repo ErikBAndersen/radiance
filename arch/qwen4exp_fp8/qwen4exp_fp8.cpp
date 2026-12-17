@@ -419,6 +419,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     o.n_taps       = m.n_taps;
     o.src_buf      = m.b_dfsrc;
     o.tok_embd     = m.w_tok;
+    /* A GGUF token table is read as its blocks by the query block as by the trunk (tok_ggml). */
+    o.tok_ggml     = m.tok_ggml;
     o.head_w       = m.w_lm_head;
     /* The draft head is a copy of the target's head, which llama.cpp's GGUF spells output.weight
      * (the release's lm_head.weight). */
