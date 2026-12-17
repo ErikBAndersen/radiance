@@ -15,6 +15,7 @@
 #include "place/mover.h"
 #include "place/stager.h"
 #include "place/planner.h"
+#include "runtime/xprefetch.h"
 
 #include <dirent.h>
 #include <unistd.h>
@@ -3148,6 +3149,101 @@ TEST(the_stager_stages_ahead_and_releases_each_layer_when_the_next_starts) {
     CHECK(at_home(p1));
     /* The copies are the mover stream's, and the region is this test's. */
     CHECK_OK(rad_stream_sync(m.transfer_stream()));
+}
+
+/* A block may declare two forms of a layer's routed gate_up over one run (rad_block_moe_q.h declares
+ * moe_gemm_q and the fused moe_gemm_q_gated) and issue one of them on a pass. Each op has a weight table
+ * of its own over the run (Ctx::bind_weight_tables keys a table by op and operand), so a gate_up
+ * weight is reached through two entries, and an op refreshes only its own table, at its issue: the
+ * one not being issued holds nothing (never issued) or an address from before the last move. The
+ * plan (xp_unit_slot) takes the unit's slot from whichever entry names it and redirects only the
+ * entries in that slot; with one table a weight the rule is the one it always was. Table 0 is the
+ * chain's head, the table bound last (the fused op's). */
+TEST(the_prefetch_takes_a_unit_two_tables_read_and_redirects_only_the_entries_in_its_slot) {
+    constexpr uint64_t kSt = 4096;
+    XpPools pools{};
+    pools.n = 1;
+    pools.lo[0] = 0x100000;
+    pools.hi[0] = pools.lo[0] + 8 * kSt;
+    pools.stride[0] = kSt;
+    const uint64_t s3 = pools.lo[0] + 3 * kSt, s5 = pools.lo[0] + 5 * kSt;
+    const uint64_t card = 0x7f0000000000ull;
+    /* gate_up codes and scales, down codes and scales, at their offsets in a unit's slot */
+    const uint64_t off[kXpParts] = { 0, 2048, 2560, 3840 };
+    void*  val[kXpEnts];                 /* what each table entry holds, [part][table] */
+    void** m[kXpEnts];                   /* the map row: the entries' addresses */
+    auto clear = [&] {
+        for (int i = 0; i < kXpEnts; ++i) { val[i] = nullptr; m[i] = nullptr; }
+    };
+    auto set = [&](int part, int tab, uint64_t v) {
+        val[part * kXpTabs + tab] = (void*)v;
+        m[part * kXpTabs + tab] = &val[part * kXpTabs + tab];
+    };
+    auto in_slot = [&](int part, int tab, uint64_t base) {
+        return xp_in_slot((uint64_t)val[part * kXpTabs + tab], base, kSt);
+    };
+    uint64_t base = 0;
+
+    /* One table a weight: the unit is in slot 3. */
+    clear();
+    for (int q = 0; q < kXpParts; ++q) set(q, 0, s3 + off[q]);
+    CHECK_EQ(xp_unit_slot(m, pools, &base), 0);
+    CHECK_EQ(base, s3);
+    /* Its down codes already point at the card: caught between two patches, not copied. */
+    set(2, 0, card);
+    CHECK_EQ(xp_unit_slot(m, pools, &base), -1);
+    /* An expert the bind left out. */
+    clear();
+    CHECK_EQ(xp_unit_slot(m, pools, &base), -1);
+
+    /* The gate_up in two tables, the second never issued (the fused op serves every pass). */
+    clear();
+    for (int q = 0; q < kXpParts; ++q) set(q, 0, s3 + off[q]);
+    set(0, 1, 0);
+    set(1, 1, 0);
+    base = 0;
+    CHECK_EQ(xp_unit_slot(m, pools, &base), 0);
+    CHECK_EQ(base, s3);
+    CHECK(in_slot(0, 0, base) && in_slot(1, 0, base));
+    CHECK(!in_slot(0, 1, base) && !in_slot(1, 1, base));      /* left as they are */
+
+    /* The second last issued while the unit was in slot 5. */
+    set(0, 1, s5 + off[0]);
+    set(1, 1, s5 + off[1]);
+    CHECK_EQ(xp_unit_slot(m, pools, &base), 0);
+    CHECK_EQ(base, s3);
+    CHECK(!in_slot(0, 1, base) && !in_slot(1, 1, base));
+
+    /* Both current (a CPU-tail pass issues the unfused op): every entry is redirected. */
+    set(0, 1, s3 + off[0]);
+    set(1, 1, s3 + off[1]);
+    CHECK_EQ(xp_unit_slot(m, pools, &base), 0);
+    for (int q = 0; q < kXpParts; ++q) CHECK(in_slot(q, 0, base));
+    CHECK(in_slot(0, 1, base) && in_slot(1, 1, base));
+
+    /* The first table still points at the card, where the unit was before it came back to slot 3:
+     * the slot comes from the second. */
+    set(0, 0, card);
+    set(1, 0, card + off[1]);
+    base = 0;
+    CHECK_EQ(xp_unit_slot(m, pools, &base), 0);
+    CHECK_EQ(base, s3);
+    CHECK(!in_slot(0, 0, base) && in_slot(0, 1, base));
+
+    /* The first names slot 5 from before a move, the down weights are in slot 3: slot 3. */
+    set(0, 0, s5 + off[0]);
+    set(1, 0, s5 + off[1]);
+    CHECK_EQ(xp_unit_slot(m, pools, &base), 0);
+    CHECK_EQ(base, s3);
+
+    /* No entry of the gate_up scales names slot 3: not copied. */
+    set(1, 1, card + off[1]);
+    CHECK_EQ(xp_unit_slot(m, pools, &base), -1);
+
+    CHECK(xp_in_slot(s3, s3, kSt));
+    CHECK(xp_in_slot(s3 + kSt - 1, s3, kSt));
+    CHECK(!xp_in_slot(s3 + kSt, s3, kSt));
+    CHECK(!xp_in_slot(s3 - 1, s3, kSt));
 }
 
 /* The ring over many layers and passes: room for 3.5 layers, six layers per pass, three passes,
