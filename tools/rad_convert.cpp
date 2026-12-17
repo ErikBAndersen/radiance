@@ -1210,10 +1210,13 @@ int main(int argc, char** argv) {
             if (it == logical.end()) return nullptr;
             const Logical& L = it->second;
             /* GGUF blocks, or a plain float tensor of a GGUF (an F16 file's: the plugin declares
-             * bf16 and a conversion that rounds is a recipe's, so it is a cast rule's here). */
+             * bf16 and a conversion that rounds is a recipe's, so it is a cast rule's here). A
+             * drafter merged beside a GGUF (--draft-model) is a safetensors release, whose floats
+             * are left to the recipe as beside a safetensors target. */
             bool plain_float = ck.has_gguf_tensors() && L.src.trivial && !L.src.pieces.empty();
             for (const SrcTensor* t : L.src.pieces)
-                plain_float = plain_float && (ck.is_gguf() || t->from_gguf) &&
+                plain_float = plain_float &&
+                              (t->from_gguf || (ck.is_gguf() && !ck.is_draft(t->name))) &&
                               (t->rad_dtype == RAD_F16 || t->rad_dtype == RAD_BF16 ||
                                               t->rad_dtype == RAD_F32);
             return L.status == RAD_OK && (L.src.ggml_blocks || plain_float) && !L.rule &&
