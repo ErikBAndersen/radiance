@@ -4651,11 +4651,11 @@ int Checkpoint::add_draft(const std::string& dir, const std::string& prefix) {
         kind_ = SafeT;
         path_ = dir;
     }
-    if (kind_ != SafeT) {
-        RAD_ERR("a drafter is merged into a safetensors target's namespace; %s is not one",
-                path_.c_str());
-        return RAD_E_UNSUPPORTED;
-    }
+    /* A GGUF target takes the drafter as a safetensors one does: the drafter's shards join the
+     * namespace under `prefix` beside the GGUF's tensors, each read by its own dtype (ckpt_resolve
+     * looks at the tensor, not at the checkpoint's format), and its config.json keys join the
+     * GGUF's metadata under `prefix`. The target's tensors and keys are left as they are. */
+    draft_prefix_ = prefix;
     const std::string mprefix = prefix.empty() || prefix.back() != '.'
                                 ? prefix : prefix.substr(0, prefix.size() - 1);
     /* Inkling 2 ships its own DSpark drafter inside the release: `mtp.safetensors` beside the
@@ -4713,7 +4713,6 @@ int Checkpoint::add_draft(const std::string& dir, const std::string& prefix) {
             return RAD_E_UNSUPPORTED;
         }
         draft_import_ = Import::ModelOpt;
-        draft_prefix_ = prefix;
         /* As the target's: the tool's config is provenance, not a served format. */
         for (std::string& k : meta_.keys)
             if (k.starts_with(dq)) k = prefix + "imported_" + k.substr(prefix.size());
