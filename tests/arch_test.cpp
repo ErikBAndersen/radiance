@@ -13478,6 +13478,42 @@ TEST(llama_fp8_steps_lint_clean_with_a_dflash2_drafter) {
              RAD_E_UNSUPPORTED);
 }
 
+/* model_type mistral is the llama graph: declared as llama's, with its sliding window refused by
+ * name when it is shorter than the context declare runs at (attention over every position is the
+ * window's only up to the window), and accepted when it covers it or is null (absent). */
+TEST(llama_fp8_serves_model_type_mistral_within_its_sliding_window) {
+    RadBuildCtx ctx = build_ctx(0, 1);          /* max_ctx 32768 */
+    MetaKV ll = llama_meta("");
+    MetaKV mi = llama_meta("");
+    mi.m.arch_id = "mistral";
+    RadBuilder a, b;
+    REQUIRE_EQ(llama_dense_fp8::declare(&a, ll.meta(), &ctx), RAD_OK);
+    REQUIRE_EQ(llama_dense_fp8::declare(&b, mi.meta(), &ctx), RAD_OK);
+    CHECK_EQ(join(op_names(a)), join(op_names(b)));
+    REQUIRE_EQ(a.weights.size(), b.weights.size());
+    for (size_t i = 0; i < a.weights.size(); ++i) CHECK_EQ(a.weights[i].name, b.weights[i].name);
+    /* Mistral 7B v0.1: a 4096-position window. */
+    mi.set("sliding_window", "4096");
+    RadBuilder c;
+    int rc = 0;
+    std::string err = stderr_of([&] { rc = llama_dense_fp8::declare(&c, mi.meta(), &ctx); });
+    CHECK_EQ(rc, RAD_E_UNSUPPORTED);
+    CHECK(err.find("sliding window of 4096 positions") != std::string::npos);
+    CHECK(err.find("--max-ctx 4096") != std::string::npos);
+    RadBuildCtx at_window = ctx;
+    at_window.max_ctx = 4096;
+    RadBuilder d;
+    CHECK_EQ(llama_dense_fp8::declare(&d, mi.meta(), &at_window), RAD_OK);
+    /* A window as long as the context is every position. */
+    mi.set("sliding_window", "32768");
+    RadBuilder e;
+    CHECK_EQ(llama_dense_fp8::declare(&e, mi.meta(), &ctx), RAD_OK);
+    /* A llama config's sliding_window is read by nothing in transformers' Llama, nor here. */
+    ll.set("sliding_window", "4096");
+    RadBuilder f;
+    CHECK_EQ(llama_dense_fp8::declare(&f, ll.meta(), &ctx), RAD_OK);
+}
+
 /* Looped transformer (Nanbeige4.3-3B: model_type nanbeige, num_loops 2, skip_loop_final_norm 0)
  * with a DFlash2 drafter whose taps span both loops: physical weights are shared across loops,
  * logical KV layers (n_phys * n_loops) are distinct, inter-loop final norm runs when not skipped,
