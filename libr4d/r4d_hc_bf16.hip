@@ -7802,7 +7802,12 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
                      && (((uintptr_t)h->data & 15u) == 0u) && (((uintptr_t)w->data & 15u) == 0u);
     const long hcg_rg = hcs ? (rows <= 16 ? 16 : (rows <= 32 ? 32 : 48)) : (rows <= 8 ? rows : 8);
     const long hcg_gy = (rows + hcg_rg - 1) / hcg_rg;
-    if (fuses && (!injp || (f8 && n != 8LL * kThreads) || rows > kFusedMaxRows)
+    /* The same rule with and without `injp`: hc_write_read reads with the kernels hc_read would
+     * pick, so its bytes are the pair's. Forms G, S and B3 are not byte-identical to the per-row
+     * kernels (r4d_selftest's hc_decode_forms), so a write that moved the read onto the per-row
+     * one-grid form at n=2048 changed `d` and `x` against hc_write + hc_read. Where G or S serves,
+     * hc_write_kernel runs in front of it below, as at n=2560. */
+    if (fuses
         && (((uintptr_t)down->data & 15u) == 0u) && (((uintptr_t)up->data & 15u) == 0u)
         && lr % kHcGTile == 0 && lr <= 2L * kThreads
         && (hcg_nt + 1) * hcg_gy <= (long)kHcGTilesMax
@@ -7820,9 +7825,10 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
                      && (hrow % 2) == 0 && (xrow % 2) == 0;
     const bool tiled  = can_tile && !hcg && rows >= (fuses ? kFusedMaxRows + 1 : kDecMinRows);
     const bool ch_dec = chain && rows <= 64;
-    /* hc_write_read: the write rides kernel A's per-row form (hc_read_fused_kernel<..., WR=true>
-     * at E4M3 n=2048, or hc_read_aw_kernel for bf16 and other E4M3 shapes); tiled and other forms
-     * run hc_write_kernel in front (unfused pair). */
+    /* hc_write_read: the write rides kernel A's per-row form where the rule picks it
+     * (hc_read_fused_kernel<..., WR=true> at E4M3 n=2048 with RADIANCE_HC_G=0, or hc_read_aw_kernel
+     * for bf16 and other E4M3 shapes); forms G and S, the tiled forms and the rest run
+     * hc_write_kernel in front (unfused pair). */
     bool aw = false;
     long long iprow = 0;
     if (injp) {
