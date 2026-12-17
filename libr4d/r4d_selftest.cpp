@@ -22831,36 +22831,59 @@ static void mtp_enter_check(const Plugin& pl, int64_t M, bool f8, bool flat, int
     dfree_all();
 }
 
-/* The bf16 gated residual's chained kernels and fused hc_write_read_bf16: compare unfused
- * hc_write_bf16 + hc_read_bf16 (plain and chained) against hc_write_read_bf16 (plain and chained)
- * on a real stream. Every pass must produce byte-identical h, x, inj, q, qs, rq, rqs; chain=1 must
- * dispatch distinct kernel pointers from chain=0; and at M <= 8, hc_write_read_bf16 must fold the
- * write into kernel A (two dispatches, not three). */
+/* The gated residual's chained kernels and fused hc_write_read: compare unfused hc_write_bf16 +
+ * hc_read (plain and chained) against hc_write_read (plain and chained) on a real stream, over bf16
+ * mixing matrices or (`f8`) E4M3 ones. Every pass must produce byte-identical h, x, inj, q, qs, rq,
+ * rqs, and chain=1 must dispatch distinct kernel pointers from chain=0. hc_write_read reads with
+ * the kernels hc_read picks: where that is decode form G or S (hc 4 at n 2048 or 2560, not
+ * byte-identical to the per-row kernels) it issues the write in front, as many dispatches as the
+ * pair; elsewhere, to eight rows, it folds the write into kernel A, one dispatch fewer. */
 static void hc_bf16_wread_and_chain(const Plugin& pl, hipStream_t hs, int64_t M, int64_t n,
-                                    int64_t lr, bool i8) {
-    const std::string nm = fmt("hc_write_read_bf16 and bf16 hc chain at n %lld, lr %lld, M=%lld, %s",
-                               (long long)n, (long long)lr, (long long)M, i8 ? "int8" : "E4M3");
+                                    int64_t lr, bool i8, bool f8 = false) {
+    const std::string nm = fmt("hc_write_read_%s and %s hc chain at n %lld, lr %lld, M=%lld, %s",
+                               f8 ? "e4m3" : "bf16", f8 ? "E4M3-mixer" : "bf16", (long long)n,
+                               (long long)lr, (long long)M, i8 ? "int8" : "E4M3");
     const RadKernelInfo* rw  = find(pl, "hc_write_bf16");
-    const RadKernelInfo* rr  = find(pl, "hc_read_bf16");
-    const RadKernelInfo* rwr = find(pl, "hc_write_read_bf16");
+    const RadKernelInfo* rr  = find(pl, f8 ? "hc_read_e4m3" : "hc_read_bf16");
+    const RadKernelInfo* rwr = find(pl, f8 ? "hc_write_read_e4m3" : "hc_write_read_bf16");
     if (!rw || !rr || !rwr) { skip(nm.c_str(), "row absent"); return; }
     const int64_t hc = 4, HN = hc * n, grp = 128, nkb = n / grp;
-    StXorShift64 rnd(0x9E3779B97F4A7C15ull ^ (uint64_t)M ^ ((uint64_t)n << 16) ^ (i8 ? 1u : 0u));
+    StXorShift64 rnd(0x9E3779B97F4A7C15ull ^ (uint64_t)M ^ ((uint64_t)n << 16) ^ (i8 ? 1u : 0u)
+                     ^ (f8 ? 2u : 0u));
     std::vector<uint16_t> h_init((size_t)(M * HN)), y_prev((size_t)(M * n)), injp((size_t)(M * hc));
     for (auto& v : h_init) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 400.0f);
     for (auto& v : y_prev) v = h_to_bf16((float)((int)(rnd() % 2001) - 1000) / 500.0f);
     for (auto& v : injp)   v = h_to_bf16(0.2f + 1.6f * (float)(rnd() % 1000) / 1000.0f);
     std::vector<float> wg((size_t)HN);
     for (auto& v : wg) v = (float)((int)(rnd() % 201) - 100) / 1000.0f;
-    std::vector<uint16_t> down((size_t)(lr * HN)), up((size_t)(HN * lr)), injw((size_t)(hc * HN));
-    for (auto& v : down) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 4000.0f);
-    for (auto& v : up)   v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 4000.0f);
+    std::vector<uint16_t> down, up, injw((size_t)(hc * HN));
+    /* E4M3 rows as hc_decode_forms builds them: codes, then the f32 group scales. */
+    std::vector<uint8_t> down8, up8;
+    auto plane = [&](int64_t rows, int64_t K, int64_t G, int64_t ld) {
+        std::vector<uint8_t> b((size_t)(rows * ld), 0);
+        for (int64_t r0 = 0; r0 < rows; ++r0) {
+            uint8_t* row = b.data() + r0 * ld;
+            for (int64_t k = 0; k < K; ++k) row[k] = (uint8_t)(8 + rnd() % 111) | ((rnd() & 1) ? 0x80u : 0u);
+            float* sc = (float*)(row + K);
+            for (int64_t g = 0; g < K / G; ++g) sc[g] = 0.002f + 0.004f * (float)(rnd() % 1000) / 1000.0f;
+        }
+        return b;
+    };
+    if (f8) {
+        down8 = plane(lr, HN, r4d_hc8::down_group(HN), r4d_hc8::row_bytes(HN, r4d_hc8::down_group(HN)));
+        up8   = plane(HN, lr, r4d_hc8::up_group(lr), r4d_hc8::row_bytes(lr, r4d_hc8::up_group(lr)));
+    } else {
+        down.resize((size_t)(lr * HN));
+        up.resize((size_t)(HN * lr));
+        for (auto& v : down) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 4000.0f);
+        for (auto& v : up)   v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 4000.0f);
+    }
     for (auto& v : injw) v = h_to_bf16((float)((int)(rnd() % 201) - 100) / 50000.0f);
 
     const size_t hb = h_init.size() * 2, xb = y_prev.size() * 2, ib = injp.size() * 2,
                  qb = (size_t)(M * n), sb = (size_t)(M * nkb * 4);
     void* d_h = dalloc(hb), *d_x = dalloc(xb), *d_injp = dput(injp), *d_w = dput(wg);
-    void* d_dn = dput(down), *d_up = dput(up), *d_iw = dput(injw);
+    void* d_dn = f8 ? dput(down8) : dput(down), *d_up = f8 ? dput(up8) : dput(up), *d_iw = dput(injw);
     void* d_inj = dalloc(ib), *d_q = dalloc(qb), *d_qs = dalloc(sb);
     void* d_rq = dalloc(qb), *d_rs = dalloc(sb);
     struct FreeGuard { ~FreeGuard() { dfree_all(); } } guard;
@@ -22874,7 +22897,8 @@ static void hc_bf16_wread_and_chain(const Plugin& pl, hipStream_t hs, int64_t M,
     std::vector<RadTensor> tw = { T(d_x, RAD_BF16, { M, n }), T(d_injp, RAD_BF16, { M, hc }),
                                   T(d_h, RAD_BF16, { M, HN }) };
     std::vector<RadTensor> tr = { T(d_h, RAD_BF16, { M, HN }), T(d_w, RAD_F32, { HN }),
-                                  T(d_dn, RAD_BF16, { lr, HN }), T(d_up, RAD_BF16, { HN, lr }),
+                                  T(d_dn, f8 ? RAD_F8E4M3 : RAD_BF16, { lr, HN }),
+                                  T(d_up, f8 ? RAD_F8E4M3 : RAD_BF16, { HN, lr }),
                                   T(d_iw, RAD_BF16, { hc, HN }), T(d_x, RAD_BF16, { M, n }),
                                   T(d_inj, RAD_BF16, { M, hc }), T(d_q, qdt, { M, n }),
                                   T(d_qs, RAD_F32, { M, nkb }), T(d_rq, qdt, { M, n }),
@@ -22899,7 +22923,7 @@ static void hc_bf16_wread_and_chain(const Plugin& pl, hipStream_t hs, int64_t M,
         std::vector<RadParam> pw = { PI("M", M), PI("n", n), PI("hc", hc), PS("dtype", "bf16") };
         std::vector<RadParam> pr = { PI("M", M), PI("n", n), PI("hc", hc), PI("lowrank", lr),
             PF("eps", 1e-6), PS("dtype", "bf16"), PF("wadd", 1.0), PI("inject", 1),
-            PI("group", grp), PI("rotate", 1), PS("mix", "bf16") };
+            PI("group", grp), PI("rotate", 1), PS("mix", f8 ? "e4m3" : "bf16") };
         if (chain) { pw.push_back(PI("chain", 1)); pr.push_back(PI("chain", 1)); }
 
         const void* fns[16] = {};
@@ -22955,13 +22979,22 @@ static void hc_bf16_wread_and_chain(const Plugin& pl, hipStream_t hs, int64_t M,
         if (out[p].rq != out[0].rq)   bad += fmt(" rq(p%d)", p);
         if (out[p].rs != out[0].rs)   bad += fmt(" rs(p%d)", p);
     }
-    /* libr4d folds hc_write_read_bf16 into 2 logged R4D_EMIT dispatches; libhalo uses a 3-kernel
-     * hcf_normdec + down + upmix split via triple-chevron launches (not logged by pl.record). */
+    /* libr4d's logged R4D_EMIT dispatches: the pair's count where decode forms G and S serve (the
+     * write in front; RADIANCE_HC_G=0 takes n 2048 off them), one fewer where the write folds into
+     * kernel A. libhalo uses a 3-kernel hcf_normdec + down + upmix split via triple-chevron launches
+     * (not logged by pl.record). */
     if (pl.record && !g_halo) {
+        static const bool hcg_off = [] {
+            const char* e = std::getenv("RADIANCE_HC_G");
+            return e && e[0] == '0' && !e[1];
+        }();
+        const bool g_rule = n == 2560 || (n == 2048 && !hcg_off);
+        const int fewer = (M <= 8 && !g_rule) ? 1 : 0;
         if (out[1].fns == out[0].fns) bad += " unfused-chain-same-fn";
         if (out[3].fns == out[2].fns) bad += " fused-chain-same-fn";
-        if (M <= 8 && (out[2].nd != 2 || out[3].nd != 2))
-            bad += fmt(" fused-nd(%d,%d!=2)", out[2].nd, out[3].nd);
+        if (out[2].nd != out[0].nd - fewer || out[3].nd != out[1].nd - fewer)
+            bad += fmt(" fused-nd(%d,%d against the pair's %d,%d less %d)", out[2].nd, out[3].nd,
+                       out[0].nd, out[1].nd, fewer);
     }
     int64_t nz = 0;
     for (uint8_t v : out[0].q) nz += v != 0;
@@ -40361,6 +40394,20 @@ static void device_phase(const Plugin& pl) {
             (void)hipStreamDestroy(hs);
         } else {
             ok("hc_write_read_bf16 stream", false, "hipStreamCreate failed");
+        }
+    }
+    if (sel("hc_write_read_e4m3")) {
+        if (!g_case) std::printf("\nhc_write_read_e4m3 against hc_write_bf16 + hc_read_e4m3, at "
+                                 "Qwen4-35B-A3B's and Flash-Next's shapes\n");
+        hipStream_t hs = nullptr;
+        if (hipStreamCreate(&hs) == hipSuccess) {
+            for (int64_t m : { 1, 2, 3, 4, 8, 9, 16 })
+                for (bool i8 : { false, true }) hc_bf16_wread_and_chain(pl, hs, m, 2048, 256, i8, true);
+            for (int64_t m : { 1, 4 })
+                hc_bf16_wread_and_chain(pl, hs, m, 2560, 320, false, true);
+            (void)hipStreamDestroy(hs);
+        } else {
+            ok("hc_write_read_e4m3 stream", false, "hipStreamCreate failed");
         }
     }
 
