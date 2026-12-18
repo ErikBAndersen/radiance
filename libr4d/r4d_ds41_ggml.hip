@@ -2553,6 +2553,36 @@ __device__ __forceinline__ void md_task(const uint8_t* wb, long long w_ld, int n
     }
 }
 
+/* md_task for a row of at most 16 units (K <= 512: the routed down projection of a 512-wide expert), one
+ * token: md_task would leave lanes 16-31 idle, so each half of the wave takes RPW rows of its own, lane
+ * l running unit l & 15 of its half's rows. A lane's sum is md_task's for that (row, unit): its one unit,
+ * by md_step / md_unit, from zero. */
+template <int T, int RPW>
+__device__ __forceinline__ void md_task_h(const uint8_t* wb, long long w_ld, int n0, int N, int UK, int ul,
+                                          const float* xs, int K, const void* tab, float (&acc)[RPW][1]) {
+    bool ok[RPW];
+    const uint8_t* wr[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        ok[r] = n0 + r < N && ul < UK;
+        wr[r] = wb + (long long)(ok[r] ? n0 + r : 0) * w_ld;
+    }
+    md_step<T, RPW, 1, 1, 0>(wr, ok, ul, UK, xs, K, 1, tab, acc);
+}
+
+/* A half wave's sum, lane 0 for lanes 0-15 and lane 16 for lanes 16-31: r4d_wave_sum without its first
+ * exchange (xor 16), the same lanes and order within each row of sixteen. Where the other half of the wave
+ * holds zeros, as md_task leaves lanes 16-31 of a row of at most 16 units, r4d_wave_sum's first add is
+ * v + 0, which is v (a sum here is never -0: it starts at +0 and an add of -0 to it gives +0), so lane 0
+ * gets r4d_wave_sum's value bit for bit. */
+__device__ __forceinline__ float md_half_sum(float v) {
+    v = r4d_dpp_xor_add<0x168>(v);         /* xor 8 */
+    v = r4d_dpp_xor_add<0x164>(v);         /* xor 4 */
+    v = r4d_dpp_xor_add<0x162>(v);         /* xor 2 */
+    v = r4d_dpp_xor_add<0x161>(v);         /* xor 1 */
+    return v;
+}
+
 /* The last eight units of four rows in one step, for a row of 32 q + 8 units: md_task runs those
  * on lanes 0-7 and leaves the other 24 idle, a quarter of a 72-unit row's steps. Here lane 8 q + j
  * runs unit U0 + j of row n0 + q on that row's sum of lane j, which a lane exchange brings over and
@@ -3196,12 +3226,16 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
         if (CH::on) r4d_chain_done();
         return;
     }
-    const int TPS = (A.N + RPW - 1) / RPW;               /* tasks a segment */
+    const int UK = A.K / Q::QK * Q::UPB;
+    /* One token's rows of at most 16 units: a task is 2 RPW rows, RPW a half wave (md_task_h). */
+    constexpr bool HOK = !DOT && XMX == 1 && T != GG_IQ1_S && T != GG_IQ2_XXS && T != GG_IQ3_XXS;
+    const bool half = HOK && UK <= 16;                   /* block-uniform */
+    const int RPT = half ? 2 * RPW : RPW;                /* rows a task */
+    const int TPS = (A.N + RPT - 1) / RPT;               /* tasks a segment */
     const long long W = (long long)ns * TPS, GW = (long long)gridDim.x * NW;
     const long long gb = (long long)blockIdx.x * NW;
     const long long bt0 = W * gb / GW, bt1 = W * (gb + NW) / GW;
     const long long wt0 = W * (gb + wave) / GW, wt1 = W * (gb + wave + 1) / GW;
-    const int UK = A.K / Q::QK * Q::UPB;
     uint8_t* wbuf = A.raw_off >= 0 ? gg_smem + A.raw_off + wave * A.raw_wave : nullptr;
     uint32_t rr[2][UF][RPW][3];          /* the dot path's task ring (mdd_pipe) */
     int pr_sg = -1, pr_t = -1;
@@ -3297,6 +3331,25 @@ __global__ __launch_bounds__(NW * 32) void gg_md_kernel(GgMdArgs A) {
                             if (q >= nr || n0 + q >= A.N) continue;
                             const float v = r4d_wave_sum(a4[q]);
                             if (lane == 0) gg_put(A.y + (long long)s_lr[sj] * A.y_ld + n0 + q, v);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if constexpr (HOK) {
+                if (half) {
+                    const int hr = (lane >> 4) * RPW;    /* this half's first row of the task */
+                    for (int ti = ta; ti < tc; ++ti) {
+                        const int n0 = ti * RPT + hr;
+                        float acc[RPW][1];
+#pragma unroll
+                        for (int r = 0; r < RPW; ++r) acc[r][0] = 0.0f;
+                        md_task_h<T, RPW>(wb, A.w_ld, n0, A.N, UK, lane & 15, xr, A.K, gg_smem, acc);
+#pragma unroll
+                        for (int r = 0; r < RPW; ++r) {
+                            const float v = md_half_sum(acc[r][0]);
+                            if ((lane & 15) == 0 && n0 + r < A.N)
+                                gg_put(A.y + (long long)s_lr[sj] * A.y_ld + n0 + r, v);
                         }
                     }
                     continue;
