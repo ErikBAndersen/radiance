@@ -6,9 +6,38 @@ architecture converts to a Radiance container with one command and no recipe, an
 blocks (Q4_K, Q5_K, IQ4_XS, ...) with native kernels. A fine-tune can run on Radiance the day its GGUF appears, and
 you can compare Radiance and llama.cpp on the **same file**.
 
-Everything else is upstream Radiance 2.9.0. Fixes that are not GGUF-specific go upstream as pull requests (for
-example [#1319](https://codeberg.org/StillDeadcode/radiance/pulls/1319): `draft-suffix-max` 16 or more corrupts
-output on Qwen4).
+Everything else is upstream Radiance 2.10.1, plus four fixes that are open upstream as pull requests:
+[#1338](https://codeberg.org/StillDeadcode/radiance/pulls/1338) (the fused MoE gate_up, by its author), [#1351](https://codeberg.org/StillDeadcode/radiance/pulls/1351), [#1352](https://codeberg.org/StillDeadcode/radiance/pulls/1352) and
+[#1362](https://codeberg.org/StillDeadcode/radiance/pulls/1362). Fixes that are not GGUF-specific go upstream as pull requests. The 2.9.0-based version of this
+fork is on branch `gguf-onramp`.
+
+To keep stock Radiance instead, [radiance-gguf-pack](https://codeberg.org/ErikBAndersen/radiance-gguf-pack) serves
+Llama, Mistral and Qwen3 dense GGUFs as plugins for the unmodified 2.10.1 image.
+
+## Results: one GGUF, every engine
+
+Qwen4-35B-A3B, unsloth's UD-Q4_K_XL GGUF, on one Radeon AI PRO R9700 (power cap 240 W): the same file in every
+engine. Quality is the KL divergence of each engine's next-token distribution from a CPU F32 run of the same GGUF,
+at 2,400 positions of code, agent, chat, prose and non-English text (lower is better). Decode is one request,
+greedy, measured twice.
+
+| engine, same GGUF | decode tok/s | prefill 16K tok/s | KL vs the F32 run [95%] | top-1 agreement |
+|---|---|---|---|---|
+| llama.cpp HIP (1f48d0c2d), bf16 KV | 55.3 / 62.6 | 3131 / 3190 | 0.0529 [0.0380, 0.0701] | 93.7 % |
+| llama.cpp HIP, f16 KV | 62.5 / 62.5 | 3181 / 3140 | not measured | |
+| llama.cpp Vulkan (3a4d30417), bf16 KV | 70.6 / 85.8 | 2052 / 2168 | 0.0461 [0.0328, 0.0618] | 93.9 % |
+| llama.cpp Vulkan, f16 KV | 80.7 / 87.0 | 2895 / 3003 | not measured | |
+| **Radiance, this branch** | **122.4 / 122.4** | **7134 / 7133** | 0.0511 [0.0392, 0.0645] | 93.4 % |
+
+- Radiance's quality is at parity with llama.cpp's: its KL is 0.965 times llama.cpp HIP's, [0.801, 1.172].
+- The Radiance row runs with `RADIANCE_GGML_CHAIN=1` and `R4D_ATTN_GQ_CHAIN=1` in the server's environment (both
+  off by default). It was measured in a later session than the llama.cpp rows; the previous build, measured beside
+  it, repeated its earlier 107.9 / 107.7 tok/s there as 108.0 / 107.8.
+- This branch's last commit (#1362) changes the rounding of one decode kernel. Its prefill positions above are
+  identical to the previous build's, and at every greedy decode step, scored against the same F32 run, it is as
+  close as the previous build was (KL difference +0.0004 [-0.0057, +0.0069] over 789 shared steps).
+- Re-quantising the same GGUF to Radiance's own 4-bit encodings decodes at 144.5 tok/s but is 2.4 times further from
+  the F32 run; IQ4R-V4 converted from the BF16 release decodes at 157.6 tok/s at 1.8 times the KL.
 
 ## Convert and serve a GGUF
 
