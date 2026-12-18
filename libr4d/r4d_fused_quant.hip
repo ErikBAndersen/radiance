@@ -367,6 +367,15 @@ __global__ __launch_bounds__(1024) void r4dchain_gated_quant(R4D_GQ_PARAMS) {
                                             ucap);
     r4d_chain_done();
 }
+/* The unrotated forms' chained launch (the bf16 gated product a GGUF trunk's routed down projection
+ * reads; r4d_rows.cpp's RADIANCE_GGML_CHAIN), with the full acquire: these instantiations are not in
+ * the scalar-load audit. */
+template <int ACT, bool I8 = false>
+__global__ __launch_bounds__(1024) void r4dchain_gated_quant_plain(R4D_GQ_PARAMS) {
+    r4d_chain_wait();
+    gated_quant_fp8_body<ACT, false, I8, 1u>(gu, y, q, s, M, n, nkb, gu_ld, y_ld, q_ld, s_ld, gcap, ucap);
+    r4d_chain_done();
+}
 #undef R4D_GQ_PARAMS
 
 // -------------------------------------------------- gate . x -> quant, two source buffers
@@ -1110,6 +1119,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
         gx  = (uint32_t)((M + rpb - 1) / rpb);
     }
     const bool ch = chain && rot && M <= (wide ? 64 : 64 * 16);
+    const bool chp = chain && !rot && !wide && M <= 64 * 16;     /* the unrotated forms' chained launch */
 #define R4D_GQ_K(K_)                                                                            \
     emit_rc = R4D_EMIT(stream, K_, dim3(gx), dim3(thr),                                         \
                        0, (const uint16_t*)gu, (uint16_t*)y, (uint8_t*)q,                      \
@@ -1124,7 +1134,9 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     do { if (wide) R4D_GQ_C(a, true, 2u);                                                       \
          else if (rot && i8) R4D_GQ_C(a, true, 1u);                                             \
          else if (rot) R4D_GQ_C(a, false, 1u);                                                  \
+         else if (i8 && chp) R4D_GQ_K((r4dchain_gated_quant_plain<a, true>));                   \
          else if (i8) R4D_GQ_R(a, false, true, 1u);                                             \
+         else if (chp) R4D_GQ_K((r4dchain_gated_quant_plain<a, false>));                        \
          else R4D_GQ_R(a, false, false, 1u); } while (0)
     if (mode == 0)      R4D_GQ(0);
     else if (mode == 1) R4D_GQ(1);
