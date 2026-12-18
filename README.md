@@ -6,7 +6,7 @@ architecture converts to a Radiance container with one command and no recipe, an
 blocks (Q4_K, Q5_K, IQ4_XS, ...) with native kernels. A fine-tune can run on Radiance the day its GGUF appears, and
 you can compare Radiance and llama.cpp on the **same file**.
 
-Everything else is upstream Radiance 2.10.1, plus four fixes that are open upstream as pull requests:
+Everything else is upstream Radiance 2.10.1, plus four fixes that upstream accepted on 2026-12-18 for its next release:
 [#1338](https://codeberg.org/StillDeadcode/radiance/pulls/1338) (the fused MoE gate_up, by its author), [#1351](https://codeberg.org/StillDeadcode/radiance/pulls/1351), [#1352](https://codeberg.org/StillDeadcode/radiance/pulls/1352) and
 [#1362](https://codeberg.org/StillDeadcode/radiance/pulls/1362). Fixes that are not GGUF-specific go upstream as pull requests. The 2.9.0-based version of this
 fork is on branch `gguf-onramp`.
