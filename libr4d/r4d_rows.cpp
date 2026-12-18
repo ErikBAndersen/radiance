@@ -6229,8 +6229,8 @@ extern "C" int rad_kernel_concurrent(int i) {
     return 1;
 }
 
-/* R4D_ATTN_GQ_CHAIN=1 (read once a process): the gated decode attention rows at four ranks chain
- * (rad_kernel_chain below). Unset, they stay plain, as before. */
+/* R4D_ATTN_GQ_CHAIN=1 (read once a process): the gated decode attention rows at four ranks, and
+ * Qwen4-35B-A3B's, chain (rad_kernel_chain below). Unset, they stay plain, as before. */
 static int r4d_attn_gq_chain_on(void) {
     static const int on = [] {
         const char* e = std::getenv("R4D_ATTN_GQ_CHAIN");
@@ -6459,6 +6459,16 @@ extern "C" int rad_kernel_chain(int i) {
             "attn_decode_ghq_h256_gqa6_bs4_bf16kv", "attn_decode_ghq_h256_gqa6_bs4_i8",
             "attn_decode_ghq_h256_gqa6_bs4_i4r",    "attn_decode_ghq_h256_gqa6_bs4_i6r",
             "attn_decode_ghq_h256_gqa12_i8",
+            /* ...and Qwen4-35B-A3B's at one or two ranks (gqa 8) and at four (gqa 4), the same
+             * launcher (r4d_attn_paged_gqa8.hip) and chained forms */
+            "attn_decode_gq_h256_gqa8_bs4_bf16kv",  "attn_decode_gq_h256_gqa8_bs4_i8",
+            "attn_decode_gq_h256_gqa8_bs4_i4r",     "attn_decode_gq_h256_gqa8_bs4_i6r",
+            "attn_decode_ghq_h256_gqa8_bs4_bf16kv", "attn_decode_ghq_h256_gqa8_bs4_i8",
+            "attn_decode_ghq_h256_gqa8_bs4_i4r",    "attn_decode_ghq_h256_gqa8_bs4_i6r",
+            "attn_decode_gq_h256_gqa4_bs4_bf16kv",  "attn_decode_gq_h256_gqa4_bs4_i8",
+            "attn_decode_gq_h256_gqa4_bs4_i4r",     "attn_decode_gq_h256_gqa4_bs4_i6r",
+            "attn_decode_ghq_h256_gqa4_bs4_bf16kv", "attn_decode_ghq_h256_gqa4_bs4_i8",
+            "attn_decode_ghq_h256_gqa4_bs4_i4r",    "attn_decode_ghq_h256_gqa4_bs4_i6r",
         };
         for (const char* p : kGated)
             if (std::strcmp(k->name, p) == 0) return 2;
