@@ -3,7 +3,7 @@
 This fork loads llama.cpp GGUF files directly. One `rad-convert` command turns a GGUF of a supported
 architecture into a Radiance `.rad` container, with no recipe, and the card serves the GGUF's own
 block types (Q4_K, IQ4_XS, ...) with native kernels. Everything else is upstream Radiance 2.10.1
-(plus the open upstream fixes the README lists); fixes that are not GGUF-specific go upstream as pull requests.
+(plus the upstream fixes the README lists, accepted for the next release); fixes that are not GGUF-specific go upstream as pull requests.
 
 Written for an AMD Radeon AI PRO R9700 (RDNA4, `gfx1201`, 32 GB). Configuration keys mentioned here
 are documented in [`GUIDE.md`](GUIDE.md); the tools in [`TOOLS.md`](TOOLS.md).
