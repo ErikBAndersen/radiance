@@ -6897,6 +6897,28 @@ extern "C" int rad_kernel_chain(int i) {
     if (ds41_shared)
         for (const char* p : kChainedDs41Shared)
             if (std::strcmp(k->name, p) == 0) return 2;
+    /* The GGML-coded linears, lm_head and routed experts of both bands, and the unrotated gated
+     * product, at RADIANCE_GGML_CHAIN=1. A plugin that declares its GGML ops over prefill heights as
+     * well (qwen4exp) resolves them to the tiled rows, whose launchers run the same decode kernels at
+     * decode heights; kChainedDs41Shared names only the gemv rows. gated_quant_fp8's unrotated form
+     * (the bf16 product a GGUF trunk's routed down projection reads) has its own chained launch.
+     * Chaining moves no arithmetic. Measured on Qwen4-35B-A3B UD-Q4_K_XL (one R9700, one sequence):
+     * decode 111.0 -> 114.3 tok/s, every logprob bit-identical; the other plugins that issue these
+     * rows are not measured, hence the gate (as for RADIANCE_DS41_CHAIN above). */
+    static const bool ggml_chain = [] {
+        const char* s = std::getenv("RADIANCE_GGML_CHAIN");
+        return s && !std::strcmp(s, "1");
+    }();
+    static const char* const kChainedGgml[] = {
+        "gemm_nt_ggml_qk256_gemv", "gemm_nt_ggml_qk32_gemv", "logits_gemm_ggml_qk256_gemv",
+        "logits_gemm_ggml_qk32_gemv", "moe_gemm_ggml_qk256_gemv", "moe_gemm_ggml_qk32_gemv",
+        "gemm_nt_ggml_qk256_tiled", "gemm_nt_ggml_qk32_tiled", "logits_gemm_ggml_qk256_tiled",
+        "logits_gemm_ggml_qk32_tiled", "moe_gemm_ggml_qk256_tiled", "moe_gemm_ggml_qk32_tiled",
+        "gated_quant_fp8",
+    };
+    if (ggml_chain)
+        for (const char* p : kChainedGgml)
+            if (std::strcmp(k->name, p) == 0) return 2;
     return 0;
 }
 
