@@ -21,6 +21,11 @@
  *     weights 1 / (e + 8)), 81920 sorted rows.
  *   dense q8_0 K = 640, N = 2560 at M = 1024, 4096, 8192 (the shared expert's down projection); q5_1 at
  *     M = 4096.
+ *   dec <type> K N: a decode step's routed experts on the gemv row (Qwen4-35B-A3B UD-Q4_K_XL: one token at
+ *     top 8 over 256 experts; gate|up q4_K / q5_K at K = 2048, N = 1024; down q6_K / q5_K at K = 512,
+ *     N = 2048), timed over 32 routings with no expert shared (dec_case).
+ *   ddec q8_0 K N: the same model's Q8_0 trunk at one token (out_proj / o_proj [2048, 4096], an in_proj-sized
+ *     [8192, 2048], [2048, 2048]), timed through 16 matrices (ddec_case).
  * Timing: 3 warm-up calls, then 20 calls each between two events; the median and the minimum a call. It is
  * the op's time on an otherwise idle card, not a claim about a serve step.
  */
@@ -34,6 +39,7 @@
 #include "lq_ggml_planes.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -51,13 +57,15 @@ namespace {
 
 struct Lib {
     KernelPlugin p;
-    const RadKernelInfo *moe32 = nullptr, *moe256 = nullptr, *gemm32 = nullptr;
+    const RadKernelInfo *moe32 = nullptr, *moe256 = nullptr, *gemm32 = nullptr, *moe32g = nullptr, *moe256g = nullptr;
     std::string path;
     explicit Lib(const char* f) : path(f) {
         p.open_or_throw(f, false);
         moe32 = p.row_or_throw("moe_gemm_ggml_qk32_tiled");
         moe256 = p.row_or_throw("moe_gemm_ggml_qk256_tiled");
         gemm32 = p.row_or_throw("gemm_nt_ggml_qk32_tiled");
+        moe32g = p.row_or_throw("moe_gemm_ggml_qk32_gemv");
+        moe256g = p.row_or_throw("moe_gemm_ggml_qk256_gemv");
     }
 };
 
@@ -92,11 +100,11 @@ struct Weights {
         for (size_t b = 0; b < nb; ++b) {
             uint8_t* p = &w[b * (size_t)bb];
             const uint16_t d = (uint16_t)(0x1c00u + splitmix(s) % 0x0800u);   /* [2^-8, 2^-7) */
-            std::memcpy(p, &d, 2);
+            std::memcpy(p + (ty == 14 ? 208 : 0), &d, 2);   /* q6_K keeps its d last */
             if (ty == 7) {   /* q5_1: m = -16 d, give or take 2% */
                 const uint16_t m = (uint16_t)(0x8000u | (uint16_t)(d + 0x1000u + splitmix(s) % 41u - 20u));
                 std::memcpy(p + 2, &m, 2);
-            } else if (ty == 12) {   /* q4_K: dmin */
+            } else if (ty == 12 || ty == 13) {   /* q4_K, q5_K: dmin */
                 const uint16_t dm = (uint16_t)(0x1c00u + splitmix(s) % 0x0800u);
                 std::memcpy(p + 2, &dm, 2);
             }
@@ -281,6 +289,103 @@ void moe_case(const char* label, std::vector<Lib*>& libs, const Weights& W, cons
     report(label, names, runs, errs, 2.0 * (double)T * N * K);
 }
 
+/* A decode step's routed experts (Qwen4-35B-A3B: one token at top 8 over 256 experts, the gemv row): gate_up
+ * reads the token's one row (a_order token), down the 8 activated rows (a_order sorted). Routing g of G = ne /
+ * top_k takes experts g, g + G, ..., none shared, and the timed loop walks all G, so each call streams its 8
+ * experts' weights from DRAM (G x 8 experts are past the card's 64 MiB cache). A call's time is a loop of
+ * reps x G back-to-back launches over the host clock, the median of 5 loops: the launches' overhead is in it,
+ * the same for both libraries. The outputs of all G routings are compared. */
+void dec_case(const char* label, std::vector<Lib*>& libs, const Weights& W, bool token_order, int top_k,
+              RadStream s) {
+    const int ne = W.ne, N = W.N, K = W.K, G = ne / top_k, T = top_k, xr = token_order ? 1 : T;
+    const auto x = acts(xr, K, 0xdec0u + W.type + (uint64_t)K);
+    std::vector<int32_t> sorted((size_t)T);
+    for (int i = 0; i < T; ++i) sorted[(size_t)i] = i;   /* one token: sorted row i is slot i */
+    RadDevPool d;
+    void* dw = d.put(W.w.data(), W.w.size(), s);
+    void* dx = d.put(x.data(), x.size() * 2, s);
+    void* dso = d.put(sorted.data(), sorted.size() * 4, s);
+    void* dy = d.put(nullptr, (size_t)T * N * 2, s);
+    std::vector<std::vector<int32_t>> offs((size_t)G);
+    std::vector<void*> dof((size_t)G);
+    for (int g = 0; g < G; ++g) {
+        std::vector<int32_t>& off = offs[(size_t)g];
+        off.assign((size_t)ne + 1, 0);
+        int32_t at = 0;
+        for (int e = 0; e < ne; ++e) {
+            off[(size_t)e] = at;
+            if (e % G == g) ++at;
+        }
+        off[(size_t)ne] = at;
+        dof[(size_t)g] = d.put(off.data(), off.size() * 4, s);
+    }
+    RadTensor Wt{};
+    Wt.data = dw; Wt.dtype = RAD_U8; Wt.rank = 3;
+    Wt.shape[0] = ne; Wt.shape[1] = N; Wt.shape[2] = W.rb;
+    Wt.stride[0] = N * W.rb; Wt.stride[1] = W.rb; Wt.stride[2] = 1;
+    RadTensor so{};
+    so.data = dso; so.dtype = RAD_I32; so.rank = 1; so.shape[0] = T; so.stride[0] = 1;
+    std::vector<std::array<RadTensor, 5>> ts((size_t)G);
+    for (int g = 0; g < G; ++g) {
+        RadTensor of{};
+        of.data = dof[(size_t)g]; of.dtype = RAD_I32; of.rank = 1; of.shape[0] = ne + 1; of.stride[0] = 1;
+        ts[(size_t)g] = { rad_tensor_2d(dx, RAD_BF16, xr, K), Wt, so, of, rad_tensor_2d(dy, RAD_BF16, T, N) };
+    }
+    std::vector<RadParam> p = { RAD_STR("type", W.name), RAD_INT("N", N), RAD_INT("K", K), RAD_INT("n_expert", ne),
+                                RAD_INT("top_k", top_k), RAD_STR("a_order", token_order ? "token" : "sorted"),
+                                RAD_STR("dtype", "bf16") };
+    std::vector<RadArgs> as((size_t)G);
+    for (int g = 0; g < G; ++g) {
+        as[(size_t)g].t = ts[(size_t)g].data(); as[(size_t)g].n_t = 5;
+        as[(size_t)g].p = p.data(); as[(size_t)g].n_p = p.size();
+    }
+    std::vector<Probe> probes;   /* routings 0 and G / 2, every row */
+    for (int g : { 0, G / 2 })
+        for (int i = 0; i < T; ++i) probes.push_back({ g * T + i, g + i * G, token_order ? 0 : i });
+    std::vector<Run> runs;
+    std::vector<Err> errs;
+    std::vector<std::string> names;
+    for (Lib* L : libs) {
+        const RadKernelInfo* k = W.qk == 256 ? L->moe256g : L->moe32g;
+        Run r;
+        r.y.resize((size_t)G * T * N);
+        for (int g = 0; g < G && r.rc == RAD_OK; ++g) {
+            OK(rad_memset_async(dy, 0, (int64_t)T * N * 2, s));
+            r.rc = k->launch(&as[(size_t)g], s);
+            if (r.rc == RAD_OK) OK(rad_memcpy_async(&r.y[(size_t)g * T * N], dy, (int64_t)T * N * 2, s));
+            OK(rad_stream_sync(s));
+        }
+        if (r.rc == RAD_OK) {
+            const int reps = 10;
+            auto loop = [&]() -> int {
+                for (int i = 0; i < reps; ++i)
+                    for (int g = 0; g < G; ++g) {
+                        const int rc = k->launch(&as[(size_t)g], s);
+                        if (rc != RAD_OK) return rc;
+                    }
+                return RAD_OK;
+            };
+            OK(loop());
+            OK(rad_stream_sync(s));
+            std::vector<double> ms(5);
+            for (double& m : ms) {
+                const auto t0 = std::chrono::steady_clock::now();
+                OK(loop());
+                OK(rad_stream_sync(s));
+                m = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (reps * G);
+            }
+            std::sort(ms.begin(), ms.end());
+            r.t = { ms[2], ms[0] };
+            errs.push_back(check(W, x, r.y, N, probes));
+        } else {
+            errs.push_back({});
+        }
+        runs.push_back(std::move(r));
+        names.push_back(L->path);
+    }
+    report(label, names, runs, errs, 2.0 * (double)T * N * K);
+}
+
 void dense_case(const char* label, std::vector<Lib*>& libs, const Weights& W, int M, RadStream s) {
     const int N = W.N, K = W.K;
     const auto x = acts(M, K, 0xd0d0u + (uint64_t)M * 3 + W.type);
@@ -319,6 +424,72 @@ void dense_case(const char* label, std::vector<Lib*>& libs, const Weights& W, in
         names.push_back(L->path);
     }
     report(label, names, runs, errs, 2.0 * (double)M * N * K);
+}
+
+/* One-token GEMV through G distinct weight matrices (W's experts), so the timed loop streams them from memory
+ * as a decode step does (G x the matrix is past the last-level cache), not from cache. */
+void ddec_case(const char* label, std::vector<Lib*>& libs, const Weights& W, RadStream s) {
+    const int G = W.ne, N = W.N, K = W.K;
+    const auto x = acts(1, K, 0xdd0du + W.type + (uint64_t)K);
+    RadDevPool d;
+    void* dw = d.put(W.w.data(), W.w.size(), s);
+    void* dx = d.put(x.data(), x.size() * 2, s);
+    void* dy = d.put(nullptr, (size_t)N * 2, s);
+    std::vector<std::array<RadTensor, 3>> ts((size_t)G);
+    for (int g = 0; g < G; ++g)
+        ts[(size_t)g] = { rad_tensor_2d(dx, RAD_BF16, 1, K),
+                          rad_tensor_2d((uint8_t*)dw + (size_t)g * N * W.rb, RAD_U8, N, W.rb),
+                          rad_tensor_2d(dy, RAD_BF16, 1, N) };
+    std::vector<RadParam> p = { RAD_STR("type", W.name), RAD_INT("M", 1), RAD_INT("N", N), RAD_INT("K", K),
+                                RAD_STR("dtype", "bf16") };
+    std::vector<RadArgs> as((size_t)G);
+    for (int g = 0; g < G; ++g) {
+        as[(size_t)g].t = ts[(size_t)g].data(); as[(size_t)g].n_t = 3;
+        as[(size_t)g].p = p.data(); as[(size_t)g].n_p = p.size();
+    }
+    std::vector<Probe> probes;   /* matrices 0 and G / 2, row 0 of the output (y is [G][N]) */
+    for (int g : { 0, G / 2 }) probes.push_back({ g, g, 0 });
+    std::vector<Run> runs;
+    std::vector<Err> errs;
+    std::vector<std::string> names;
+    for (Lib* L : libs) {
+        Run r;
+        r.y.resize((size_t)G * N);
+        for (int g = 0; g < G && r.rc == RAD_OK; ++g) {
+            OK(rad_memset_async(dy, 0, (int64_t)N * 2, s));
+            r.rc = L->gemm32->launch(&as[(size_t)g], s);
+            if (r.rc == RAD_OK) OK(rad_memcpy_async(&r.y[(size_t)g * N], dy, (int64_t)N * 2, s));
+            OK(rad_stream_sync(s));
+        }
+        if (r.rc == RAD_OK) {
+            const int reps = 10;
+            auto loop = [&]() -> int {
+                for (int i = 0; i < reps; ++i)
+                    for (int g = 0; g < G; ++g) {
+                        const int rc = L->gemm32->launch(&as[(size_t)g], s);
+                        if (rc != RAD_OK) return rc;
+                    }
+                return RAD_OK;
+            };
+            OK(loop());
+            OK(rad_stream_sync(s));
+            std::vector<double> ms(5);
+            for (double& m : ms) {
+                const auto t0 = std::chrono::steady_clock::now();
+                OK(loop());
+                OK(rad_stream_sync(s));
+                m = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / (reps * G);
+            }
+            std::sort(ms.begin(), ms.end());
+            r.t = { ms[2], ms[0] };
+            errs.push_back(check(W, x, r.y, N, probes));
+        } else {
+            errs.push_back({});
+        }
+        runs.push_back(std::move(r));
+        names.push_back(L->path);
+    }
+    report(label, names, runs, errs, 2.0 * (double)N * K);
 }
 
 /* R rows on each of 32768 / R experts spread over ne. */
@@ -407,6 +578,26 @@ int main(int argc, char** argv) {
             if (cases.empty()) continue;
             const Weights W(m.name, m.type, 512, m.N, m.K, 0x77u + m.type * 131u + (uint64_t)m.K);
             for (const auto& c : cases) moe_case(c.first.c_str(), libs, W, c.second, s);
+        }
+        /* Qwen4-35B-A3B UD-Q4_K_XL's decode experts: gate|up [1024, 2048] q4_K (24 layers) or q5_K (16), down
+         * [2048, 512] q6_K (24) or q5_K (16). Two of the layer's 256 experts' weights in each table. */
+        struct DecTy { const char* name; uint32_t type; int N, K; bool tok; };
+        const DecTy decs[] = { { "q4_K", 12, 1024, 2048, true }, { "q5_K", 13, 1024, 2048, true },
+                               { "q6_K", 14, 2048, 512, false }, { "q5_K", 13, 2048, 512, false } };
+        for (const DecTy& dt : decs) {
+            std::snprintf(label, sizeof label, "dec %s K=%d N=%d", dt.name, dt.K, dt.N);
+            if (!want(label)) continue;
+            const Weights W(dt.name, dt.type, 256, dt.N, dt.K, 0x4e4u + dt.type * 17u + (uint64_t)dt.K);
+            dec_case(label, libs, W, dt.tok, 8, s);
+        }
+        /* Qwen4-35B-A3B's Q8_0 trunk at decode (one token): the GDN layers' out_proj and the attention o_proj
+         * [2048, 4096], and an in_proj-sized [8192, 2048]; 16 matrices a case (past the cache). */
+        struct DdTy { int N, K; };
+        for (const DdTy& dd : { DdTy{ 2048, 4096 }, DdTy{ 8192, 2048 }, DdTy{ 2048, 2048 } }) {
+            std::snprintf(label, sizeof label, "ddec q8_0 K=%d N=%d", dd.K, dd.N);
+            if (!want(label)) continue;
+            const Weights W("q8_0", 8, 16, dd.N, dd.K, 0xdd1u + (uint64_t)dd.K * 7u + (uint64_t)dd.N);
+            ddec_case(label, libs, W, s);
         }
         struct DenseTy { const char* name; uint32_t type; int M; };
         const DenseTy dens[] = { { "q8_0", 8, 1024 }, { "q8_0", 8, 4096 }, { "q8_0", 8, 8192 }, { "q5_1", 7, 4096 } };
