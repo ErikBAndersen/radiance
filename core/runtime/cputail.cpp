@@ -1091,12 +1091,20 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
                     });
                 break;
             }
-            const WMemb& m = wmemb_[(size_t)wmemb_head_[w]];
-            if (m.next >= 0) {
+            /* A weight read by two ops is in two tables (MoeQ's moe_gemm_q and the fused
+             * moe_gemm_q_gated list one run of gate_up). A pass the tail posts issues the plain
+             * form, so the entry read is the one of the table made first (the chain's last: new
+             * members go in front); the other holds the same address, which the mover keeps
+             * current in every table that lists the weight. */
+            int32_t mi = wmemb_head_[w];
+            int nt = 1;
+            while (wmemb_[(size_t)mi].next >= 0) { mi = wmemb_[(size_t)mi].next; ++nt; }
+            if (nt > 2) {
                 usable = false;
-                off(5, e, k, [&] { return std::string("in more than one weight table"); });
+                off(5, e, k, [&] { return std::string("in more than two weight tables"); });
                 break;
             }
+            const WMemb& m = wmemb_[(size_t)mi];
             const WeightTable& t = wtabs_[(size_t)m.slot];
             if (!t.dev || !t.checked) { all = false; usable = false; break; }
             ent[k] = (void**)t.dev + m.entry;

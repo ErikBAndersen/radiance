@@ -83,9 +83,10 @@ serve says why, once a rank and reason, e.g. `rank 0: cpu tail: layer 0 stays on
 640 > kCtFbFf 512, ...`; so does a bound layer whose experts' weights the CPU cannot read
 (`layer N binds, but K of M experts stay on the card: ...`). A layer where that is every expert is
 not posted at all (`layer N stays on the card: none of its M experts can be served: ...`), so it
-keeps the routed GEMM it has with the tail off. One reason is a weight held in two weight tables:
-where 2.10.1 declares the fused gate_up op (`moe_gemm_q_gated`) beside the plain one, every
-expert's gate_up weights are, and the tail reads none of them.
+keeps the routed GEMM it has with the tail off. A weight held in two weight tables (the fused
+gate_up op `moe_gemm_q_gated` is declared beside the plain one, so every expert's gate_up weights
+are) is read through the table made first, the one the plain form uses on a pass the tail posts; a
+weight in more than two tables stays on the card.
 
 ## Placement
 
