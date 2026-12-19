@@ -1529,14 +1529,33 @@ inline uint64_t waves_of(const hsa_kernel_dispatch_packet_t* p) {
                        (uint64_t)std::max<uint16_t>(p->workgroup_size_z, 1u);
     return blocks_of(p) * ((t + 31u) / 32u);
 }
+/* RADIANCE_AQL_CHAIN_ROOM=<n>: scales the unbarred-occupancy caps below by n (read once). Unset or 1
+ * is the default; 0 removes the caps (chain_room() is always true; kChainUnbarredMax and the peer
+ * collective rule still apply). An unparsable value is reported once and means 1. */
+inline uint64_t chain_room_scale() {
+    static const uint64_t k = [] {
+        const char* e = std::getenv("RADIANCE_AQL_CHAIN_ROOM");
+        if (!e || !*e) return (uint64_t)1;
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(e, &end, 10);
+        if (end == e || *end != '\0' || v > 1024ull) {
+            std::fprintf(stderr, "RADIANCE_AQL_CHAIN_ROOM=%s is not a number 0..1024; using 1\n", e);
+            return (uint64_t)1;
+        }
+        return (uint64_t)v;
+    }();
+    return k;
+}
 inline bool chain_room(const Stream* s, const hsa_kernel_dispatch_packet_t* p,
                        uint64_t pkt_blocks, uint64_t pkt_waves) {
+    const uint64_t scale = chain_room_scale();
+    if (scale == 0) return true;
     const uint64_t ncu = (s->ord < (int)G().dev.size() && G().dev[(size_t)s->ord].n_cu >= 16u)
                              ? (uint64_t)G().dev[(size_t)s->ord].n_cu
                              : 16u;
-    const uint64_t max_w = ncu * 6u;
-    const uint64_t max_b = (s->large_lds_inflight || p->group_segment_size > 32768u)
-                               ? ncu : ncu * 2u;
+    const uint64_t max_w = ncu * 6u * scale;
+    const uint64_t max_b = ((s->large_lds_inflight || p->group_segment_size > 32768u)
+                                ? ncu : ncu * 2u) * scale;
     return s->unbarred_waves + pkt_waves <= max_w && s->unbarred_blocks + pkt_blocks <= max_b;
 }
 static_assert(RAD_CHAIN_KARG_OFF >= kKargMax && RAD_CHAIN_KARG_OFF + RAD_CHAIN_REC_BYTES <= kKargSlot,

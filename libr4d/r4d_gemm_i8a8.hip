@@ -542,8 +542,23 @@ void r4dchain_gemm_i8a8_narrow(R4D_NARROW_PARAMS) {
  * prevent subsequent data-independent dispatches from overlapping. */
 constexpr uint32_t kI8ChainMaxWaves  = 384u;
 constexpr uint32_t kI8ChainMaxBlocks = 128u;
+/* RADIANCE_I8_CHAIN_ALL=1: chain whenever the caller asked (the 2.10 rule), skipping the size limits
+ * below. Unset, empty or 0 is the default. Any other value is reported once on stderr and means the
+ * default. Read once. */
+inline bool i8_chain_all() {
+    static const bool k = [] {
+        const char* e = std::getenv("RADIANCE_I8_CHAIN_ALL");
+        if (!e || !*e) return false;
+        if (e[0] == '1' && e[1] == '\0') return true;
+        if (e[0] == '0' && e[1] == '\0') return false;
+        std::fprintf(stderr, "RADIANCE_I8_CHAIN_ALL=%s is not 0 or 1; using 0\n", e);
+        return false;
+    }();
+    return k;
+}
 inline bool i8_kpar_chain_ok(bool asked, int64_t M, uint32_t nblk, uint32_t wpb,
                              uint32_t lds_bytes = 0u) {
+    if (i8_chain_all()) return asked;
     const uint32_t max_b = (lds_bytes > 32768u) ? (kI8ChainMaxBlocks / 2u) : kI8ChainMaxBlocks;
     return asked && r4d_chain_rows_ok(M) && nblk < max_b &&
            (uint64_t)nblk * wpb < kI8ChainMaxWaves;
