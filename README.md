@@ -6,13 +6,14 @@ architecture converts to a Radiance container with one command and no recipe, an
 blocks (Q4_K, Q5_K, IQ4_XS, ...) with native kernels. A fine-tune can run on Radiance the day its GGUF appears, and
 you can compare Radiance and llama.cpp on the **same file**.
 
-Everything else is upstream Radiance 2.10.1, plus four fixes that upstream accepted on 2026-12-18 for its next release:
-[#1338](https://codeberg.org/StillDeadcode/radiance/pulls/1338) (the fused MoE gate_up, by its author), [#1351](https://codeberg.org/StillDeadcode/radiance/pulls/1351), [#1352](https://codeberg.org/StillDeadcode/radiance/pulls/1352) and
-[#1362](https://codeberg.org/StillDeadcode/radiance/pulls/1362). Fixes that are not GGUF-specific go upstream as pull requests. The 2.9.0-based version of this
-fork is on branch `gguf-onramp`.
+Everything else is upstream Radiance 2.11.0, which already carries the fixes this fork once added to 2.10.1
+([#1338](https://codeberg.org/StillDeadcode/radiance/pulls/1338), [#1351](https://codeberg.org/StillDeadcode/radiance/pulls/1351), [#1352](https://codeberg.org/StillDeadcode/radiance/pulls/1352) and
+[#1362](https://codeberg.org/StillDeadcode/radiance/pulls/1362)). Fixes that are not GGUF-specific go upstream as pull requests. The 2.10.1-based version of this
+fork is on branch `gguf-2.10.1`, the 2.9.0-based one on `gguf-onramp`. The numbers below were measured on the 2.10.1-based
+branch; they have not been re-measured on this one.
 
 To keep stock Radiance instead, [radiance-gguf-pack](https://codeberg.org/ErikBAndersen/radiance-gguf-pack) serves
-Llama, Mistral and Qwen3 dense GGUFs as plugins for the unmodified 2.10.1 image.
+Llama, Mistral and Qwen3 dense GGUFs as plugins for the unmodified 2.11.0 image.
 
 ## Results: one GGUF, every engine
 
