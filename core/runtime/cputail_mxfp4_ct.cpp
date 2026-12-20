@@ -1,0 +1,118 @@
+/* cputail_mxfp4_ct.cpp -- RAD_CPU_TAIL_FMT_MXFP4_RELU2 in the tail's format tables (cputail_state.h):
+ * a routed expert of NemoChonk-Nano, MXFP4 codes (e2m1 nibbles, one E8M0 a 32 of K) under an
+ * ungated, clamped relu^2 (limit 16, bf16-rounded), the card's activation E4M3 under an E8M0 a 32.
+ * The arithmetic is cputail_mxfp4.cpp's; this file only fits it to the worker's calls.
+ *
+ * A prepared activation row is two int16 planes (lo, then hi, K entries each) in the row's slot of
+ * a_q / q_q (act_mul 4 bytes an element); its scales are f32 powers of two, one a 32 of K. */
+#include "cputail_state.h"
+
+#include "cputail_mxfp4.h"
+
+#include "rad_core.h"
+#include "rad_internal.h"
+#include "rad_plugin.h"
+
+#include <cstdint>
+#include <string>
+
+namespace rad {
+namespace {
+
+using ctmx::Planes;
+using ctmx::Wt;
+
+void mx_prep(const int8_t* q, int n, int8_t* dst, int32_t*) {
+    int16_t* lo = (int16_t*)dst;
+    (void)ctmx::prep_planes((const uint8_t*)q, n, lo, lo + n);
+}
+
+template <int LV>
+void mx_rows(const CtJob& jb, bool gate_up, int64_t n0, int64_t n1, int64_t N, int64_t K,
+             const CtRows& a, float* out) {
+    Wt w;
+    w.codes = (const uint8_t*)(uintptr_t)(gate_up ? jb.gu : jb.dn);
+    w.e8m0 = (const uint8_t*)(uintptr_t)(gate_up ? jb.gus : jb.dns);
+    w.code_pitch = K / 2;
+    w.scale_pitch = K / ctmx::kGroup;
+    w.N = (int)N;
+    w.K = (int)K;
+    Planes pl[ctmx::kMaxRows];
+    const int nr = a.nr < ctmx::kMaxRows ? a.nr : ctmx::kMaxRows;
+    for (int r = 0; r < nr; ++r) {
+        const int16_t* lo = (const int16_t*)a.aq[r];
+        pl[r] = Planes{ lo, lo + K, a.asc[r] };
+    }
+    ctmx::dot_rows(LV, w, (int)n0, (int)n1, nr, pl, out, kCtChunkMax);
+}
+template <int LV>
+void mx_gu(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const CtRows& a,
+           const CtFmtParams&, float* out) {
+    mx_rows<LV>(jb, true, n0, n1, N, K, a, out);
+}
+template <int LV>
+void mx_dn(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const CtRows& a,
+           const CtFmtParams&, float* out) {
+    mx_rows<LV>(jb, false, n0, n1, N, K, a, out);
+}
+
+/* Between the projections: the clamped relu^2 (limit 16, rounded) and the card's E4M3 / E8M0
+ * quantiser a 32, then the planes the second projection reads. */
+void mx_epi(CtState& x, int64_t ti, int64_t fc) {
+    const float* h = x.gbuf.data() + (size_t)ti * (size_t)x.g_str;
+    uint8_t q[kCtWideFf];
+    ctmx::relu2_quant_row(h, (int)fc, ctmx::Relu2{}, q, x.q_sc.data() + (size_t)ti * (size_t)x.q_sc_str);
+    x.kern->prep((const int8_t*)q, (int)fc, x.q_q.data() + (size_t)ti * (size_t)x.q_str, nullptr);
+}
+
+int64_t mx_bytes(int64_t fc, int64_t embd) { return fc * embd * 33 / 32; }   /* both projections */
+
+/* The pool's own bytes: codes [N][K/2] and E8M0 [N][K/32], no relayout. */
+int mx_bind_part(const WeightInfo& wi, int k, int64_t fc, int64_t embd, CtFmtParams*,
+                 std::string* why) {
+    const bool codes = (k == 0 || k == 2);
+    const uint32_t want_dt = codes ? (uint32_t)RAD_FP4E2M1 : (uint32_t)RAD_E8M0;
+    const int64_t elems = fc * embd;   /* a projection's weights; gate_up is ungated */
+    const int64_t want_b = codes ? elems / 2 : elems / ctmx::kGroup;
+    const int64_t got_b = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+    if (!wi.layout_tag.empty()) {
+        *why = fmt("laid out for its kernel ('%s'); the CPU reads plain row-major e2m1 nibbles and "
+                   "E8M0 bytes", wi.layout_tag.c_str());
+        return 2;
+    }
+    if (wi.decl.dtype != want_dt) {
+        *why = fmt("%s, the CPU reads %s", rad_dtype_name(wi.decl.dtype), rad_dtype_name(want_dt));
+        return 3;
+    }
+    if (got_b != want_b) {
+        *why = fmt("%lld bytes, the CPU reads %lld", (long long)got_b, (long long)want_b);
+        return 4;
+    }
+    return 0;
+}
+
+const CtKernel kMxKernels[] = {
+    { RAD_CPU_TAIL_FMT_MXFP4_RELU2, 3, "MXFP4 AVX2", mx_prep, mx_gu<ctmx::kAvx2>, mx_dn<ctmx::kAvx2> },
+    { RAD_CPU_TAIL_FMT_MXFP4_RELU2, kCtLvScalar, "MXFP4 scalar reference", mx_prep,
+      mx_gu<ctmx::kScalar>, mx_dn<ctmx::kScalar> },
+};
+
+/* No on-card recompute (K8: kCtFbEmbd / kCtFbFf are too small for it): served with
+ * RADIANCE_CPU_TAIL_RESCUE=1 only. Gate_up is 4096 rows of 768, down 768 rows of 4096. */
+const CtFormat kMxFormat = {
+    RAD_CPU_TAIL_FMT_MXFP4_RELU2, "MXFP4, ungated clamped relu^2", false, kCtWideFf, 0, 64, 48,
+    mx_bind_part, ctmx::kGroup, ctmx::kGroup, 1, 4, mx_epi, mx_bytes,
+};
+
+}  // namespace
+
+const CtKernel* ct_mxfp4_kernels(int* n) {
+    *n = (int)(sizeof kMxKernels / sizeof kMxKernels[0]);
+    return kMxKernels;
+}
+
+const CtFormat* ct_mxfp4_format(int format) {
+    return format == RAD_CPU_TAIL_FMT_MXFP4_RELU2 ? &kMxFormat : nullptr;
+}
+
+}  // namespace rad

@@ -228,6 +228,8 @@ const CtKernel* ct_find_kernel(int format, int isa);
 const CtKernel* ct_int8_kernels(int* n);
 const CtKernel* ct_trellis_kernels(int* n);
 const CtFormat* ct_trellis_format(int format);   /* null unless `format` is its */
+const CtKernel* ct_mxfp4_kernels(int* n);        /* cputail_mxfp4_ct.cpp */
+const CtFormat* ct_mxfp4_format(int format);     /* null unless `format` is its */
 
 /* One worker of the pool (cputail.cpp): `id` 0 waits for the mailbox and lays out the layer, all
  * of them compute it; returns once `stop` is set. Ctx::ct_post starts them; tests drive the pool
