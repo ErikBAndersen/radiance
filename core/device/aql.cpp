@@ -5554,16 +5554,15 @@ const char* hsa_why(hsa_status_t st) {
  * is most of a lock's cost: a 4 GiB pin takes 0.33 s locked as it is, 0.21 s faulted in by four
  * threads first (13 -> 20 GB/s; a 64 MiB pin 4.4 -> 2.2 ms). Locking the pieces in parallel
  * gains nothing, the driver serialises them. Small ranges are not worth a thread. */
-void prefault(char* p, int64_t len) {
+void prefault(char* p, int64_t len, int kThreads = 4) {
     constexpr int64_t kMin = (int64_t)16 << 20;
-    constexpr int kThreads = 4;
     if (len < kMin) return;
     const int64_t per = align_up((len + kThreads - 1) / kThreads, (int64_t)RAD_ALIGN_POOL);
     auto touch = [p, len](int64_t lo, int64_t hi) {
         for (int64_t o = lo; o < std::min(hi, len); o += 4096) ((volatile char*)p)[o] = 0;
     };
-    std::thread th[kThreads - 1];
-    for (int t = 1; t < kThreads; ++t) th[t - 1] = std::thread(touch, t * per, (t + 1) * per);
+    std::vector<std::thread> th((size_t)kThreads - 1);
+    for (int t = 1; t < kThreads; ++t) th[(size_t)t - 1] = std::thread(touch, t * per, (t + 1) * per);
     touch(0, per);
     for (std::thread& x : th) if (x.joinable()) x.join();
 }
@@ -5822,8 +5821,8 @@ void* a_map_file(int fd, int64_t foff, int64_t bytes) {
  * Locking a range costs about 0.4 s per GiB in the driver, one piece after another, whatever the
  * threads; filling the n-gram table from a drive costs as much again. Done one after the other
  * they add up; the lock does not wait for the data, so a thread locks the pieces while the caller
- * reads into the range. The caller's reads fault in the pages they fill (in parallel, which
- * the one prefault pass was not), and the lock takes pages as they are. The range is not
+ * reads into the range. The pages are faulted in first (a fault beside the lock stalls), so the
+ * caller's writes fault nothing, and the lock takes pages as they are. The range is not
  * registered as pinned, nor usable by a card, until rad_dev_alloc_finish has joined the lock. */
 struct PinRange {
     char*        p = nullptr;
@@ -5841,6 +5840,12 @@ void* a_alloc_begin(int64_t bytes, int kind) {
     int64_t len = 0;
     char* const p = reserve_pinned(bytes, &len, "rad_dev_alloc");
     if (!p) return nullptr;
+    /* Every page is present before the lock thread starts. The lock (the driver's SVM and HMM
+     * registration) and a page fault in the same process contend: with the faults left to the
+     * readers, a cold start took 75-79 s of read against 39 s without the lock (card4, arms 2
+     * and 4). A read into present pages faults nothing. Faulted by 16 threads, 11-16 GB/s on a
+     * host with free memory. */
+    prefault(p, len, 16);
     PinRange* const job = new PinRange;
     job->p = p; job->len = len;
     std::string why;
