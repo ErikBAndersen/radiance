@@ -217,6 +217,17 @@ extern "C" void    rad_dev_free_uncached(void* p);
  * rad_dev_last_error() on a backend without it or a failure. */
 extern "C" void*   rad_dev_map_file(int fd, int64_t foff, int64_t bytes);
 
+/* rad_dev_alloc of a pinned kind (RAD_MEM_HOST_PINNED, RAD_MEM_HOST_MAPPED) whose lock goes on
+ * after the call returns, so the caller can fill the range meanwhile (a table read from a drive
+ * costs about what the lock does). The range is the caller's to write at once; nothing else may
+ * use it, and no card may read it, until rad_dev_alloc_finish(p) has returned RAD_OK. A failed
+ * lock makes it return RAD_E_NOMEM with the reason in rad_dev_last_error() and p released, as
+ * if rad_dev_free had been called. rad_dev_free(p, kind) before the finish is allowed and waits
+ * for the lock. A range too small to be worth it, or a backend that cannot, is locked whole by
+ * rad_dev_alloc_begin itself and rad_dev_alloc_finish returns RAD_OK. */
+extern "C" void*   rad_dev_alloc_begin(int64_t bytes, int kind);
+extern "C" int     rad_dev_alloc_finish(void* p);
+
 /* A gate on a stream: the stream stops at the point rad_stream_gate enqueues and goes on once the
  * host calls rad_gate_open. Everything enqueued behind the gate meanwhile is then ready at once, so
  * the device runs it back to back however long the host took to submit it. For timing a batch of
@@ -476,6 +487,10 @@ struct DeviceBackend {
     /* ---- rad_event_dma_complete; null wherever event_dma is. Last, so a backend that fills this
      * table by position leaves it null. */
     int     (*event_dma_complete)(RadEvent e, RadStream s);
+    /* ---- rad_dev_alloc_begin and rad_dev_alloc_finish. Null on a backend that locks a range
+     * whole: rad_dev_alloc_begin is then rad_dev_alloc and rad_dev_alloc_finish does nothing. */
+    void*   (*alloc_begin)(int64_t bytes, int kind);
+    int     (*alloc_finish)(void* p);
 };
 
 

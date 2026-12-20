@@ -493,24 +493,45 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
                  "%s in %.1f s", humanb(n).c_str(), s.path.c_str(),
                  s.filler ? "filled" : "reused (probes match)", since());
     } else if (card) {
-        base = rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
+        /* The lock of the pinned range (about 0.4 s a GiB) goes on while the table is read into
+         * it, unless RADIANCE_TABLE_PIN_OVERLAP=0: reading and locking then take the sum of their
+         * times rather than the longer. The cards read nothing of it before the lock is joined. */
+        bool overlap = true;
+        if (const char* e = std::getenv("RADIANCE_TABLE_PIN_OVERLAP"); e && *e) {
+            if (std::strcmp(e, "0") == 0) overlap = false;
+            else if (std::strcmp(e, "1") != 0)
+                RAD_WARN("placement: RADIANCE_TABLE_PIN_OVERLAP=%s is not 0 or 1; ignored (the lock "
+                         "overlaps the read)", e);
+        }
+        base = overlap ? rad_dev_alloc_begin(n, RAD_MEM_HOST_MAPPED)
+                       : rad_dev_alloc(n, RAD_MEM_HOST_MAPPED);
         if (!base) {
             *why = fmt("pinning %s: %s", humanb(n).c_str(), rad_dev_last_error());
             return RAD_E_NOMEM;
         }
-        const double pinned_s = since();
+        const double reserved_s = since();
         TableCopyStats st;
         const int rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why, &st);
+        const double filled_s = since();
         if (rc != RAD_OK) {
             rad_dev_free(base, RAD_MEM_HOST_MAPPED);
             return rc;
         }
+        if (overlap && rad_dev_alloc_finish(base) != RAD_OK) {
+            *why = fmt("pinning %s: %s", humanb(n).c_str(), rad_dev_last_error());
+            return RAD_E_NOMEM;
+        }
+        const double locked_s = since() - filled_s;   /* the lock's time beyond the read */
         card_copies_.push_back(base);
         keep_container_pages(src, n, st);
         RAD_INFO("placement: n-gram table copied into pinned memory the cards read, %s in %.1f s "
-                 "(pinning %.1f s; read %.1f s by %d readers; %s of the container was in the page "
-                 "cache, kept there: %s)",
-                 humanb(n).c_str(), since(), pinned_s, st.seconds, st.threads,
+                 "(%s; read %.1f s by %d readers; %s of the container was in the page cache, kept "
+                 "there: %s)",
+                 humanb(n).c_str(), since(),
+                 overlap ? fmt("range set up %.1f s, pinned alongside the read, %.1f s of it after "
+                               "the read", reserved_s, locked_s).c_str()
+                         : fmt("pinning %.1f s", reserved_s).c_str(),
+                 st.seconds, st.threads,
                  st.resident < 0 ? "an unknown amount" : humanb(st.resident).c_str(),
                  st.kept ? "yes" : "no");
     } else {

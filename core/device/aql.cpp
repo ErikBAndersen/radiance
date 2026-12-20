@@ -34,6 +34,7 @@
  */
 #include "cvt.h"
 #include "device.h"
+#include "pin_job.h"
 
 #if defined(RAD_HAVE_HIP) && RAD_HAVE_HIP
 
@@ -5648,11 +5649,10 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
     return true;
 }
 
-void* pin_pieces(int64_t bytes) {
-    std::vector<hsa_agent_t> cards;
-    for (const Dev& d : G().dev) cards.push_back(d.agent);
-    if (!svm_in_place()) return pin_whole(bytes, cards);
-
+/* The range pin_pieces locks, before anything is faulted in or locked: private anonymous memory
+ * on a 2 MiB boundary of `*len` bytes (bytes to 4 KiB), huge-paged, preferring the card's node,
+ * not forked, locked against swap as pages arrive. Null with the error set. */
+char* reserve_pinned(int64_t bytes, int64_t* len_out, const char* who) {
     const int64_t align = RAD_ALIGN_POOL;
     const int64_t len = align_up(bytes, 4096);
     /* Map one alignment extra and trim both ends so the range starts on a 2 MiB boundary: a
@@ -5660,7 +5660,7 @@ void* pin_pieces(int64_t bytes) {
     void* m = ::mmap(nullptr, (size_t)(len + align), PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (m == MAP_FAILED) {
-        device_set_error("rad_dev_alloc(%s): mmap: %s", humanb(bytes).c_str(), std::strerror(errno));
+        device_set_error("%s(%s): mmap: %s", who, humanb(bytes).c_str(), std::strerror(errno));
         return nullptr;
     }
     const uintptr_t lo = (uintptr_t)m;
@@ -5676,6 +5676,18 @@ void* pin_pieces(int64_t bytes) {
     }
     (void)::madvise(p, (size_t)len, MADV_DONTFORK);
     lock_against_swap(p, len, "the pinned range");
+    *len_out = len;
+    return p;
+}
+
+void* pin_pieces(int64_t bytes) {
+    std::vector<hsa_agent_t> cards;
+    for (const Dev& d : G().dev) cards.push_back(d.agent);
+    if (!svm_in_place()) return pin_whole(bytes, cards);
+
+    int64_t len = 0;
+    char* const p = reserve_pinned(bytes, &len, "rad_dev_alloc");
+    if (!p) return nullptr;
     prefault(p, len);
 
     if (!lock_pieces(p, len, bytes, cards, "rad_dev_alloc")) {
@@ -5805,11 +5817,94 @@ void* a_map_file(int fd, int64_t foff, int64_t bytes) {
     return p;
 }
 
+/* ---- a pinned range whose lock runs while the caller fills it (rad_dev_alloc_begin)
+ *
+ * Locking a range costs about 0.4 s per GiB in the driver, one piece after another, whatever the
+ * threads; filling the n-gram table from a drive costs as much again. Done one after the other
+ * they add up; the lock does not wait for the data, so a thread locks the pieces while the caller
+ * reads into the range. The caller's reads fault in the pages they fill (in parallel, which
+ * the one prefault pass was not), and the lock takes pages as they are. The range is not
+ * registered as pinned, nor usable by a card, until rad_dev_alloc_finish has joined the lock. */
+struct PinRange {
+    char*        p = nullptr;
+    int64_t      len = 0;
+    rad::PinJob  job;
+};
+std::mutex g_jobs_mu;
+std::map<uintptr_t, PinRange*> g_jobs;
+
+/* Smaller ranges lock in less time than a thread takes to be worth it. */
+constexpr int64_t kOverlapMin = (int64_t)1 << 30;
+
+void* a_alloc_begin(int64_t bytes, int kind) {
+    if (!pinned_kind(kind) || bytes < kOverlapMin || !svm_in_place()) return a_alloc(bytes, kind);
+    int64_t len = 0;
+    char* const p = reserve_pinned(bytes, &len, "rad_dev_alloc");
+    if (!p) return nullptr;
+    PinRange* const job = new PinRange;
+    job->p = p; job->len = len;
+    std::string why;
+    if (!job->job.start([p, len, bytes](std::string* w) {
+            std::vector<hsa_agent_t> cards;
+            for (const Dev& d : G().dev) cards.push_back(d.agent);
+            if (lock_pieces(p, len, bytes, cards, "rad_dev_alloc")) return true;
+            *w = rad_dev_last_error();   /* the error is this thread's */
+            return false;
+        }, &why)) {
+        device_set_error("rad_dev_alloc(%s): %s", humanb(bytes).c_str(), why.c_str());
+        ::munmap(p, (size_t)len);
+        delete job;
+        return nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_jobs_mu);
+        g_jobs.emplace((uintptr_t)p, job);
+    }
+    note_alloc(p, bytes, kind);
+    return p;
+}
+
+/* Joins the lock of `p` and takes its job off. *had false: `p` has none (it was locked whole). On a
+ * failed lock the range is unmapped and forgotten, and false is returned with the error set. */
+bool pin_job_join(void* p, bool* had) {
+    PinRange* job = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_jobs_mu);
+        auto it = g_jobs.find((uintptr_t)p);
+        if (it != g_jobs.end()) { job = it->second; g_jobs.erase(it); }
+    }
+    *had = job != nullptr;
+    if (!job) return true;
+    std::string why;
+    const bool ok = job->job.join(&why);
+    if (ok) {
+        std::lock_guard<std::mutex> lk(g_pinned_mu);
+        g_pinned.emplace((uintptr_t)job->p, Pinned{job->len, nullptr});
+    } else {
+        device_set_error("%s", why.c_str());
+        loc_forget();
+        note_free(p);
+        ::munmap(job->p, (size_t)job->len);
+    }
+    delete job;
+    return ok;
+}
+
+int a_alloc_finish(void* p) {
+    bool had = false;
+    return pin_job_join(p, &had) ? RAD_OK : RAD_E_NOMEM;
+}
+
 /* Every free invalidates locate()'s cache first. */
 void (*g_hip_free)(void*, int) = nullptr;
 void a_free(void* p, int kind) {
     loc_forget();
     if (!p) return;
+    {   /* a range whose lock is still running (or failed) is joined first */
+        bool had = false;
+        if (!pin_job_join(p, &had)) return;
+        if (had) { note_free(p); unpin_pieces(p); return; }
+    }
     note_free(p);
     if (pinned_kind(kind)) unpin_pieces(p);
     else if (g_hip_free) g_hip_free(p, kind);
@@ -5971,6 +6066,8 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_aql.stream_counts = a_stream_counts;
         g_aql.stream_trim = a_stream_trim;
         g_aql.alloc = a_alloc;
+        g_aql.alloc_begin = a_alloc_begin;
+        g_aql.alloc_finish = a_alloc_finish;
         g_aql.map_file = a_map_file;
         g_aql.free = a_free;
         g_aql.host_ptr = a_host_ptr;

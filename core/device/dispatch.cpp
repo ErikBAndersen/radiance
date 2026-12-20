@@ -1173,6 +1173,23 @@ void* rad_dev_alloc_uncached(int64_t bytes) {
     if (const auto f = dev()->alloc_uncached) return f(bytes);
     return nullptr;
 }
+void* rad_dev_alloc_begin(int64_t bytes, int kind) {
+    const auto f = dev()->alloc_begin;
+    if (!f) return rad_dev_alloc(bytes, kind);
+    void* p = f(bytes, kind);
+    if (p && kind >= 0 && kind < (int)std::size(rad::g_ledger)) {
+        rad::ledger_add(p, bytes, kind, rad::engine_owner(), t_device);
+        rad::g_ledger[kind].count.fetch_add(1, std::memory_order_relaxed);
+    }
+    return p;
+}
+int rad_dev_alloc_finish(void* p) {
+    const auto f = dev()->alloc_finish;
+    if (!f || !p) return RAD_OK;
+    const int rc = f(p);
+    if (rc != RAD_OK) (void)rad::ledger_drop(p);
+    return rc;
+}
 void* rad_dev_map_file(int fd, int64_t foff, int64_t bytes) {
     const auto f = dev()->map_file;
     if (!f) {
