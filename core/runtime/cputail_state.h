@@ -135,6 +135,8 @@ struct CtState {
     /* The layer's strides, from its format (CtFormat): a row of activation codes, of their scales,
      * of the second projection's inputs, of the first projection's outputs. The int8 form's are the
      * kCtMax* widths, as before. */
+    uint64_t nan_codes = 0;               /* NaN activation codes seen (CtFormat::scan_act), total */
+    bool     nan_said = false;            /* and said once */
     int      gu_mult = 2;                 /* gate_up rows a class column: 2 gated, 1 ungated */
     int      a_str = kCtMaxEmbd, a_sc_str = kCtMaxEmbd / 128;
     int      q_str = kCtMaxFf, q_bias_str = kCtMaxFf / 8, q_sc_str = kCtMaxFf / 128;
@@ -230,6 +232,10 @@ struct CtFormat {
     void      (*epi)(CtState& x, int64_t ti, int64_t fc);
     /* Bytes of weights one expert of class width `fc` reads (null: the int8 form's), for the log. */
     int64_t   (*expert_bytes)(int64_t fc, int64_t embd);
+    /* Looks at one activation row as the post copied it (`q` the n codes, `sc` its scales, already
+     * copied): returns the number of codes the card's matrix unit turns into NaN, and sets the
+     * scale of each one's group to NaN so the CPU's outputs carry it as the card's do (null: none). */
+    int       (*scan_act)(const int8_t* q, int n, float* sc);
 };
 const CtFormat* ct_find_format(int format);
 /* The kernel for `format` at the host's level `isa` (ct_isa()): the exact level when the format has

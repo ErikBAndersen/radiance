@@ -828,6 +828,20 @@ void ct_worker(CtState& x, int id) {
                              x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
                 for (int s = 0; s < nas; ++s)
                     x.a_sc[(size_t)r * x.a_sc_str + s] = b->as[(size_t)r * nas + s];
+                if (const CtFormat* cf = ct_find_format(L.format); cf && cf->scan_act) {
+                    const int bad = cf->scan_act(b->aq + (size_t)r * x.n_embd, x.n_embd,
+                                                 x.a_sc.data() + (size_t)r * x.a_sc_str);
+                    if (bad > 0) {
+                        x.nan_codes += (uint64_t)bad;
+                        if (!x.nan_said) {
+                            x.nan_said = true;
+                            RAD_WARN("rank %d: cpu tail: layer %d token row %d: %d NaN activation codes (E4M3 "
+                                     "S1111111) in the card's quantised input; the CPU carries NaN into that "
+                                     "row's outputs, as the card's matrix unit does (said once a rank; the "
+                                     "total is in the tail's stats line)", x.rank, x.layer, r, bad);
+                        }
+                    }
+                }
             }
             x.n_items[0] = ia; x.n_items[1] = ti; x.n_items[2] = ic;
             for (int p = 0; p < 3; ++p) x.base[p] = x.items[p].load(std::memory_order_relaxed);
@@ -959,7 +973,7 @@ void ct_worker(CtState& x, int id) {
                          (double)x.n_rows_tot / (double)x.n_layers, x.busy_us / (double)x.n_layers,
                          x.busy_us > 0 ? (double)x.bytes_tot / (x.busy_us * 1e3) : 0.0,
                          (unsigned long long)x.hst->timeouts, (unsigned long long)x.t0_sleeps,
-                         (unsigned long long)x.t0_late, "");
+                         (unsigned long long)x.t0_late, x.nan_codes ? fmt("; NaN activation codes %llu", (unsigned long long)x.nan_codes).c_str() : "");
                 if (x.check)
                     RAD_INFO("rank %d: cpu tail check: %llu rows against the card, rel l2 %.3e, "
                              "max abs %.3e", x.rank, (unsigned long long)x.hst->checked_rows, rel,

@@ -223,3 +223,42 @@ TEST(the_pool_serves_real_nemochonk_experts_when_asked_for) {
     std::printf("real NemoChonk experts through the pool: %ld of %ld bf16 outputs differ from the whole-expert reference\n", bad, all);
     CHECK_EQ(bad, 0);
 }
+
+/* An E4M3 NaN code in one token's activation is counted, and that token's outputs are NaN (as the card's matrix unit makes
+ * them); the other tokens' outputs are untouched. */
+TEST(a_nan_activation_code_is_counted_and_carried_into_the_outputs) {
+    if (!have_avx2()) SKIP("the host has no AVX2 + FMA");
+    const int64_t E = 768, fc = 4096;
+    const int rows = 2;
+    std::unique_ptr<Ex> ex(new Ex(E, fc));
+    Pool p(3);
+    const int layer = 4;
+    CtLayer& L = p.x.layers[(size_t)layer];
+    L.format = RAD_CPU_TAIL_FMT_MXFP4_RELU2;
+    L.wq[0] = L.wq[1] = fc; L.wmax = fc; L.bound = true; L.n_ok = 1; L.seen = true;
+    CtBox* b = p.box.get();
+    std::memset((void*)b, 0, sizeof(CtBox));
+    b->n_jobs = 1;
+    CtJob& o = b->jobs[0];
+    o.gu = (uint64_t)(uintptr_t)ex->w1.data(); o.gus = (uint64_t)(uintptr_t)ex->s1.data();
+    o.dn = (uint64_t)(uintptr_t)ex->w2.data(); o.dns = (uint64_t)(uintptr_t)ex->s2.data();
+    o.cls = 0; o.row0 = 0; o.n = rows;
+    for (int t = 0; t < rows; ++t) b->slot[t] = t * 1;
+    b->rows = rows; b->top_k = 1; b->layer = layer; b->n_embd = (int32_t)E; b->a_group = 32;
+    for (int t = 0; t < rows; ++t) {
+        for (int64_t k = 0; k < E; ++k)
+            b->aq[(size_t)t * E + k] = (int8_t)rad_f32_to_fp8e4m3((float)((int)(rnd() % 2001) - 1000) / 250.0f);
+        for (int64_t g = 0; g < E / 32; ++g) b->as[(size_t)(t * (E / 32) + g)] = 0.0625f;
+    }
+    b->aq[(size_t)1 * E + 100] = (int8_t)0x7f;      /* token 1, group 3 */
+    __atomic_store_n(&b->seq, 1u, __ATOMIC_RELEASE);
+    REQUIRE(p.wait_done(1, 20000));
+    CHECK_EQ(p.x.nan_codes, (uint64_t)1);
+    int nan0 = 0, nan1 = 0;
+    for (int64_t n = 0; n < E; ++n) {
+        nan0 += std::isnan(rad_bf16_to_f32(p.plane[(size_t)(0 * E + n)]));
+        nan1 += std::isnan(rad_bf16_to_f32(p.plane[(size_t)(1 * E + n)]));
+    }
+    CHECK_EQ(nan0, 0);
+    CHECK_EQ(nan1, (int)E);
+}

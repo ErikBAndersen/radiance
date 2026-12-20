@@ -72,7 +72,7 @@ set(RAD_SUITE_TOKREF_TESTS
 set(RAD_SUITE_GBNF_TESTS
     sample_test gbnf_test)
 set(RAD_SUITE_R4D_HOST_TESTS
-    relayout_parity_test relayout_iqr_test)
+    relayout_parity_test relayout_iqr_test cputail_mxfp4_layout_test)
 
 set(RAD_GROUPED_TESTS
     ${RAD_SUITE_CORE_TESTS} ${RAD_SUITE_TEXT_TESTS} ${RAD_SUITE_FORMAT_TESTS}
