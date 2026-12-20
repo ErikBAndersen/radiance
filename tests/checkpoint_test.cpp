@@ -2881,6 +2881,121 @@ TEST(a_qwen4exp_gguf_regroups_its_tiled_value_heads) {
     CHECK_EQ(ck2.open(kpath), (int)RAD_E_FORMAT);
 }
 
+/* Newer llama.cpp files fuse what reads one input into one weight: attn_qkv_gate = [q|k|v|z],
+ * ssm_beta_alpha = [beta|alpha] and hc_{attn,ffn}_down_inject = [down|inject]. The plugin reads the
+ * separate names an older file spells, so the same layer written both ways must open as the same
+ * tensors, byte for byte (the fused one's value heads regrouped as the separate ones are). Hk = 2,
+ * Hv = 6, 32-wide heads; Q8_0 rows for the projections, F32 for the rest, a hyper-connection of
+ * 3 low-rank rows and 2 inject rows. */
+TEST(a_qwen4exp_gguf_fused_projections_open_as_the_separate_ones) {
+    const int64_t hk = 2, hv = 6, dk = 32, dv = 32, H = 64, lowrank = 3, hc = 2;
+    const int64_t inner = hv * dv, conv = 2 * hk * dk + inner;
+    auto fill = [](GTensor* t, size_t n, uint32_t seed) {
+        t->bytes.resize(n);
+        for (size_t i = 0; i < n; ++i) t->bytes[i] = (uint8_t)(i * 131u + seed * 17u + (i >> 8));
+    };
+    auto q8 = [&](const std::string& name, int64_t rows, int64_t cols, uint32_t seed) {
+        GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+        fill(&t, (size_t)(rows * cols / 32 * 34), seed);
+        return t;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> ne, uint32_t seed) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        fill(&t, n * 4, seed);
+        return t;
+    };
+    /* rows of `a` then rows of `b` as one tensor named `name` (same row width and type). */
+    auto fuse = [&](const std::string& name, const GTensor& a, const GTensor& b) {
+        GTensor t = a;
+        t.name = name;
+        t.ne[1] += b.ne[1];
+        t.bytes.insert(t.bytes.end(), b.bytes.begin(), b.bytes.end());
+        return t;
+    };
+    const GTensor qkv = q8("blk.0.attn_qkv.weight", conv, H, 1), gate = q8("blk.0.attn_gate.weight", inner, H, 2),
+                  beta = f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 5),
+                  alpha = f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 4);
+    const GTensor adn = f32("blk.0.hc_attn_down.weight", { 128, (uint64_t)lowrank }, 10),
+                  ain = f32("blk.0.hc_attn_inject.weight", { 128, (uint64_t)hc }, 11),
+                  fdn = f32("blk.0.hc_ffn_down.weight", { 128, (uint64_t)lowrank }, 12),
+                  fin = f32("blk.0.hc_ffn_inject.weight", { 128, (uint64_t)hc }, 13);
+    std::vector<GTensor> rest = {
+        q8("blk.0.ssm_out.weight", H, inner, 3),
+        f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6),
+        f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, 7),
+        f32("blk.0.ssm_a", { (uint64_t)hv }, 8),
+    };
+    for (int64_t i = 0; i < hv; ++i) {                 /* -exp(A_log): every entry negative */
+        const float v = -1.0f - (float)i;
+        std::memcpy(rest.back().bytes.data() + i * 4, &v, 4);
+    }
+    auto kvs_of = [&](int64_t block_count) {
+        std::vector<GKv> kvs = {
+            { "general.architecture", 8, 0, { "qwen4exp" } },
+            { "qwen4exp.block_count", 4, (double)block_count, {} },
+            { "qwen4exp.embedding_length", 4, (double)H, {} },
+            { "qwen4exp.vocab_size", 4, 4, {} },
+            { "qwen4exp.ssm.group_count", 4, (double)hk, {} },
+            { "qwen4exp.ssm.time_step_rank", 4, (double)hv, {} },
+            { "qwen4exp.ssm.inner_size", 4, (double)inner, {} },
+            { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
+            { "qwen4exp.hyper_connection.count", 4, (double)hc, {} },
+            { "qwen4exp.hyper_connection.low_rank", 4, (double)lowrank, {} },
+            { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+        };
+        return kvs;
+    };
+    std::vector<GTensor> sep = rest, fused = rest;
+    for (const GTensor* t : { &qkv, &gate, &beta, &alpha, &adn, &ain, &fdn, &fin }) sep.push_back(*t);
+    fused.push_back(fuse("blk.0.attn_qkv_gate.weight", qkv, gate));
+    fused.push_back(fuse("blk.0.ssm_beta_alpha.weight", beta, alpha));
+    fused.push_back(fuse("blk.0.hc_attn_down_inject.weight", adn, ain));
+    fused.push_back(fuse("blk.0.hc_ffn_down_inject.weight", fdn, fin));
+    const std::string dir = fresh_dir();
+    write_gguf(dir + "/sep.gguf", kvs_of(1), sep);
+    write_gguf(dir + "/fused.gguf", kvs_of(1), fused);
+    Checkpoint a, b;
+    REQUIRE_EQ(a.open(dir + "/sep.gguf"), RAD_OK);
+    REQUIRE_EQ(b.open(dir + "/fused.gguf"), RAD_OK);
+    for (const GTensor* g : { &qkv, &gate, &beta, &alpha, &adn, &ain, &fdn, &fin }) {
+        const SrcTensor* x = a.find(g->name);
+        const SrcTensor* y = b.find(g->name);
+        REQUIRE(x != nullptr);
+        REQUIRE(y != nullptr);
+        CHECK_EQ(y->ggml, x->ggml);
+        CHECK_EQ(y->rad_dtype, x->rad_dtype);
+        CHECK(y->shape == x->shape);
+        REQUIRE_EQ(y->bytes, x->bytes);
+        CHECK(std::memcmp(y->data, x->data, (size_t)x->bytes) == 0);
+    }
+    /* The regroup moved something (the check above is not two untouched copies), and the fused
+     * names are gone. */
+    CHECK(std::memcmp(b.find("blk.0.attn_gate.weight")->data, gate.bytes.data(), gate.bytes.size()) != 0);
+    for (const char* n : { "blk.0.attn_qkv_gate.weight", "blk.0.ssm_beta_alpha.weight",
+                           "blk.0.hc_attn_down_inject.weight", "blk.0.hc_ffn_down_inject.weight" })
+        CHECK(b.find(n) == nullptr);
+    CHECK(b.find("blk.0.ssm_a_log") != nullptr);
+
+    /* A layer that spells a fused weight and one of its parts is refused. */
+    {
+        std::vector<GTensor> both = fused;
+        both.push_back(gate);
+        write_gguf(dir + "/both.gguf", kvs_of(1), both);
+        Checkpoint c;
+        CHECK_EQ(c.open(dir + "/both.gguf"), (int)RAD_E_FORMAT);
+    }
+    /* A down_inject whose rows are not low_rank + count is refused, not cut somewhere. */
+    {
+        std::vector<GTensor> bad = rest;
+        bad.push_back(f32("blk.0.hc_attn_down_inject.weight", { 128, (uint64_t)(lowrank + hc + 1) }, 14));
+        write_gguf(dir + "/badhc.gguf", kvs_of(1), bad);
+        Checkpoint c;
+        CHECK_EQ(c.open(dir + "/badhc.gguf"), (int)RAD_E_FORMAT);
+    }
+}
+
 /* A GGUF split (gguf-split's <prefix>-0000N-of-0000M.gguf) given by its first part reads every
  * part's tensors as one checkpoint. What would leave a tensor out or read one twice is refused
  * with one error line: a missing part, a later part named, a part whose split keys disagree, a

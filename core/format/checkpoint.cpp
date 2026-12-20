@@ -628,7 +628,6 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
          * names. */
         m.n_ff = gi("expert_feed_forward_length", m.n_ff);
         out->kv("gguf_source", "1");
-
         /* The plugin reads the checkpoint's Hugging Face config names; llama.cpp spells the same
          * facts under qwen4exp.*. Re-spell them here so one declaration serves both sources. */
         auto alias_i = [&](const char* gguf, const char* kv, int64_t dflt = 0) {
@@ -6805,8 +6804,8 @@ int Checkpoint::qwen4exp_layouts() {
      * head k*R + r (R = Hv / Hk). The kernels pair value head hv with key head hv / R, the
      * release's grouped order, and nothing downstream reorders, so every value-indexed tensor is
      * regrouped here (before A_log is derived from ssm_a below): the value rows of attn_qkv and
-     * ssm_conv1d, the rows of attn_gate, ssm_alpha, ssm_beta, ssm_a and ssm_dt.bias, and the
-     * columns of ssm_out. A row is whole blocks in any ggml type, so the row moves are byte
+     * ssm_conv1d, the rows of attn_gate, ssm_alpha, ssm_beta, ssm_a and ssm_dt.bias (or the same
+     * rows of the fused attn_qkv_gate and ssm_beta_alpha), and the columns of ssm_out. A row is whole blocks in any ggml type, so the row moves are byte
      * moves; ssm_out's columns move only where a head's columns are whole blocks (Q8_0 and the
      * other 32-wide types at a 128-wide head), and a type whose block spans heads is refused
      * rather than re-quantised. */
@@ -6854,17 +6853,21 @@ int Checkpoint::qwen4exp_layouts() {
                 auto it = index_.find(name);
                 return it == index_.end() ? nullptr : &tensors_[it->second];
             };
-            /* The value rows: the last `inner` rows of a [rows, ...] tensor (all of them for the
-             * gate and the per-head vectors, where `inner` is hv rows of one value each). */
-            auto rows = [&](SrcTensor& t, int64_t vrows) -> int {
+            /* The value rows [first, first + vrows) of a [rows, ...] tensor; `rows` takes the last
+             * `vrows` (all of them for the gate and the per-head vectors, where `inner` is hv rows
+             * of one value each). */
+            auto rows_at = [&](SrcTensor& t, int64_t first, int64_t vrows) -> int {
                 const int64_t n = t.shape.empty() ? 0 : t.shape[0];
-                if (n < vrows || n <= 0 || t.bytes % n) {
-                    RAD_ERR("%s: %lld rows, but %lld value rows were expected", t.name.c_str(),
-                            (long long)n, (long long)vrows);
+                if (first < 0 || n < first + vrows || n <= 0 || t.bytes % n) {
+                    RAD_ERR("%s: %lld rows, but %lld value rows were expected from row %lld",
+                            t.name.c_str(), (long long)n, (long long)vrows, (long long)first);
                     return RAD_E_FORMAT;
                 }
                 const int64_t rb = t.bytes / n;
-                return regroup(t, 1, t.bytes, (n - vrows) * rb, vrows / hv * rb);
+                return regroup(t, 1, t.bytes, first * rb, vrows / hv * rb);
+            };
+            auto rows = [&](SrcTensor& t, int64_t vrows) -> int {
+                return rows_at(t, (t.shape.empty() ? 0 : t.shape[0]) - vrows, vrows);
             };
             for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
                 const std::string p = fmt("blk.%lld.", (long long)l);
@@ -6874,6 +6877,28 @@ int Checkpoint::qwen4exp_layouts() {
                     if (SrcTensor* t = tensor(p + n)) RAD_TRY(rows(*t, inner));
                 for (const char* n : { "ssm_alpha.weight", "ssm_beta.weight", "ssm_a", "ssm_dt.bias" })
                     if (SrcTensor* t = tensor(p + n)) RAD_TRY(rows(*t, hv));
+                /* Newer files write the projections that read one input as one weight (llama.cpp's
+                 * conversion/qwen4exp.py, _SHARED_INPUT_MERGES), rows joined with each part tiled as
+                 * the separate tensor is: attn_qkv_gate is [q|k|v|z], so its value rows are the
+                 * inner before the last inner and the gate the last, and ssm_beta_alpha is
+                 * [beta|alpha], hv rows each. They are split into the separate tensors below. */
+                SrcTensor* qkvz = tensor(p + "attn_qkv_gate.weight");
+                SrcTensor* ba   = tensor(p + "ssm_beta_alpha.weight");
+                if (qkvz) {
+                    const int64_t n = qkvz->shape.empty() ? 0 : qkvz->shape[0];
+                    RAD_TRY(rows_at(*qkvz, n - 2 * inner, inner));
+                    RAD_TRY(rows_at(*qkvz, n - inner, inner));
+                }
+                if (ba) {
+                    if (ba->shape.empty() || ba->shape[0] != 2 * hv) {
+                        RAD_ERR("%s has %lld rows; [beta|alpha] is %lld", ba->name.c_str(),
+                                (long long)(ba->shape.empty() ? 0 : ba->shape[0]),
+                                (long long)(2 * hv));
+                        return RAD_E_FORMAT;
+                    }
+                    RAD_TRY(rows_at(*ba, 0, hv));
+                    RAD_TRY(rows_at(*ba, hv, hv));
+                }
                 /* ssm_out [n_embd, inner]: each row's head h is its columns [h*dv, (h+1)*dv). */
                 const GgufDtype* gd = out->rad_dtype != RAD_DT_INVALID ? nullptr
                                                                         : gguf_dtype(out->ggml);
@@ -6891,6 +6916,84 @@ int Checkpoint::qwen4exp_layouts() {
                 }
                 const int64_t head = gd ? dv / gd->blck * (int64_t)gd->block_bytes : dv * eb;
                 RAD_TRY(regroup(*out, n, out->bytes / n, 0, head));
+            }
+        }
+    }
+
+    /* Newer llama.cpp files fuse what reads one input into one weight: attn_qkv_gate (the delta
+     * net's [q|k|v] and its gate z), ssm_beta_alpha ([beta|alpha]) and each connection's
+     * hc_{attn,ffn}_down_inject ([down|inject], `low_rank` and `hc_count` rows). The plugin reads
+     * them under the separate names an older file spells, so each is cut at its row boundary into
+     * those: the first part keeps the fused tensor's place, the second is a copy of its rows. Rows
+     * are whole blocks in any ggml type, so the cut is a byte split and the type is unchanged. A
+     * layer that spells a part and the fused weight both is refused. */
+    {
+        int64_t lowrank = 0, hc = 0;
+        gguf_.get_i64("qwen4exp.hyper_connection.low_rank", &lowrank);
+        gguf_.get_i64("qwen4exp.hyper_connection.count", &hc);
+        int64_t hv = 0, inner = 0;
+        gguf_.get_i64("qwen4exp.ssm.time_step_rank", &hv);
+        gguf_.get_i64("qwen4exp.ssm.inner_size", &inner);
+        /* `fused` into `first`, its first `first_rows` rows, and `second`, the rest. */
+        auto split = [&](const std::string& fused, int64_t first_rows, const std::string& first,
+                         const std::string& second) -> int {
+            auto it = index_.find(fused);
+            if (it == index_.end()) return RAD_OK;
+            if (index_.count(first) || index_.count(second)) {
+                RAD_ERR("qwen4exp: %s is spelled beside %s or %s", fused.c_str(), first.c_str(),
+                        second.c_str());
+                return RAD_E_FORMAT;
+            }
+            const size_t at = it->second;
+            const int64_t n = tensors_[at].shape.empty() ? 0 : tensors_[at].shape[0];
+            if (first_rows <= 0 || first_rows >= n || tensors_[at].bytes % n) {
+                RAD_ERR("%s has %lld rows, which do not split at row %lld into %s and %s",
+                        fused.c_str(), (long long)n, (long long)first_rows, first.c_str(),
+                        second.c_str());
+                return RAD_E_FORMAT;
+            }
+            const int64_t rb = tensors_[at].bytes / n;
+            SrcTensor s;
+            s.name      = second;
+            s.ggml      = tensors_[at].ggml;
+            s.rad_dtype = tensors_[at].rad_dtype;
+            s.shape     = tensors_[at].shape;
+            s.shape[0]  = n - first_rows;
+            s.bytes     = (n - first_rows) * rb;
+            const uint8_t* from = (const uint8_t*)tensors_[at].data + first_rows * rb;
+            s.owned_raw.assign(from, from + s.bytes);
+            s.data      = s.owned_raw.data();
+            SrcTensor& f = tensors_[at];
+            f.name     = first;
+            f.shape[0] = first_rows;
+            f.bytes    = first_rows * rb;
+            index_.erase(fused);
+            index_.emplace(first, at);
+            index_.emplace(second, tensors_.size());
+            tensors_.push_back(std::move(s));
+            return RAD_OK;
+        };
+        for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
+            const std::string p = fmt("blk.%lld.", (long long)l);
+            const std::string qkvz = p + "attn_qkv_gate.weight";
+            if (const auto it = index_.find(qkvz); it != index_.end() && inner > 0)
+                RAD_TRY(split(qkvz, tensors_[it->second].shape[0] - inner, p + "attn_qkv.weight",
+                              p + "attn_gate.weight"));
+            if (hv > 0)
+                RAD_TRY(split(p + "ssm_beta_alpha.weight", hv, p + "ssm_beta.weight",
+                              p + "ssm_alpha.weight"));
+            for (const char* c : { "attn", "ffn" }) {
+                const std::string f = p + "hc_" + c + "_down_inject.weight";
+                if (!index_.count(f)) continue;
+                const SrcTensor& t = tensors_[index_.at(f)];
+                if (lowrank <= 0 || hc <= 0 || t.shape.empty() || t.shape[0] != lowrank + hc) {
+                    RAD_ERR("%s has %lld rows; hyper_connection.low_rank %lld + count %lld is %lld",
+                            f.c_str(), (long long)(t.shape.empty() ? 0 : t.shape[0]),
+                            (long long)lowrank, (long long)hc, (long long)(lowrank + hc));
+                    return RAD_E_FORMAT;
+                }
+                RAD_TRY(split(f, lowrank, p + "hc_" + c + "_down.weight",
+                              p + "hc_" + c + "_inject.weight"));
             }
         }
     }
