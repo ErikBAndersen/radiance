@@ -1107,7 +1107,8 @@ namespace {
  * kernel at the host's level). One bit each in CtState::told. */
 constexpr int kCtWhyBufs = kCtPostLimits + 1;
 constexpr int kCtWhyBind = kCtPostLimits + 2;
-static_assert(kCtWhyBind + 7 < 32, "CtState::told has a bit a reason");
+constexpr int kCtWhyWait = kCtPostLimits + 10;
+static_assert(kCtWhyWait < 32 && kCtWhyBind + 7 < kCtWhyWait, "CtState::told has a bit a reason");
 
 /* True the first time this rank meets reason `no`: a reason is said once. */
 bool ct_first(CtState& x, int no) {
@@ -1257,21 +1258,32 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
                 break;
             }
             /* A weight read by two ops is in two tables (MoeQ's moe_gemm_q and the fused
-             * moe_gemm_q_gated list one run of gate_up). A pass the tail posts issues the plain
-             * form, so the entry read is the one of the table made first (the chain's last: new
-             * members go in front); the other holds the same address, which the mover keeps
-             * current in every table that lists the weight. */
-            int32_t mi = wmemb_head_[w];
-            int nt = 1;
-            while (wmemb_[(size_t)mi].next >= 0) { mi = wmemb_[(size_t)mi].next; ++nt; }
+             * moe_gemm_q_gated or moe_gemm_q_relu2_fp8 list one run of gate_up); the mover keeps
+             * the entry current in every table that has been made. The chain holds the newest
+             * member first. */
+            int32_t chain[4];
+            int nt = 0;
+            for (int32_t mi = wmemb_head_[w]; mi >= 0; mi = wmemb_[(size_t)mi].next) {
+                if (nt < 4) chain[nt] = mi;
+                ++nt;
+            }
             if (nt > 2) {
                 usable = false;
                 off(5, e, k, [&] { return std::string("in more than two weight tables"); });
                 break;
             }
-            const WMemb& m = wmemb_[(size_t)mi];
+            /* Of the tables that list the weight, the one made first that exists now: a table is
+             * made at its op's first issue, and a pass the tail posts issues the plain form while
+             * a pass it leaves issues the fused one, so the plain table may never be made. */
+            bool made[2] = { false, false };
+            for (int i = 0; i < nt; ++i) {
+                const WeightTable& ti = wtabs_[(size_t)wmemb_[(size_t)chain[i]].slot];
+                made[i] = ti.dev && ti.checked;
+            }
+            const int pick = ct_pick_made(made, nt);
+            if (pick < 0) { all = false; usable = false; break; }
+            const WMemb& m = wmemb_[(size_t)chain[pick]];
             const WeightTable& t = wtabs_[(size_t)m.slot];
-            if (!t.dev || !t.checked) { all = false; usable = false; break; }
             ent[k] = (void**)t.dev + m.entry;
             part_slots[k] = m.slot;
         }
@@ -1392,6 +1404,10 @@ int Ctx::ct_post(const RadCpuTail* d) {
             /* Before the GEMMs' first issue: the pass stays on the card, and no recording of it is
              * kept (the next issue refreshes and posts; see ct_unready_). */
             ct_unready_ = true;
+            if (++L.unready == kCtWaitWarn && ct_first(x, kCtWhyWait))
+                RAD_WARN("rank %d: cpu tail: layer %d still waits for its GEMM tables after %d "
+                         "posts: no table that lists its weights has been made (said once a rank "
+                         "and reason)", rank_, d->layer, kCtWaitWarn);
             return 0;
         }
         if (ct_layer_posts(L) && !x.started) {
