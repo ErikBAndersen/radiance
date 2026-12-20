@@ -69,6 +69,7 @@
 #include "rad_block_glm_router.h"
 #include "rad_device.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2654,10 +2655,57 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
                     {w.x, w.h.x}, {w.x});
 
     /* The CPU tail's view of the layer, by place. Its post permutes `sorted`, so a gather that
-     * reads the scatter's inverse is not served. */
+     * reads the scatter's inverse is served by the post rewriting that table too (RadCpuTail::inv). */
+    /* Why a layer never reaches the CPU tail's post, said once a process and reason when the tail is
+     * switched on (RADIANCE_CPU_TAIL): the first term below that is false, with the values it read. A layer
+     * that can post says so once. The chain after it is the decision. */
+    {
+        const bool mx = ct_fmt == RAD_CPU_TAIL_FMT_MXFP4_RELU2;
+        char why[320];
+        why[0] = 0;
+        auto chk = [&](bool ok, const char* fmt_s, long long v0 = 0, long long v1 = 0) {
+            if (!why[0] && !ok) std::snprintf(why, sizeof why, fmt_s, v0, v1);
+        };
+        chk(!cohorts.empty(), "the layer has no expert cohort%.0lld%.0lld");
+        chk(ct_fmt >= 0, "the experts' formats (gate_up %lld, down %lld) are not a pair the tail serves (int8 10/10, trellis 11/5, MXFP4 8/8)",
+            cohorts.empty() ? -1 : (long long)cohorts[0].s[0].f, cohorts.empty() ? -1 : (long long)cohorts[0].s[1].f);
+        chk(a8 || mx, "the routed arm's activations are not int8 codes (a8 %lld)%.0lld", (long long)a8);
+        chk(ncls == 2, "the layer has %lld parity classes, the tail serves two%.0lld", (long long)ncls);
+        chk(prot.empty(), "the layer has %lld protected (bf16) experts%.0lld", (long long)prot.size());
+        chk(!act_bf16(), "the experts read bf16 activations%.0lld%.0lld");
+        chk(!gu_trellis || ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED, "the gate_up is a trellis form of another pair%.0lld%.0lld");
+        chk(n_reg > 0, "the layer has %lld quantised experts%.0lld", (long long)n_reg);
+        chk(!op_gu_bias && !op_dn_bias, "the experts have biases (gate_up %lld, down %lld)", (long long)(op_gu_bias != 0), (long long)(op_dn_bias != 0));
+        chk(c.swiglu_alpha == 0.0, "the activation is a clamped swiglu (swiglu_alpha)%.0lld%.0lld");
+        chk(ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0, "class widths %lld and %lld are not multiples of the scale group", (long long)ct_wq[0], (long long)ct_wq[1]);
+        if (mx) {
+            chk(cohorts.size() == 1, "MXFP4: %lld expert cohorts, the tail serves one%.0lld", (long long)cohorts.size());
+            chk(gu == 1 && c.ungated, "MXFP4: the layer is gated (gu %lld, ungated %lld), the tail serves the ungated relu^2", (long long)gu, (long long)c.ungated);
+            chk(!rot, "MXFP4: the experts are rotated%.0lld%.0lld");
+            chk(!w.eff.q8_fed && w.eff.ue8m0, "MXFP4: the activation is not per-32 E4M3 under ue8m0 scales (q8_fed %lld, ue8m0 %lld)", (long long)w.eff.q8_fed, (long long)w.eff.ue8m0);
+            chk(gin_g == 32, "MXFP4: the activation scale group is %lld, not 32%.0lld", (long long)gin_g);
+            chk(act_limit == 16.0 && c.relu2_round, "MXFP4: relu^2 limit %lld (the tail serves 16) or an unrounded clamp (round %lld)", (long long)act_limit, (long long)c.relu2_round);
+            chk(!std::strcmp(gact, "relu2") && c.swiglu_limit == 0.0 && c.swiglu_step == 0 && c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0,
+                "MXFP4: another activation than the plain clamped relu^2 (%.0lld%.0lld)");
+            chk(g.n_embd % 32 == 0, "MXFP4: n_embd %lld is not a multiple of 32%.0lld", (long long)g.n_embd);
+        }
+        static std::atomic<unsigned> told{0};
+        const char* env = std::getenv("RADIANCE_CPU_TAIL");
+        if (env && *env && *env != '0') {
+            unsigned h = 5381;
+            for (const char* q = why[0] ? why : "ok"; *q && *q != '%'; ++q) h = h * 33 + (unsigned char)*q;
+            const unsigned bit = 1u << (h % 31);
+            if (!(told.fetch_or(bit) & bit)) {
+                if (why[0])
+                    std::fprintf(stderr, "radiance: cpu tail: layer %d stays on the card: %s (said once a process and reason)\n", (int)l, why);
+                else
+                    std::fprintf(stderr, "radiance: cpu tail: layer %d can post (format %d, %lld experts here)\n", (int)l, (int)ct_fmt, (long long)n_reg);
+            }
+        }
+    }
     ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() &&
             (!gu_trellis || ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED) && n_reg > 0 &&
-            !gather_inv && !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
+            !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
             ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
     /* What the CPU's MXFP4 chain assumes of the layer (cputail_mxfp4.h): one cohort, ungated relu^2
      * with limit 16 and the bf16-rounded clamp, no rotation, a per-32 E4M3 activation under E8M0
@@ -2860,6 +2908,15 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
     (void)rad_expert_prefetch_step(c_, layer);
     /* The CPU tail: host-pool experts leave the GEMMs' runs and are computed on the CPU. */
     bool ct_posted = false;
+    if (ct_ok && !(rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_))) {
+        static std::atomic<unsigned> told_issue{0};
+        const char* env = std::getenv("RADIANCE_CPU_TAIL");
+        const unsigned r = rows > 16 ? 1u : rows * k > 256 ? 2u : op_pgu ? 4u : 8u;
+        if (env && *env && *env != '0' && !(told_issue.fetch_or(r) & r))
+            std::fprintf(stderr, "radiance: cpu tail: layer %d step not posted: %s (rows %d, top_k %d; said once a process and reason)\n", (int)layer,
+                         r == 1u ? "more than 16 rows" : r == 2u ? "rows x top_k above 256" : r == 4u ? "protected experts in this step" : "the tail is not on for this context",
+                         (int)rows, (int)k);
+    }
     if (ct_ok && rows <= 16 && rows * k <= 256 && !op_pgu && rad_cpu_tail_on(c_)) {
         RadCpuTail d{};
         d.layer = layer;
@@ -2870,7 +2927,7 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.format = ct_fmt;
         d.n_handles = 4;
         d.block_fmt[0] = (int32_t)cohorts[0].s[0].f; d.block_fmt[1] = (int32_t)cohorts[0].s[1].f;
-        d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
+        d.sorted = w.sorted; d.inv = gather_inv ? w.inv : 0; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
     /* One grouped GEMM a projection a cohort, over that cohort's window of the routing counts:

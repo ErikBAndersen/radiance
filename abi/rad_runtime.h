@@ -1137,7 +1137,10 @@ typedef struct RadCpuTail {
     int32_t           act;         /* RAD_CPU_TAIL_ACT_*: the activation rows' form */
     int32_t           n_handles;   /* handles a place in `parts` (0 = 4) */
     int32_t           block_fmt[2];  /* the block's own format numbers of gate_up and down (0 = unknown) */
-    int32_t           pad2[2];
+    /* The sort's inverse (moe_scatter_inv's `inverse`, inv[sorted[i]] = i), when the layer's gather
+     * reads it: the post rewrites it with `sorted`. 0 = the gather reads `sorted`. */
+    rad_buf           inv;
+    int32_t           pad2;
 } RadCpuTail;
 enum {
     RAD_CPU_TAIL_FMT_INT8_GATED    = 0,   /* int8 rotated (fmt 10) both projections */

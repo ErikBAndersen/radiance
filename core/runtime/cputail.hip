@@ -41,7 +41,7 @@ __device__ bool ct_in_pool(uint64_t p, const rad::CtPools& pl) {
 }
 
 __global__ __launch_bounds__(kPostThreads) void ct_post_k(
-    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int T, int ne, void* const* map,
+    int32_t* __restrict__ eoff, int32_t* __restrict__ sorted, int32_t* __restrict__ inv, int T, int ne, void* const* map,
     rad::CtPools pools, const int8_t* __restrict__ aq, const float* __restrict__ as, int rows,
     int n_embd, int n_as, int top_k, int cap, int check, rad::CtBox* box, const uint32_t* done,
     rad::CtCtl* ctl, int layer, int wq0, int wq1, int wmax) {
@@ -96,14 +96,20 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
             if (tid < ne) eoff[tid] = vpre;
             if (tid == 0) eoff[ne] = vt;
             if (cnt > 0 && !eff)
-                for (int i = 0; i < cnt; ++i) sorted[vpre + i] = s_sorted[c0 + i];
+                for (int i = 0; i < cnt; ++i) {
+                    sorted[vpre + i] = s_sorted[c0 + i];
+                    if (inv) inv[s_sorted[c0 + i]] = vpre + i;
+                }
             row0 = vt + lpos;
         }
     }
     if (eff) {
         box->jobs[j] = { p[0], p[1], p[2], p[3], tid & 1, row0, cnt, 0 };
         for (int i = 0; i < cnt; ++i) {
-            if (!check) sorted[row0 + i] = s_sorted[c0 + i];
+            if (!check) {
+                sorted[row0 + i] = s_sorted[c0 + i];
+                if (inv) inv[s_sorted[c0 + i]] = row0 + i;
+            }
             box->slot[row0 + i] = s_sorted[c0 + i];
             ctl->list[lpos + i] = row0 + i;
         }
@@ -378,7 +384,7 @@ extern "C" int rad_ct_pci_bus_id(int device, char* buf, int n) {
     return hipDeviceGetPCIBusId(buf, n, device) == hipSuccess && buf[0] ? 0 : -1;
 }
 
-extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne, void* const* map,
+extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int32_t* inv, int T, int ne, void* const* map,
                                   rad::CtPools pools, const int8_t* aq, const float* as, int rows,
                                   int n_embd, int n_as, int top_k, int cap, int check,
                                   rad::CtBox* box, const uint32_t* done, rad::CtCtl* ctl, int layer,
@@ -386,7 +392,7 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T, int ne,
     if (ne > kPostThreads || T > rad::kCtMaxSlots || rows > rad::kCtMaxRows ||
         n_embd > rad::kCtMaxEmbd || n_embd % 16)
         return -1;
-    hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, T,
+    hipLaunchKernelGGL(ct_post_k, dim3(1), dim3(kPostThreads), 0, (hipStream_t)stream, eoff, sorted, inv, T,
                        ne, map, pools, aq, as, rows, n_embd, n_as, top_k, cap, check, box, done, ctl,
                        layer, wq0, wq1, wmax);
     return hipGetLastError() == hipSuccess ? 0 : -1;

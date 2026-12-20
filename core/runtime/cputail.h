@@ -12,7 +12,7 @@
  *     of a recorded pass, kTapeCtTable), since a table is otherwise refreshed only at its GEMM's
  *     issue, after the post;
  *   ct_post (one block, after the scatter): finds every routed expert whose four table entries all
- *     point into the host pool, rewrites `sorted` and `eoff` in place so those experts' runs are
+ *     point into the host pool, rewrites `sorted` (and the inverse `inv`, when the gather reads it) and `eoff` in place so those experts' runs are
  *     empty and their rows sit past the live count (eoff[n]), and writes a mailbox in pinned host
  *     memory: the experts' weight pointers, their rows' slots, and the pass's activation rows. The
  *     mailbox number comes from a device counter, so the dispatch's arguments are the same at every
@@ -153,7 +153,7 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
 extern "C" int rad_ct_wall_clock_khz(int device);
 /* The card's PCI address ("0000:05:00.0") into buf (n bytes); 0 when known, else -1. */
 extern "C" int rad_ct_pci_bus_id(int device, char* buf, int n);
-extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int T,
+extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int32_t* inv, int T,
                                   int ne, void* const* map, rad::CtPools pools, const int8_t* aq,
                                   const float* as, int rows, int n_embd, int n_as, int top_k,
                                   int cap, int check, rad::CtBox* box, const uint32_t* done,
