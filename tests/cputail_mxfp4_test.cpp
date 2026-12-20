@@ -7,6 +7,7 @@
 #include "rad_host_common.h"
 #include "rad_plugin.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -374,6 +375,16 @@ TEST(mxfp4_pass_over_workers_equals_expert_row_for_any_team_size) {
             p.out = out.data(); p.out_ld = N2;
             { std::vector<std::thread> th; for (int t = 0; t < T; ++t) th.emplace_back([&p, t, T] { pass_stage1(p, t, T); }); for (auto& x : th) x.join(); }
             { std::vector<std::thread> th; for (int t = 0; t < T; ++t) th.emplace_back([&p, t, T] { pass_stage2(p, t, T); }); for (auto& x : th) x.join(); }
+            CHECK(out == want);
+            /* the same through the item form, in a scrambled order */
+            std::fill(out.begin(), out.end(), (uint16_t)0xdead);
+            for (int j = 2; j >= 0; --j)
+                for (int k = pass_items1(jobs[j]) - 1; k >= 0; --k)
+                    pass_stage1_item(p, j, k * kItemGroups,
+                                     std::min(k * kItemGroups + kItemGroups, jobs[j].w1.N / kGroup));
+            for (int j = 0; j < 3; ++j)
+                for (int k = pass_items2(jobs[j]) - 1; k >= 0; --k)
+                    pass_stage2_item(p, j, k * kItemRows2, std::min(k * kItemRows2 + kItemRows2, jobs[j].w2.N));
             CHECK(out == want);
         }
     }

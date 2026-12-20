@@ -121,6 +121,16 @@ struct Pass {
     uint16_t*       out = nullptr;      /* the plane: [row][out_ld] bf16 */
     int64_t         out_ld = 0;
 };
+/* Item form, for a pool that hands out work by an atomic counter: stage 1 of job j over the 32-column groups
+ * [g0, g1), stage 2 over the weight rows [m0, m1). pass_items1 / pass_items2 say how many fixed-size items a
+ * job has (item k covers groups [8k, 8k + 8) of w1, rows [48k, 48k + 48) of w2); items of a job are independent. */
+constexpr int kItemGroups = 8;
+constexpr int kItemRows2  = 48;
+inline int pass_items1(const PassJob& j) { return (j.w1.N / kGroup + kItemGroups - 1) / kItemGroups; }
+inline int pass_items2(const PassJob& j) { return (j.w2.N + kItemRows2 - 1) / kItemRows2; }
+void pass_stage1_item(const Pass& p, int job, int g0, int g1);
+void pass_stage2_item(const Pass& p, int job, int m0, int m1);
+
 /* The first projection of worker t of T: rows [t, t+1) / T of every job's w1, then relu^2 and the
  * quantiser on the same 32-column groups, then the second projection's activation planes. */
 void pass_stage1(const Pass& p, int t, int T);

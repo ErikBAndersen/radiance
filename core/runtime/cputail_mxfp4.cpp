@@ -301,43 +301,50 @@ void expert_row(int lvl, const Wt& w1, const Wt& w2, const Planes& a, const Relu
     to_bf16(scratch_h, w2.N, out);
 }
 
+void pass_stage1_item(const Pass& p, int j, int g0, int g1) {
+    const PassJob& job = p.jobs[j];
+    if (g1 <= g0) return;
+    const int nr = job.n < kMaxRows ? job.n : kMaxRows;       /* the tail's pass bound: n <= kMaxRows */
+    Planes in[kMaxRows];
+    for (int i = 0; i < nr; ++i) in[i] = p.act[p.tok[job.row0 + i]];
+    dot_rows(p.lvl, job.w1, g0 * kGroup, g1 * kGroup, nr, in, p.h + (int64_t)job.row0 * p.ld1 + g0 * kGroup,
+             (int)p.ld1);
+    for (int i = 0; i < nr; ++i) {
+        const int64_t row = job.row0 + i;
+        const int c0 = g0 * kGroup, cn = (g1 - g0) * kGroup;
+        relu2_quant_row(p.h + row * p.ld1 + c0, cn, p.relu2, p.q + row * p.ld1 + c0,
+                        p.s + row * (p.ld1 / kGroup) + g0);
+        (void)prep_planes(p.q + row * p.ld1 + c0, cn, p.lo + row * p.ld1 + c0, p.hi + row * p.ld1 + c0);
+    }
+}
+
+void pass_stage2_item(const Pass& p, int j, int m0, int m1) {
+    const PassJob& job = p.jobs[j];
+    if (m1 <= m0) return;
+    const int nr = job.n < kMaxRows ? job.n : kMaxRows;
+    Planes in[kMaxRows];
+    for (int i = 0; i < nr; ++i) {
+        const int64_t row = job.row0 + i;
+        in[i] = Planes{ p.lo + row * p.ld1, p.hi + row * p.ld1, p.s + row * (p.ld1 / kGroup) };
+    }
+    dot_rows(p.lvl, job.w2, m0, m1, nr, in, p.o + (int64_t)job.row0 * p.ld2 + m0, (int)p.ld2);
+    for (int i = 0; i < nr; ++i) {
+        const int64_t row = job.row0 + i;
+        to_bf16(p.o + row * p.ld2 + m0, m1 - m0, p.out + row * p.out_ld + m0);
+    }
+}
+
 void pass_stage1(const Pass& p, int t, int T) {
     for (int j = 0; j < p.n_jobs; ++j) {
-        const PassJob& job = p.jobs[j];
-        const int G = job.w1.N / kGroup;
-        const int g0 = (int)((int64_t)t * G / T), g1 = (int)((int64_t)(t + 1) * G / T);
-        if (g1 <= g0) continue;
-        Planes in[kMaxRows];
-        for (int i = 0; i < job.n && i < kMaxRows; ++i) in[i] = p.act[p.tok[job.row0 + i]];
-        const int nr = job.n < kMaxRows ? job.n : kMaxRows;
-        dot_rows(p.lvl, job.w1, g0 * kGroup, g1 * kGroup, nr, in, p.h + (int64_t)job.row0 * p.ld1 + g0 * kGroup,
-                 (int)p.ld1);
-        for (int i = 0; i < nr; ++i) {
-            const int64_t row = job.row0 + i;
-            const int c0 = g0 * kGroup, cn = (g1 - g0) * kGroup;
-            relu2_quant_row(p.h + row * p.ld1 + c0, cn, p.relu2, p.q + row * p.ld1 + c0,
-                            p.s + row * (p.ld1 / kGroup) + g0);
-            (void)prep_planes(p.q + row * p.ld1 + c0, cn, p.lo + row * p.ld1 + c0, p.hi + row * p.ld1 + c0);
-        }
+        const int G = p.jobs[j].w1.N / kGroup;
+        pass_stage1_item(p, j, (int)((int64_t)t * G / T), (int)((int64_t)(t + 1) * G / T));
     }
 }
 
 void pass_stage2(const Pass& p, int t, int T) {
     for (int j = 0; j < p.n_jobs; ++j) {
-        const PassJob& job = p.jobs[j];
-        const int m0 = (int)((int64_t)t * job.w2.N / T), m1 = (int)((int64_t)(t + 1) * job.w2.N / T);
-        if (m1 <= m0) continue;
-        const int nr = job.n < kMaxRows ? job.n : kMaxRows;
-        Planes in[kMaxRows];
-        for (int i = 0; i < nr; ++i) {
-            const int64_t row = job.row0 + i;
-            in[i] = Planes{ p.lo + row * p.ld1, p.hi + row * p.ld1, p.s + row * (p.ld1 / kGroup) };
-        }
-        dot_rows(p.lvl, job.w2, m0, m1, nr, in, p.o + (int64_t)job.row0 * p.ld2 + m0, (int)p.ld2);
-        for (int i = 0; i < nr; ++i) {
-            const int64_t row = job.row0 + i;
-            to_bf16(p.o + row * p.ld2 + m0, m1 - m0, p.out + row * p.out_ld + m0);
-        }
+        const int N = p.jobs[j].w2.N;
+        pass_stage2_item(p, j, (int)((int64_t)t * N / T), (int)((int64_t)(t + 1) * N / T));
     }
 }
 
