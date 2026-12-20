@@ -6918,6 +6918,34 @@ int Checkpoint::qwen4exp_layouts() {
                 const int64_t eb = out->rad_dtype != RAD_DT_INVALID
                                        ? (int64_t)rad_dtype_bits(out->rad_dtype) / 8 : 0;
                 const int64_t n = out->shape.size() == 2 ? out->shape[0] : 0;
+                if (n > 0 && out->shape[1] == inner && gd && gd->blck > 0 && dv % gd->blck != 0 &&
+                    inner % gd->blck == 0 && lq::ggml::dequant_of(out->ggml)) {
+                    /* A K-quant's 256-value block spans two 128-wide value heads, so a head's
+                     * columns cannot move as bytes. Decode each row exactly (llama.cpp's
+                     * dequantize_row, as a recipe reads the type), move the heads in f32, and let
+                     * the recipe's rule for the weight encode it, as for any f32 weight. */
+                    const int64_t rb = inner / gd->blck * (int64_t)gd->block_bytes;
+                    if (out->bytes != n * rb) {
+                        RAD_ERR("%s: %lld bytes are not %lld rows of %lld", out->name.c_str(),
+                                (long long)out->bytes, (long long)n, (long long)rb);
+                        return RAD_E_FORMAT;
+                    }
+                    std::vector<float> row((size_t)inner), grouped((size_t)(n * inner));
+                    for (int64_t r = 0; r < n; ++r) {
+                        RAD_TRY(ggml_rows_f32(out->ggml, (const uint8_t*)out->data + r * rb, inner,
+                                              row.data()));
+                        for (int64_t q = 0; q < hv; ++q)
+                            std::memcpy(grouped.data() + r * inner + P[(size_t)q] * dv,
+                                        row.data() + q * dv, (size_t)dv * sizeof(float));
+                    }
+                    out->owned     = std::move(grouped);
+                    out->data      = out->owned.data();
+                    out->bytes     = (int64_t)(out->owned.size() * sizeof(float));
+                    out->ggml      = 0;
+                    out->rad_dtype = RAD_F32;
+                    out->owned_raw.clear();
+                    continue;
+                }
                 if (n <= 0 || out->shape[1] != inner || (!gd && eb <= 0) ||
                     (gd && (gd->blck <= 0 || dv % gd->blck))) {
                     RAD_ERR("%s is %s; its value heads (%lld columns each) are not whole blocks, so "

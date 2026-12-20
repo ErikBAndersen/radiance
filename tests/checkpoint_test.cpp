@@ -2861,7 +2861,8 @@ TEST(a_qwen4exp_gguf_regroups_its_tiled_value_heads) {
     }
 
     /* A K-quant ssm_out (Hv = 8 heads of 32 columns under one 256-wide super-block a row) cannot
-     * move a head's columns as bytes: refused, not re-quantised. */
+     * move a head's columns as bytes: where no decoder reads the type (q2_K here) it is refused,
+     * not re-quantised. A type with a decoder is read as f32 (the next case). */
     const std::vector<GKv> kkvs = {
         { "general.architecture", 8, 0, { "qwen4exp" } },
         { "qwen4exp.block_count", 4, 1, {} },
@@ -2873,12 +2874,91 @@ TEST(a_qwen4exp_gguf_regroups_its_tiled_value_heads) {
         { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
         { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
     };
-    GTensor kout{ "blk.0.ssm_out.weight", 12, { 256, (uint64_t)H }, {} };
-    kout.bytes.assign((size_t)(H * 144), 0);
-    const std::string kpath = fresh_dir() + "/qwen4exp-vheads-q4k.gguf";
-    write_gguf(kpath, kkvs, { kout });
-    Checkpoint ck2;
-    CHECK_EQ(ck2.open(kpath), (int)RAD_E_FORMAT);
+    if (!lq::ggml::dequant_of(10)) {
+        GTensor kout{ "blk.0.ssm_out.weight", 10, { 256, (uint64_t)H }, {} };
+        kout.bytes.assign((size_t)(H * 84), 0);
+        const std::string kpath = fresh_dir() + "/qwen4exp-vheads-q2k.gguf";
+        write_gguf(kpath, kkvs, { kout });
+        Checkpoint ck2;
+        CHECK_EQ(ck2.open(kpath), (int)RAD_E_FORMAT);
+    }
+}
+
+/* Most Q4_K_M .. Q6_K files of Qwen4-35B-A3B store ssm_out as q4_K, q5_K or q6_K, whose 256-value
+ * blocks span two 128-wide value heads that are not neighbours in the grouped order. Its columns
+ * cannot move as bytes, so the tensor is decoded exactly (llama.cpp's dequantize_row) and its heads
+ * are moved in f32: the weight reaches the recipe as f32, whose rule encodes it as for any f32
+ * weight. Hk = 2, Hv = 4 (R = 2), 128-wide heads: grouped head h holds GGUF head (h % R) * Hk +
+ * h / R's decoded values. */
+TEST(a_qwen4exp_gguf_decodes_an_ssm_out_whose_blocks_span_heads) {
+    const int64_t hk = 2, hv = 4, R = 2, dk = 128, dv = 128, H = 64;
+    const int64_t inner = hv * dv, conv = 2 * hk * dk + inner;
+    auto fill = [](GTensor* t, size_t n, uint32_t seed) {
+        t->bytes.resize(n);
+        for (size_t i = 0; i < n; ++i) t->bytes[i] = (uint8_t)(i * 131u + seed * 17u + (i >> 8));
+    };
+    auto q8 = [&](const std::string& name, int64_t rows, int64_t cols, uint32_t seed) {
+        GTensor t{ name, 8, { (uint64_t)cols, (uint64_t)rows }, {} };
+        fill(&t, (size_t)(rows * cols / 32 * 34), seed);
+        return t;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> ne, uint32_t seed) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        fill(&t, n * 4, seed);
+        return t;
+    };
+    const std::vector<GKv> kvs = {
+        { "general.architecture", 8, 0, { "qwen4exp" } },
+        { "qwen4exp.block_count", 4, 1, {} },
+        { "qwen4exp.embedding_length", 4, (double)H, {} },
+        { "qwen4exp.vocab_size", 4, 4, {} },
+        { "qwen4exp.ssm.group_count", 4, (double)hk, {} },
+        { "qwen4exp.ssm.time_step_rank", 4, (double)hv, {} },
+        { "qwen4exp.ssm.inner_size", 4, (double)inner, {} },
+        { "qwen4exp.ssm.state_size", 4, (double)dk, {} },
+        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+    };
+    for (const uint32_t type : { 12u, 14u }) {
+        std::vector<GTensor> ts = {
+            q8("blk.0.attn_qkv.weight", conv, H, 1),
+            q8("blk.0.attn_gate.weight", inner, H, 2),
+            k_blocks("blk.0.ssm_out.weight", type, H, inner, 3),
+            f32("blk.0.ssm_alpha.weight", { (uint64_t)H, (uint64_t)hv }, 4),
+            f32("blk.0.ssm_beta.weight", { (uint64_t)H, (uint64_t)hv }, 5),
+            f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 6),
+            f32("blk.0.ssm_dt.bias", { (uint64_t)hv }, 7),
+            f32("blk.0.ssm_a", { (uint64_t)hv }, 8),
+        };
+        for (int64_t i = 0; i < hv; ++i) {
+            const float v = -1.0f - (float)i;
+            std::memcpy(ts.back().bytes.data() + i * 4, &v, 4);
+        }
+        const std::string path = fresh_dir() + "/qwen4exp-kquant-out.gguf";
+        write_gguf(path, kvs, ts);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(path), RAD_OK);
+        const SrcTensor* t = ck.find("blk.0.ssm_out.weight");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->rad_dtype, (uint32_t)RAD_F32);
+        REQUIRE_EQ(t->bytes, H * inner * 4);
+        CHECK(t->shape == std::vector<int64_t>({ H, inner }));
+        const lq::ggml::DequantFn dq = lq::ggml::dequant_of(type);
+        REQUIRE(dq != nullptr);
+        const int64_t rb = inner / 256 * (type == 12 ? 144 : 210);
+        std::vector<float> row((size_t)inner);
+        int bad = 0;
+        for (int64_t r = 0; r < H; ++r) {
+            dq(ts[2].bytes.data() + r * rb, row.data(), inner);
+            for (int64_t h = 0; h < hv; ++h) {
+                const int64_t p = (h % R) * hk + h / R;
+                bad += std::memcmp((const float*)t->data + r * inner + h * dv, row.data() + p * dv,
+                                   (size_t)dv * sizeof(float)) != 0;
+            }
+        }
+        CHECK_EQ(bad, 0);
+    }
 }
 
 /* Newer llama.cpp files fuse what reads one input into one weight: attn_qkv_gate = [q|k|v|z],
