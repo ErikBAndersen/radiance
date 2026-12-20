@@ -72,7 +72,7 @@ tokens. n = 1 boot per arm unless stated. Tail workers: 16 on node-0 CPUs 4-19, 
 
 | model, experts | tail off -> on, short | off -> on, after 16K | build | source |
 |---|---|---|---|---|
-| NemoChonk-Nano 95B-A7B, MXFP4, 64 GiB pool | 66.9 -> 108.7 tok/s (+63%) | 54.2 -> 104.2 (+92%) | tailB-aa5aeea5 | avx2-xeon/B/q2/SUMMARY.md |
+| NemoChonk-Nano 95B-A7B, MXFP4, 64 GiB pool | 66.9 -> 108.7 tok/s (+63%) | 54.2 -> 104.2 (+92%) | tailB-a634f00b | avx2-xeon/B/q2/SUMMARY.md |
 | Qwen4-35B-A3B Unbound 1.3, int8 (IQ8R), 56 GiB pool | 25.2 -> 106.6 (4.2x; off twice: 25.0, 25.2) | 19.2 -> 85.3 (4.4x) | stage2-1af45c29 (= this tree) | avx2-xeon/S2/SUMMARY.md |
 | QFN, IQR-V4 trellis, 56 GiB pool | 46.6 -> 50.8 and 47.1 -> 52.4 (+9%, +11%; pool on node 1: 46.4 -> 52.6, +13%) | not measured | tailA-ea9b128d | avx2-xeon/A/card2/summary.txt |
 
@@ -98,9 +98,9 @@ the card's rows):
 
 - NemoChonk (MXFP4): 52,560 rows, rel L2 1.4e-5, max abs 0.125 (B/q2/SUMMARY.md). Against an exact
   double-precision reference over 29 layers the CPU rows are closer than the card's rows at the median (rel L2 6.2e-9
-  against 5.4e-8, 8.7x), though the card's rows are closer in 4 of the 29 layers; both have the same worst value,
-  one bf16 step (B/q3/SUMMARY.md). We read the difference to the card as the card's order or accumulation,
-  not the CPU's arithmetic.
+  against 5.4e-8, 8.7x), though per layer (by rel L2) 14 of the 29 are identical on both sides, the CPU is closer in 9 and the card in 6; both have the same worst value,
+  one bf16 step (B/q3/SUMMARY.md). The difference to the card includes the card's own order of accumulation,
+  so it is not CPU error alone.
 - 8-bit Qwen4 (int8): 199,704 rows, rel L2 2.75e-4 at shutdown (2.6e-4 over the run), max abs 3.9e-2; our own bound
   was 3e-4 (S2c/SUMMARY-run1.md). That is 18x NemoChonk's gap. We read the code and found both sides
   w8a8 with the same activation codes and epilogue, and a host test with synthetic weights that gives 2.7e-5
@@ -127,8 +127,9 @@ On 8-bit Qwen4, 9 of 9 diverged
   request, which the stall watchdog can fail. Do not run it on a host with a busy CPU you cannot spare. This
   breaks upstream's "a late CPU never fails a request" rule, which is why this is not a pull request yet.
 - The 8-bit accuracy question above is open.
-- Known bug: `RADIANCE_CPU_TAIL_ISA=scalar` crashes the int8 form, which has no scalar level (`cputail_test`
-  segfaults). Do not set `scalar` with int8 experts; a fix (fall back to the best level and log why) is in progress.
+- `RADIANCE_CPU_TAIL_ISA=scalar`: the int8 form has no scalar level, so it runs the host's best level and the log says so
+  once (it used to crash `cputail_test`). An unknown value, or a level the host lacks, is logged as well; the former uses
+  the best level, the latter leaves the tail off. `cputail_test` passes under `scalar` (host build, see the commit).
 - Greedy output differs from tail-off output (above), and which experts are host-resident follows the heat
   engine, so it can vary between boots unless `RADIANCE_CPU_TAIL_STATIC=1` with `--deterministic`.
 - The tail needs the pinned pool to be readable by the CPU at its host address, a layer at most 2560 x 512 per

@@ -82,7 +82,7 @@ AVX2 and FMA the tail logs one line and stays off. The plain AVX2 level widens b
 to 16 bits and multiplies pairwise, so it is exact over the full [-128, 127] range; it does more
 work per byte than the VNNI levels, but the weights still come from DRAM. `RADIANCE_CPU_TAIL_ISA`
 picks a level: `avx512`, `avx2` (the AVX-VNNI level) or `avx2-plain`; the host must have it, else
-the tail stays off. So an AVX-512 host can test the 256-bit paths. On a hybrid Intel host the workers are pinned in order to
+the tail stays off and the log says so. Any other value is logged and means the best level. So an AVX-512 host can test the 256-bit paths. On a hybrid Intel host the workers are pinned in order to
 the E-cores (`/sys/devices/cpu_atom/cpus`), or to the P-cores with `RADIANCE_CPU_TAIL_CORES=p`;
 `RADIANCE_CPU_TAIL_CPU0` still overrides both. Where MWAITX is missing, the workers nap with
 UMONITOR/UMWAIT (WAITPKG) instead. The other requirements: a card that addresses the host pool at

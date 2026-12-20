@@ -297,12 +297,14 @@ TEST(qfn_expert_shapes_gate_up_1280_by_2560_whole_and_down_2560_by_640) {
             check_dn(level, 2560, 640, 3, 0, n0, n0 + 64);
 }
 
-TEST(the_trellis_format_is_found_at_each_level_and_the_int8_format_has_no_scalar_one) {
+TEST(the_trellis_format_is_found_at_each_level_and_the_int8_format_uses_the_hosts_for_scalar) {
     CHECK(ct_find_kernel(RAD_CPU_TAIL_FMT_TRELLIS_GATED, 3) != nullptr);
     CHECK(ct_find_kernel(RAD_CPU_TAIL_FMT_TRELLIS_GATED, 1) == ct_find_kernel(RAD_CPU_TAIL_FMT_TRELLIS_GATED, 3));
     CHECK(ct_find_kernel(RAD_CPU_TAIL_FMT_TRELLIS_GATED, 2) == ct_find_kernel(RAD_CPU_TAIL_FMT_TRELLIS_GATED, 3));
     CHECK(ct_find_kernel(RAD_CPU_TAIL_FMT_TRELLIS_GATED, kCtLvScalar) != nullptr);
-    CHECK(ct_find_kernel(RAD_CPU_TAIL_FMT_INT8_GATED, kCtLvScalar) == nullptr);
+    /* The int8 format has no scalar kernel: a lookup at that level finds the host's best one. */
+    if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+        CHECK(ct_find_kernel(RAD_CPU_TAIL_FMT_INT8_GATED, kCtLvScalar) != nullptr);
     CHECK(ct_find_kernel(99, 3) == nullptr);
     const CtFormat* f = ct_find_format(RAD_CPU_TAIL_FMT_TRELLIS_GATED);
     REQUIRE(f != nullptr);
