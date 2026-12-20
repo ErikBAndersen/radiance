@@ -318,6 +318,42 @@ inline void dot_sel(int isa, const int8_t* w, const uint16_t* ws, int nb, const 
     else dot_any_256(w, ws, nb, aq, abias, asc, ash, nr, out);
 }
 
+/* The int8 rotated, gated-silu format's kernels, one set a level: weight rows [n0, n1) of one
+ * projection, each dotted with every row of `a` (the rows share the weight read), the same loop the
+ * workers ran before the format table. W is [N rows][K] int8 codes and S [N][K / 128] bf16. */
+template <int ISA>
+void int8_rows(const int8_t* W, const uint16_t* S, int64_t n0, int64_t n1, int64_t K,
+               const CtRows& a, int ash, float* out) {
+    const int nb = (int)(K / 128);
+    float o[kCtMaxSlots];
+    for (int64_t n = n0; n < n1; ++n) {
+        dot_sel(ISA, W + n * K, S + n * nb, nb, a.aq, a.abias, a.asc, ash, a.nr, o);
+        for (int r = 0; r < a.nr; ++r) out[(size_t)r * kCtChunkMax + (size_t)(n - n0)] = o[r];
+    }
+}
+template <int ISA>
+void int8_gu(const CtJob& jb, int64_t n0, int64_t n1, int64_t, int64_t K, const CtRows& a,
+             const CtFmtParams&, float* out) {
+    int8_rows<ISA>((const int8_t*)(uintptr_t)jb.gu, (const uint16_t*)(uintptr_t)jb.gus, n0, n1, K, a,
+                   a.ash, out);
+}
+template <int ISA>
+void int8_dn(const CtJob& jb, int64_t n0, int64_t n1, int64_t, int64_t K, const CtRows& a,
+             const CtFmtParams&, float* out) {
+    /* The down projection's activations are quantised a 128 whatever the pass's a_group. */
+    int8_rows<ISA>((const int8_t*)(uintptr_t)jb.dn, (const uint16_t*)(uintptr_t)jb.dns, n0, n1, K, a,
+                   0, out);
+}
+void int8_prep_vnni512(const int8_t* q, int n, int8_t* d, int32_t* b) { prep_row(q, n, d, b); }
+void int8_prep_vnni256(const int8_t* q, int n, int8_t* d, int32_t* b) { prep_row_256(q, n, d, b); }
+void int8_prep_avx2(const int8_t* q, int n, int8_t* d, int32_t*) { prep_row_avx2(q, n, d); }
+
+const CtKernel kInt8Kernels[] = {
+    { RAD_CPU_TAIL_FMT_INT8_GATED, 2, "int8 AVX-512 VNNI", int8_prep_vnni512, int8_gu<2>, int8_dn<2> },
+    { RAD_CPU_TAIL_FMT_INT8_GATED, 1, "int8 AVX-VNNI", int8_prep_vnni256, int8_gu<1>, int8_dn<1> },
+    { RAD_CPU_TAIL_FMT_INT8_GATED, 3, "int8 AVX2", int8_prep_avx2, int8_gu<3>, int8_dn<3> },
+};
+
 struct CtGroupRegistry {
     std::mutex mu;
     std::unordered_map<const void*, std::weak_ptr<std::atomic<int>>> map;
@@ -351,6 +387,82 @@ const char* ct_level_name(int level) {
 }
 }  // namespace
 
+const CtKernel* ct_int8_kernels(int* n) {
+    *n = (int)(sizeof kInt8Kernels / sizeof kInt8Kernels[0]);
+    return kInt8Kernels;
+}
+
+const CtKernel* ct_find_kernel(int format, int isa) {
+    auto in = [&](const CtKernel* t, int n, int level) -> const CtKernel* {
+        for (int i = 0; i < n; ++i)
+            if (t[i].format == format && t[i].level == level) return &t[i];
+        return nullptr;
+    };
+    int n = 0;
+    const CtKernel* tabs[2] = { ct_int8_kernels(&n), nullptr };
+    int ns[2] = { n, 0 };
+    tabs[1] = ct_trellis_kernels(&ns[1]);
+    for (int pass = 0; pass < 2; ++pass) {
+        /* The exact level first; a host with a VNNI level also runs the plain AVX2 entry. */
+        const int want = pass == 0 ? isa : 3;
+        if (pass == 1 && isa != 1 && isa != 2) break;
+        for (int t = 0; t < 2; ++t)
+            if (const CtKernel* k = in(tabs[t], ns[t], want)) return k;
+    }
+    /* RADIANCE_CPU_TAIL_ISA=scalar asks for the plain C++ reference, which only some formats have. A
+     * format without one runs the host's best level instead, and the log says so once a format. */
+    if (isa == kCtLvScalar) {
+        const int best = ct_host_levels().best();
+        if (best > 0) {
+            static std::atomic<unsigned> told{0};
+            const unsigned bit = 1u << ((unsigned)format & 31u);
+            if (!(told.fetch_or(bit) & bit))
+                RAD_WARN("cpu tail: expert format %d has no scalar kernel (RADIANCE_CPU_TAIL_ISA=scalar); "
+                         "it runs the host's best level, %s", format, ct_level_name(best));
+            return ct_find_kernel(format, best);
+        }
+    }
+    return nullptr;
+}
+
+namespace {
+/* The int8 format's weights: plain row-major int8 codes and bf16 1x128 scales, no relayout. */
+int int8_bind_part(const WeightInfo& wi, int k, int64_t fc, int64_t embd, CtFmtParams*,
+                   std::string* why) {
+    const uint32_t want_dt = (k == 0 || k == 2) ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
+    const int64_t want_b = (k == 0) ? (2 * fc * embd)
+                         : (k == 1) ? (2 * fc * (embd / 128) * 2)
+                         : (k == 2) ? (embd * fc)
+                                    : (embd * (fc / 128) * 2);
+    const int64_t got_b = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
+    if (!wi.layout_tag.empty()) {
+        *why = fmt("laid out for its kernel ('%s'); the CPU reads plain row-major "
+                   "int8 codes and bf16 1x128 scales", wi.layout_tag.c_str());
+        return 2;
+    }
+    if (wi.decl.dtype != want_dt) {
+        *why = fmt("%s, the CPU reads %s", rad_dtype_name(wi.decl.dtype), rad_dtype_name(want_dt));
+        return 3;
+    }
+    if (got_b != want_b) {
+        *why = fmt("%lld bytes, the CPU reads %lld", (long long)got_b, (long long)want_b);
+        return 4;
+    }
+    return 0;
+}
+
+const CtFormat kFormats[] = {
+    { RAD_CPU_TAIL_FMT_INT8_GATED, "int8 rotated, gated silu", true, 0, 0, kGuChunk, kDnChunk,
+      int8_bind_part },
+};
+}  // namespace
+
+const CtFormat* ct_find_format(int format) {
+    for (const CtFormat& f : kFormats)
+        if (f.format == format) return &f;
+    return ct_trellis_format(format);
+}
+
 int ct_isa() {
     static const int isa = [] {
         const CtHostLevels h = ct_host_levels();
@@ -359,14 +471,15 @@ int ct_isa() {
         const int ask = std::strcmp(want, "avx2") == 0         ? 1
                         : std::strcmp(want, "avx2-plain") == 0 ? 3
                         : std::strcmp(want, "avx512") == 0     ? 2
+                        : std::strcmp(want, "scalar") == 0     ? kCtLvScalar
                                                                : -1;
         if (ask < 0) {
-            RAD_WARN("cpu tail: RADIANCE_CPU_TAIL_ISA=%s is not a level of the int8 form (avx512, "
-                     "avx2, avx2-plain); using the host's best, %s", want,
+            RAD_WARN("cpu tail: RADIANCE_CPU_TAIL_ISA=%s is not a level (avx512, avx2, "
+                     "avx2-plain, scalar); using the host's best, %s", want,
                      ct_level_name(h.best()));
             return h.best();
         }
-        if (!h.has[ask]) {
+        if (ask != kCtLvScalar && !h.has[ask]) {
             RAD_WARN("cpu tail: RADIANCE_CPU_TAIL_ISA=%s asks for a level this host lacks; the tail "
                      "stays off", want);
             return 0;
@@ -577,7 +690,8 @@ void ct_worker(CtState& x, int id) {
     uint32_t last = 0;
     uint64_t epoch = 0;
     const int n_thr = x.nthr;
-    const int isa = ct_int8_level(ct_isa());
+    const int isa = ct_isa();
+    (void)isa;
     auto barrier = [&] {
         const uint64_t target = (++epoch) * (uint64_t)n_thr;
         x.bar.fetch_add(1, std::memory_order_acq_rel);
@@ -630,6 +744,12 @@ void ct_worker(CtState& x, int id) {
             x.a_group = b->a_group == 256 ? 256 : 128;
             const CtLayer& L = x.layers[(size_t)std::clamp(x.layer, 0, kCtMaxLayers - 1)];
             x.wq[0] = L.wq[0]; x.wq[1] = L.wq[1]; x.wmax = L.wmax;
+            x.kern = ct_find_kernel(L.format, isa);
+            x.fp = L.fp;
+            if (const CtFormat* cf = ct_find_format(L.format)) {
+                x.gu_chunk = cf->gu_chunk;
+                x.dn_chunk = cf->dn_chunk;
+            }
             int ti = 0, ia = 0, ic = 0;
             for (int j = 0; j < x.n_jobs; ++j) {
                 x.jobs[j] = b->jobs[j];
@@ -637,8 +757,8 @@ void ct_worker(CtState& x, int id) {
                 x.job_ti[j] = ti;
                 x.item0[0][j] = ia;
                 x.item0[2][j] = ic;
-                ia += (int)((2 * x.wq[jb.cls & 1] + kGuChunk - 1) / kGuChunk);
-                ic += (x.n_embd + kDnChunk - 1) / kDnChunk;
+                ia += (int)((2 * x.wq[jb.cls & 1] + x.gu_chunk - 1) / x.gu_chunk);
+                ic += (x.n_embd + x.dn_chunk - 1) / x.dn_chunk;
                 for (int i = 0; i < jb.n && ti < kCtMaxSlots; ++i) {
                     const int row = jb.row0 + i;
                     if (row < 0 || row >= kCtMaxSlots) continue;
@@ -656,9 +776,9 @@ void ct_worker(CtState& x, int id) {
             /* The activation rows, once: signed codes, per-lane bias, and scales. */
             const int nas = x.n_embd / x.a_group;
             for (int r = 0; r < x.rows; ++r) {
-                prep_sel(isa, b->aq + (size_t)r * x.n_embd, x.n_embd,
-                         x.a_q.data() + (size_t)r * kCtMaxEmbd,
-                         x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
+                x.kern->prep(b->aq + (size_t)r * x.n_embd, x.n_embd,
+                             x.a_q.data() + (size_t)r * kCtMaxEmbd,
+                             x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
                 for (int s = 0; s < nas; ++s)
                     x.a_sc[(size_t)r * (kCtMaxEmbd / 128) + s] = b->as[(size_t)r * nas + s];
             }
@@ -704,8 +824,8 @@ void ct_worker(CtState& x, int id) {
             while (j + 1 < x.n_jobs && x.item0[0][j + 1] <= k) ++j;
             const CtJob& jb = x.jobs[j];
             const int64_t fc = x.wq[jb.cls & 1];
-            const int64_t n0 = (k - x.item0[0][j]) * kGuChunk;
-            const int64_t n1 = std::min<int64_t>(n0 + kGuChunk, 2 * fc);
+            const int64_t n0 = (k - x.item0[0][j]) * x.gu_chunk;
+            const int64_t n1 = std::min<int64_t>(n0 + x.gu_chunk, 2 * fc);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
             const int8_t* aq[kCtMaxSlots];
             const int32_t* abias[kCtMaxSlots];
@@ -716,15 +836,14 @@ void ct_worker(CtState& x, int id) {
                 abias[r] = x.a_bias.data() + (size_t)t * (kCtMaxEmbd / 8);
                 asc[r] = x.a_sc.data() + (size_t)t * (kCtMaxEmbd / 128);
             }
-            const int8_t* W = (const int8_t*)(uintptr_t)jb.gu;
-            const uint16_t* S = (const uint16_t*)(uintptr_t)jb.gus;
-            const int nb = n_embd / 128;
-            float out[kCtMaxSlots];
+            float out[(size_t)kCtMaxSlots * kCtChunkMax];
+            const CtRows ar{ aq, abias, asc, nr, ash };
+            x.kern->gu(jb, n0, n1, 2 * fc, n_embd, ar, x.fp, out);
             for (int64_t n = n0; n < n1; ++n) {
-                dot_sel(isa, W + n * n_embd, S + n * nb, nb, aq, abias, asc, ash, nr, out);
                 const int64_t col = (n / fc) * wmax + (n % fc);
                 for (int r = 0; r < nr; ++r)
-                    x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] = bfr(out[r]);
+                    x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] =
+                        bfr(out[(size_t)r * kCtChunkMax + (size_t)(n - n0)]);
             }
         }
         barrier();
@@ -754,8 +873,8 @@ void ct_worker(CtState& x, int id) {
                 }
                 x.q_sc[(size_t)ti * (kCtMaxFf / 128) + b0 / 128] = sc;
             }
-            prep_sel(isa, q, (int)fc, x.q_q.data() + (size_t)ti * kCtMaxFf,
-                     x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8));
+            x.kern->prep(q, (int)fc, x.q_q.data() + (size_t)ti * kCtMaxFf,
+                         x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8));
         }
         barrier();
 
@@ -767,9 +886,8 @@ void ct_worker(CtState& x, int id) {
             while (j + 1 < x.n_jobs && x.item0[2][j + 1] <= k) ++j;
             const CtJob& jb = x.jobs[j];
             const int64_t fc = x.wq[jb.cls & 1];
-            const int nb = (int)(fc / 128);
-            const int64_t n0 = (k - x.item0[2][j]) * kDnChunk;
-            const int64_t n1 = std::min<int64_t>(n0 + kDnChunk, n_embd);
+            const int64_t n0 = (k - x.item0[2][j]) * x.dn_chunk;
+            const int64_t n1 = std::min<int64_t>(n0 + x.dn_chunk, n_embd);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
             const int8_t* aq[kCtMaxSlots];
             const int32_t* abias[kCtMaxSlots];
@@ -780,14 +898,13 @@ void ct_worker(CtState& x, int id) {
                 abias[r] = x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8);
                 asc[r] = x.q_sc.data() + (size_t)ti * (kCtMaxFf / 128);
             }
-            const int8_t* W = (const int8_t*)(uintptr_t)jb.dn;
-            const uint16_t* S = (const uint16_t*)(uintptr_t)jb.dns;
-            float out[kCtMaxSlots];
-            for (int64_t n = n0; n < n1; ++n) {
-                dot_sel(isa, W + n * fc, S + n * nb, nb, aq, abias, asc, 0, nr, out);
+            float out[(size_t)kCtMaxSlots * kCtChunkMax];
+            const CtRows ar{ aq, abias, asc, nr, 0 };
+            x.kern->dn(jb, n0, n1, n_embd, fc, ar, x.fp, out);
+            for (int64_t n = n0; n < n1; ++n)
                 for (int r = 0; r < nr; ++r)
-                    x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * n_embd + n] = rad_f32_to_bf16(out[r]);
-            }
+                    x.plane[(size_t)x.ti_row[x.job_ti[j] + r] * n_embd + n] =
+                        rad_f32_to_bf16(out[(size_t)r * kCtChunkMax + (size_t)(n - n0)]);
         }
         barrier();
 
@@ -895,6 +1012,7 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     RAD_INFO("rank %d: cpu tail: %s kernels", rank_,
              ct_isa() == 2   ? "AVX-512 VNNI"
              : ct_isa() == 1 ? "AVX-VNNI (256-bit)"
+             : ct_isa() == kCtLvScalar ? "scalar reference"
                              : "AVX2 (no VNNI)");
     auto x = std::make_unique<CtState>();
     x->rank = rank_;
@@ -906,6 +1024,7 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     x->stall_after = (uint64_t)std::max(0, env_int("RADIANCE_CPU_TAIL_TEST_STALL_AFTER", 20000));
     const int watchdog_ms = env_int("RADIANCE_CPU_TAIL_WATCHDOG_MS", 2000);
     x->max_timeouts = std::max(1, env_int("RADIANCE_CPU_TAIL_MAX_TIMEOUTS", 3));
+    x->rescue = env_int("RADIANCE_CPU_TAIL_RESCUE", 0) != 0;
     for (int i = 0; i < n && x->pools.n < kCtMaxPools; ++i) {
         if (hi[i] <= lo[i]) continue;
         x->pools.lo[x->pools.n] = lo[i];
@@ -915,6 +1034,8 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     if (x->pools.n == 0) return;
     if (rad_dev_set(device_) < 0) return;
     x->limit = ct_watchdog_ticks(watchdog_ms, rad_ct_wall_clock_khz(device_), &x->wall_khz);
+    x->rescue_limit = ct_watchdog_ticks(env_int("RADIANCE_CPU_TAIL_RESCUE_MS", 5000),
+                                        rad_ct_wall_clock_khz(device_));
     x->box   = (CtBox*)rad_dev_alloc((int64_t)sizeof(CtBox), RAD_MEM_HOST_PINNED);
     x->done  = (uint32_t*)rad_dev_alloc(64, RAD_MEM_HOST_PINNED);
     x->plane = (uint16_t*)rad_dev_alloc((int64_t)kCtMaxSlots * kCtMaxEmbd * 2, RAD_MEM_HOST_PINNED);
@@ -961,6 +1082,10 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
              xs->stall_layer >= 0 ? fmt(", TEST STALL armed at layer %d after %llu layers",
                                         xs->stall_layer, (unsigned long long)xs->stall_after).c_str()
                                   : "");
+    if (xs->rescue)
+        RAD_INFO("rank %d: cpu tail: RADIANCE_CPU_TAIL_RESCUE=1 (fork only): formats with no on-card "
+                 "recompute are served; their merge waits %llu ms for the CPU and then recomputes "
+                 "nothing", rank_, xs->rescue_limit / xs->wall_khz);
     ct_ = std::move(x);
 #endif
 }
@@ -993,11 +1118,12 @@ void Ctx::ct_close() {
 
 namespace {
 /* The reasons past ct_post_refusal's numbers: the pass's buffers (Ctx::ct_post), then
- * Ctx::ct_bind's per expert, kCtWhyBind + 0..5. One bit each in CtState::told. */
+ * Ctx::ct_bind's per expert, kCtWhyBind + 0..7 (6: no on-card recompute and no rescue switch, 7: no
+ * kernel at the host's level). One bit each in CtState::told. */
 constexpr int kCtWhyBufs = kCtPostLimits + 1;
 constexpr int kCtWhyBind = kCtPostLimits + 2;
 constexpr int kCtWhyWait = kCtPostLimits + 10;
-static_assert(kCtWhyWait < 32 && kCtWhyBind + 5 < kCtWhyWait, "CtState::told has a bit a reason");
+static_assert(kCtWhyWait < 32 && kCtWhyBind + 7 < kCtWhyWait, "CtState::told has a bit a reason");
 
 /* True the first time this rank meets reason `no`: a reason is said once. */
 bool ct_first(CtState& x, int no) {
@@ -1028,28 +1154,36 @@ int ct_post_refusal(const RadCpuTail& d, std::string* why) {
         });
     if (ne <= 0 || ne > kCtMaxNe)
         return no(4, [&] { return fmt("n_reg %lld is outside [1, kCtMaxNe %d]", ne, kCtMaxNe); });
-    if (e > kCtMaxEmbd)
-        return no(5, [&] { return fmt("n_embd %lld > kCtMaxEmbd %d", e, kCtMaxEmbd); });
+    const CtFormat* cf = ct_find_format(d.format);
+    if (!cf)
+        return no(15, [&] { return fmt("expert format %d has no CPU kernel", (int)d.format); });
+    const long long max_embd = cf->max_embd > 0 ? cf->max_embd : kCtMaxEmbd;
+    const long long max_ff = cf->max_ff > 0 ? cf->max_ff : kCtMaxFf;
+    if (e > max_embd)
+        return no(5, [&] { return fmt("n_embd %lld > %s %lld", e,
+                                          cf->max_embd > 0 ? "the format's widest" : "kCtMaxEmbd", max_embd); });
     if (e % 128)
         return no(6, [&] { return fmt("n_embd %lld is not a multiple of 128", e); });
     if (ag != 128 && ag != 256)
         return no(7, [&] { return fmt("a_group %lld is neither 128 nor 256", ag); });
     if (e % ag)
         return no(8, [&] { return fmt("n_embd %lld is not a multiple of a_group %lld", e, ag); });
-    if (w > kCtMaxFf)
-        return no(9, [&] { return fmt("wmax %lld > kCtMaxFf %d", w, kCtMaxFf); });
+    if (w > max_ff)
+        return no(9, [&] { return fmt("wmax %lld > %s %lld", w,
+                                          cf->max_ff > 0 ? "the format's widest" : "kCtMaxFf", max_ff); });
     if (q0 % 128 || q1 % 128)
         return no(10, [&] {
             return fmt("class widths %lld and %lld are not multiples of 128", q0, q1);
         });
     if (!d.parts)
         return no(11, [&] { return fmt("layer %lld passed no expert handles", l); });
-    if (e > kCtFbEmbd)
+    /* The merge's on-card fallback bounds a layer only for a format it recomputes. */
+    if (cf->card_fallback && e > kCtFbEmbd)
         return no(12, [&] {
             return fmt("n_embd %lld > kCtFbEmbd %d, the widest the merge's on-card fallback serves",
                        e, kCtFbEmbd);
         });
-    if (w > kCtFbFf)
+    if (cf->card_fallback && w > kCtFbFf)
         return no(13, [&] {
             return fmt("wmax %lld > kCtFbFf %d, the widest expert class on a rank the merge's "
                        "on-card fallback serves; more ranks narrow it", w, kCtFbFf);
@@ -1089,12 +1223,29 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
                           say().c_str());
         }
     };
+    /* What holds for every expert of the format: a kernel at the host's level, and a way to answer
+     * a late CPU (the card's recompute, or the rescue switch). */
+    const CtFormat* cf = ct_find_format(d.format);
+    int fmt_no = 0;
+    std::string fmt_why;
+    if (!cf || !ct_find_kernel(d.format, ct_isa())) {
+        fmt_no = 7;
+        fmt_why = fmt("no CPU kernel for expert format %d at level %d (RADIANCE_CPU_TAIL_ISA)",
+                      (int)d.format, ct_isa());
+    } else if (!cf->card_fallback && !x.rescue) {
+        fmt_no = 6;
+        fmt_why = fmt("format '%s' has no on-card recompute for a late CPU; RADIANCE_CPU_TAIL_RESCUE=1 "
+                      "(fork only) serves it without one: the merge then waits and a stuck CPU stalls "
+                      "the request", cf->name);
+    }
     for (int64_t e = 0; e < d.n_reg; ++e) {
         void** ent[4] = {};
         int32_t part_slots[4] = { -1, -1, -1, -1 };
+        CtFmtParams ef;
         const int64_t fc = d.wq[e & 1];
-        bool usable = fc > 0 && d.n_embd > 0 && program_ != nullptr;
-        if (!usable)
+        bool usable = fc > 0 && d.n_embd > 0 && program_ != nullptr && fmt_no == 0;
+        if (fmt_no) off(fmt_no, e, -1, [&] { return fmt_why; });
+        else if (!usable)
             off(0, e, -1, [&] {
                 return fmt("class width %lld, n_embd %lld%s", (long long)fc, (long long)d.n_embd,
                            program_ ? "" : ", no program");
@@ -1109,32 +1260,13 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
                 });
                 break;
             }
-            /* Only plain row-major int8 codes + bf16 1x128 scales (no relayout / bit-packed
-             * trellis / f32 scales) are readable by ct_worker and ct_fallback_job. */
+            /* The format's own view of how the weight is stored (int8: plain row-major codes and
+             * bf16 1x128 scales; the others read what their layout hook made). */
             const WeightInfo& wi = program_->weights[(size_t)w];
-            const uint32_t want_dt = (k == 0 || k == 2) ? (uint32_t)RAD_I8 : (uint32_t)RAD_BF16;
-            const int64_t want_b = (k == 0) ? (2 * fc * d.n_embd)
-                                 : (k == 1) ? (2 * fc * (d.n_embd / 128) * 2)
-                                 : (k == 2) ? (d.n_embd * fc)
-                                            : (d.n_embd * (fc / 128) * 2);
-            const int64_t got_b = wi.stored_bytes > 0 ? wi.stored_bytes : wi.logical_bytes;
-            if (!wi.layout_tag.empty() || wi.decl.dtype != want_dt || got_b != want_b) {
+            std::string why;
+            if (const int no = cf->bind_part(wi, k, fc, d.n_embd, &ef, &why)) {
                 usable = false;
-                if (!wi.layout_tag.empty())
-                    off(2, e, k, [&] {
-                        return fmt("laid out for its kernel ('%s'); the CPU reads plain row-major "
-                                   "int8 codes and bf16 1x128 scales", wi.layout_tag.c_str());
-                    });
-                else if (wi.decl.dtype != want_dt)
-                    off(3, e, k, [&] {
-                        return fmt("%s, the CPU reads %s", rad_dtype_name(wi.decl.dtype),
-                                   rad_dtype_name(want_dt));
-                    });
-                else
-                    off(4, e, k, [&] {
-                        return fmt("%lld bytes, the CPU reads %lld", (long long)got_b,
-                                   (long long)want_b);
-                    });
+                off(no, e, k, [&] { return why; });
                 break;
             }
             /* A weight read by two ops is in two tables (MoeQ's moe_gemm_q and the fused
@@ -1166,6 +1298,20 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
             const WeightTable& t = wtabs_[(size_t)m.slot];
             ent[k] = (void**)t.dev + m.entry;
             part_slots[k] = m.slot;
+        }
+        /* Every expert of a layer is stored in the one form its kernels were told. */
+        if (usable) {
+            CtLayer& Ly = x.layers[(size_t)layer];
+            if (!Ly.fp_set) {
+                Ly.fp = ef;
+                Ly.fp_set = true;
+            } else if (Ly.fp.gu_word != ef.gu_word || Ly.fp.dn_word != ef.dn_word) {
+                usable = false;
+                off(3, e, -1, [&] {
+                    return fmt("stored in another form than the layer's first expert (0x%x against "
+                               "0x%x)", (unsigned)ef.gu_word, (unsigned)Ly.fp.gu_word);
+                });
+            }
         }
         if (usable) {
             ++*n_ok;
@@ -1258,6 +1404,7 @@ int Ctx::ct_post(const RadCpuTail* d) {
     CtLayer& L = x.layers[(size_t)d->layer];
     if (!L.seen) {
         L.wq[0] = d->wq[0]; L.wq[1] = d->wq[1]; L.wmax = d->wmax;
+        L.format = d->format;
         L.seen = true;
     }
     if (!L.bound) {
@@ -1287,6 +1434,9 @@ int Ctx::ct_post(const RadCpuTail* d) {
     /* No expert of this layer can be served (ct_bind said why): the layer stays on the card as if
      * the tail were off, its routed GEMM in whichever form it would take. */
     if (!ct_layer_posts(L)) return 0;
+    /* A format with no on-card recompute (served only under the rescue switch): the merges of this
+     * engine are issued without the fallback's buffer, and wait up to the rescue limit. */
+    if (const CtFormat* cf = ct_find_format(L.format); cf && !cf->card_fallback) x.no_fb = 1;
     /* The card's entries as the mover has them now, not as the last pass left them (an expert
      * promoted out of the pool since may have its old slot refilled): a table is otherwise
      * refreshed only at its GEMM's issue, after this post. A host step on a tape (kTapeCtTable).
@@ -1319,8 +1469,9 @@ int Ctx::ct_merge(rad_buf edn, int64_t n_embd) {
     CtState& x = *ct_;
     uint16_t* y = (uint16_t*)buf_ptr(edn);
     if (!y) return RAD_E_INVAL;
-    if (rad_ct_merge_launch(x.ctl, x.done, x.plane, y, (int)n_embd, x.check, x.hst, x.box, x.fb,
-                            x.limit, x.max_timeouts, (void*)cur_stream()))
+    if (rad_ct_merge_launch(x.ctl, x.done, x.plane, y, (int)n_embd, x.check, x.hst, x.box,
+                            x.no_fb ? nullptr : x.fb, x.no_fb ? x.rescue_limit : x.limit,
+                            x.max_timeouts, (void*)cur_stream()))
         return RAD_E_DEVICE;
     return RAD_OK;
 }

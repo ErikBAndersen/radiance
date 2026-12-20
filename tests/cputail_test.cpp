@@ -793,6 +793,15 @@ TEST(a_level_the_int8_form_lacks_runs_the_hosts_best_level) {
     check_exact_dot(0, "level 0");
 }
 
+/* The int8 form has no scalar kernel: asking for one (RADIANCE_CPU_TAIL_ISA=scalar) finds the host's best
+ * level instead of nothing, so no worker is handed a null kernel. */
+TEST(the_int8_form_asked_for_the_scalar_level_gets_a_kernel_of_the_hosts) {
+    if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")))
+        SKIP("the host has no AVX2 + FMA");
+    CHECK(ct_find_kernel(RAD_CPU_TAIL_FMT_INT8_GATED, kCtLvScalar) != nullptr);
+    CHECK(ct_find_kernel(RAD_CPU_TAIL_FMT_INT8_GATED, 3) != nullptr);
+}
+
 /* The limits ct_post holds a layer to, and the line that names the one it breaks. A 35B-A3B layer
  * (2048 x 512, 256 experts, top-8) is within the fallback at one rank and at two; Flash-Next
  * (2560 x 640, top-10) at two ranks (classes 384 and 256), not at one. */
