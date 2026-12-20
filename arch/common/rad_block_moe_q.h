@@ -755,9 +755,11 @@ struct MoeQ {
     const char* ggml_ty[2] = { nullptr, nullptr };
     int64_t     ggml_blk[2] = { 0, 0 };
     /* The CPU tail (rad_cpu_tail_post, core/runtime/cputail.h): this layer's experts are int8
-     * rotated at i8a8h for both projections, two parity classes, none protected; its class widths
+     * rotated at i8a8h for both projections (or QFN's trellis + w4nl64 pair), two parity classes,
+     * none protected; its class widths
      * and the four handles (gate_up codes and scales, down codes and scales) per place. */
     bool        ct_ok = false;
+    int         ct_fmt = -1;          /* RAD_CPU_TAIL_FMT_* of the layer, -1 none */
     int64_t     ct_wq[2] = { 0, 0 };
     std::vector<rad_weight> ct_parts;
     /* Both bf16 and GGUF-block experts read the bf16 activation, whole on their rank. */
@@ -1724,9 +1726,16 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
      * The decision is per cohort, not per exemplar: a family (fam_i8) lets one cohort stand for
      * another, so a layer mixing fmt 10 with a trellis or a W4 form would otherwise bind the
      * tail to experts it cannot serve. */
-    ct_ok = a8;
-    for (const Cohort& co : cohorts)
-        if (co.s[0].f != 10 || co.s[1].f != 10) ct_ok = false;
+    /* A second format, QFN's: IQR-V4 trellis gate_up (fmt 11) over the w4nl64 codebook down (fmt 5),
+     * which the tail serves from the card's own layout (core/runtime/cputail_trellis.cpp). One format
+     * a layer: every cohort must be the same pair. */
+    ct_fmt = -1;
+    for (const Cohort& co : cohorts) {
+        const int f = (co.s[0].f == 10 && co.s[1].f == 10) ? RAD_CPU_TAIL_FMT_INT8_GATED
+                    : (co.s[0].f == 11 && co.s[1].f == 5)  ? RAD_CPU_TAIL_FMT_TRELLIS_GATED : -2;
+        ct_fmt = ct_fmt == -1 ? f : ct_fmt == f ? f : -2;
+    }
+    ct_ok = a8 && ct_fmt >= 0;
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit, int64_t s) -> int {
@@ -2643,7 +2652,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
 
     /* The CPU tail's view of the layer, by place. Its post permutes `sorted`, so a gather that
      * reads the scatter's inverse is not served. */
-    ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() && !gu_trellis && n_reg > 0 &&
+    ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() &&
+            (!gu_trellis || ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED) && n_reg > 0 &&
             !gather_inv && !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
             ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
     if (ct_ok) {
@@ -2846,6 +2856,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.n_embd = g.n_embd; d.a_group = gin_g;
         d.wq[0] = ct_wq[0]; d.wq[1] = ct_wq[1]; d.wmax = c.n_ff_exp;
         d.parts = ct_parts.data();
+        d.format = ct_fmt;
+        d.n_handles = 4;
+        d.block_fmt[0] = (int32_t)cohorts[0].s[0].f; d.block_fmt[1] = (int32_t)cohorts[0].s[1].f;
         d.sorted = w.sorted; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
