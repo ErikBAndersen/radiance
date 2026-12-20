@@ -549,6 +549,90 @@ TEST(a_layer_may_mix_expert_widths) {
     f.close();
 }
 
+/* table_copy_fill's chunking: the spans tile [0, n) exactly, every start on the alignment, none
+ * empty, at most the thread count; and the rule for keeping the container's pages. */
+TEST(the_table_copy_spans_tile_the_table_and_keep_the_alignment) {
+    const int64_t huge = (int64_t)2 << 20;
+    const int64_t sizes[] = {1, 4096, huge - 1, huge, huge + 1, 5 * huge + 17, (int64_t)51200245760LL};
+    const int threads[] = {1, 2, 3, 7, 16, 80};
+    for (int64_t n : sizes)
+        for (int nt : threads) {
+            const std::vector<TableSpan> v = table_copy_spans(n, nt, huge);
+            CHECK(!v.empty() && (int)v.size() <= nt);
+            int64_t at = 0;
+            for (const TableSpan& s : v) {
+                CHECK_EQ(s.lo, at);
+                CHECK(s.hi > s.lo);
+                CHECK_EQ(s.lo % huge, (int64_t)0);
+                at = s.hi;
+            }
+            CHECK_EQ(at, n);
+        }
+    CHECK(table_copy_spans(0, 4, huge).empty());
+    CHECK(table_copy_spans(100, 0, huge).empty());
+    const int64_t gib = (int64_t)1 << 30;
+    CHECK(table_copy_keep_cache(48 * gib, 215 * gib, nullptr));    /* fits twice */
+    CHECK(!table_copy_keep_cache(120 * gib, 215 * gib, nullptr));  /* would not */
+    CHECK(!table_copy_keep_cache(gib, 0, nullptr));                /* memory unknown: drop */
+    CHECK(table_copy_keep_cache(120 * gib, 215 * gib, "1"));
+    CHECK(!table_copy_keep_cache(gib, 215 * gib, "0"));
+    CHECK(table_copy_keep_cache(gib, 215 * gib, "x"));             /* not 0 or 1: automatic */
+}
+
+/* The copy a card reads: several readers over several spans into plain memory, and the result is
+ * the mapping byte for byte (a full compare and a checksum, not the sampled check), with the
+ * stats filled, whether the source's pages are kept or dropped. */
+TEST(a_table_filled_by_several_readers_matches_the_source_checksum) {
+    const std::string p = radtest::tmp_path("tfill");
+    RadWriter w;
+    REQUIRE(w.begin(p.c_str()) >= 0);
+    w.set_arch("radtest");
+    const RadWriter::Weight x = mkw("ngram.weight", plain_bf16(), 6000, 3501, -1, -1, 0);
+    const Planes want = planes_of(x, 9);
+    REQUIRE(w.add_weight(x, want.ptr.data()) >= 0);
+    const RadWriter::Weight y = mkw("tail.weight", plain_bf16(), 64, 64, -1, -1, 0);
+    const Planes ywant = planes_of(y, 6);
+    REQUIRE(w.add_weight(y, ywant.ptr.data()) >= 0);
+    REQUIRE(w.finish() >= 0);
+    RadFile f;
+    REQUIRE(f.open(p.c_str()) >= 0);
+    const RadFileEntry* e = f.find("ngram.weight");
+    REQUIRE(e != nullptr);
+    const RadFilePlane& pl = f.plane(*e, 0);
+    const uint8_t* src = f.data(pl);
+    const int64_t n = (int64_t)pl.bytes;
+    CHECK(n > (int64_t)40 << 20);
+
+    auto sum = [](const uint8_t* b, int64_t k) {
+        uint64_t h = 1469598103934665603ull;
+        for (int64_t i = 0; i < k; ++i) h = (h ^ b[i]) * 1099511628211ull;
+        return h;
+    };
+    const uint64_t want_sum = sum(src, n);
+    for (const char* keep : {"1", "0"}) {
+        ::setenv("RADIANCE_TABLE_KEEP_CACHE", keep, 1);
+        const size_t sz = ((size_t)n + ((size_t)2 << 20) - 1) & ~(((size_t)2 << 20) - 1);
+        void* m = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(m != MAP_FAILED);
+        TableCopyStats st;
+        std::string why;
+        CHECK_OK(table_copy_fill(f, src, n, (int64_t)pl.offset, (uint8_t*)m, &why, &st));
+        CHECK(std::memcmp(m, src, (size_t)n) == 0);
+        CHECK_EQ(sum((const uint8_t*)m, n), want_sum);
+        CHECK(st.threads >= 2);
+        CHECK_EQ(st.kept, keep[0] == '1');
+        CHECK(st.resident == -1 || (st.resident >= 0 && st.resident <= n));
+        CHECK(st.seconds >= 0);
+        /* A wrong file offset is refused, as before. */
+        std::memset(m, 0, 4096);
+        CHECK_EQ(table_copy_fill(f, src, n, (int64_t)pl.offset + 16, (uint8_t*)m, &why, nullptr),
+                 (int)RAD_E_IO);
+        ::munmap(m, sz);
+    }
+    ::unsetenv("RADIANCE_TABLE_KEEP_CACHE");
+    f.close();
+}
+
 /* --ngram-placement ram: a table copied from the container into locked memory holds exactly the
  * mapping's bytes at an address no file backs, and a copy read from the wrong file offset fails the
  * check against the mapping. Small enough for a default RLIMIT_MEMLOCK, and an odd size to

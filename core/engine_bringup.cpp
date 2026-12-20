@@ -489,14 +489,20 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
             *why = fmt("pinning %s: %s", humanb(n).c_str(), rad_dev_last_error());
             return RAD_E_NOMEM;
         }
-        const int rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why);
+        const double pinned_s = since();
+        TableCopyStats st;
+        const int rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why, &st);
         if (rc != RAD_OK) {
             rad_dev_free(base, RAD_MEM_HOST_MAPPED);
             return rc;
         }
         card_copies_.push_back(base);
-        RAD_INFO("placement: n-gram table copied into pinned memory the cards read, %s in %.1f s",
-                 humanb(n).c_str(), since());
+        RAD_INFO("placement: n-gram table copied into pinned memory the cards read, %s in %.1f s "
+                 "(pinning %.1f s; read %.1f s by %d readers; %s of the container was in the page "
+                 "cache, kept there: %s)",
+                 humanb(n).c_str(), since(), pinned_s, st.seconds, st.threads,
+                 st.resident < 0 ? "an unknown amount" : humanb(st.resident).c_str(),
+                 st.kept ? "yes" : "no");
     } else {
         TableCopy tc;
         const int rc = table_copy_make(*file_, src, n, foff, &tc, why);
