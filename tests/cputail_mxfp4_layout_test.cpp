@@ -97,7 +97,7 @@ TEST(the_pool_holds_the_containers_mxfp4_planes_and_the_tail_reads_them_as_they_
     REQUIRE(fd >= 0);
     std::mt19937_64 rng(7);
     int n_exp = 0;
-    long diffs = 0, tot = 0, lvl_diffs = 0;
+    long diffs = 0, tot = 0, lvl_diffs = 0, big = 0;
     double worst1 = 0;
     for (int layer : pick_layers) {
         std::vector<std::string> keys;
@@ -155,16 +155,20 @@ TEST(the_pool_holds_the_containers_mxfp4_planes_and_the_tail_reads_them_as_they_
             ctmx::relu2_quant_row(h1.data(), (int)FC, ctmx::Relu2{}, q1.data(), s1v.data());
             for (int n = 0; n < E; ++n, ++tot) {
                 const float want = rad_bf16_to_f32(rad_f32_to_bf16((float)ref_dot(b, n, q1.data(), s1v.data())));
-                diffs += rad_bf16_to_f32(out[1][n]) != want;
+                const double got = rad_bf16_to_f32(out[1][n]);
+                diffs += got != want;
+                /* the reference rounds its first projection from double, the kernel adds in f32: a bf16 output may land one step away */
+                if (std::fabs(got - want) > std::ldexp(std::fabs(want), -7) + 1e-30) ++big;
             }
             ++n_exp;
         }
     }
     ::close(fd);
     std::printf("mxfp4 pool layout: %d experts from layers %d %d %d %d: hook = stored as it is, bind_part ok, scalar vs avx2 differ %ld, "
-                "%ld of %ld bf16 outputs differ from the double reference\n", n_exp, pick_layers[0], pick_layers[1], pick_layers[2],
-                pick_layers[3], lvl_diffs, diffs, tot);
+                "%ld of %ld bf16 outputs are one step from the double reference, %ld further\n", n_exp, pick_layers[0], pick_layers[1], pick_layers[2],
+                pick_layers[3], lvl_diffs, diffs, tot, big);
     (void)worst1;
     CHECK_EQ(lvl_diffs, 0);
-    CHECK_EQ(diffs, 0);
+    CHECK_EQ(big, 0);                    /* nothing more than one bf16 step off */
+    CHECK(diffs * 1000 <= tot);          /* and under 0.1% that far */
 }
