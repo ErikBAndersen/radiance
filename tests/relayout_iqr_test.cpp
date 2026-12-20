@@ -273,6 +273,7 @@ TEST(iqr_relayout_every_form_matches_the_header_and_inverts) {
 TEST(cpu_isa_child_report_hsimd) {
     if (!std::getenv("RAD_TEST_CPU_ISA_CHILD")) return;
     printf("hsimd=%d top=%d\n", r4d_hsimd::level(), r4d_hsimd::detect_level());
+    CHECK(r4d_hsimd::level() >= 0);
 }
 
 TEST(cpu_isa_cap_holds_the_relayout_helpers_at_or_below_it_in_a_fresh_process) {

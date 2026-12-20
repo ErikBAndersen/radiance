@@ -94,6 +94,7 @@ TEST(cpu_isa_names_parse_and_a_cap_only_lowers) {
 TEST(cpu_isa_child_report) {
     if (!std::getenv("RAD_TEST_CPU_ISA_CHILD")) return;
     printf("simd=%d top=%d\n", simd::level(), simd::detect_level());
+    CHECK(simd::level() >= 0);
 }
 
 TEST(cpu_isa_cap_holds_the_core_helpers_at_or_below_it_in_a_fresh_process) {
