@@ -2673,6 +2673,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             if (!(told_no.fetch_or(bit) & bit))
                 fprintf(stderr, "radiance: cpu tail: layer %d stays on the card: %s (said once a process and reason)\n", (int)l, no);
         }
+        else if (ct_ok && env && *env && *env != '0') {
+            static std::atomic<int> said{0};
+            if (said.fetch_add(1) == 0)
+                fprintf(stderr, "radiance: cpu tail: layer %d can post: %lld quantised experts, "
+                                "widths %lld and %lld (said once a process)\n", (int)l,
+                        (long long)n_reg, (long long)ct_wq[0], (long long)ct_wq[1]);
+        }
     }
     ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() && !gu_trellis && n_reg > 0 &&
             !gather_inv && !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
