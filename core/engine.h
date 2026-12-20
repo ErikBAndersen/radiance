@@ -655,6 +655,8 @@ private:
                                 const std::vector<WeightFootprint>& wfs, int64_t kv_floor,
                                 int64_t ngram_bytes, bool ngram_device, bool ngram_host,
                                 int64_t host_late);
+    /* Names a table copy's container pages to the file when the copy kept them. */
+    void keep_container_pages(const uint8_t* src, int64_t n, const TableCopyStats& st);
     /* --ngram-placement ram: one copy of the container's [src, src + n) at file offset `foff`,
      * shared by every rank. Locked for the host gather, or pinned for a device kernel to read
      * over the link (`card`); with ram=DIR the pinned copy is a file other engines map too. */

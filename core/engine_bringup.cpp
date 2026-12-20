@@ -430,6 +430,13 @@ int64_t lockable_bytes(int64_t still, int64_t margin, std::string* limit) {
     return std::max<int64_t>(most, 0);
 }
 
+/* A copy that left the container's pages in the page cache (table_copy_keep_cache) names them to
+ * the file, so the drop that ends the weight load (RadFile::drop_blob_cache) does not take them
+ * back: the table is read in no other way, and the next start copies it from memory. */
+void Engine::keep_container_pages(const uint8_t* src, int64_t n, const TableCopyStats& st) {
+    if (st.kept && file_) file_->keep_cached(src, n);
+}
+
 /* The copy is table_copy_make's (core/format/table_copy.h), or for a card, table_copy_fill into
  * pinned memory every card maps (rad_dev_alloc RAD_MEM_HOST_MAPPED, locked in pieces). With
  * --ngram-placement ram=DIR the pinned memory is a file in DIR mapped shared (core/format/
@@ -465,7 +472,9 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
             return RAD_E_NOMEM;
         }
         if (s.filler) {
-            rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why);
+            TableCopyStats fst;
+            rc = table_copy_fill(*file_, src, n, foff, static_cast<uint8_t*>(base), why, &fst);
+            if (rc == RAD_OK) keep_container_pages(src, n, fst);
             if (rc == RAD_OK) rc = table_share_mark_ready(&s, n, id, why);
         } else {
             rc = table_copy_check(src, n, static_cast<const uint8_t*>(base), why);
@@ -497,6 +506,7 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
             return rc;
         }
         card_copies_.push_back(base);
+        keep_container_pages(src, n, st);
         RAD_INFO("placement: n-gram table copied into pinned memory the cards read, %s in %.1f s "
                  "(pinning %.1f s; read %.1f s by %d readers; %s of the container was in the page "
                  "cache, kept there: %s)",
@@ -505,8 +515,10 @@ int Engine::copy_table(const uint8_t* src, int64_t n, int64_t foff, bool card, v
                  st.kept ? "yes" : "no");
     } else {
         TableCopy tc;
-        const int rc = table_copy_make(*file_, src, n, foff, &tc, why);
+        TableCopyStats st;
+        const int rc = table_copy_make(*file_, src, n, foff, &tc, why, &st);
         if (rc != RAD_OK) return rc;
+        keep_container_pages(src, n, st);
         table_copies_.push_back(tc);
         base = tc.base;
         RAD_INFO("placement: n-gram table copied into locked memory, %s in %.1f s",

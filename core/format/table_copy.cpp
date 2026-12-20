@@ -130,7 +130,7 @@ int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
 }
 
 int table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
-                    TableCopy* out, std::string* why) {
+                    TableCopy* out, std::string* why, TableCopyStats* stats) {
     if (!out || !why || !src || n <= 0) return RAD_E_INVAL;
     *out = TableCopy{};
     const size_t huge = (size_t)2 << 20;
@@ -147,7 +147,7 @@ int table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
         ::munmap(m, sz);
         return RAD_E_NOMEM;
     }
-    const int rc = table_copy_fill(file, src, n, foff, static_cast<uint8_t*>(m), why);
+    const int rc = table_copy_fill(file, src, n, foff, static_cast<uint8_t*>(m), why, stats);
     if (rc != RAD_OK) {
         ::munlock(m, sz);
         ::munmap(m, sz);

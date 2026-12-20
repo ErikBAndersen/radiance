@@ -633,6 +633,53 @@ TEST(a_table_filled_by_several_readers_matches_the_source_checksum) {
     f.close();
 }
 
+/* The pages a kept copy leaves in the page cache survive the drop that ends the weight load
+ * (RadFile::drop_blob_cache) once the file is told to keep them, and go without that. */
+TEST(a_kept_table_survives_the_blob_cache_drop_once_the_file_keeps_it) {
+    const std::string p = radtest::tmp_path("tkeep");
+    RadWriter w;
+    REQUIRE(w.begin(p.c_str()) >= 0);
+    w.set_arch("radtest");
+    const RadWriter::Weight x = mkw("ngram.weight", plain_bf16(), 6000, 3501, -1, -1, 0);
+    const Planes want = planes_of(x, 9);
+    REQUIRE(w.add_weight(x, want.ptr.data()) >= 0);
+    const RadWriter::Weight y = mkw("tail.weight", plain_bf16(), 64, 64, -1, -1, 0);
+    const Planes ywant = planes_of(y, 6);
+    REQUIRE(w.add_weight(y, ywant.ptr.data()) >= 0);
+    REQUIRE(w.finish() >= 0);
+    ::setenv("RADIANCE_TABLE_KEEP_CACHE", "1", 1);
+    for (int named = 0; named < 2; ++named) {
+        RadFile f;
+        REQUIRE(f.open(p.c_str()) >= 0);
+        const RadFileEntry* e = f.find("ngram.weight");
+        REQUIRE(e != nullptr);
+        const RadFilePlane& pl = f.plane(*e, 0);
+        const uint8_t* src = f.data(pl);
+        const int64_t n = (int64_t)pl.bytes;
+        const size_t sz = ((size_t)n + ((size_t)2 << 20) - 1) & ~(((size_t)2 << 20) - 1);
+        void* m = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        REQUIRE(m != MAP_FAILED);
+        TableCopyStats st;
+        std::string why;
+        CHECK_OK(table_copy_fill(f, src, n, (int64_t)pl.offset, (uint8_t*)m, &why, &st));
+        CHECK(st.kept);
+        const int64_t before = table_copy_resident(src, n);
+        if (before < n / 2) {   /* the kernel may not cache a file on this filesystem */
+            ::munmap(m, sz);
+            f.close();
+            SKIP("only %lld of %lld bytes of the table are in the page cache", (long long)before, (long long)n);
+        }
+        if (named) f.keep_cached(src, n);
+        f.drop_blob_cache();
+        const int64_t after = table_copy_resident(src, n);
+        if (named) CHECK(after >= before - n / 100);   /* the table stays */
+        else       CHECK(after < n / 10);              /* and without being named it goes */
+        ::munmap(m, sz);
+        f.close();
+    }
+    ::unsetenv("RADIANCE_TABLE_KEEP_CACHE");
+}
+
 /* --ngram-placement ram: a table copied from the container into locked memory holds exactly the
  * mapping's bytes at an address no file backs, and a copy read from the wrong file offset fails the
  * check against the mapping. Small enough for a default RLIMIT_MEMLOCK, and an odd size to

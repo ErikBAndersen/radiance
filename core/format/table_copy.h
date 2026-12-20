@@ -24,10 +24,6 @@ struct TableCopy {
     size_t bytes = 0;       /* the mapping's length: the table rounded up to 2 MiB */
 };
 
-/* Copy [src, src + n) of `file`'s mapping (file offset `foff`) into a new locked region. RAD_OK with
- * `out` filled, or an error with `why` and nothing held. */
-int  table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
-                     TableCopy* out, std::string* why);
 
 /* What table_copy_fill did, for the line the engine logs. */
 struct TableCopyStats {
@@ -55,6 +51,11 @@ std::vector<TableSpan> table_copy_spans(int64_t n, int nt, int64_t align);
  * reads in place when a device kernel gathers the table. `stats`, if given, is filled. */
 int  table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
                      uint8_t* dst, std::string* why, TableCopyStats* stats = nullptr);
+
+/* Copy [src, src + n) of `file`'s mapping (file offset `foff`) into a new locked region. RAD_OK with
+ * `out` filled, or an error with `why` and nothing held. */
+int  table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
+                     TableCopy* out, std::string* why, TableCopyStats* stats = nullptr);
 
 /* The check table_copy_fill ends with, on its own: samples of [buf, buf + n) against [src, src + n)
  * (the first and last 4 KiB and 64 spread between). RAD_OK, or RAD_E_IO with `why`. For a copy
