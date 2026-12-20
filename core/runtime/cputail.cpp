@@ -29,7 +29,7 @@
 #if !(defined(RAD_HAVE_HIP) && RAD_HAVE_HIP)
 extern "C" int rad_ct_wall_clock_khz(int) { return 100000; }
 extern "C" int rad_ct_pci_bus_id(int, char*, int) { return -1; }
-extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int, int, void* const*, rad::CtPools,
+extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int32_t*, int, int, void* const*, rad::CtPools,
                                   const int8_t*, const float*, int, int, int, int, int, int,
                                   rad::CtBox*, const uint32_t*, rad::CtCtl*, int, int, int, int,
                                   void*) {
@@ -1432,17 +1432,18 @@ int Ctx::ct_post(const RadCpuTail* d) {
     for (int32_t slot : L.slots) RAD_TRY(ct_refresh_slot(slot));
     int32_t* eoff = (int32_t*)buf_ptr(d->eoff);
     int32_t* sorted = (int32_t*)buf_ptr(d->sorted);
+    int32_t* inv = d->inv ? (int32_t*)buf_ptr(d->inv) : nullptr;
     const char* aq = (const char*)buf_ptr(d->aq);
     const char* as = (const char*)buf_ptr(d->as);
-    if (!eoff || !sorted || !aq || !as) {
+    if (!eoff || !sorted || !aq || !as || (d->inv && !inv)) {
         if (ct_first(x, kCtWhyBufs))
             RAD_WARN("rank %d: cpu tail: layer %d stays on the card: the pass's %s buffer has no "
                      "address (said once a rank and reason)", rank_, d->layer,
-                     !eoff ? "eoff" : !sorted ? "sorted" : !aq ? "aq" : "as");
+                     !eoff ? "eoff" : !sorted ? "sorted" : !aq ? "aq" : !as ? "as" : "inv");
         return 0;
     }
     const int64_t n_as = d->n_embd / d->a_group;
-    if (rad_ct_post_launch(eoff, sorted, (int)(d->rows * d->top_k), (int)d->n_reg,
+    if (rad_ct_post_launch(eoff, sorted, inv, (int)(d->rows * d->top_k), (int)d->n_reg,
                            (void* const*)(x.maps + (size_t)d->layer * kCtMaxNe * 4), x.pools,
                            (const int8_t*)(aq + d->r0 * d->n_embd),
                            (const float*)(as + d->r0 * n_as * 4), (int)d->rows, (int)d->n_embd,

@@ -576,6 +576,33 @@ TEST(mistrallarge5_moe_fuses_bf16_router_gemm_at_decode_heights) {
     CHECK_EQ(count_issued(got_big, "moe_scatter_inv"), 1);
 }
 
+/* NemoChonk's routed layer reaches the CPU tail's post: the layer's gather reads the sort's inverse, so
+ * the post is handed that table to rewrite with `sorted` (RadCpuTail::inv). Before, the gate refused
+ * a gather on the inverse and no layer ever posted. */
+TEST(mistrallarge5_moe_posts_to_the_cpu_tail_with_the_sort_inverse) {
+    RadBuilder b;
+    nc_encs(b);
+    b.encs.push_back({ "glm_router.weight", rad_enc_plain(RAD_BF16) });
+    MoeRig r;
+    REQUIRE_EQ(r.declare(&b, nc_geom()), RAD_OK);
+    g_moe = &r;
+    g_fake_ct_posts.clear();
+    g_fake_ct_on = 1;
+    auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    auto v = run_passes(b, moe_step, { dec.get() });
+    g_fake_ct_on = 0;
+    CHECK_PASSES(b, v);
+    REQUIRE(!g_fake_ct_posts.empty());
+    const RadCpuTail& d = g_fake_ct_posts[0];
+    CHECK_EQ(d.format, (int)RAD_CPU_TAIL_FMT_MXFP4_RELU2);
+    CHECK_EQ((int)d.top_k, 10);
+    CHECK_EQ((int)d.n_reg, 512);
+    CHECK_EQ(d.block_fmt[0], 8);
+    CHECK_EQ(d.block_fmt[1], 8);
+    CHECK(d.inv != 0);
+    CHECK_EQ(d.inv, r.w.moe.inv);
+}
+
 TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
     RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
     rad_enc_copy_str(i8h.transform, "fwht128");
