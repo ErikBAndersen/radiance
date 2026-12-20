@@ -69,7 +69,9 @@
 #include "rad_block_glm_router.h"
 #include "rad_device.h"
 
+#include <atomic>
 #include <cstdio>
+#include <functional>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -2643,6 +2645,35 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
 
     /* The CPU tail's view of the layer, by place. Its post permutes `sorted`, so a gather that
      * reads the scatter's inverse is not served. */
+    {
+        /* The first term that is false, said once a process and reason when the tail is switched
+         * on: a layer that never reaches the tail's post is otherwise silent. */
+        const char* no = nullptr;
+        if (!ct_ok) {
+            bool fmt_ok = !cohorts.empty();
+            for (const Cohort& co : cohorts)
+                if (co.s[0].f != 10 || co.s[1].f != 10) fmt_ok = false;
+            no = !a8 ? "the routed arm's activations are not int8 codes (a8)"
+               : !fmt_ok ? "an expert is not plain rotated int8 in both projections (fmt 10)"
+               : "no expert format";
+        } else if (ncls != 2) no = "the layer does not use two parity classes";
+        else if (!prot.empty()) no = "the layer has protected (bf16) experts";
+        else if (act_bf16()) no = "the experts read bf16 activations";
+        else if (gu_trellis) no = "the gate_up is a trellis form";
+        else if (n_reg <= 0) no = "the layer has no quantised expert";
+        else if (gather_inv) no = "the gather reads the scatter's inverse table";
+        else if (op_gu_bias || op_dn_bias) no = "the experts have biases";
+        else if (c.swiglu_alpha != 0.0) no = "the activation is a clamped swiglu (swiglu_alpha)";
+        else if (ct_wq[0] % RAD_SCALE_GROUP != 0 || ct_wq[1] % RAD_SCALE_GROUP != 0)
+            no = "a class width is not a multiple of the scale group";
+        static std::atomic<unsigned> told_no{0};
+        const char* env = getenv("RADIANCE_CPU_TAIL");
+        if (no && env && *env && *env != '0') {
+            const unsigned bit = 1u << (unsigned)(std::hash<std::string>()(no) % 31);
+            if (!(told_no.fetch_or(bit) & bit))
+                fprintf(stderr, "radiance: cpu tail: layer %d stays on the card: %s (said once a process and reason)\n", (int)l, no);
+        }
+    }
     ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() && !gu_trellis && n_reg > 0 &&
             !gather_inv && !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
             ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
