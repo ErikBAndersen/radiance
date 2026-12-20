@@ -844,4 +844,22 @@ TEST(a_layer_bound_with_no_servable_expert_is_not_posted) {
     CHECK(ct_layer_posts(M));
 }
 
+/* A weight in two tables (the plain gate_up GEMM's, declared first, and the fused op's, declared
+ * after it: the chain holds the newest first). A layer whose pass the tail does not post issues
+ * the fused op, so only that table is ever made until the tail binds. The map must take the made
+ * table; the plain one would leave the layer waiting for ever (stage 1, 2026-12-19). */
+TEST(a_weight_in_two_tables_binds_to_the_table_that_is_made) {
+    const bool fused_only[2] = { true, false };    /* [0] fused (newest), [1] plain (oldest) */
+    const bool plain_only[2] = { false, true };
+    const bool both[2]       = { true, true };
+    const bool none[2]       = { false, false };
+    CHECK(ct_pick_made(fused_only, 2) == 0);
+    CHECK(ct_pick_made(plain_only, 2) == 1);
+    CHECK(ct_pick_made(both, 2) == 1);     /* both made: the first made, as before */
+    CHECK(ct_pick_made(none, 2) == -1);
+    CHECK(ct_pick_made(none, 0) == -1);
+    const bool one[1] = { true };
+    CHECK(ct_pick_made(one, 1) == 0);
+}
+
 RAD_TEST_MAIN()
