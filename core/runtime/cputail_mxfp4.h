@@ -1,0 +1,91 @@
+/* cputail_mxfp4.h -- the CPU tail's kernel for NemoChonk's routed experts: OCP MXFP4 weights (e2m1
+ * nibbles, one E8M0 exponent a row and 32 of K), ungated, clamped relu^2, E4M3 activations under
+ * one power-of-two scale a 32 of K. One expert, one token row, is
+ *
+ *   h   = w1 (N1 x K1) . a                       a: the card's own quant_act_fp8 32/ue8m0 codes
+ *   y   = relu2_clamped(h)                       tanh clamp at `limit`, bf16 after the tanh, bf16 after the square
+ *   q,s = quant_act_fp8 32/ue8m0 (y)             E4M3 codes, a power-of-two scale a 32
+ *   out = bf16( w2 (N2 x K2) . (q,s) )           K2 == N1; the gather weights it later
+ *
+ * and what it computes is written down in /NVME/llm/logs/radiance-gguf/avx2-xeon/B/K8.md against
+ * libr4d/r4d_moe_mxfp4.hip and libref.
+ *
+ * Exactness. The dot product of a 32-block is an exact integer (activation codes in units of 2^-10,
+ * weights doubled): the AVX2 level and the scalar level add the same eight integer lane sums and
+ * agree bit for bit, and so does every thread split. Only the f32 additions across blocks round, in
+ * one fixed order (eight lanes, then a fixed fold), which differs from the card's order by about
+ * 1e-7 of the row. Block sums stay below 2^25 and even, so their f32 image is exact.
+ *
+ * No state, no allocation: every function works on the caller's buffers, so the pool's workers can
+ * split a job by output rows (a multiple of 32 for the first projection).
+ *
+ * Levels: 0 scalar (the reference, same lane order), 1 AVX2 (+FMA). */
+#pragma once
+#include <cstddef>
+#include <cstdint>
+
+namespace rad {
+namespace ctmx {
+
+constexpr int kGroup   = 32;    /* K per activation scale and per E8M0 exponent */
+constexpr int kMaxRows = 16;    /* token rows a job: the tail's pass bound */
+constexpr int kLevels  = 2;
+enum Level { kScalar = 0, kAvx2 = 1 };
+
+/* One projection of one expert, in the pool's byte layout (the card reads the same bytes):
+ * codes [N][K/2] bytes, element 2j in the low nibble of byte j; E8M0 [N][K/32] bytes. */
+struct Wt {
+    const uint8_t* codes = nullptr;
+    const uint8_t* e8m0 = nullptr;
+    int64_t code_pitch = 0;     /* bytes a row of codes */
+    int64_t scale_pitch = 0;    /* bytes a row of exponents */
+    int     N = 0, K = 0;       /* K a multiple of 32 */
+};
+
+/* A token row's activation for one K, prepared by prep_planes: a = hi * 256 + lo in units of 2^-10
+ * (exact for every finite E4M3 code), and the scale of each 32. */
+struct Planes {
+    const int16_t* lo = nullptr;
+    const int16_t* hi = nullptr;
+    const float*   sa = nullptr;
+};
+
+/* The clamped relu^2 the experts apply (rad_block_latent_moe.h: limit 16, round 1). */
+struct Relu2 {
+    float limit = 16.0f;
+    int   round = 1;            /* bf16 after the tanh, as `routed_round` */
+};
+
+/* The highest level this CPU executes; level() is that unless force_level (tests) lowered it. The
+ * tail's own selection (ct_isa, RADIANCE_CPU_TAIL_ISA, the RADIANCE_CPU_ISA cap) decides which level
+ * the pool asks for; this unit only refuses a level the CPU cannot run. */
+int detect_level();
+int level();
+int force_level(int lvl);
+const char* level_name(int lvl);
+
+/* E4M3 codes q[0..K) and their scales to the two int16 planes lo[], hi[] (K entries each). A NaN
+ * code (S1111111) is read as 0; the count of them is returned so the caller can say so. */
+int prep_planes(const uint8_t* q, int K, int16_t* lo, int16_t* hi);
+
+/* The dot products of rows [n0, n1) of `w` against `nr` (1..kMaxRows) prepared activation rows:
+ * out[r * ld + (n - n0)] f32. Rows of `w` are independent, so any split gives the same bits. */
+void dot_rows(int lvl, const Wt& w, int n0, int n1, int nr, const Planes* a, float* out, int ld);
+
+/* h[0..cols) (cols a multiple of 32) through relu2_clamped and the per-32 E4M3 quantiser: codes to
+ * q[0..cols), scales to s[0..cols/32). One token row. */
+void relu2_quant_row(const float* h, int cols, const Relu2& p, uint8_t* q, float* s);
+
+/* f32 rows to bf16 (round to nearest even, NaN kept quiet). */
+void to_bf16(const float* x, int n, uint16_t* out);
+
+/* The whole expert for one token row on one thread: the reference composition of the above, used by
+ * the tests and by a pool that does not split. `scratch_h` holds w1.N floats, `scratch_q` w1.N
+ * bytes, `scratch_s` w1.N / 32 floats, `scratch_lo` and `scratch_hi` w1.N int16 each; `a` are the
+ * first projection's planes. out gets w2.N bf16 values. */
+void expert_row(int lvl, const Wt& w1, const Wt& w2, const Planes& a, const Relu2& p, float* scratch_h,
+                uint8_t* scratch_q, float* scratch_s, int16_t* scratch_lo, int16_t* scratch_hi,
+                uint16_t* out);
+
+}  // namespace ctmx
+}  // namespace rad

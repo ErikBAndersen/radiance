@@ -36,7 +36,7 @@ target_include_directories(rad_test_util PRIVATE ${CMAKE_SOURCE_DIR}/core ${CMAK
 # `--suite <name>`, keeping per-test isolation, CPU budgets, and `ctest -R <name>` unchanged.
 set(RAD_SUITE_CORE_TESTS
     abi_layout_test advance_test async_dma_guard_test build_test caps_cache_test ckpt_store_test
-    config_test cputail_test cputail_trellis_test qfn_real_bytes_test cvec_test diag_test diagnose_test engine_base_refill_test
+    config_test cputail_test cputail_trellis_test qfn_real_bytes_test cputail_mxfp4_test cvec_test diag_test diagnose_test engine_base_refill_test
     engine_memory_guard_test engine_quiet_test fleet_config_test fleet_guard_test gguf_pair_test gpu_family_test hostbench_test
     hostmem_test issue_div_test kernel_contract_test kld_test kv_i4r_test kv_prefix_state_test
     kv_window_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test plugin_options_test
