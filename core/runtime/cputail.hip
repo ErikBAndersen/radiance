@@ -319,7 +319,7 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     const int w64 = n_embd / 4;
     if (!s_ok) {
         /* Late CPU: in check mode the card already computed these rows; otherwise compute them. */
-        if (check) return;
+        if (check || !fb) return;     /* no fallback buffer: a format the card cannot recompute (rescue) */
         const int nj = box->n_jobs;
         for (int j = blockIdx.x; j < nj; j += gridDim.x) {
             const rad::CtJob jb = box->jobs[j];

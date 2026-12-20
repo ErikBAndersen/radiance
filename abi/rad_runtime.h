@@ -1132,7 +1132,30 @@ typedef struct RadCpuTail {
     int64_t           wq[2], wmax;
     const rad_weight* parts;
     rad_buf           sorted, eoff, aq, as;
+    /* The expert format and its descriptor (RAD_CPU_TAIL_FMT_*). Additive: a caller that leaves
+     * them zero (RadCpuTail d{}) describes the int8 rotated, gated-silu form above, four handles a
+     * place, as before. The core serves a format only where it has a kernel for it
+     * (core/runtime/cputail.cpp); any other stays on the card, and says why once. */
+    int32_t           format;      /* RAD_CPU_TAIL_FMT_* */
+    int32_t           epilogue;    /* RAD_CPU_TAIL_EPI_*: between gate_up and down */
+    int32_t           act;         /* RAD_CPU_TAIL_ACT_*: the activation rows' form */
+    int32_t           n_handles;   /* handles a place in `parts` (0 = 4) */
+    int32_t           block_fmt[2];  /* the block's own format numbers of gate_up and down (0 = unknown) */
+    int32_t           pad2[2];
 } RadCpuTail;
+enum {
+    RAD_CPU_TAIL_FMT_INT8_GATED    = 0,   /* int8 rotated (fmt 10) both projections */
+    RAD_CPU_TAIL_FMT_TRELLIS_GATED = 1,   /* IQR-V4 trellis gate_up (fmt 11), w4nl64 codebook down (fmt 5) */
+    RAD_CPU_TAIL_FMT_MXFP4_RELU2   = 2    /* MXFP4, ungated relu2 (reserved) */
+};
+enum {
+    RAD_CPU_TAIL_EPI_SILU_UP  = 0,        /* silu(gate) * up, then the rotation and an int8 quantiser */
+    RAD_CPU_TAIL_EPI_RELU2    = 1         /* relu2, clamped (reserved) */
+};
+enum {
+    RAD_CPU_TAIL_ACT_I8_ROT   = 0,        /* int8 rotated, one f32 scale a_group of K */
+    RAD_CPU_TAIL_ACT_E4M3_32  = 1         /* E4M3 with an E8M0 a 32 of K (reserved) */
+};
 int rad_cpu_tail_on(RadCtx* c);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
 int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);

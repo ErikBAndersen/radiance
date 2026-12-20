@@ -14,12 +14,26 @@ struct RadCpuTail;   /* abi/rad_runtime.h */
 
 namespace rad {
 
+struct WeightInfo;   /* core/rad_core.h */
+struct CtKernel;
+struct CtFormat;
+
+/* What a format's kernels need to know about a layer beyond the job's pointers, read by ct_bind
+ * from the weights' stored forms (CtFormat::bind_part) and the same for every expert of the layer. */
+struct CtFmtParams {
+    uint32_t gu_word = 0;             /* trellis: the gate_up codes' IQR form word (rad_gpu_iqr.h) */
+    uint32_t dn_word = 0;             /* reserved: the down weight's form */
+};
+
 /* A routed layer as the tail knows it: its class widths and whether its map is bound. */
 struct CtLayer {
+    CtFmtParams fp;                   /* set by the first expert ct_bind accepts */
+    bool    fp_set = false;
     std::vector<int32_t> slots;       /* the weight tables its four parts live in */
     int64_t wq[2] = { 0, 0 };
     int64_t wmax = 0;
     int64_t n_ok = 0;                 /* experts the bound map lets the CPU serve */
+    int32_t format = 0;               /* RAD_CPU_TAIL_FMT_* the layer was bound as */
     bool    bound = false;
     bool    seen = false;
 };
@@ -30,6 +44,14 @@ struct CtState {
     std::vector<int> cpus;             /* default placement: worker id -> CPU (-1: unpinned); empty: none */
     int      cap = kCtMaxJobs;
     int      check = 0;
+    /* RADIANCE_CPU_TAIL_RESCUE=1 (fork only, off by default): serve formats that have no on-card
+     * recompute (CtFormat::card_fallback false). The merge then waits for the CPU up to
+     * `rescue_limit` ticks and, past it, copies nothing and recomputes nothing; the engine's stall
+     * watchdog fails the request. `no_fb` is set when such a layer posts: the merge is issued
+     * without the fallback's buffer. */
+    int      rescue = 0;
+    int      no_fb = 0;
+    unsigned long long rescue_limit = 0;
     /* The reasons a layer or an expert stayed on the card that this rank has logged, a bit
      * each (ct_post_refusal's numbers, then Ctx::ct_post's and Ctx::ct_bind's own): each is
      * said once. */
@@ -93,6 +115,9 @@ struct CtState {
 
     /* The layer being worked (written by thread 0 before `go`). */
     int      n_jobs = 0, rows = 0, top_k = 0, layer = 0, n_embd = 0, a_group = 128;
+    const CtKernel* kern = nullptr;       /* the layer's kernels (written by thread 0 before `go`) */
+    int             gu_chunk = 32, dn_chunk = 64;   /* and its items' rows */
+    CtFmtParams     fp;                   /* and the layer's format parameters */
     int64_t  wq[2] = { 0, 0 }, wmax = 0;
     CtJob    jobs[kCtMaxJobs];
     int32_t  job_ti[kCtMaxJobs + 1];      /* first tail index of each job */
@@ -117,6 +142,71 @@ struct CtState {
     uint64_t last_log_ns = 0;
 };
 
+/* ---- the format interface ---------------------------------------------------------------------
+ *
+ * A routed layer's expert format (RadCpuTail::format) selects a CtFormat (what the layer may be,
+ * how its weights bind and where it stops) and, with the host's level, a CtKernel (the three
+ * functions the workers call). The int8 rotated form is the first entry of both tables; a new
+ * format adds its entries beside it in its own file and a line to ct_find_kernel / ct_find_format
+ * (cputail.cpp). Levels are ct_isa()'s numbers, and kCtLvScalar is the plain C++ reference, asked
+ * for with RADIANCE_CPU_TAIL_ISA=scalar and never chosen on its own. */
+constexpr int kCtLvScalar = 4;
+constexpr int kCtChunkMax = 128;      /* weight rows a worker item: the largest chunk a format may ask for */
+
+/* The pass's activation rows as a kernel sees them: signed codes, per-lane bias (the VNNI levels')
+ * and f32 scales a 128 (or 256, `ash` 1) of K, for `nr` rows. */
+struct CtRows {
+    const int8_t* const*  aq;
+    const int32_t* const* abias;
+    const float* const*   asc;
+    int                   nr;
+    int                   ash;
+};
+/* Prepares one activation row (n a multiple of 128): copies its codes and makes the level's bias. */
+using CtPrepFn = void (*)(const int8_t* q, int n, int8_t* dst_q, int32_t* bias);
+/* Weight rows [n0, n1) of a job's projection, `N` rows in all and a contraction of `K`, against every
+ * row in `a`: out[r * kCtChunkMax + (n - n0)], f32 before the caller's rounding. gate_up has N = 2 *
+ * the class width and K = n_embd; down has N = n_embd and K = the class width. A kernel reads
+ * `jb.gu`/`gus` or `jb.dn`/`dns` as its format's bytes. n0 is a multiple of 16. */
+using CtRowsFn = void (*)(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K,
+                          const CtRows& a, const CtFmtParams& fp, float* out);
+
+struct CtKernel {
+    int         format;     /* RAD_CPU_TAIL_FMT_* */
+    int         level;      /* ct_isa()'s numbers, or kCtLvScalar */
+    const char* name;
+    CtPrepFn    prep;
+    CtRowsFn    gu, dn;
+};
+
+/* What a format is, apart from its level. */
+struct CtFormat {
+    int         format;
+    const char* name;
+    bool        card_fallback;   /* the merge kernel can recompute a late job on the card */
+    int64_t     max_ff;          /* widest class slice an expert may have (0: kCtMaxFf) */
+    int64_t     max_embd;        /* widest n_embd (0: kCtMaxEmbd) */
+    int         gu_chunk, dn_chunk;   /* weight rows a worker item of each projection (<= kCtChunkMax, a
+                                         multiple of 16): a format whose rows are tied to a tile or a
+                                         run takes the whole run, so no item re-reads its neighbour */
+    /* Whether weight `part` (0 gate_up codes, 1 gate_up scales, 2 down codes, 3 down scales) of an
+     * expert whose class width is `fc` and whose n_embd is `embd` is stored as the kernels read it:
+     * 0 when so, else a reason number (2 laid out for another kernel, 3 another dtype, 4 another
+     * size) and in `why` what was found and what the CPU reads. `fp` receives the parameters the
+     * kernels need from this weight (a part that has none leaves its fields alone). */
+    int       (*bind_part)(const WeightInfo& wi, int part, int64_t fc, int64_t embd, CtFmtParams* fp,
+                           std::string* why);
+};
+const CtFormat* ct_find_format(int format);
+/* The kernel for `format` at the host's level `isa` (ct_isa()): the exact level when the format has
+ * one; the plain AVX2 entry (3) on a host with a VNNI level (1, 2) that the format has no
+ * kernel of its own for; null otherwise. */
+const CtKernel* ct_find_kernel(int format, int isa);
+/* The per-format kernel tables, each in its file. */
+const CtKernel* ct_int8_kernels(int* n);
+const CtKernel* ct_trellis_kernels(int* n);
+const CtFormat* ct_trellis_format(int format);   /* null unless `format` is its */
+
 /* One worker of the pool (cputail.cpp): `id` 0 waits for the mailbox and lays out the layer, all
  * of them compute it; returns once `stop` is set. Ctx::ct_post starts them; tests drive the pool
  * on a state of their own. Needs ct_isa() > 0 for non-empty layers (rows > 0 or n_jobs > 0). */
@@ -129,7 +219,7 @@ void ct_stop_workers(CtState& x);
  * the post, the workers and the merge's on-card fallback hold a layer to, else the number of the
  * first one it breaks (1..kCtPostLimits, in ct_post's order), and with `why` a line naming that
  * limit and the values. The post says each number once a rank. */
-constexpr int kCtPostLimits = 14;
+constexpr int kCtPostLimits = 15;
 int ct_post_refusal(const RadCpuTail& d, std::string* why);
 
 /* Ctx::ct_post's record of what Ctx::ct_bind found: `all` false is a table not made yet, and the
@@ -146,9 +236,11 @@ inline bool ct_layer_posts(const CtLayer& L) { return L.bound && L.n_ok > 0; }
 int ct_worker_cpu(int rank, int nthr, int id, int base, int ncpus);
 
 /* The kernels the workers run: 2 AVX-512 F/BW/VNNI, 1 AVX2 + FMA + AVX-VNNI (256-bit), 3 AVX2 + FMA
- * without VNNI (picked only when neither VNNI level exists), 0 none (the tail stays off).
- * RADIANCE_CPU_TAIL_ISA=avx512, avx2 (the AVX-VNNI level) or avx2-plain asks for one (0 if the host
- * lacks it). */
+ * without VNNI (picked only when neither VNNI level exists), 0 none (the tail stays off), 4
+ * kCtLvScalar (never picked: only RADIANCE_CPU_TAIL_ISA=scalar asks for it, for the formats that
+ * have a plain C++ reference kernel).
+ * RADIANCE_CPU_TAIL_ISA=avx512, avx2 (the AVX-VNNI level), avx2-plain or scalar asks for one (0 if
+ * the host lacks it). */
 int ct_isa();
 
 /* Test entry: out[r] = sum over the nb 128-blocks of dot(a[r], w) * asc[r][0] * bf16 ws[b] on kernel
