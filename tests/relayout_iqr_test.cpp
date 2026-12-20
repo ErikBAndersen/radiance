@@ -14,9 +14,12 @@
 #include "rad_encoding.h"
 #include "r4d_iqr.h"
 #include "r4d_hsimd.h"
+#include "cpu_isa_child.h"
+#include "rad_cpu_isa.h"
 #include "r4d_fp8_frag.h"
 
 
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -264,6 +267,31 @@ const Case kForms[] = {
 
 TEST(iqr_relayout_every_form_matches_the_header_and_inverts) {
     for (const Case& c : kForms) check_form(c, 512, 384);
+}
+
+/* Child half: report the level libr4d's host helpers dispatched at. Runs only when a parent started it. */
+TEST(cpu_isa_child_report_hsimd) {
+    if (!std::getenv("RAD_TEST_CPU_ISA_CHILD")) return;
+    printf("hsimd=%d top=%d\n", r4d_hsimd::level(), r4d_hsimd::detect_level());
+}
+
+TEST(cpu_isa_cap_holds_the_relayout_helpers_at_or_below_it_in_a_fresh_process) {
+    struct Row { const char* cap; int want_cap; };
+    const Row rows[] = { { nullptr, 4 }, { "scalar", 0 }, { "sse4", 1 }, { "avx", 2 }, { "avx2", 3 },
+                         { "avx512", 4 }, { "avx3", 4 } };
+    for (const Row& r : rows) {
+        int rc = -1;
+        const std::string out =
+            cpu_isa_child::run("relayout_iqr_test", "cpu_isa_child_report_hsimd", r.cap, &rc);
+        const int l = cpu_isa_child::value_of(out, "hsimd=");
+        const int top = cpu_isa_child::value_of(out, "top=");
+        CHECK_EQ(rc, 0);
+        CHECK(top >= 0);
+        CHECK_EQ(l, std::min(top, r.want_cap));
+        const std::string line =
+            std::string("radiance: cpu isa: libr4d host helpers ") + r4d_hsimd::level_name(l);
+        CHECK(out.find(line) != std::string::npos);
+    }
 }
 
 /* The trellis tile at every CPU level this host has: each level's vector unpack, transpose and

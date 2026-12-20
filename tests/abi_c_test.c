@@ -6,6 +6,7 @@
  * compares them with its own. */
 #include "rad_abi.h"
 #include "rad_builder.h"
+#include "rad_cpu_isa.h"
 #include "rad_device.h"
 #include "rad_encoding.h"
 #include "rad_format.h"

@@ -213,3 +213,53 @@ curl -s localhost:8000/v1/chat/completions -H "Authorization: Bearer $KEY" \
 The container restarts with the machine. `docker compose -f tp2.yaml down` stops it.
 [`DOCKER.md`](DOCKER.md) covers the compose files and adding other models to them, and
 [`GUIDE.md`](GUIDE.md) covers serving flags and the API.
+
+## 8. Dual-socket and AVX2-only hosts
+
+The reference rig above is one socket with one cache domain per CCD. Older servers differ in three ways
+that change where Radiance should run: two sockets (each with its own memory and its own PCIe slots), no
+AVX-512 (Haswell/Broadwell Xeons, early EPYC), and many hyperthreads. Nothing here is required; the
+engine runs on such a host as it is. The steps make it run where the card's data is.
+
+**Which CPU instruction set runs.** Four host-side dispatchers each pick the best level the CPU supports
+when first used: the core's helpers, libavx, libr4d's load-time helpers and, when it is on, the CPU
+tail. Each logs one line to stderr naming its choice, for example
+`radiance: cpu isa: libavx avx2 (CPU offers avx2)`. `RADIANCE_CPU_ISA=scalar|sse4|avx|avx2|avx512` holds
+all four at or below that level (never above what the CPU executes; an unknown value is logged and
+ignored). Use it to reproduce a report from an older machine, or to check that a result does not depend
+on the wide unit. The core's and libr4d's helpers move bits and agree at every level; libavx's float
+kernels may sum in a different order at a different level, so a capped run can differ from an
+uncapped one in the last bits. Leave
+it unset when serving.
+
+**The CPU tail needs a VNNI instruction.** It runs on AVX-512 VNNI (Cascade Lake and later Xeons, Zen 4
+and later) or on AVX2 with AVX-VNNI (Alder Lake and later). On any other CPU, such as Broadwell or
+Skylake Xeons or Zen 2/3, it logs that it stays off and the experts stream over the link as usual. Its
+workers are placed for a Ryzen CCD (rank r on CPUs 8r+1 to 8r+7); on a Xeon set
+`RADIANCE_CPU_TAIL_CPU0` to the first CPU of the card's socket. [`CPU-TAIL.md`](CPU-TAIL.md) has the
+rest.
+
+**Find the card's node.** `cat /sys/bus/pci/devices/<card>/numa_node` and `numactl --hardware` give the
+node and its CPUs. Run the server on that node's CPUs and memory:
+`numactl --cpunodebind=N --membind=N radiance ...` or, in a container,
+`docker run --cpuset-cpus <list> --cpuset-mems N ...`. The engine's own threads are not pinned, so
+without this they spread over both sockets and every pinned-memory read crosses the inter-socket link.
+`memory.pinned-numa-node` (GUIDE.md) sets the node the pinned host pools prefer; it defaults to the
+card's node. With `--cpuset-mems` set to that node it cannot spill to the other.
+
+**Hyperthreads.** libavx counts cores, not threads, over the process's affinity mask, so a cpuset that
+names both siblings of a core is fine; `OMP_NUM_THREADS` overrides it. Other pools (the HTTP threads, load
+relayout) are sized from the logical CPU count of the whole host.
+
+**Memory channels.** Pinned reads from the host run at the DRAM rate of the node: fill every channel of
+the socket that serves the card (the three-of-four-channels case loses about a quarter of the rate). Check with
+`dmidecode -t memory` and a read test on that node (`numactl --cpunodebind=N --membind=N`).
+
+**Huge pages.** The pinned pools and the n-gram table copy ask for 2 MiB pages with `madvise`. Leave
+`/sys/kernel/mm/transparent_hugepage/enabled` on `madvise` (or `always`) and `defrag` on `madvise`, so
+the kernel compacts memory to satisfy the request; a long-running host with fragmented memory can
+otherwise fall back to 4 KiB pages and a slower pool.
+
+**Check.** After the server starts, the four `cpu isa:` lines state the levels; `numastat -p <pid>`
+shows the process's pages on the card's node; with `RADIANCE_CPU_TAIL=1` the tail's own startup lines name
+its CPUs.

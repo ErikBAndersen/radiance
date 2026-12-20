@@ -13,6 +13,7 @@
  */
 #include "avx_isa.h"
 #include "avx_common.h"
+#include "rad_cpu_isa.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -88,8 +89,14 @@ static std::atomic<const AvxKernelTable*> g_tab{nullptr};
 extern "C" const AvxKernelTable* avx_table_live(void) {
     const AvxKernelTable* t = g_tab.load(std::memory_order_acquire);
     if (t) return t;
-    const int level = avx_isa_detect();
+    /* The cap is in the numbering of util/simd.h (0 scalar, 1 sse4, 2 avx, 3 avx2, 4 avx512);
+     * libavx has no sse4 level, so sse4 holds it at scalar. */
+    static int reported = 0;
+    const int top = avx_isa_detect(), cap = rad_cpu_isa_cap("libavx");
+    const int cap_lvl = cap <= RAD_ISA_SSE4 ? AVX_LEVEL_SCALAR : cap - RAD_ISA_SSE4;
+    const int level = rad_cpu_isa_clamp(top, cap_lvl);
     g_level.store(level, std::memory_order_relaxed);
+    rad_cpu_isa_report(&reported, "libavx", avx_isa_name(level), avx_isa_name(top), cap);
     t = avx_table_for(level);
     g_tab.store(t, std::memory_order_release);
     return t;

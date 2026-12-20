@@ -30,6 +30,8 @@
 #include "util/json.h"
 #include "mm/imaging.h"
 #include "server/oai.h"
+#include "cpu_isa_child.h"
+#include "rad_cpu_isa.h"
 #include "tokenizer_fixture.h"
 #include "util/simd.h"
 
@@ -68,6 +70,52 @@ void for_each_level(const std::function<void(int)>& f) {
 }
 
 }  /* namespace */
+
+/* ================================================================== RADIANCE_CPU_ISA */
+
+TEST(cpu_isa_names_parse_and_a_cap_only_lowers) {
+    const char* const names[] = { "scalar", "sse4", "avx", "avx2", "avx512" };
+    for (int i = 0; i < 5; ++i) {
+        CHECK_EQ(rad_cpu_isa_parse(names[i]), i);
+        CHECK(std::strcmp(rad_cpu_isa_name(i), names[i]) == 0);
+    }
+    CHECK_EQ(rad_cpu_isa_parse("AVX2"), (int)RAD_ISA_AVX2);
+    CHECK_EQ(rad_cpu_isa_parse("Avx512"), (int)RAD_ISA_AVX512);
+    CHECK_EQ(rad_cpu_isa_parse(""), -1);
+    CHECK_EQ(rad_cpu_isa_parse("avx3"), -1);
+    CHECK_EQ(rad_cpu_isa_parse("avx2 "), -1);
+    CHECK_EQ(rad_cpu_isa_parse("avx51"), -1);
+    CHECK_EQ(rad_cpu_isa_parse(nullptr), -1);
+    for (int d = 0; d <= 4; ++d)
+        for (int c = 0; c <= 4; ++c) CHECK_EQ(rad_cpu_isa_clamp(d, c), d < c ? d : c);
+}
+
+/* Child half: report the level this process dispatched at. Runs only when a parent started it. */
+TEST(cpu_isa_child_report) {
+    if (!std::getenv("RAD_TEST_CPU_ISA_CHILD")) return;
+    printf("simd=%d top=%d\n", simd::level(), simd::detect_level());
+}
+
+TEST(cpu_isa_cap_holds_the_core_helpers_at_or_below_it_in_a_fresh_process) {
+    struct Row { const char* cap; int want_cap; };
+    const Row rows[] = { { nullptr, 4 }, { "scalar", 0 }, { "sse4", 1 }, { "avx", 2 }, { "avx2", 3 },
+                         { "avx512", 4 }, { "AVX2", 3 }, { "avx3", 4 }, { "", 4 } };
+    for (const Row& r : rows) {
+        int rc = -1;
+        const std::string out = cpu_isa_child::run("hostbench_test", "cpu_isa_child_report", r.cap, &rc);
+        const int simd_l = cpu_isa_child::value_of(out, "simd=");
+        const int top = cpu_isa_child::value_of(out, "top=");
+        CHECK_EQ(rc, 0);
+        CHECK(top >= 0);
+        CHECK_EQ(simd_l, std::min(top, r.want_cap));
+        /* The one line the dispatcher logs, naming the level it picked. */
+        const std::string line = std::string("radiance: cpu isa: simd ") + simd::level_name(simd_l);
+        CHECK(out.find(line) != std::string::npos);
+        /* An unknown value is logged, not silently dropped. */
+        if (r.cap && r.want_cap == 4 && r.cap[0] && std::strcmp(r.cap, "avx512") != 0)
+            CHECK(out.find("is not one of scalar") != std::string::npos);
+    }
+}
 
 /* ================================================================== SIMD exactness */
 

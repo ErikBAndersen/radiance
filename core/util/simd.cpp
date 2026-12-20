@@ -8,6 +8,7 @@
  * OS has not enabled ZMM state, and executing it then faults.
  */
 #include "util/simd.h"
+#include "rad_cpu_isa.h"
 
 #include <atomic>
 
@@ -109,20 +110,24 @@ namespace {
  * the test that flips it between calls; production never writes it after static init. */
 std::atomic<int> g_level{ -1 };
 
-const Table& live() {
+/* The level production runs at: what the CPU offers, held down by RADIANCE_CPU_ISA, reported
+ * once. force_level (tests) bypasses the cap and is clamped to detect_level() only. */
+int resolve() {
     int l = g_level.load(std::memory_order_relaxed);
     if (l < 0) {
-        l = detect_level();
+        static int reported = 0;
+        const int top = detect_level(), cap = rad_cpu_isa_cap("simd");
+        l = rad_cpu_isa_clamp(top, cap);
         g_level.store(l, std::memory_order_relaxed);
+        rad_cpu_isa_report(&reported, "simd", level_name(l), level_name(top), cap);
     }
-    return kTables[l];
+    return l;
 }
+
+const Table& live() { return kTables[resolve()]; }
 }  /* namespace */
 
-int level() {
-    const int l = g_level.load(std::memory_order_relaxed);
-    return l < 0 ? detect_level() : l;
-}
+int level() { return resolve(); }
 
 const char* level_name(int lvl) {
     switch (lvl) {

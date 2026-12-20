@@ -2,6 +2,7 @@
 #include "ctx.h"
 #include "cputail_state.h"
 #include "rad_internal.h"
+#include "rad_cpu_isa.h"
 #include "rad_plugin.h"
 #include "wtab.h"
 
@@ -287,10 +288,22 @@ int ct_isa() {
         unsigned a = 0, b = 0, c = 0, d = 0;
         const bool v256 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
                           has_7_1 && __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 4) & 1u);
+        /* RADIANCE_CPU_ISA caps every dispatcher (abi/rad_cpu_isa.h): AVX-512 VNNI needs avx512,
+         * AVX2 + AVX-VNNI needs avx2. RADIANCE_CPU_TAIL_ISA below still picks between the two. */
+        const int cap = rad_cpu_isa_cap("cpu tail");
+        const bool c512 = v512 && cap >= RAD_ISA_AVX512, c256 = v256 && cap >= RAD_ISA_AVX2;
         const char* want = std::getenv("RADIANCE_CPU_TAIL_ISA");
-        if (want && std::strcmp(want, "avx2") == 0) return v256 ? 1 : 0;
-        if (want && std::strcmp(want, "avx512") == 0) return v512 ? 2 : 0;
-        return v512 ? 2 : v256 ? 1 : 0;
+        int pick;
+        if (want && std::strcmp(want, "avx2") == 0) pick = c256 ? 1 : 0;
+        else if (want && std::strcmp(want, "avx512") == 0) pick = c512 ? 2 : 0;
+        else pick = c512 ? 2 : c256 ? 1 : 0;
+        static int reported = 0;
+        const char* offers = v512 ? "avx512 vnni" : v256 ? "avx2 avx-vnni" : "no vnni";
+        rad_cpu_isa_report(&reported, "cpu tail",
+                           pick == 2 ? "avx512 vnni" : pick == 1 ? "avx2 avx-vnni"
+                                                                 : "off (needs a VNNI level)",
+                           offers, cap);
+        return pick;
     }();
     return isa;
 }
