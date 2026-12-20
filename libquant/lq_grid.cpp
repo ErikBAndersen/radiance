@@ -1050,9 +1050,10 @@ inline __attribute__((always_inline)) void tcq_step_body(const float* cost, floa
             if (c[q] < best[q]) { best[q] = c[q]; from[q] = (uint8_t)t; }
     }
     const int64_t S = Q * B;
+    const int kb = __builtin_ctz((unsigned)B);   /* B = 2^k: the predecessor of st is st >> k */
     for (int64_t st = 0; st < S; ++st) {
         const float d = x - s * (rt >= 0.0f ? rb_round(lut[st], rt, fused) : lut[st]);
-        next[st] = d * d + best[st / B];
+        next[st] = d * d + best[st >> kb];
     }
 }
 
@@ -1114,6 +1115,19 @@ void tcq_step_avx512(const float* cost, float* next, float* best, uint8_t* from,
 #endif
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2,fma"), always_inline)) inline void
+tcq_cost_avx2(float* next, const float* lut, int64_t st, __m256 bq, __m256 xv, __m256 sv, __m256 rv,
+              __m256 mg, float rt, bool fused) {
+    __m256 v = _mm256_loadu_ps(lut + st);
+    if (rt >= 0.0f && fused) {
+        v = _mm256_sub_ps(_mm256_fmadd_ps(v, rv, mg), mg);
+    } else if (rt >= 0.0f) {
+        v = _mm256_round_ps(_mm256_mul_ps(v, rv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    }
+    const __m256 d = _mm256_sub_ps(xv, _mm256_mul_ps(sv, v));
+    _mm256_storeu_ps(next + st, _mm256_add_ps(_mm256_mul_ps(d, d), bq));
+}
+
 /* The AVX2 form: the same operations in the same order as tcq_step_generic, 8 states a vector. The
  * compare, the min/index select, the (fused) round, the subtract and the multiplies are single
  * IEEE operations per lane, and the fused round is one vfmadd (a correctly rounded fma, as
@@ -1141,26 +1155,23 @@ void tcq_step_avx2(const float* cost, float* next, float* best, uint8_t* from, c
     const __m256 mg = _mm256_set1_ps(12582912.0f);
     /* Lane j of an 8-state run takes best[(st + j) / B]: a permute for B < 8, else one value. */
     const int per = B < 8 ? 8 / B : 1;
+    const int kb = __builtin_ctz((unsigned)B);
     alignas(32) int32_t lane[8];
     for (int j = 0; j < 8; ++j) lane[j] = B < 8 ? j / B : 0;
     const __m256i idx = _mm256_load_si256((const __m256i*)lane);
-    for (int64_t st = 0; st < S; st += 8) {
-        __m256 bq;
-        if (B < 8) {
+    if (B >= 8) {
+        /* A predecessor's B successors are consecutive states: one broadcast serves B / 8 vectors. */
+        for (int64_t q = 0; q < Q; ++q) {
+            const __m256 bq = _mm256_set1_ps(best[q]);
+            for (int j = 0; j < B; j += 8) tcq_cost_avx2(next, lut, q * B + j, bq, xv, sv, rv, mg, rt, fused);
+        }
+    } else {
+        for (int64_t st = 0; st < S; st += 8) {
             alignas(32) float tmp[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-            for (int j = 0; j < per; ++j) tmp[j] = best[st / B + j];
-            bq = _mm256_permutevar8x32_ps(_mm256_load_ps(tmp), idx);
-        } else {
-            bq = _mm256_set1_ps(best[st / B]);
+            const int64_t q0 = st >> kb;
+            for (int j = 0; j < per; ++j) tmp[j] = best[q0 + j];
+            tcq_cost_avx2(next, lut, st, _mm256_permutevar8x32_ps(_mm256_load_ps(tmp), idx), xv, sv, rv, mg, rt, fused);
         }
-        __m256 v = _mm256_loadu_ps(lut + st);
-        if (rt >= 0.0f && fused) {
-            v = _mm256_sub_ps(_mm256_fmadd_ps(v, rv, mg), mg);
-        } else if (rt >= 0.0f) {
-            v = _mm256_round_ps(_mm256_mul_ps(v, rv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-        }
-        const __m256 d = _mm256_sub_ps(xv, _mm256_mul_ps(sv, v));
-        _mm256_storeu_ps(next + st, _mm256_add_ps(_mm256_mul_ps(d, d), bq));
     }
 }
 #endif
