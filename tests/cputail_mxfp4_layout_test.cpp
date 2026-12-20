@@ -26,6 +26,7 @@
 #include <vector>
 
 using namespace rad;
+using namespace qfix;
 
 namespace {
 
