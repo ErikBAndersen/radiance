@@ -239,6 +239,14 @@ namespace {
  * mx_quant32_from_lds): scale = the power of two at or above amax / 448 (1 for an all-zero group),
  * codes = e4m3(v / scale) clamped at 448; the reciprocal of a power of two is exact. */
 inline void quant_group(const float* v, uint8_t* q, float* s) {
+    /* A NaN in the group stays NaN: scale NaN and every code S1111111 (the card's NaN stays NaN too,
+     * K8.md 3.3), so the second projection's outputs for the row are NaN rather than a quiet number. */
+    for (int i = 0; i < kGroup; ++i)
+        if (v[i] != v[i]) {
+            *s = __builtin_nanf("");
+            std::memset(q, 0x7f, kGroup);
+            return;
+        }
     float am = 0.0f;
     for (int i = 0; i < kGroup; ++i) {
         const float m = std::fabs(v[i]);
