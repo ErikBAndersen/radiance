@@ -65,6 +65,20 @@ void mx_epi(CtState& x, int64_t ti, int64_t fc) {
     x.kern->prep((const int8_t*)q, (int)fc, x.q_q.data() + (size_t)ti * (size_t)x.q_str, nullptr);
 }
 
+/* An E4M3 NaN code (S1111111) in the activation is NaN in the card's matrix unit (the fp8 WMMA at
+ * libr4d/r4d_moe_mxfp4.hip:353-354 reads the codes as they are), and NaN times any weight, zero
+ * included, is NaN, so every output of the row is NaN there. The CPU's planes read the code as 0
+ * (cputail_mxfp4.h prep_planes); a NaN scale on its group makes every dot product NaN too. */
+int mx_scan(const int8_t* q, int n, float* sc) {
+    int bad = 0;
+    for (int k = 0; k < n; ++k)
+        if (((uint8_t)q[k] & 0x7f) == 0x7f) {
+            ++bad;
+            sc[k / ctmx::kGroup] = __builtin_nanf("");
+        }
+    return bad;
+}
+
 int64_t mx_bytes(int64_t fc, int64_t embd) { return fc * embd * 33 / 32; }   /* both projections */
 
 /* The pool's own bytes: codes [N][K/2] and E8M0 [N][K/32], no relayout. */
@@ -101,7 +115,7 @@ const CtKernel kMxKernels[] = {
  * RADIANCE_CPU_TAIL_RESCUE=1 only. Gate_up is 4096 rows of 768, down 768 rows of 4096. */
 const CtFormat kMxFormat = {
     RAD_CPU_TAIL_FMT_MXFP4_RELU2, "MXFP4, ungated clamped relu^2", false, kCtWideFf, 0, 64, 48,
-    mx_bind_part, ctmx::kGroup, ctmx::kGroup, 1, 4, mx_epi, mx_bytes,
+    mx_bind_part, ctmx::kGroup, ctmx::kGroup, 1, 4, mx_epi, mx_bytes, mx_scan,
 };
 
 }  // namespace
