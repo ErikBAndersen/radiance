@@ -3640,9 +3640,19 @@ int Engine::start() {
      * --deterministic, since its sums run in another order than the card's and which experts it
      * takes follows the residency. */
     if (const char* ct = getenv("RADIANCE_CPU_TAIL"); ct && atoi(ct) > 0) {
-        if (cfg_.deterministic)
+        /* RADIANCE_CPU_TAIL_STATIC=1 (fork only) keeps the tail under --deterministic: the plan is
+         * static, so which experts the CPU takes is the same every run, and two tail runs agree
+         * with each other (not with a run without the tail). */
+        const char* st = getenv("RADIANCE_CPU_TAIL_STATIC");
+        const bool keep = cfg_.deterministic && st && atoi(st) > 0;
+        if (keep)
+            RAD_INFO("cpu tail: RADIANCE_CPU_TAIL_STATIC=1 (fork only): the tail stays on under "
+                     "--deterministic; its rows are not bit-identical to the card's, but the set it "
+                     "takes is fixed for the run");
+        if (cfg_.deterministic && !keep)
             RAD_WARN("RADIANCE_CPU_TAIL is ignored under --deterministic: the CPU tail's rows are "
-                     "not bit-identical to the card's");
+                     "not bit-identical to the card's (RADIANCE_CPU_TAIL_STATIC=1, fork only, keeps "
+                     "it with a static plan)");
         else
             for (auto& r : ranks_) {
                 RAD_TRY(rad_dev_set(r->device));
