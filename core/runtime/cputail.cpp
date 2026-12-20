@@ -399,14 +399,15 @@ const CtKernel* ct_find_kernel(int format, int isa) {
         return nullptr;
     };
     int n = 0;
-    const CtKernel* tabs[2] = { ct_int8_kernels(&n), nullptr };
-    int ns[2] = { n, 0 };
+    const CtKernel* tabs[3] = { ct_int8_kernels(&n), nullptr, nullptr };
+    int ns[3] = { n, 0, 0 };
     tabs[1] = ct_trellis_kernels(&ns[1]);
+    tabs[2] = ct_mxfp4_kernels(&ns[2]);
     for (int pass = 0; pass < 2; ++pass) {
         /* The exact level first; a host with a VNNI level also runs the plain AVX2 entry. */
         const int want = pass == 0 ? isa : 3;
         if (pass == 1 && isa != 1 && isa != 2) break;
-        for (int t = 0; t < 2; ++t)
+        for (int t = 0; t < 3; ++t)
             if (const CtKernel* k = in(tabs[t], ns[t], want)) return k;
     }
     /* RADIANCE_CPU_TAIL_ISA=scalar asks for the plain C++ reference, which only some formats have. A
@@ -460,7 +461,8 @@ const CtFormat kFormats[] = {
 const CtFormat* ct_find_format(int format) {
     for (const CtFormat& f : kFormats)
         if (f.format == format) return &f;
-    return ct_trellis_format(format);
+    if (const CtFormat* f = ct_trellis_format(format)) return f;
+    return ct_mxfp4_format(format);
 }
 
 int ct_isa() {
