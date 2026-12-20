@@ -329,27 +329,71 @@ CtGroupRegistry& ct_groups() {
 
 }  // namespace
 
+namespace {
+/* Which of the int8 form's levels the host has: [2] AVX-512 VNNI, [1] AVX-VNNI, [3] plain AVX2. */
+struct CtHostLevels {
+    bool has[4] = {};
+    int best() const { return has[2] ? 2 : has[1] ? 1 : has[3] ? 3 : 0; }
+};
+CtHostLevels ct_host_levels() {
+    CtHostLevels h;
+    h.has[2] = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+               __builtin_cpu_supports("avx512vnni");
+    unsigned a0 = 0, b0 = 0, c0 = 0, d0 = 0;
+    const bool has_7_1 = __get_cpuid_count(7, 0, &a0, &b0, &c0, &d0) && a0 >= 1u;
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    h.has[3] = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    h.has[1] = h.has[3] && has_7_1 && __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 4) & 1u);
+    return h;
+}
+const char* ct_level_name(int level) {
+    return level == 2 ? "avx512" : level == 1 ? "avx2" : level == 3 ? "avx2-plain" : "none";
+}
+}  // namespace
+
 int ct_isa() {
     static const int isa = [] {
-        const bool v512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                          __builtin_cpu_supports("avx512vnni");
-        unsigned a0 = 0, b0 = 0, c0 = 0, d0 = 0;
-        const bool has_7_1 = __get_cpuid_count(7, 0, &a0, &b0, &c0, &d0) && a0 >= 1u;
-        unsigned a = 0, b = 0, c = 0, d = 0;
-        const bool v256 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
-                          has_7_1 && __get_cpuid_count(7, 1, &a, &b, &c, &d) && ((a >> 4) & 1u);
-        const bool v3 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+        const CtHostLevels h = ct_host_levels();
         const char* want = std::getenv("RADIANCE_CPU_TAIL_ISA");
-        if (want && std::strcmp(want, "avx2") == 0) return v256 ? 1 : 0;
-        if (want && std::strcmp(want, "avx2-plain") == 0) return v3 ? 3 : 0;
-        if (want && std::strcmp(want, "avx512") == 0) return v512 ? 2 : 0;
-        return v512 ? 2 : v256 ? 1 : v3 ? 3 : 0;
+        if (!want || !*want) return h.best();
+        const int ask = std::strcmp(want, "avx2") == 0         ? 1
+                        : std::strcmp(want, "avx2-plain") == 0 ? 3
+                        : std::strcmp(want, "avx512") == 0     ? 2
+                                                               : -1;
+        if (ask < 0) {
+            RAD_WARN("cpu tail: RADIANCE_CPU_TAIL_ISA=%s is not a level of the int8 form (avx512, "
+                     "avx2, avx2-plain); using the host's best, %s", want,
+                     ct_level_name(h.best()));
+            return h.best();
+        }
+        if (!h.has[ask]) {
+            RAD_WARN("cpu tail: RADIANCE_CPU_TAIL_ISA=%s asks for a level this host lacks; the tail "
+                     "stays off", want);
+            return 0;
+        }
+        return ask;
     }();
     return isa;
 }
 
+namespace {
+/* A level the int8 kernels run: the three above. Any other number (a level only another expert
+ * format has) runs the host's best level and says so once, since the kernels below are chosen by
+ * a plain test and would otherwise execute instructions the host may lack. */
+int ct_int8_level(int isa) {
+    if (isa == 1 || isa == 2 || isa == 3) return isa;
+    static std::atomic<bool> told{false};
+    const int best = ct_host_levels().best();
+    if (!told.exchange(true))
+        RAD_WARN("cpu tail: the int8 form has no kernel at level %d; using the host's best, %s", isa,
+                 ct_level_name(best));
+    return best;
+}
+}  // namespace
+
 void ct_dot_test(int isa, const int8_t* w, const uint16_t* ws, int nb, const int8_t* const* a,
                  const float* const* asc, int nr, float* out) {
+    isa = ct_int8_level(isa);
     std::vector<int8_t> q((size_t)nr * nb * 128);
     std::vector<int32_t> bias((size_t)nr * nb * 16);
     std::vector<const int8_t*> aq((size_t)nr);
@@ -533,7 +577,7 @@ void ct_worker(CtState& x, int id) {
     uint32_t last = 0;
     uint64_t epoch = 0;
     const int n_thr = x.nthr;
-    const int isa = ct_isa();
+    const int isa = ct_int8_level(ct_isa());
     auto barrier = [&] {
         const uint64_t target = (++epoch) * (uint64_t)n_thr;
         x.bar.fetch_add(1, std::memory_order_acq_rel);
@@ -844,7 +888,8 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     (void)lo; (void)hi; (void)n;
 #else
     if (ct_isa() == 0) {
-        RAD_WARN("rank %d: cpu tail off: the host has no AVX2 + FMA", rank_);
+        RAD_WARN("rank %d: cpu tail off: no usable kernel level (the host has no AVX2 + FMA, or "
+                 "RADIANCE_CPU_TAIL_ISA asks for one it lacks)", rank_);
         return;
     }
     RAD_INFO("rank %d: cpu tail: %s kernels", rank_,
