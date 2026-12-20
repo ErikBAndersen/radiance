@@ -22,7 +22,19 @@ struct CtLayer {
     int64_t n_ok = 0;                 /* experts the bound map lets the CPU serve */
     bool    bound = false;
     bool    seen = false;
+    int     unready = 0;              /* posts that found a GEMM table not made yet */
 };
+
+/* Posts a layer may wait for its tables before the rank says so. */
+constexpr int kCtWaitWarn = 64;
+
+/* Of the tables that list one weight, newest first (n of them), the oldest one made, or -1 when none
+ * is: the weight's entry in a made table is kept current by the mover. */
+inline int ct_pick_made(const bool* made, int n) {
+    for (int i = n - 1; i >= 0; --i)
+        if (made[i]) return i;
+    return -1;
+}
 
 struct CtState {
     int      rank = 0;
