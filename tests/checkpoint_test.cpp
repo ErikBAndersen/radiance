@@ -2931,7 +2931,7 @@ TEST(a_qwen4exp_gguf_fused_projections_open_as_the_separate_ones) {
         const float v = -1.0f - (float)i;
         std::memcpy(rest.back().bytes.data() + i * 4, &v, 4);
     }
-    auto kvs_of = [&](int64_t block_count) {
+    auto kvs_of = [&](int64_t block_count, int64_t nextn) {
         std::vector<GKv> kvs = {
             { "general.architecture", 8, 0, { "qwen4exp" } },
             { "qwen4exp.block_count", 4, (double)block_count, {} },
@@ -2945,6 +2945,7 @@ TEST(a_qwen4exp_gguf_fused_projections_open_as_the_separate_ones) {
             { "qwen4exp.hyper_connection.low_rank", 4, (double)lowrank, {} },
             { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
         };
+        if (nextn) kvs.push_back({ "qwen4exp.nextn_predict_layers", 4, (double)nextn, {} });
         return kvs;
     };
     std::vector<GTensor> sep = rest, fused = rest;
@@ -2954,8 +2955,8 @@ TEST(a_qwen4exp_gguf_fused_projections_open_as_the_separate_ones) {
     fused.push_back(fuse("blk.0.hc_attn_down_inject.weight", adn, ain));
     fused.push_back(fuse("blk.0.hc_ffn_down_inject.weight", fdn, fin));
     const std::string dir = fresh_dir();
-    write_gguf(dir + "/sep.gguf", kvs_of(1), sep);
-    write_gguf(dir + "/fused.gguf", kvs_of(1), fused);
+    write_gguf(dir + "/sep.gguf", kvs_of(1, 0), sep);
+    write_gguf(dir + "/fused.gguf", kvs_of(1, 0), fused);
     Checkpoint a, b;
     REQUIRE_EQ(a.open(dir + "/sep.gguf"), RAD_OK);
     REQUIRE_EQ(b.open(dir + "/fused.gguf"), RAD_OK);
@@ -2982,7 +2983,7 @@ TEST(a_qwen4exp_gguf_fused_projections_open_as_the_separate_ones) {
     {
         std::vector<GTensor> both = fused;
         both.push_back(gate);
-        write_gguf(dir + "/both.gguf", kvs_of(1), both);
+        write_gguf(dir + "/both.gguf", kvs_of(1, 0), both);
         Checkpoint c;
         CHECK_EQ(c.open(dir + "/both.gguf"), (int)RAD_E_FORMAT);
     }
@@ -2990,9 +2991,19 @@ TEST(a_qwen4exp_gguf_fused_projections_open_as_the_separate_ones) {
     {
         std::vector<GTensor> bad = rest;
         bad.push_back(f32("blk.0.hc_attn_down_inject.weight", { 128, (uint64_t)(lowrank + hc + 1) }, 14));
-        write_gguf(dir + "/badhc.gguf", kvs_of(1), bad);
+        write_gguf(dir + "/badhc.gguf", kvs_of(1, 0), bad);
         Checkpoint c;
         CHECK_EQ(c.open(dir + "/badhc.gguf"), (int)RAD_E_FORMAT);
+    }
+    /* llama.cpp counts the MTP block in block_count: nextn_predict_layers blocks after the trunk. */
+    {
+        write_gguf(dir + "/mtp.gguf", kvs_of(2, 1), fused);
+        Checkpoint c;
+        REQUIRE_EQ(c.open(dir + "/mtp.gguf"), RAD_OK);
+        CHECK_EQ(c.meta().m.n_layers, (int64_t)1);
+        write_gguf(dir + "/notrunk.gguf", kvs_of(2, 2), fused);
+        Checkpoint d;
+        CHECK_EQ(d.open(dir + "/notrunk.gguf"), (int)RAD_E_FORMAT);
     }
 }
 
