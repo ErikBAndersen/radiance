@@ -11,6 +11,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -31,28 +34,81 @@ int table_copy_check(const uint8_t* src, int64_t n, const uint8_t* buf, std::str
     return RAD_OK;
 }
 
-int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
-                    uint8_t* buf, std::string* why) {
-    if (!why || !src || !buf || n <= 0) return RAD_E_INVAL;
-    const int64_t huge = (int64_t)2 << 20;
-
-    /* One reader per hardware thread up to 16, each reading its own contiguous span in 64 MiB
-     * pieces: a drive serves 16 queued reads at full rate, and spans keep each reader
-     * sequential. */
-    const int nt = (int)std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-    const int64_t piece = (int64_t)64 << 20;
-    const int64_t span = ((n + nt - 1) / nt + huge - 1) & ~(huge - 1);
-    std::atomic<int> err{RAD_OK};
-    std::vector<std::thread> rd;
+std::vector<TableSpan> table_copy_spans(int64_t n, int nt, int64_t align) {
+    std::vector<TableSpan> v;
+    if (n <= 0 || nt < 1 || align < 1) return v;
+    const int64_t span = ((n + nt - 1) / nt + align - 1) / align * align;
     for (int i = 0; i < nt; ++i) {
         const int64_t lo = (int64_t)i * span, hi = std::min(n, lo + span);
         if (lo >= hi) break;
+        v.push_back({lo, hi});
+    }
+    return v;
+}
+
+bool table_copy_keep_cache(int64_t n, int64_t mem_total, const char* env) {
+    if (env && env[0] == '1' && !env[1]) return true;
+    if (env && env[0] == '0' && !env[1]) return false;
+    return mem_total > 0 && n <= mem_total / 2;
+}
+
+int64_t table_copy_resident(const uint8_t* src, int64_t n) {
+    const long pg = ::sysconf(_SC_PAGESIZE);
+    if (!src || n <= 0 || pg <= 0) return -1;
+    const uintptr_t a = (uintptr_t)src & ~(uintptr_t)(pg - 1);
+    const size_t len = (size_t)n + ((uintptr_t)src - a);
+    std::vector<unsigned char> v((len + pg - 1) / pg);
+    if (::mincore((void*)a, len, v.data()) != 0) return -1;
+    int64_t pages = 0;
+    for (unsigned char c : v) pages += c & 1;
+    return std::min<int64_t>(n, pages * pg);
+}
+
+static int64_t mem_total_bytes() {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[128];
+    long long kb = 0;
+    while (std::fgets(line, sizeof line, f))
+        if (std::sscanf(line, "MemTotal: %lld kB", &kb) == 1) break;
+    std::fclose(f);
+    return (int64_t)kb * 1024;
+}
+
+int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
+                    uint8_t* buf, std::string* why, TableCopyStats* stats) {
+    if (!why || !src || !buf || n <= 0) return RAD_E_INVAL;
+    const int64_t huge = (int64_t)2 << 20;
+    const auto t0 = std::chrono::steady_clock::now();
+
+    /* One reader per hardware thread up to 16, each reading its own contiguous span in 64 MiB
+     * pieces: a drive serves 16 queued reads at full rate, and spans keep each reader
+     * sequential.
+     *
+     * The container's pages are dropped behind each piece, for the reason RadFile::drop_range
+     * gives: a buffered read of more than fits in memory builds reclaim pressure that slows the
+     * read itself. That stays the case for a table too large to be held twice. A table that fits
+     * in memory twice keeps its pages, so the next start of the model copies from memory instead
+     * of reading the drive again (a cold read ran at 0.4-0.6 GB/s here, a cached one at over 10).
+     * RADIANCE_TABLE_KEEP_CACHE=1 or 0 overrides the rule. */
+    const int nt = (int)std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    const int64_t piece = (int64_t)64 << 20;
+    const char* env = std::getenv("RADIANCE_TABLE_KEEP_CACHE");
+    if (env && *env && std::strcmp(env, "0") != 0 && std::strcmp(env, "1") != 0)
+        RAD_WARN("placement: RADIANCE_TABLE_KEEP_CACHE=%s is not 0 or 1; the rule decides", env);
+    const bool keep = table_copy_keep_cache(n, mem_total_bytes(), env);
+    const int64_t resident = table_copy_resident(src, n);
+    const std::vector<TableSpan> spans = table_copy_spans(n, nt, huge);
+    std::atomic<int> err{RAD_OK};
+    std::vector<std::thread> rd;
+    for (const TableSpan& sp : spans) {
+        const int64_t lo = sp.lo, hi = sp.hi;
         rd.emplace_back([&, lo, hi] {
             for (int64_t o = lo; o < hi && err.load() == RAD_OK; o += piece) {
                 const int64_t b = std::min(piece, hi - o);
                 const int rc = file.read_at(buf + o, b, foff + o);
                 if (rc < 0) { err.store(rc); return; }
-                file.drop_range(foff + o, b);
+                if (!keep) file.drop_range(foff + o, b);
             }
         });
     }
@@ -62,7 +118,15 @@ int table_copy_fill(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
         *why = fmt("reading the container failed (%s)", rad_strerror(err.load()));
         return RAD_E_IO;
     }
-    return table_copy_check(src, n, buf, why);
+    const int rc = table_copy_check(src, n, buf, why);
+    if (stats) {
+        stats->threads = (int)spans.size();
+        stats->piece = piece;
+        stats->resident = resident;
+        stats->kept = keep;
+        stats->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return rc;
 }
 
 int table_copy_make(const RadFile& file, const uint8_t* src, int64_t n, int64_t foff,
