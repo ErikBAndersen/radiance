@@ -63,6 +63,8 @@ from its recording") and stops the engine.
 | `RADIANCE_CPU_TAIL_WATCHDOG_MS` | 2000 | merge wait before the card recomputes |
 | `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` | 3 | events before the tail switches off |
 | `RADIANCE_CPU_TAIL_IDLE_MS` | 50 | idle time before the workers sleep |
+| `RADIANCE_CPU_TAIL_RESCUE` | off | serve forms that have no card recompute (trellis); a late merge waits for the CPU |
+| `RADIANCE_CPU_TAIL_RESCUE_MS` | 5000 | longest that wait (clamped to 5000) |
 | `RADIANCE_CPU_TAIL_TEST_STALL` / `_AFTER` | off | stalls rank 0's workers 2.5 s once at that layer, to prove the watchdog path |
 
 Requirements: an x86 host with AVX-512 F, BW and VNNI, or else AVX2, FMA and AVX-VNNI (the
@@ -87,6 +89,23 @@ keeps the routed GEMM it has with the tail off. A weight held in two weight tabl
 gate_up op `moe_gemm_q_gated` is declared beside the plain one, so every expert's gate_up weights
 are) is read through the table made first, the one the plain form uses on a pass the tail posts; a
 weight in more than two tables stays on the card.
+
+## Layer forms
+
+Each form has a format tag (`RadCpuTail::format`) and a table of kernels by ISA level
+(`core/runtime/cputail_state.h`, `CtKernel`/`CtFormat`):
+
+| format | gate_up | down | card recompute | where |
+|---|---|---|---|---|
+| `RAD_CPU_TAIL_FMT_INT8_GATED` | int8 rotated, group 128 | int8 rotated | yes | `cputail.cpp` |
+| `RAD_CPU_TAIL_FMT_TRELLIS_GATED` | IQR-V4 trellis, 3 to 6 bits, scale per row and per 128 columns | w4nl64 codebook, scale per 64 | no | `cputail_trellis.cpp` |
+
+The trellis form reads the card's own tile layout in place (the bytes the host pool holds), so no
+relayout runs. The card has no recompute kernel for it: the merge cannot rebuild a late CPU
+result. A layer of that form is therefore posted only with `RADIANCE_CPU_TAIL_RESCUE=1`; then a
+merge that times out (`RADIANCE_CPU_TAIL_RESCUE_MS`, default and ceiling 5000) waits for the
+workers instead of recomputing. The trellis form has a scalar level as well
+(`RADIANCE_CPU_TAIL_ISA=scalar`), used by the tests and as a reference.
 
 ## Placement
 
