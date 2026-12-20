@@ -1,6 +1,7 @@
 /* cputail.cpp -- the CPU tail's host half: Ctx::ct_* and the worker pool. See cputail.h. */
 #include "ctx.h"
 #include "cputail_state.h"
+#include "cputail_mxfp4.h"
 #include "rad_internal.h"
 #include "rad_plugin.h"
 #include "wtab.h"
@@ -37,7 +38,7 @@ extern "C" int rad_ct_post_launch(int32_t*, int32_t*, int32_t*, int, int, void* 
 }
 extern "C" int rad_ct_merge_launch(rad::CtCtl*, const uint32_t*, const uint16_t*, uint16_t*, int,
                                    int, rad::CtStats*, const rad::CtBox*, float*,
-                                   unsigned long long, int, void*) {
+                                   unsigned long long, int, uint16_t*, uint32_t*, void*) {
     return -1;
 }
 #endif
@@ -653,6 +654,88 @@ static void ct_layer_strides(CtState& x, const CtFormat* cf, int box_group) {
     x.epi = cf && cf->epi ? cf->epi : ct_epi_silu_i8;
 }
 
+void ct_chk_sample(CtState& x, uint32_t seq) {
+    const int ly = std::clamp(x.layer, 0, kCtMaxLayers - 1);
+    if (x.layers[(size_t)ly].format != RAD_CPU_TAIL_FMT_MXFP4_RELU2 || x.n_tail <= 0 || x.chk.lay.empty())
+        return;
+    CtChk& c = x.chk;
+    c.pend = false;
+    if ((c.visits[ly]++ % kChkEvery) != 0) return;
+    if (c.cpu.empty()) { c.cpu.assign((size_t)kChkRows * kCtMaxEmbd, 0); c.ref.assign((size_t)kChkRows * kCtMaxEmbd, 0); }
+    const int n_embd = x.n_embd, nas = n_embd / ctmx::kGroup;
+    const int take = std::min<int>(kChkRows, x.n_tail);
+    for (int k = 0; k < take; ++k) {
+        const int ti = (int)((int64_t)k * x.n_tail / take);
+        const CtJob& jb = x.jobs[x.ti_job[ti]];
+        const int64_t fc = x.wq[jb.cls & 1];
+        const int row = x.ti_row[ti], tok = x.ti_tok[ti];
+        ctmx::Wt w1, w2;
+        w1.codes = (const uint8_t*)(uintptr_t)jb.gu; w1.e8m0 = (const uint8_t*)(uintptr_t)jb.gus;
+        w1.code_pitch = n_embd / 2; w1.scale_pitch = n_embd / ctmx::kGroup; w1.N = (int)fc; w1.K = n_embd;
+        w2.codes = (const uint8_t*)(uintptr_t)jb.dn; w2.e8m0 = (const uint8_t*)(uintptr_t)jb.dns;
+        w2.code_pitch = fc / 2; w2.scale_pitch = fc / ctmx::kGroup; w2.N = n_embd; w2.K = (int)fc;
+        ctmx::exact_expert_row(w1, w2, (const uint8_t*)x.box->aq + (size_t)tok * n_embd,
+                               x.box->as + (size_t)tok * nas, ctmx::Relu2{}, c.ref.data() + (size_t)k * kCtMaxEmbd);
+        std::memcpy(c.cpu.data() + (size_t)k * kCtMaxEmbd, x.plane + (size_t)row * n_embd, (size_t)n_embd * 2);
+        c.rows[k] = CtChkRow{ row, tok, jb.expert, x.box->slot[row] };
+    }
+    c.pend = true; c.seq = seq; c.layer = ly; c.n = take; c.n_embd = n_embd;
+}
+
+void ct_chk_finish(CtState& x) {
+    CtChk& c = x.chk;
+    if (!c.pend) return;
+    c.pend = false;
+    if (!x.cplane || __atomic_load_n(x.cseq, __ATOMIC_ACQUIRE) != c.seq) { ++c.dropped; return; }
+    CtChkLayer& L = c.lay[(size_t)c.layer];
+    ++L.samples;
+    for (int k = 0; k < c.n; ++k) {
+        const uint16_t* cpu = c.cpu.data() + (size_t)k * kCtMaxEmbd;
+        const uint16_t* ref = c.ref.data() + (size_t)k * kCtMaxEmbd;
+        const uint16_t* card = x.cplane + (size_t)c.rows[k].row * c.n_embd;
+        ++L.rows;
+        for (int i = 0; i < c.n_embd; ++i) {
+            const float fc = rad_bf16_to_f32(card[i]), fp = rad_bf16_to_f32(cpu[i]), fr = rad_bf16_to_f32(ref[i]);
+            if (!std::isfinite(fc) || !std::isfinite(fp) || !std::isfinite(fr)) continue;
+            const double dp = (double)fp - fr, dc = (double)fc - fr, dx = (double)fp - fc;
+            ++L.vals;
+            L.e2_cpu += dp * dp; L.e2_card += dc * dc; L.e2_cc += dx * dx; L.r2 += (double)fr * fr;
+            L.off_cpu += cpu[i] != ref[i]; L.off_card += card[i] != ref[i]; L.off_cc += cpu[i] != card[i];
+            if (std::fabs(dp) > L.mx_cpu) {
+                L.mx_cpu = std::fabs(dp); L.cpu_expert = c.rows[k].expert; L.cpu_slot = c.rows[k].slot;
+                L.cpu_elem = i; L.cpu_v[0] = fp; L.cpu_v[1] = fc; L.cpu_v[2] = fr;
+            }
+            if (std::fabs(dc) > L.mx_card) {
+                L.mx_card = std::fabs(dc); L.card_expert = c.rows[k].expert; L.card_slot = c.rows[k].slot;
+                L.card_elem = i; L.card_v[0] = fp; L.card_v[1] = fc; L.card_v[2] = fr;
+            }
+        }
+    }
+}
+
+void ct_chk_table(CtState& x, const char* when) {
+    CtChk& c = x.chk;
+    uint64_t smp = 0;
+    for (const CtChkLayer& L : c.lay) smp += L.samples;
+    if (!smp) return;
+    RAD_INFO("rank %d: cpu tail exact check (%s): per layer, rows of every %dth visit against the double-precision "
+             "result rounded once to bf16; rel L2 and max abs of the CPU and of the card from it, the share of "
+             "values off it, and the worst value (expert, slot, element: cpu / card / exact); %llu samples, %llu "
+             "dropped", x.rank, when, kChkEvery, (unsigned long long)smp, (unsigned long long)c.dropped);
+    for (int l = 0; l < (int)c.lay.size(); ++l) {
+        const CtChkLayer& L = c.lay[(size_t)l];
+        if (!L.samples || L.r2 <= 0) continue;
+        RAD_INFO("rank %d: cpu tail exact check layer %d: %llu samples %llu rows; rel L2 cpu %.2e card %.2e "
+                 "(cpu vs card %.2e); max abs cpu %.3e card %.3e; off exact cpu %.2e card %.2e; worst cpu "
+                 "e%d s%d i%d %.6g/%.6g/%.6g; worst card e%d s%d i%d %.6g/%.6g/%.6g", x.rank, l,
+                 (unsigned long long)L.samples, (unsigned long long)L.rows, std::sqrt(L.e2_cpu / L.r2),
+                 std::sqrt(L.e2_card / L.r2), std::sqrt(L.e2_cc / L.r2), L.mx_cpu, L.mx_card,
+                 (double)L.off_cpu / (double)L.vals, (double)L.off_card / (double)L.vals, L.cpu_expert,
+                 L.cpu_slot, L.cpu_elem, L.cpu_v[0], L.cpu_v[1], L.cpu_v[2], L.card_expert, L.card_slot,
+                 L.card_elem, L.card_v[0], L.card_v[1], L.card_v[2]);
+    }
+}
+
 /* The pool's main loop; `id` 0 waits for the mailbox. */
 void ct_worker(CtState& x, int id) {
     char nm[16];
@@ -729,6 +812,7 @@ void ct_worker(CtState& x, int id) {
             if (x.stop.load(std::memory_order_acquire)) { wake_helpers_stop(); return; }
             t0 = rad_mono_ns();
             seq = load_seq();
+            if (x.check) ct_chk_finish(x);
             /* The layer's work. */
             x.n_jobs = std::clamp<int>((int)b->n_jobs, 0, kCtMaxJobs);
             x.rows = std::clamp<int>((int)b->rows, 0, kCtMaxRows);
@@ -892,6 +976,7 @@ void ct_worker(CtState& x, int id) {
         barrier();
 
         if (id == 0) {
+            if (x.check) ct_chk_sample(x, seq);
             _mm_sfence();
             __atomic_store_n(x.done, seq, __ATOMIC_RELEASE);
             const uint64_t t1 = rad_mono_ns();
@@ -917,6 +1002,10 @@ void ct_worker(CtState& x, int id) {
                          x.busy_us > 0 ? (double)x.bytes_tot / (x.busy_us * 1e3) : 0.0,
                          (unsigned long long)x.hst->timeouts, (unsigned long long)x.t0_sleeps,
                          (unsigned long long)x.t0_late, x.nan_codes ? fmt("; NaN activation codes %llu", (unsigned long long)x.nan_codes).c_str() : "");
+                if (x.check && t1 - x.chk.last_table_ns > 120000000000ull) {
+                    x.chk.last_table_ns = t1;
+                    ct_chk_table(x, "running");
+                }
                 if (x.check)
                     RAD_INFO("rank %d: cpu tail check: %llu rows against the card, rel l2 %.3e, "
                              "max abs %.3e", x.rank, (unsigned long long)x.hst->checked_rows, rel,
@@ -1022,7 +1111,10 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
                                         rad_ct_wall_clock_khz(device_));
     x->box   = (CtBox*)rad_dev_alloc((int64_t)sizeof(CtBox), RAD_MEM_HOST_PINNED);
     x->done  = (uint32_t*)rad_dev_alloc(64, RAD_MEM_HOST_PINNED);
-    x->plane = (uint16_t*)rad_dev_alloc((int64_t)kCtMaxSlots * kCtMaxEmbd * 2, RAD_MEM_HOST_PINNED);
+    /* CHECK mode keeps a second plane after the first (the card's rows, copied by the merge) and a
+     * sequence word after that: the exact-reference comparison (ct_chk_finish). */
+    const int64_t plane_n = (int64_t)kCtMaxSlots * kCtMaxEmbd;
+    x->plane = (uint16_t*)rad_dev_alloc(plane_n * 2 * (x->check ? 2 : 1) + (x->check ? 64 : 0), RAD_MEM_HOST_PINNED);
     x->maps  = (void**)rad_dev_alloc((int64_t)kCtMaxLayers * kCtMaxNe * 4 * 8, RAD_MEM_HOST_PINNED);
     x->hst   = (CtStats*)rad_dev_alloc((int64_t)sizeof(CtStats), RAD_MEM_HOST_PINNED);
     x->ctl   = (CtCtl*)rad_dev_alloc((int64_t)sizeof(CtCtl), RAD_MEM_DEVICE);
@@ -1041,7 +1133,12 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     }
     std::memset((void*)x->box, 0, sizeof(CtBox));
     std::memset(x->done, 0, 64);
-    std::memset(x->plane, 0, (size_t)kCtMaxSlots * kCtMaxEmbd * 2);
+    std::memset(x->plane, 0, (size_t)plane_n * 2 * (x->check ? 2 : 1) + (x->check ? 64 : 0));
+    if (x->check) {
+        x->cplane = x->plane + plane_n;
+        x->cseq = (uint32_t*)(x->cplane + plane_n);
+        x->chk.lay.resize(kCtMaxLayers);
+    }
     std::memset((void*)x->maps, 0, (size_t)kCtMaxLayers * kCtMaxNe * 4 * 8);
     std::memset((void*)x->hst, 0, sizeof(CtStats));
     x->layers.resize(kCtMaxLayers);
@@ -1088,6 +1185,7 @@ void Ctx::ct_close() {
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
     ct_stop_workers(x);
+    if (x.check) ct_chk_table(x, "closing");
     if (x.n_layers) {
         const double rel = x.hst->sum_r2 > 0 ? std::sqrt(x.hst->sum_d2 / x.hst->sum_r2) : 0;
         RAD_INFO("rank %d: cpu tail: %llu layers, %.2f experts a layer, %.1f us a layer, merge "
@@ -1460,7 +1558,7 @@ int Ctx::ct_merge(rad_buf edn, int64_t n_embd) {
     if (!y) return RAD_E_INVAL;
     if (rad_ct_merge_launch(x.ctl, x.done, x.plane, y, (int)n_embd, x.check, x.hst, x.box,
                             x.no_fb ? nullptr : x.fb, x.no_fb ? x.rescue_limit : x.limit,
-                            x.max_timeouts, (void*)cur_stream()))
+                            x.max_timeouts, x.cplane, x.cseq, (void*)cur_stream()))
         return RAD_E_DEVICE;
     return RAD_OK;
 }

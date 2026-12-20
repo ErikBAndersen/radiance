@@ -104,7 +104,7 @@ __global__ __launch_bounds__(kPostThreads) void ct_post_k(
         }
     }
     if (eff) {
-        box->jobs[j] = { p[0], p[1], p[2], p[3], tid & 1, row0, cnt, 0 };
+        box->jobs[j] = { p[0], p[1], p[2], p[3], tid & 1, row0, cnt, tid };
         for (int i = 0; i < cnt; ++i) {
             if (!check) {
                 sorted[row0 + i] = s_sorted[c0 + i];
@@ -276,7 +276,9 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
                                                           rad::CtStats* host_st,
                                                           const rad::CtBox* box, float* fb,
                                                           unsigned long long limit,
-                                                          int max_timeouts) {
+                                                          int max_timeouts,
+                                                          uint16_t* card_rows,
+                                                          uint32_t* card_seq) {
     const int n = ctl->n_list;
     if (n <= 0) return;
     const uint32_t want = ctl->ctr;
@@ -353,6 +355,7 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
             const uint16_t a = __hip_atomic_load(src + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             const float fa = __uint_as_float((uint32_t)a << 16);
             const float fb2 = __uint_as_float((uint32_t)ref[i] << 16);
+            if (card_rows) card_rows[(size_t)row * n_embd + i] = ref[i];
             const double d = (double)fa - (double)fb2;
             d2 += d * d;
             r2 += (double)fb2 * fb2;
@@ -366,6 +369,7 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     }
     const int lane = threadIdx.x % warpSize, wave = threadIdx.x / warpSize;
     if (lane == 0) { s_d2[wave] = d2; s_r2[wave] = r2; s_mx[wave] = mx; }
+    __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
         for (int w = 1; w < (int)(blockDim.x / warpSize); ++w) {
@@ -381,6 +385,7 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
         __hip_atomic_store(&host_st->max_abs, st.max_abs, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         __hip_atomic_store(&host_st->checked_rows, st.checked_rows, __ATOMIC_RELAXED,
                            __HIP_MEMORY_SCOPE_SYSTEM);
+        if (card_seq) __hip_atomic_store(card_seq, want, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
     }
 }
 
@@ -416,10 +421,10 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int32_t* inv, 
 extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint16_t* plane,
                                    uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,
                                    const rad::CtBox* box, float* fb, unsigned long long limit,
-                                   int max_timeouts, void* stream) {
+                                   int max_timeouts, uint16_t* card_rows, uint32_t* card_seq, void* stream) {
     if (n_embd % 4 || n_embd > rad::kCtFbEmbd) return -1;
     hipLaunchKernelGGL(ct_merge_k, dim3(check ? 1 : kMergeBlocks), dim3(kMergeThreads), 0,
                        (hipStream_t)stream, ctl, done, plane, edn, n_embd, check, host_st, box, fb,
-                       limit, max_timeouts);
+                       limit, max_timeouts, card_rows, card_seq);
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }

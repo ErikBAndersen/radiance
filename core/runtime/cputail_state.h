@@ -51,6 +51,34 @@ inline int ct_pick_made(const bool* made, int n) {
     return -1;
 }
 
+/* CHECK mode's exact-reference comparison (cputail.cpp ct_chk_*): a few rows of every 32nd visit of a
+ * layer are also computed in double precision by the worker that leads the pass (the format's
+ * exact_expert_row), kept with the CPU's rows, and compared with the card's rows once the merge has
+ * copied them (the next mailbox's pick-up). Per layer: how far the CPU and the card each are from the
+ * correctly rounded exact result, and where the worst values sit. */
+constexpr int kChkEvery = 32;
+constexpr int kChkRows = 4;
+struct CtChkRow { int32_t row = 0, tok = 0, expert = 0, slot = 0; };
+struct CtChkLayer {
+    uint64_t samples = 0, rows = 0, vals = 0, off_cpu = 0, off_card = 0, off_cc = 0;
+    double   e2_cpu = 0, e2_card = 0, e2_cc = 0, r2 = 0;
+    double   mx_cpu = 0, mx_card = 0;
+    int      cpu_expert = -1, cpu_slot = -1, cpu_elem = -1;
+    int      card_expert = -1, card_slot = -1, card_elem = -1;
+    float    cpu_v[3] = { 0, 0, 0 }, card_v[3] = { 0, 0, 0 };   /* cpu, card, exact at the worst value */
+};
+struct CtChk {
+    bool     pend = false;
+    uint32_t seq = 0;
+    int      layer = 0, n = 0, n_embd = 0;
+    CtChkRow rows[kChkRows];
+    std::vector<uint16_t> cpu, ref;      /* [kChkRows][kCtMaxEmbd] */
+    std::vector<CtChkLayer> lay;         /* [kCtMaxLayers] */
+    uint64_t visits[kCtMaxLayers] = {};
+    uint64_t dropped = 0;
+    uint64_t last_table_ns = 0;
+};
+
 struct CtState {
     int      rank = 0;
     int      nthr = 0;
@@ -74,6 +102,9 @@ struct CtState {
     CtBox*    box = nullptr;
     uint32_t* done = nullptr;          /* its own 64-byte line */
     uint16_t* plane = nullptr;         /* [kCtMaxSlots][kCtMaxEmbd] bf16, by edn row */
+    uint16_t* cplane = nullptr;        /* CHECK only: the card's rows, same indexing, copied by the merge */
+    uint32_t* cseq = nullptr;          /* CHECK only: the mailbox number cplane holds */
+    CtChk     chk;
     void**    maps = nullptr;          /* [kCtMaxLayers][kCtMaxNe][4]: table entry addresses */
     CtStats*  hst = nullptr;
     /* Device. */
@@ -253,6 +284,11 @@ const CtFormat* ct_mxfp4_format(int format);     /* null unless `format` is its 
  * of them compute it; returns once `stop` is set. Ctx::ct_post starts them; tests drive the pool
  * on a state of their own. Needs ct_isa() > 0 for non-empty layers (rows > 0 or n_jobs > 0). */
 void ct_worker(CtState& x, int id);
+/* CHECK mode's exact reference: sample this pass (before its answer is published), finish the previous
+ * pass's comparison (at the next pick-up), and say the per-layer table. */
+void ct_chk_sample(CtState& x, uint32_t seq);
+void ct_chk_finish(CtState& x);
+void ct_chk_table(CtState& x, const char* when);
 
 /* Stops and joins all workers in `x`, waking sleeping threads without waiting for idle timeouts. */
 void ct_stop_workers(CtState& x);

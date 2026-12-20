@@ -180,7 +180,7 @@ void run_pass(Pool& p, const Pass& ps, const std::vector<Expert>& ex, int layer,
         o.gus = (uint64_t)(uintptr_t)e.gus.data();
         o.dn = (uint64_t)(uintptr_t)e.dn.data();
         o.dns = (uint64_t)(uintptr_t)e.dns.data();
-        o.cls = jb.cls; o.row0 = row; o.n = (int32_t)jb.slots.size(); o.pad = 0;
+        o.cls = jb.cls; o.row0 = row; o.n = (int32_t)jb.slots.size(); o.expert = 0;
         for (int s : jb.slots) b->slot[row++] = s;
     }
     b->rows = ps.rows; b->top_k = ps.top_k; b->layer = layer;
@@ -416,7 +416,7 @@ TEST(timeout_repost_preserves_box_pointers_and_accuracy) {
         o.gus = (uint64_t)(uintptr_t)e.gus.data();
         o.dn = (uint64_t)(uintptr_t)e.dn.data();
         o.dns = (uint64_t)(uintptr_t)e.dns.data();
-        o.cls = jb.cls; o.row0 = row; o.n = (int32_t)jb.slots.size(); o.pad = 0;
+        o.cls = jb.cls; o.row0 = row; o.n = (int32_t)jb.slots.size(); o.expert = 0;
         for (int s : jb.slots) b->slot[row++] = s;
     }
     b->rows = ps1.rows; b->top_k = ps1.top_k; b->layer = 0;

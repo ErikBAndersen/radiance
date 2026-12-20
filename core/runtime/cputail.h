@@ -67,7 +67,7 @@ constexpr int kCtFbFf   = 512;
 
 struct CtJob {
     uint64_t gu, gus, dn, dns;      /* host addresses: codes [N, K] int8, scales [N, K/128] bf16 */
-    int32_t  cls, row0, n, pad;     /* parity class; first `edn` row; rows */
+    int32_t  cls, row0, n, expert;  /* parity class; first `edn` row; rows; the expert's number on the rank */
 };
 /* The mailbox, pinned host memory; ct_post writes everything, then `seq`. */
 struct CtBox {
@@ -164,4 +164,5 @@ extern "C" int rad_ct_post_launch(int32_t* eoff, int32_t* sorted, int32_t* inv, 
 extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const uint16_t* plane,
                                    uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,
                                    const rad::CtBox* box, float* fb, unsigned long long limit,
-                                   int max_timeouts, void* stream);
+                                   int max_timeouts, uint16_t* card_rows, uint32_t* card_seq,
+                                   void* stream);

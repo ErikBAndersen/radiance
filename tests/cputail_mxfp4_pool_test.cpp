@@ -130,7 +130,7 @@ long run_layer(std::vector<std::unique_ptr<Ex>>& ex, int nthr, int rows, long* t
             CtJob& o = b->jobs[j];
             o.gu = (uint64_t)(uintptr_t)ex[(size_t)j]->w1.data(); o.gus = (uint64_t)(uintptr_t)ex[(size_t)j]->s1.data();
             o.dn = (uint64_t)(uintptr_t)ex[(size_t)j]->w2.data(); o.dns = (uint64_t)(uintptr_t)ex[(size_t)j]->s2.data();
-            o.cls = j; o.row0 = row; o.n = rows; o.pad = 0;
+            o.cls = j; o.row0 = row; o.n = rows; o.expert = j;
             for (int t = 0; t < rows; ++t) b->slot[row++] = t * top_k + j;
         }
         b->rows = rows; b->top_k = top_k; b->layer = layer; b->n_embd = (int32_t)E; b->a_group = 32; b->check = 0;
@@ -174,6 +174,65 @@ TEST(the_pool_serves_an_mxfp4_layer_as_the_kernels_whole_expert_reference) {
         std::printf("mxfp4 pool, %d threads: %ld of %ld bf16 outputs differ from the whole-expert reference\n", nthr, diff, tot);
         CHECK_EQ(diff, 0);
     }
+}
+
+/* CHECK mode's exact reference: the pass leading worker keeps a double-precision answer for some rows, and the
+ * next pick-up compares the card's rows (here the CPU's own with two values moved one bf16 step) with it. */
+TEST(check_mode_compares_cpu_and_card_rows_with_the_exact_reference) {
+    if (!have_avx2()) SKIP("the host has no AVX2 + FMA");
+    const int64_t E = 768, fc = 4096;
+    const int nex = 2, rows = 3, top_k = nex, layer = 9;
+    std::vector<std::unique_ptr<Ex>> ex;
+    for (int i = 0; i < nex; ++i) ex.emplace_back(new Ex(E, fc));
+    Pool p(2);
+    p.x.check = 1;
+    p.x.chk.lay.resize(kCtMaxLayers);
+    std::vector<uint16_t> card((size_t)kCtMaxSlots * kCtMaxEmbd, 0);
+    alignas(64) uint32_t cseq[16] = {};
+    p.x.cplane = card.data(); p.x.cseq = cseq;
+    CtLayer& L = p.x.layers[(size_t)layer];
+    L.format = RAD_CPU_TAIL_FMT_MXFP4_RELU2;
+    L.wq[0] = L.wq[1] = fc; L.wmax = fc; L.bound = true; L.n_ok = nex; L.seen = true;
+    CtBox* b = p.box.get();
+    std::memset((void*)b, 0, sizeof(CtBox));
+    int row = 0;
+    b->n_jobs = nex;
+    for (int j = 0; j < nex; ++j) {
+        CtJob& o = b->jobs[j];
+        o.gu = (uint64_t)(uintptr_t)ex[(size_t)j]->w1.data(); o.gus = (uint64_t)(uintptr_t)ex[(size_t)j]->s1.data();
+        o.dn = (uint64_t)(uintptr_t)ex[(size_t)j]->w2.data(); o.dns = (uint64_t)(uintptr_t)ex[(size_t)j]->s2.data();
+        o.cls = j; o.row0 = row; o.n = rows; o.expert = 100 + j;
+        for (int t = 0; t < rows; ++t) b->slot[row++] = t * top_k + j;
+    }
+    b->rows = rows; b->top_k = top_k; b->layer = layer; b->n_embd = (int32_t)E; b->a_group = 32; b->check = 1;
+    for (int t = 0; t < rows; ++t) {
+        for (int64_t k = 0; k < E; ++k)
+            b->aq[(size_t)t * E + k] = (int8_t)rad_f32_to_fp8e4m3((float)((int)(rnd() % 2001) - 1000) / 250.0f);
+        for (int64_t g = 0; g < E / 32; ++g) b->as[(size_t)(t * (E / 32) + g)] = std::ldexp(1.0f, -4 + (int)(rnd() % 3));
+    }
+    __atomic_store_n(&b->seq, 1u, __ATOMIC_RELEASE);
+    REQUIRE(p.wait_done(1, 60000));
+    /* the card's answer: the CPU's rows, two values one bf16 step away */
+    for (int r = 0; r < nex * rows; ++r)
+        std::memcpy(card.data() + (size_t)r * E, p.plane.data() + (size_t)r * E, (size_t)E * 2);
+    card[(size_t)0 * E + 5] = (uint16_t)(card[5] + 1);
+    card[(size_t)3 * E + 100] = (uint16_t)(card[(size_t)3 * E + 100] + 1);
+    __atomic_store_n(&cseq[0], 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&b->seq, 2u, __ATOMIC_RELEASE);      /* the next pick-up finishes the comparison */
+    REQUIRE(p.wait_done(2, 60000));
+    const CtChkLayer& s = p.x.chk.lay[(size_t)layer];
+    CHECK_EQ((int)s.samples, 1);
+    CHECK_EQ((int)s.rows, 4);                             /* of 6 tail rows, kChkRows are kept */
+    CHECK_EQ((int)s.vals, 4 * (int)E);
+    CHECK_EQ((int)s.off_cc, 2);
+    CHECK(s.off_card >= 1 && s.off_card <= s.off_cpu + 2);
+    CHECK(s.mx_card > 0.0);
+    CHECK(s.r2 > 0.0);
+    std::printf("check mode: cpu off exact %llu of %llu, card off exact %llu, worst card e%d i%d\n",
+                (unsigned long long)s.off_cpu, (unsigned long long)s.vals, (unsigned long long)s.off_card,
+                s.card_expert, s.card_elem);
+    if (s.off_cpu == 0) CHECK(s.card_elem == 5 || s.card_elem == 100);
+    if (s.off_cpu == 0) CHECK(s.card_expert == 100 || s.card_expert == 101);
 }
 
 /* The same on NemoChonk's own expert bytes: RAD_MXFP4_REAL_MODEL = the .rad, RAD_MXFP4_REAL_PLANES = the

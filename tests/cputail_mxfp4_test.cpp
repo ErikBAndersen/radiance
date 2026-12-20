@@ -331,6 +331,44 @@ TEST(mxfp4_whole_expert_row_matches_the_double_reference) {
     }
 }
 
+/* The CHECK arm's reference: the definition in double with one correct rounding to bf16 after each
+ * projection. It follows the test's own double dots, and sits within bf16 steps of the kernel's row. */
+TEST(mxfp4_exact_expert_row_is_the_correctly_rounded_double_result) {
+    const int N1 = 512, K1 = 128, N2 = 96;
+    Mat w1(N1, K1, [](int, int) { return (int)(rnd() & 15); }, [](int, int) { return 124 + (int)(rnd() % 6); });
+    Mat w2(N2, N1, [](int, int) { return (int)(rnd() & 15); }, [](int, int) { return 124 + (int)(rnd() % 6); });
+    std::vector<uint8_t> q((size_t)K1);
+    for (auto& c : q) c = (uint8_t)rad_f32_to_fp8e4m3((float)((int)(rnd() % 4001) - 2000) / 500.0f);
+    std::vector<float> sa((size_t)(K1 / 32));
+    for (auto& v : sa) v = std::ldexp(1.0f, -2 + (int)(rnd() % 3));
+    Act a(K1, q, sa);
+    Relu2 p;
+    std::vector<uint16_t> ex((size_t)N2);
+    exact_expert_row(w1.wt, w2.wt, q.data(), sa.data(), p, ex.data());
+    /* the same chain from the test's double dots */
+    std::vector<float> h1((size_t)N1), s1((size_t)(N1 / 32));
+    std::vector<uint8_t> q1((size_t)N1);
+    for (int n = 0; n < N1; ++n) h1[(size_t)n] = rad_bf16_to_f32(rad_f32_to_bf16((float)ref_dot(w1, n, a)));
+    relu2_quant_row(h1.data(), N1, p, q1.data(), s1.data());
+    Act a2(N1, q1, s1);
+    int off = 0;
+    for (int n = 0; n < N2; ++n) off += ex[(size_t)n] != rad_f32_to_bf16((float)ref_dot(w2, n, a2));
+    CHECK(off <= 1);                 /* double -> float -> bf16 may differ from one rounding at a tie */
+    /* and the kernel's own row is within a few bf16 steps, equal for most values */
+    std::vector<float> h((size_t)N1), s((size_t)(N1 / 32));
+    std::vector<uint8_t> qq((size_t)N1);
+    std::vector<int16_t> lo((size_t)N1), hi((size_t)N1);
+    std::vector<uint16_t> out((size_t)N2);
+    expert_row(top(), w1.wt, w2.wt, a.planes(), p, h.data(), qq.data(), s.data(), lo.data(), hi.data(), out.data());
+    int same = 0;
+    for (int n = 0; n < N2; ++n) {
+        same += out[(size_t)n] == ex[(size_t)n];
+        const double e = (double)rad_bf16_to_f32(ex[(size_t)n]), g = (double)rad_bf16_to_f32(out[(size_t)n]);
+        CHECK(std::fabs(g - e) <= 0.02 * std::fabs(e) + 1e-3);
+    }
+    CHECK(same >= N2 * 9 / 10);
+}
+
 /* A pass of several jobs split over T workers gives the bits of expert_row per row, for any T. */
 TEST(mxfp4_pass_over_workers_equals_expert_row_for_any_team_size) {
     const int N1 = 256, K1 = 96, N2 = 64;

@@ -381,7 +381,7 @@ TEST(the_pool_serves_a_trellis_layer_with_the_tails_arithmetic) {
         CtJob& o = b->jobs[j];
         o.gu = (uint64_t)(uintptr_t)gu[j].w.data(); o.gus = (uint64_t)(uintptr_t)gu[j].s.data();
         o.dn = (uint64_t)(uintptr_t)dn[j].w.data(); o.dns = (uint64_t)(uintptr_t)dn[j].s.data();
-        o.cls = j; o.row0 = row; o.n = rows; o.pad = 0;
+        o.cls = j; o.row0 = row; o.n = rows; o.expert = j;
         for (int t = 0; t < rows; ++t) b->slot[row++] = t * top_k + j;
     }
     b->rows = rows; b->top_k = top_k; b->layer = layer; b->n_embd = (int32_t)E; b->a_group = 128; b->check = 0;

@@ -83,6 +83,14 @@ void relu2_quant_row(const float* h, int cols, const Relu2& p, uint8_t* q, float
 /* f32 rows to bf16 (round to nearest even, NaN kept quiet). */
 void to_bf16(const float* x, int n, uint16_t* out);
 
+/* The reference the CHECK arm measures both sides against: one expert, one token row, in double precision.
+ * The first projection is summed in double and rounded once to bf16 (correct rounding, as the card's bf16
+ * plane would be if its sums were exact), the clamped relu^2 and the E4M3 quantiser are the ones above, and
+ * the second projection is summed in double and rounded once to bf16. `aq` are the row's activation codes
+ * (w1.K), `sa` their scales (w1.K / 32). out gets w2.N bf16 values: the correctly rounded exact result. */
+void exact_expert_row(const Wt& w1, const Wt& w2, const uint8_t* aq, const float* sa, const Relu2& p,
+                      uint16_t* out);
+
 /* The whole expert for one token row on one thread: the reference composition of the above, used by
  * the tests and by a pool that does not split. `scratch_h` holds w1.N floats, `scratch_q` w1.N
  * bytes, `scratch_s` w1.N / 32 floats, `scratch_lo` and `scratch_hi` w1.N int16 each; `a` are the

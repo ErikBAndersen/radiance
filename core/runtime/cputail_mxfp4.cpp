@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 #if defined(__x86_64__)
 #include <immintrin.h>
@@ -291,6 +292,56 @@ void relu2_quant_row(const float* h, int cols, const Relu2& p, uint8_t* q, float
             v[i] = relu2c(h[g * kGroup + i], limit, neg_k, small_thr, p.round);
         quant_group(v, q + g * kGroup, s + g);
     }
+}
+
+namespace {
+inline double e2m1_double(unsigned nib) {
+    static const double v[8] = { 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0 };
+    const double m = v[nib & 7u];
+    return (nib & 8u) ? -m : m;
+}
+/* x to bf16 by round to nearest even on the double itself (no float step in between). */
+inline uint16_t bf16_exact(double x) {
+    if (x != x) return 0x7fc0;
+    if (x == 0.0) return std::signbit(x) ? 0x8000 : 0;
+    int e = 0;
+    const double m = std::frexp(std::fabs(x), &e);          /* [0.5, 1) */
+    const double r = std::nearbyint(std::ldexp(m, 8));      /* 8 significant bits, ties to even */
+    const float f = (float)std::ldexp(r, e - 8);
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    const uint16_t h = (uint16_t)(u >> 16);
+    return x < 0 ? (uint16_t)(h | 0x8000u) : h;
+}
+/* sum over K of the weights of row n times the decoded activation, one E8M0 and one scale per 32. */
+double dot_double(const Wt& w, int n, const double* a, const float* sa) {
+    double acc = 0.0;
+    const uint8_t* c = w.codes + (int64_t)n * w.code_pitch;
+    const uint8_t* e = w.e8m0 + (int64_t)n * w.scale_pitch;
+    for (int g = 0; g < w.K / kGroup; ++g) {
+        double s = 0.0;
+        for (int j = 0; j < kGroup; ++j) {
+            const int k = g * kGroup + j;
+            const unsigned nib = (k & 1) ? (c[k >> 1] >> 4) : (c[k >> 1] & 15u);
+            s += e2m1_double(nib) * a[k];
+        }
+        acc += s * std::ldexp(1.0, (int)e[g] - 127) * (double)sa[g];
+    }
+    return acc;
+}
+}  // namespace
+
+void exact_expert_row(const Wt& w1, const Wt& w2, const uint8_t* aq, const float* sa, const Relu2& p,
+                      uint16_t* out) {
+    std::vector<double> a((size_t)w1.K), hq((size_t)w2.K);
+    for (int k = 0; k < w1.K; ++k) a[(size_t)k] = (double)rad_fp8e4m3_to_f32(aq[k]);
+    std::vector<float> h((size_t)w1.N), sq((size_t)w1.N / kGroup);
+    std::vector<uint8_t> q((size_t)w1.N);
+    for (int n = 0; n < w1.N; ++n)
+        h[(size_t)n] = rad_bf16_to_f32(bf16_exact(dot_double(w1, n, a.data(), sa)));
+    relu2_quant_row(h.data(), w1.N, p, q.data(), sq.data());
+    for (int k = 0; k < w2.K; ++k) hq[(size_t)k] = (double)rad_fp8e4m3_to_f32(q[(size_t)k]);
+    for (int n = 0; n < w2.N; ++n) out[n] = bf16_exact(dot_double(w2, n, hq.data(), sq.data()));
 }
 
 void to_bf16(const float* x, int n, uint16_t* out) {
