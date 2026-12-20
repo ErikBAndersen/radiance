@@ -3087,6 +3087,55 @@ TEST(a_qwen4exp_gguf_fused_projections_open_as_the_separate_ones) {
     }
 }
 
+/* llama.cpp's Qwen4-35B-A3B file states no make_ngram_vocab_size_divisible_by (the reference pads
+ * the hashed vocabulary to 512), so the plugin's default of 128 declared a table of other rows than
+ * the file's. The divisor is the smallest power of two from 128 that pads the heads' total (the last
+ * offset plus its size) to exactly the table's rows; a table no divisor explains stays at 128, and
+ * a stated divisor wins. */
+TEST(a_qwen4exp_gguf_ngram_divisor_follows_its_table) {
+    const std::vector<GKv> base = {
+        { "general.architecture", 8, 0, { "qwen4exp" } },
+        { "qwen4exp.block_count", 4, 1, {} },
+        { "qwen4exp.embedding_length", 4, 64, {} },
+        { "qwen4exp.vocab_size", 4, 4, {} },
+        { "qwen4exp.ssm.group_count", 4, 2, {} },
+        { "qwen4exp.ssm.time_step_rank", 4, 2, {} },
+        { "qwen4exp.ssm.inner_size", 4, 64, {} },
+        { "qwen4exp.ssm.state_size", 4, 32, {} },
+        { "qwen4exp.attention.compress_ratios", 9, 0, {}, { 1, 4 } },
+        { "qwen4exp.ple.head_vocab_sizes", 9, 0, {}, { 100, 1000 } },
+        { "qwen4exp.ple.head_offsets", 9, 0, {}, { 0, 100 } },
+    };
+    auto table = [](int64_t rows) {
+        GTensor t{ "per_layer_token_embd.weight", 0, { 8, (uint64_t)rows }, {} };
+        t.bytes.assign((size_t)(rows * 8 * 4), 0);
+        return t;
+    };
+    auto divisor = [&](int64_t rows, int64_t stated, int* rc) {
+        std::vector<GKv> kvs = base;
+        if (stated) kvs.push_back({ "qwen4exp.make_ngram_vocab_size_divisible_by", 4, (double)stated, {} });
+        const std::string path = fresh_dir() + "/qwen4exp-ngram.gguf";
+        write_gguf(path, kvs, { table(rows) });
+        Checkpoint ck;
+        *rc = ck.open(path);
+        const char* v = *rc == RAD_OK ? ck.meta().get("qwen4exp.make_ngram_vocab_size_divisible_by") : nullptr;
+        return std::string(v ? v : "");
+    };
+    int rc = 0;
+    /* heads total 1100: 128 pads it to 1152, 256 to 1280, 512 to 1536 */
+    CHECK_EQ(divisor(1536, 0, &rc), std::string("512"));
+    CHECK_EQ(rc, (int)RAD_OK);
+    CHECK_EQ(divisor(1280, 0, &rc), std::string("256"));
+    CHECK_EQ(divisor(1152, 0, &rc), std::string("128"));
+    CHECK_EQ(divisor(1536, 512, &rc), std::string("512"));
+    /* no divisor explains 1664 rows: 128 stands, and the table (a multiple of 128) is accepted */
+    CHECK_EQ(divisor(1664, 0, &rc), std::string("128"));
+    CHECK_EQ(rc, (int)RAD_OK);
+    /* a stated divisor the table does not follow is still refused */
+    divisor(1664, 512, &rc);
+    CHECK_EQ(rc, (int)RAD_E_FORMAT);
+}
+
 /* A GGUF split (gguf-split's <prefix>-0000N-of-0000M.gguf) given by its first part reads every
  * part's tensors as one checkpoint. What would leave a tensor out or read one twice is refused
  * with one error line: a missing part, a later part named, a part whose split keys disagree, a

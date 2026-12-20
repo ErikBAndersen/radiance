@@ -508,6 +508,22 @@ std::string quant_descriptor(const MetaOwn& m) {
     return q;
 }
 
+/* The divisor a qwen4exp n-gram table of `rows` rows was padded to. The reference pads the hashed
+ * vocabulary (the last head's offset plus its size) up to a multiple of
+ * make_ngram_vocab_size_divisible_by, 512 for Qwen4-35B-A3B, which llama.cpp's GGUF does not
+ * carry: the smallest power of two from 128 that pads the total to exactly `rows`. 0 when none
+ * does, or the file has no hash arrays. */
+static int64_t qwen4exp_table_divisor(const GgufFile& g, int64_t rows) {
+    std::vector<int64_t> vsz, off;
+    if (!g.get_i64s("qwen4exp.ple.head_vocab_sizes", &vsz) ||
+        !g.get_i64s("qwen4exp.ple.head_offsets", &off) || vsz.empty() || vsz.size() != off.size())
+        return 0;
+    const int64_t total = off.back() + vsz.back();
+    for (int64_t d = 128; d <= ((int64_t)1 << 20); d *= 2)
+        if (total > 0 && (total + d - 1) / d * d == rows) return d;
+    return 0;
+}
+
 int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
@@ -712,8 +728,14 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         alias_i("ple.conv_kernel", "qwen4exp.ple_conv_kernel_size");
         /* The hash's table is padded to the divisor the container states; the first head's
          * vocabulary size is the base the prime search starts from. The plugin derives the row
-         * count, so check the source table against the stated divisor here. */
-        const int64_t ngram_div = gi("make_ngram_vocab_size_divisible_by", 128);
+         * count, so check the source table against the stated divisor here. llama.cpp's file
+         * states none; its table's row count implies it (qwen4exp_table_divisor), and 128 stands
+         * where it does not. */
+        int64_t ngram_div = gi("make_ngram_vocab_size_divisible_by", 0);
+        if (const GgufTensor* table = tensor("per_layer_token_embd.weight");
+            ngram_div == 0 && table && table->n_dims >= 2)
+            ngram_div = qwen4exp_table_divisor(g, (int64_t)table->ne[1]);
+        if (ngram_div == 0) ngram_div = 128;
         int64_t ngram_base = gi("ngram_vocab_size_base", 0);
         if (ngram_base <= 0) {
             if (const GgufKV* vs = g.find("qwen4exp.ple.head_vocab_sizes"))
