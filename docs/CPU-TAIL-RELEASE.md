@@ -167,7 +167,10 @@ trellis models. Run it more than once, and add the host (CPU, RAM speed, PCIe li
 
 ## Reporting
 
-Upstream PRs: <links>
+Upstream PRs (open, for review):
+
+- #1551, plain AVX2 level and NUMA-aware placement (the int8 form): https://codeberg.org/StillDeadcode/radiance/pulls/1551
+- #1552, WIP: MXFP4 and IQR-V4 trellis formats, rescue mode: https://codeberg.org/StillDeadcode/radiance/pulls/1552
 
 Issues on the fork: https://codeberg.org/ErikBAndersen/radiance/issues (mirror: https://github.com/ErikBAndersen/radiance).
 Tag: `cputail-2.11.0-r0.1.0`. Upstream is https://codeberg.org/StillDeadcode/radiance; this fork is not
