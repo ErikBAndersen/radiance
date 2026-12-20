@@ -240,7 +240,7 @@ namespace {
  * codes = e4m3(v / scale) clamped at 448; the reciprocal of a power of two is exact. */
 inline void quant_group(const float* v, uint8_t* q, float* s) {
     /* A NaN in the group stays NaN: scale NaN and every code S1111111 (the card's NaN stays NaN too,
-     * K8.md 3.3), so the second projection's outputs for the row are NaN rather than a quiet number. */
+     * libr4d/r4d_moe_mxfp4.hip), so the second projection's outputs for the row are NaN rather than a quiet number. */
     for (int i = 0; i < kGroup; ++i)
         if (v[i] != v[i]) {
             *s = __builtin_nanf("");

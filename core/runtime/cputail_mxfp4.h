@@ -7,8 +7,7 @@
  *   q,s = quant_act_fp8 32/ue8m0 (y)             E4M3 codes, a power-of-two scale a 32
  *   out = bf16( w2 (N2 x K2) . (q,s) )           K2 == N1; the gather weights it later
  *
- * and what it computes is written down in /NVME/llm/logs/radiance-gguf/avx2-xeon/B/K8.md against
- * libr4d/r4d_moe_mxfp4.hip and libref.
+ * and what it computes follows the card's kernels in libr4d/r4d_moe_mxfp4.hip and the libref rows.
  *
  * Exactness. The dot product of a 32-block is an exact integer (activation codes in units of 2^-10,
  * weights doubled): the AVX2 level and the scalar level add the same eight integer lane sums and

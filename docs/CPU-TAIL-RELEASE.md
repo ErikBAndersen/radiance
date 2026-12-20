@@ -60,8 +60,10 @@ Models the tail serves in this tree:
 ## Measured
 
 Host (all numbers): one R9700 (gfx1201, 240 W cap), 2x Xeon E5-2698 v4 (Broadwell, AVX2, no AVX-512),
-DDR4-2133 (14 DIMMs), Ubuntu 26.04. The card sits on PCIe Gen3 x16 (root port 8.0 GT/s); a kernel
-reading pinned host memory in place gets about 12.3 GB/s there (measured 2026-12-14 on this host).
+DDR4-2133 (14 DIMMs), Ubuntu 26.04. The card sits on PCIe Gen3 x16 (root port 8.0 GT/s); DMA copies to
+the card run at about 12.5-13 GB/s; a kernel reading host memory in place gets about 12.3 GB/s from
+hipHostMalloc memory but only about 4.5 GB/s from memory pinned the way Radiance's pool is (mmap + THP +
+hipHostRegister, fine-grained) (measured 2026-12-14 on this host).
 `--tp 1`, one sequence, MTP depth 2, greedy, decode speed = (tokens - 1) / (last chunk - first chunk) of a
 streamed reply. "Short" is the median of the short prompts, "16K" is one decode after a prompt of about 16,000
 tokens. n = 1 boot per arm unless stated. Tail workers: 16 on node-0 CPUs 4-19, the pool on the card's node 0
@@ -73,6 +75,8 @@ tokens. n = 1 boot per arm unless stated. Tail workers: 16 on node-0 CPUs 4-19, 
 | NemoChonk-Nano 95B-A7B, MXFP4, 64 GiB pool | 66.9 -> 108.7 tok/s (+63%) | 54.2 -> 104.2 (+92%) | tailB-aa5aeea5 | avx2-xeon/B/q2/SUMMARY.md |
 | Qwen4-35B-A3B Unbound 1.3, int8 (IQ8R), 56 GiB pool | 25.2 -> 106.6 (4.2x; off twice: 25.0, 25.2) | 19.2 -> 85.3 (4.4x) | stage2-1af45c29 (= this tree) | avx2-xeon/S2/SUMMARY.md |
 | QFN, IQR-V4 trellis, 56 GiB pool | 46.6 -> 50.8 and 47.1 -> 52.4 (+9%, +11%; pool on node 1: 46.4 -> 52.6, +13%) | not measured | tailA-ea9b128d | avx2-xeon/A/card2/summary.txt |
+
+The last two columns name the image each row ran on and our run notes for it (the notes are not in this repo; ask in an issue).
 
 Notes on the table:
 
@@ -86,16 +90,17 @@ Notes on the table:
   `--deterministic` alone costs 4x there. The gain is far below the +36% or more that a model of the link
   and the CPU's rate predicted (A/REPORT.md); we have not found why.
 - Only the 8-bit Qwen4 numbers were taken on this exact tree (the image is named for 1af45c29). NemoChonk and
-  QFN ran on earlier builds of the same series. The static-mode arm on 8-bit Qwen4 has not run yet; the static
+  QFN ran on earlier builds of the same series. The static-mode arm on 8-bit Qwen4 failed to start (a configuration error on our side) and is not measured; the static
   QFN pair above is the only static measurement.
 
 Correctness, all with `RADIANCE_CPU_TAIL_CHECK=1` (the card computes the same rows; relative L2 against
 the card's rows):
 
 - NemoChonk (MXFP4): 52,560 rows, rel L2 1.4e-5, max abs 0.125 (B/q2/SUMMARY.md). Against an exact
-  double-precision reference over 29 layers the CPU rows are closer than the card's rows (median rel L2 6.2e-9
-  against 5.4e-8, 8.7x); both round the same last bf16 step at worst (B/q3/SUMMARY.md). The difference to
-  the card is the card's summation order, not the CPU's arithmetic.
+  double-precision reference over 29 layers the CPU rows are closer than the card's rows at the median (rel L2 6.2e-9
+  against 5.4e-8, 8.7x), though the card's rows are closer in 4 of the 29 layers; both have the same worst value,
+  one bf16 step (B/q3/SUMMARY.md). We read the difference to the card as the card's order or accumulation,
+  not the CPU's arithmetic.
 - 8-bit Qwen4 (int8): 199,704 rows, rel L2 2.75e-4 at shutdown (2.6e-4 over the run), max abs 3.9e-2; our own bound
   was 3e-4 (S2c/SUMMARY-run1.md). That is 18x NemoChonk's gap. We read the code and found both sides
   w8a8 with the same activation codes and epilogue, and a host test with synthetic weights that gives 2.7e-5
@@ -103,8 +108,8 @@ the card's rows):
 - Host tests, no card: `scripts/cputail-check.sh` (below).
 
 Greedy output with the tail on is not the same text as with it off. On NemoChonk 9 of 9 runs (3 prompts x 3 repeats, 192 tokens) diverged
-from the off arm (first divergence at token 33 to 180, 5 of 9 at a near tie, top-2 gap < 0.05); two ON boots agreed
-with each other on all 9, though repeats within one boot differ. On 8-bit Qwen4, 9 of 9 diverged
+from the off arm (first divergence at token 33 to 180, 5 of 9 at a near tie, top-2 gap < 0.05).
+On 8-bit Qwen4, 9 of 9 diverged
 (first at token 28 to 45), 5 at a near tie; two off boots were identical. We have not run an accuracy benchmark with the tail on.
 
 ## Caveats
@@ -122,6 +127,8 @@ with each other on all 9, though repeats within one boot differ. On 8-bit Qwen4,
   request, which the stall watchdog can fail. Do not run it on a host with a busy CPU you cannot spare. This
   breaks upstream's "a late CPU never fails a request" rule, which is why this is not a pull request yet.
 - The 8-bit accuracy question above is open.
+- Known bug: `RADIANCE_CPU_TAIL_ISA=scalar` crashes the int8 form, which has no scalar level (`cputail_test`
+  segfaults). Do not set `scalar` with int8 experts; a fix (fall back to the best level and log why) is in progress.
 - Greedy output differs from tail-off output (above), and which experts are host-resident follows the heat
   engine, so it can vary between boots unless `RADIANCE_CPU_TAIL_STATIC=1` with `--deterministic`.
 - The tail needs the pinned pool to be readable by the CPU at its host address, a layer at most 2560 x 512 per
@@ -130,8 +137,8 @@ with each other on all 9, though repeats within one boot differ. On 8-bit Qwen4,
 ## Help wanted
 
 - An on-card fallback for MXFP4 and for trellis rows, so that a late CPU is recomputed on the card, as for
-  int8. This is what upstream needs before it can take either form (`PLAN.md` stage 6 of our notes: a fallback in the
-  merge kernel, or a re-issue). We would like to ask the maintainer which form they would accept.
+  int8. This is what upstream needs before it can take either form (either a fallback in the
+  merge kernel, or a re-issue of the late rows). We would like to ask the maintainer which form they would accept.
 - Numbers from other hosts: Zen 1 to 4 (plain AVX2 level), AVX-512 hosts (`RADIANCE_CPU_TAIL_ISA=avx2-plain`
   forces the plain level there, for a comparison), Gen4 and Gen5 links, DDR5.
 - The 8-bit accuracy gap: a run with a task benchmark, tail off against on.
@@ -144,7 +151,7 @@ with each other on all 9, though repeats within one boot differ. On 8-bit Qwen4,
     scripts/cputail-check.sh            # builds the host backend, runs the CPU-tail tests, prints one line
 
 It needs cmake 3.25+, make or ninja, a C++20 compiler (g++ 14 or 15, or ROCm's clang), python3, about 8 GB of
-disk and 16 GB of RAM; no GPU and no model. On our E5-2698 v4 the build takes 5 to 7 minutes on 20 CPUs (291 s and 398 s in two runs) and the tests 11 s. It checks
+disk and 16 GB of RAM; no GPU and no model. On our E5-2698 v4 the build takes 5 to 7 minutes on 20 CPUs (291 s in a first attempt, 398 s in the recorded run) and the tests 11 s. It checks
 the integer kernels exactly, the trellis kernels at QFN's expert shapes, the MXFP4 kernel against its layout and
 reference, and the worker pool. Paste its last line into an issue; it names your CPU and the level the tail picked.
 

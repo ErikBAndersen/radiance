@@ -1,7 +1,7 @@
 /* cputail_mxfp4_test.cpp -- host tests of the CPU tail's MXFP4 expert kernel (runtime/cputail_mxfp4.h):
  * every e2m1 code, E8M0 exponents at both ends, every E4M3 code, the scalar level against the AVX2
  * level bit for bit, the clamped relu^2 and requantiser against a double-precision evaluation of the
- * card's definition (K8.md), and a whole expert against a double reference. No card, no model. */
+ * card's definition (libr4d/r4d_moe_mxfp4.hip), and a whole expert against a double reference. No card, no model. */
 #include "rad_test.h"
 #include "runtime/cputail_mxfp4.h"
 #include "rad_host_common.h"
@@ -180,7 +180,7 @@ TEST(mxfp4_e8m0_exponents_at_both_ends) {
                 CHECK_EQ((double)got, (double)(float)want);
             }
         }
-    /* Code 0 is 2^-127, a subnormal f32: the card reads it so (K8.md, upstream #1426), as does rad_e8m0_to_f32. */
+    /* Code 0 is 2^-127, a subnormal f32: the card reads it so (upstream #1426), as does rad_e8m0_to_f32. */
     CHECK_EQ(rad_e8m0_to_f32(0), 0x1p-127f);
     /* A NaN exponent poisons only its block's row, even with all-zero activations (0 * NaN). */
     Mat m(2, 64, [](int, int) { return 2; }, [](int n, int b) { return n == 1 && b == 1 ? 255 : 127; });
@@ -245,7 +245,7 @@ TEST(mxfp4_block_sum_exact_at_the_largest_products) {
     }
 }
 
-/* The clamped relu^2 and the E4M3 requantiser against the card's definition (K8.md 3.2, 3.3) in double. */
+/* The clamped relu^2 and the E4M3 requantiser against the card's definition (libr4d/r4d_moe_mxfp4.hip) in double. */
 TEST(mxfp4_relu2_clamp_and_requantise_match_the_definition) {
     const float limit = 16.0f;
     const int cols = 4096;
