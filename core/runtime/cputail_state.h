@@ -17,6 +17,7 @@ namespace rad {
 struct WeightInfo;   /* core/rad_core.h */
 struct CtKernel;
 struct CtFormat;
+struct CtState;
 
 /* What a format's kernels need to know about a layer beyond the job's pointers, read by ct_bind
  * from the weights' stored forms (CtFormat::bind_part) and the same for every expert of the layer. */
@@ -119,6 +120,14 @@ struct CtState {
     int             gu_chunk = 32, dn_chunk = 64;   /* and its items' rows */
     CtFmtParams     fp;                   /* and the layer's format parameters */
     int64_t  wq[2] = { 0, 0 }, wmax = 0;
+    /* The layer's strides, from its format (CtFormat): a row of activation codes, of their scales,
+     * of the second projection's inputs, of the first projection's outputs. The int8 form's are the
+     * kCtMax* widths, as before. */
+    int      gu_mult = 2;                 /* gate_up rows a class column: 2 gated, 1 ungated */
+    int      a_str = kCtMaxEmbd, a_sc_str = kCtMaxEmbd / 128;
+    int      q_str = kCtMaxFf, q_bias_str = kCtMaxFf / 8, q_sc_str = kCtMaxFf / 128;
+    int      g_str = 2 * kCtMaxFf;
+    void   (*epi)(CtState& x, int64_t ti, int64_t fc) = nullptr;
     CtJob    jobs[kCtMaxJobs];
     int32_t  job_ti[kCtMaxJobs + 1];      /* first tail index of each job */
     int32_t  item0[3][kCtMaxJobs + 1];    /* first item of each job, per phase */
@@ -196,6 +205,19 @@ struct CtFormat {
      * kernels need from this weight (a part that has none leaves its fields alone). */
     int       (*bind_part)(const WeightInfo& wi, int part, int64_t fc, int64_t embd, CtFmtParams* fp,
                            std::string* why);
+    /* What differs between forms beyond the kernels. Every field 0 / null is the int8 rotated, gated
+     * silu form, so a format that leaves them out is unchanged. */
+    int         a_group;         /* the first projection's activation scale group, the only one the
+                                    format reads (0: the post's, 128 or 256) */
+    int         q_group;         /* the second projection's (0: 128) */
+    int         gu_mult;         /* gate_up rows a class column: 1 ungated (0: 2, gate and up) */
+    int         act_mul;         /* bytes an element of a prepared activation row (0: 1) */
+    /* Between the projections, for tail row `ti` with class width `fc`: reads x.gbuf's row (f32 from
+     * the first projection, rounded as the card stores it) and leaves the second projection's input
+     * in x.q_q / x.q_bias / x.q_sc (null: silu(gate) * up, the rotation and the int8 quantiser). */
+    void      (*epi)(CtState& x, int64_t ti, int64_t fc);
+    /* Bytes of weights one expert of class width `fc` reads (null: the int8 form's), for the log. */
+    int64_t   (*expert_bytes)(int64_t fc, int64_t embd);
 };
 const CtFormat* ct_find_format(int format);
 /* The kernel for `format` at the host's level `isa` (ct_isa()): the exact level when the format has

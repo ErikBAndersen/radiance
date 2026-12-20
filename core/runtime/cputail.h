@@ -53,7 +53,9 @@ constexpr int kCtMaxSlots = 256;     /* rows * top_k */
 constexpr int kCtMaxNe    = 512;     /* experts a rank's layer */
 constexpr int kCtMaxJobs  = 128;
 constexpr int kCtMaxEmbd  = 4096;
-constexpr int kCtMaxFf    = 1024;    /* widest class slice of an expert on a rank */
+constexpr int kCtMaxFf    = 1024;    /* widest class slice of an expert on a rank, for a format that sets no max_ff */
+constexpr int kCtWideFf   = 4096;    /* widest first-projection output a row any format asks for (buffers) */
+constexpr int kCtActMulMax = 4;      /* most bytes an element of a prepared activation row (CtFormat::act_mul) */
 constexpr int kCtMaxPools = 4;
 constexpr int kCtMaxLayers = 128;
 /* The largest layer the merge's on-card fallback serves (its LDS tile, sized in cputail.hip from
@@ -75,7 +77,7 @@ struct CtBox {
     int32_t  n_embd, a_group, check, pad;
     int32_t  wq0, wq1, wmax, pad3;
     alignas(64) int8_t aq[kCtMaxRows * kCtMaxEmbd];
-    alignas(64) float  as[kCtMaxRows * kCtMaxEmbd / 128];
+    alignas(64) float  as[kCtMaxRows * kCtMaxEmbd / 32];   /* a 128 or 256 of K, or a 32 (MXFP4) */
     alignas(64) uint32_t seq;
     uint32_t pad2[15];
 };
