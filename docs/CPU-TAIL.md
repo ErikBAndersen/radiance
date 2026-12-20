@@ -65,6 +65,7 @@ from its recording") and stops the engine.
 | `RADIANCE_CPU_TAIL_IDLE_MS` | 50 | idle time before the workers sleep |
 | `RADIANCE_CPU_TAIL_RESCUE` | off | serve forms that have no card recompute (trellis); a late merge waits for the CPU |
 | `RADIANCE_CPU_TAIL_RESCUE_MS` | 5000 | longest that wait (clamped to 5000) |
+| `RADIANCE_CPU_TAIL_STATIC` | off | keep the tail under `--deterministic` (fork only): the plan is static, so the experts the CPU takes are the same every run |
 | `RADIANCE_CPU_TAIL_TEST_STALL` / `_AFTER` | off | stalls rank 0's workers 2.5 s once at that layer, to prove the watchdog path |
 
 Requirements: an x86 host with AVX-512 F, BW and VNNI, or else AVX2, FMA and AVX-VNNI (the
