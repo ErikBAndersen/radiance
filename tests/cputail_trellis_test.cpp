@@ -287,6 +287,16 @@ TEST(the_w4nl64_down_kernels_match_the_codebook_and_every_scale_a_64) {
                 check_dn(level, 128, 640, nr, mode, 0, 64);
 }
 
+TEST(qfn_expert_shapes_gate_up_1280_by_2560_whole_and_down_2560_by_640) {
+    if (!have_avx2()) SKIP("the host has no AVX2 + FMA");
+    for (int level : { 3, (int)kCtLvScalar })
+        for (int64_t n0 = 0; n0 < 1280; n0 += 128)       /* ten runs of 128, each its own chunk */
+            check_gu(level, 4, 16, 7, 1280, 2560, 3, 1, 0, n0, n0 + 128, false);
+    for (int level : { 3, (int)kCtLvScalar })
+        for (int64_t n0 = 0; n0 < 2560; n0 += 64)
+            check_dn(level, 2560, 640, 3, 0, n0, n0 + 64);
+}
+
 TEST(the_trellis_format_is_found_at_each_level_and_the_int8_format_has_no_scalar_one) {
     CHECK(ct_find_kernel(RAD_CPU_TAIL_FMT_TRELLIS_GATED, 3) != nullptr);
     CHECK(ct_find_kernel(RAD_CPU_TAIL_FMT_TRELLIS_GATED, 1) == ct_find_kernel(RAD_CPU_TAIL_FMT_TRELLIS_GATED, 3));
