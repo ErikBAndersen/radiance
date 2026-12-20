@@ -181,6 +181,11 @@ struct Logical {
     double  err = -1, err_imp = -1;
 };
 
+/* The `cast` quantiser: it changes a weight's dtype and none of its values. */
+bool is_cast_rule(const CompiledRule* r) {
+    return r && r->q && std::strcmp(r->q->name, "cast") == 0;
+}
+
 RadQuantWeight quant_weight(const Logical& L, const float* importance) {
     RadQuantWeight qw{};
     qw.name = L.src.name.c_str();
@@ -1220,10 +1225,24 @@ int main(int argc, char** argv) {
     }
 
     {
-        int64_t n_q = 0, n_kept = 0, n_imp = 0;
-        for (const Logical* L : plan) (L->rule ? n_q : L->src.imported ? n_imp : n_kept)++;
-        RAD_INFO("plan     %zu weight(s): %lld quantised by the recipe, %lld kept as the "
-                 "checkpoint holds them%s", plan.size(), (long long)n_q, (long long)n_kept,
+        /* A `cast` rule re-types a weight and changes none of its values; counting it with the
+         * quantisers' made every recipe that casts a router or a bias report it as quantised. */
+        int64_t n_q = 0, n_cast = 0, n_kept = 0, n_imp = 0;
+        std::set<std::string> cast_to;
+        for (const Logical* L : plan) {
+            if (!L->rule) { (L->src.imported ? n_imp : n_kept)++; continue; }
+            if (!is_cast_rule(L->rule)) { ++n_q; continue; }
+            ++n_cast;
+            for (size_t i = 0; i < L->rule->keys.size() && i < L->rule->vals.size(); ++i)
+                if (L->rule->keys[i] == "dtype") cast_to.insert(L->rule->vals[i]);
+        }
+        std::string casts;
+        for (const std::string& d : cast_to) casts += (casts.empty() ? "" : ", ") + d;
+        RAD_INFO("plan     %zu weight(s): %lld quantised by the recipe, %s%lld kept as the "
+                 "checkpoint holds them%s", plan.size(), (long long)n_q,
+                 n_cast ? fmt("%lld cast by the recipe (to %s), ", (long long)n_cast,
+                              casts.c_str()).c_str() : "",
+                 (long long)n_kept,
                  n_imp ? fmt(", %lld imported from its packed codes", (long long)n_imp).c_str()
                        : "");
         for (const auto& c : compiled) {
@@ -1600,9 +1619,7 @@ int main(int argc, char** argv) {
     auto same_bytes = [](const Logical& a, const Logical& b) {
         const CkptWeight &x = a.src, &y = b.src;
         if (a.expert >= 0 || b.expert >= 0 || x.pieces.empty()) return false;
-        const auto cast = [](const CompiledRule* r) {
-            return r && r->q && std::strcmp(r->q->name, "cast") == 0;
-        };
+        const auto cast = [](const CompiledRule* r) { return is_cast_rule(r); };
         const bool kept = !a.rule && !b.rule;
         const bool cast_alike = cast(a.rule) && cast(b.rule) && a.rule->keys == b.rule->keys &&
                                 a.rule->vals == b.rule->vals;
