@@ -660,6 +660,54 @@ void ct_stop_workers(CtState& x) {
     x.thr.clear();
 }
 
+/* The int8 and trellis forms' epilogue: silu(gate) * up, rounded as the card stores it, the 128
+ * rotation, and one int8 quantiser a 128 (what the card's own rotated quantiser makes). */
+static void ct_epi_silu_i8(CtState& x, int64_t ti, int64_t fc) {
+    const int64_t wmax = x.wmax;
+    const float* g = x.gbuf.data() + (size_t)ti * x.g_str;
+    float v[kCtMaxFf];
+    for (int64_t i = 0; i < fc; ++i) {
+        const float gt = g[i], up = g[wmax + i];
+        v[i] = bfr(gt / (1.0f + std::exp(-gt)) * up);
+    }
+    int8_t q[kCtMaxFf];
+    for (int64_t b0 = 0; b0 < fc; b0 += 128) {
+        fwht128(v + b0);
+        float amax = 0.f;
+        for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(v[b0 + i]));
+        const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f;
+        const float inv = 1.0f / sc;
+        for (int i = 0; i < 128; ++i) {
+            float c = v[b0 + i] * inv;
+            c = c > 127.f ? 127.f : (c < -127.f ? -127.f : c);
+            q[b0 + i] = (int8_t)std::nearbyint(c);
+        }
+        x.q_sc[(size_t)ti * x.q_sc_str + b0 / 128] = sc;
+    }
+    x.kern->prep(q, (int)fc, x.q_q.data() + (size_t)ti * x.q_str,
+                 x.q_bias.data() + (size_t)ti * x.q_bias_str);
+}
+
+/* Sets the layer's strides and epilogue from its format (thread 0, before `go`). A format that leaves
+ * the descriptor's fields zero gets the int8 form's, which are the kCtMax* widths. */
+static void ct_layer_strides(CtState& x, const CtFormat* cf, int box_group) {
+    const int64_t ffw = cf && cf->max_ff > 0 ? std::min<int64_t>(cf->max_ff, kCtWideFf) : kCtMaxFf;
+    const int am = cf && cf->act_mul > 0 ? std::min(cf->act_mul, kCtActMulMax) : 1;
+    const int qg = cf && cf->q_group > 0 ? cf->q_group : 128;
+    const int ag = cf && cf->a_group > 0 ? cf->a_group : (box_group == 256 ? 256 : 128);
+    x.gu_chunk = cf ? cf->gu_chunk : x.gu_chunk;
+    x.dn_chunk = cf ? cf->dn_chunk : x.dn_chunk;
+    x.a_group = ag;
+    x.gu_mult = cf && cf->gu_mult > 0 ? cf->gu_mult : 2;
+    x.a_str = kCtMaxEmbd * am;
+    x.a_sc_str = kCtMaxEmbd / (ag == 32 ? 32 : 128);
+    x.q_str = (int)ffw * am;
+    x.q_bias_str = (int)ffw / 8;
+    x.q_sc_str = (int)ffw / qg;
+    x.g_str = (int)ffw * x.gu_mult;
+    x.epi = cf && cf->epi ? cf->epi : ct_epi_silu_i8;
+}
+
 /* The pool's main loop; `id` 0 waits for the mailbox. */
 void ct_worker(CtState& x, int id) {
     char nm[16];
@@ -746,10 +794,7 @@ void ct_worker(CtState& x, int id) {
             x.wq[0] = L.wq[0]; x.wq[1] = L.wq[1]; x.wmax = L.wmax;
             x.kern = ct_find_kernel(L.format, isa);
             x.fp = L.fp;
-            if (const CtFormat* cf = ct_find_format(L.format)) {
-                x.gu_chunk = cf->gu_chunk;
-                x.dn_chunk = cf->dn_chunk;
-            }
+            ct_layer_strides(x, ct_find_format(L.format), b->a_group);
             int ti = 0, ia = 0, ic = 0;
             for (int j = 0; j < x.n_jobs; ++j) {
                 x.jobs[j] = b->jobs[j];
@@ -757,7 +802,7 @@ void ct_worker(CtState& x, int id) {
                 x.job_ti[j] = ti;
                 x.item0[0][j] = ia;
                 x.item0[2][j] = ic;
-                ia += (int)((2 * x.wq[jb.cls & 1] + x.gu_chunk - 1) / x.gu_chunk);
+                ia += (int)((x.gu_mult * x.wq[jb.cls & 1] + x.gu_chunk - 1) / x.gu_chunk);
                 ic += (x.n_embd + x.dn_chunk - 1) / x.dn_chunk;
                 for (int i = 0; i < jb.n && ti < kCtMaxSlots; ++i) {
                     const int row = jb.row0 + i;
@@ -777,10 +822,10 @@ void ct_worker(CtState& x, int id) {
             const int nas = x.n_embd / x.a_group;
             for (int r = 0; r < x.rows; ++r) {
                 x.kern->prep(b->aq + (size_t)r * x.n_embd, x.n_embd,
-                             x.a_q.data() + (size_t)r * kCtMaxEmbd,
+                             x.a_q.data() + (size_t)r * x.a_str,
                              x.a_bias.data() + (size_t)r * (kCtMaxEmbd / 8));
                 for (int s = 0; s < nas; ++s)
-                    x.a_sc[(size_t)r * (kCtMaxEmbd / 128) + s] = b->as[(size_t)r * nas + s];
+                    x.a_sc[(size_t)r * x.a_sc_str + s] = b->as[(size_t)r * nas + s];
             }
             x.n_items[0] = ia; x.n_items[1] = ti; x.n_items[2] = ic;
             for (int p = 0; p < 3; ++p) x.base[p] = x.items[p].load(std::memory_order_relaxed);
@@ -825,56 +870,35 @@ void ct_worker(CtState& x, int id) {
             const CtJob& jb = x.jobs[j];
             const int64_t fc = x.wq[jb.cls & 1];
             const int64_t n0 = (k - x.item0[0][j]) * x.gu_chunk;
-            const int64_t n1 = std::min<int64_t>(n0 + x.gu_chunk, 2 * fc);
+            const int64_t n1 = std::min<int64_t>(n0 + x.gu_chunk, x.gu_mult * fc);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
             const int8_t* aq[kCtMaxSlots];
             const int32_t* abias[kCtMaxSlots];
             const float* asc[kCtMaxSlots];
             for (int r = 0; r < nr; ++r) {
                 const int t = x.ti_tok[x.job_ti[j] + r];
-                aq[r] = x.a_q.data() + (size_t)t * kCtMaxEmbd;
+                aq[r] = x.a_q.data() + (size_t)t * x.a_str;
                 abias[r] = x.a_bias.data() + (size_t)t * (kCtMaxEmbd / 8);
-                asc[r] = x.a_sc.data() + (size_t)t * (kCtMaxEmbd / 128);
+                asc[r] = x.a_sc.data() + (size_t)t * x.a_sc_str;
             }
             float out[(size_t)kCtMaxSlots * kCtChunkMax];
             const CtRows ar{ aq, abias, asc, nr, ash };
-            x.kern->gu(jb, n0, n1, 2 * fc, n_embd, ar, x.fp, out);
+            x.kern->gu(jb, n0, n1, x.gu_mult * fc, n_embd, ar, x.fp, out);
             for (int64_t n = n0; n < n1; ++n) {
                 const int64_t col = (n / fc) * wmax + (n % fc);
                 for (int r = 0; r < nr; ++r)
-                    x.gbuf[(size_t)(x.job_ti[j] + r) * (2 * kCtMaxFf) + col] =
+                    x.gbuf[(size_t)(x.job_ti[j] + r) * x.g_str + col] =
                         bfr(out[(size_t)r * kCtChunkMax + (size_t)(n - n0)]);
             }
         }
         barrier();
 
-        /* Phase B: per tail row, silu(gate) * up, the rotation and the int8 quantiser. */
+        /* Phase B: per tail row, the format's epilogue between the projections (silu(gate) * up, the
+         * rotation and the int8 quantiser for the int8 and trellis forms). */
         for (;;) {
             const int64_t ti = (int64_t)(x.items[1].fetch_add(1, std::memory_order_relaxed) - x.base[1]);
             if (ti >= x.n_items[1]) break;
-            const int64_t fc = x.wq[x.jobs[x.ti_job[ti]].cls & 1];
-            const float* g = x.gbuf.data() + (size_t)ti * (2 * kCtMaxFf);
-            float v[kCtMaxFf];
-            for (int64_t i = 0; i < fc; ++i) {
-                const float gt = g[i], up = g[wmax + i];
-                v[i] = bfr(gt / (1.0f + std::exp(-gt)) * up);
-            }
-            int8_t q[kCtMaxFf];
-            for (int64_t b0 = 0; b0 < fc; b0 += 128) {
-                fwht128(v + b0);
-                float amax = 0.f;
-                for (int i = 0; i < 128; ++i) amax = std::max(amax, std::fabs(v[b0 + i]));
-                const float sc = amax > 0.f ? amax * (1.0f / 127.0f) : 1.0f;
-                const float inv = 1.0f / sc;
-                for (int i = 0; i < 128; ++i) {
-                    float c = v[b0 + i] * inv;
-                    c = c > 127.f ? 127.f : (c < -127.f ? -127.f : c);
-                    q[b0 + i] = (int8_t)std::nearbyint(c);
-                }
-                x.q_sc[(size_t)ti * (kCtMaxFf / 128) + b0 / 128] = sc;
-            }
-            x.kern->prep(q, (int)fc, x.q_q.data() + (size_t)ti * kCtMaxFf,
-                         x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8));
+            x.epi(x, ti, x.wq[x.jobs[x.ti_job[ti]].cls & 1]);
         }
         barrier();
 
@@ -894,9 +918,9 @@ void ct_worker(CtState& x, int id) {
             const float* asc[kCtMaxSlots];
             for (int r = 0; r < nr; ++r) {
                 const int ti = x.job_ti[j] + r;
-                aq[r] = x.q_q.data() + (size_t)ti * kCtMaxFf;
-                abias[r] = x.q_bias.data() + (size_t)ti * (kCtMaxFf / 8);
-                asc[r] = x.q_sc.data() + (size_t)ti * (kCtMaxFf / 128);
+                aq[r] = x.q_q.data() + (size_t)ti * x.q_str;
+                abias[r] = x.q_bias.data() + (size_t)ti * x.q_bias_str;
+                asc[r] = x.q_sc.data() + (size_t)ti * x.q_sc_str;
             }
             float out[(size_t)kCtMaxSlots * kCtChunkMax];
             const CtRows ar{ aq, abias, asc, nr, 0 };
@@ -917,7 +941,9 @@ void ct_worker(CtState& x, int id) {
             x.n_rows_tot += (uint64_t)x.n_tail;
             for (int j = 0; j < x.n_jobs; ++j) {
                 const int64_t fc = x.wq[x.jobs[j].cls & 1];
-                x.bytes_tot += (uint64_t)(2 * fc * n_embd + (int64_t)n_embd * fc) * 33 / 32;
+                const CtFormat* lf = ct_find_format(x.layers[(size_t)std::clamp(x.layer, 0, kCtMaxLayers - 1)].format);
+                x.bytes_tot += (uint64_t)(lf && lf->expert_bytes ? lf->expert_bytes(fc, n_embd)
+                                          : (2 * fc * n_embd + (int64_t)n_embd * fc) * 33 / 32);
             }
             x.busy_us += (double)(t1 - t0) * 1e-3;
             if (t1 - x.last_log_ns > 20000000000ull) {
@@ -1061,13 +1087,14 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     std::memset((void*)x->maps, 0, (size_t)kCtMaxLayers * kCtMaxNe * 4 * 8);
     std::memset((void*)x->hst, 0, sizeof(CtStats));
     x->layers.resize(kCtMaxLayers);
-    x->a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd, 0);
+    /* Sized for the widest form any format asks for (CtFormat: act_mul, max_ff, a_group, q_group). */
+    x->a_q.assign((size_t)kCtMaxRows * kCtMaxEmbd * kCtActMulMax, 0);
     x->a_bias.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 8), 0);
-    x->a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 128), 0.f);
-    x->gbuf.assign((size_t)kCtMaxSlots * 2 * kCtMaxFf, 0.f);
-    x->q_q.assign((size_t)kCtMaxSlots * kCtMaxFf, 0);
-    x->q_bias.assign((size_t)kCtMaxSlots * (kCtMaxFf / 8), 0);
-    x->q_sc.assign((size_t)kCtMaxSlots * (kCtMaxFf / 128), 0.f);
+    x->a_sc.assign((size_t)kCtMaxRows * (kCtMaxEmbd / 32), 0.f);
+    x->gbuf.assign((size_t)kCtMaxSlots * kCtWideFf, 0.f);
+    x->q_q.assign((size_t)kCtMaxSlots * kCtWideFf * kCtActMulMax, 0);
+    x->q_bias.assign((size_t)kCtMaxSlots * (kCtWideFf / 8), 0);
+    x->q_sc.assign((size_t)kCtMaxSlots * (kCtWideFf / 32), 0.f);
     x->last_log_ns = rad_mono_ns();
     x->group_key = registry_;
     x->group_dead = ct_group_dead_acquire(x->group_key);
@@ -1164,8 +1191,11 @@ int ct_post_refusal(const RadCpuTail& d, std::string* why) {
                                           cf->max_embd > 0 ? "the format's widest" : "kCtMaxEmbd", max_embd); });
     if (e % 128)
         return no(6, [&] { return fmt("n_embd %lld is not a multiple of 128", e); });
-    if (ag != 128 && ag != 256)
-        return no(7, [&] { return fmt("a_group %lld is neither 128 nor 256", ag); });
+    if (cf->a_group > 0 ? ag != cf->a_group : (ag != 128 && ag != 256))
+        return no(7, [&] {
+            return cf->a_group > 0 ? fmt("a_group %lld is not the %d the format reads", ag, cf->a_group)
+                                   : fmt("a_group %lld is neither 128 nor 256", ag);
+        });
     if (e % ag)
         return no(8, [&] { return fmt("n_embd %lld is not a multiple of a_group %lld", e, ag); });
     if (w > max_ff)
