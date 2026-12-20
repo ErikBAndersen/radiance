@@ -1732,10 +1732,13 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     ct_fmt = -1;
     for (const Cohort& co : cohorts) {
         const int f = (co.s[0].f == 10 && co.s[1].f == 10) ? RAD_CPU_TAIL_FMT_INT8_GATED
-                    : (co.s[0].f == 11 && co.s[1].f == 5)  ? RAD_CPU_TAIL_FMT_TRELLIS_GATED : -2;
+                    : (co.s[0].f == 11 && co.s[1].f == 5)  ? RAD_CPU_TAIL_FMT_TRELLIS_GATED
+                    : (co.s[0].f == 8 && co.s[1].f == 8)   ? RAD_CPU_TAIL_FMT_MXFP4_RELU2 : -2;
         ct_fmt = ct_fmt == -1 ? f : ct_fmt == f ? f : -2;
     }
-    ct_ok = a8 && ct_fmt >= 0;
+    /* The MXFP4 form (NemoChonk's routed experts) takes the card's own E4M3 / E8M0 activation, not an
+     * int8 one; its remaining conditions are with the others below, where the activation is known. */
+    ct_ok = (a8 || ct_fmt == RAD_CPU_TAIL_FMT_MXFP4_RELU2) && ct_fmt >= 0;
     /* This class's slice of each expert: gate and up rows [lo, hi), down columns [lo, hi), scale
      * planes the same in their own units. */
     auto span = [&](rad_weight h, int q, int64_t unit, int64_t s) -> int {
@@ -2656,6 +2659,14 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
             (!gu_trellis || ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED) && n_reg > 0 &&
             !gather_inv && !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
             ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
+    /* What the CPU's MXFP4 chain assumes of the layer (cputail_mxfp4.h): one cohort, ungated relu^2
+     * with limit 16 and the bf16-rounded clamp, no rotation, a per-32 E4M3 activation under E8M0
+     * scales. A layer that differs stays on the card. */
+    if (ct_ok && ct_fmt == RAD_CPU_TAIL_FMT_MXFP4_RELU2)
+        ct_ok = cohorts.size() == 1 && gu == 1 && c.ungated && !a8 && !rot && !w.eff.q8_fed &&
+                w.eff.ue8m0 && gin_g == 32 && act_limit == 16.0 && c.relu2_round &&
+                !std::strcmp(gact, "relu2") && c.swiglu_limit == 0.0 && c.swiglu_step == 0 &&
+                c.situ_gate_cap == 0.0 && c.situ_up_cap == 0.0 && g.n_embd % 32 == 0;
     if (ct_ok) {
         ct_parts.assign((size_t)(n_reg * 4), 0);
         for (int64_t s = 0; s < n_reg; ++s) {
