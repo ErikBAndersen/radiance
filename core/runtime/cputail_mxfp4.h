@@ -72,6 +72,10 @@ int prep_planes(const uint8_t* q, int K, int16_t* lo, int16_t* hi);
  * out[r * ld + (n - n0)] f32. Rows of `w` are independent, so any split gives the same bits. */
 void dot_rows(int lvl, const Wt& w, int n0, int n1, int nr, const Planes* a, float* out, int ld);
 
+/* v[0..cols) (cols a multiple of 32) to the card's activation quantiser (quant_act_fp8 32/ue8m0): codes to
+ * q[0..cols), power-of-two scales to s[0..cols/32). */
+void quant_row(const float* v, int cols, uint8_t* q, float* s);
+
 /* h[0..cols) (cols a multiple of 32) through relu2_clamped and the per-32 E4M3 quantiser: codes to
  * q[0..cols), scales to s[0..cols/32). One token row. */
 void relu2_quant_row(const float* h, int cols, const Relu2& p, uint8_t* q, float* s);
@@ -86,6 +90,43 @@ void to_bf16(const float* x, int n, uint16_t* out);
 void expert_row(int lvl, const Wt& w1, const Wt& w2, const Planes& a, const Relu2& p, float* scratch_h,
                 uint8_t* scratch_q, float* scratch_s, int16_t* scratch_lo, int16_t* scratch_hi,
                 uint16_t* out);
+
+/* ---- one pass (the tail's unit of work) ---------------------------------------------------------
+ * A pass is the jobs of one layer: each job is one routed expert and the `n` rows of the pass's edn
+ * plane that are routed to it ([row0, row0 + n)); `tok[row]` names the token row of the first
+ * projection's activation that edn row reads. The caller owns every buffer (scratch is indexed by
+ * edn row), runs prepare_pass once, then every worker t of T calls pass_stage1, all of them meet at a
+ * barrier, then every worker calls pass_stage2, and the plane `out` holds the rows. Workers split
+ * each job by output rows, so any T gives the same bits. */
+struct PassJob {
+    Wt  w1, w2;
+    int row0 = 0, n = 0;
+};
+struct Pass {
+    int             n_jobs = 0;
+    const PassJob*  jobs = nullptr;
+    const int32_t*  tok = nullptr;      /* by edn row: the token row it reads */
+    const Planes*   act = nullptr;      /* by token row: prepared first-projection activation */
+    Relu2           relu2;
+    int             lvl = 0;
+    /* scratch, one stripe a row of the plane: ld1 >= every job's w1.N */
+    int64_t         ld1 = 0;
+    float*          h = nullptr;        /* [row][ld1] */
+    uint8_t*        q = nullptr;        /* [row][ld1] */
+    float*          s = nullptr;        /* [row][ld1 / 32] */
+    int16_t*        lo = nullptr;       /* [row][ld1] */
+    int16_t*        hi = nullptr;       /* [row][ld1] */
+    float*          o = nullptr;        /* [row][ld2] */
+    int64_t         ld2 = 0;            /* >= every job's w2.N */
+    uint16_t*       out = nullptr;      /* the plane: [row][out_ld] bf16 */
+    int64_t         out_ld = 0;
+};
+/* The first projection of worker t of T: rows [t, t+1) / T of every job's w1, then relu^2 and the
+ * quantiser on the same 32-column groups, then the second projection's activation planes. */
+void pass_stage1(const Pass& p, int t, int T);
+/* The second projection of worker t of T (after a barrier over stage 1): rows of every job's w2 to
+ * bf16 in the plane. */
+void pass_stage2(const Pass& p, int t, int T);
 
 }  // namespace ctmx
 }  // namespace rad

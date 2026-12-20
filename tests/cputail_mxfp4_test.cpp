@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <thread>
 #include <vector>
 
 using namespace rad::ctmx;
@@ -325,6 +326,55 @@ TEST(mxfp4_whole_expert_row_matches_the_double_reference) {
             const double want = ref_dot(w2, n, a2);
             const double got = (double)rad_bf16_to_f32(out[(size_t)n]);
             CHECK(std::fabs(got - want) <= 0.02 * std::fabs(want) + 1e-3);   /* a few bf16 ulps incl. a flipped code */
+        }
+    }
+}
+
+/* A pass of several jobs split over T workers gives the bits of expert_row per row, for any T. */
+TEST(mxfp4_pass_over_workers_equals_expert_row_for_any_team_size) {
+    const int N1 = 256, K1 = 96, N2 = 64;
+    Mat wa(N1, K1, [](int, int) { return (int)(rnd() & 15); }, [](int, int) { return 120 + (int)(rnd() % 8); });
+    Mat wb(N2, N1, [](int, int) { return (int)(rnd() & 15); }, [](int, int) { return 120 + (int)(rnd() % 8); });
+    Mat wc(N1, K1, [](int, int) { return (int)(rnd() & 15); }, [](int, int) { return 120 + (int)(rnd() % 8); });
+    Mat wd(N2, N1, [](int, int) { return (int)(rnd() & 15); }, [](int, int) { return 120 + (int)(rnd() % 8); });
+    const int ntok = 4;
+    std::vector<Act> toks;
+    for (int i = 0; i < ntok; ++i) {
+        std::vector<uint8_t> q((size_t)K1);
+        for (auto& c : q) c = (uint8_t)rad_f32_to_fp8e4m3((float)((int)(rnd() % 2001) - 1000) / 300.0f);
+        std::vector<float> sa((size_t)(K1 / 32));
+        for (auto& v : sa) v = std::ldexp(1.0f, -3 + (int)(rnd() % 3));
+        toks.emplace_back(K1, q, sa);
+    }
+    std::vector<Planes> act;
+    for (const Act& a : toks) act.push_back(a.planes());
+    /* jobs: (a, b) on rows 0..0, (c, d) on rows 1..3, (a, b) on rows 4..5 */
+    const PassJob jobs[3] = { { wa.wt, wb.wt, 0, 1 }, { wc.wt, wd.wt, 1, 3 }, { wa.wt, wb.wt, 4, 2 } };
+    const int32_t tok[6] = { 2, 0, 1, 3, 3, 0 };
+    const int rows = 6;
+    std::vector<uint16_t> want((size_t)rows * N2);
+    for (int lvl = 0; lvl <= top(); ++lvl) {
+        for (int j = 0; j < 3; ++j)
+            for (int i = 0; i < jobs[j].n; ++i) {
+                const int row = jobs[j].row0 + i;
+                std::vector<float> h((size_t)N1), sc((size_t)(N1 / 32));
+                std::vector<uint8_t> qq((size_t)N1);
+                std::vector<int16_t> lo((size_t)N1), hi((size_t)N1);
+                expert_row(lvl, jobs[j].w1, jobs[j].w2, act[(size_t)tok[row]], Relu2{}, h.data(), qq.data(), sc.data(),
+                           lo.data(), hi.data(), &want[(size_t)row * N2]);
+            }
+        for (int T : { 1, 3, 7, 16 }) {
+            Pass p;
+            p.n_jobs = 3; p.jobs = jobs; p.tok = tok; p.act = act.data(); p.lvl = lvl; p.ld1 = N1; p.ld2 = N2;
+            std::vector<float> h((size_t)rows * N1), s((size_t)rows * (N1 / 32)), o((size_t)rows * N2);
+            std::vector<uint8_t> q((size_t)rows * N1);
+            std::vector<int16_t> lo((size_t)rows * N1), hi((size_t)rows * N1);
+            std::vector<uint16_t> out((size_t)rows * N2, 0xdead);
+            p.h = h.data(); p.q = q.data(); p.s = s.data(); p.lo = lo.data(); p.hi = hi.data(); p.o = o.data();
+            p.out = out.data(); p.out_ld = N2;
+            { std::vector<std::thread> th; for (int t = 0; t < T; ++t) th.emplace_back([&p, t, T] { pass_stage1(p, t, T); }); for (auto& x : th) x.join(); }
+            { std::vector<std::thread> th; for (int t = 0; t < T; ++t) th.emplace_back([&p, t, T] { pass_stage2(p, t, T); }); for (auto& x : th) x.join(); }
+            CHECK(out == want);
         }
     }
 }

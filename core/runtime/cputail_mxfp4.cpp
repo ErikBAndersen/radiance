@@ -233,41 +233,55 @@ inline float relu2c(float y, float limit, float neg_k, float small_thr, int roun
 
 }  // namespace
 
+namespace {
+
+/* One group of 32 values to a power-of-two scale and E4M3 codes (libr4d/r4d_moe_mxfp4.hip
+ * mx_quant32_from_lds): scale = the power of two at or above amax / 448 (1 for an all-zero group),
+ * codes = e4m3(v / scale) clamped at 448; the reciprocal of a power of two is exact. */
+inline void quant_group(const float* v, uint8_t* q, float* s) {
+    float am = 0.0f;
+    for (int i = 0; i < kGroup; ++i) {
+        const float m = std::fabs(v[i]);
+        if (m > am) am = m;                          /* NaN never wins, as fmaxf */
+    }
+    float sc = 1.0f;
+    if (am > 0.0f) {
+        float raw = am * (1.0f / 448.0f);
+        if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
+        uint32_t bits;
+        std::memcpy(&bits, &raw, 4);
+        if (bits > 0x7f000000u) bits = 0x7f000000u;
+        bits = (bits + 0x7fffffu) & 0x7f800000u;
+        std::memcpy(&sc, &bits, 4);
+    }
+    *s = sc;
+    uint32_t sb;
+    std::memcpy(&sb, &sc, 4);
+    const uint32_t ib = sb == 0x7f000000u ? 0x00400000u : (0x7f000000u - sb);
+    float isc;
+    std::memcpy(&isc, &ib, 4);
+    for (int i = 0; i < kGroup; ++i) {
+        float c = v[i] * isc;
+        c = c > 448.0f ? 448.0f : (c < -448.0f ? -448.0f : c);
+        q[i] = rad_f32_to_fp8e4m3(c);
+    }
+}
+
+}  // namespace
+
+void quant_row(const float* v, int cols, uint8_t* q, float* s) {
+    for (int g = 0; g < cols / kGroup; ++g) quant_group(v + g * kGroup, q + g * kGroup, s + g);
+}
+
 void relu2_quant_row(const float* h, int cols, const Relu2& p, uint8_t* q, float* s) {
     const float limit = p.limit;
     const float neg_k = -2.8853900817779268147f / limit;   /* -2 log2(e) / limit */
     const float small_thr = 0.004f * limit;
     for (int g = 0; g < cols / kGroup; ++g) {
         float v[kGroup];
-        float am = 0.0f;
-        for (int i = 0; i < kGroup; ++i) {
+        for (int i = 0; i < kGroup; ++i)
             v[i] = relu2c(h[g * kGroup + i], limit, neg_k, small_thr, p.round);
-            const float m = std::fabs(v[i]);
-            if (m > am) am = m;                          /* NaN never wins, as fmaxf */
-        }
-        /* quant_act_fp8 32/ue8m0: scale = the power of two at or above amax / 448 (1 for an
-         * all-zero group), codes = e4m3(v / scale) clamped at 448. */
-        float sc = 1.0f;
-        if (am > 0.0f) {
-            float raw = am * (1.0f / 448.0f);
-            if (raw < 1.17549435e-38f) raw = 1.17549435e-38f;
-            uint32_t bits;
-            std::memcpy(&bits, &raw, 4);
-            if (bits > 0x7f000000u) bits = 0x7f000000u;
-            bits = (bits + 0x7fffffu) & 0x7f800000u;
-            std::memcpy(&sc, &bits, 4);
-        }
-        s[g] = sc;
-        uint32_t sb;
-        std::memcpy(&sb, &sc, 4);
-        uint32_t ib = sb == 0x7f000000u ? 0x00400000u : (0x7f000000u - sb);
-        float isc;
-        std::memcpy(&isc, &ib, 4);
-        for (int i = 0; i < kGroup; ++i) {
-            float c = v[i] * isc;
-            c = c > 448.0f ? 448.0f : (c < -448.0f ? -448.0f : c);
-            q[g * kGroup + i] = rad_f32_to_fp8e4m3(c);
-        }
+        quant_group(v, q + g * kGroup, s + g);
     }
 }
 
@@ -285,6 +299,46 @@ void expert_row(int lvl, const Wt& w1, const Wt& w2, const Planes& a, const Relu
     /* The second projection's f32 rows reuse scratch_h's front (N2 <= N1). */
     dot_rows(lvl, w2, 0, w2.N, 1, &b, scratch_h, w2.N);
     to_bf16(scratch_h, w2.N, out);
+}
+
+void pass_stage1(const Pass& p, int t, int T) {
+    for (int j = 0; j < p.n_jobs; ++j) {
+        const PassJob& job = p.jobs[j];
+        const int G = job.w1.N / kGroup;
+        const int g0 = (int)((int64_t)t * G / T), g1 = (int)((int64_t)(t + 1) * G / T);
+        if (g1 <= g0) continue;
+        Planes in[kMaxRows];
+        for (int i = 0; i < job.n && i < kMaxRows; ++i) in[i] = p.act[p.tok[job.row0 + i]];
+        const int nr = job.n < kMaxRows ? job.n : kMaxRows;
+        dot_rows(p.lvl, job.w1, g0 * kGroup, g1 * kGroup, nr, in, p.h + (int64_t)job.row0 * p.ld1 + g0 * kGroup,
+                 (int)p.ld1);
+        for (int i = 0; i < nr; ++i) {
+            const int64_t row = job.row0 + i;
+            const int c0 = g0 * kGroup, cn = (g1 - g0) * kGroup;
+            relu2_quant_row(p.h + row * p.ld1 + c0, cn, p.relu2, p.q + row * p.ld1 + c0,
+                            p.s + row * (p.ld1 / kGroup) + g0);
+            (void)prep_planes(p.q + row * p.ld1 + c0, cn, p.lo + row * p.ld1 + c0, p.hi + row * p.ld1 + c0);
+        }
+    }
+}
+
+void pass_stage2(const Pass& p, int t, int T) {
+    for (int j = 0; j < p.n_jobs; ++j) {
+        const PassJob& job = p.jobs[j];
+        const int m0 = (int)((int64_t)t * job.w2.N / T), m1 = (int)((int64_t)(t + 1) * job.w2.N / T);
+        if (m1 <= m0) continue;
+        const int nr = job.n < kMaxRows ? job.n : kMaxRows;
+        Planes in[kMaxRows];
+        for (int i = 0; i < nr; ++i) {
+            const int64_t row = job.row0 + i;
+            in[i] = Planes{ p.lo + row * p.ld1, p.hi + row * p.ld1, p.s + row * (p.ld1 / kGroup) };
+        }
+        dot_rows(p.lvl, job.w2, m0, m1, nr, in, p.o + (int64_t)job.row0 * p.ld2 + m0, (int)p.ld2);
+        for (int i = 0; i < nr; ++i) {
+            const int64_t row = job.row0 + i;
+            to_bf16(p.o + row * p.ld2 + m0, m1 - m0, p.out + row * p.out_ld + m0);
+        }
+    }
 }
 
 }  // namespace ctmx
