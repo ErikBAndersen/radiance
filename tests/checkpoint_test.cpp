@@ -4310,6 +4310,12 @@ TEST(ggml_native_dequant_equals_the_plane_decode) {
         { 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
         { 19, { offsetof(lq::ggml::block_iq1_s, d) } },
         { 18, { offsetof(lq::ggml::block_iq3_xxs, d) } },
+        { 10, { offsetof(lq::ggml::block_q2_K, d), offsetof(lq::ggml::block_q2_K, dmin) } },
+        { 11, { offsetof(lq::ggml::block_q3_K, d) } },
+        { 17, { offsetof(lq::ggml::block_iq2_xs, d) } },
+        { 22, { offsetof(lq::ggml::block_iq2_s, d) } },
+        { 21, { offsetof(lq::ggml::block_iq3_s, d) } },
+        { 23, { offsetof(lq::ggml::block_iq4_xs, d) } },
     };
     uint64_t seed = 0xD1B54A32D192ED03ull;
     auto rnd = [&]() { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
