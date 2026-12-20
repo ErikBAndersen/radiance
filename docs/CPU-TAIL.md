@@ -1,7 +1,11 @@
 # CPU tail: host-pool experts computed on the CPU at decode
 
 `RADIANCE_CPU_TAIL=1` turns it on. Without that variable nothing changes: no state is opened, no
-kernel is issued and the MoE block takes its usual path. It is also off under `--deterministic`.
+kernel is issued and the MoE block takes its usual path. It is also off under `--deterministic`,
+unless `RADIANCE_CPU_TAIL_STATIC=1` (fork only, see Knobs).
+
+This tree is a fork of v2.11.0 (branch `cputail-2.11.0`). `docs/CPU-TAIL-RELEASE.md` says what it adds
+over upstream, with measured numbers, caveats and what help is wanted.
 
 ## What it does
 
@@ -11,11 +15,13 @@ The CPU tail moves that work to the CPU for small passes (16 tokens or fewer, wh
 verify and draft passes). The CPU reads the same bytes from its own DRAM while the card computes
 the experts that live in VRAM.
 
-It serves one layer form: MoeQ (`arch/common/rad_block_moe_q.h`) with int8 rotated experts read at
-`i8a8h` for both projections, two parity classes, no protected experts, no trellis gate_up and a
-gather that does not read the scatter's inverse. Every other layer and model is untouched. Recipes
-that produce the form use `rtn codes=i8 group=128 scale=bf16 transform=fwht128` for the routed
-experts, as `data/recipes/q36-35b-a3b-iq8r.recipe` does.
+It serves MoeQ layers (`arch/common/rad_block_moe_q.h`) in three forms (see Layer forms): int8
+rotated experts read at `i8a8h` for both projections (two parity classes, no protected experts),
+IQR-V4 trellis gate_up with a w4nl64 down, and MXFP4 ungated relu^2 experts. The gather may read
+the scatter's inverse. Every other layer and model is untouched. Recipes that produce the int8 form
+use `rtn codes=i8 group=128 scale=bf16 transform=fwht128` for the routed experts, as
+`data/recipes/q36-35b-a3b-iq8r.recipe` does; `data/recipes/nemochonk-nano-iq8r-head.recipe` keeps
+NemoChonk's routed experts as the checkpoint holds them (MXFP4).
 
 Per routed layer and rank (`core/runtime/cputail.h`):
 
@@ -38,7 +44,8 @@ Per routed layer and rank (`core/runtime/cputail.h`):
 5. The merge kernel (after the down GEMM) waits for the done word and copies the rows into `edn`.
    The gather downstream reads the permuted `sorted` and `edn` consistently.
 
-A late CPU never gives wrong rows and never fails a request. The merge waits up to a watchdog
+For the int8 form a late CPU never gives wrong rows and never fails a request (the trellis and MXFP4
+forms differ, see Layer forms). The merge waits up to a watchdog
 (`RADIANCE_CPU_TAIL_WATCHDOG_MS`, 2000 by default; a layer normally takes about 0.35 ms) and past
 it the card recomputes the layer's CPU jobs from the mailbox with the same arithmetic. After
 `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` such events (3) the tail switches itself off for the rest of the
@@ -63,9 +70,9 @@ from its recording") and stops the engine.
 | `RADIANCE_CPU_TAIL_WATCHDOG_MS` | 2000 | merge wait before the card recomputes |
 | `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` | 3 | events before the tail switches off |
 | `RADIANCE_CPU_TAIL_IDLE_MS` | 50 | idle time before the workers sleep |
-| `RADIANCE_CPU_TAIL_RESCUE` | off | serve forms that have no card recompute (trellis); a late merge waits for the CPU |
+| `RADIANCE_CPU_TAIL_RESCUE` | off | serve forms that have no card recompute (trellis, MXFP4); a late merge waits for the CPU |
 | `RADIANCE_CPU_TAIL_RESCUE_MS` | 5000 | longest that wait (clamped to 5000) |
-| `RADIANCE_CPU_TAIL_STATIC` | off | keep the tail under `--deterministic` (fork only): the plan is static, so the experts the CPU takes are the same every run |
+| `RADIANCE_CPU_TAIL_STATIC` | off | keep the tail under `--deterministic` (fork only): the plan is static, so the experts the CPU takes are the same every run; two tail runs agree with each other, not with a run without the tail |
 | `RADIANCE_CPU_TAIL_TEST_STALL` / `_AFTER` | off | stalls rank 0's workers 2.5 s once at that layer, to prove the watchdog path |
 
 Requirements: an x86 host with AVX-512 F, BW and VNNI, or else AVX2, FMA and AVX-VNNI (the
@@ -100,12 +107,19 @@ Each form has a format tag (`RadCpuTail::format`) and a table of kernels by ISA 
 |---|---|---|---|---|
 | `RAD_CPU_TAIL_FMT_INT8_GATED` | int8 rotated, group 128 | int8 rotated | yes | `cputail.cpp` |
 | `RAD_CPU_TAIL_FMT_TRELLIS_GATED` | IQR-V4 trellis, 3 to 6 bits, scale per row and per 128 columns | w4nl64 codebook, scale per 64 | no | `cputail_trellis.cpp` |
+| `RAD_CPU_TAIL_FMT_MXFP4_RELU2` | OCP MXFP4 (E2M1 codes, E8M0 scale per 32), ungated, clamped relu^2 (limit 16) | MXFP4 | no | `cputail_mxfp4.cpp`, `cputail_mxfp4_ct.cpp` |
 
 The trellis form reads the card's own tile layout in place (the bytes the host pool holds), so no
-relayout runs. The card has no recompute kernel for it: the merge cannot rebuild a late CPU
-result. A layer of that form is therefore posted only with `RADIANCE_CPU_TAIL_RESCUE=1`; then a
-merge that times out (`RADIANCE_CPU_TAIL_RESCUE_MS`, default and ceiling 5000) waits for the
-workers instead of recomputing. The trellis form has a scalar level as well
+relayout runs. The MXFP4 form reads the experts as the checkpoint stores them, takes the card's own
+E4M3 activation codes and power-of-two scales (per 32), requantises the relu^2 output to E4M3 per 32
+and counts NaN activation codes, carrying them into the outputs as the card does (logged once, the
+total in the stats line). Neither form has an on-card recompute kernel: the merge cannot rebuild a
+late CPU result (the MXFP4 experts are also wider than the merge's fallback tile, 4096 against
+`kCtFbFf` 512). A layer of such a form is therefore posted only with `RADIANCE_CPU_TAIL_RESCUE=1`;
+then a merge that times out (`RADIANCE_CPU_TAIL_RESCUE_MS`, default and ceiling 5000) waits for the
+workers instead of recomputing, and a CPU that is later than that stalls the request, whose stall
+watchdog can fail it. This is the one place where the "never fails a request" statement above does
+not hold. The trellis form has a scalar level as well
 (`RADIANCE_CPU_TAIL_ISA=scalar`), used by the tests and as a reference.
 
 ## Placement
@@ -121,7 +135,10 @@ so ("card node unknown" or "remote"). A worker that cannot be pinned logs a warn
 wherever the process may. With `RADIANCE_CPU_TAIL_CPU0` the rank takes the stated CPUs as before.
 At startup each rank logs one line: `cpu tail: workers on CPUs ... (node 0 of the card)`.
 
-## Measured
+## Measured upstream
+
+These are upstream's numbers, from their host. Numbers from this fork's host are in
+`docs/CPU-TAIL-RELEASE.md`.
 
 2x R9700 (gfx1201, PCIe 5.0 x8 each), Ryzen 9 9950X, DDR5-4800. Qwen3.8-Flash-Next (qwen4exp, 48
 layers x 512 routed experts, top-10) with every routed expert int8 rotated, `--tp 2`,
