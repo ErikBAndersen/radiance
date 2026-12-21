@@ -5553,14 +5553,24 @@ const char* hsa_why(hsa_status_t st) {
  * not yet present on the calling thread, page by page, and the kernel's zeroing of fresh pages
  * is most of a lock's cost: a 4 GiB pin takes 0.33 s locked as it is, 0.21 s faulted in by four
  * threads first (13 -> 20 GB/s; a 64 MiB pin 4.4 -> 2.2 ms). Locking the pieces in parallel
- * gains nothing, the driver serialises them. Small ranges are not worth a thread. */
-void prefault(char* p, int64_t len, int kThreads = 4) {
+ * gains nothing, the driver serialises them. Small ranges are not worth a thread.
+ *
+ * `backoff` is asked for only by a_alloc_begin (rad_dev_alloc_begin, whose one caller outside the
+ * tests is the n-gram table's copy).
+ * Every other pinned range waits out the kernel's compaction for its chance of huge pages, as
+ * before: the cards may stream from them, and streaming from a 4 KiB-page pool made prefill
+ * slower (kPinPiece). */
+void prefault(char* p, int64_t len, int kThreads = 4, bool backoff = false) {
     constexpr int64_t kMin = (int64_t)16 << 20;
     if (len < kMin) return;
     const int64_t per = align_up((len + kThreads - 1) / kThreads, (int64_t)RAD_ALIGN_POOL);
     std::atomic<int64_t> stalls{0}, skipped{0};
-    auto touch = [p, len, &stalls, &skipped](int64_t lo, int64_t hi) {
+    auto touch = [p, len, backoff, &stalls, &skipped](int64_t lo, int64_t hi) {
         hi = std::min(hi, len);
+        if (!backoff) {
+            for (int64_t o = lo; o < hi; o += 4096) ((volatile char*)p)[o] = 0;
+            return;
+        }
         /* The range asks for huge pages, so a page fault that finds none free makes the kernel
          * compact memory on the spot, tens of ms of the thread's time, and on a host whose free
          * memory is mostly small pieces it fails and gives a 4 KiB page anyway: 24 GiB took 18 s
@@ -5882,8 +5892,10 @@ void* a_alloc_begin(int64_t bytes, int kind) {
      * registration) and a page fault in the same process contend: with the faults left to the
      * readers, a cold start of a 47.68 GiB table took 75-79 s of read against 39 s without the
      * lock. A read into present pages faults nothing. Faulted by 16 threads, 11-16 GB/s on a host
-     * with free memory (prefault backs off from huge pages where compaction stalls). */
-    prefault(p, len, 16);
+     * with free memory; where the kernel stalls compacting memory for huge pages, this range (and
+     * no other) backs off from them: on one fragmented host, setting up a 47.68 GiB table's range
+     * (mostly this fault-in) took 29-33 s without the back-off and 2-3 s with it, cold. */
+    prefault(p, len, 16, true);
     PinRange* const job = new PinRange;
     job->p = p; job->len = len;
     std::string why;

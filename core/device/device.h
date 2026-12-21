@@ -224,7 +224,10 @@ extern "C" void*   rad_dev_map_file(int fd, int64_t foff, int64_t bytes);
  * lock makes it return RAD_E_NOMEM with the reason in rad_dev_last_error() and p released, as
  * if rad_dev_free had been called. rad_dev_free(p, kind) before the finish is allowed and waits
  * for the lock. A range too small to be worth it, or a backend that cannot, is locked whole by
- * rad_dev_alloc_begin itself and rad_dev_alloc_finish returns RAD_OK. */
+ * rad_dev_alloc_begin itself and rad_dev_alloc_finish returns RAD_OK. Unlike rad_dev_alloc, a range
+ * locked on a thread is faulted in with a back-off from huge pages where the kernel stalls
+ * compacting memory for them (aql.cpp, prefault), so on a fragmented host part of it may get
+ * 4 KiB pages. */
 extern "C" void*   rad_dev_alloc_begin(int64_t bytes, int kind);
 extern "C" int     rad_dev_alloc_finish(void* p);
 
