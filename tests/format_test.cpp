@@ -571,12 +571,14 @@ TEST(the_table_copy_spans_tile_the_table_and_keep_the_alignment) {
     CHECK(table_copy_spans(0, 4, huge).empty());
     CHECK(table_copy_spans(100, 0, huge).empty());
     const int64_t gib = (int64_t)1 << 30;
-    CHECK(table_copy_keep_cache(48 * gib, 215 * gib, nullptr));    /* fits twice */
-    CHECK(!table_copy_keep_cache(120 * gib, 215 * gib, nullptr));  /* would not */
-    CHECK(!table_copy_keep_cache(gib, 0, nullptr));                /* memory unknown: drop */
-    CHECK(table_copy_keep_cache(120 * gib, 215 * gib, "1"));
+    CHECK(!table_copy_keep_cache(48 * gib, 215 * gib, nullptr));   /* not asked: drop */
+    CHECK(table_copy_keep_cache(48 * gib, 215 * gib, "1"));        /* asked, fits twice */
+    CHECK(!table_copy_keep_cache(120 * gib, 215 * gib, "1"));      /* asked, would not */
+    CHECK(!table_copy_keep_cache(gib, 0, "1"));                    /* memory unknown: drop */
     CHECK(!table_copy_keep_cache(gib, 215 * gib, "0"));
-    CHECK(table_copy_keep_cache(gib, 215 * gib, "x"));             /* not 0 or 1: automatic */
+    CHECK(!table_copy_keep_cache(gib, 215 * gib, ""));
+    CHECK(!table_copy_keep_cache(gib, 215 * gib, "x"));            /* not 0 or 1: drop */
+    CHECK(!table_copy_keep_cache(gib, 215 * gib, "10"));
 }
 
 /* The copy a card reads: several readers over several spans into plain memory, and the result is
@@ -609,8 +611,9 @@ TEST(a_table_filled_by_several_readers_matches_the_source_checksum) {
         return h;
     };
     const uint64_t want_sum = sum(src, n);
-    for (const char* keep : {"1", "0"}) {
-        ::setenv("RADIANCE_TABLE_KEEP_CACHE", keep, 1);
+    for (const char* keep : {"1", "0", (const char*)nullptr}) {   /* null: unset, the default */
+        if (keep) ::setenv("RADIANCE_TABLE_KEEP_CACHE", keep, 1);
+        else      ::unsetenv("RADIANCE_TABLE_KEEP_CACHE");
         const size_t sz = ((size_t)n + ((size_t)2 << 20) - 1) & ~(((size_t)2 << 20) - 1);
         void* m = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         REQUIRE(m != MAP_FAILED);
@@ -620,7 +623,7 @@ TEST(a_table_filled_by_several_readers_matches_the_source_checksum) {
         CHECK(std::memcmp(m, src, (size_t)n) == 0);
         CHECK_EQ(sum((const uint8_t*)m, n), want_sum);
         CHECK(st.threads >= 2);
-        CHECK_EQ(st.kept, keep[0] == '1');
+        CHECK_EQ(st.kept, keep != nullptr && keep[0] == '1');
         CHECK(st.resident == -1 || (st.resident >= 0 && st.resident <= n));
         CHECK(st.seconds >= 0);
         /* A wrong file offset is refused, as before. */

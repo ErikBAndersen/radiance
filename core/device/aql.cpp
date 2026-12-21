@@ -5880,9 +5880,9 @@ void* a_alloc_begin(int64_t bytes, int kind) {
     if (!p) return nullptr;
     /* Every page is present before the lock thread starts. The lock (the driver's SVM and HMM
      * registration) and a page fault in the same process contend: with the faults left to the
-     * readers, a cold start took 75-79 s of read against 39 s without the lock (card4, arms 2
-     * and 4). A read into present pages faults nothing. Faulted by 16 threads, 11-16 GB/s on a
-     * host with free memory. */
+     * readers, a cold start of a 47.68 GiB table took 75-79 s of read against 39 s without the
+     * lock. A read into present pages faults nothing. Faulted by 16 threads, 11-16 GB/s on a host
+     * with free memory (prefault backs off from huge pages where compaction stalls). */
     prefault(p, len, 16);
     PinRange* const job = new PinRange;
     job->p = p; job->len = len;
