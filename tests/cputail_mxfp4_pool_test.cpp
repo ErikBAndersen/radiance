@@ -5,6 +5,7 @@
 #include "rad_test.h"
 #include "rad_internal.h"
 #include "rad_plugin.h"
+#include "../core/rad_core.h"
 #include "../core/runtime/cputail_state.h"
 #include "../core/runtime/cputail_mxfp4.h"
 
@@ -108,6 +109,32 @@ TEST(the_mxfp4_format_is_found_and_has_the_limits_nemochonk_needs) {
     CHECK_EQ(ct_post_refusal(d, nullptr), 7);      /* and the int8 form 128 or 256 only */
     d.a_group = 128;
     CHECK_EQ(ct_post_refusal(d, nullptr), 9);      /* 4096 is past the int8 form's kCtMaxFf */
+}
+
+/* A layer posted with class widths its experts are not stored at -- one MXFP4 cohort narrower than the
+ * layer's width, which per-cohort expert widths make possible -- is not read at the posted width: the
+ * format's bind compares each part's stored bytes with that width (ct_bind passes the class width),
+ * and the expert stays on the card. A layer with no expert left is not posted
+ * (a_layer_bound_with_no_servable_expert_is_not_posted in cputail_test). */
+TEST(an_mxfp4_expert_stored_narrower_than_the_posted_width_stays_on_the_card) {
+    const CtFormat* f = ct_find_format(RAD_CPU_TAIL_FMT_MXFP4_RELU2);
+    REQUIRE(f != nullptr && f->bind_part != nullptr);
+    const int64_t E = 768, wide = 4096, narrow = 3072;
+    auto part = [&](int k, int64_t w) {
+        WeightInfo wi;
+        const bool codes = (k == 0 || k == 2);
+        wi.decl.dtype = codes ? RAD_FP4E2M1 : RAD_E8M0;
+        wi.stored_bytes = codes ? w * E / 2 : w * E / 32;   /* e2m1 nibbles; one E8M0 per 32 */
+        return wi;
+    };
+    for (int k = 0; k < 4; ++k) {
+        CtFmtParams fp;
+        std::string why;
+        CHECK_EQ(f->bind_part(part(k, wide), k, wide, E, &fp, &why), 0);
+        CHECK_EQ(f->bind_part(part(k, narrow), k, narrow, E, &fp, &why), 0);
+        CHECK_EQ(f->bind_part(part(k, narrow), k, wide, E, &fp, &why), 4);
+        CHECK(why.find("bytes, the CPU reads") != std::string::npos);
+    }
 }
 
 namespace {
