@@ -5558,13 +5558,51 @@ void prefault(char* p, int64_t len, int kThreads = 4) {
     constexpr int64_t kMin = (int64_t)16 << 20;
     if (len < kMin) return;
     const int64_t per = align_up((len + kThreads - 1) / kThreads, (int64_t)RAD_ALIGN_POOL);
-    auto touch = [p, len](int64_t lo, int64_t hi) {
-        for (int64_t o = lo; o < std::min(hi, len); o += 4096) ((volatile char*)p)[o] = 0;
+    std::atomic<int64_t> stalls{0}, skipped{0};
+    auto touch = [p, len, &stalls, &skipped](int64_t lo, int64_t hi) {
+        hi = std::min(hi, len);
+        /* The range asks for huge pages, so a page fault that finds none free makes the kernel
+         * compact memory on the spot, tens of ms of the thread's time, and on a host whose free
+         * memory is mostly small pieces it fails and gives a 4 KiB page anyway: 24 GiB took 18 s
+         * that way (1.3 GiB/s) and 1.4 s once the stalls were skipped, with the same share of
+         * huge pages. A 2 MiB unit whose first touch took more than kStall of the thread's CPU
+         * time (not counting time it was descheduled) stalled; the next kBackoff units are
+         * faulted without the huge-page advice, and it is restored after, so the kernel may
+         * still merge them later. */
+        constexpr double kStall = 0.005;
+        constexpr int64_t kUnit = RAD_ALIGN_POOL, kBackoff = 512;
+        auto cpu = [] {
+            timespec ts{};
+            ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+            return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+        };
+        int64_t o = lo;
+        while (o < hi) {
+            const int64_t end = std::min(o + kUnit, hi);
+            const double t0 = cpu();
+            ((volatile char*)p)[o] = 0;
+            const bool slow = end - o == kUnit && cpu() - t0 > kStall;
+            for (int64_t q = o + 4096; q < end; q += 4096) ((volatile char*)p)[q] = 0;
+            o = end;
+            if (!slow || o >= hi) continue;
+            stalls.fetch_add(1, std::memory_order_relaxed);
+            const int64_t n = std::min(kBackoff * kUnit, hi - o);
+            const bool ok = ::madvise(p + o, (size_t)n, MADV_NOHUGEPAGE) == 0;
+            for (int64_t q = o; q < o + n; q += 4096) ((volatile char*)p)[q] = 0;
+            if (ok) (void)::madvise(p + o, (size_t)n, MADV_HUGEPAGE);
+            skipped.fetch_add(n, std::memory_order_relaxed);
+            o += n;
+        }
     };
     std::vector<std::thread> th((size_t)kThreads - 1);
     for (int t = 1; t < kThreads; ++t) th[(size_t)t - 1] = std::thread(touch, t * per, (t + 1) * per);
     touch(0, per);
     for (std::thread& x : th) if (x.joinable()) x.join();
+    if (stalls.load() > 0)
+        RAD_INFO("device: faulting in %s of pinned host memory: the kernel stalled %lld times "
+                 "compacting memory for huge pages (free memory is in small pieces); %s of the "
+                 "range was then faulted in with 4 KiB pages",
+                 humanb(len).c_str(), (long long)stalls.load(), humanb(skipped.load()).c_str());
 }
 
 /* Whether the driver offers the SVM API, so a locked piece is mapped in place. */
