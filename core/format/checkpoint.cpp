@@ -603,12 +603,14 @@ static int64_t qwen4exp_table_divisor(const GgufFile& g, int64_t rows) {
     return 0;
 }
 
-/* A llama GGUF in llama.cpp's tensor names (it has its embedding or first norm under them), which
- * Checkpoint::llama_cpp_layouts reads under the release's names for the stock arch/llama_fp8. A
- * llama file in other names is read as it is. `find` looks a name up across a split's parts. */
+/* A llama or gemma3 GGUF in llama.cpp's tensor names (it has its embedding or first norm under
+ * them), which Checkpoint::llama_cpp_layouts reads under the release's names for the stock
+ * arch/llama_fp8 or arch/gemma3. A file in other names is read as it is. `find` looks a name up
+ * across a split's parts. */
 template <class Find>
 static bool gguf_llama_cpp_named(const std::string& arch, Find&& find) {
-    return arch == "llama" && (find("token_embd.weight") || find("blk.0.attn_norm.weight"));
+    return (arch == "llama" || arch == "gemma3") &&
+           (find("token_embd.weight") || find("blk.0.attn_norm.weight"));
 }
 
 int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts) {
@@ -945,7 +947,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
      * head width, an untied head or the embedding as the head. What the plugin would run
      * differently is refused here or, by tensor name, in llama_cpp_layouts. */
     const bool llama_cpp = gguf_llama_cpp_named(a, tensor);
-    if (llama_cpp) {
+    if (llama_cpp && a == "llama") {
         const int64_t vl  = gi("attention.value_length", m.head_dim);
         const int64_t rot = gi("rope.dimension_count", m.head_dim);
         if (m.head_dim <= 0 || (m.head_dim & 1) || vl != m.head_dim || rot != m.head_dim) {
@@ -1070,6 +1072,61 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         out->kv("tie_word_embeddings", tensor("output.weight") ? "0" : "1");
     }
 
+    /* Gemma 3's text model as llama.cpp converts it (conversion/gemma.py, Gemma3Model), read for
+     * the stock arch/gemma3 under Gemma3ForConditionalGeneration's tensor names
+     * (Checkpoint::llama_cpp_layouts). What llama.cpp's graph (src/models/gemma3.cpp) takes as a
+     * constant or a default is written as the config key the plugin reads: sliding attention
+     * where attention.sliding_window is set, every layer of the pattern but the last
+     * (attention.sliding_window_pattern, an array or a period, 6 when absent) at
+     * rope.freq_base_swa (10000 when absent) and unscaled, the global layers at rope.freq_base
+     * with the file's rotary scaling; queries scaled by 1/sqrt(key_length), or by
+     * 1/sqrt(n_embd / n_head) at 62 layers (the 27B), as query_pre_attn_scalar; the final soft
+     * cap where the file states one, which the plugin refuses. */
+    if (llama_cpp && a == "gemma3") {
+        const int64_t vl = gi("attention.value_length", m.head_dim);
+        if (m.head_dim <= 0 || (m.head_dim & 1) || vl != m.head_dim) {
+            RAD_ERR("gemma3: attention.key_length %lld and attention.value_length %lld are not one "
+                    "even width", (long long)m.head_dim, (long long)vl);
+            return RAD_E_UNSUPPORTED;
+        }
+        const int64_t win = gi("attention.sliding_window", 0);
+        if (win <= 0) {
+            RAD_ERR("gemma3: the GGUF states no attention.sliding_window, so llama.cpp runs every "
+                    "layer global; arch/gemma3 serves Gemma 3's sliding and global layers");
+            return RAD_E_UNSUPPORTED;
+        }
+        out->kv("sliding_window", fmt("%lld", (long long)win));
+        std::vector<int64_t> pat;
+        const bool listed = g.get_i64s(a + ".attention.sliding_window_pattern", &pat) &&
+                            g.find(a + ".attention.sliding_window_pattern")->is_array;
+        const int64_t period = listed ? 0 : gi("attention.sliding_window_pattern", 6);
+        if (listed && (int64_t)pat.size() != m.n_layers) {
+            RAD_ERR("gemma3: attention.sliding_window_pattern names %zu layers and the GGUF has "
+                    "%lld", pat.size(), (long long)m.n_layers);
+            return RAD_E_FORMAT;
+        }
+        if (!listed && period < 0) {
+            RAD_ERR("gemma3: attention.sliding_window_pattern %lld is no period",
+                    (long long)period);
+            return RAD_E_FORMAT;
+        }
+        /* llama.cpp's set_swa_pattern: layer l slides unless l % period == period - 1; a period
+         * of 0 slides every layer. An array names each layer (true: sliding). */
+        std::string kinds;
+        for (int64_t l = 0; l < m.n_layers; ++l) {
+            const bool slides = listed ? pat[(size_t)l] != 0
+                                       : period == 0 || l % period < period - 1;
+            kinds += std::string(l ? "," : "") + (slides ? "sliding_attention" : "full_attention");
+        }
+        out->kv("layer_types", kinds);
+        out->kv("rope_theta", fmt("%.9g", (double)m.rope_theta));
+        out->kv("rope_local_base_freq", fmt("%.9g", gf("rope.freq_base_swa", 10000.0)));
+        const int64_t qpas = m.n_layers == 62 && m.n_head > 0 ? m.n_embd / m.n_head : m.head_dim;
+        out->kv("query_pre_attn_scalar", fmt("%lld", (long long)qpas));
+        if (const double cap = gf("final_logit_softcapping", 0.0); cap != 0.0)
+            out->kv("final_logit_softcapping", fmt("%.9g", cap));
+    }
+
     /* Everything else, stringified, for the plugin. Arrays are summarised (small integer arrays
      * spelled out); tokenizer keys are skipped, since the vocab has its own section. */
     for (const GgufKV& kv : g.kv()) {
@@ -1094,9 +1151,9 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
 
     /* The descriptor a safetensors release would carry. A float file type (0 all F32, 1 mostly
      * F16, 32 mostly BF16) is unquantised and selects the bf16 plugin; any other names its
-     * quantisation, which no plugin serves directly. A llama file in llama.cpp's names takes the
-     * unquantised one whatever its blocks: it is read for the stock plugin's dense claim, and the
-     * recipe casts or re-quantises what that plugin does not read as stored. */
+     * quantisation, which no plugin serves directly. A llama or gemma3 file in llama.cpp's names
+     * takes the unquantised one whatever its blocks: it is read for the stock plugin's dense
+     * claim, and the recipe casts or re-quantises what that plugin does not read as stored. */
     int64_t ftype = 0;
     const bool typed = g.get_i64("general.file_type", &ftype);
     out->quant = llama_cpp || !typed || ftype == 0 || ftype == 1 || ftype == 32
@@ -7653,6 +7710,7 @@ int Checkpoint::qwen4exp_layouts() {
 }
 
 int Checkpoint::llama_cpp_layouts() {
+    if (meta_.arch == "gemma3") return llama_cpp_gemma3_layouts();
     /* llama.cpp's llama tensors under the names arch/llama_fp8 reads (LlamaForCausalLM's), with the
      * converter's one change of layout undone. LlamaModel.permute interleaves each q and k head's
      * two rotary halves, so that llama.cpp's rotary (LLAMA_ROPE_TYPE_NORM) pairs dimensions 2j and
@@ -7749,6 +7807,98 @@ int Checkpoint::llama_cpp_layouts() {
     }
     RAD_INFO("llama: %lld GGUF tensors read under LlamaForCausalLM's names, the rows of %lld q and "
              "k projections back in its rotary order", (long long)n_named, (long long)n_permuted);
+    return RAD_OK;
+}
+
+int Checkpoint::llama_cpp_gemma3_layouts() {
+    /* llama.cpp's gemma3 tensors under the names arch/gemma3 reads (Gemma3ForConditionalGeneration's
+     * language_model.model.*), with the converter's one change of values undone: Gemma3Model adds 1
+     * to every norm (norm_shift, in f32 after widening the release's bf16), and the plugin's norms
+     * add it themselves (x_hat * (1 + w)), so it is taken off again, in f32. q's and k's rows are
+     * as the release has them: llama.cpp rotates gemma3 by halves (LLAMA_ROPE_TYPE_NEOX). A bias, a
+     * fused attn_qkv and a tensor of no name this knows are refused by name. */
+    const std::string top = "language_model.model.";
+    static const struct { const char* gguf; const char* rel; } kLayer[] = {
+        { "attn_norm.weight",           "input_layernorm.weight" },
+        { "attn_q.weight",              "self_attn.q_proj.weight" },
+        { "attn_k.weight",              "self_attn.k_proj.weight" },
+        { "attn_v.weight",              "self_attn.v_proj.weight" },
+        { "attn_output.weight",         "self_attn.o_proj.weight" },
+        { "attn_q_norm.weight",         "self_attn.q_norm.weight" },
+        { "attn_k_norm.weight",         "self_attn.k_norm.weight" },
+        { "post_attention_norm.weight", "post_attention_layernorm.weight" },
+        { "ffn_norm.weight",            "pre_feedforward_layernorm.weight" },
+        { "post_ffw_norm.weight",       "post_feedforward_layernorm.weight" },
+        { "ffn_gate.weight",            "mlp.gate_proj.weight" },
+        { "ffn_up.weight",              "mlp.up_proj.weight" },
+        { "ffn_down.weight",            "mlp.down_proj.weight" } };
+    const int64_t n_layers = meta_.m.n_layers;
+    auto unshift = [&](SrcTensor& t) -> int {
+        const int64_t n = t.numel();
+        std::vector<float> v((size_t)n);
+        if (piece_f32(t, 0, n, v.data()) < 0) {
+            RAD_ERR("gemma3: %s cannot be read as f32", t.name.c_str());
+            return RAD_E_FORMAT;
+        }
+        for (float& x : v) x -= 1.0f;
+        t.owned = std::move(v);
+        t.owned_raw.clear();
+        t.data = t.owned.data();
+        t.rad_dtype = RAD_F32;
+        t.ggml = 0;
+        t.bytes = n * (int64_t)sizeof(float);
+        return RAD_OK;
+    };
+    int64_t n_named = 0, n_shifted = 0;
+    for (size_t at = 0; at < tensors_.size(); ++at) {
+        SrcTensor& t = tensors_[at];
+        const std::string n = t.name;
+        std::string to, suffix;
+        if (n == "token_embd.weight") to = top + "embed_tokens.weight";
+        else if (n == "output_norm.weight") to = top + "norm.weight";
+        else if (n == "output.weight") to = "lm_head.weight";
+        long long l = -1;
+        int used = 0;
+        if (to.empty() && std::sscanf(n.c_str(), "blk.%lld.%n", &l, &used) == 1 && used > 0 &&
+            l >= 0 && l < n_layers) {
+            suffix = n.substr((size_t)used);
+            for (const auto& e : kLayer)
+                if (suffix == e.gguf) to = fmt("%slayers.%lld.%s", top.c_str(), l, e.rel);
+        }
+        if (to.empty()) {
+            if (n.ends_with(".bias"))
+                RAD_ERR("gemma3: %s is a bias, which arch/gemma3 does not add", n.c_str());
+            else if (suffix == "attn_qkv.weight")
+                RAD_ERR("gemma3: %s is q|k|v as one tensor (the converter's --fuse-qkv), which "
+                        "Gemma3ForConditionalGeneration's names do not spell; convert the model "
+                        "without it", n.c_str());
+            else
+                RAD_ERR("gemma3: '%s' is no tensor of llama.cpp's gemma3 layout this reader knows "
+                        "(blocks 0..%lld), so it is refused rather than left unread", n.c_str(),
+                        (long long)(n_layers - 1));
+            return RAD_E_FORMAT;
+        }
+        if (index_.count(to)) {
+            RAD_ERR("gemma3: %s would be read as %s, which the checkpoint already holds", n.c_str(),
+                    to.c_str());
+            return RAD_E_FORMAT;
+        }
+        if (n.ends_with("norm.weight")) {
+            if (t.shape.size() != 1) {
+                RAD_ERR("gemma3: %s is not one vector", n.c_str());
+                return RAD_E_SHAPE;
+            }
+            RAD_TRY(unshift(t));
+            ++n_shifted;
+        }
+        index_.erase(n);
+        t.name = to;
+        index_.emplace(to, at);
+        ++n_named;
+    }
+    RAD_INFO("gemma3: %lld GGUF tensors read under Gemma3ForConditionalGeneration's names, %lld "
+             "norms less the 1 llama.cpp's converter adds", (long long)n_named,
+             (long long)n_shifted);
     return RAD_OK;
 }
 

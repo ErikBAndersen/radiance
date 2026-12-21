@@ -370,8 +370,12 @@ private:
     int qwen4exp_layouts();
     /* A llama GGUF in llama.cpp's names under LlamaForCausalLM's, which the stock arch/llama_fp8
      * reads: q's and k's rows put back in the release's rotary order (the converter's
-     * LlamaModel.permute undone, whole rows moved), every other tensor re-spelled as it is. */
+     * LlamaModel.permute undone, whole rows moved), every other tensor re-spelled as it is. A
+     * gemma3 GGUF goes to llama_cpp_gemma3_layouts. */
     int llama_cpp_layouts();
+    /* The same for a gemma3 GGUF under Gemma3ForConditionalGeneration's names, which the stock
+     * arch/gemma3 reads: the 1 llama.cpp's converter adds to every norm taken off again. */
+    int llama_cpp_gemma3_layouts();
     /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
      * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
      * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the

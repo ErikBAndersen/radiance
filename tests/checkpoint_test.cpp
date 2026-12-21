@@ -3701,6 +3701,198 @@ TEST(a_llama_gguf_rope_freqs_becomes_llama3_rope_scaling) {
     }
 }
 
+/* A gemma3 GGUF in llama.cpp's names is read under Gemma3ForConditionalGeneration's, for the stock
+ * arch/gemma3, the converter's 1 taken off every norm, and llama.cpp's schedule and constants
+ * written as the config keys the plugin reads. */
+namespace {
+
+std::vector<GKv> gemma3_cpp_kvs(int64_t layers) {
+    return {
+        { "general.architecture", 8, 0, { "gemma3" } },
+        { "general.file_type", 4, 7, {} },
+        { "gemma3.block_count", 4, (double)layers, {} },
+        { "gemma3.embedding_length", 4, 32, {} },
+        { "gemma3.attention.head_count", 4, 4, {} },
+        { "gemma3.attention.head_count_kv", 4, 1, {} },
+        { "gemma3.attention.key_length", 4, 16, {} },
+        { "gemma3.attention.value_length", 4, 16, {} },
+        { "gemma3.feed_forward_length", 4, 64, {} },
+        { "gemma3.context_length", 4, 32768, {} },
+        { "gemma3.rope.freq_base", 6, 1000000.0, {} },
+        { "gemma3.attention.sliding_window", 4, 512, {} },
+        { "gemma3.attention.layer_norm_rms_epsilon", 6, 1e-6, {} },
+        { "tokenizer.ggml.tokens", 9, 0, { "a", "b", "c", "<s>", "</s>" } },
+    };
+}
+
+/* F32 [n] holding 1 + 0.25 * i, as the converter writes a norm of 0.25 * i. */
+GTensor shifted_norm(const std::string& name, uint64_t n) {
+    GTensor t{ name, 0, { n }, {} };
+    for (uint64_t i = 0; i < n; ++i) {
+        const float v = 1.0f + 0.25f * (float)i;
+        const uint8_t* p = (const uint8_t*)&v;
+        t.bytes.insert(t.bytes.end(), p, p + 4);
+    }
+    return t;
+}
+
+std::vector<GTensor> gemma3_cpp_tensors(int layers) {
+    std::vector<GTensor> ts = { q8_rows("token_embd.weight", 5),
+                                shifted_norm("output_norm.weight", 32) };
+    for (int l = 0; l < layers; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        for (const char* n : { "attn_norm.weight", "post_attention_norm.weight", "ffn_norm.weight",
+                               "post_ffw_norm.weight" })
+            ts.push_back(shifted_norm(b + n, 32));
+        ts.push_back(shifted_norm(b + "attn_q_norm.weight", 16));
+        ts.push_back(shifted_norm(b + "attn_k_norm.weight", 16));
+        ts.push_back(q8_rows(b + "attn_q.weight", 64));
+        ts.push_back(q8_rows(b + "attn_k.weight", 16));
+        ts.push_back(q8_rows(b + "attn_v.weight", 16));
+        ts.push_back(rows_tagged(b + "attn_output.weight", 32, 64));
+        ts.push_back(rows_tagged(b + "ffn_gate.weight", 64, 32));
+        ts.push_back(rows_tagged(b + "ffn_up.weight", 64, 32));
+        ts.push_back(rows_tagged(b + "ffn_down.weight", 32, 64));
+    }
+    return ts;
+}
+
+}  /* namespace */
+
+TEST(a_gemma3_gguf_in_llama_cpp_names_reads_under_the_release_names) {
+    const std::string path = fresh_dir() + "/gemma3.gguf";
+    REQUIRE(write_gguf(path, gemma3_cpp_kvs(7), gemma3_cpp_tensors(7)));
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    Checkpoint ck;
+    int rc = -1;
+    const std::string log = stderr_of([&] { rc = ck.open(path); });
+    log_set_level(was);
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK(log.find("gemma3: 93 GGUF tensors read under Gemma3ForConditionalGeneration's names, 43 "
+                   "norms less the 1 llama.cpp's converter adds") != std::string::npos);
+    CHECK_EQ(ck.meta().quant, std::string());
+    for (const SrcTensor& t : ck.tensors()) CHECK(!t.name.starts_with("blk."));
+    const std::string L = "language_model.model.layers.6.";
+    for (const std::string& n : { std::string("language_model.model.embed_tokens.weight"),
+                                  L + "self_attn.q_proj.weight", L + "self_attn.k_proj.weight",
+                                  L + "self_attn.v_proj.weight", L + "self_attn.o_proj.weight",
+                                  L + "mlp.gate_proj.weight", L + "mlp.up_proj.weight",
+                                  L + "mlp.down_proj.weight" })
+        CHECK(ck.find(n) != nullptr);
+    /* q's rows as the file has them: llama.cpp rotates gemma3 by halves. */
+    const SrcTensor* q = ck.find(L + "self_attn.q_proj.weight");
+    REQUIRE(q);
+    const GTensor want = q8_rows("x", 64);
+    CHECK_EQ(q->ggml, 8u);
+    CHECK(std::memcmp(q->data, want.bytes.data(), want.bytes.size()) == 0);
+    /* Every norm less 1, exactly, in f32. */
+    for (const std::string& n : { std::string("language_model.model.norm.weight"),
+                                  L + "input_layernorm.weight", L + "post_attention_layernorm.weight",
+                                  L + "pre_feedforward_layernorm.weight",
+                                  L + "post_feedforward_layernorm.weight",
+                                  L + "self_attn.q_norm.weight", L + "self_attn.k_norm.weight" }) {
+        const SrcTensor* t = ck.find(n);
+        REQUIRE(t);
+        CHECK_EQ(t->rad_dtype, (uint32_t)RAD_F32);
+        for (int64_t i = 0; i < t->numel(); ++i)
+            CHECK_EQ(((const float*)t->data)[i], 0.25f * (float)i);
+    }
+    auto key = [&](const char* k) {
+        const char* v = ck.meta().get(k);
+        return v ? std::string(v) : std::string("(none)");
+    };
+    CHECK_EQ(key("sliding_window"), std::string("512"));
+    CHECK_EQ(key("layer_types"), std::string("sliding_attention,sliding_attention,sliding_attention,"
+                                             "sliding_attention,sliding_attention,full_attention,"
+                                             "sliding_attention"));
+    CHECK_EQ(key("rope_theta"), std::string("1000000"));
+    CHECK_EQ(key("rope_local_base_freq"), std::string("10000"));
+    CHECK_EQ(key("query_pre_attn_scalar"), std::string("16"));
+    CHECK_EQ(key("final_logit_softcapping"), std::string("(none)"));
+
+    /* The file's own schedule, local base and soft cap where it states them; the 27B's query
+     * scale (62 layers: n_embd / n_head). */
+    std::vector<GKv> kvs = gemma3_cpp_kvs(62);
+    kvs.push_back({ "gemma3.rope.freq_base_swa", 6, 20000.0, {} });
+    kvs.push_back({ "gemma3.attention.sliding_window_pattern", 4, 3, {} });
+    kvs.push_back({ "gemma3.final_logit_softcapping", 6, 30.0, {} });
+    const std::string p62 = fresh_dir() + "/g62.gguf";
+    REQUIRE(write_gguf(p62, kvs, { q8_rows("token_embd.weight", 5),
+                                   shifted_norm("output_norm.weight", 32) }));
+    Checkpoint c62;
+    stderr_of([&] { rc = c62.open(p62); });
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(std::string(c62.meta().get("rope_local_base_freq")), std::string("20000"));
+    CHECK_EQ(std::string(c62.meta().get("query_pre_attn_scalar")), std::string("8"));
+    CHECK_EQ(std::string(c62.meta().get("final_logit_softcapping")), std::string("30"));
+    const std::string lt = c62.meta().get("layer_types");
+    CHECK(lt.starts_with("sliding_attention,sliding_attention,full_attention,sliding_attention,"));
+    std::vector<GKv> arr = gemma3_cpp_kvs(3);
+    arr.push_back({ "gemma3.attention.sliding_window_pattern", 9, 0, {}, { 0, 1, 1 } });
+    const std::string pa = fresh_dir() + "/ga.gguf";
+    REQUIRE(write_gguf(pa, arr, { q8_rows("token_embd.weight", 5),
+                                  shifted_norm("output_norm.weight", 32) }));
+    Checkpoint ca;
+    stderr_of([&] { rc = ca.open(pa); });
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(std::string(ca.meta().get("layer_types")),
+             std::string("full_attention,sliding_attention,sliding_attention"));
+}
+
+TEST(a_gemma3_gguf_the_plugin_would_serve_otherwise_is_refused) {
+    auto open_with = [](const std::vector<GKv>& kvs, const std::vector<GTensor>& ts,
+                        std::string* log) {
+        const std::string path = fresh_dir() + "/gemma3.gguf";
+        if (!write_gguf(path, kvs, ts)) return (int)RAD_E_IO;
+        Checkpoint ck;
+        int rc = -1;
+        *log = stderr_of([&] { rc = ck.open(path); });
+        return rc;
+    };
+    const std::vector<GKv> kvs = gemma3_cpp_kvs(2);
+    std::string log;
+
+    std::vector<GKv> k2;
+    for (const GKv& kv : kvs)
+        if (kv.key != "gemma3.attention.sliding_window") k2.push_back(kv);
+    CHECK_EQ(open_with(k2, gemma3_cpp_tensors(2), &log), (int)RAD_E_UNSUPPORTED);
+    CHECK(log.find("gemma3: the GGUF states no attention.sliding_window") != std::string::npos);
+
+    k2 = kvs;
+    for (GKv& kv : k2)
+        if (kv.key == "gemma3.attention.value_length") kv.num = 32;
+    CHECK_EQ(open_with(k2, gemma3_cpp_tensors(2), &log), (int)RAD_E_UNSUPPORTED);
+    CHECK(log.find("attention.key_length 16 and attention.value_length 32") != std::string::npos);
+
+    k2 = kvs;
+    k2.push_back({ "gemma3.attention.sliding_window_pattern", 9, 0, {}, { 1, 1, 0 } });
+    CHECK_EQ(open_with(k2, gemma3_cpp_tensors(2), &log), (int)RAD_E_FORMAT);
+    CHECK(log.find("attention.sliding_window_pattern names 3 layers and the GGUF has 2") !=
+          std::string::npos);
+
+    std::vector<GTensor> ts = gemma3_cpp_tensors(2);
+    ts.push_back(rows_tagged("blk.1.attn_output.bias", 1, 32));
+    ts.back().ne = { 32 };
+    CHECK_EQ(open_with(kvs, ts, &log), (int)RAD_E_FORMAT);
+    CHECK(log.find("gemma3: blk.1.attn_output.bias is a bias, which arch/gemma3 does not add") !=
+          std::string::npos);
+
+    ts = gemma3_cpp_tensors(2);
+    ts.push_back(q8_rows("blk.0.attn_qkv.weight", 96));
+    CHECK_EQ(open_with(kvs, ts, &log), (int)RAD_E_FORMAT);
+    CHECK(log.find("blk.0.attn_qkv.weight is q|k|v as one tensor") != std::string::npos);
+
+    for (const char* odd : { "blk.0.layer_output_scale.weight", "blk.2.attn_norm.weight",
+                             "rope_freqs.weight" }) {
+        ts = gemma3_cpp_tensors(2);
+        ts.push_back(shifted_norm(odd, 32));
+        CHECK_EQ(open_with(kvs, ts, &log), (int)RAD_E_FORMAT);
+        CHECK(log.find(std::string("gemma3: '") + odd + "' is no tensor of llama.cpp's gemma3 "
+                       "layout this reader knows (blocks 0..1)") != std::string::npos);
+    }
+}
+
 namespace rad {
 struct GenSampling;
 /* core/engine_priv.h: the order the engine takes a request's default sampling in. */
