@@ -3581,6 +3581,126 @@ TEST(a_llama_gguf_the_plugin_would_serve_otherwise_is_refused) {
     CHECK(log.find("attention.key_length 8, attention.value_length 16") != std::string::npos);
 }
 
+/* conversion/llama.py writes a Llama 3 rope_scaling as rope_freqs.weight and no keys; its four
+ * parameters are recovered from the tensor and stated as rope_scaling for arch/llama_fp8, and the
+ * tensor is left out. One that is not llama3 scaling is refused, not served unscaled. */
+namespace {
+
+/* rope_freqs.weight as the converter computes it (generate_extra_tensors), in f32 as torch does. */
+GTensor rope_freqs(double theta, int64_t hd, double factor, double lo, double hi, double orig) {
+    GTensor t{ "rope_freqs.weight", 0, { (uint64_t)(hd / 2) }, {} };
+    for (int64_t i = 0; i < hd / 2; ++i) {
+        const float freq = 1.0f / std::pow((float)theta, (float)(2 * i) / (float)hd);
+        const float wl = (float)(2.0 * M_PI) / freq;
+        float v;
+        if (wl < (float)(orig / hi)) v = 1.0f;
+        else if (wl > (float)(orig / lo)) v = (float)factor;
+        else {
+            const float sm = ((float)orig / wl - (float)lo) / (float)(hi - lo);
+            v = 1.0f / ((1.0f - sm) / (float)factor + sm);
+        }
+        const uint8_t* p = (const uint8_t*)&v;
+        t.bytes.insert(t.bytes.end(), p, p + 4);
+    }
+    return t;
+}
+
+}  /* namespace */
+
+TEST(a_llama_gguf_rope_freqs_becomes_llama3_rope_scaling) {
+    auto open_with = [](std::vector<GKv> kvs, const GTensor& rf, Checkpoint* ck, std::string* log) {
+        const std::string path = fresh_dir() + "/llama.gguf";
+        if (!write_gguf(path, kvs, { rows_tagged("token_embd.weight", 5, 128), rf }))
+            return (int)RAD_E_IO;
+        const Log was = log_level();
+        log_set_level(Log::Info);
+        int rc = -1;
+        *log = stderr_of([&] { rc = ck->open(path); });
+        log_set_level(was);
+        return rc;
+    };
+    const std::vector<GKv> kvs = llama_cpp_kvs(2, 128, 2, 1, 64, 32);
+    auto key = [](const Checkpoint& ck, const char* k) {
+        const char* v = ck.meta().get(std::string("rope_scaling.") + k);
+        return v ? std::string(v) : std::string("(none)");
+    };
+    std::string log;
+
+    /* Llama 3.2's: factor 32, low 1, high 4, original 8192 at theta 500000. */
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(open_with(kvs, rope_freqs(500000.0, 64, 32.0, 1.0, 4.0, 8192.0), &ck, &log),
+                   RAD_OK);
+        CHECK_EQ(key(ck, "rope_type"), std::string("llama3"));
+        CHECK_EQ(key(ck, "factor"), std::string("32"));
+        CHECK_EQ(key(ck, "low_freq_factor"), std::string("1"));
+        CHECK_EQ(key(ck, "high_freq_factor"), std::string("4"));
+        CHECK_EQ(key(ck, "original_max_position_embeddings"), std::string("8192"));
+        CHECK(log.find("llama: rope_freqs.weight is llama3 rotary scaling: factor 32, "
+                       "low_freq_factor 1, high_freq_factor 4, original context 8192 (each of its "
+                       "32 entries recomputed within 1e-5)") != std::string::npos);
+        CHECK(ck.find("rope_freqs.weight") == nullptr);
+        CHECK(ck.find("model.embed_tokens.weight") != nullptr);
+    }
+    /* Other low and high factors come back from the blended entries. */
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(open_with(kvs, rope_freqs(500000.0, 64, 8.0, 2.0, 16.0, 8192.0), &ck, &log),
+                   RAD_OK);
+        CHECK_EQ(key(ck, "factor"), std::string("8"));
+        CHECK_NEAR(std::atof(key(ck, "low_freq_factor").c_str()), 2.0, 1e-4);
+        CHECK_NEAR(std::atof(key(ck, "high_freq_factor").c_str()), 16.0, 1e-3);
+    }
+    /* The file's original context where it states one. */
+    {
+        std::vector<GKv> k2 = kvs;
+        k2.push_back({ "llama.rope.scaling.original_context_length", 4, 4096, {} });
+        Checkpoint ck;
+        REQUIRE_EQ(open_with(k2, rope_freqs(500000.0, 64, 16.0, 1.0, 4.0, 4096.0), &ck, &log),
+                   RAD_OK);
+        CHECK_EQ(key(ck, "original_max_position_embeddings"), std::string("4096"));
+        CHECK_EQ(key(ck, "low_freq_factor"), std::string("1"));
+        CHECK_EQ(key(ck, "high_freq_factor"), std::string("4"));
+    }
+    /* Every entry 1 divides nothing: no scaling stated. */
+    {
+        Checkpoint ck;
+        REQUIRE_EQ(open_with(kvs, rope_freqs(500000.0, 64, 1.0, 1.0, 4.0, 8192.0), &ck, &log),
+                   RAD_OK);
+        CHECK_EQ(key(ck, "rope_type"), std::string("(none)"));
+        CHECK(log.find("rope_freqs.weight divides no frequency") != std::string::npos);
+        CHECK(ck.find("rope_freqs.weight") == nullptr);
+    }
+    /* Not llama3 scaling, the wrong size, or a second scaling stated: refused. */
+    {
+        GTensor odd = rope_freqs(500000.0, 64, 32.0, 1.0, 4.0, 8192.0);
+        const float v = 3.0f;
+        std::memcpy(odd.bytes.data(), &v, 4);
+        Checkpoint ck;
+        CHECK_EQ(open_with(kvs, odd, &ck, &log), (int)RAD_E_UNSUPPORTED);
+        CHECK(log.find("llama: rope_freqs.weight (factors 1 to 32) is not the converter's llama3 "
+                       "rotary scaling at rope.freq_base 500000 and original context 8192") !=
+              std::string::npos);
+    }
+    {
+        GTensor small = rope_freqs(500000.0, 32, 32.0, 1.0, 4.0, 8192.0);
+        Checkpoint ck;
+        CHECK_EQ(open_with(kvs, small, &ck, &log), (int)RAD_E_FORMAT);
+        CHECK(log.find("llama: rope_freqs.weight is not 32 f32 values (head_dim / 2)") !=
+              std::string::npos);
+    }
+    {
+        std::vector<GKv> k2 = kvs;
+        k2.push_back({ "llama.rope.scaling.type", 8, 0, { "linear" } });
+        k2.push_back({ "llama.rope.scaling.factor", 6, 2.0, {} });
+        Checkpoint ck;
+        CHECK_EQ(open_with(k2, rope_freqs(500000.0, 64, 32.0, 1.0, 4.0, 8192.0), &ck, &log),
+                 (int)RAD_E_UNSUPPORTED);
+        CHECK(log.find("llama: the GGUF states a rotary scaling (linear) and rope_freqs.weight "
+                       "both") != std::string::npos);
+    }
+}
+
 namespace rad {
 struct GenSampling;
 /* core/engine_priv.h: the order the engine takes a request's default sampling in. */

@@ -968,10 +968,102 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
                     "not");
             return RAD_E_UNSUPPORTED;
         }
-        if (tensor("rope_freqs.weight")) {
-            RAD_ERR("llama: rope_freqs.weight scales the rotary frequencies (the converter's form "
-                    "of rope_scaling), which this reader does not turn back into config keys");
-            return RAD_E_UNSUPPORTED;
+        /* conversion/llama.py writes a rope_scaling of rope_type llama3 as rope_freqs.weight, each
+         * rotary frequency's divisor, computed from factor, low_freq_factor, high_freq_factor and
+         * original_max_position_embeddings, and no keys. The four are recovered from it and stated
+         * as rope_scaling, which arch/llama_fp8 reads as a release's config.json; the tensor is then
+         * recomputed from them as the converter computes it, entry for entry, and one that does not
+         * come back is refused rather than served unscaled. Only the factor and the two ratios
+         * original / low and original / high are in the tensor, so the original context is the
+         * file's rope.scaling.original_context_length or llama.cpp's default 8192, and low and high
+         * are what that context needs: any such triple scales every frequency alike. */
+        const GgufTensor* rf = nullptr;
+        const GgufFile* rf_file = &g;
+        if (!(rf = g.tensor("rope_freqs.weight")))
+            for (const GgufFile* p : parts)
+                if ((rf = p->tensor("rope_freqs.weight"))) { rf_file = p; break; }
+        if (rf) {
+            const int64_t half = m.head_dim / 2;
+            const float* f = rf->ggml_type == 0 && rf->n_dims == 1 && (int64_t)rf->ne[0] == half
+                                 ? (const float*)rf_file->tensor_data(*rf) : nullptr;
+            if (!f) {
+                RAD_ERR("llama: rope_freqs.weight is not %lld f32 values (head_dim / 2)",
+                        (long long)half);
+                return RAD_E_FORMAT;
+            }
+            if (out->has("rope_scaling.type")) {
+                RAD_ERR("llama: the GGUF states a rotary scaling (%s) and rope_freqs.weight both",
+                        out->get("rope_scaling.type"));
+                return RAD_E_UNSUPPORTED;
+            }
+            double factor = 0.0, least = 0.0;
+            for (int64_t i = 0; i < half; ++i) {
+                factor = i ? std::max(factor, (double)f[i]) : (double)f[i];
+                least  = i ? std::min(least, (double)f[i]) : (double)f[i];
+            }
+            const double theta = m.rope_theta;
+            const double orig = (double)gi("rope.scaling.original_context_length", 8192);
+            /* torch's f32 1 / base ** (arange(0, dim, 2) / dim), as the converter computes it */
+            auto inv = [&](int64_t i) {
+                const float e = (float)(2 * i) / (float)m.head_dim;
+                return (double)(1.0f / (float)std::pow(theta, (double)e));
+            };
+            auto scaled = [&](double lo, double hi, int64_t i) {
+                const double wl = 2.0 * M_PI / inv(i);
+                if (wl < orig / hi) return 1.0;
+                if (wl > orig / lo) return factor;
+                const double sm = (orig / wl - lo) / (hi - lo);
+                return 1.0 / ((1.0 - sm) / factor + sm);
+            };
+            auto matches = [&](double lo, double hi) {
+                if (!(lo > 0.0) || !(hi > lo)) return false;
+                for (int64_t i = 0; i < half; ++i)
+                    if (!(std::fabs(scaled(lo, hi, i) - f[i]) <= 1e-5 * f[i])) return false;
+                return true;
+            };
+            if (least == 1.0 && factor == 1.0) {
+                RAD_INFO("llama: rope_freqs.weight divides no frequency (every entry 1); the "
+                         "rotary is unscaled");
+            } else {
+                /* Meta's low 1 and high 4 first (Llama 3.1 to 3.3); else the two the blended
+                 * entries fix: their smooth s = (1/f - 1/factor) / (1 - 1/factor) is
+                 * orig / (2 pi (high - low)) * inv - low / (high - low), linear in inv. */
+                double lo = 1.0, hi = 4.0;
+                bool ok = least >= 1.0 && factor > 1.0 && matches(lo, hi);
+                if (!ok && least >= 1.0 && factor > 1.0) {
+                    std::vector<std::pair<double, double>> pts;   /* (inv, s) */
+                    for (int64_t i = 0; i < half; ++i)
+                        if (f[i] > 1.0f && (double)f[i] < factor)
+                            pts.push_back({ inv(i), (1.0 / f[i] - 1.0 / factor) /
+                                                    (1.0 - 1.0 / factor) });
+                    if (pts.size() >= 2 && pts.front().first != pts.back().first) {
+                        const auto& a0 = pts.front();
+                        const auto& a1 = pts.back();
+                        const double A = (a1.second - a0.second) / (a1.first - a0.first);
+                        const double B = a0.second - A * a0.first;
+                        const double width = orig / (2.0 * M_PI * A);
+                        lo = -B * width;
+                        hi = lo + width;
+                        ok = std::isfinite(lo) && std::isfinite(hi) && matches(lo, hi);
+                    }
+                }
+                if (!ok) {
+                    RAD_ERR("llama: rope_freqs.weight (factors %g to %g) is not the converter's "
+                            "llama3 rotary scaling at rope.freq_base %g and original context %g, "
+                            "so it is refused rather than served unscaled", least, factor, theta,
+                            orig);
+                    return RAD_E_UNSUPPORTED;
+                }
+                out->kv("rope_scaling.rope_type", "llama3");
+                out->kv("rope_scaling.factor", fmt("%.9g", factor));
+                out->kv("rope_scaling.low_freq_factor", fmt("%.9g", lo));
+                out->kv("rope_scaling.high_freq_factor", fmt("%.9g", hi));
+                out->kv("rope_scaling.original_max_position_embeddings", fmt("%.9g", orig));
+                RAD_INFO("llama: rope_freqs.weight is llama3 rotary scaling: factor %g, "
+                         "low_freq_factor %.9g, high_freq_factor %.9g, original context %g (each "
+                         "of its %lld entries recomputed within 1e-5)", factor, lo, hi, orig,
+                         (long long)half);
+            }
         }
         /* llama.cpp's graph takes the embedding as the head where the file has no output.weight;
          * the plugin maps it the same way, and its drafter reads the config key. */
@@ -7568,8 +7660,9 @@ int Checkpoint::llama_cpp_layouts() {
      * rows are put back: row h*hd + i*hd/2 + j from row h*hd + 2j + i. Whole rows move, so a block
      * type keeps its blocks byte for byte. A file from Mistral's own format (conversion/mistral.py,
      * which does not permute) holds the same interleaved order, which llama.cpp's graph assumes of
-     * every llama file. A bias, a fused attn_qkv and a tensor of no name this knows are refused
-     * by name: the plugin reads none. */
+     * every llama file. rope_freqs.weight, which meta_from_gguf states as rope_scaling, is left
+     * out. A bias, a fused attn_qkv and a tensor of no name this knows are refused by name: the
+     * plugin reads none. */
     static const struct { const char* gguf; const char* rel; } kLayer[] = {
         { "attn_norm.weight",   "input_layernorm.weight" },
         { "attn_q.weight",      "self_attn.q_proj.weight" },
@@ -7601,9 +7694,14 @@ int Checkpoint::llama_cpp_layouts() {
         return RAD_OK;
     };
     int64_t n_named = 0, n_permuted = 0;
+    auto dropped = tensors_.end();
     for (size_t at = 0; at < tensors_.size(); ++at) {
         SrcTensor& t = tensors_[at];
         const std::string n = t.name;
+        if (n == "rope_freqs.weight") {
+            dropped = tensors_.begin() + (std::ptrdiff_t)at;
+            continue;
+        }
         std::string to, suffix;
         if (n == "token_embd.weight") to = "model.embed_tokens.weight";
         else if (n == "output_norm.weight") to = "model.norm.weight";
@@ -7642,6 +7740,12 @@ int Checkpoint::llama_cpp_layouts() {
         t.name = to;
         index_.emplace(to, at);
         ++n_named;
+    }
+    /* rope_freqs.weight is stated as rope_scaling (meta_from_gguf), which the plugin reads. */
+    if (dropped != tensors_.end()) {
+        tensors_.erase(dropped);
+        index_.clear();
+        for (size_t i = 0; i < tensors_.size(); ++i) index_.emplace(tensors_[i].name, i);
     }
     RAD_INFO("llama: %lld GGUF tensors read under LlamaForCausalLM's names, the rows of %lld q and "
              "k projections back in its rotary order", (long long)n_named, (long long)n_permuted);
