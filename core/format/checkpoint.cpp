@@ -603,6 +603,14 @@ static int64_t qwen4exp_table_divisor(const GgufFile& g, int64_t rows) {
     return 0;
 }
 
+/* A llama GGUF in llama.cpp's tensor names (it has its embedding or first norm under them), which
+ * Checkpoint::llama_cpp_layouts reads under the release's names for the stock arch/llama_fp8. A
+ * llama file in other names is read as it is. `find` looks a name up across a split's parts. */
+template <class Find>
+static bool gguf_llama_cpp_named(const std::string& arch, Find&& find) {
+    return arch == "llama" && (find("token_embd.weight") || find("blk.0.attn_norm.weight"));
+}
+
 int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
@@ -930,6 +938,46 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         out->kv("score_function", gating);
     }
 
+    /* LlamaForCausalLM and its kin as llama.cpp converts them (conversion/llama.py, and Mistral's
+     * own format through conversion/mistral.py), read for the stock arch/llama_fp8 under the
+     * release's tensor names (Checkpoint::llama_cpp_layouts). llama.cpp's graph
+     * (src/models/llama.cpp) is the plugin's: RMS norms, SwiGLU, keys, values and the rotary at one
+     * head width, an untied head or the embedding as the head. What the plugin would run
+     * differently is refused here or, by tensor name, in llama_cpp_layouts. */
+    const bool llama_cpp = gguf_llama_cpp_named(a, tensor);
+    if (llama_cpp) {
+        const int64_t vl  = gi("attention.value_length", m.head_dim);
+        const int64_t rot = gi("rope.dimension_count", m.head_dim);
+        if (m.head_dim <= 0 || (m.head_dim & 1) || vl != m.head_dim || rot != m.head_dim) {
+            RAD_ERR("llama: attention.key_length %lld, attention.value_length %lld and "
+                    "rope.dimension_count %lld are not one even width; arch/llama_fp8 reads keys "
+                    "and values of one width and rotates the whole head", (long long)m.head_dim,
+                    (long long)vl, (long long)rot);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (m.n_expert > 0) {
+            RAD_ERR("llama: the GGUF states %lld routed experts; arch/llama_fp8 serves the dense "
+                    "graph", (long long)m.n_expert);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* llama.cpp undoes a Hadamard folding of the weights in its matrix products
+         * (load_hparams_hadamard); the folded weights alone are another model. */
+        if (g.find("prism.hadamard.version")) {
+            RAD_ERR("llama: the GGUF's weights are folded with a Walsh-Hadamard transform "
+                    "(prism.hadamard.*), which llama.cpp undoes at run time and this reader does "
+                    "not");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (tensor("rope_freqs.weight")) {
+            RAD_ERR("llama: rope_freqs.weight scales the rotary frequencies (the converter's form "
+                    "of rope_scaling), which this reader does not turn back into config keys");
+            return RAD_E_UNSUPPORTED;
+        }
+        /* llama.cpp's graph takes the embedding as the head where the file has no output.weight;
+         * the plugin maps it the same way, and its drafter reads the config key. */
+        out->kv("tie_word_embeddings", tensor("output.weight") ? "0" : "1");
+    }
+
     /* Everything else, stringified, for the plugin. Arrays are summarised (small integer arrays
      * spelled out); tokenizer keys are skipped, since the vocab has its own section. */
     for (const GgufKV& kv : g.kv()) {
@@ -954,10 +1002,12 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
 
     /* The descriptor a safetensors release would carry. A float file type (0 all F32, 1 mostly
      * F16, 32 mostly BF16) is unquantised and selects the bf16 plugin; any other names its
-     * quantisation, which no plugin serves directly. */
+     * quantisation, which no plugin serves directly. A llama file in llama.cpp's names takes the
+     * unquantised one whatever its blocks: it is read for the stock plugin's dense claim, and the
+     * recipe casts or re-quantises what that plugin does not read as stored. */
     int64_t ftype = 0;
     const bool typed = g.get_i64("general.file_type", &ftype);
-    out->quant = !typed || ftype == 0 || ftype == 1 || ftype == 32
+    out->quant = llama_cpp || !typed || ftype == 0 || ftype == 1 || ftype == 32
                      ? std::string() : fmt("gguf_ftype_%lld", (long long)ftype);
     out->finish();
     return RAD_OK;
@@ -1085,6 +1135,8 @@ int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(meta_from_gguf(gguf_, &meta_, parts));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
+    if (gguf_llama_cpp_named(meta_.arch, [&](const char* n) { return find(n) != nullptr; }))
+        RAD_TRY(llama_cpp_layouts());
     return RAD_OK;
 }
 
@@ -7505,6 +7557,94 @@ int Checkpoint::qwen4exp_layouts() {
         }
         add_f32(fmt("blk.%lld.ssm_a_log", (long long)l), sa->shape, std::move(a));
     }
+    return RAD_OK;
+}
+
+int Checkpoint::llama_cpp_layouts() {
+    /* llama.cpp's llama tensors under the names arch/llama_fp8 reads (LlamaForCausalLM's), with the
+     * converter's one change of layout undone. LlamaModel.permute interleaves each q and k head's
+     * two rotary halves, so that llama.cpp's rotary (LLAMA_ROPE_TYPE_NORM) pairs dimensions 2j and
+     * 2j+1; the plugin rotates the halves j and j + hd/2, as transformers does, so each head's
+     * rows are put back: row h*hd + i*hd/2 + j from row h*hd + 2j + i. Whole rows move, so a block
+     * type keeps its blocks byte for byte. A file from Mistral's own format (conversion/mistral.py,
+     * which does not permute) holds the same interleaved order, which llama.cpp's graph assumes of
+     * every llama file. A bias, a fused attn_qkv and a tensor of no name this knows are refused
+     * by name: the plugin reads none. */
+    static const struct { const char* gguf; const char* rel; } kLayer[] = {
+        { "attn_norm.weight",   "input_layernorm.weight" },
+        { "attn_q.weight",      "self_attn.q_proj.weight" },
+        { "attn_k.weight",      "self_attn.k_proj.weight" },
+        { "attn_v.weight",      "self_attn.v_proj.weight" },
+        { "attn_output.weight", "self_attn.o_proj.weight" },
+        { "ffn_norm.weight",    "post_attention_layernorm.weight" },
+        { "ffn_gate.weight",    "mlp.gate_proj.weight" },
+        { "ffn_up.weight",      "mlp.up_proj.weight" },
+        { "ffn_down.weight",    "mlp.down_proj.weight" } };
+    const int64_t hd = meta_.m.head_dim, n_layers = meta_.m.n_layers;
+    auto unpermute = [&](SrcTensor& t, int64_t heads) -> int {
+        const int64_t rows = t.shape.size() == 2 ? t.shape[0] : 0;
+        if (heads <= 0 || hd <= 0 || (hd & 1) || rows != heads * hd || t.bytes % rows) {
+            RAD_ERR("llama: %s is not %lld heads of %lld rows", t.name.c_str(), (long long)heads,
+                    (long long)hd);
+            return RAD_E_SHAPE;
+        }
+        const int64_t rb = t.bytes / rows, half = hd / 2;
+        const uint8_t* src = (const uint8_t*)t.data;
+        std::vector<uint8_t> raw((size_t)t.bytes);
+        for (int64_t h = 0; h < heads; ++h)
+            for (int64_t i = 0; i < 2; ++i)
+                for (int64_t j = 0; j < half; ++j)
+                    std::memcpy(raw.data() + (h * hd + i * half + j) * rb,
+                                src + (h * hd + 2 * j + i) * rb, (size_t)rb);
+        t.owned_raw = std::move(raw);
+        t.data = t.owned_raw.data();
+        return RAD_OK;
+    };
+    int64_t n_named = 0, n_permuted = 0;
+    for (size_t at = 0; at < tensors_.size(); ++at) {
+        SrcTensor& t = tensors_[at];
+        const std::string n = t.name;
+        std::string to, suffix;
+        if (n == "token_embd.weight") to = "model.embed_tokens.weight";
+        else if (n == "output_norm.weight") to = "model.norm.weight";
+        else if (n == "output.weight") to = "lm_head.weight";
+        long long l = -1;
+        int used = 0;
+        if (to.empty() && std::sscanf(n.c_str(), "blk.%lld.%n", &l, &used) == 1 && used > 0 &&
+            l >= 0 && l < n_layers) {
+            suffix = n.substr((size_t)used);
+            for (const auto& e : kLayer)
+                if (suffix == e.gguf) to = fmt("model.layers.%lld.%s", l, e.rel);
+        }
+        if (to.empty()) {
+            if (n.ends_with(".bias"))
+                RAD_ERR("llama: %s is a bias, which arch/llama_fp8 does not add", n.c_str());
+            else if (suffix == "attn_qkv.weight")
+                RAD_ERR("llama: %s is q|k|v as one tensor (the converter's --fuse-qkv), which "
+                        "LlamaForCausalLM's names do not spell; convert the model without it",
+                        n.c_str());
+            else
+                RAD_ERR("llama: '%s' is no tensor of llama.cpp's llama layout this reader knows "
+                        "(blocks 0..%lld), so it is refused rather than left unread", n.c_str(),
+                        (long long)(n_layers - 1));
+            return RAD_E_FORMAT;
+        }
+        if (index_.count(to)) {
+            RAD_ERR("llama: %s would be read as %s, which the checkpoint already holds", n.c_str(),
+                    to.c_str());
+            return RAD_E_FORMAT;
+        }
+        if (suffix == "attn_q.weight" || suffix == "attn_k.weight") {
+            RAD_TRY(unpermute(t, suffix == "attn_q.weight" ? meta_.m.n_head : meta_.m.n_head_kv));
+            ++n_permuted;
+        }
+        index_.erase(n);
+        t.name = to;
+        index_.emplace(to, at);
+        ++n_named;
+    }
+    RAD_INFO("llama: %lld GGUF tensors read under LlamaForCausalLM's names, the rows of %lld q and "
+             "k projections back in its rotary order", (long long)n_named, (long long)n_permuted);
     return RAD_OK;
 }
 

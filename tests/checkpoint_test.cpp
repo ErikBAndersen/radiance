@@ -3365,6 +3365,222 @@ TEST(hyv3_gguf_metadata_normalizes_architecture_and_config_fields) {
     CHECK_EQ(std::string(sk.meta().get("first_k_dense_replace")), std::string("1"));
 }
 
+/* ------------------------------------------------------------------ llama.cpp's llama layout
+ *
+ * A llama GGUF in llama.cpp's names is read under LlamaForCausalLM's, for the stock arch/llama_fp8,
+ * with q's and k's rows put back in the release's rotary order. */
+namespace {
+
+/* A llama GGUF's keys as llama.cpp's converter writes them. */
+std::vector<GKv> llama_cpp_kvs(int64_t layers, int64_t hidden, int64_t heads, int64_t kv,
+                               int64_t hd, int64_t file_type) {
+    return {
+        { "general.architecture", 8, 0, { "llama" } },
+        { "general.file_type", 4, (double)file_type, {} },
+        { "llama.block_count", 4, (double)layers, {} },
+        { "llama.embedding_length", 4, (double)hidden, {} },
+        { "llama.attention.head_count", 4, (double)heads, {} },
+        { "llama.attention.head_count_kv", 4, (double)kv, {} },
+        { "llama.attention.key_length", 4, (double)hd, {} },
+        { "llama.attention.value_length", 4, (double)hd, {} },
+        { "llama.rope.dimension_count", 4, (double)hd, {} },
+        { "llama.feed_forward_length", 4, 64, {} },
+        { "llama.context_length", 4, 4096, {} },
+        { "llama.rope.freq_base", 6, 500000.0, {} },
+        { "llama.attention.layer_norm_rms_epsilon", 6, 1e-5, {} },
+        { "tokenizer.ggml.tokens", 9, 0, { "a", "b", "c", "<s>", "</s>" } },
+    };
+}
+
+/* F32 [rows, cols] (ne {cols, rows}) whose element (r, c) is r * 1000 + c. */
+GTensor rows_tagged(const std::string& name, uint64_t rows, uint64_t cols) {
+    GTensor t{ name, 0, { cols, rows }, {} };
+    for (uint64_t r = 0; r < rows; ++r)
+        for (uint64_t c = 0; c < cols; ++c) {
+            const float v = (float)(r * 1000 + c);
+            const uint8_t* p = (const uint8_t*)&v;
+            t.bytes.insert(t.bytes.end(), p, p + 4);
+        }
+    return t;
+}
+
+/* Q8_0 [rows, 32]: one block a row, row r's scale r + 1 and its codes j - 16. */
+GTensor q8_rows(const std::string& name, uint64_t rows) {
+    GTensor t{ name, 8, { 32, rows }, {} };
+    for (uint64_t r = 0; r < rows; ++r) {
+        const uint16_t d = h16((float)(r + 1));
+        t.bytes.push_back((uint8_t)d);
+        t.bytes.push_back((uint8_t)(d >> 8));
+        for (int j = 0; j < 32; ++j) t.bytes.push_back((uint8_t)(int8_t)(j - 16));
+    }
+    return t;
+}
+
+/* Two layers at hidden 32, four query heads and two key heads of width 8: layer 0's q in F32,
+ * layer 1's in Q8_0, a separate head. */
+std::vector<GTensor> llama_cpp_tensors() {
+    std::vector<GTensor> ts = { rows_tagged("token_embd.weight", 5, 32),
+                                rows_tagged("output_norm.weight", 1, 32),
+                                rows_tagged("output.weight", 5, 32) };
+    ts[1].ne = { 32 };
+    for (int l = 0; l < 2; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        ts.push_back(rows_tagged(b + "attn_norm.weight", 1, 32));
+        ts.back().ne = { 32 };
+        ts.push_back(l == 0 ? rows_tagged(b + "attn_q.weight", 32, 32) : q8_rows(b + "attn_q.weight", 32));
+        ts.push_back(rows_tagged(b + "attn_k.weight", 16, 32));
+        ts.push_back(rows_tagged(b + "attn_v.weight", 16, 32));
+        ts.push_back(rows_tagged(b + "attn_output.weight", 32, 32));
+        ts.push_back(rows_tagged(b + "ffn_norm.weight", 1, 32));
+        ts.back().ne = { 32 };
+        ts.push_back(rows_tagged(b + "ffn_gate.weight", 64, 32));
+        ts.push_back(rows_tagged(b + "ffn_up.weight", 64, 32));
+        ts.push_back(rows_tagged(b + "ffn_down.weight", 32, 64));
+    }
+    return ts;
+}
+
+}  /* namespace */
+
+TEST(a_llama_gguf_in_llama_cpp_names_reads_under_the_release_names) {
+    const std::string path = fresh_dir() + "/llama.gguf";
+    REQUIRE(write_gguf(path, llama_cpp_kvs(2, 32, 4, 2, 8, 15), llama_cpp_tensors()));
+    const Log was = log_level();
+    log_set_level(Log::Info);
+    Checkpoint ck;
+    int rc = -1;
+    const std::string log = stderr_of([&] { rc = ck.open(path); });
+    log_set_level(was);
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK(log.find("llama: 21 GGUF tensors read under LlamaForCausalLM's names, the rows of 4 q "
+                   "and k projections back in its rotary order") != std::string::npos);
+    /* The stock plugin's dense claim, whatever the blocks (file type 15, Q4_K_M). */
+    CHECK_EQ(ck.meta().quant, std::string());
+    CHECK_EQ(std::string(ck.meta().get("tie_word_embeddings")), std::string("0"));
+    for (const char* n : { "model.embed_tokens.weight", "model.norm.weight", "lm_head.weight",
+                           "model.layers.1.input_layernorm.weight",
+                           "model.layers.1.self_attn.v_proj.weight",
+                           "model.layers.1.self_attn.o_proj.weight",
+                           "model.layers.1.post_attention_layernorm.weight",
+                           "model.layers.1.mlp.gate_proj.weight",
+                           "model.layers.1.mlp.up_proj.weight",
+                           "model.layers.1.mlp.down_proj.weight" })
+        CHECK(ck.find(n) != nullptr);
+    for (const SrcTensor& t : ck.tensors()) CHECK(!t.name.starts_with("blk."));
+
+    /* Row h*hd + i*hd/2 + j of the release is row h*hd + 2j + i of the file. */
+    auto file_row = [](int64_t r) {
+        const int64_t h = r / 8, i = (r % 8) / 4, j = r % 4;
+        return h * 8 + 2 * j + i;
+    };
+    const SrcTensor* q0 = ck.find("model.layers.0.self_attn.q_proj.weight");
+    const SrcTensor* k0 = ck.find("model.layers.0.self_attn.k_proj.weight");
+    const SrcTensor* v0 = ck.find("model.layers.0.self_attn.v_proj.weight");
+    REQUIRE(q0 && k0 && v0);
+    REQUIRE(q0->shape == (std::vector<int64_t>{ 32, 32 }));
+    REQUIRE(k0->shape == (std::vector<int64_t>{ 16, 32 }));
+    for (int64_t r = 0; r < 32; ++r)
+        for (int64_t c = 0; c < 32; c += 31) {
+            CHECK_EQ(((const float*)q0->data)[r * 32 + c], (float)(file_row(r) * 1000 + c));
+            if (r < 16) {
+                CHECK_EQ(((const float*)k0->data)[r * 32 + c], (float)(file_row(r) * 1000 + c));
+                CHECK_EQ(((const float*)v0->data)[r * 32 + c], (float)(r * 1000 + c));
+            }
+        }
+    /* A block type moves whole rows: Q8_0 row r is the file's row, its 34 bytes unchanged. */
+    const SrcTensor* q1 = ck.find("model.layers.1.self_attn.q_proj.weight");
+    REQUIRE(q1);
+    CHECK_EQ(q1->ggml, 8u);
+    CHECK_EQ(q1->bytes, (int64_t)(32 * 34));
+    const GTensor want = q8_rows("x", 32);
+    for (int64_t r = 0; r < 32; ++r)
+        CHECK(std::memcmp((const uint8_t*)q1->data + r * 34,
+                          want.bytes.data() + file_row(r) * 34, 34) == 0);
+
+    /* Q4_K_M and F16 files alike, and a llama file in other names keeps its own descriptor. */
+    const std::string p16 = fresh_dir() + "/f16.gguf";
+    REQUIRE(write_gguf(p16, llama_cpp_kvs(2, 32, 4, 2, 8, 1), llama_cpp_tensors()));
+    Checkpoint f16;
+    stderr_of([&] { rc = f16.open(p16); });
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(f16.meta().quant, std::string());
+    /* No output.weight: the embedding is the head. */
+    std::vector<GTensor> tied = llama_cpp_tensors();
+    tied.erase(tied.begin() + 2);
+    const std::string pt = fresh_dir() + "/tied.gguf";
+    REQUIRE(write_gguf(pt, llama_cpp_kvs(2, 32, 4, 2, 8, 15), tied));
+    Checkpoint tc;
+    stderr_of([&] { rc = tc.open(pt); });
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(std::string(tc.meta().get("tie_word_embeddings")), std::string("1"));
+    CHECK(tc.find("lm_head.weight") == nullptr);
+    const std::string other = fresh_dir() + "/other.gguf";
+    REQUIRE(write_gguf(other, llama_cpp_kvs(2, 32, 4, 2, 8, 15),
+                       { rows_tagged("model.embed_tokens.weight", 5, 32) }));
+    Checkpoint oc;
+    stderr_of([&] { rc = oc.open(other); });
+    REQUIRE_EQ(rc, RAD_OK);
+    CHECK_EQ(oc.meta().quant, std::string("gguf_ftype_15"));
+    CHECK(oc.find("model.embed_tokens.weight") != nullptr);
+}
+
+/* What arch/llama_fp8 would serve differently from llama.cpp's graph is refused, each by name. */
+TEST(a_llama_gguf_the_plugin_would_serve_otherwise_is_refused) {
+    auto open_with = [](const std::vector<GKv>& kvs, const std::vector<GTensor>& ts,
+                        std::string* log) {
+        const std::string path = fresh_dir() + "/llama.gguf";
+        if (!write_gguf(path, kvs, ts)) return (int)RAD_E_IO;
+        Checkpoint ck;
+        int rc = -1;
+        *log = stderr_of([&] { rc = ck.open(path); });
+        return rc;
+    };
+    const std::vector<GKv> kvs = llama_cpp_kvs(2, 32, 4, 2, 8, 15);
+    std::string log;
+
+    std::vector<GTensor> ts = llama_cpp_tensors();
+    ts.push_back(rows_tagged("blk.0.attn_output.bias", 1, 32));
+    ts.back().ne = { 32 };
+    CHECK_EQ(open_with(kvs, ts, &log), (int)RAD_E_FORMAT);
+    CHECK(log.find("llama: blk.0.attn_output.bias is a bias, which arch/llama_fp8 does not add") !=
+          std::string::npos);
+
+    ts = llama_cpp_tensors();
+    for (GTensor& t : ts)
+        if (t.name == "blk.0.attn_q.weight") t = rows_tagged("blk.0.attn_qkv.weight", 64, 32);
+    ts.erase(std::remove_if(ts.begin(), ts.end(), [](const GTensor& t) {
+                 return t.name == "blk.0.attn_k.weight" || t.name == "blk.0.attn_v.weight"; }),
+             ts.end());
+    CHECK_EQ(open_with(kvs, ts, &log), (int)RAD_E_FORMAT);
+    CHECK(log.find("blk.0.attn_qkv.weight is q|k|v as one tensor (the converter's --fuse-qkv)") !=
+          std::string::npos);
+
+    for (const char* odd : { "blk.0.attn_rot_embd", "blk.2.attn_norm.weight", "rope_factors_long.weight" }) {
+        ts = llama_cpp_tensors();
+        ts.push_back(rows_tagged(odd, 1, 32));
+        CHECK_EQ(open_with(kvs, ts, &log), (int)RAD_E_FORMAT);
+        CHECK(log.find(std::string("llama: '") + odd + "' is no tensor of llama.cpp's llama layout "
+                       "this reader knows (blocks 0..1)") != std::string::npos);
+    }
+
+    std::vector<GKv> k2 = kvs;
+    k2.push_back({ "llama.expert_count", 4, 8, {} });
+    k2.push_back({ "llama.expert_used_count", 4, 2, {} });
+    CHECK_EQ(open_with(k2, llama_cpp_tensors(), &log), (int)RAD_E_UNSUPPORTED);
+    CHECK(log.find("llama: the GGUF states 8 routed experts") != std::string::npos);
+
+    k2 = kvs;
+    k2.push_back({ "prism.hadamard.version", 4, 1, {} });
+    CHECK_EQ(open_with(k2, llama_cpp_tensors(), &log), (int)RAD_E_UNSUPPORTED);
+    CHECK(log.find("prism.hadamard.*") != std::string::npos);
+
+    k2 = kvs;
+    for (GKv& kv : k2)
+        if (kv.key == "llama.attention.value_length") kv.num = 16;
+    CHECK_EQ(open_with(k2, llama_cpp_tensors(), &log), (int)RAD_E_UNSUPPORTED);
+    CHECK(log.find("attention.key_length 8, attention.value_length 16") != std::string::npos);
+}
+
 namespace rad {
 struct GenSampling;
 /* core/engine_priv.h: the order the engine takes a request's default sampling in. */

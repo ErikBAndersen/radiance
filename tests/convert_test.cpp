@@ -1556,6 +1556,105 @@ TEST(a_rule_that_declines_a_gguf_block_tensor_is_an_error) {
     CHECK(!exists(d / "g.rad"));
 }
 
+/* The tiny LLaMA as llama.cpp's converter writes it (conversion/llama.py): llama.cpp's tensor
+ * names, q's and k's rows permuted by LlamaModel.permute for llama.cpp's interleaved rotary, the
+ * norms widened to F32 and the rest kept bf16. Read for arch/llama_fp8 under the release's names,
+ * it converts with the same recipe to the same weights as the safetensors, byte for byte, except
+ * the norms: each is kept as its checkpoint stores it (F32 here, bf16 in the release), so their
+ * planes differ and their values do not. */
+TEST(a_llama_gguf_in_llama_cpp_layout_converts_as_its_safetensors) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_llama_cpp");
+    const tiny::Llama s;
+    const std::vector<ggufw::GKv> kvs = {
+        { "general.architecture", 8, 0, { "llama" } },
+        { "general.file_type", 4, 32, {} },
+        { "llama.block_count", 4, (double)s.layers, {} },
+        { "llama.embedding_length", 4, (double)s.hidden, {} },
+        { "llama.attention.head_count", 4, (double)s.heads, {} },
+        { "llama.attention.head_count_kv", 4, (double)s.kv_heads, {} },
+        { "llama.attention.key_length", 4, (double)s.head_dim, {} },
+        { "llama.attention.value_length", 4, (double)s.head_dim, {} },
+        { "llama.rope.dimension_count", 4, (double)s.head_dim, {} },
+        { "llama.feed_forward_length", 4, (double)s.ffn, {} },
+        { "llama.context_length", 4, (double)s.ctx, {} },
+        { "llama.vocab_size", 4, (double)s.vocab, {} },
+        { "llama.rope.freq_base", 6, 10000.0, {} },
+        { "llama.attention.layer_norm_rms_epsilon", 6, 1e-5, {} },
+    };
+    /* LlamaModel.permute: reshape(heads, 2, hd/2, K).swapaxes(1, 2), so row h*hd + 2j + i of
+     * the file is row h*hd + i*hd/2 + j of the release. */
+    auto permute = [&](const tiny::Tensor& t, int64_t heads) {
+        const int64_t rows = t.shape[0], rb = (int64_t)t.bytes.size() / rows, hd = rows / heads;
+        std::vector<uint8_t> out(t.bytes.size());
+        for (int64_t h = 0; h < heads; ++h)
+            for (int64_t i = 0; i < 2; ++i)
+                for (int64_t j = 0; j < hd / 2; ++j)
+                    std::memcpy(out.data() + (h * hd + 2 * j + i) * rb,
+                                t.bytes.data() + (h * hd + i * hd / 2 + j) * rb, (size_t)rb);
+        return out;
+    };
+    auto widen = [](const tiny::Tensor& t) {
+        std::vector<uint8_t> out(t.bytes.size() * 2);
+        for (size_t i = 0; i < t.bytes.size() / 2; ++i) {
+            const uint32_t u = (uint32_t)(t.bytes[2 * i] | t.bytes[2 * i + 1] << 8) << 16;
+            std::memcpy(out.data() + 4 * i, &u, 4);
+        }
+        return out;
+    };
+    static const std::pair<const char*, const char*> kLayer[] = {
+        { "input_layernorm.weight", "attn_norm.weight" },
+        { "self_attn.q_proj.weight", "attn_q.weight" },
+        { "self_attn.k_proj.weight", "attn_k.weight" },
+        { "self_attn.v_proj.weight", "attn_v.weight" },
+        { "self_attn.o_proj.weight", "attn_output.weight" },
+        { "post_attention_layernorm.weight", "ffn_norm.weight" },
+        { "mlp.gate_proj.weight", "ffn_gate.weight" },
+        { "mlp.up_proj.weight", "ffn_up.weight" },
+        { "mlp.down_proj.weight", "ffn_down.weight" } };
+    std::vector<ggufw::GTensor> ts;
+    for (const auto& [name, t] : w.src) {
+        std::string to;
+        if (name == "model.embed_tokens.weight") to = "token_embd.weight";
+        else if (name == "model.norm.weight") to = "output_norm.weight";
+        else if (name == "lm_head.weight") to = "output.weight";
+        for (int64_t l = 0; l < s.layers; ++l)
+            for (const auto& [rel, cpp] : kLayer)
+                if (name == "model.layers." + std::to_string(l) + "." + rel)
+                    to = "blk." + std::to_string(l) + "." + cpp;
+        REQUIRE(!to.empty());
+        ggufw::GTensor g{ to, 30u, {}, t.bytes };
+        g.ne.assign(t.shape.rbegin(), t.shape.rend());
+        if (t.shape.size() == 1) { g.type = 0; g.bytes = widen(t); }
+        if (to.ends_with("attn_q.weight")) g.bytes = permute(t, s.heads);
+        if (to.ends_with("attn_k.weight")) g.bytes = permute(t, s.kv_heads);
+        ts.push_back(std::move(g));
+    }
+    REQUIRE(ggufw::write_gguf(d / "llama.gguf", kvs, ts));
+    std::string log;
+    REQUIRE_EQ(convert(d / "llama.gguf", { "-o", d / "g.rad", "--recipe", w.recipe, "--tokenizer",
+                                           w.ckpt + "/tokenizer.json" }, &log), 0);
+    CHECK(log.find("q and k projections back in its rotary order") != std::string::npos);
+    RadFile a, b;
+    REQUIRE_EQ(a.open(w.base.c_str()), RAD_OK);
+    REQUIRE_EQ(b.open((d / "g.rad").c_str()), RAD_OK);
+    CHECK_EQ(a.entry_count(), b.entry_count());
+    const std::vector<std::string> diff = differing_weights(a, b);
+    CHECK_EQ(diff.size(), (size_t)(2 * s.layers + 1));
+    for (const std::string& n : diff) {
+        const RadFileEntry* ea = a.find(n);
+        const RadFileEntry* eb = b.find(n);
+        REQUIRE(ea && eb);
+        const bool norm = n.ends_with("_norm.weight");
+        if (!norm) fprintf(stderr, "    differs: %s\n", n.c_str());
+        CHECK(norm);
+        const std::vector<float> va = decode(a, *ea);
+        CHECK(!va.empty());
+        CHECK(va == decode(b, *eb));
+    }
+}
+
 /* ================================================================== an int4 release */
 
 namespace {

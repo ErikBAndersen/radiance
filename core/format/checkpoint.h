@@ -368,6 +368,10 @@ private:
      * multipliers, the per-head vocabulary sizes and their prefix-sum offsets. The plugin reads
      * them as int64 weights, so this adds the three small tensors under the names it declares. */
     int qwen4exp_layouts();
+    /* A llama GGUF in llama.cpp's names under LlamaForCausalLM's, which the stock arch/llama_fp8
+     * reads: q's and k's rows put back in the release's rotary order (the converter's
+     * LlamaModel.permute undone, whole rows moved), every other tensor re-spelled as it is. */
+    int llama_cpp_layouts();
     /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
      * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
      * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the
