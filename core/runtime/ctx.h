@@ -336,23 +336,37 @@ public:
      * checkpoint slot; per KV group, the sequence's committed state slot (-1: not stateful), the
      * group's offset in the stage and its bytes a layer. Disarmed (stage null) for every other
      * step. */
+    /* Several checkpoints inside the step (--checkpoint-inside, rad_ckpt_snap_at): `cuts` are
+     * their rows, ascending, the first the batch's ckpt_cut, and checkpoint k's snapshot is the
+     * stage's k-th, `stride` bytes after the one before (KVManager::ckpt_stage(k)). One cut for the
+     * single checkpoint rad_ckpt_snap takes. */
     void set_ckpt_snap(void* stage, const std::vector<int32_t>& slot,
-                       const std::vector<int64_t>& off, const std::vector<int64_t>& lb) {
+                       const std::vector<int64_t>& off, const std::vector<int64_t>& lb,
+                       const int32_t* cuts = nullptr, int n_cuts = 0, int64_t stride = 0) {
         snap_stage_ = stage;
         snap_slot_ = slot;
         snap_off_ = off;
         snap_lb_ = lb;
-        snap_done_.resize(kv_.size());
-        for (size_t g = 0; g < kv_.size(); ++g) snap_done_[g].assign(kv_[g].layer_slot.size(), 0);
+        snap_stride_ = stride;
+        snap_cuts_.assign(cuts, cuts + (cuts && n_cuts > 0 ? n_cuts : 0));
+        const size_t n = std::max<size_t>(snap_cuts_.size(), 1);
+        snap_done_.assign(n, {});
+        for (auto& d : snap_done_) {
+            d.resize(kv_.size());
+            for (size_t g = 0; g < kv_.size(); ++g) d[g].assign(kv_[g].layer_slot.size(), 0);
+        }
     }
-    int ckpt_snap(rad_kvgroup g, int layer);
+    int ckpt_snap(rad_kvgroup g, int layer) { return ckpt_snap_at(g, layer, 0); }
+    int ckpt_snap_at(rad_kvgroup g, int layer, int k);
+    /* The armed step's cuts (rad_ckpt_cuts): their count, the rows into *rows; 0 unarmed. */
+    int ckpt_cuts(const int32_t** rows) const;
     /* Whether the armed step snapshotted group `g`'s pool layer `li` (a group-local index, as the
-     * stage lays it out); a layer the step left alone holds the snapshot's state at the step's end
-     * and the engine copies it in (Engine::save_checkpoints). */
-    bool ckpt_snapped(size_t g, int64_t li) const {
-        if (g >= snap_done_.size()) return false;
+     * stage lays it out) into snapshot `k`; a layer the step left alone holds the snapshot's state
+     * at the step's end and the engine copies it in (Engine::save_checkpoints). */
+    bool ckpt_snapped(size_t g, int64_t li, int k = 0) const {
+        if (k < 0 || (size_t)k >= snap_done_.size() || g >= snap_done_[(size_t)k].size()) return false;
         for (size_t i = 0; i < kv_[g].layer_slot.size(); ++i)
-            if (kv_[g].layer_slot[i] == li && snap_done_[g][i]) return true;
+            if (kv_[g].layer_slot[i] == li && snap_done_[(size_t)k][g][i]) return true;
         return false;
     }
 
@@ -833,7 +847,9 @@ private:
     void*                snap_stage_ = nullptr;
     std::vector<int32_t> snap_slot_;
     std::vector<int64_t> snap_off_, snap_lb_;
-    std::vector<std::vector<uint8_t>> snap_done_;   /* [group][model layer] snapshotted */
+    std::vector<std::vector<std::vector<uint8_t>>> snap_done_;   /* [k][group][model layer] */
+    std::vector<int32_t> snap_cuts_;        /* set_ckpt_snap: the rows of the step's cuts */
+    int64_t              snap_stride_ = 0;  /* bytes from one snapshot of the stage to the next */
     ResidencyTable* residency_ = nullptr;
     OpStager*       stager_ = nullptr;
     bool            staging_ = false;     /* the stager armed for the pass being issued */

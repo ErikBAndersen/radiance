@@ -1619,8 +1619,17 @@ int64_t rad::Ctx::kv_layer_index(rad_kvgroup g, int layer) const {
  * layer, on the current lane. The stage is laid out as KVManager::checkpoint_copy lays a slot out
  * (group by group in plan order, a layer's state after another), so the engine moves it to the
  * host slot in one copy (Engine::save_checkpoints). */
-int rad::Ctx::ckpt_snap(rad_kvgroup g, int layer) {
+int rad::Ctx::ckpt_snap_at(rad_kvgroup g, int layer, int k) {
     if (!snap_stage_ || !batch_ || batch_->ckpt_cut <= 0) return RAD_OK;
+    /* The engine armed as many snapshots as the batch has cuts (Engine::ckpt_stage_arm); one past
+     * them would write past the stage. */
+    const int n_cuts = std::max<int>((int)snap_cuts_.size(), 1);
+    if (k < 0 || k >= n_cuts || (k > 0 && snap_stride_ <= 0)) {
+        step_fail_ = fmt("rank %d: rad_ckpt_snap_at names checkpoint %d of a step with %d inside "
+                         "it", rank_, k, n_cuts);
+        step_status_ = RAD_E_STATE;
+        return RAD_E_STATE;
+    }
     if (g >= kv_.size() || g >= snap_slot_.size() || snap_slot_[g] < 0 || snap_off_[g] < 0 ||
         !kv_[g].base) {
         step_fail_ = fmt("rank %d: rad_ckpt_snap names KV group %u, which holds no state the "
@@ -1639,16 +1648,42 @@ int rad::Ctx::ckpt_snap(rad_kvgroup g, int layer) {
     }
     const char* src = static_cast<const char*>(b.base) + kv_binding_offset(b, li) +
                       (int64_t)snap_slot_[g] * lb;
-    char* dst = static_cast<char*>(snap_stage_) + snap_off_[g] + li * lb;
+    char* dst = static_cast<char*>(snap_stage_) + (int64_t)k * snap_stride_ + snap_off_[g] +
+                li * lb;
     const int rc = rad_memcpy_async(dst, src, lb, cur_stream());
     if (rc < 0 && step_status_ >= 0) step_status_ = rc;
-    if (rc >= 0 && g < snap_done_.size() && (size_t)layer < snap_done_[g].size())
-        snap_done_[g][(size_t)layer] = 1;
+    auto& done = snap_done_[(size_t)k];
+    if (rc >= 0 && g < done.size() && (size_t)layer < done[g].size())
+        done[g][(size_t)layer] = 1;
     return rc;
+}
+
+int rad::Ctx::ckpt_cuts(const int32_t** rows) const {
+    if (rows) *rows = nullptr;
+    if (!snap_stage_ || !batch_ || batch_->ckpt_cut <= 0) return 0;
+    /* Armed by rad_ckpt_snap's single cut: the batch's own. */
+    if (snap_cuts_.empty()) {
+        if (rows) *rows = &batch_->ckpt_cut;
+        return 1;
+    }
+    if (rows) *rows = snap_cuts_.data();
+    return (int)snap_cuts_.size();
 }
 
 int rad_ckpt_snap(RadCtx* c, rad_kvgroup group, int layer) {
     return c ? static_cast<rad::Ctx*>(c)->ckpt_snap(group, layer) : RAD_E_INVAL;
+}
+
+int rad_ckpt_snap_at(RadCtx* c, rad_kvgroup group, int layer, int k) {
+    return c ? static_cast<rad::Ctx*>(c)->ckpt_snap_at(group, layer, k) : RAD_E_INVAL;
+}
+
+int rad_ckpt_cuts(RadCtx* c, const int32_t** rows) {
+    if (!c) {
+        if (rows) *rows = nullptr;
+        return 0;
+    }
+    return static_cast<rad::Ctx*>(c)->ckpt_cuts(rows);
 }
 
 int rad_kv_layer_index(RadCtx* c, rad_kvgroup group, int layer) {

@@ -2166,6 +2166,16 @@ int rad_arch_serves_imports(void);
  * RAD_ARCH_MULTI_INSTANCE(). */
 int rad_arch_multi_instance(void);
 
+/* The most checkpoints one step may carry inside it: a step of one prefill sequence whose
+ * checkpoints at rows c_1 < ... < c_n lie inside it, which the plugin serves as rad_ckpt_cuts
+ * describes (its recurrence in pieces, rad_ckpt_snap_at after each). The scheduler then keeps
+ * checkpoint-interval snapshots inside a longer prefill chunk instead of splitting the chunk at
+ * every interval (--checkpoint-inside), so the chunk length and the prefix-resume points are
+ * chosen apart. Optional: absent or 0 plans none this way, and a single checkpoint inside a step
+ * stays RadArchProbe::ckpt_snap_ok's. arch/common/rad_arch.h writes it with
+ * RAD_ARCH_CKPT_CUTS(n). Additive export; RAD_ABI_VERSION does not move. */
+int rad_arch_ckpt_cuts(void);
+
 /* What the plugin can say before it declares anything. Optional: a plugin that does not export
  * it answers zero to everything, each field's default.
  *

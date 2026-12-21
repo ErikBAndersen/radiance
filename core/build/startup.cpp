@@ -380,6 +380,11 @@ int rad_tools_probe(const LoadedPlugins& lp, const RadModelMeta& meta, RadArchPr
     return RAD_OK;
 }
 
+int rad_tools_ckpt_cuts(const LoadedPlugins& lp) {
+    const Plugin* ap = rad_tools_registry().plugin(lp.arch_plugin);
+    return ap ? ap->arch_ckpt_cuts : 0;
+}
+
 const RadChatFormat* rad_tools_chat_format(const LoadedPlugins& lp, const RadModelMeta& meta) {
     const Plugin* ap = rad_tools_registry().plugin(lp.arch_plugin);
     if (!ap || !ap->arch_chat_format) return nullptr;

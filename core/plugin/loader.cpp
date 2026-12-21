@@ -330,6 +330,9 @@ int Registry::commit_(Staged& s, int order) {
         /* Optional: absent means one engine at a time (rad_engine_claim). */
         if (auto m_fn = dl_fn<int (*)(void)>(s.handle, "rad_arch_multi_instance"))
             p.arch_multi_instance = m_fn() != 0;
+        /* Optional: absent means no several checkpoints inside a step (--checkpoint-inside). */
+        if (auto k_fn = dl_fn<int (*)(void)>(s.handle, "rad_arch_ckpt_cuts"))
+            p.arch_ckpt_cuts = std::max(k_fn(), 0);
 
         /* Optional: answers what the core needs before it builds the RadBuildCtx for declare.
          * Absent means every answer is zero (rad_builder.h). */

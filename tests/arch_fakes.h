@@ -178,6 +178,7 @@ struct SnapRec {
     size_t at;      /* issues before the call */
     int    group;
     int    layer;
+    int    k = 0;   /* the checkpoint inside the step it is for (rad_ckpt_snap_at) */
 };
 struct StageRec {
     size_t issue = 0;   /* the issue count when the stage copy was issued */
@@ -663,7 +664,23 @@ extern "C" int rad_lane_join(RadCtx* c, int from, int to) {
  * so a test can find the snapshot between the recurrence's two pieces. */
 extern "C" int rad_ckpt_snap(RadCtx* c, rad_kvgroup g, int layer) {
     if (!c) return RAD_E_INVAL;
-    c->snaps.push_back(SnapRec{ c->issues.size(), (int)g, layer });
+    c->snaps.push_back(SnapRec{ c->issues.size(), (int)g, layer, 0 });
+    return RAD_OK;
+}
+/* Several checkpoints inside the step: the rows are read off RadBatch::ckpt_cu, which a test fills
+ * as the core does ({0, c_1, ..., c_n, n_tok}, host memory here). */
+extern "C" int rad_ckpt_cuts(RadCtx* c, const int32_t** rows) {
+    if (rows) *rows = nullptr;
+    if (!c || !c->batch || c->batch->ckpt_cut <= 0 || !c->batch->ckpt_cu) return 0;
+    const RadBatch* b = c->batch;
+    int n = 0;
+    while (b->ckpt_cu[n + 1] < b->n_tok) ++n;
+    if (rows) *rows = b->ckpt_cu + 1;
+    return n;
+}
+extern "C" int rad_ckpt_snap_at(RadCtx* c, rad_kvgroup g, int layer, int k) {
+    if (!c) return RAD_E_INVAL;
+    c->snaps.push_back(SnapRec{ c->issues.size(), (int)g, layer, k });
     return RAD_OK;
 }
 /* No pool binding here, so a layer is at the index it names: the arch test uses layer 0 where it

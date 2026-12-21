@@ -121,6 +121,10 @@ struct Plugin {
     /* Optional (rad_builder.h, rad_arch_multi_instance); absent is false: the plugin backs one
      * engine at a time (rad_engine_claim). */
     bool arch_multi_instance = false;
+    /* Optional (rad_builder.h, rad_arch_ckpt_cuts); absent is 0: the plugin takes at most the one
+     * checkpoint inside a step RadArchProbe::ckpt_snap_ok declares, and --checkpoint-inside does
+     * not apply. */
+    int  arch_ckpt_cuts = 0;
     /* A video generator's reference conditioning (rad_builder.h); null for one without. */
     int64_t (*arch_video_pack)(const RadVideoGeom*, const int32_t*, int32_t*, int32_t*, int32_t*,
                                int32_t*, float*, int64_t) = nullptr;

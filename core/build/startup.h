@@ -98,6 +98,10 @@ int rad_tools_scan_plugin_options(const std::string& radiance_home,
 int rad_tools_probe(const LoadedPlugins& plugins, const RadModelMeta& meta, RadArchProbe* out,
                     int64_t gen_max_pixels = 0, int64_t gen_max_refs = 0);
 
+/* The most checkpoints the architecture plugin takes inside one step (rad_arch_ckpt_cuts), 0 when
+ * it does not export the count. */
+int rad_tools_ckpt_cuts(const LoadedPlugins& plugins);
+
 /* The architecture plugin's declared reply format (rad_arch_chat_format), or null when it
  * declares none and the format is to be derived from the chat template. */
 const RadChatFormat* rad_tools_chat_format(const LoadedPlugins& plugins, const RadModelMeta& meta);

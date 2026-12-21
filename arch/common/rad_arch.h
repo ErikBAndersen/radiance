@@ -2251,6 +2251,11 @@ inline int drafter_kv_group(RadBuilder* b, Names& nm, const RadBuildCtx* ctx, Ge
 #define RAD_ARCH_MULTI_INSTANCE()                                                              \
     extern "C" int rad_arch_multi_instance(void) { return 1; }
 
+/* RAD_ARCH_CKPT_CUTS(n) states that the plugin's step() serves up to `n` checkpoints inside a step
+ * of one prefill sequence (rad_builder.h, rad_arch_ckpt_cuts; rad_runtime.h, rad_ckpt_cuts). */
+#define RAD_ARCH_CKPT_CUTS(N)                                                                  \
+    extern "C" int rad_arch_ckpt_cuts(void) { return N; }
+
 }  /* namespace arch */
 }  /* namespace rad */
 
