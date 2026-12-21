@@ -123,6 +123,9 @@ reader keeps such a tensor as stored under the name `ssm_tiled_out`, and the del
 gated norm's output into the file's order (`unit_transpose`, one small copy per layer and step)
 before the projection. The weight stays bit for bit, and no recipe rule is needed for it.
 
+The measurements in this section were made on the fork's 2.9.0-based branches and have not been
+repeated on 2.12.0.
+
 The file's MTP block (layer 40, q4_0 in these files) is the container's draft head, served from its
 blocks as the trunk is. On one R9700 with fine-tune B, bf16 KV and one sequence, decode goes from
 96–98 tok/s without speculation to 128–130 with `num-speculative-tokens: 2` (67% of drafted tokens

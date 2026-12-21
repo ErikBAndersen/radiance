@@ -1,14 +1,211 @@
-# Radiance + GGUF: run llama.cpp models on Radiance (R9700 / RDNA4)
+# Radiance + GGUF: llama.cpp GGUF blocks served as stored (Radiance 2.12.0, R9700 / RDNA4)
 
-This is a fork of [Radiance](https://codeberg.org/StillDeadcode/radiance), an inference server for AMD GPUs. It adds
-one thing upstream has decided not to take: **GGUF models load directly**. Any llama.cpp GGUF of a supported
-architecture converts to a Radiance container with one command and no recipe, and the card serves the GGUF's own
-blocks (Q4_K, Q5_K, IQ4_XS, ...) with native kernels. A fine-tune can run on Radiance the day its GGUF appears, and
-you can compare Radiance and llama.cpp on the **same file**.
+This is a fork of [Radiance](https://codeberg.org/StillDeadcode/radiance), an inference server for AMD GPUs. This
+branch, `gguf-2.12.0`, is upstream Radiance 2.12.0 plus two things:
 
-Everything else is upstream Radiance 2.9.0. Fixes that are not GGUF-specific go upstream as pull requests (for
-example [#1319](https://codeberg.org/StillDeadcode/radiance/pulls/1319): `draft-suffix-max` 16 or more corrupts
-output on Qwen4).
+- **Exact GGUF serving.** `rad-convert` turns a llama.cpp GGUF into a Radiance container with no recipe and keeps
+  every block tensor as the file holds it (Q4_K, Q6_K, IQ4_XS, Q1_0, ...). The card serves those blocks with kernels
+  that decode each value by llama.cpp's own formula, so a model runs at the quality of its GGUF, and a fine-tune can
+  run the day its GGUF appears.
+- **One file, several engines.** Since the weights are the same bytes, Radiance and llama.cpp (HIP or Vulkan) can be
+  compared on the same GGUF: speed, and each engine's KL divergence from the same reference.
+
+Status of this branch: built and host-tested on 2.12.0; not yet run on a card. The results below come from the
+earlier branches named with each one.
+
+## Converting a GGUF with stock Radiance
+
+You do not need this fork to convert a GGUF. Stock Radiance reads GGUFs: since 2.11.0 a split GGUF given by its
+first part, and since 2.12.0 current llama.cpp Qwen4-35B-A3B files (fused projections, MTP block, K-quant
+`ssm_out`, n-gram table), SentencePiece vocabularies, and the file's sampling defaults. 2.12.0 also dequantises
+q2_K, q3_K, iq2_xs, iq2_s, iq3_s, iq4_xs and iq1_m blocks, so a recipe can re-quantise them to Radiance's own
+encodings. Use stock `rad-convert` with a recipe ([docs/TOOLS.md](docs/TOOLS.md), `data/recipes/*gguf*`), and
+measure the result with `--kld-record` / `--kld-ref`. A few stock plugins also serve GGUF experts or GGUF variants
+of their models ([docs/ARCHITECTURES.md](docs/ARCHITECTURES.md)).
+
+Much of that converter work came from this fork through issue
+[#1420](https://codeberg.org/StillDeadcode/radiance/issues/1420) (list below). The maintainer welcomes changes that
+turn a GGUF into a stock container, and out-of-tree architecture and kernel plugins are the supported path for
+other formats.
+
+Where this is going: the converter work in this branch goes upstream as more converter-only changes, and exact
+GGUF serving moves into [radiance-gguf-pack](https://codeberg.org/ErikBAndersen/radiance-gguf-pack), out-of-tree
+plugins for an unmodified stock image. The pack serves Llama, Mistral and Qwen3 dense GGUFs today; its release is
+for Radiance 2.10.1. This fork should then shrink to stock Radiance plus the few core changes the pack still needs.
+Until then, this branch is the release that has all of it.
+
+## Results
+
+One Radeon AI PRO R9700 (32 GB, power cap 240 W) in a host with two Xeon E5-2698 v4. Each result names the branch
+it was measured on. None has been measured on 2.12.0 yet.
+
+### Qwen4-35B-A3B UD-Q4_K_XL: one GGUF in every engine
+
+Measured 2026-12-17; Radiance rows on the 2.10.1-based branch. The file is unsloth's UD-Q4_K_XL GGUF. Quality is
+the KL divergence of each engine's next-token distribution from a CPU F32 run of the same GGUF, at 2,400 positions
+of code, agent, chat, prose and non-English text (lower is better). Decode is one request, greedy, measured twice.
+
+| engine, same GGUF | decode tok/s | prefill 16K tok/s | KL vs the F32 run [95%] | top-1 agreement |
+|---|---|---|---|---|
+| llama.cpp HIP (1f48d0c2d), bf16 KV | 55.3 / 62.6 | 3131 / 3190 | 0.0529 [0.0380, 0.0701] | 93.7 % |
+| llama.cpp HIP, f16 KV | 62.5 / 62.5 | 3181 / 3140 | not measured | |
+| llama.cpp Vulkan (3a4d30417), bf16 KV | 70.6 / 85.8 | 2052 / 2168 | 0.0461 [0.0328, 0.0618] | 93.9 % |
+| llama.cpp Vulkan, f16 KV | 80.7 / 87.0 | 2895 / 3003 | not measured | |
+| Radiance exact, defaults | 107.9 / 107.7 | 7123 / 7115 | 0.0511 [0.0392, 0.0645] | 93.4 % |
+| Radiance exact, `RADIANCE_GGML_CHAIN=1 R4D_ATTN_GQ_CHAIN=1` | 122.4 / 122.4 | 7134 / 7133 | as the row above | |
+
+- Radiance's KL is 0.965 times llama.cpp HIP's [0.801, 1.172]: parity.
+- The two environment variables are off by default. That row was measured in a later session, on the 2.10.1-based
+  branch `up2101-q4exact-speed`. Its commits are on this branch, and its last one is upstream as #1362. Against the
+  same F32 run, its greedy decode steps are as close as the default row's (KL difference +0.0004 [-0.0057, +0.0069]
+  over 789 steps).
+- With each engine's own MTP head and 2 draft tokens: Radiance exact 113.8 tok/s, llama.cpp HIP 70.6 / 68.5,
+  llama.cpp Vulkan 66.2 / 63.5.
+- On the 2.11.0-based branch (2026-12-19), the same container decoded at 109.1 tok/s and prefilled 16K tokens at
+  7123 tok/s with defaults. All 2,400 positions matched the 2.10.1 run (KL between them 0, top-1 agreement 100 %).
+- Converted to Radiance's own encodings instead (2.10.1 base image): re-quantising this GGUF decodes at 144.5 tok/s
+  at 2.4 times the KL, and IQ4R-V4 converted from the BF16 release decodes at 157.6 tok/s at 1.8 times the KL.
+
+### Bonsai-1.7B: one GGUF per block type
+
+Measured 2026-12-15 and 2026-12-16 on the 2.9.0-based branches `gguf-onramp` and `gguf-quants`, against llama.cpp
+HIP b9fcf77a4 with flash attention. Top-1 counts the positions, of 40, where Radiance's greedy next token equals
+llama.cpp's. "(mix)" is llama.cpp's mixed-type file of that name.
+
+| Type | top-1 | decode tok/s Radiance | llama.cpp |
+|---|---|---|---|
+| IQ1_S | 39/40 | 241.0 | 215.7 |
+| IQ1_M | 40/40 | 199.9 | 230.5 |
+| IQ1_M (mix) | 40/40 | 210.3 | 216.5 |
+| IQ2_XXS | 40/40 | 286.1 | 200.1 |
+| IQ2_XS | 38/40 | 218.1 | 198.0 |
+| IQ2_S | 38/40 | 218.0 | 202.1 |
+| IQ2_M (mix) | 39/40 | 226.6 | 203.1 |
+| IQ3_XXS | 40/40 | 219.7 | 211.9 |
+| IQ3_XS (mix) | 40/40 | 217.0 | 200.9 |
+| IQ3_S | 40/40 | 220.1 | 205.6 |
+| IQ3_M (mix) | 40/40 | 214.0 | 209.2 |
+| IQ4_NL | 39/40 | 251.0 | 235.2 |
+| IQ4_XS | 40/40 | 250.3 | 229.8 |
+| Q1_0 | 40/40 | 260.6 | 239.1 |
+| Q2_K | 39/40 | 233.0 | 236.9 |
+| Q2_K (mix) | 39/40 | 226.2 | 210.6 |
+| Q3_K | 40/40 | 229.0 | 212.7 |
+| Q3_K_M (mix) | 39/40 | 219.1 | 223.5 |
+| Q4_0 | 40/40 | 253.8 | 241.9 |
+| Q4_1 | 39/40 | 244.8 | 234.6 |
+| Q4_K | 40/40 | 227.3 | 230.0 |
+| Q4_K_M (mix) | 40/40 | 217.6 | 222.1 |
+| Q5_0 | 39/40 | 228.3 | 223.3 |
+| Q5_1 | 39/40 | 229.7 | 217.8 |
+| Q5_K | 40/40 | 198.8 | 219.9 |
+| Q6_K | 40/40 | 201.9 | 211.7 |
+| Q8_0 | 40/40 | 189.8 | 184.2 |
+
+Radiance decodes faster than llama.cpp HIP on 19 of the 27 files. It is slower on IQ1_M, Q2_K, Q4_K, Q5_K, Q6_K and
+the IQ1_M, Q3_K_M and Q4_K_M mixes. A 1.7B model's decode is partly launch overhead, so these figures say more about
+correctness than about speed. Later K-quant decode changes on this branch have not been measured on these files.
+
+### Larger models
+
+- **Qwen3.8-Flash-Next UD-Q4_K_XL**, larger than the card, routed experts partly in host memory
+  (`expert_tiered`). Measured 2026-12-14 and 2026-12-15 on the 2.9.0-based branch `gguf-flashnext`, against
+  llama.cpp HIP.
+  - Decode: Radiance about 35 tok/s, 44.1 with MTP 2. llama.cpp's best of the three expert placements tried:
+    21.3 tok/s, 28.8 with MTP 2.
+  - Prefill, three prompts of about 4.5K tokens:
+    - Radiance without `--prefill-stage-min`: 279 / 305 tok/s.
+    - Radiance with this branch's `--prefill-stage-min auto` and a wider prefill span (`max-num-batched-tokens:
+      8192`, `prefill-span: 4`): 546 / 530 tok/s.
+    - llama.cpp: 367 / 374 tok/s.
+- **Ternary-Bonsai-2.5-27B** (Q2_0 weights in Prism's Walsh-Hadamard basis, with an MTP head), served from the stock
+  GGUF. Measured 2026-12-14 on the 2.9.0-based branches `gguf-bonsai-m1q3b` and, for MTP, `gguf-bonsai27-mtp`, against
+  llama.cpp HIP on the same file.
+  - Agreement: top-1 199/200, KL 0.00017 [0.00013, 0.00023].
+  - Prefill: Radiance 1450-1452 tok/s, llama.cpp 1005-1012.
+  - Decode: Radiance 29.6 tok/s, llama.cpp 44.3-44.4. With MTP 2: Radiance 45.4, llama.cpp 74.8.
+  - Draft acceptance at 2 tokens: Radiance 0.698, llama.cpp 0.690.
+
+## Upstream contributions
+
+Changes from this work that upstream Radiance accepted, by the release they shipped in: one line per pull request,
+with what it measured where that applies.
+
+**2.12.0**
+
+- [#1551](https://codeberg.org/StillDeadcode/radiance/pulls/1551) CPU tail: plain AVX2 level and NUMA-aware worker
+  placement (8-bit Qwen4 25 -> 107 tok/s on an AVX2 Xeon + R9700).
+- [#1542](https://codeberg.org/StillDeadcode/radiance/pulls/1542) libquant: AVX2 form of the trellis (TCQ) search
+  step, 12x faster on hosts without AVX-512.
+- The GGUF converter series from issue [#1420](https://codeberg.org/StillDeadcode/radiance/issues/1420):
+  - [#1547](https://codeberg.org/StillDeadcode/radiance/pulls/1547) text: read tokenizer.ggml.pre = qwen4 from a
+    GGUF.
+  - [#1553](https://codeberg.org/StillDeadcode/radiance/pulls/1553) format: read current llama.cpp Qwen4-35B-A3B
+    GGUFs (fused projections, MTP block, K-quant ssm_out, n-gram divisor).
+  - [#1555](https://codeberg.org/StillDeadcode/radiance/pulls/1555) format: a GGUF's general.sampling.* becomes the
+    container's sampling defaults.
+  - [#1556](https://codeberg.org/StillDeadcode/radiance/pulls/1556) docs: measure a conversion with kld-record and
+    kld-ref.
+  - [#1557](https://codeberg.org/StillDeadcode/radiance/pulls/1557) rad-convert: name the GGUF metadata keys nothing
+    read.
+  - [#1558](https://codeberg.org/StillDeadcode/radiance/pulls/1558) rad-convert: count a recipe's cast rules apart
+    from its quantisers.
+  - [#1559](https://codeberg.org/StillDeadcode/radiance/pulls/1559) text: merge a SentencePiece GGUF's pieces by
+    their scores.
+  - [#1560](https://codeberg.org/StillDeadcode/radiance/pulls/1560) libquant: dequantise q2_K, q3_K, iq2_xs, iq2_s,
+    iq3_s, iq4_xs and iq1_m.
+
+**2.11.0**
+
+- [#1355](https://codeberg.org/StillDeadcode/radiance/pulls/1355) format: read every part of a GGUF split given its
+  first.
+- [#1391](https://codeberg.org/StillDeadcode/radiance/pulls/1391) arch: serve Llama 3's rotary scaling (rope_type
+  llama3) in llama_fp8.
+- [#1400](https://codeberg.org/StillDeadcode/radiance/pulls/1400) arch/llama_fp8: serve model_type mistral.
+- [#1403](https://codeberg.org/StillDeadcode/radiance/pulls/1403) rad-convert: write a tied head and its embedding
+  table once.
+- [#1351](https://codeberg.org/StillDeadcode/radiance/pulls/1351) place: enter a staged layer at its first issued
+  op, not only its declared first. This fixed 2.10.1's nondeterministic output and the token loops of issue
+  [#1342](https://codeberg.org/StillDeadcode/radiance/issues/1342).
+- [#1352](https://codeberg.org/StillDeadcode/radiance/pulls/1352) runtime: prefetch experts whose weights are in two
+  ops' tables (Qwen4-35B-A3B IQ8R decode +7.6 %).
+- [#1362](https://codeberg.org/StillDeadcode/radiance/pulls/1362) libr4d: hc_write_read reads with hc_read's form
+  rule. This fixed issue [#1344](https://codeberg.org/StillDeadcode/radiance/issues/1344): about 5 % of decode
+  with MTP 2 on gfx1201.
+- [#1319](https://codeberg.org/StillDeadcode/radiance/pulls/1319) sched: cut a chain draft to the rows a
+  gated-delta-net anchor state keeps. This fixed the corrupted Qwen4 output at `draft-suffix-max` 16 or more.
+- [#1388](https://codeberg.org/StillDeadcode/radiance/pulls/1388) qwen4exp_fp8: normalise the MTP entry's wide
+  hidden row flat, not per stream (Qwen4-35B-A3B: +3.2 % tokens per step). 2.12.0 returns to the grouped norm: per
+  issue [#1469](https://codeberg.org/StillDeadcode/radiance/issues/1469), the flat norm lowers MTP acceptance on
+  Qwen3.8-Flash-Next.
+- [#1338](https://codeberg.org/StillDeadcode/radiance/pulls/1338), gostar's fix for 2.10.1's fused routed gate_up:
+  co-credited for a test case and card results.
+- Issue [#1345](https://codeberg.org/StillDeadcode/radiance/issues/1345) (the shipped recipe did not reproduce the
+  Qwen4-35B-A3B IQ4R-V4 container) was fixed.
+
+**2.10.0**
+
+- [#1290](https://codeberg.org/StillDeadcode/radiance/pulls/1290) tests: skip the image and video cases that need a
+  media codec.
+- [#1291](https://codeberg.org/StillDeadcode/radiance/pulls/1291) gen_config: name the generation_config.json fields
+  the sampler does not read.
+- [#1296](https://codeberg.org/StillDeadcode/radiance/pulls/1296) libr4d: attn_dense covers a segment longer than
+  max_seqlen (from issue [#1124](https://codeberg.org/StillDeadcode/radiance/issues/1124)).
+
+**Open**
+
+- [#1552](https://codeberg.org/StillDeadcode/radiance/pulls/1552) WIP: CPU tail formats MXFP4 and IQR-V4 trellis
+  (NemoChonk +63-92 % decode on one R9700).
+- [#1561](https://codeberg.org/StillDeadcode/radiance/pulls/1561) engine: choose the prefill chunk from host-tiered
+  expert traffic, with optional resume checkpoints inside it (NemoChonk-Nano-95B, one R9700: 32K prefill 1100 ->
+  3700 tok/s).
+- [#1493](https://codeberg.org/StillDeadcode/radiance/pulls/1493) Pin the n-gram table's host copy alongside its read
+  (Qwen3.8-Flash-Next's 47.68 GiB table on one R9700: cold copy 96-102 s -> 41-42 s).
+
+Earlier pull requests that served GGUF blocks in mainline were closed without merging: #1099, #1137-#1140,
+#1214-#1217, #1229-#1232, #1241 and #1267-#1271. The maintainer prefers Radiance's own encodings (IQR-V4, KTQ) for
+serving and is not adding more GGUF serving paths for now. Their work is on this branch, and parts of it reached
+2.12.0 through the converter series above.
 
 ## Convert and serve a GGUF
 
@@ -18,68 +215,51 @@ output on Qwen4).
   command.
 - A split GGUF is read from its first file; the other parts are found next to it.
 - No recipe: tensors keep their GGUF block type. The plan printed before writing says, per tensor, whether it is
-  kept exact, cast (for example a block type a kernel does not read, to bf16) or re-quantised, and the converter
-  refuses loudly, by tensor name, anything it cannot serve. A recipe is only needed to override.
+  kept exact, cast (for example a block type a kernel does not read, to bf16) or re-quantised. The converter refuses
+  by tensor name anything it cannot serve. A recipe is only needed to override.
 - Serve the `.rad` as any Radiance model (see Quick Start below).
 - The full guide (plan lines, refusals, serving, large MoE models, known limits): [docs/GGUF.md](docs/GGUF.md).
 
 There is no prebuilt image of this fork yet: build it from source as in [Build from Source](#build-from-source)
-below, on this branch. `stilldeadcode/radiance` images are upstream and do not read GGUF.
+below, on this branch. `stilldeadcode/radiance` images are upstream and do not include this fork's GGUF serving.
 
 ## Block types
 
-Served on the card with native kernels (GPU-tested, no recipe):
+Served on the card from the GGUF's own blocks, with no recipe:
 
 | Family | Types |
 |---|---|
-| legacy | Q4_0, Q5_0, Q5_1, Q8_0 |
-| k-quants | Q4_K, Q5_K, Q6_K, and Q4_K_M files (whose fused weights mix types: served part by part) |
-| i-quants | IQ1_S, IQ2_XXS, IQ3_XXS, IQ4_NL, IQ4_XS |
-| ternary/binary | Q1_0 (Bonsai) |
+| legacy | Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 |
+| k-quants | Q2_K, Q3_K, Q4_K, Q5_K, Q6_K |
+| i-quants | IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS |
+| ternary/binary | Q1_0, Q2_0 (Prism's Bonsai files) |
 
-On branch `gguf-quants`, CPU-tested bit-exact against llama.cpp, GPU tests pending: Q4_1, Q2_K, Q3_K, IQ2_XS, IQ2_S, IQ3_S,
-IQ1_M, and the Q2_K / Q3_K_M / IQ1_M / IQ2_M / IQ3_M / IQ3_XS mixes. Not yet: TQ1_0, TQ2_0.
+- llama.cpp's mixed files (Q2_K, Q3_K_M, Q4_K_M, IQ2_M, ...) are served tensor by tensor. A fused weight whose parts
+  mix types is served part by part.
+- TQ1_0 and TQ2_0 are written as Q2_0 exactly (tested on the host only).
+- MXFP4 and NVFP4 have no kernel here. They are dequantised and cast to the dtype the op declares (bf16 unless it
+  asks for f16 or f32), and the plan says so.
+- The per-type card tests (`r4d_ggml_wm_device_test`) and the Bonsai table ran on the 2.9.0-based branches. Neither
+  has been re-run since.
 
-Tested on an R9700: Qwen3 (Bonsai), Qwen4-35B-A3B and its fine-tunes, Qwen3.8-Flash-Next. The Qwen3.5/3.6,
-Llama, Nemotron-H, GLM-5.x and DeepSeek V4.1 plugins read GGUF too, but are not yet tested here.
+Architectures served from a GGUF on an R9700:
 
-## Radiance vs llama.cpp on the same file
+- Qwen3 (Bonsai-1.7B);
+- Qwen3.5 (Ternary-Bonsai-2.5-27B);
+- Qwen4-35B-A3B and its fine-tunes;
+- Qwen3.8-Flash-Next.
 
-One Radeon AI PRO R9700 (32 GB), llama.cpp HIP b9fcf77a4 with flash attention, greedy decoding. These are comparisons
-with llama.cpp's HIP backend. Its Vulkan backend is often faster on RDNA4 for MoE decode; a comparison against
-Vulkan on the same files is next.
-
-**Bonsai-1.7B, one GGUF per block type** (top-1: greedy next token equal to llama.cpp's at 40 positions):
-
-| Type | top-1 | decode tok/s Radiance | llama.cpp |
-|---|---|---|---|
-| IQ1_S | 39/40 | 241.0 | 215.7 |
-| IQ2_XXS | 40/40 | 286.1 | 200.1 |
-| IQ3_XXS | 40/40 | 219.7 | 211.9 |
-| IQ4_NL | 39/40 | 251.0 | 235.2 |
-| IQ4_XS | 40/40 | 250.3 | 229.8 |
-| Q1_0 | 40/40 | 260.6 | 239.1 |
-| Q4_0 | 40/40 | 253.8 | 241.9 |
-| Q4_K | 40/40 | 227.3 | 230.0 |
-| Q4_K_M | 40/40 | 217.6 | 222.1 |
-| Q5_0 | 39/40 | 228.3 | 223.3 |
-| Q5_1 | 39/40 | 229.7 | 217.8 |
-| Q5_K | 40/40 | 198.8 | 219.9 |
-| Q6_K | 40/40 | 201.9 | 211.7 |
-| Q8_0 | 40/40 | 189.8 | 184.2 |
-
-Radiance decodes faster than llama.cpp HIP on 10 of the 14; Q5_K, Q6_K, Q4_K_M and Q4_K are still slower and are being worked on. A
-1.7B model's decode is partly launch overhead, so these figures say more about correctness than about speed.
-
-**Qwen3.8-Flash-Next UD-Q4_K_XL** (larger than the card, experts partly in host memory): Radiance decodes at about
-35 tok/s (44 with its MTP head) against llama.cpp's best setting at 19.7 (28.8), about 1.6x; llama.cpp reads the
-prompt about 1.4x faster.
+The GLM-5.3-Flash GGUF converts (checked on the host); it has not been served here. The Llama, Nemotron-H and
+DeepSeek V4.1 plugins read GGUF too, but are not tested here.
 
 ## Branches
 
-- `gguf-onramp`: the GGUF work (this README).
-- `gguf-quants`: the block types above whose GPU tests are pending; merged into `gguf-onramp` once they pass.
-- `up-*`: one fix each, cut from upstream main and offered upstream.
+- `gguf-2.12.0` (this branch): the GGUF work on Radiance 2.12.0.
+- `gguf-2.11.0`, `gguf-2.10.1`, `gguf-onramp` (2.9.0): the same work on earlier releases. They are kept as they were
+  measured and are no longer updated.
+- `cputail-2.11.0`: the CPU-tail work, released as `cputail-2.11.0-r0.1.0`. Its base is in 2.12.0 (#1551); the
+  formats are open as #1552.
+- `up*-*`, `pr-*`, `pr1420-*`: one change each, cut from an upstream release and offered upstream.
 
 ---
 
