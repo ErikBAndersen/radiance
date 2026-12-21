@@ -1007,6 +1007,10 @@ extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
+/* Checkpoints inside a prefill step: the GDP mixers run their recurrence a piece at a time between
+ * them (rad_block_gdp.h), the only state this model carries from row to row. The core holds at
+ * most 8 a step (kMaxStepCkpts). */
+RAD_ARCH_CKPT_CUTS(8)
 /* The reply grammar: [THINK] reasoning and [TOOL_CALLS] calls (chat.h). */
 RAD_ARCH_CHAT_FORMAT(mistrallarge5)
 /* The release's bf16 trunk as stored (descriptor ""), and the IQ8R recipe's int8 trunk

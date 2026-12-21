@@ -257,6 +257,75 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
         }
 }
 
+/* Checkpoints inside a prefill step (--checkpoint-inside, rad_ckpt_cuts): with the batch's cuts
+ * every GDP mixer runs its convolution and recurrence once a piece (ple_conv, gdp_chunk) and
+ * snapshots both its caches after every piece but the last, checkpoint k after piece k, so the
+ * snapshots come out in order behind the pieces that make them; the step stays lint-clean. A step
+ * without cuts runs each op once and snapshots nothing, and a cut in a step of two sequences, which
+ * the core never plans, fails the step by name rather than run with snapshots missing. */
+TEST(mistrallarge5_takes_checkpoints_inside_a_prefill_step) {
+    Chonk f;
+    RadBuilder b;
+    native_encs(b);
+    const RadBuildCtx ctx = build_ctx(0, 1);
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    mistrallarge5::Shape s9;
+    REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
+    const int n_gdp = (int)s9.n_gdp;
+    REQUIRE(n_gdp > 0);
+    {
+        auto k = kit(b, {}, { 64 }, 128);
+        auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        const auto is = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(is, "gdp_chunk"), n_gdp);
+        CHECK_EQ(count_issued(is, "ple_conv"), n_gdp);
+        CHECK(v[0]->snaps.empty());
+    }
+    {
+        auto k = kit(b, {}, { 64 }, 128);
+        int32_t cu[5] = { 0, 16, 32, 48, 64 };
+        k->b.ckpt_cut = 16;
+        k->b.ckpt_cu = cu;
+        auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        const auto is = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(is, "gdp_chunk"), 4 * n_gdp);
+        CHECK_EQ(count_issued(is, "ple_conv"), 4 * n_gdp);
+        const auto& sn = v[0]->snaps;
+        REQUIRE_EQ(sn.size(), (size_t)(2 * 3 * n_gdp));
+        int out_of_order = 0;
+        for (size_t i = 0; i < sn.size(); ++i) {
+            /* Per layer: state then conv for k = 0, 1, 2. */
+            const int want_k = (int)(i / 2) % 3;
+            out_of_order += sn[i].k != want_k;
+            out_of_order += i > 0 && sn[i].at < sn[i - 1].at;
+            /* Both of a pair name the same layer, and snapshot k sits after k + 1 pieces of that
+             * layer's recurrence were issued. */
+            if (i % 2 == 1) out_of_order += sn[i].layer != sn[i - 1].layer;
+        }
+        CHECK_EQ(out_of_order, 0);
+        /* The first snapshot follows the first layer's first piece: one ple_conv and one
+         * gdp_chunk before it, not the whole step's. */
+        size_t conv_before = 0, chunk_before = 0;
+        for (size_t i = 0; i < sn[0].at && i < v[0]->issues.size(); ++i) {
+            const std::string& op = is[i];
+            conv_before += op == "ple_conv";
+            chunk_before += op == "gdp_chunk";
+        }
+        CHECK_EQ(conv_before, (size_t)1);
+        CHECK_EQ(chunk_before, (size_t)1);
+    }
+    {
+        auto k = kit(b, {}, { 32, 32 }, 128);
+        int32_t cu[3] = { 0, 16, 64 };
+        k->b.ckpt_cut = 16;
+        k->b.ckpt_cu = cu;
+        auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, 1);
+        CHECK(v[0]->step_fail.find("checkpoint inside the step") != std::string::npos);
+    }
+}
+
 /* The checkpoint side of the name map follows skeleton.md §7: the mixer's ports under its own
  * index, a dense FFN's under the `-` index, every MoE tensor of a shortcut block under the MIXER's
  * index and nothing under the `E` index; the top-level embedding, readout, norm and untied head. */

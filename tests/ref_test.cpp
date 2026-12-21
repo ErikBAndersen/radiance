@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1729,6 +1730,46 @@ TEST(gdp_update_and_chunk_match_torch_small) {
  * and one whose decay underflows to 0 every token. */
 TEST(gdp_update_and_chunk_match_torch_release_heads) {
     gdp_check_case(kGdpFull, kGdpFullALog, kGdpFullDtBias, kGdpFullO, kGdpFullState, "full");
+}
+
+/* A checkpoint inside a prefill step (--checkpoint-inside) runs gdp_chunk a piece at a time over
+ * the step's operands, the state handed on through the slot as between two chunks (has_init from
+ * the second piece on). Cut where the uncut run's 64-step blocks already end -- a multiple of 64
+ * tokens at householder 3 -- each piece repeats the uncut run's arithmetic, so the outputs and the
+ * final state are the same bits. Cut elsewhere the blocks restart at the cut: still the recurrence,
+ * to rounding, but not the uncut run's bits. */
+TEST(gdp_chunk_in_pieces_cut_at_block_edges_is_the_uncut_run) {
+    static const GdpCase c = { 114756777ull, 2, 16, 8, 3, 1, { 200 }, { 1 } };
+    const float al[] = { 0.5f, -1.0f }, db[] = { 0.25f, -0.75f };
+    GdpIn whole(c, al, db);
+    {
+        A x = whole.args("gdp_chunk", whole.q, whole.k, whole.v, whole.a, whole.b, 64);
+        REQUIRE_EQ(run("gdp_chunk", x), RAD_OK);
+    }
+    const int64_t no = whole.tok * c.H * c.Dv, ns = (int64_t)c.H * c.Dv * c.Dk;
+    auto in_pieces = [&](std::initializer_list<int32_t> rows) {
+        auto in = std::make_unique<GdpIn>(c, al, db);
+        const std::vector<int32_t> r(rows);
+        for (size_t p = 0; p + 1 < r.size(); ++p) {
+            st_int(RAD_I32, in->cu.t.data, 0, r[p]);
+            st_int(RAD_I32, in->cu.t.data, 1, r[p + 1]);
+            st_int(RAD_I32, in->init.t.data, 0, p == 0 ? c.init[0] : 1);
+            A x = in->args("gdp_chunk", in->q, in->k, in->v, in->a, in->b, 64);
+            CHECK_EQ(run("gdp_chunk", x), RAD_OK);   /* REQUIRE returns, and this lambda returns `in` */
+        }
+        return in;
+    };
+    const auto edges = in_pieces({ 0, 64, 128, 200 });
+    CHECK(std::memcmp(edges->o.mem.data(), whole.o.mem.data(), (size_t)no * 4) == 0);
+    CHECK(std::memcmp(edges->state.mem.data(), whole.state.mem.data(), (size_t)ns * 4) == 0);
+
+    const auto off = in_pieces({ 0, 100, 200 });
+    const double eo = gdp_err(off->o, (const float*)whole.o.mem.data(), no);
+    const double es = gdp_err(off->state, (const float*)whole.state.mem.data(), ns);
+    std::printf("  cut at 100 (not a block edge): o err %.3g, state err %.3g vs the uncut run\n", eo,
+                es);
+    CHECK(eo < 2e-6);
+    CHECK(es < 2e-6);
 }
 
 /* The convolution's output is one row [q | k | v] and the gates one row [a | b]; the ops read

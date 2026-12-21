@@ -53,6 +53,11 @@
  * each row's state written to its own column), prefill sequences run `ple_conv` with has_init
  * (ctx_lens) and gdp_chunk, which commits only the final state. Both start from zeros at context 0.
  *
+ * Checkpoints inside a step (rad_ckpt_cuts, --checkpoint-inside): a prefill alone in its step runs
+ * the convolution and gdp_chunk a piece at a time between the cuts and snapshots both caches after
+ * each piece (rad_ckpt_snap_at), so a longer prefill chunk still leaves a resume point at every
+ * checkpoint interval.
+ *
  * Speculative decoding. Under max_spec > 0 gdp_update runs in the `anchor` state form (ref_gdp.cpp
  * anchor_head): the core gives a LINEAR group two copies and a six-column state_idx row, so the
  * per-candidate form (one state a column, column t for candidate t) would alias candidates 0..2 onto
@@ -373,6 +378,16 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
+    /* Checkpoints inside the step (rad_ckpt_cuts), which the core plans only for a step of one
+     * prefill sequence. Anything else carrying a cut is a broken invariant, not a step to run
+     * with the snapshots missing. */
+    const int32_t* cuts = nullptr;
+    const int n_cut = batch->ckpt_cut > 0 ? rad_ckpt_cuts(c, &cuts) : 0;
+    if (batch->ckpt_cut > 0 && (n_cut < 1 || !cuts || !batch->ckpt_cu || S != 1 || D != 0)) {
+        rad_step_fail(c, "mistrallarge5 GDP: a checkpoint inside the step needs one prefill "
+                         "sequence alone and its cut rows (rad_ckpt_cuts)");
+        return;
+    }
     if (!fuse_ab || D < S)
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     for (int verify = 1; verify >= 0; --verify) {
@@ -405,6 +420,34 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
             RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows),
                         RAD_W(w_conv), kv_cache(kv_conv, layer), cidx);
+        } else if (!verify && n_cut > 0) {
+            /* The convolution and the recurrence a piece at a time between the cuts, each the
+             * chunk of its rows: the window and the state are handed on through the caches as
+             * between two chunks, a piece's context is the position of its first row, and both
+             * caches go to the checkpoint stage after every piece but the last. The rest of the
+             * block runs over the whole step. gdp_chunk numbers its 64-step blocks from a piece's
+             * first row and keeps the state in f32 either way, so a cut on a multiple of 64 tokens
+             * (3 steps a token) leaves every block where one launch over the step puts it, and
+             * the step's bytes do not change. */
+            const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
+            const RadOperand q = bcol(w.qkv, 0, qd, rows), k = bcol(w.qkv, qd, kd, rows),
+                             v = bcol(w.qkv, qd + kd, vd, rows);
+            for (int p = 0; p <= n_cut; ++p) {
+                const int64_t r0 = p == 0 ? 0 : cuts[p - 1], r1 = p == n_cut ? T : cuts[p];
+                const RadOperand pcu = praw(batch->ckpt_cu + p, RAD_I32, 2);
+                const RadOperand pinit =
+                    praw(p == 0 ? batch->ctx_lens : batch->positions + r0, RAD_I32, 1);
+                RAD_ISSUE_N(c, op_conv, r1 - r0, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
+                            kv_cache(kv_conv, layer), pcu, RAD_NONE, cidx, pinit, RAD_NONE,
+                            brows(w.qkv, rows));
+                RAD_ISSUE_N(c, op_chunk, r1 - r0, q, k, v, a, bb, RAD_W(w_a_log),
+                            RAD_W(w_dt_bias), kv_cache(kv_state, layer), idx, pcu, pinit,
+                            brows(w.core, rows));
+                if (p < n_cut) {
+                    rad_ckpt_snap_at(c, kv_state, layer, p);
+                    rad_ckpt_snap_at(c, kv_conv, layer, p);
+                }
+            }
         } else {
             const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
             RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
