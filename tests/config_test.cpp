@@ -2214,4 +2214,22 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
 }
 
+/* The engine chooses the prefill chunk only where the operator named none of the flags that bound
+ * it (Engine::auto_chunk), so a named flag must be recorded as given and an unnamed one not. */
+TEST(the_prefill_chunk_flags_are_recorded_as_given_only_when_named) {
+    Config d;
+    CHECK_EQ(parse({}, &d), RAD_OK);
+    CHECK_EQ(d.given.count("--max-num-batched-tokens"), 0u);
+    CHECK_EQ(d.given.count("--checkpoint-interval"), 0u);
+    CHECK_EQ(d.given.count("--prefill-span"), 0u);
+    CHECK_EQ(d.max_tok, 2048ll);
+    CHECK_EQ(d.checkpoint_interval, 2048ll);
+    Config c;
+    CHECK_EQ(parse({ "--max-num-batched-tokens", "2048", "--checkpoint-interval", "4096",
+                     "--prefill-span", "2" }, &c), RAD_OK);
+    CHECK_EQ(c.given.count("--max-num-batched-tokens"), 1u);
+    CHECK_EQ(c.given.count("--checkpoint-interval"), 1u);
+    CHECK_EQ(c.given.count("--prefill-span"), 1u);
+}
+
 RAD_TEST_MAIN()

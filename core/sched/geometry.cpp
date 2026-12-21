@@ -253,4 +253,65 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
     return RAD_OK;
 }
 
+
+std::vector<int64_t> arena_ladder(int64_t lo, int64_t max_tok, int64_t span_rows, bool raised) {
+    int64_t cap = span_rows > 0 ? std::min(span_rows, max_tok) : max_tok;
+    if (raised) cap = std::min(cap, kAutoChunkBase);
+    std::vector<int64_t> want;
+    for (int64_t R = lo; R < cap; R *= 4) want.push_back(R);
+    if (span_rows >= lo && span_rows < max_tok &&
+        std::find(want.begin(), want.end(), span_rows) == want.end()) {
+        want.push_back(span_rows);
+        std::sort(want.begin(), want.end());
+    }
+    return want;
+}
+
+std::string autochunk_skip_reason(const AutoChunkGate& g) {
+    if (g.named_max)       return "--max-num-batched-tokens is named";
+    if (g.max_not_default) return "the chunk was set by other means";
+    if (g.tp)              return "more than one card (tensor parallel)";
+    if (g.deterministic)   return "--deterministic is on";
+    if (g.debug_graph)     return "a debug graph is on";
+    if (g.calib_or_kld)    return "a calibration or KL run";
+    if (g.disk_tier)       return "the weights use the disk tier";
+    if (g.no_host_pool)    return "there is no host pool";
+    if (g.lora)            return "LoRA is loaded";
+    if (g.cvec)            return "a control vector is loaded";
+    if (g.host_backend)    return "the host backend";
+    if (g.span)            return "--prefill-span is set";
+    if (g.kv_resident)     return "--kv-resident streams the KV cache";
+    if (g.placement)       return "the placement is not auto or expert_tiered";
+    if (g.generator)       return "the model generates images or audio";
+    return std::string();
+}
+
+AutoChunkOut autochunk_choose(const AutoChunkIn& in) {
+    AutoChunkOut o;
+    o.tok = in.base_tok;
+    o.staged_bytes = std::max<int64_t>(in.expert_bytes - in.resident_bytes, 0);
+    o.arena_at_tok = in.arena_base;
+    if (o.staged_bytes <= 0 || in.cap_tok <= in.base_tok || in.base_tok <= 0) {
+        o.why = "no routed expert is read from host memory";
+        return o;
+    }
+    const double link_s = (double)o.staged_bytes / kAutoChunkLinkBps;
+    o.wanted_tok = (int64_t)(link_s * kAutoChunkComputeTokS);
+    int64_t n = in.base_tok;
+    while (n < o.wanted_tok && n < in.cap_tok) n = n > in.cap_tok / 2 ? in.cap_tok : n * 2;
+    const int64_t reached = n;
+    /* The arena grows with the chunk; between the two declared sizes it is taken as linear. */
+    const double per_tok = in.cap_tok > in.base_tok
+        ? (double)std::max<int64_t>(in.arena_cap - in.arena_base, 0) / (double)(in.cap_tok - in.base_tok)
+        : 0.0;
+    const int64_t share = in.vram_capacity > 0 ? in.vram_capacity / kAutoChunkArenaShare : INT64_MAX;
+    auto arena_at = [&](int64_t t) { return in.arena_base + (int64_t)(per_tok * (double)(t - in.base_tok)); };
+    while (n > in.base_tok && arena_at(n) > share) n = std::max(in.base_tok, n / 2);
+    o.arena_limited = n < reached;
+    if (in.quantum > 1) n = std::max(in.base_tok, n / in.quantum * in.quantum);
+    o.tok = n;
+    o.arena_at_tok = arena_at(n);
+    return o;
+}
+
 }  /* namespace rad */

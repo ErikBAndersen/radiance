@@ -10,6 +10,9 @@
 #pragma once
 #include "rad_core.h"
 
+#include <string>
+#include <vector>
+
 namespace rad {
 
 struct ChunkGeometry {
@@ -102,5 +105,62 @@ bool window_snapshots(const Program& prog, const Config& cfg);
  * out->min_max_tok, the reason in out->why; the caller stops), and RAD_E_SHAPE when two kernels'
  * constraints contradict each other, which is a kernel-set bug. */
 int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry* out);
+
+/* The step sizes (rows) of the activation arena's smaller levels, smallest first (Engine::probe_arena_levels):
+ * 4x apart from `lo` up to the chunk (`max_tok`), or up to the span's shared budget when there is one,
+ * plus the shared budget itself. Only the full plan, the top, holds the prefill stager's ring; every
+ * level lends it, so a step is staged only if it is larger than the largest level (stager min_rows).
+ * `raised` is a chunk the automatic rule chose above kAutoChunkBase: the levels then stop where the default
+ * chunk's would, so a step the default stages (more than the default's top level) is staged too. */
+std::vector<int64_t> arena_ladder(int64_t lo, int64_t max_tok, int64_t span_rows, bool raised);
+
+/* Why the automatic chunk rule does not apply, as a phrase for one INFO line; empty when it may. */
+struct AutoChunkGate {
+    bool named_max = false;        /* --max-num-batched-tokens given */
+    bool max_not_default = false;  /* max_tok is not the default, though not named */
+    bool tp = false, deterministic = false, debug_graph = false, calib_or_kld = false, disk_tier = false;
+    bool no_host_pool = false, lora = false, cvec = false, host_backend = false, span = false;
+    bool kv_resident = false, placement = false, generator = false;
+};
+std::string autochunk_skip_reason(const AutoChunkGate& g);
+
+/* ---- the prefill chunk chosen from the machine (Engine::auto_chunk) ----------------------------
+ *
+ * Where routed experts are read from host memory, a prefill chunk stages every non-resident expert
+ * of a layer once whatever its length, so the link bills the chunk a fixed time and a longer chunk
+ * spreads it over more tokens. The chunk is raised until the link no longer outlasts the compute,
+ * under a cap and a share of the card for the activation arena. Constants are named here so the
+ * one place states them. */
+constexpr int64_t kAutoChunkBase       = 2048;            /* Config::max_tok's default */
+constexpr int64_t kAutoChunkCap        = 8192;            /* the largest chunk the rule picks */
+constexpr double  kAutoChunkLinkBps    = 12.0e9;          /* host-to-card rate assumed (PCIe 3 x16, measured 12.3) */
+constexpr double  kAutoChunkComputeTokS = 4000.0;         /* prefill rate assumed when compute-bound (inferred) */
+constexpr int64_t kAutoChunkArenaShare = 8;               /* the arena may take 1/N of the card */
+
+struct AutoChunkIn {
+    int64_t base_tok       = kAutoChunkBase;
+    int64_t cap_tok        = kAutoChunkCap;
+    int64_t quantum        = 1;     /* chunk geometry's quantum, 1 when not known */
+    int64_t expert_bytes   = 0;     /* the rank's expert plane */
+    int64_t resident_bytes = 0;     /* of it, what the card holds (the rest is read from host memory) */
+    int64_t arena_base     = 0;     /* arena bytes declared at base_tok */
+    int64_t arena_cap      = 0;     /* arena bytes declared at cap_tok */
+    int64_t vram_capacity  = 0;
+};
+
+struct AutoChunkOut {
+    int64_t tok = 0;                /* the chunk to serve; base_tok when nothing is raised */
+    int64_t staged_bytes = 0;       /* experts read from host memory a chunk */
+    int64_t wanted_tok = 0;         /* the chunk at which compute is taken to cover the link */
+    int64_t arena_at_tok = 0;       /* the arena at `tok`, interpolated */
+    bool    arena_limited = false;  /* the arena share, not the cap or the need, set `tok` */
+    std::string why;
+};
+
+/* The rule: nothing off the card, or too little to matter, keeps base_tok. Otherwise the smallest
+ * base_tok * 2^k whose compute time (tokens / kAutoChunkComputeTokS) covers the staging time
+ * (staged bytes / kAutoChunkLinkBps), up to cap_tok, then stepped down while the interpolated arena
+ * is over 1/kAutoChunkArenaShare of the card, rounded down to the quantum, never below base_tok. */
+AutoChunkOut autochunk_choose(const AutoChunkIn& in);
 
 }  /* namespace rad */

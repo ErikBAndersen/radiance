@@ -1413,6 +1413,171 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
     return { on ? 1 : 0, why };
 }
 
+/* The prefill chunk from the machine, where the operator named neither --max-num-batched-tokens nor
+ * --checkpoint-interval nor --prefill-span. Where routed experts are read from host memory a
+ * prefill chunk stages the non-resident ones of every layer once, whatever its length, so a longer
+ * chunk is the same link time over more tokens (autochunk_choose, core/sched/geometry.h).
+ *
+ * It must run before the real declare, which sizes the activation arena by cfg_.max_tok, and
+ * placement (what is read from host memory) is decided after it. So the program is declared twice
+ * more, rank 0 only, selecting kernels and initialising none (rad_tools_declare, instances off), at
+ * the default chunk and at the cap: the first gives the weights and the card's split, run through
+ * vram_budget_trial for what stays resident; the two together give the arena's bytes a token. The
+ * split here leaves out the hardware queues, the expert prefetch ring and the step staging, so the
+ * resident experts are counted a little high and the chunk a little low, never the other way.
+ *
+ * Where the rule does not apply (one card, the default placement, a host pool, nothing declared by
+ * LoRA or a control vector) nothing changes and one line says why the default stands; where it
+ * applies, one line says what was chosen and why, and where it keeps the default for a reason the
+ * operator can lift, it says so.
+ *
+ * A raised chunk keeps the default's arena levels (chunk_raised_, arena_ladder): the stager's ring
+ * is at the arena's top, which a level lends, so a step is staged only if it is above every level;
+ * a 4096-row level under an 8192 chunk would leave steps of 1025..4096 rows reading the pool in place. */
+void Engine::auto_chunk() {
+    AutoChunkGate gate;
+    gate.named_max        = cfg_.given.count("--max-num-batched-tokens") > 0;
+    gate.max_not_default  = !gate.named_max && cfg_.max_tok != kAutoChunkBase;
+    gate.tp               = cfg_.tp != 1 || ranks_.size() != 1;
+    gate.deterministic    = cfg_.deterministic;
+    gate.debug_graph      = cfg_.debug_graph;
+    gate.calib_or_kld     = cfg_.calib() || cfg_.kld();
+    gate.disk_tier        = cfg_.weights_disk_tier;
+    gate.no_host_pool     = cfg_.host_pool_mib <= 0;
+    gate.lora             = cfg_.lora.enabled();
+    gate.cvec             = cvec_.loaded();
+    gate.host_backend     = device_is_host();
+    gate.span             = cfg_.prefill_span > 1;
+    gate.kv_resident      = cfg_.kv_resident > 0;
+    gate.placement        = cfg_.placement != "auto" && cfg_.placement != "expert_tiered";
+    gate.generator        = arch_probe_.gen_rows > 0 || arch_probe_.step_rows > 0;
+    const std::string skip = autochunk_skip_reason(gate);
+    if (!skip.empty()) {
+        RAD_INFO("prefill chunk: %lld tokens%s -- the automatic choice does not apply: %s",
+                 (long long)cfg_.max_tok, gate.named_max ? " as named" : " kept", skip.c_str());
+        return;
+    }
+    Rank& r0 = *ranks_[0];
+    if (const int ds = rad_dev_set(r0.device); ds < 0) {
+        RAD_INFO("prefill chunk: %lld tokens kept -- the automatic choice does not apply: the card could not be "
+                 "selected for the sizing declares (%s); name --max-num-batched-tokens to choose",
+                 (long long)cfg_.max_tok, rad_strerror(ds));
+        return;
+    }
+    auto size_declare = [&](int64_t tok, Program* out) {
+        const int64_t keep = cfg_.max_tok;
+        cfg_.max_tok = tok;   /* the sampler's planes are sized from it (declare_sampler) */
+        const RadBuildCtx bc = build_ctx(r0.index, tok);
+        const int st = rad_tools_declare(plugins_, meta_, bc, out,
+                                         [this](RadBuilder* bb, int64_t lw) {
+                                             return declare_sampler(0, bb, lw, true);
+                                         },
+                                         nullptr, sources(), false, nullptr, &expert_profile_);
+        cfg_.max_tok = keep;
+        return st;
+    };
+    Program p0, p1;
+    int st = size_declare(kAutoChunkBase, &p0);
+    if (st >= 0) st = size_declare(kAutoChunkCap, &p1);
+    if (st < 0) {
+        RAD_INFO("prefill chunk: %lld tokens kept -- the sizing declare failed (%s); name "
+                 "--max-num-batched-tokens to choose", (long long)kAutoChunkBase, rad_strerror(st));
+        return;
+    }
+    WeightFootprint wf;
+    weight_footprint(p0, &wf, TablePlacement::Vram, TablePlacement::Disk, device_is_host(), file_ != nullptr);
+    if (!wf.routed || wf.experts <= 0) {   /* a dense model reads nothing from host memory */
+        RAD_INFO("prefill chunk: %lld tokens kept -- the model has no routed experts to read from host memory",
+                 (long long)kAutoChunkBase);
+        return;
+    }
+
+    VramFacts f{};
+    RadDeviceProps props{};
+    rad_dev_props(r0.device, &props);
+    f.capacity = props.vram_bytes;
+    f.free     = props.vram_free;
+    f.unified  = props.unified != 0;
+    f.host_pinned = f.unified ? cfg_.host_pool_mib * ((int64_t)1 << 20) : 0;
+    arena_plan_bytes(p0, nullptr, &f.arena);
+    int64_t arena1 = 0;
+    arena_plan_bytes(p1, nullptr, &arena1);
+    f.statics = wf.statics;
+    f.experts = wf.experts;
+    f.lends   = VMem::supported();
+    f.expert_floor = expert_vram_floor(wf, cfg_.host_pool_mib * ((int64_t)1 << 20));
+    {
+        const int64_t ctx = cfg_.max_ctx ? cfg_.max_ctx : meta_.n_ctx_train;
+        const int64_t MiB = (int64_t)1 << 20;
+        KVManager probe;
+        probe.set_drafter_window_snapshot(drafter_window_snap(p0));
+        if (declare_ring_windows(probe, p0) == RAD_OK && probe.plan_groups(p0.kv_groups, cfg_) == RAD_OK) {
+            f.kv_ceiling = probe.ceiling(ctx);
+            f.kv_fixed   = probe.fixed_bytes();
+            const int64_t cap_mib = f.kv_ceiling > 0 ? (f.kv_ceiling + MiB - 1) / MiB : f.capacity / MiB;
+            const int64_t need = probe.pool_mib_for_tokens(std::max<int64_t>(ctx, 1), cap_mib);
+            if (need >= 0) f.kv_one = need * MiB;
+            f.kv_one = std::max(f.kv_one, (f.kv_fixed + MiB - 1) / MiB * MiB);
+        }
+    }
+    VramBudget vb;
+    if (vram_budget_trial(cfg_, { f }, &vb) < 0) {
+        RAD_INFO("prefill chunk: %lld tokens kept -- the card's split could not be estimated before "
+                 "the model is declared; name --max-num-batched-tokens to choose",
+                 (long long)kAutoChunkBase);
+        return;
+    }
+    AutoChunkIn in;
+    in.expert_bytes   = wf.experts;
+    in.resident_bytes = vb.experts;
+    in.arena_base     = f.arena;
+    in.arena_cap      = arena1;
+    in.vram_capacity  = f.capacity;
+    const AutoChunkOut out = autochunk_choose(in);
+    if (out.staged_bytes <= 0) {   /* every expert is on the card: the default stands */
+        RAD_INFO("prefill chunk: %lld tokens kept -- every routed expert is on the card, none is read from "
+                 "host memory", (long long)kAutoChunkBase);
+        return;
+    }
+    const std::string staged = humanb(out.staged_bytes);
+    if (out.tok <= kAutoChunkBase) {
+        RAD_INFO("prefill chunk: %lld tokens kept -- %s of routed experts are read from host memory "
+                 "a chunk, and %s",
+                 (long long)kAutoChunkBase, staged.c_str(),
+                 out.arena_limited ? "a longer chunk's activation arena would pass 1/8 of the card"
+                                   : "the link does not outlast the compute at that size");
+        return;
+    }
+    if (cfg_.given.count("--checkpoint-interval") && cfg_.checkpoint_interval < out.tok) {
+        RAD_INFO("prefill chunk: %lld tokens kept -- %s of routed experts are read from host memory "
+                 "a chunk, and a chunk of %lld would help, but --checkpoint-interval %lld splits "
+                 "every chunk first; raise both to take it", (long long)kAutoChunkBase, staged.c_str(),
+                 (long long)out.tok, (long long)cfg_.checkpoint_interval);
+        return;
+    }
+    cfg_.max_tok = out.tok;
+    chunk_raised_ = true;
+    std::string ck;
+    if (!cfg_.given.count("--checkpoint-interval") && cfg_.checkpoint_interval < out.tok) {
+        cfg_.checkpoint_interval = out.tok;
+        ck = fmt(" and --checkpoint-interval %lld (a chunk is split at the interval first)", (long long)out.tok);
+    }
+    const std::string why =
+        fmt("%s of routed experts are read from host memory a chunk, about %.1f s at an assumed "
+            "%.0f GB/s, which %lld tokens take to compute at an assumed %.0f tokens/s; a chunk of "
+            "%lld is the next size up%s, activation arena %s of a %s card. Name "
+            "--max-num-batched-tokens%s to choose your own",
+            staged.c_str(), (double)out.staged_bytes / kAutoChunkLinkBps, kAutoChunkLinkBps / 1e9,
+            (long long)out.wanted_tok, kAutoChunkComputeTokS, (long long)out.tok,
+            out.arena_limited ? " but the arena share holds it back" : (out.tok >= kAutoChunkCap ? " (the cap)" : ""),
+            humanb(out.arena_at_tok).c_str(), humanb(f.capacity).c_str(),
+            ck.empty() ? "" : " and --checkpoint-interval");
+    RAD_INFO("prefill chunk: --max-num-batched-tokens %lld%s: %s", (long long)out.tok, ck.c_str(), why.c_str());
+    decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok), why);
+    if (!ck.empty()) decide("--checkpoint-interval", std::to_string(cfg_.checkpoint_interval),
+                            "follows the chosen prefill chunk: a chunk is split at the interval first");
+}
+
 int Engine::declare() {
     /* An architecture that declares no streamed ops cannot stream, so with --kv-resident set on one
      * the flag is turned off here, with the decision named, before anything is planned for it. */
@@ -1986,6 +2151,7 @@ int Engine::declare() {
      * may derive its expert-parallel split from it (rad_expert_profile), which every rank must
      * see alike. */
     RAD_TRY(expert_profile_load());
+    auto_chunk();
 
     /* Declare once per rank (rank and world_size in RadBuildCtx; the plugin declares dimensions
      * already divided, spec §9), every rank concurrently on its own thread. Concurrency is
@@ -2273,14 +2439,12 @@ void Engine::probe_arena_levels() {
     lo = std::max<int64_t>(lo, 256);
     arena_span_rows_ = 0;
     const int64_t span_rows = cfg_.prefill_span > 1 ? prefill_shared_tok(cfg_) : 0;
-    const int64_t ladder_cap = span_rows > 0 ? std::min(span_rows, cfg_.max_tok) : cfg_.max_tok;
-    std::vector<int64_t> want;
-    for (int64_t R = lo; R < ladder_cap; R *= 4) want.push_back(R);
-    if (span_rows >= lo && span_rows < cfg_.max_tok &&
-        std::find(want.begin(), want.end(), span_rows) == want.end()) {
-        want.push_back(span_rows);
-        std::sort(want.begin(), want.end());
-    }
+    const std::vector<int64_t> want = arena_ladder(lo, cfg_.max_tok, span_rows, chunk_raised_);
+    if (chunk_raised_)
+        RAD_INFO("activation arena: no level above %lld tokens for the raised chunk of %lld, as at the "
+                 "default chunk of %lld, so every step above that size stages the pooled experts",
+                 (long long)(want.empty() ? 0 : want.back()), (long long)cfg_.max_tok,
+                 (long long)kAutoChunkBase);
 
     /* One sizing declare per (level, rank), all in parallel: they select and initialise nothing,
      * so they share no state. */

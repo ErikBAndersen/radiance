@@ -941,6 +941,12 @@ private:
      * arena's sizing declares differ only in max_tok. */
     RadBuildCtx build_ctx(int rank, int64_t max_tok) const;
     void probe_arena_levels();
+    /* The prefill chunk, chosen from the machine where the operator named none: see auto_chunk in
+     * engine_bringup.cpp. Runs before the real declare, which sizes the arena by cfg_.max_tok. */
+    void auto_chunk();
+    /* True when auto_chunk raised max_tok above the default: probe_arena_levels then keeps the default's
+     * levels, so a step the default stages is staged still (arena_ladder). */
+    bool chunk_raised_ = false;
     int  step_loop();
     /* Issue the copy of the step's sampled ids to the host, then wait for and interpret them.
      * Split so the copy is issued before draft passes overwrite the ids. With `fence` the copy
