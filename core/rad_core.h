@@ -1301,6 +1301,33 @@ struct Config {
      * The engine sets it at startup where the plugin can cut a step at a tail snapshot and
      * --prefix-resume is nearest; a KVManager planned without it (a test, a tool) carves none. */
     bool    ckpt_stage = false;
+    /* --checkpoint-inside auto|on|off: whether checkpoint-interval snapshots of a prefill alone in
+     * its step may lie inside its chunk, taken there by the plugin (rad_arch_ckpt_cuts), so the
+     * chunk is not split at every interval and --max-num-batched-tokens and the prefix-resume
+     * points are chosen apart. -1 auto: on under --prefix-resume nearest where the plugin serves it,
+     * off under exact (a resume inside a cold run's chunk recomputes its tokens in another
+     * partition, which no kernel promises to round alike). 1 on: under exact too, where the
+     * operator has shown the model's prefill partition-invariant (the exact grid becomes the
+     * interval). 0 off: every interval splits the chunk, as before. */
+    int     checkpoint_inside = -1;
+    /* Engine-internal, not a flag: the most checkpoints a prefill alone in its step carries inside
+     * it, 0 where none does (Engine::resolve_ckpt_inside, from --checkpoint-inside, the plugin and
+     * --max-num-batched-tokens over the interval). The scheduler plans by it and the checkpoint
+     * stage (KVManager::ckpt_stage) holds that many snapshots. */
+    int64_t ckpt_inside_cuts = 0;
+    /* How many checkpoints a prefill alone in its step takes inside its chunk under this
+     * configuration: ckpt_inside_cuts, but no more than the intervals --max-num-batched-tokens
+     * crosses (a chunk with more ends at the next one, Scheduler::plan_chunk), and at least one (a
+     * chunk of one interval still takes the prompt's tail snapshot inside its last chunk); 0 where
+     * none does. The checkpoint stage (KVManager::plan_groups) and the scheduler
+     * (ChunkGeometry::inside) size by the same count. */
+    int64_t ckpt_inside_count() const {
+        if (ckpt_inside_cuts <= 0 || checkpoint_interval <= 0 || prefill_span > 1 || !prefix_cache ||
+            checkpoint_slots == 0)
+            return 0;
+        const int64_t by_budget = max_tok / checkpoint_interval;
+        return by_budget < 1 ? 1 : by_budget < ckpt_inside_cuts ? by_budget : ckpt_inside_cuts;
+    }
     /* --prefix-resume exact|nearest.
      * - exact (the default): a prefix hit resumes only on the grid an idle server's cold prefill
      *   chunks the same prompt on (ChunkGeometry::grid), and a prompt's tail snapshot is taken

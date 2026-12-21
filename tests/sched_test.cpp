@@ -1197,6 +1197,202 @@ TEST(a_tail_snapshot_inside_the_last_chunk_has_no_quarter_interval_floor) {
     CHECK_EQ(b_ck, 2048);
 }
 
+/* --checkpoint-inside: a Fixture whose prefill keeps its interval checkpoints inside a chunk of
+ * the budget -- interval 2048, budget 8192, quantum 64 -- with the stage holding four (the
+ * engine's cap of eight, under the four intervals the budget crosses). */
+static void inside_fixture(Fixture& f, bool exact = false) {
+    f.build(/*blocks=*/4096, /*states=*/64, /*max_tok=*/8192, /*max_ctx=*/32768);
+    f.prog.meta.n_ctx_train = 32768;
+    f.cfg.checkpoint_interval = 2048;
+    f.cfg.ckpt_inside_cuts = 8;
+    f.cfg.prefix_exact = exact;
+}
+
+/* A prefill alone in its step takes the budget's chunk, not the interval's, and the interval's
+ * checkpoints inside it: every boundary it crosses, the tail snapshot at the last quantum boundary
+ * (nearest), a chat prompt's at its history's end with none past it, the request's own point; a
+ * chunk with more than the stage holds ends at the next one. Without the stage's count set, every
+ * interval splits the chunk as before. */
+TEST(a_lone_prefill_keeps_its_interval_checkpoints_inside_a_budget_chunk) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    CHECK_EQ(f.sch.geometry().inside, 4ll);
+    f.sch.set_inside_cuts(f.sch.geometry().inside);
+    int64_t ck = -1;
+    InsideCkpts more;
+    auto pos = [&] { return std::vector<int64_t>(more.pos, more.pos + more.n); };
+    /* The first chunk: the whole budget, three boundaries inside, the fourth its end's. */
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 8192);
+    CHECK_EQ(ck, 8192);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 4096, 6144 }));
+    /* From a resume off the grid: four inside, the chunk's end between two boundaries. */
+    CHECK_EQ(f.sch.plan_chunk(7040, 20000, 8192, &ck, 0, nullptr, &more), 8192);
+    CHECK_EQ(ck, 14336);
+    CHECK(pos() == std::vector<int64_t>({ 8192, 10240, 12288 }));
+    /* The last chunk: a boundary and the tail snapshot at the last quantum boundary, both inside,
+     * however few rows the tail is past the boundary below it (it cuts nothing). */
+    CHECK_EQ(f.sch.plan_chunk(16384, 20000, 8192, &ck, 0, nullptr, &more), 3616);
+    CHECK_EQ(ck, 19968);
+    CHECK(pos() == std::vector<int64_t>({ 18432 }));
+    CHECK_EQ(f.sch.plan_chunk(16384, 18500, 8192, &ck, 0, nullptr, &more), 2116);
+    CHECK_EQ(ck, 18496);
+    CHECK(pos() == std::vector<int64_t>({ 18432 }));
+    /* More than the stage holds: the request's own point (on its quantum) makes five, so the chunk
+     * ends at the fifth, which is its end's. */
+    CHECK_EQ(f.sch.plan_chunk(1024, 20000, 8192, &ck, 3000, nullptr, &more), 7168);
+    CHECK_EQ(ck, 8192);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 2944, 4096, 6144 }));
+    /* A chat prompt: boundaries up to where its history ends and the snapshot there, none past. */
+    Request r;
+    r.history_end = 5000;
+    CHECK_EQ(f.sch.plan_chunk(0, 12000, 8192, &ck, 0, &r, &more), 8192);
+    CHECK_EQ(ck, 4992);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 4096 }));
+    /* A prompt shorter than an interval keeps none (the tail rule's first-interval floor). */
+    CHECK_EQ(f.sch.plan_chunk(0, 1500, 8192, &ck, 0, nullptr, &more), 1500);
+    CHECK_EQ(ck, -1ll);
+    CHECK_EQ(more.n, 0);
+    /* --prefill-tail-snapshot off: the boundaries only. */
+    Fixture t;
+    inside_fixture(t);
+    t.cfg.prefill_tail_snapshot = false;
+    CHECK_OK(t.start());
+    t.sch.set_inside_cuts(t.sch.geometry().inside);
+    CHECK_EQ(t.sch.plan_chunk(16384, 20000, 8192, &ck, 0, nullptr, &more), 3616);
+    CHECK_EQ(ck, 18432);
+    CHECK_EQ(more.n, 0);
+    /* Not set (the engine sets it once the stage is carved): the interval splits the chunk. */
+    f.sch.set_inside_cuts(0);
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 2048);
+    CHECK_EQ(ck, 2048);
+    CHECK_EQ(more.n, 0);
+}
+
+/* Under --prefix-resume exact with --checkpoint-inside on, the resume grid is the interval: every
+ * interval checkpoint is a resume point, the tail snapshot is the boundary below the prompt's end
+ * (inside its last chunk), and a chunk split at every interval, as a shared step's is, starts on
+ * that grid too. */
+TEST(under_exact_the_checkpoints_inside_a_chunk_put_the_grid_on_the_interval) {
+    Fixture f;
+    inside_fixture(f, /*exact=*/true);
+    CHECK_OK(f.start());
+    CHECK(f.sch.geometry().exact);
+    CHECK_EQ(f.sch.geometry().inside, 4ll);
+    CHECK_EQ(f.sch.geometry().grid, 2048ll);
+    f.sch.set_inside_cuts(4);
+    int64_t ck = -1;
+    InsideCkpts more;
+    auto pos = [&] { return std::vector<int64_t>(more.pos, more.pos + more.n); };
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 8192);
+    CHECK_EQ(ck, 8192);
+    CHECK(pos() == std::vector<int64_t>({ 2048, 4096, 6144 }));
+    CHECK_EQ(f.sch.plan_chunk(16384, 20000, 8192, &ck, 0, nullptr, &more), 3616);
+    CHECK_EQ(ck, 18432);
+    CHECK_EQ(more.n, 0);
+    CHECK_EQ(f.sch.tail_checkpoint(20000), 18432ll);
+    f.sch.set_inside_cuts(0);
+    CHECK_EQ(f.sch.plan_chunk(0, 20000, 8192, &ck, 0, nullptr, &more), 2048);
+    CHECK_EQ(ck, 2048);
+    /* Without --checkpoint-inside the exact grid is the budget chunk's, as before. */
+    Fixture g;
+    inside_fixture(g, /*exact=*/true);
+    g.cfg.ckpt_inside_cuts = 0;
+    CHECK_OK(g.start());
+    CHECK_EQ(g.sch.geometry().inside, 0ll);
+}
+
+/* The step sequence of a lone prefill: each chunk the budget's, every checkpoint inside it
+ * reserved, handed to the plugin as cuts (RadBatch::ckpt_cut, ckpt_cu = {0, c_1..c_n, n_tok}) and
+ * committed with the chunk, in order. */
+TEST(a_lone_prefill_commits_every_checkpoint_inside_its_chunks) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    f.sch.set_inside_cuts(f.sch.geometry().inside);
+    const uint64_t a = f.submit(20000, 2);
+    REQUIRE(a != 0);
+    struct Want { int32_t n; std::vector<int32_t> more; int32_t tok; std::vector<int32_t> cu; };
+    const std::vector<Want> want = {
+        { 8192, { 2047, 4095, 6143 }, 8191, { 0, 2048, 4096, 6144, 8192 } },
+        { 8192, { 2047, 4095, 6143 }, 8191, { 0, 2048, 4096, 6144, 8192 } },
+        { 3616, { 2047 }, 19968 - 16384 - 1, { 0, 2048, 3584, 3616 } },
+    };
+    for (const Want& w : want) {
+        const RadBatch* b = f.sch.step();
+        REQUIRE(b != nullptr);
+        REQUIRE_EQ(f.sch.plan().e.size(), (size_t)1);
+        const StepEntry& e = f.sch.plan().e[0];
+        CHECK_EQ(e.seq, a);
+        CHECK_EQ(e.n_tokens, w.n);
+        CHECK_EQ(e.ckpt_tok, w.tok);
+        CHECK(std::vector<int32_t>(e.ckpt_more_tok, e.ckpt_more_tok + e.n_ckpt_more) == w.more);
+        CHECK_EQ(b->ckpt_cut, w.cu[1]);
+        REQUIRE(b->ckpt_cu != nullptr);
+        CHECK(std::vector<int32_t>(b->ckpt_cu, b->ckpt_cu + w.cu.size()) == w.cu);
+        f.commit_plain();
+    }
+    CHECK(f.pc.committed == std::vector<int64_t>({ 2048, 4096, 6144, 8192, 10240, 12288, 14336,
+                                                   16384, 18432, 19968 }));
+    CHECK(f.pc.aborted.empty());
+}
+
+/* A checkpoint the store refuses is not taken: the plugin is handed one cut fewer, the others
+ * stand. */
+TEST(a_refused_checkpoint_inside_a_chunk_is_a_cut_fewer) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    f.sch.set_inside_cuts(4);
+    f.pc.refuse = { 4096 };
+    REQUIRE(f.submit(9000, 2) != 0);
+    const RadBatch* b = f.sch.step();
+    REQUIRE(b != nullptr);
+    const StepEntry& e = f.sch.plan().e[0];
+    CHECK_EQ(e.n_tokens, 8192);
+    CHECK(std::vector<int32_t>(e.ckpt_more_tok, e.ckpt_more_tok + e.n_ckpt_more) ==
+          std::vector<int32_t>({ 2047, 6143 }));
+    CHECK_EQ(e.ckpt_tok, 8191);
+    CHECK_EQ(b->ckpt_cut, 2048);
+    CHECK(std::vector<int32_t>(b->ckpt_cu, b->ckpt_cu + 4) == std::vector<int32_t>({ 0, 2048, 6144, 8192 }));
+    f.commit_plain();
+    CHECK(f.pc.committed == std::vector<int64_t>({ 2048, 6144, 8192 }));
+}
+
+/* A prefill that shares its step (another request admitted, a decode row) is planned as without
+ * --checkpoint-inside: its chunks split at the interval and no checkpoint lies inside one, so the
+ * batch hands the plugin no cut. Alone again, it takes its checkpoints inside. */
+TEST(a_prefill_sharing_its_step_splits_at_the_interval_as_before) {
+    Fixture f;
+    inside_fixture(f);
+    CHECK_OK(f.start());
+    f.sch.set_inside_cuts(4);
+    REQUIRE(f.submit(9000, 2) != 0);
+    REQUIRE(f.submit(9000, 2) != 0);
+    int shared = 0, lone_inside = 0, bad = 0;
+    for (int k = 0; k < 40; ++k) {
+        const RadBatch* b = f.sch.step();
+        if (!b) break;
+        const StepPlan& p = f.sch.plan();
+        if (p.e.size() > 1) {
+            ++shared;
+            bad += b->ckpt_cut != 0;
+            for (const StepEntry& e : p.e) {
+                bad += e.n_ckpt_more != 0;
+                bad += e.ckpt_tok >= 0 && e.ckpt_tok + 1 != e.n_tokens;
+                bad += e.is_prefill && e.n_tokens > 2048;
+            }
+        } else if (p.e[0].n_ckpt_more > 0) {
+            ++lone_inside;
+        }
+        f.commit_plain();
+    }
+    CHECK(shared > 0);
+    CHECK_EQ(bad, 0);
+    (void)lone_inside;
+    CHECK(f.pc.aborted.empty());
+}
+
 /* A span moves no checkpoint and no piece, from a prompt's start or from any checkpoint a turn
  * resumes from: every chunk end and checkpoint it makes is one a span of 1 makes, and the deepest
  * checkpoint (where the next turn resumes) is the same. */

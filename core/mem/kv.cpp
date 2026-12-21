@@ -330,20 +330,30 @@ int KVManager::plan_groups(const std::vector<KVGroupInfo>& groups, const Config&
         if (p.runtime_win && !p.zero)
             fixed += align_up(max_seqs_ * p.ring_blocks_max() * p.bytes_per_block, RAD_ALIGN_UNIT);
 
-    /* The checkpoint stage (ckpt_stage): one snapshot of the linear state, where a lone spanned
-     * prefill may take its tail snapshot inside its last chunk (--prefill-span above 1,
-     * --prefill-tail-snapshot on), the engine snapshots into a prefix cache and the slot carries
-     * no window. */
+    /* The checkpoint stage (ckpt_stage): snapshots of the linear state taken inside a step, where
+     * the engine snapshots into a prefix cache and the slot carries no window. One, where a lone
+     * spanned prefill may take its tail snapshot inside its last chunk (--prefill-span above 1,
+     * --prefill-tail-snapshot on); Config::ckpt_inside_cuts of them, where a lone prefill's
+     * interval checkpoints lie inside its chunk (--checkpoint-inside), one for each. */
     stage_bytes_ = 0;
+    stage_slots_ = 0;
+    stage_slot_bytes_ = 0;
+    stage_snap_bytes_ = 0;
     {
         /* At the declared dtypes, as the plugin snaps the state (rad_ckpt_snap);
          * checkpoint_stage_out narrows it on the way to the host slot. */
         int64_t lin = 0;
         for (const auto& p : plans_) if (p.stateful() && !p.zero) lin += p.bytes_per_state;
-        if (cfg.ckpt_stage && cfg.prefill_span > 1 && cfg.prefill_tail_snapshot &&
-            cfg.prefix_cache && cfg.checkpoint_slots != 0 && window_ck_bytes_ == 0 && lin > 0 &&
-            lin == checkpoint_live_bytes_)
-            stage_bytes_ = lin;
+        const int64_t want = cfg.ckpt_inside_count() > 0 ? cfg.ckpt_inside_count()
+                           : (cfg.ckpt_stage && cfg.prefill_span > 1 && cfg.prefill_tail_snapshot) ? 1
+                           : 0;
+        if (want > 0 && cfg.prefix_cache && cfg.checkpoint_slots != 0 && window_ck_bytes_ == 0 &&
+            lin > 0 && lin == checkpoint_live_bytes_) {
+            stage_snap_bytes_ = lin;
+            stage_slot_bytes_ = align_up(lin, RAD_ALIGN_UNIT);
+            stage_slots_ = want;
+            stage_bytes_ = stage_slot_bytes_ * (want - 1) + lin;
+        }
     }
     if (stage_bytes_ > 0) fixed += align_up(stage_bytes_, RAD_ALIGN_UNIT);
 
@@ -2154,8 +2164,9 @@ void KVManager::ckpt_stage_layout(std::vector<int64_t>* off, std::vector<int64_t
 }
 
 int KVManager::checkpoint_stage_rest(const int32_t* slots, int n, RadStream s,
-                                     const std::function<bool(size_t, int64_t)>& skip) {
-    if (!stage_) return RAD_E_STATE;
+                                     const std::function<bool(size_t, int64_t)>& skip, int k) {
+    char* stage = static_cast<char*>(ckpt_stage(k));
+    if (!stage) return RAD_E_STATE;
     if (!slots || n < (int)plans_.size()) return RAD_E_INVAL;
     int64_t off = 0;
     for (size_t g = 0; g < plans_.size(); ++g) {
@@ -2166,22 +2177,24 @@ int KVManager::checkpoint_stage_rest(const int32_t* slots, int n, RadStream s,
             if (skip(g, l)) continue;
             void* st = slots[g] >= 0 ? state_ptr((int32_t)g, (int32_t)l, slots[g]) : nullptr;
             if (!st) return RAD_E_STATE;
-            RAD_TRY(rad_memcpy_async((char*)stage_ + off + l * nbytes, st, nbytes, s));
+            RAD_TRY(rad_memcpy_async(stage + off + l * nbytes, st, nbytes, s));
         }
         off += nbytes * p.n_layers;
     }
     return RAD_OK;
 }
 
-int KVManager::checkpoint_stage_out(int32_t ck, RadStream s) {
-    if (!stage_) return RAD_E_STATE;
+int KVManager::checkpoint_stage_out(int32_t ck, RadStream s, int k) {
+    const char* stage = static_cast<const char*>(ckpt_stage(k));
+    if (!stage) return RAD_E_STATE;
+    const int64_t one = stage_snap_bytes_;   /* one snapshot, not the stride between two */
     if (!ck_store_ || !ck_store_->in_use(ck)) {
         RAD_ERR("checkpoint stage: the store does not hold slot %d", (int)ck);
         return RAD_E_INVAL;
     }
     char* dst = (char*)checkpoint_ptr(ck);
     if (!dst) return RAD_E_INVAL;
-    if (!ck_narrow_) return rad_memcpy_async(dst, stage_, stage_bytes_, s);
+    if (!ck_narrow_) return rad_memcpy_async(dst, stage, one, s);
     /* Narrowed groups convert on the way out: the stage holds each group's layers packed at the
      * declared dtype, the slot at the stored one, so a group is one row either way. */
     int64_t from = 0, to = 0;
@@ -2189,13 +2202,13 @@ int KVManager::checkpoint_stage_out(int32_t ck, RadStream s) {
         if (!p.stateful()) continue;
         const int64_t live = p.layer_bytes_per_state() * p.n_layers;
         const int64_t kept = p.ck_layer_bytes_per_state() * p.n_layers;
-        if (from + live > stage_bytes_ || to + kept > checkpoint_bytes_) return RAD_E_STATE;
+        if (from + live > one || to + kept > checkpoint_bytes_) return RAD_E_STATE;
         if (p.ck_dtype == p.dtype) {
-            RAD_TRY(rad_memcpy_async(dst + to, (const char*)stage_ + from, live, s));
+            RAD_TRY(rad_memcpy_async(dst + to, stage + from, live, s));
         } else {
             const int64_t n = live / rad_dtype_bytes(p.dtype, 1);
             RAD_TRY(rad_memcpy_2d_cvt_async(dst + to, kept, (int)p.ck_dtype,
-                                            (const char*)stage_ + from, live, (int)p.dtype, n, 1,
+                                            stage + from, live, (int)p.dtype, n, 1,
                                             s));
         }
         from += live;

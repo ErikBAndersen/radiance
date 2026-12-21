@@ -118,7 +118,7 @@ void BatchBuilder::carve(Set& s, char* h) {
     pair(&s.h_acc,    &s.d_acc,    S);
     pair(&s.h_cktok,  &s.d_cktok,  S);
     pair(&s.h_ckslot, &s.d_ckslot, S);
-    pair(&s.h_ckcu,   &s.d_ckcu,   4);
+    pair(&s.h_ckcu,   &s.d_ckcu,   kMaxStepCkpts + 4);   /* {0, c_1..c_n, n_tok} and padding */
     pair(&s.h_out,    &s.d_out,    O);
     pair(&s.h_dout,   &s.d_dout,   S);
     pair(&s.h_rows,   &s.d_rows,   4 * S);
@@ -768,7 +768,7 @@ void BatchBuilder::fini() {
 
 /* ------------------------------------------------------------------ derivations */
 int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
-                                  int32_t ckpt_cut) {
+                                  const int32_t* cuts, int n_cut) {
     if (derived_.empty()) return RAD_OK;
 
     DeriveInput in;
@@ -781,7 +781,9 @@ int BatchBuilder::run_derivations(const StepPlan& plan, Set& s, int32_t step, in
     in.n_seq = (int64_t)plan.e.size();
     in.n_out = n_out;
     in.state_chunk = geo_.state_chunk;
-    in.ckpt_cut = ckpt_cut;
+    in.ckpt_cut = n_cut > 0 ? cuts[0] : 0;
+    in.n_cuts = n_cut;
+    in.cuts = n_cut > 0 ? cuts : nullptr;
     in.cvec_cast = cvec_cast_;
     in.step = step;
 
@@ -1214,7 +1216,9 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
      * band for separately issued decode rows. */
     int32_t max_q_dec = 0, max_q_pf = 0;
     int n_ck = 0;
-    int32_t ck_cut = 0;      /* RadBatch::ckpt_cut */
+    int32_t ck_cut = 0;      /* RadBatch::ckpt_cut: the first of the step's cuts */
+    int32_t ck_rows[kMaxStepCkpts];   /* every cut, ascending (RadBatch::ckpt_cu) */
+    int n_cut = 0;
     int64_t n_out = 0, n_dout = 0;
     int32_t rope_mixed = 0;
     int64_t n_mm = 0;
@@ -1389,12 +1393,14 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
             }
             for (int64_t q = n0; q < n_bidi; ++q) s.h_bidi[q] -= (int32_t)w0;
         }
-        if (e.ckpt_tok >= 0 && e.ckpt_slot >= 0 && e.ckpt_tok + 1 < e.n_tokens &&
-            plan.draft_pass == 0) {
-            /* A checkpoint inside the chunk (RadBatch::ckpt_cut), where the step is the one shape
+        if (plan.draft_pass == 0 && ckpt_cut_on_ && n_seq == 1 && e.is_prefill) {
+            /* Checkpoints inside the chunk (RadBatch::ckpt_cut), where the step is the one shape
              * a plugin snapshots inside: one prefill alone (the scheduler plans a linear-state
-             * one nowhere else). A window snapshot inside a chunk needs no cut. */
-            if (ckpt_cut_on_ && n_seq == 1 && e.is_prefill) ck_cut = e.ckpt_tok + 1;
+             * one nowhere else). One, or several under --checkpoint-inside (ckpt_more). A window
+             * snapshot inside a chunk needs no cut. The entry is the step's only one, so its rows
+             * are the step's. */
+            n_cut = ckpt_cuts_of(e, ck_rows);
+            ck_cut = n_cut > 0 ? ck_rows[0] : 0;
         }
         if (e.ckpt_tok >= 0 && e.ckpt_slot >= 0) {
             /* checkpoint_tok indexes this step's tokens: the sequence's base plus the offset the
@@ -1463,11 +1469,12 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
                 (long long)n_tok, (long long)k);
         return fail(RAD_E_STATE, 0, "step plan token count mismatch");
     }
-    /* The two pieces' bounds of a checkpoint inside the step. */
+    /* The pieces' bounds of the checkpoints inside the step: {0, c_1, ..., c_n, n_tok}, the [3]
+     * of one cut. */
     s.h_ckcu[0] = 0;
-    s.h_ckcu[1] = ck_cut;
-    s.h_ckcu[2] = (int32_t)n_tok;
-    s.h_ckcu[3] = 0;
+    for (int i = 0; i < n_cut; ++i) s.h_ckcu[1 + i] = ck_rows[i];
+    s.h_ckcu[1 + n_cut] = (int32_t)n_tok;
+    for (int i = 2 + n_cut; i < kMaxStepCkpts + 4; ++i) s.h_ckcu[i] = 0;
 
     /* Scored rows (Request::score): one per token of a scoring entry's prefill chunk, in entry
      * order (the order Engine::score_rows maps back). Appended after the sampled rows so the
@@ -1555,7 +1562,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
     }
 
     /* Derivations read the host staging: after the fills, before the event. */
-    if (const int st = run_derivations(plan, s, step, n_out, ck_cut); st < 0) {
+    if (const int st = run_derivations(plan, s, step, n_out, ck_rows, n_cut); st < 0) {
         drain_staged_ranks(ranks_.size());
         RAD_ERR("step batch: run_derivations -> %s", rad_strerror(st));
         return fail(st, 0, "step derivations failed");

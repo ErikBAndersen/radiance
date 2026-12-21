@@ -76,6 +76,15 @@ struct ChunkGeometry {
     int64_t grid = 0;
     int64_t grid_origin = 0;
 
+    /* --checkpoint-inside (Config::ckpt_inside_cuts): a prefill alone in its step keeps its
+     * interval checkpoints inside its chunk, up to `inside` of them, instead of a chunk ending at
+     * each, so the chunk can be --max-num-batched-tokens long and still leave a resume point every
+     * interval. 0 where it does not apply (a span, window snapshots, no interval). Under exact the
+     * grid is then the interval itself: every interval checkpoint is a resume point, which is the
+     * cold run's partition only where the model's prefill is partition-invariant (the operator's
+     * --checkpoint-inside on says so). */
+    int64_t inside = 0;
+
     bool checkpoints() const { return checkpoint_interval > 0; }
 
     /* The deepest grid position at or below `pos`; `pos` itself when not exact. */

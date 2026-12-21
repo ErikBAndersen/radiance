@@ -1195,16 +1195,16 @@ int Engine::issue_block_drafter(int step, StepOut& so) {
          * (Scheduler::skip_ckpt_commit), so no hit resumes from it, and is counted; warned once. */
         if (cfg_.checkpoint_draft_window && !cb) {
             for (const StepEntry& e : sched_.plan().e)
-                if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
-                    sched_.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+                for_each_ckpt(e, [&](int32_t tok, int32_t ck_slot) {
+                    sched_.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + tok + 1);
                     if (!ckpt_stale_warned_) {
                         ckpt_stale_warned_ = true;
                         RAD_WARN("step %d saves a checkpoint (slot %d) with no drafter context pass "
                                  "behind it, so the drafter's window in that slot would be stale: "
                                  "not committed (radiance:draft_window_stale_ckpt_total; "
-                                 "--checkpoint-draft-window; warned once)", step, (int)e.ckpt_slot);
+                                 "--checkpoint-draft-window; warned once)", step, (int)ck_slot);
                     }
-                }
+                });
         }
         ckpt_save_skip_ = cfg_.checkpoint_draft_window && !cb;
         const int ss = save_checkpoints();

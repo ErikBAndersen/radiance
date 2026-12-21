@@ -154,6 +154,20 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
     /* Window checkpoints do not support skipping snapshots inside a prefill span. */
     g.span = (g.checkpoint_interval > 0 && !g.window_ckpt && cfg.prefill_span > 1)
            ? cfg.prefill_span : 1;
+    /* Checkpoints inside a lone prefill's chunk (Config::ckpt_inside_cuts, resolved by the engine,
+     * which also says why where it is off). A span already carries several intervals a step and
+     * writes none inside it; a window snapshot keeps its own rule inside its chunk. */
+    /* As many as a chunk of the budget crosses interval boundaries, under the engine's cap (the
+     * plugin's and the core's): past them the chunk ends at the next checkpoint (plan_chunk).
+     * The configuration's count (Config::ckpt_inside_count), which the stage was sized by. */
+    g.inside = (g.checkpoint_interval > 0 && !g.window_ckpt && g.span <= 1)
+             ? cfg.ckpt_inside_count() : 0;
+    if (cfg.ckpt_inside_cuts > 0 && g.inside == 0)
+        RAD_INFO("checkpoint inside: off -- %s; every checkpoint interval splits a prefill chunk",
+                 g.window_ckpt ? "this model's snapshots carry a sliding window, which a snapshot "
+                                 "inside a chunk keeps by its own rule"
+                 : g.checkpoint_interval <= 0 ? "no checkpoint interval applies to this model"
+                 : "a prefill span carries several intervals a step already");
     g.shared_tok = prefill_shared_tok(cfg);
 
     /* One full quantum must fit in one step; otherwise no chunk ends on a boundary and
@@ -179,7 +193,7 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
     const bool splits = I0 > 0 && (!g.window_ckpt || g.window_periodic);
     const int64_t budget_chunk = cfg.max_tok / g.quantum * g.quantum;
     g.exact = cfg.prefix_exact && cfg.prefix_cache;
-    if (g.exact && splits && I0 > budget_chunk && I0 % budget_chunk != 0) {
+    if (g.exact && splits && g.inside == 0 && I0 > budget_chunk && I0 % budget_chunk != 0) {
         g.checkpoint_interval = align_up(I0, budget_chunk);
         RAD_WARN("--checkpoint-interval %lld resolves to %lld: --prefix-resume exact needs it a "
                  "multiple of the %lld-token prefill chunk (--max-num-batched-tokens %lld) so "
@@ -190,7 +204,11 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
     }
     if (g.exact) {
         const int64_t I = g.checkpoint_interval;
-        if (splits && I <= budget_chunk) {
+        if (g.inside > 0) {
+            /* Every interval checkpoint, inside a chunk or at its end, is a resume point. */
+            g.grid = I;
+            g.grid_origin = 0;
+        } else if (splits && I <= budget_chunk) {
             const int64_t h = g.span > 1 ? std::max<int64_t>(1, std::min(g.span, cfg.max_tok / I))
                                          : 1;
             g.grid = h * I;
@@ -209,22 +227,39 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
      * split at the interval, so their chunk is bounded by the token budget. */
     const int64_t span_tok = g.checkpoint_interval * g.span;
     const bool periodic = !g.window_ckpt || g.window_periodic;
-    const int64_t eff = (g.checkpoint_interval > 0 && periodic && span_tok < cfg.max_tok)
+    const int64_t eff = (g.checkpoint_interval > 0 && periodic && span_tok < cfg.max_tok &&
+                         g.inside == 0)
                       ? span_tok : cfg.max_tok;
     RAD_INFO("chunk geometry: quantum %lld (attn block %lld, state chunk %lld), checkpoint "
              "interval %lld, max_tok %lld -> prefill chunks of at most %lld%s",
              (long long)g.quantum, (long long)g.attn_block, (long long)g.state_chunk,
              (long long)g.checkpoint_interval, (long long)cfg.max_tok, (long long)eff,
-             eff >= cfg.max_tok ? ""
+             g.inside > 0 && g.checkpoint_interval < cfg.max_tok
+                 ? " (alone in its step; the interval's checkpoints are taken inside the chunk)"
+             : eff >= cfg.max_tok ? ""
              : g.span > 1 ? " (the checkpoint interval times the span, not the budget)"
                           : " (the checkpoint interval, not the budget)");
-    if (g.exact)
+    if (g.exact && g.inside > 0)
+        RAD_INFO("prefix resume: exact, resume points every %lld tokens, up to %lld inside a "
+                 "prefill chunk of %lld (--checkpoint-inside on) -- a hit resumes at any of them "
+                 "and a prompt's tail snapshot is taken at the last one below its end, inside its "
+                 "last chunk; a hit inside a cold run's chunk recomputes its tokens in another "
+                 "partition, so it answers bit-identically only where this model's prefill is "
+                 "partition-invariant, which --checkpoint-inside on states for this deployment",
+                 (long long)g.grid, (long long)g.inside, (long long)cfg.max_tok);
+    else if (g.exact)
         RAD_INFO("prefix resume: exact -- a hit resumes only where an idle server's cold prefill "
                  "of the same prompt starts a chunk (every %lld tokens%s) and a prompt's tail "
                  "snapshot is taken where its last chunk starts, so the hit recomputes the cold "
                  "run's own chunks and answers bit-identically; a turn re-prefills up to one chunk "
                  "more than --prefix-resume nearest", (long long)g.grid,
                  g.grid_origin > 0 ? fmt(" from %lld", (long long)g.grid_origin).c_str() : "");
+    else if (g.inside > 0)
+        RAD_INFO("prefix resume: nearest, resume points every %lld tokens, up to %lld inside a "
+                 "prefill chunk of %lld (--checkpoint-inside) -- a prefill alone in its step "
+                 "takes its interval and tail snapshots inside its chunk instead of ending a chunk "
+                 "at each", (long long)g.checkpoint_interval, (long long)g.inside,
+                 (long long)cfg.max_tok);
     if (cfg.prefill_span > 1) {
         /* What the span does here, said once: the intervals the budget holds can be fewer than
          * the flag asks for, and a model without an interval grid spans nothing. */

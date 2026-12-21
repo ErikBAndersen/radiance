@@ -7456,6 +7456,7 @@ TEST(a_staged_checkpoint_stores_what_a_direct_one_does) {
         REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
         REQUIRE(f.kv.ckpt_stage() != nullptr);
         CHECK_EQ(f.kv.ckpt_stage_bytes(), f.kv.checkpoint_live_bytes());
+        CHECK_EQ(f.kv.ckpt_stage_slots(), 1ll);
         CHECK_OK(f.kv.add_sequence(1));
         CHECK_OK(f.kv.ensure(1, 16));
         const std::vector<int32_t> a = slots_of(f.kv, 1);
@@ -7477,6 +7478,64 @@ TEST(a_staged_checkpoint_stores_what_a_direct_one_does) {
         CHECK_EQ(std::memcmp(f.kv.checkpoint_ptr(direct), f.kv.checkpoint_ptr(staged), nb), 0);
         rad_stream_destroy(st);
     }
+}
+
+/* Several checkpoints inside one chunk (--checkpoint-inside, Config::ckpt_inside_count): the stage
+ * holds one snapshot each, a snapshot's bytes apart rounded to the alignment, and snapshot k goes
+ * to its host slot as a direct save of the same state would, byte for byte, without touching the
+ * others. */
+TEST(a_stage_for_checkpoints_inside_a_chunk_holds_one_snapshot_each) {
+    if (!host_backend_or_skip("the checkpoint stage")) return;
+    Fixture f;
+    f.cfg.checkpoint_slots = 8;
+    f.cfg.ckpt_inside_cuts = 8;
+    f.cfg.max_tok = 4 * f.cfg.checkpoint_interval;   /* four intervals a chunk: four snapshots */
+    REQUIRE_EQ(f.build_groups(hybrid_conv_groups()), RAD_OK);
+    REQUIRE(f.kv.ckpt_stage() != nullptr);
+    CHECK_EQ(f.kv.ckpt_stage_slots(), 4ll);
+    const int64_t one = f.kv.checkpoint_live_bytes();
+    CHECK(f.kv.ckpt_stage_slot_bytes() >= one);
+    CHECK_EQ(f.kv.ckpt_stage_bytes(), 3 * f.kv.ckpt_stage_slot_bytes() + one);
+    CHECK(f.kv.ckpt_stage(3) != nullptr);
+    CHECK(f.kv.ckpt_stage(4) == nullptr);
+    CHECK(f.kv.ckpt_stage(-1) == nullptr);
+    CHECK_OK(f.kv.add_sequence(1));
+    CHECK_OK(f.kv.ensure(1, 16));
+    const std::vector<int32_t> a = slots_of(f.kv, 1);
+    const size_t nb = (size_t)f.kv.checkpoint_bytes();
+    RadStream st = nullptr;
+    REQUIRE_EQ(rad_stream_create(&st, 0), RAD_OK);
+    /* Two states, as two cuts of one step leave them: each into its own snapshot. */
+    int32_t direct[2] = { -1, -1 }, staged[2] = { -1, -1 };
+    for (int k = 0; k < 2; ++k) {
+        fill_states(f.kv, k);
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&direct[k]), RAD_OK);
+        REQUIRE_EQ(f.kv.alloc_checkpoint(&staged[k]), RAD_OK);
+        std::memset(f.kv.checkpoint_ptr(direct[k]), 0xA5, nb);
+        std::memset(f.kv.checkpoint_ptr(staged[k]), 0x5A, nb);
+        CHECK_OK(f.kv.checkpoint_save(a.data(), (int)a.size(), direct[k], st));
+        CHECK_OK(f.kv.checkpoint_stage_rest(a.data(), (int)a.size(), st,
+                                            [](size_t, int64_t) { return false; }, k));
+        CHECK_OK(rad_stream_sync(st));
+    }
+    /* Out of order, after both: snapshot 1 did not overwrite snapshot 0. */
+    CHECK_OK(f.kv.checkpoint_stage_out(staged[1], st, 1));
+    CHECK_OK(f.kv.checkpoint_stage_out(staged[0], st, 0));
+    CHECK_OK(rad_stream_sync(st));
+    for (int k = 0; k < 2; ++k)
+        CHECK_EQ(std::memcmp(f.kv.checkpoint_ptr(direct[k]), f.kv.checkpoint_ptr(staged[k]), nb), 0);
+    CHECK(std::memcmp(f.kv.checkpoint_ptr(staged[0]), f.kv.checkpoint_ptr(staged[1]), nb) != 0);
+    /* Past the stage: refused, not written. */
+    CHECK(f.kv.checkpoint_stage_out(staged[0], st, 4) < 0);
+    rad_stream_destroy(st);
+
+    /* Off, the stage stays the single snapshot of a spanned tail, or none. */
+    Fixture g;
+    g.cfg.checkpoint_slots = 8;
+    g.cfg.max_tok = 4 * g.cfg.checkpoint_interval;
+    REQUIRE_EQ(g.build_groups(hybrid_conv_groups()), RAD_OK);
+    CHECK(g.kv.ckpt_stage() == nullptr);
+    CHECK_EQ(g.kv.ckpt_stage_slots(), 0ll);
 }
 
 /* A model with a sliding window and no linear state snapshots the window behind a checkpoint:

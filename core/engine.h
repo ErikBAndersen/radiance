@@ -1229,8 +1229,17 @@ private:
      * group. */
     bool ckpt_snap_ok_ = false;
     bool ckpt_inside_ = false;
+    /* The checkpoints a prefill alone in its step carries inside its chunk (--checkpoint-inside,
+     * ChunkGeometry::inside), 0 where none does or the stage was not carved; each is one of the
+     * stage's snapshots (KVManager::ckpt_stage(k)). */
+    int64_t ckpt_cuts_ = 0;
+    std::vector<int32_t> ckpt_cut_rows_;   /* ckpt_stage_arm: the armed step's cuts */
     std::vector<std::vector<int64_t>> ck_stage_off_, ck_stage_lb_;
     int  ckpt_stage_open();
+    /* --checkpoint-inside: Config::ckpt_inside_cuts from the flag, the plugin's count
+     * (rad_arch_ckpt_cuts) and --prefix-resume, before auto_chunk (which then keeps the
+     * interval). Logs one line either way, once at load. */
+    void resolve_ckpt_inside();
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
     int  ckpt_stage_arm(const RadBatch* b);

@@ -1148,6 +1148,23 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    nearest at the deepest snapshot, up to a chunk less to\n"
                 "                                    re-prefill",
                 &Config::prefix_exact, "exact", "nearest"),
+        opt_custom("--checkpoint-inside", "MODE",
+                "auto (default) | on | off -- checkpoint-interval snapshots\n"
+                "                                    of a prefill alone in its step taken inside its chunk, so\n"
+                "                                    the chunk is not split at every interval. auto: under\n"
+                "                                    --prefix-resume nearest where the model serves it; on:\n"
+                "                                    under exact too (a hit is then bit-identical only where\n"
+                "                                    the model's prefill is partition-invariant); off: split",
+                [](const char*, const char* v, Config* c, ParseCtx*) {
+                    if      (!std::strcmp(v, "auto")) c->checkpoint_inside = -1;
+                    else if (!std::strcmp(v, "on"))   c->checkpoint_inside = 1;
+                    else if (!std::strcmp(v, "off"))  c->checkpoint_inside = 0;
+                    else { RAD_ERR("--checkpoint-inside takes auto, on or off, not '%s'", v); return false; }
+                    return true;
+                },
+                [](const Config& c) {
+                    return std::string(c.checkpoint_inside > 0 ? "on" : c.checkpoint_inside == 0 ? "off" : "auto");
+                }),
         opt_str_enum("--checkpoint-policy", "NAME",
                 "which snapshots a session retains: geometric-backoff (default), tip-only, keep-all",
                 &Config::checkpoint_policy, { "geometric-backoff", "tip-only", "keep-all" },

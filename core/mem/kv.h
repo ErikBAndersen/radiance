@@ -707,18 +707,28 @@ public:
      * Planned (plan_groups) where the engine snapshots linear state into a prefix cache and the
      * slot has no window section, under Config::ckpt_stage (the plugin cuts its step at a tail
      * snapshot and --prefix-resume is nearest); 0 bytes and a null stage otherwise, which keeps
-     * every checkpoint at a chunk's end. */
+     * every checkpoint at a chunk's end.
+     *
+     * Several snapshots, one after another at ckpt_stage_slot_bytes() apart, where a step carries
+     * several checkpoints inside it (Config::ckpt_inside_cuts, rad_ckpt_snap_at): checkpoint k of
+     * the step is snapshot k. */
     int64_t ckpt_stage_bytes() const { return stage_bytes_; }
-    void*   ckpt_stage() const { return stage_; }
+    int64_t ckpt_stage_slots() const { return stage_slots_; }
+    /* The distance between two snapshots of the stage: one snapshot's bytes, aligned. */
+    int64_t ckpt_stage_slot_bytes() const { return stage_slot_bytes_; }
+    void*   ckpt_stage(int k = 0) const {
+        if (!stage_ || k < 0 || k >= stage_slots_) return nullptr;
+        return static_cast<char*>(stage_) + (int64_t)k * stage_slot_bytes_;
+    }
     /* Per group (by index): the group's offset in the stage and its bytes a layer, -1 / 0 for a
      * group with no state. */
     void    ckpt_stage_layout(std::vector<int64_t>* off, std::vector<int64_t>* lb) const;
-    /* The live slots' state of every stateful (group, layer) `skip` does not name into the stage,
-     * on `s`: the layers a step with a checkpoint inside it left alone. */
+    /* The live slots' state of every stateful (group, layer) `skip` does not name into the stage's
+     * snapshot `k`, on `s`: the layers a step with a checkpoint inside it left alone. */
     int     checkpoint_stage_rest(const int32_t* state_slots, int n_slots, RadStream s,
-                                  const std::function<bool(size_t, int64_t)>& skip);
-    /* The stage into checkpoint slot `ck`, as one copy on `s`. */
-    int     checkpoint_stage_out(int32_t ck, RadStream s);
+                                  const std::function<bool(size_t, int64_t)>& skip, int k = 0);
+    /* The stage's snapshot `k` into checkpoint slot `ck`, as one copy on `s`. */
+    int     checkpoint_stage_out(int32_t ck, RadStream s, int k = 0);
 
     /* ---------------- window snapshots (the sliding-window half of a prefix hit) ----------------
      * A WINDOW group keeps only the blocks its window can still read, so the prefix cache's block
@@ -823,6 +833,9 @@ private:
     int64_t   window_ck_bytes_ = 0;   /* the window section of checkpoint_bytes_ */
     std::vector<RadCopySeg> ck_segs_; /* C-05: reusable copy list for checkpoint_copy() */
     int64_t   stage_bytes_ = 0;       /* ckpt_stage_bytes */
+    int64_t   stage_slots_ = 0;       /* ckpt_stage_slots */
+    int64_t   stage_slot_bytes_ = 0;  /* ckpt_stage_slot_bytes: the stride, one snapshot aligned */
+    int64_t   stage_snap_bytes_ = 0;  /* one snapshot's bytes */
     void*     stage_ = nullptr;
     int64_t   stage_off_ = 0;         /* in the pool */
     std::vector<StateClear> clears_;                  /* grabbed slots the engine must zero */

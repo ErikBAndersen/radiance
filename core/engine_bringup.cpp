@@ -1434,6 +1434,59 @@ ShardDecision eval_shard_decision(const char* flag, int32_t ok, int sh_world, in
  * A raised chunk keeps the default's arena levels (chunk_raised_, arena_ladder): the stager's ring
  * is at the arena's top, which a level lends, so a step is staged only if it is above every level;
  * a 4096-row level under an 8192 chunk would leave steps of 1025..4096 rows reading the pool in place. */
+/* Checkpoints inside a prefill chunk (--checkpoint-inside, Config::ckpt_inside_cuts). Where they
+ * apply, a prefill alone in its step keeps the checkpoint interval's snapshots inside its chunk
+ * instead of ending a chunk at each, so the chunk (--max-num-batched-tokens, or the automatic
+ * rule's) and the resume points are chosen apart. auto takes them under --prefix-resume nearest;
+ * under exact only `on` does, an operator's statement that this model's prefill is
+ * partition-invariant (a hit at a point inside a cold run's chunk recomputes the rest of that
+ * chunk in another partition). Every reason they do not apply is said once, here. */
+void Engine::resolve_ckpt_inside() {
+    cfg_.ckpt_inside_cuts = 0;
+    const int plugin_cuts = rad_tools_ckpt_cuts(plugins_);
+    const int cuts = std::min(plugin_cuts, kMaxStepCkpts);
+    const bool asked = cfg_.checkpoint_inside == 1;
+    std::string why;
+    if (cfg_.checkpoint_inside == 0)
+        why = "--checkpoint-inside off";
+    else if (!cfg_.prefix_cache)
+        why = "the prefix cache is off, so nothing resumes from a checkpoint";
+    else if (cfg_.checkpoint_slots == 0)
+        why = "--checkpoint-slots 0 keeps no snapshot";
+    else if (cfg_.checkpoint_interval <= 0)
+        why = "no checkpoint interval (--checkpoint-interval 0)";
+    else if (cuts <= 0)
+        why = ckpt_snap_ok_ ? "the model's plugin takes one snapshot inside a step (a spanned "
+                              "prompt's tail snapshot), not several: it exports no rad_arch_ckpt_cuts"
+                            : "the model's plugin takes no snapshot inside a step: it exports no "
+                              "rad_arch_ckpt_cuts";
+    else if (cfg_.prefill_span > 1)
+        why = "--prefill-span carries several intervals a step already, and writes no checkpoint "
+              "inside a span";
+    else if (cfg_.prefix_exact && !asked)
+        why = "--prefix-resume exact resumes only where a cold run's chunk starts, and a resume "
+              "point inside a chunk recomputes the rest of it in another partition, which no kernel "
+              "promises to round alike; name --checkpoint-inside on where this model's prefill is "
+              "shown partition-invariant, or --prefix-resume nearest";
+    if (!why.empty()) {
+        RAD_INFO("checkpoint inside: off -- %s; every checkpoint interval splits a prefill chunk%s",
+                 why.c_str(), asked ? " (--checkpoint-inside on was asked for)" : "");
+        if (asked) decide("--checkpoint-inside", "off", why);
+        return;
+    }
+    cfg_.ckpt_inside_cuts = cuts;
+    const std::string how =
+        fmt("a prefill alone in its step takes up to %d checkpoints inside its chunk (the model's "
+            "plugin takes %d%s), so the interval no longer splits it%s", cuts, plugin_cuts,
+            plugin_cuts > cuts ? fmt(", the core %d", kMaxStepCkpts).c_str() : "",
+            cfg_.prefix_exact ? "; under --prefix-resume exact by --checkpoint-inside on, which "
+                                "states this model's prefill partition-invariant: a hit inside a "
+                                "cold run's chunk is bit-identical only if it is"
+                              : "");
+    RAD_INFO("checkpoint inside: on -- %s", how.c_str());
+    decide("--checkpoint-inside", "on", how);
+}
+
 void Engine::auto_chunk() {
     AutoChunkGate gate;
     gate.named_max        = cfg_.given.count("--max-num-batched-tokens") > 0;
@@ -1548,7 +1601,10 @@ void Engine::auto_chunk() {
                                    : "the link does not outlast the compute at that size");
         return;
     }
-    if (cfg_.given.count("--checkpoint-interval") && cfg_.checkpoint_interval < out.tok) {
+    /* With checkpoints inside a chunk (resolve_ckpt_inside) the interval splits no prefill alone
+     * in its step, so it stays where it is, named or not, and resume points stay that close. */
+    const bool inside = cfg_.ckpt_inside_cuts > 0;
+    if (!inside && cfg_.given.count("--checkpoint-interval") && cfg_.checkpoint_interval < out.tok) {
         RAD_INFO("prefill chunk: %lld tokens kept -- %s of routed experts are read from host memory "
                  "a chunk, and a chunk of %lld would help, but --checkpoint-interval %lld splits "
                  "every chunk first; raise both to take it", (long long)kAutoChunkBase, staged.c_str(),
@@ -1558,7 +1614,10 @@ void Engine::auto_chunk() {
     cfg_.max_tok = out.tok;
     chunk_raised_ = true;
     std::string ck;
-    if (!cfg_.given.count("--checkpoint-interval") && cfg_.checkpoint_interval < out.tok) {
+    if (inside && cfg_.checkpoint_interval < out.tok) {
+        ck = fmt(", checkpoints every %lld kept inside it (--checkpoint-inside)",
+                 (long long)cfg_.checkpoint_interval);
+    } else if (!cfg_.given.count("--checkpoint-interval") && cfg_.checkpoint_interval < out.tok) {
         cfg_.checkpoint_interval = out.tok;
         ck = fmt(" and --checkpoint-interval %lld (a chunk is split at the interval first)", (long long)out.tok);
     }
@@ -1571,11 +1630,12 @@ void Engine::auto_chunk() {
             (long long)out.wanted_tok, kAutoChunkComputeTokS, (long long)out.tok,
             out.arena_limited ? " but the arena share holds it back" : (out.tok >= kAutoChunkCap ? " (the cap)" : ""),
             humanb(out.arena_at_tok).c_str(), humanb(f.capacity).c_str(),
-            ck.empty() ? "" : " and --checkpoint-interval");
+            ck.empty() || inside ? "" : " and --checkpoint-interval");
     RAD_INFO("prefill chunk: --max-num-batched-tokens %lld%s: %s", (long long)out.tok, ck.c_str(), why.c_str());
     decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok), why);
-    if (!ck.empty()) decide("--checkpoint-interval", std::to_string(cfg_.checkpoint_interval),
-                            "follows the chosen prefill chunk: a chunk is split at the interval first");
+    if (!ck.empty() && !inside)
+        decide("--checkpoint-interval", std::to_string(cfg_.checkpoint_interval),
+               "follows the chosen prefill chunk: a chunk is split at the interval first");
 }
 
 int Engine::declare() {
@@ -1925,6 +1985,7 @@ int Engine::declare() {
          * a tail snapshot can be taken inside the last chunk: the plugin cuts its step for it and
          * a hit resumes at the nearest snapshot (the exact grid snapshots where a chunk starts). */
         cfg_.ckpt_stage = ckpt_snap_ok_ && !cfg_.prefix_exact;
+        resolve_ckpt_inside();
         if (draft_tree_) {
             const char* why = "the model's plugin measured a gain with them";
             RAD_INFO("draft trees: asked -- %s", why);

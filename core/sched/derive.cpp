@@ -396,7 +396,8 @@ static int d_prefill_tail(const DeriveInput& in, int32_t* out, int64_t cap, int6
     out[0] = (int32_t)m;
     if (m == in.n_tok) return RAD_OK;
     const int64_t size = 4 + 2 * in.n_seq - p.n_seq_decode + (in.rope_pos ? 5 : 2) * m;
-    if (size + (in.ckpt_cut ? 3 : 0) > cap) return RAD_E_FULL;
+    const int n_cut = in.ckpt_cut ? std::max<int32_t>(in.n_cuts, 1) : 0;
+    if (size + (n_cut ? n_cut + 2 : 0) > cap) return RAD_E_FULL;
     int32_t* cu = out + 2;
     int32_t* pf_cu = cu + in.n_seq + 1;
     int32_t* ids = pf_cu + in.n_seq - p.n_seq_decode + 1;
@@ -422,13 +423,16 @@ static int d_prefill_tail(const DeriveInput& in, int32_t* out, int64_t cap, int6
     for (int64_t i = p.n_seq_decode; i <= in.n_seq; ++i)
         pf_cu[i - p.n_seq_decode] = cu[i] - out[1];
     *produced = size;
-    if (in.ckpt_cut) {
-        /* A checkpoint cut belongs to a single prefill sequence. Translate it from
-         * original rows into that sequence's retained suffix. */
+    if (n_cut) {
+        /* A checkpoint cut belongs to a single prefill sequence. Translate each from original
+         * rows into that sequence's retained suffix: {0, c_1, ..., c_n, m}, the [3] of one. */
         out[size] = 0;
-        out[size + 1] = (int32_t)std::clamp<int64_t>(in.ckpt_cut - ids[0], 0, m);
-        out[size + 2] = (int32_t)m;
-        *produced += 3;
+        for (int i = 0; i < n_cut; ++i) {
+            const int32_t c = in.n_cuts > 0 && in.cuts ? in.cuts[i] : in.ckpt_cut;
+            out[size + 1 + i] = (int32_t)std::clamp<int64_t>(c - ids[0], 0, m);
+        }
+        out[size + 1 + n_cut] = (int32_t)m;
+        *produced += n_cut + 2;
     }
     return RAD_OK;
 }

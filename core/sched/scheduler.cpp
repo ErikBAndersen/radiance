@@ -1208,20 +1208,65 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
 
 /* Reserve a checkpoint slot for the state at `pos`, written after the entry's row `tok`. A
  * refusal leaves the entry without one. */
-void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_t tok) {
+int32_t Scheduler::reserve_ckpt_slot(const Request& r, int64_t pos) {
     int32_t cs = -1;
     /* R-SWA: a sequence with a runtime window is never checkpointed. The window is runtime data
      * (the prompt's own length), so a slot would describe a window the sequence does not have, and
      * the ring is not the [lo, pos) block list a restore seeds. The prefix cache can never reuse
      * it either, so the copy would be dead weight. */
-    if (kv_->has_runtime_window(r.id)) return;
-    if (pc_->reserve_checkpoint(r, pos, &cs) < 0 || cs < 0) return;
-    e.ckpt_tok = tok;
-    e.ckpt_slot = cs;
+    if (kv_->has_runtime_window(r.id)) return -1;
+    if (pc_->reserve_checkpoint(r, pos, &cs) < 0 || cs < 0) return -1;
     ++m_.checkpoints_written;
     if (r.history_end > 0 && pos == r.history_end / geo_.quantum * geo_.quantum)
         RAD_DEBUG("request %llu: a snapshot at %lld, where its chat history ends (%lld)",
                   (unsigned long long)r.id, (long long)pos, (long long)r.history_end);
+    return cs;
+}
+
+void Scheduler::reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_t tok) {
+    const int32_t cs = reserve_ckpt_slot(r, pos);
+    if (cs < 0) return;
+    e.ckpt_tok = tok;
+    e.ckpt_slot = cs;
+}
+
+void Scheduler::reserve_ckpts(StepEntry& e, const Request& r, int64_t pos,
+                              const InsideCkpts& more) {
+    e.n_ckpt_more = 0;
+    for (int i = 0; i < more.n && i < kMaxStepCkpts; ++i) {
+        const int32_t cs = reserve_ckpt_slot(r, more.pos[i]);
+        if (cs < 0) continue;
+        e.ckpt_more_tok[e.n_ckpt_more] = (int32_t)(more.pos[i] - r.n_computed - 1);
+        e.ckpt_more_slot[e.n_ckpt_more] = cs;
+        ++e.n_ckpt_more;
+    }
+    if (pos > 0) reserve_ckpt(e, r, pos, (int32_t)(pos - r.n_computed - 1));
+}
+
+void Scheduler::drop_inside_ckpts_unless_lone() {
+    const bool lone = plan_.e.size() == 1 && plan_.e[0].is_prefill && plan_.draft_pass == 0;
+    if (lone) return;
+    bool dropped = false;
+    for (StepEntry& e : plan_.e) {
+        const Request* r = e.req;
+        for (int32_t i = 0; i < e.n_ckpt_more; ++i)
+            if (r && pc_) pc_->abort_checkpoint(*r, (int64_t)e.ctx_len + e.ckpt_more_tok[i] + 1);
+        dropped = dropped || e.n_ckpt_more > 0;
+        e.n_ckpt_more = 0;
+        /* The deepest one too, where it lies inside the chunk: a window snapshot inside a chunk
+         * needs no cut and stays. */
+        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && e.ckpt_tok + 1 < e.n_tokens &&
+            !geo_.window_ckpt) {
+            if (r && pc_) pc_->abort_checkpoint(*r, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+            e.ckpt_slot = -1;
+            e.ckpt_tok = -1;
+            dropped = true;
+        }
+    }
+    if (dropped && inside_dropped_++ == 0)
+        RAD_WARN("step %d: checkpoints inside a prefill chunk were planned in a step that is not "
+                 "one prefill alone, so the plugin would not take them; dropped, not saved "
+                 "(warned once; %zu entries in the step)", step_, plan_.e.size());
 }
 
 int Scheduler::fail_prefilling(const char* why) {
@@ -1705,7 +1750,13 @@ int64_t Scheduler::chunk_end(const Request& r, int64_t n_target) const {
  * so a chunk clamped to it is already aligned; in the other order a chunk past the checkpoint
  * would be rounded down and miss the boundary. */
 int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
-                              int64_t* checkpoint_pos, int64_t keep_at, const Request* r) const {
+                              int64_t* checkpoint_pos, int64_t keep_at, const Request* r,
+                              InsideCkpts* more) const {
+    if (more) more->n = 0;
+    /* A prefill alone in its step whose checkpoints may lie inside its chunk: its own rule. */
+    if (inside_cuts_ > 0 && inside_now_ && geo_.inside > 0 && geo_.checkpoints() &&
+        !geo_.window_ckpt)
+        return plan_inside(n_computed, n_target, budget, checkpoint_pos, keep_at, r, more);
     if (checkpoint_pos) *checkpoint_pos = -1;
     int64_t remaining = n_target - n_computed;
     if (remaining <= 0 || budget <= 0) return 0;
@@ -1900,6 +1951,17 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
     return want;
 }
 
+/* The run read both ways that a chunk of `r` ending at `end` would cut, or null. */
+static const mm::RopeLayout::Run* bidi_run_at(const Program* prog, const Request& r, int64_t end,
+                                              int64_t n_target) {
+    if (!prog || !prog->encoder.bidirectional || !r.media || end >= n_target) return nullptr;
+    const mm::PromptMedia& pm = *r.media;
+    const mm::RopeLayout::Run* run = pm.rope.run_at(end);
+    if (!run || run->tok == end || pm.items[(size_t)run->item].item->kind == mm::Kind::Audio)
+        return nullptr;
+    return run;
+}
+
 /* A chunk that ended inside a run read both ways would give the run's rows of this chunk keys the
  * next chunk writes. So it ends before the run, on a quantum (and before every run that lands in,
  * as a video's frames do); a chunk that starts at or inside the run (nothing fits before it) runs
@@ -1909,16 +1971,9 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
 int64_t Scheduler::bidi_fit(const Request& r, int64_t n_computed, int64_t n_target, int64_t want,
                             int64_t budget) const {
     if (!prog_ || !prog_->encoder.bidirectional || !r.media || want <= 0) return want;
-    const mm::PromptMedia& pm = *r.media;
     const int64_t Q = std::max<int64_t>(geo_.quantum, 1);
     /* The run read both ways that a chunk ending at `end` would cut, or null. */
-    auto cut = [&](int64_t end) -> const mm::RopeLayout::Run* {
-        if (end >= n_target) return nullptr;
-        const mm::RopeLayout::Run* run = pm.rope.run_at(end);
-        if (!run || run->tok == end || pm.items[(size_t)run->item].item->kind == mm::Kind::Audio)
-            return nullptr;
-        return run;
-    };
+    auto cut = [&](int64_t end) { return bidi_run_at(prog_, r, end, n_target); };
     int64_t end = n_computed + want;
     for (const mm::RopeLayout::Run* run = cut(end); run; run = cut(end)) {
         const int64_t before = (int64_t)run->tok / Q * Q;
@@ -1930,6 +1985,99 @@ int64_t Scheduler::bidi_fit(const Request& r, int64_t n_computed, int64_t n_targ
         end = std::min<int64_t>(n_target, ((int64_t)run->tok + run->n + Q - 1) / Q * Q);
     if (end - n_computed <= budget) return end - n_computed;
     return end - n_computed > cfg_.max_tok ? want : 0;
+}
+
+bool Scheduler::bidi_cuts_run(const Request& r, int64_t end, int64_t n_target) const {
+    return bidi_run_at(prog_, r, end, n_target) != nullptr;
+}
+
+/* plan_chunk for a prefill alone in its step that takes its checkpoints inside its chunk
+ * (--checkpoint-inside: set_inside_cuts, inside_now_). The chunk is the budget's, not cut at the
+ * checkpoint interval; the checkpoints the interval and the tail rules place in it are taken
+ * inside it (StepEntry::ckpt_more and its deepest at *checkpoint_pos, which may be its end), each
+ * a snapshot the plugin takes between two pieces of its recurrence (rad_ckpt_snap_at). Where
+ * they are:
+ *
+ * - every interval boundary the chunk crosses or ends on, as a chunk split there would write;
+ *   under a chat prompt only up to where its history ends (as nearest's rule below);
+ * - under exact, nothing else from the interval rules: the grid is the interval
+ *   (ChunkGeometry::inside) and the prompt's tail snapshot, the grid point below its end, is one
+ *   of the boundaries;
+ * - under nearest, the prompt's tail snapshot at its last quantum boundary, or a chat prompt's at
+ *   its history's end, by the in-step rule (tail_checkpoint's in_step): it costs a copy, no step;
+ * - the request's own checkpoint (Request::checkpoint_at), on its quantum.
+ *
+ * A chunk with more checkpoints inside it than the stage holds (inside_cuts_) ends at the next
+ * one, which is then its end's. A point inside a run read both ways is not taken (a chunk could
+ * not end there either, bidi_fit), and the chunk itself ends as bidi_fit has it. */
+int64_t Scheduler::plan_inside(int64_t n_computed, int64_t n_target, int64_t budget,
+                               int64_t* checkpoint_pos, int64_t keep_at, const Request* r,
+                               InsideCkpts* more) const {
+    if (checkpoint_pos) *checkpoint_pos = -1;
+    if (more) more->n = 0;
+    const int64_t remaining = n_target - n_computed;
+    if (remaining <= 0 || budget <= 0) return 0;
+    const int64_t I = geo_.checkpoint_interval, Q = geo_.quantum;
+    int64_t want = std::min(remaining, budget);
+    /* A non-final chunk ends on a quantum from the sequence origin (plan_chunk). */
+    if (want < remaining) {
+        const int64_t aligned = (n_computed + want) / Q * Q;
+        if (aligned <= n_computed) return 0;
+        want = aligned - n_computed;
+    }
+    if (r) {
+        want = bidi_fit(*r, n_computed, n_target, want, budget);
+        if (want <= 0) return 0;
+    }
+    int64_t end = n_computed + want;
+
+    /* The candidates, ascending: interval boundaries (at most one more than the stage holds is
+     * ever wanted) merged with the tail's, the history's and the request's own point. */
+    const bool chat = r && r->history_end > 0 && r->output.empty() && cfg_.prefix_cache &&
+                      cfg_.prefill_tail_snapshot;
+    const int64_t upto = chat ? std::min<int64_t>(end, r->history_end) : end;
+    int64_t pts[kMaxStepCkpts + 4];
+    int n = 0;
+    for (int64_t p = (n_computed / I + 1) * I; p <= upto && n <= inside_cuts_; p += I)
+        pts[n++] = p;
+    int64_t extra[3] = { -1, -1, -1 };
+    if (!geo_.exact && chat)
+        extra[0] = tail_checkpoint(r->history_end, true);
+    else if (!geo_.exact && cfg_.prefill_tail_snapshot)
+        extra[0] = tail_checkpoint(n_target, true);
+    extra[1] = keep_at / Q * Q;
+    for (const int64_t x : extra) {
+        if (x <= n_computed || x > end || x > n_target) continue;
+        int at = n;
+        while (at > 0 && pts[at - 1] > x) --at;
+        if (at > 0 && pts[at - 1] == x) continue;
+        for (int j = n; j > at; --j) pts[j] = pts[j - 1];
+        pts[at] = x;
+        ++n;
+    }
+    /* Drop a point inside a run read both ways; keep the first inside_cuts_ + 1. */
+    int kept = 0;
+    for (int i = 0; i < n; ++i) {
+        if (r && pts[i] < end && bidi_cuts_run(*r, pts[i], n_target)) continue;
+        pts[kept++] = pts[i];
+    }
+    n = kept;
+    int inside = 0;
+    for (int i = 0; i < n; ++i) inside += pts[i] < end;
+    if (inside > inside_cuts_) {
+        /* The chunk ends at the first point past what the stage holds, a quantum boundary inside
+         * no run read both ways (above), so the rules above still hold for it. */
+        n = (int)inside_cuts_ + 1;
+        end = pts[n - 1];
+        want = end - n_computed;
+    }
+    if (n == 0) return want;
+    if (checkpoint_pos) *checkpoint_pos = pts[n - 1];
+    if (more) {
+        more->n = n - 1;
+        for (int i = 0; i + 1 < n; ++i) more->pos[i] = pts[i];
+    }
+    return want;
 }
 
 /* The tail checkpoint of a `target`-token prompt, or -1. Under --prefix-resume exact, where its
@@ -2500,6 +2648,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
 
     int64_t target = s.seq_len();
     int64_t ckpt = -1;
+    InsideCkpts more;
     int64_t want;
     if (r.embed) {
         /* The whole input or nothing this step (Request::embed): the next step starts with a
@@ -2516,11 +2665,11 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
                                      false, mixed_target_shares, 0);
         const int64_t end = chunk_end(r, target);
-        want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
+        want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r, &more);
         /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
         if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
             (!mixed_target_active_ || r.media))
-            want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
+            want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r, &more);
         else if (cap < budget && want > 0)
             admit_full_ = plan_chunk(r.n_computed, end, budget, nullptr, r.checkpoint_at, &r);
     }
@@ -2589,6 +2738,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     server::sink_prompt_progress(r.sink, r.n_computed, (int32_t)r.prompt.size(), r.n_cached);
     s.sched_tokens = (int32_t)want;
     s.pending_ckpt = ckpt;
+    s.pending_more = more;
     ++m_.admitted;
     return RAD_OK;
 }
@@ -2954,6 +3104,19 @@ const RadBatch* Scheduler::step(int* status) {
         span_now_ = lone;
         if (!lone) budget = geo_.shared_tok;
     }
+    /* Checkpoints inside a chunk (set_inside_cuts) are for a prefill alone in its step, the one
+     * shape the batch hands the plugin cuts for (BatchBuilder::build): one running request and no
+     * admission possible, or nothing running and one request to admit. Nothing else changes: the
+     * step is planned as without them, and a step with more in it splits its chunks at the
+     * interval as before. */
+    inside_now_ = true;
+    struct InsideReset { bool& f; ~InsideReset() { f = true; } } inside_reset{inside_now_};
+    if (inside_cuts_ > 0) {
+        const bool admit_possible = !waiting_.empty() && !free_cards_.empty() &&
+                                    (int64_t)running_.size() < admit_cap;
+        inside_now_ = (running_.size() == 1 && !admit_possible) ||
+                      (running_.empty() && waiting_.size() == 1);
+    }
 
     /* A mixed step takes drafts like any other: the linear blocks run the recurrent path over its
      * decode rows and the chunked path over its prefill rows, so a verifying row rolls back as in
@@ -3030,6 +3193,7 @@ const RadBatch* Scheduler::step(int* status) {
         }
 
         int64_t ckpt = -1;
+        InsideCkpts more;
         int64_t want;
         if (prefill && hold_prefill) { ++held_prefill_; ++i; continue; }
         if (prefill) {
@@ -3039,11 +3203,11 @@ const RadBatch* Scheduler::step(int* status) {
             const int64_t cap = busy_cap(r.n_computed, target, budget, reserve, !plan_.e.empty(),
                                          /*rows_only=*/shares == 0, mixed_target_shares, behind_dec);
             const int64_t end = chunk_end(r, target);
-            want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r);
+            want = plan_chunk(r.n_computed, end, cap, &ckpt, r.checkpoint_at, &r, &more);
             /* A run read both ways (bidi_fit) the share cannot hold takes the step instead. */
             if (want <= 0 && cap < budget && prog_->encoder.bidirectional &&
                 (!mixed_target_active_ || r.media))
-                want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r);
+                want = plan_chunk(r.n_computed, end, budget, &ckpt, r.checkpoint_at, &r, &more);
             else if (cap < budget && want > 0 && capped_at < 0) {
                 const int64_t full = plan_chunk(r.n_computed, end, budget, nullptr,
                                                 r.checkpoint_at, &r);
@@ -3256,7 +3420,7 @@ const RadBatch* Scheduler::step(int* status) {
         s.ckpt_src = -1;
         /* The checkpoint is the state after the chunk's token at `ckpt`: its last, where the split
          * put the interval boundary there, or inside it for a window snapshot (plan_chunk). */
-        if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
+        reserve_ckpts(e, r, ckpt, more);
         s.entry = (int32_t)plan_.e.size();
         s.sched_tokens = (int32_t)want;
         plan_.e.push_back(e);
@@ -3427,8 +3591,7 @@ const RadBatch* Scheduler::step(int* status) {
              * restoring again on a later chunk would rewind the recurrence to the hit. */
             e.ckpt_restore = s.ckpt_src;
             s.ckpt_src = -1;
-            if (s.pending_ckpt > 0)
-                reserve_ckpt(e, r, s.pending_ckpt, (int32_t)(s.pending_ckpt - r.n_computed - 1));
+            reserve_ckpts(e, r, s.pending_ckpt, s.pending_more);
             s.entry = (int32_t)plan_.e.size();
             plan_.e.push_back(e);
             plan_.n_tok += s.sched_tokens;
@@ -3470,13 +3633,15 @@ const RadBatch* Scheduler::step(int* status) {
             limit = std::min(limit, std::max(had, left));
         }
         int64_t ckpt = -1;
-        const int64_t grown = e.ckpt_slot < 0 && limit > had
-            ? plan_chunk(r.n_computed, chunk_end(r, s.seq_len()), limit, &ckpt, r.checkpoint_at, &r)
+        InsideCkpts more;
+        const int64_t grown = e.ckpt_slot < 0 && e.n_ckpt_more == 0 && limit > had
+            ? plan_chunk(r.n_computed, chunk_end(r, s.seq_len()), limit, &ckpt, r.checkpoint_at,
+                         &r, &more)
             : had;
         if (grown > had && kv_->ensure_from(r.id, r.n_computed + grown, r.n_computed) >= 0) {
             e.n_tokens = (int32_t)grown;
             e.produces_token = (r.n_computed + grown >= s.seq_len());
-            if (ckpt > 0) reserve_ckpt(e, r, ckpt, (int32_t)(ckpt - r.n_computed - 1));
+            reserve_ckpts(e, r, ckpt, more);
             s.sched_tokens = (int32_t)grown;
             plan_.n_tok += grown - had;
             if (mixed_target_active_) mixed_target_prefill_planned_ += grown - had;
@@ -3541,6 +3706,12 @@ const RadBatch* Scheduler::step(int* status) {
             k += e.n_tokens;
         }
     }
+    /* Checkpoints inside a chunk are cut only in a step of one prefill (BatchBuilder::build); the
+     * decision above makes every step that plans them one, so this only guards that rule. A step
+     * that is not loses them (their reservations given back) rather than saving a stage the step
+     * never wrote. */
+    if (inside_cuts_ > 0) drop_inside_ckpts_unless_lone();
+
     /* Every snapshot this step restores from must still be in the store. The prefix cache keeps a
      * handed-out snapshot's slot until the next step begins (PrefixCache::begin_step), so this
      * should always hold; it is checked because restoring from a released slot reads another
@@ -3573,11 +3744,12 @@ const RadBatch* Scheduler::step(int* status) {
         for (StepEntry& e : plan_.e) {
             SchedReq& s = *reqs_[(size_t)e.slot];
             s.entry = -1;
-            if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && s.req) {
-                const int64_t cpos = (int64_t)e.ctx_len + e.ckpt_tok + 1;
-                (void)take_ckpt_skip(e.seq, cpos);
-                if (pc_) pc_->abort_checkpoint(*s.req, cpos);
-            }
+            if (s.req)
+                for_each_ckpt(e, [&](int32_t tok, int32_t) {
+                    const int64_t cpos = (int64_t)e.ctx_len + tok + 1;
+                    (void)take_ckpt_skip(e.seq, cpos);
+                    if (pc_) pc_->abort_checkpoint(*s.req, cpos);
+                });
             if (!lost_restore && fault.status < 0 && fault.seq != 0 &&
                 e.seq == fault.seq && s.req) {
                 close_request(s, ReqState::Failed, "batch_build_failed",
@@ -4069,11 +4241,11 @@ int Scheduler::commit(StepResult& res) {
             s.entry = -1;
             /* A mark for this step's checkpoint is retired with the entry, not counted: nothing
              * was committed to suppress. Retire any uncommitted reservation so its slot is freed. */
-            if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) {
-                const int64_t cpos = (int64_t)e.ctx_len + e.ckpt_tok + 1;
+            for_each_ckpt(e, [&](int32_t tok, int32_t) {
+                const int64_t cpos = (int64_t)e.ctx_len + tok + 1;
                 (void)take_ckpt_skip(e.seq, cpos);
                 if (pc_) pc_->abort_checkpoint(r, cpos);
-            }
+            });
             /* Unless the drafter's snapshot still names it, the next step carries it, or an
              * async P2P export is still reading its KV blocks: the sweep below, or that step's
              * commit / finish_export, releases it once nothing does. */
@@ -4100,16 +4272,18 @@ int Scheduler::commit(StepResult& res) {
          * (which happens at planning), so a lookup in between cannot adopt a slot still holding
          * the previous tenant's state. A later restore is enqueued on the same stream behind this
          * save, so issuing the copy is enough. */
-        if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0 && pc_) {
-            const int64_t cpos = (int64_t)e.ctx_len + e.ckpt_tok + 1;
-            /* Counted here, when a commit is actually suppressed; retire any uncommitted slot. */
-            if (take_ckpt_skip(r.id, cpos)) {
-                ++m_.draft_window_stale_ckpts;
-                pc_->abort_checkpoint(r, cpos);
-            } else {
-                pc_->commit_checkpoint(r, cpos);
-            }
-        }
+        if (pc_)
+            for_each_ckpt(e, [&](int32_t tok, int32_t) {
+                const int64_t cpos = (int64_t)e.ctx_len + tok + 1;
+                /* Counted here, when a commit is actually suppressed; retire any uncommitted
+                 * slot. */
+                if (take_ckpt_skip(r.id, cpos)) {
+                    ++m_.draft_window_stale_ckpts;
+                    pc_->abort_checkpoint(r, cpos);
+                } else {
+                    pc_->commit_checkpoint(r, cpos);
+                }
+            });
 
         if (e.is_prefill) {
             r.n_computed += e.n_tokens;

@@ -20,6 +20,10 @@ namespace rad {
  * into device arrays. */
 struct CvecCastState;
 
+/* The most checkpoints one entry takes in a step (StepEntry::ckpt_more plus ckpt_tok's), and so
+ * the most a plugin is handed inside one step (rad_ckpt_cuts, --checkpoint-inside). */
+constexpr int kMaxStepCkpts = 8;
+
 struct StepEntry {
     const Request* req = nullptr;
     uint64_t seq = 0;             /* the KV manager's key (the request id) */
@@ -38,6 +42,13 @@ struct StepEntry {
     int32_t conv_cursor = 0;      /* read offset inside the rolling conv window (§10) */
     int32_t ckpt_tok = -1;        /* token index WITHIN this entry to snapshot at, or -1 */
     int32_t ckpt_slot = -1;
+    /* Checkpoints this entry takes before ckpt_tok, inside its chunk (--checkpoint-inside, a
+     * prefill alone in its step): token indices within the entry and their slots, ascending, all
+     * below ckpt_tok, which stays the entry's deepest checkpoint (inside the chunk or at its end).
+     * 0 on every other entry. for_each_ckpt walks them all. */
+    int32_t n_ckpt_more = 0;
+    int32_t ckpt_more_tok[kMaxStepCkpts] = {};
+    int32_t ckpt_more_slot[kMaxStepCkpts] = {};
     /* Snapshot this entry resumes from, or -1. Set only on the first step after a prefix hit; the
      * adopted blocks cover attention only, so this is the sole carrier of the recurrent state. */
     int32_t ckpt_restore = -1;
@@ -78,6 +89,34 @@ struct StepEntry {
     int32_t dev_out = -1;
     int32_t dev_aux = 0;
 };
+
+/* Positions of checkpoints a chunk takes inside it before its deepest (Scheduler::plan_chunk,
+ * --checkpoint-inside), absolute, ascending. */
+struct InsideCkpts {
+    int     n = 0;
+    int64_t pos[kMaxStepCkpts] = {};
+};
+
+/* Every checkpoint an entry takes, by ascending row: f(tok, slot) for its ckpt_more ones, then
+ * ckpt_tok's. */
+template <class F> inline void for_each_ckpt(const StepEntry& e, F&& f) {
+    for (int32_t i = 0; i < e.n_ckpt_more; ++i) f(e.ckpt_more_tok[i], e.ckpt_more_slot[i]);
+    if (e.ckpt_slot >= 0 && e.ckpt_tok >= 0) f(e.ckpt_tok, e.ckpt_slot);
+}
+
+/* The checkpoints an entry takes inside its chunk, short of its last row (the cuts a plugin is
+ * handed, RadBatch::ckpt_cut), ascending: their rows within the entry (token index + 1) into
+ * `rows` and their slots into `slots` when not null. Returns how many, at most kMaxStepCkpts. */
+inline int ckpt_cuts_of(const StepEntry& e, int32_t* rows, int32_t* slots = nullptr) {
+    int n = 0;
+    for_each_ckpt(e, [&](int32_t tok, int32_t slot) {
+        if (tok + 1 >= e.n_tokens || n >= kMaxStepCkpts) return;
+        rows[n] = tok + 1;
+        if (slots) slots[n] = slot;
+        ++n;
+    });
+    return n;
+}
 
 struct StepPlan {
     std::vector<StepEntry> e;
@@ -235,7 +274,7 @@ private:
         int32_t *h_tok = nullptr, *h_pos = nullptr, *h_cu = nullptr, *h_sid = nullptr;
         int32_t *h_q = nullptr, *h_ctx = nullptr, *h_acc = nullptr, *h_parent = nullptr;
         int32_t *h_cktok = nullptr, *h_ckslot = nullptr;
-        int32_t *h_ckcu = nullptr, *d_ckcu = nullptr;   /* [3] RadBatch::ckpt_cu */
+        int32_t *h_ckcu = nullptr, *d_ckcu = nullptr;   /* [n + 2] RadBatch::ckpt_cu */
         int32_t *h_out = nullptr;      /* [n_out] which of this step's tokens want logits */
         int32_t *h_dout = nullptr;     /* [n_draft_out] a history pass's round-1 rows */
         int32_t *d_tok = nullptr, *d_pos = nullptr, *d_cu = nullptr, *d_sid = nullptr;
@@ -455,7 +494,7 @@ private:
     /* Reserve `need` bytes of the ring, waiting for old uploads when it is full. */
     int  reserve(int64_t need, int64_t* off);
     int  run_derivations(const StepPlan& plan, Set& s, int32_t step, int64_t n_out,
-                         int32_t ckpt_cut);
+                         const int32_t* cuts, int n_cut);
     int  build_groups(const StepPlan& plan, const IKVManager& kv, Set& s, Out& o, int step,
                       uint64_t* bad_seq = nullptr);
 };

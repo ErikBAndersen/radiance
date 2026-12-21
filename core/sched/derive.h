@@ -37,7 +37,9 @@ struct DeriveInput {
     int64_t         n_out = 0;
     int64_t         state_chunk = 1;        /* the resolved linear-state chunk length */
     int32_t         conv_window = 1;        /* conv_width - 1 + max_spec */
-    int32_t         ckpt_cut = 0;           /* interior checkpoint row cut, or 0 */
+    int32_t         ckpt_cut = 0;           /* interior checkpoint row cut, or 0: the first */
+    int32_t         n_cuts = 0;             /* every interior cut (--checkpoint-inside), or 0 */
+    const int32_t*  cuts = nullptr;         /* [n_cuts] their rows, ascending */
     CvecCastState*  cvec_cast = nullptr;    /* per-engine CAST routing state, or nullptr */
     int32_t         step = 0;               /* step sequence number (for trace sync under issue_ahead) */
 };

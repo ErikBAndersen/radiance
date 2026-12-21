@@ -20,6 +20,7 @@
 #include "suffix.h"
 #include "diag/diagnose.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -138,6 +139,8 @@ struct SchedReq {
      * client's tokens into a re-admitted slot. */
     bool     reap_pending = false;
     int64_t  pending_ckpt = -1;  /* absolute position this step's chunk checkpoints at */
+    /* And the ones before it inside the chunk (--checkpoint-inside), ascending. */
+    InsideCkpts pending_more{};
 
     /* The checkpoint the linear state is seeded from on admission, handed to the sequence's first
      * entry as StepEntry::ckpt_restore. Never held across a step: nothing pins a checkpoint slot,
@@ -657,7 +660,7 @@ public:
      * where its chat history ends (Request::history_end). */
     int64_t plan_chunk(int64_t n_computed, int64_t n_target, int64_t budget,
                        int64_t* checkpoint_pos, int64_t keep_at = 0,
-                       const Request* r = nullptr) const;
+                       const Request* r = nullptr, InsideCkpts* more = nullptr) const;
     /* Visible for tests: `want` tokens of `r` from `n_computed` cut so the chunk ends inside no run
      * the language model reads both ways (RadEncoderDecl::bidirectional): before the run on a
      * quantum, or at its end when the chunk starts in it and `budget` holds that, else 0. A run
@@ -678,7 +681,20 @@ public:
     /* Whether a checkpoint may lie inside a chunk (RadBatch::ckpt_cut): the plugin snapshots
      * inside the step (RadArchProbe::ckpt_snap_ok) and the engine holds a stage for it. Set once
      * by the engine after init; false keeps every checkpoint at a chunk's end. */
-    void    set_ckpt_inside(bool on) { ckpt_inside_ = on; builder_.set_ckpt_cut(on); }
+    void    set_ckpt_inside(bool on) {
+        ckpt_inside_ = on;
+        builder_.set_ckpt_cut(ckpt_inside_ || inside_cuts_ > 0);
+    }
+    /* How many checkpoints a prefill alone in its step may carry inside its chunk
+     * (--checkpoint-inside, ChunkGeometry::inside), each one the stage holds a snapshot for. Set
+     * once by the engine after init; 0 (the default) splits a chunk at every interval as before.
+     * Under exact the geometry's grid is then the interval, which a chunk split at every interval
+     * also starts on, so 0 here keeps every resume exact. */
+    void    set_inside_cuts(int64_t k) {
+        inside_cuts_ = std::clamp<int64_t>(k, 0, kMaxStepCkpts);
+        builder_.set_ckpt_cut(ckpt_inside_ || inside_cuts_ > 0);
+    }
+    int64_t inside_cuts() const { return inside_cuts_; }
     void    set_cvec_cast(CvecCastState* st) { builder_.set_cvec_cast(st); }
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for. */
@@ -717,6 +733,15 @@ private:
     int64_t       span_min_ = 0;
     /* set_ckpt_inside */
     bool          ckpt_inside_ = false;
+    /* set_inside_cuts */
+    int64_t       inside_cuts_ = 0;
+    /* Whether this step's prefill is alone in its step and may take its checkpoints inside its
+     * chunk (set_inside_cuts): set by step() for the step it plans and read by plan_chunk. True
+     * outside a step, so plan_chunk called directly answers for a lone prefill. */
+    bool          inside_now_ = true;
+    /* Steps whose checkpoints inside a chunk were dropped because the step was not one prefill
+     * alone after all (step()); warned once. */
+    int64_t       inside_dropped_ = 0;
     /* Set by admit_one when it held the admitted chunk back: what it would have taken. */
     int64_t       admit_full_ = 0;
     bool          admit_next_step_ = false;   /* admit_one's refusal is a wait for the next step */
@@ -1123,6 +1148,22 @@ private:
     void close_request(SchedReq& s, ReqState st, const char* reason, bool defer_free = false,
                        bool publish = true, int status = RAD_OK, const char* why = nullptr);
     void reserve_ckpt(StepEntry& e, const Request& r, int64_t pos, int32_t tok);
+    /* reserve_ckpt for a chunk's checkpoints inside it (`more`, StepEntry::ckpt_more) and then
+     * its deepest at `pos` (-1 for none). A refused one is not taken: the plugin is handed one cut
+     * fewer. */
+    void reserve_ckpts(StepEntry& e, const Request& r, int64_t pos, const InsideCkpts& more);
+    /* Gives back the checkpoints inside a chunk a step that is not one prefill alone planned
+     * (step()); warns once. */
+    void drop_inside_ckpts_unless_lone();
+    /* A checkpoint slot for the state at `pos`, or -1 where none is taken (R-SWA, a refusal). */
+    int32_t reserve_ckpt_slot(const Request& r, int64_t pos);
+    /* plan_chunk for a prefill alone in its step whose checkpoints may lie inside its chunk
+     * (set_inside_cuts): see the definition. */
+    int64_t plan_inside(int64_t n_computed, int64_t n_target, int64_t budget,
+                        int64_t* checkpoint_pos, int64_t keep_at, const Request* r,
+                        InsideCkpts* more) const;
+    /* Whether a chunk ending at `end` would end inside a run `r` reads both ways (bidi_fit). */
+    bool bidi_cuts_run(const Request& r, int64_t end, int64_t n_target) const;
     /* What reap() does once nothing points at the slot: give the blocks back, forget the id,
      * destroy the Request and return the slot. Called by reap() directly, or by the sweep in
      * commit() for a request whose reap arrived while something still pointed at it. */
