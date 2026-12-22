@@ -2,10 +2,10 @@
 
 This fork loads llama.cpp GGUF files directly. One `rad-convert` command turns a GGUF of a supported
 architecture into a Radiance `.rad` container, with no recipe, and the card serves the GGUF's own
-block types (Q4_K, IQ4_XS, ...) with native kernels. Everything else is upstream Radiance 2.12.0;
+block types (Q4_K, IQ4_XS, ...) with native kernels. Everything else is upstream Radiance 2.12.1;
 fixes that are not GGUF-specific go upstream as pull requests.
 
-Stock Radiance 2.12.0 converts GGUFs too, into its own encodings with a recipe (the `rad-convert`
+Stock Radiance 2.12.1 converts GGUFs too, into its own encodings with a recipe (the `rad-convert`
 section of [`TOOLS.md`](TOOLS.md)). This guide is about serving a GGUF's blocks as the file holds
 them, which this fork does, and which radiance-gguf-pack does as plugins for stock Radiance (Llama,
 Mistral and Qwen3 dense so far; exact serving is moving there).
@@ -13,7 +13,7 @@ Mistral and Qwen3 dense so far; exact serving is moving there).
 Written for an AMD Radeon AI PRO R9700 (RDNA4, `gfx1201`, 32 GB). Configuration keys mentioned here
 are documented in [`GUIDE.md`](GUIDE.md); the tools in [`TOOLS.md`](TOOLS.md).
 
-There is no prebuilt image of this fork. Build it from source, on branch `gguf-2.12.0`, as the
+There is no prebuilt image of this fork. Build it from source, on branch `gguf-2.12.1`, as the
 [README](../README.md)'s *Build from Source* section describes:
 
 ```sh
@@ -324,7 +324,7 @@ and `max-num-batched-tokens: 8192`, `prefill-span: 4`; llama.cpp 367 / 374.
 
 ## 6. Known limits and pitfalls
 
-- This branch (2.12.0) is built and host-tested but has not yet been run on a card; the
+- This branch (2.12.1) is built and host-tested but has not yet been run on a card; the
   measurements in the README come from the earlier branches they name.
 - 2.12.0's GGUF reader splits a Qwen4 file's fused projections (`attn_qkv_gate`, `ssm_beta_alpha`,
   `hc_*_down_inject`) into separate tensors. A container holds its weights under the plugin's own

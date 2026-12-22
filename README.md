@@ -1,7 +1,7 @@
-# Radiance + GGUF: llama.cpp GGUF blocks served as stored (Radiance 2.12.0, R9700 / RDNA4)
+# Radiance + GGUF: llama.cpp GGUF blocks served as stored (Radiance 2.12.1, R9700 / RDNA4)
 
 This is a fork of [Radiance](https://codeberg.org/StillDeadcode/radiance), an inference server for AMD GPUs. This
-branch, `gguf-2.12.0`, is upstream Radiance 2.12.0 plus two things:
+branch, `gguf-2.12.1`, is upstream Radiance 2.12.1 plus two things:
 
 - **Exact GGUF serving.** `rad-convert` turns a llama.cpp GGUF into a Radiance container with no recipe and keeps
   every block tensor as the file holds it (Q4_K, Q6_K, IQ4_XS, Q1_0, ...). The card serves those blocks with kernels
@@ -10,8 +10,9 @@ branch, `gguf-2.12.0`, is upstream Radiance 2.12.0 plus two things:
 - **One file, several engines.** Since the weights are the same bytes, Radiance and llama.cpp (HIP or Vulkan) can be
   compared on the same GGUF: speed, and each engine's KL divergence from the same reference.
 
-Status of this branch: built and host-tested on 2.12.0; not yet run on a card. The results below come from the
-earlier branches named with each one.
+Status of this branch: built and host-tested on 2.12.1; not yet run on a card. The results below come from the
+earlier branches named with each one. 2.12.1 changed only the core (scheduler, engine, paging, fleet), none of the
+GGUF code; every commit of `gguf-2.12.0` applied to it unchanged.
 
 ## Converting a GGUF with stock Radiance
 
@@ -37,7 +38,7 @@ Until then, this branch is the release that has all of it.
 ## Results
 
 One Radeon AI PRO R9700 (32 GB, power cap 240 W) in a host with two Xeon E5-2698 v4. Each result names the branch
-it was measured on. None has been measured on 2.12.0 yet.
+it was measured on. None has been measured on 2.12.0 or 2.12.1 yet.
 
 ### Qwen4-35B-A3B UD-Q4_K_XL: one GGUF in every engine
 
@@ -201,6 +202,10 @@ with what it measured where that applies.
   3700 tok/s).
 - [#1493](https://codeberg.org/StillDeadcode/radiance/pulls/1493) Pin the n-gram table's host copy alongside its read
   (Qwen3.8-Flash-Next's 47.68 GiB table on one R9700: cold copy 96-102 s -> 41-42 s).
+- [#1609](https://codeberg.org/StillDeadcode/radiance/pulls/1609) WIP: arch/nemotronh: Nemotron-Labs-Cascade-3-30B-A3B
+  (plain Nemotron-H MoE).
+- [#1624](https://codeberg.org/StillDeadcode/radiance/pulls/1624) server: bind the listener with SO_REUSEADDR, not
+  httplib's SO_REUSEPORT.
 
 Earlier pull requests that served GGUF blocks in mainline were closed without merging: #1099, #1137-#1140,
 #1214-#1217, #1229-#1232, #1241 and #1267-#1271. The maintainer prefers Radiance's own encodings (IQR-V4, KTQ) for
@@ -254,8 +259,8 @@ DeepSeek V4.1 plugins read GGUF too, but are not tested here.
 
 ## Branches
 
-- `gguf-2.12.0` (this branch): the GGUF work on Radiance 2.12.0.
-- `gguf-2.11.0`, `gguf-2.10.1`, `gguf-onramp` (2.9.0): the same work on earlier releases. They are kept as they were
+- `gguf-2.12.1` (this branch): the GGUF work on Radiance 2.12.1.
+- `gguf-2.12.0`, `gguf-2.11.0`, `gguf-2.10.1`, `gguf-onramp` (2.9.0): the same work on earlier releases. They are kept as they were
   measured and are no longer updated.
 - `cputail-2.11.0`: the CPU-tail work, released as `cputail-2.11.0-r0.1.0`. Its base is in 2.12.0 (#1551); the
   formats are open as #1552.

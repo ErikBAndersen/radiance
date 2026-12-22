@@ -124,7 +124,7 @@ gated norm's output into the file's order (`unit_transpose`, one small copy per 
 before the projection. The weight stays bit for bit, and no recipe rule is needed for it.
 
 The measurements in this section were made on the fork's 2.9.0-based branches and have not been
-repeated on 2.12.0.
+repeated on 2.12.0 or 2.12.1.
 
 The file's MTP block (layer 40, q4_0 in these files) is the container's draft head, served from its
 blocks as the trunk is. On one R9700 with fine-tune B, bf16 KV and one sequence, decode goes from
