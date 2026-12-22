@@ -325,6 +325,25 @@ struct MoeFfn {
         Geom ge = g;
         ge.n_ff_all = s.ff_served[(size_t)l];
         MoeQ::Wire mw = w.moe;
+        /* The shared expert over the hidden state, this rank's slice of its columns. */
+        auto declare_shared = [&]() -> int {
+            const char* dn = nm.f("blk.%d.ffn_down_shexp", l);
+            if (!sh_down.mapped)   /* the model probes it first, for the shared expert's slice */
+                RAD_ARCH_TRY(sh_down.probe(b, nm, g, dn,
+                                           { nm.ckpt("%s.shared_experts.down_proj.weight", pre) }));
+            RAD_ARCH_TRY(sh_up.declare(b, nm, g, nm.f("blk.%d.ffn_up_shexp", l), sh_w, g.n_embd,
+                                       RAD_SHARD_ROW, grp,
+                                       { nm.ckpt("%s.shared_experts.up_proj.weight", pre) }, w.h,
+                                       w.sup, 0, {}, sh_lo, sh_hi));
+            /* A down projection that reads the bf16 plane (an int8 one quantises it itself) takes
+             * the product alone, without codes no op would read. */
+            sh_act.silu_only = sh_down.reads_x;
+            RAD_ARCH_TRY(sh_act.declare(b, g, w.sup, w.sff, sh_w, "relu2", 0, true, false));
+            RAD_ARCH_TRY(sh_down.declare(b, nm, g, dn, g.n_embd, sh_w, RAD_SHARD_COL, grp,
+                                         { nm.ckpt("%s.shared_experts.down_proj.weight", pre) },
+                                         w.sff, w.sout, 0, {}, sh_lo, sh_hi));
+            return RAD_OK;
+        };
         if (latent) {
             RAD_ARCH_TRY(fc1.declare(b, nm, g, nm.f("blk.%d.ffn_latent_in", l), s.latent, g.n_embd,
                                      RAD_SHARD_NONE, grp,
@@ -341,10 +360,14 @@ struct MoeFfn {
         } else {
             /* The normed hidden state is the experts' input and the router's (the block norm
              * wrote its E4M3 codes); the gather writes the routed sum over it, so the shared
-             * expert reads it first (step). */
+             * expert reads it first (step). Its ops are declared first too: the buffer plan
+             * sizes lifetimes over the declared order, and declared after the routed arm the
+             * shared output would look dead while the router runs, free to share bytes with
+             * the router's buffers that step writes between the two. */
             if (sh_w <= 0) return RAD_E_INVAL;
             mw.h = w.h;
             mw.route = 0;
+            RAD_ARCH_TRY(declare_shared());
         }
         RAD_ARCH_TRY(moe.declare(b, nm, ge, l, mw, ms, false, false));
         if (latent) {
@@ -355,23 +378,8 @@ struct MoeFfn {
                                      { nm.ckpt("%s.fc2_latent_proj.weight", pre) }, w.lat,
                                      w.routed));
         }
-        /* The shared expert over the hidden state, this rank's slice of its columns. */
         if (sh_w > 0) {
-            const char* dn = nm.f("blk.%d.ffn_down_shexp", l);
-            if (!sh_down.mapped)   /* the model probes it first, for the shared expert's slice */
-                RAD_ARCH_TRY(sh_down.probe(b, nm, g, dn,
-                                           { nm.ckpt("%s.shared_experts.down_proj.weight", pre) }));
-            RAD_ARCH_TRY(sh_up.declare(b, nm, g, nm.f("blk.%d.ffn_up_shexp", l), sh_w, g.n_embd,
-                                       RAD_SHARD_ROW, grp,
-                                       { nm.ckpt("%s.shared_experts.up_proj.weight", pre) }, w.h,
-                                       w.sup, 0, {}, sh_lo, sh_hi));
-            /* A down projection that reads the bf16 plane (an int8 one quantises it itself) takes
-             * the product alone, without codes no op would read. */
-            sh_act.silu_only = sh_down.reads_x;
-            RAD_ARCH_TRY(sh_act.declare(b, g, w.sup, w.sff, sh_w, "relu2", 0, true, false));
-            RAD_ARCH_TRY(sh_down.declare(b, nm, g, dn, g.n_embd, sh_w, RAD_SHARD_COL, grp,
-                                         { nm.ckpt("%s.shared_experts.down_proj.weight", pre) },
-                                         w.sff, w.sout, 0, {}, sh_lo, sh_hi));
+            if (latent) RAD_ARCH_TRY(declare_shared());
             /* Latent: fc2's output plus the shared expert, in place. Without: the routed sum in
              * the normed plane plus the shared expert, into the delta. */
             op_join = rw(b,

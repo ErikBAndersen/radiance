@@ -840,6 +840,34 @@ TEST(a_plain_nemotron_h_moe_splits_its_experts_at_four_ranks_not_two) {
     }
 }
 
+/* Without a latent the shared expert runs before the routed arm (the gather writes the routed sum
+ * over its input), so it is declared before it too: the buffer plan sizes lifetimes over the
+ * declared order, and declared after the router the shared output would look dead while the
+ * router writes its own buffers (the split projection's partials, the row-split IDs and weights)
+ * between the shared expert and the join. Prefill steps that take those paths at two and four
+ * ranks are lint-clean on every rank. */
+TEST(a_plain_nemotron_h_moe_keeps_the_shared_output_live_across_the_router) {
+    Cascade f;
+    struct W { int world; void (*enc)(RadBuilder&); };
+    for (const W& w : { W{ 4, cascade_w4_encs }, W{ 2, cascade_bf16_encs } })
+        for (int rank = 0; rank < w.world; ++rank) {
+            RadBuilder b;
+            w.enc(b);
+            RadBuildCtx ctx = build_ctx(rank, w.world);
+            ctx.max_tok = 4096;
+            REQUIRE_EQ(nemotronh::declare(&b, f.meta(), &ctx), RAD_OK);
+            REQUIRE(buf_named(b, "shared_out") != 0);
+            REQUIRE(buf_named(b, "blk.1.glm_router.row_ids") != 0);
+            auto part = kit(b, {}, { 512 });
+            auto rows = kit(b, {}, { 2048 });
+            auto mixed = kit(b, { 1, 1 }, { 2000 }, 3000);
+            for (const Kit* k : { part.get(), rows.get(), mixed.get() }) {
+                auto v = run_passes(b, nemotronh::step, { k }, rank, w.world);
+                CHECK_PASSES(b, v);
+            }
+        }
+}
+
 /* The gated norm's group is the Mamba inner width over n_groups, never a constant: the same cut
  * with 4 groups norms over 1024. */
 TEST(the_gated_norm_group_follows_n_groups) {
