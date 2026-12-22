@@ -368,6 +368,13 @@ private:
      * multipliers, the per-head vocabulary sizes and their prefix-sum offsets. The plugin reads
      * them as int64 weights, so this adds the three small tensors under the names it declares. */
     int qwen4exp_layouts();
+    /* Muse Glimmer's GGUF as the plugin reads the release: llama.cpp's converter un-permutes the
+     * q and k rows to ggml's interleaved rope, stores the four layer norms as w + 1 and writes
+     * qk_scale_factor as a synthesized q norm (the k norm ones). The rows go back to the
+     * release's rotate_half order (whole rows, so byte moves in any ggml type), the norms to w,
+     * and the q norm's value to the qk_scale_factor key; both synthesized norms are checked and
+     * left out of the checkpoint. */
+    int museglimmer_layouts();
     /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
      * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
      * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the

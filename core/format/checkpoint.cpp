@@ -615,6 +615,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
     const std::string a = out->arch;
     if (a == "hy_v3") out->arch = "hyv3";
     if (a == "bailingmoe3") out->arch = "bailinghybrid";
+    if (a == "muse-glimmer") out->arch = "museglimmer";
     auto gi = [&](const char* suffix, int64_t dflt) -> int64_t {
         int64_t v = 0;
         return g.get_i64(a + "." + suffix, &v) ? v : dflt;
@@ -930,6 +931,93 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         out->kv("score_function", gating);
     }
 
+    if (a == "muse-glimmer") {
+        /* Muse Glimmer (llama.cpp's conversion/muse_glimmer.py). The plugin (arch/museglimmer)
+         * reads the release's config.json names, so the facts the GGUF spells under
+         * muse-glimmer.* are re-spelled here; what the converter folded into tensors (the q/k
+         * rows' rope order, the norms' +1, qk_scale_factor as a synthesized q norm) is undone in
+         * museglimmer_layouts. Each key changes the mathematics, so an absent one is refused
+         * rather than given a default: llama.cpp's own defaults (a softcap of 30, for one) are
+         * not the family's. */
+        double logit_scale = 0.0, softcap = 0.0;
+        int64_t window = 0;
+        if (!g.get_f64("muse-glimmer.logit_scale", &logit_scale) || !(logit_scale > 0.0) ||
+            !g.get_f64("muse-glimmer.final_logit_softcapping", &softcap) || !(softcap > 0.0) ||
+            !g.get_i64("muse-glimmer.attention.sliding_window", &window) || window <= 0) {
+            RAD_ERR("muse-glimmer: logit_scale (%g), final_logit_softcapping (%g) and "
+                    "attention.sliding_window (%lld) must all be stated and positive",
+                    logit_scale, softcap, (long long)window);
+            return RAD_E_FORMAT;
+        }
+        if (m.n_layers < 1 || m.n_layers > 4096) {
+            RAD_ERR("muse-glimmer: block_count %lld is out of range (1..4096)",
+                    (long long)m.n_layers);
+            return RAD_E_FORMAT;
+        }
+        /* Rotary on the whole head, and only on the sliding layers: llama.cpp ropes a layer
+         * where it slides (rope_pattern = is_swa) at rope.freq_base_swa, else rope.freq_base;
+         * the full layers are NoPE, as layer_rope_theta's zeros say in the release. */
+        const int64_t rope_dims = gi("rope.dimension_count", m.head_dim);
+        if (rope_dims != m.head_dim) {
+            RAD_ERR("muse-glimmer: rope.dimension_count %lld; the family rotates the whole "
+                    "%lld-wide head", (long long)rope_dims, (long long)m.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The plugin's one head_dim sizes q, k and v alike. */
+        const int64_t v_dim = gi("attention.value_length", m.head_dim);
+        if (v_dim != m.head_dim) {
+            RAD_ERR("muse-glimmer: attention.value_length %lld differs from key_length %lld; "
+                    "the family's v heads are as wide as its k heads", (long long)v_dim,
+                    (long long)m.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
+        const double theta = gf("rope.freq_base_swa", gf("rope.freq_base", 0.0));
+        if (!(theta > 0.0)) {
+            RAD_ERR("muse-glimmer: no positive rope.freq_base_swa or rope.freq_base");
+            return RAD_E_FORMAT;
+        }
+        /* attention.sliding_window_pattern: one bool a layer (true slides), or, as llama.cpp
+         * reads it, a period n whose last layer is full; absent, the period is 4. */
+        std::vector<bool> slides((size_t)m.n_layers);
+        const GgufKV* pat = g.find("muse-glimmer.attention.sliding_window_pattern");
+        if (pat && pat->is_array) {
+            if (pat->type != GGUF_BOOL || (int64_t)pat->i.size() != m.n_layers) {
+                RAD_ERR("muse-glimmer.attention.sliding_window_pattern holds %zu entries of type "
+                        "%u; %lld bools were expected", pat->i.size(), pat->type,
+                        (long long)m.n_layers);
+                return RAD_E_FORMAT;
+            }
+            for (int64_t l = 0; l < m.n_layers; ++l) slides[(size_t)l] = pat->i[(size_t)l] != 0;
+        } else {
+            if (pat && pat->i.size() != 1) {
+                RAD_ERR("muse-glimmer.attention.sliding_window_pattern (type %u) is neither one "
+                        "bool a layer nor one period", pat->type);
+                return RAD_E_FORMAT;
+            }
+            const int64_t n = pat ? pat->i[0] : 4;
+            if (n < 0) {
+                RAD_ERR("muse-glimmer.attention.sliding_window_pattern is %lld", (long long)n);
+                return RAD_E_FORMAT;
+            }
+            for (int64_t l = 0; l < m.n_layers; ++l)
+                slides[(size_t)l] = n == 0 || l % n < n - 1;
+        }
+        std::string kinds;
+        for (int64_t l = 0; l < m.n_layers; ++l)
+            kinds += fmt("%s%s", l ? " " : "",
+                         slides[(size_t)l] ? "sliding_attention" : "full_attention");
+        out->kv("layer_types", kinds);
+        m.rope_theta = (float)theta;   /* the header field says what the key says */
+        out->kv("rope_theta", fmt("%.17g", theta));
+        out->kv("output_multiplier", fmt("%.17g", logit_scale));
+        out->kv("final_logit_softcapping", fmt("%.17g", softcap));
+        out->kv("sliding_window", fmt("%lld", (long long)window));
+        /* Not in the GGUF: llama.cpp's graph states the post norms' epsilon as a constant
+         * (src/models/muse-glimmer.cpp), the release's config.json value. */
+        out->kv("post_norm_eps", "1e-08");
+        /* qk_scale_factor is museglimmer_layouts' to state: it reads it from the q norms. */
+    }
+
     /* Everything else, stringified, for the plugin. Arrays are summarised (small integer arrays
      * spelled out); tokenizer keys are skipped, since the vocab has its own section. */
     for (const GgufKV& kv : g.kv()) {
@@ -1085,6 +1173,7 @@ int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(meta_from_gguf(gguf_, &meta_, parts));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
+    if (meta_.arch == "museglimmer") RAD_TRY(museglimmer_layouts());
     return RAD_OK;
 }
 
@@ -7505,6 +7594,176 @@ int Checkpoint::qwen4exp_layouts() {
         }
         add_f32(fmt("blk.%lld.ssm_a_log", (long long)l), sa->shape, std::move(a));
     }
+    return RAD_OK;
+}
+
+int Checkpoint::museglimmer_layouts() {
+    const int64_t n_layer = meta_.m.n_layers, hd = meta_.m.head_dim;
+    const int64_t heads[2] = { meta_.m.n_head, meta_.m.n_head_kv };
+    if (hd <= 0 || hd % 2 || heads[0] <= 0 || heads[1] <= 0 || heads[0] > 4096 ||
+        heads[1] > heads[0]) {
+        RAD_ERR("muse-glimmer: head_count %lld, head_count_kv %lld and key_length %lld do not "
+                "describe whole rotary heads", (long long)heads[0], (long long)heads[1],
+                (long long)hd);
+        return RAD_E_FORMAT;
+    }
+    auto tensor = [&](const std::string& name) -> SrcTensor* {
+        auto it = index_.find(name);
+        return it == index_.end() ? nullptr : &tensors_[it->second];
+    };
+    auto whole = [&](const SrcTensor& t, std::vector<float>& v) -> int {
+        v.resize((size_t)t.numel());
+        return piece_f32(t, 0, t.numel(), v.data());
+    };
+
+    /* q and k: head row 2i + h of the GGUF is the release's row h * hd/2 + i. */
+    auto rows_to_half_split = [&](SrcTensor& t, int64_t n_heads) -> int {
+        const int64_t rows = t.shape.empty() ? 0 : t.shape[0];
+        if (rows != n_heads * hd || t.bytes % rows) {
+            RAD_ERR("%s: %lld rows, but %lld heads of %lld were expected", t.name.c_str(),
+                    (long long)rows, (long long)n_heads, (long long)hd);
+            return RAD_E_FORMAT;
+        }
+        const int64_t rb = t.bytes / rows, half = hd / 2;
+        const uint8_t* src = (const uint8_t*)t.data;
+        std::vector<uint8_t> raw((size_t)t.bytes);
+        for (int64_t h = 0; h < n_heads; ++h)
+            for (int64_t i = 0; i < half; ++i)
+                for (int64_t p = 0; p < 2; ++p)
+                    std::memcpy(raw.data() + (h * hd + p * half + i) * rb,
+                                src + (h * hd + 2 * i + p) * rb, (size_t)rb);
+        t.owned_raw = std::move(raw);
+        t.data      = t.owned_raw.data();
+        return RAD_OK;
+    };
+
+    /* The q norms carry qk_scale_factor, one value broadcast; the k norms are ones. */
+    std::unordered_set<std::string> folded;
+    float qk = 0.0f;
+    int64_t round_trip = 0, norm_values = 0, norms = 0, rows_moved = 0;
+    std::vector<float> v;
+    for (int64_t l = 0; l < n_layer; ++l) {
+        const std::string p = fmt("blk.%lld.", (long long)l);
+        for (int k = 0; k < 2; ++k)
+            if (SrcTensor* t = tensor(p + (k ? "attn_k.weight" : "attn_q.weight"))) {
+                RAD_TRY(rows_to_half_split(*t, heads[k]));
+                ++rows_moved;
+            }
+
+        for (const bool is_q : { true, false }) {
+            const char* const n = is_q ? "attn_q_norm.weight" : "attn_k_norm.weight";
+            const SrcTensor* t = tensor(p + n);
+            if (!t) {
+                RAD_ERR("muse-glimmer: %s%s is missing; llama.cpp's converter writes the q norm "
+                        "as qk_scale_factor and the k norm as ones in every layer, and the scale "
+                        "is read from them", p.c_str(), n);
+                return RAD_E_FORMAT;
+            }
+            if (t->numel() != hd) {
+                RAD_ERR("%s holds %lld values; the head is %lld", t->name.c_str(),
+                        (long long)t->numel(), (long long)hd);
+                return RAD_E_FORMAT;
+            }
+            RAD_TRY(whole(*t, v));
+            if (is_q && l == 0) qk = v[0];
+            const float want = is_q ? qk : 1.0f;
+            for (const float x : v)
+                if (x != want || !(want > 0.0f)) {
+                    RAD_ERR("%s holds %.9g where %.9g was expected: llama.cpp's converter "
+                            "synthesizes the q norm as qk_scale_factor broadcast and the k norm as "
+                            "ones, and another norm here is a model this reader does not know",
+                            t->name.c_str(), (double)x, (double)want);
+                    return RAD_E_UNSUPPORTED;
+                }
+            folded.insert(t->name);
+        }
+
+        /* The four layer norms are w + 1; the plugin adds the 1 in the kernel (wadd 1). */
+        for (const char* n : { "attn_norm.weight", "post_attention_norm.weight",
+                               "ffn_norm.weight", "post_ffw_norm.weight" }) {
+            SrcTensor* t = tensor(p + n);
+            if (!t) continue;
+            RAD_TRY(whole(*t, v));
+            for (float& x : v) {
+                const float w = x - 1.0f;
+                round_trip += (w + 1.0f) != x;
+                x = w;
+            }
+            norm_values += (int64_t)v.size();
+            ++norms;
+            t->owned     = std::move(v);
+            t->data      = t->owned.data();
+            t->bytes     = (int64_t)(t->owned.size() * sizeof(float));
+            t->ggml      = 0;
+            t->rad_dtype = RAD_F32;
+            t->owned_raw.clear();
+            v = {};
+        }
+    }
+    if (round_trip)
+        RAD_WARN("muse-glimmer: %lld of %lld layer-norm values do not come back exactly when the "
+                 "kernel adds the 1 to (stored - 1) in f32", (long long)round_trip,
+                 (long long)norm_values);
+
+    meta_.kv("qk_scale_factor", fmt("%.9g", (double)qk));
+    /* The file is read for the stock plugin's dense claim whatever its blocks; a recipe casts or
+     * re-quantises what that plugin does not read as stored. */
+    meta_.quant.clear();
+    meta_.finish();
+    /* The folded norms are not weights of the model the plugin declares. The others take the
+     * release's names, which arch/museglimmer reads; a tensor of no name this reader knows is
+     * refused by name rather than left unread. */
+    static const struct { const char* gguf; const char* rel; } kLayer[] = {
+        { "attn_norm.weight",           "input_layernorm.weight" },
+        { "post_attention_norm.weight", "post_attention_layernorm.weight" },
+        { "ffn_norm.weight",            "pre_feedforward_layernorm.weight" },
+        { "post_ffw_norm.weight",       "post_feedforward_layernorm.weight" },
+        { "attn_q.weight",              "self_attn.q_proj.weight" },
+        { "attn_gate.weight",           "self_attn.gate_proj.weight" },
+        { "attn_k.weight",              "self_attn.k_proj.weight" },
+        { "attn_v.weight",              "self_attn.v_proj.weight" },
+        { "attn_output.weight",         "self_attn.o_proj.weight" },
+        { "ffn_gate.weight",            "mlp.gate_proj.weight" },
+        { "ffn_up.weight",              "mlp.up_proj.weight" },
+        { "ffn_down.weight",            "mlp.down_proj.weight" } };
+    std::vector<SrcTensor> kept;
+    kept.reserve(tensors_.size() - folded.size());
+    std::unordered_set<std::string> named;
+    for (SrcTensor& t : tensors_) {
+        if (folded.count(t.name)) continue;
+        std::string to;
+        if (t.name == "token_embd.weight") to = "model.language_model.embed_tokens.weight";
+        else if (t.name == "output_norm.weight") to = "model.language_model.norm.weight";
+        else if (t.name == "output.weight") to = "lm_head.weight";
+        long long l = -1;
+        int used = 0;
+        if (to.empty() && std::sscanf(t.name.c_str(), "blk.%lld.%n", &l, &used) == 1 && used > 0 &&
+            l >= 0 && l < n_layer)
+            for (const auto& e : kLayer)
+                if (t.name.compare((size_t)used, std::string::npos, e.gguf) == 0)
+                    to = fmt("model.language_model.layers.%lld.%s", l, e.rel);
+        if (to.empty()) {
+            RAD_ERR("muse-glimmer: '%s' is no tensor of llama.cpp's muse-glimmer layout this "
+                    "reader knows (blocks 0..%lld), so it is refused rather than left unread",
+                    t.name.c_str(), (long long)(n_layer - 1));
+            return RAD_E_FORMAT;
+        }
+        if (!named.insert(to).second) {
+            RAD_ERR("muse-glimmer: %s would be read as %s, which the checkpoint already holds",
+                    t.name.c_str(), to.c_str());
+            return RAD_E_FORMAT;
+        }
+        t.name = to;
+        kept.push_back(std::move(t));
+    }
+    tensors_ = std::move(kept);
+    index_.clear();
+    for (size_t i = 0; i < tensors_.size(); ++i) index_.emplace(tensors_[i].name, i);
+    RAD_INFO("muse-glimmer: %zu GGUF tensors read under the release's names, %lld q and k weights "
+             "put back in its rotate_half row order, %lld layer norms read as w (the GGUF stores "
+             "w + 1), and the %zu synthesized q and k norms read as qk_scale_factor %.9g and not "
+             "kept", tensors_.size(), (long long)rows_moved, (long long)norms, folded.size(),
+             (double)qk);
     return RAD_OK;
 }
 

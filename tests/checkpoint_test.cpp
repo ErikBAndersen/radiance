@@ -3140,6 +3140,197 @@ TEST(a_qwen4exp_gguf_ngram_divisor_follows_its_table) {
     CHECK_EQ(rc, (int)RAD_E_FORMAT);
 }
 
+/* Muse Glimmer's GGUF (llama.cpp's conversion/muse_glimmer.py) opens as the release the plugin
+ * reads: the tensors under the release's names, with the unquantised descriptor (the stock
+ * plugin's dense claim, whatever the file type); the q and k rows back in transformers'
+ * rotate_half order from ggml's interleaved one
+ * (head row 2i + p of the file is the release's row p * hd/2 + i), byte for byte in a block type
+ * too; the four layer norms back from w + 1 to w; the synthesized q norm read as
+ * qk_scale_factor and both synthesized norms left out; and the muse-glimmer.* keys re-spelled as
+ * the config.json names. Two layers of hd 32, 2 q heads and 1 kv head over a 64-wide embedding;
+ * q as F32 (values checked), k as Q8_0 (bytes checked). */
+TEST(a_museglimmer_gguf_opens_as_the_release_layouts) {
+    const int64_t H = 64, hd = 32, nq = 2, nkv = 1, half = hd / 2;
+    const float qk = 3.87f;
+    auto hf_row = [&](int64_t g) {                      /* the file's row g -> the release's */
+        const int64_t h = g / hd, j = g % hd;
+        return h * hd + (j % 2) * half + j / 2;
+    };
+    std::vector<float> q_hf((size_t)(nq * hd * H));
+    for (int64_t r = 0; r < nq * hd; ++r)
+        for (int64_t c = 0; c < H; ++c) q_hf[(size_t)(r * H + c)] = (float)r + (float)c / 128.0f;
+    auto f32 = [](const std::string& name, std::vector<uint64_t> ne, const std::vector<float>& v) {
+        GTensor t{ name, 0, std::move(ne), {} };
+        t.bytes.resize(v.size() * 4);
+        std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
+        return t;
+    };
+    const int64_t krb = H / 32 * 34;                    /* a Q8_0 row's bytes */
+    auto k_byte = [&](int64_t r, int64_t k) { return (uint8_t)(r * 7 + k * 3 + (k >> 4)); };
+    auto layer = [&](int64_t l, float q_norm, float k_norm) {
+        std::vector<GTensor> ts;
+        const std::string p = "blk." + std::to_string(l) + ".";
+        std::vector<float> q_gguf(q_hf.size());
+        for (int64_t g = 0; g < nq * hd; ++g)
+            std::memcpy(q_gguf.data() + g * H, q_hf.data() + hf_row(g) * H, (size_t)H * 4);
+        ts.push_back(f32(p + "attn_q.weight", { (uint64_t)H, (uint64_t)(nq * hd) }, q_gguf));
+        GTensor k{ p + "attn_k.weight", 8, { (uint64_t)H, (uint64_t)(nkv * hd) }, {} };
+        for (int64_t g = 0; g < nkv * hd; ++g)
+            for (int64_t b = 0; b < krb; ++b) k.bytes.push_back(k_byte(hf_row(g), b));
+        ts.push_back(k);
+        ts.push_back(f32(p + "attn_q_norm.weight", { (uint64_t)hd }, std::vector<float>((size_t)hd, q_norm)));
+        ts.push_back(f32(p + "attn_k_norm.weight", { (uint64_t)hd }, std::vector<float>((size_t)hd, k_norm)));
+        int s = 0;
+        for (const char* n : { "attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm" }) {
+            std::vector<float> w((size_t)H);
+            for (int64_t i = 0; i < H; ++i) w[(size_t)i] = 1.0f + 0.125f * (float)((i + s + l) % 9) - 0.25f;
+            ts.push_back(f32(p + n + ".weight", { (uint64_t)H }, w));
+            ++s;
+        }
+        return ts;
+    };
+    auto kvs_of = [&](bool pattern) {
+        std::vector<GKv> kvs = {
+            { "general.architecture", 8, 0, { "muse-glimmer" } },
+            { "general.file_type", 4, 14, {} },
+            { "muse-glimmer.block_count", 4, 2, {} },
+            { "muse-glimmer.embedding_length", 4, (double)H, {} },
+            { "muse-glimmer.feed_forward_length", 4, 128, {} },
+            { "muse-glimmer.attention.head_count", 4, (double)nq, {} },
+            { "muse-glimmer.attention.head_count_kv", 4, (double)nkv, {} },
+            { "muse-glimmer.attention.key_length", 4, (double)hd, {} },
+            { "muse-glimmer.attention.value_length", 4, (double)hd, {} },
+            { "muse-glimmer.rope.dimension_count", 4, (double)hd, {} },
+            { "muse-glimmer.rope.freq_base", 6, 500000, {} },
+            { "muse-glimmer.rope.freq_base_swa", 6, 250000, {} },
+            { "muse-glimmer.logit_scale", 6, 0.1961161345243454, {} },
+            { "muse-glimmer.final_logit_softcapping", 6, 20, {} },
+            { "muse-glimmer.attention.sliding_window", 4, 2048, {} },
+            { "muse-glimmer.vocab_size", 4, 8, {} },
+        };
+        if (pattern) kvs.push_back({ "muse-glimmer.attention.sliding_window_pattern", 9, 0, {}, { 1, 0 }, 7 });
+        return kvs;
+    };
+    auto tensors_of = [&](float q1, float k1) {
+        std::vector<GTensor> ts = layer(0, qk, 1.0f), l1 = layer(1, q1, k1);
+        ts.insert(ts.end(), l1.begin(), l1.end());
+        ts.push_back(f32("token_embd.weight", { (uint64_t)H, 8 }, std::vector<float>((size_t)(8 * H), 0.5f)));
+        ts.push_back(f32("output.weight", { (uint64_t)H, 8 }, std::vector<float>((size_t)(8 * H), 0.25f)));
+        ts.push_back(f32("output_norm.weight", { (uint64_t)H }, std::vector<float>((size_t)H, 1.0f)));
+        return ts;
+    };
+    const std::string dir = fresh_dir();
+    write_gguf(dir + "/mg.gguf", kvs_of(true), tensors_of(qk, 1.0f));
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(dir + "/mg.gguf"), RAD_OK);
+    const MetaOwn& m = ck.meta();
+    CHECK(m.arch == "museglimmer");
+    CHECK(m.quant == "");
+    auto get = [&](const char* k) { const char* v = m.get(k); return std::string(v ? v : ""); };
+    CHECK(get("layer_types") == "sliding_attention full_attention");
+    CHECK_EQ(std::strtod(get("rope_theta").c_str(), nullptr), 250000.0);   /* the sliding layers' */
+    CHECK_EQ(m.m.rope_theta, 250000.0f);
+    CHECK_EQ((float)std::strtod(get("output_multiplier").c_str(), nullptr), 0.1961161345243454f);
+    CHECK_EQ(std::strtod(get("final_logit_softcapping").c_str(), nullptr), 20.0);
+    CHECK(get("sliding_window") == "2048");
+    CHECK_EQ(std::strtod(get("post_norm_eps").c_str(), nullptr), 1e-8);
+    CHECK_EQ((float)std::strtod(get("qk_scale_factor").c_str(), nullptr), qk);
+    CHECK(ck.find("model.language_model.embed_tokens.weight") != nullptr);
+    CHECK(ck.find("model.language_model.norm.weight") != nullptr);
+    CHECK(ck.find("lm_head.weight") != nullptr);
+    CHECK(ck.find("token_embd.weight") == nullptr);
+    for (int64_t l = 0; l < 2; ++l) {
+        const std::string p = "model.language_model.layers." + std::to_string(l) + ".";
+        CHECK(ck.find("blk." + std::to_string(l) + ".attn_q.weight") == nullptr);
+        const SrcTensor* q = ck.find(p + "self_attn.q_proj.weight");
+        REQUIRE(q != nullptr);
+        REQUIRE_EQ(q->bytes, (int64_t)(q_hf.size() * 4));
+        CHECK(std::memcmp(q->data, q_hf.data(), q_hf.size() * 4) == 0);
+        const SrcTensor* k = ck.find(p + "self_attn.k_proj.weight");
+        REQUIRE(k != nullptr);
+        CHECK_EQ(k->ggml, (uint32_t)8);
+        REQUIRE_EQ(k->bytes, nkv * hd * krb);
+        int bad = 0;
+        for (int64_t r = 0; r < nkv * hd; ++r)
+            for (int64_t b = 0; b < krb; ++b)
+                bad += ((const uint8_t*)k->data)[r * krb + b] != k_byte(r, b);
+        CHECK_EQ(bad, 0);
+        int s = 0;
+        for (const char* n : { "input_layernorm", "post_attention_layernorm",
+                               "pre_feedforward_layernorm", "post_feedforward_layernorm" }) {
+            const SrcTensor* t = ck.find(p + n + ".weight");
+            REQUIRE(t != nullptr);
+            REQUIRE_EQ(t->rad_dtype, (uint32_t)RAD_F32);
+            const float* w = (const float*)t->data;
+            for (int64_t i = 0; i < H; ++i)
+                CHECK_EQ(w[i], 0.125f * (float)((i + s + l) % 9) - 0.25f);
+            ++s;
+        }
+    }
+    /* The synthesized q and k norms are not kept: 2 layers of 6, and the three vocabulary edges. */
+    CHECK_EQ(ck.tensors().size(), (size_t)15);
+
+    /* A tensor of no name the reader knows is refused, not left unread under llama.cpp's name. */
+    {
+        std::vector<GTensor> ts = tensors_of(qk, 1.0f);
+        ts.push_back(f32("blk.0.attn_extra.weight", { (uint64_t)H }, std::vector<float>((size_t)H, 1.0f)));
+        write_gguf(dir + "/extra.gguf", kvs_of(true), ts);
+        Checkpoint c;
+        CHECK_EQ(c.open(dir + "/extra.gguf"), (int)RAD_E_FORMAT);
+    }
+
+    /* The period form of the pattern, absent here: llama.cpp's 4, so both layers slide. */
+    {
+        write_gguf(dir + "/period.gguf", kvs_of(false), tensors_of(qk, 1.0f));
+        Checkpoint c;
+        REQUIRE_EQ(c.open(dir + "/period.gguf"), RAD_OK);
+        const char* v = c.meta().get("layer_types");
+        CHECK(std::string(v ? v : "") == "sliding_attention sliding_attention");
+    }
+    /* A q norm that is not one scale in every layer, or a k norm that is not ones, is some other
+     * model's norm, refused rather than dropped. */
+    {
+        write_gguf(dir + "/q.gguf", kvs_of(true), tensors_of(2.0f, 1.0f));
+        write_gguf(dir + "/k.gguf", kvs_of(true), tensors_of(qk, 0.5f));
+        Checkpoint a, b;
+        CHECK_EQ(a.open(dir + "/q.gguf"), (int)RAD_E_UNSUPPORTED);
+        CHECK_EQ(b.open(dir + "/k.gguf"), (int)RAD_E_UNSUPPORTED);
+    }
+    /* Keys that change the mathematics are refused when absent, not given llama.cpp's default. */
+    {
+        std::vector<GKv> kvs;
+        for (const GKv& kv : kvs_of(true))
+            if (kv.key != "muse-glimmer.final_logit_softcapping") kvs.push_back(kv);
+        write_gguf(dir + "/nocap.gguf", kvs, tensors_of(qk, 1.0f));
+        Checkpoint c;
+        CHECK_EQ(c.open(dir + "/nocap.gguf"), (int)RAD_E_FORMAT);
+    }
+    /* Partial rotary is not this family, nor v heads of another width. */
+    for (const char* key : { "muse-glimmer.rope.dimension_count",
+                             "muse-glimmer.attention.value_length" }) {
+        std::vector<GKv> kvs = kvs_of(true);
+        for (GKv& kv : kvs)
+            if (kv.key == key) kv.num = hd / 2;
+        write_gguf(dir + "/half.gguf", kvs, tensors_of(qk, 1.0f));
+        Checkpoint c;
+        CHECK_EQ(c.open(dir + "/half.gguf"), (int)RAD_E_UNSUPPORTED);
+    }
+    /* A pattern that is neither one bool a layer nor one period is refused, not read as the
+     * default period: a float, and an array of another length than the layers. */
+    {
+        std::vector<GKv> kvs = kvs_of(false);
+        kvs.push_back({ "muse-glimmer.attention.sliding_window_pattern", 6, 4.0, {} });
+        write_gguf(dir + "/patf.gguf", kvs, tensors_of(qk, 1.0f));
+        Checkpoint c;
+        CHECK_EQ(c.open(dir + "/patf.gguf"), (int)RAD_E_FORMAT);
+        kvs = kvs_of(false);
+        kvs.push_back({ "muse-glimmer.attention.sliding_window_pattern", 9, 0, {}, { 1, 0, 1 }, 7 });
+        write_gguf(dir + "/pat3.gguf", kvs, tensors_of(qk, 1.0f));
+        Checkpoint d;
+        CHECK_EQ(d.open(dir + "/pat3.gguf"), (int)RAD_E_FORMAT);
+    }
+}
+
 /* A GGUF split (gguf-split's <prefix>-0000N-of-0000M.gguf) given by its first part reads every
  * part's tensors as one checkpoint. What would leave a tensor out or read one twice is refused
  * with one error line: a missing part, a later part named, a part whose split keys disagree, a
