@@ -88,6 +88,9 @@ set(R4D_UNITS
   "r4d_attn_paged_h128_gqa2|"
   # Sixteen queries per KV head at head_dim 128 (Nemotron-H's 32 over 2 at one or two ranks).
   "r4d_attn_paged_h128_gqa16|"
+  # The same ratio's sliding window at decode and verify heights: Muse Glimmer 1.5's window layers
+  # (32 query heads over 2, window 2048), up to a sixteen-wave workgroup.
+  "r4d_attn_paged_h128_gqa16w|"
   # Seven queries per KV head at head_dim 128: Nanbeige4.3-33B (56 over 8). Seven divides neither
   # 384 nor 64, so the unit runs 21 warps and caps a decode workgroup at 63 rows; see its header.
   "r4d_attn_paged_h128_gqa7|"

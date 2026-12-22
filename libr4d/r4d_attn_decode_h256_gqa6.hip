@@ -1454,8 +1454,9 @@ static inline long r4d_decode_scratch(const R4DArgs* a, int splits, int opt) {
 
 // The windowed legs' decode (WIN = 1): the attention kernel at the gqa-aligned height, then the
 // merge, one wave per row when there are enough rows and the segment count fits a wave, else the
-// LDS-tree form; both give identical bytes. Tile 16, paged block 16, at most 64 query rows, and
-// the full-attention legs' merge constants (two rows a block, the wave form from 256 rows).
+// LDS-tree form; both give identical bytes. Tile 16, paged block 16, at most 64 query rows (128 or
+// 256 where the unit raises MAX_ROWS: eight or sixteen waves), and the full-attention legs' merge
+// constants (two rows a block, the wave form from 256 rows).
 // Returns 0, a negative code for a shape it does not serve, or -100 - hipError_t.
 template <int HEAD_DIM, int GQA, int OPT, int KVP, int MAX_ROWS = 64>
 static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
@@ -1476,6 +1477,13 @@ static int r4d_decode_launch_win(const R4DArgs* a, hipStream_t s) {
     if      (nw == 1) R4D_WIN_LAUNCH(1);
     else if (nw == 2) R4D_WIN_LAUNCH(2);
     else if (nw == 3) R4D_WIN_LAUNCH(3);
+    else if constexpr (MAX_ROWS > 128) {
+        /* Sixteen waves hold a 16-row verify at gqa 16, as the full-attention gqa-16 leg does
+         * (g8_decode_launch); a wave past the last row computes and stores nothing. */
+        if      (nw > 8) R4D_WIN_LAUNCH(16);
+        else if (nw > 4) R4D_WIN_LAUNCH(8);
+        else             R4D_WIN_LAUNCH(4);
+    }
     else if constexpr (MAX_ROWS > 64) {
         if (nw > 4) R4D_WIN_LAUNCH(8);   /* a wave past the last row computes and stores nothing */
         else        R4D_WIN_LAUNCH(4);

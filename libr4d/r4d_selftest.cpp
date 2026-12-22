@@ -1676,6 +1676,79 @@ static void attn_numeric_case(const Plugin& pl, const char* name, int64_t head_d
     ok(nm, nbadc > 0, fmt("corrupted ref must fail: max_err=%.5g bad=%d", nmax, nbadc));
 }
 
+/* The sliding layers' windowed decode (attn_decode_h128_gqa16w_*, the WMMA split-KV kernel with
+ * WIN) against the scalar windowed kernel it replaces at decode and verify heights
+ * (attn_window_h128_gqa16_*), on the same operands: Muse Glimmer's geometry, 32 query heads over 2,
+ * window 2048, one sequence whose context after the step is `ctx`. The two sum in different orders
+ * and the WMMA form rounds q and P to f16, so they agree within attn_numeric_case's tolerance, not
+ * bit for bit. Every segment count must agree too: the law's, one (no merge), an odd count, and
+ * the vectorised merge's 32 and 64. */
+static void attn_g16w_vs_scalar_case(const Plugin& pl, const char* kv_dtype, int64_t q_len,
+                                     int64_t ctx, int causal = 1) {
+    const bool i8 = !std::strcmp(kv_dtype, "i8");
+    const char* nw = i8 ? "attn_decode_h128_gqa16w_i8" : "attn_decode_h128_gqa16w_bf16kv";
+    const char* ns = i8 ? "attn_window_h128_gqa16_i8kv" : "attn_window_h128_gqa16_bf16kv";
+    if (!sel(nw)) return;
+    FIND_ROW_OR_RETURN(rw, pl, nw);
+    FIND_ROW_OR_RETURN(rs, pl, ns);
+    const int64_t head_dim = 128, gqa = 16, kv_heads = 2, q_heads = 32, bs = 16, window = 2048;
+    const int64_t max_blocks = (ctx + bs - 1) / bs;
+    const int kvq = kvq_of(kv_dtype);
+    const uint32_t kvdt = i8 ? RAD_I8 : RAD_BF16;
+    const int ew = i8 ? 1 : 2;
+    const int64_t rowe = kvq_row_bytes(head_dim, kvq);
+    std::vector<uint16_t> qh((size_t)(q_len * q_heads * head_dim));
+    for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16((uint32_t)(i * 3 + 1));
+    const int64_t nelem = max_blocks * kv_heads * bs * rowe;
+    std::vector<uint8_t> kv((size_t)(nelem * ew));
+    for (int64_t e = 0; e < nelem; ++e) {
+        const size_t bo = (size_t)e * ew;
+        if (i8) kv[bo] = st_rand_e4m3((uint32_t)e);
+        else { const uint16_t h = st_rand_bf16((uint32_t)e); kv[bo] = (uint8_t)h; kv[bo + 1] = (uint8_t)(h >> 8); }
+    }
+    if (kvq) kvq_fill_rows(kv, nelem, rowe, head_dim, kvq);
+    void* d_q = dput(qh), *d_kv = dput(kv);
+    const size_t on = qh.size();
+    auto run = [&](const RadKernelInfo* r, int64_t splits, std::vector<uint16_t>& out) -> bool {
+        void* d_out = dalloc(on * 2);
+        std::vector<RadTensor> ts = { T(d_q, RAD_BF16, { q_len, q_heads, head_dim }),
+            T(d_kv, kvdt, { max_blocks, kv_heads, bs, rowe }),
+            TI32({ 1, max_blocks }, iota_i32(max_blocks)), TI32({ 1 }, rep_i32(1, (int32_t)ctx)),
+            TF32({ 1, kv_heads }, 1.0f), TF32({ 1, kv_heads }, 1.0f), T(nullptr, RAD_I32, { 2 }),
+            T(d_out, RAD_BF16, { q_len, q_heads, head_dim }) };
+        if (!i8) { absent(ts[4]); absent(ts[5]); }
+        absent(ts[6]);
+        std::vector<RadParam> ps = { PI("q_len", q_len), PI("head_dim", head_dim), PI("gqa", gqa),
+            PI("block_size", bs), PI("causal", causal), PI("window", window),
+            PS("q_dtype", "bf16"), PS("kv_dtype", kv_dtype), PI("max_ctx", 262144) };
+        if (splits > 0) ps.push_back(PI("splits", splits));
+        RadArgs a = make_args(ts, ps, r);
+        const int rc = r->launch(&a, nullptr);
+        if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) return false;
+        out = dget<uint16_t>(d_out, on);
+        return true;
+    };
+    char nm[200];
+    std::vector<uint16_t> ref;
+    std::snprintf(nm, sizeof nm, "%s vs %s q_len %lld ctx %lld%s", nw, ns, (long long)q_len,
+                  (long long)ctx, causal ? "" : " non-causal");
+    if (!run(rs, 0, ref)) { ok(nm, false, "the scalar row failed to launch"); return; }
+    const float abs_tol = 1e-3f, rel_tol = 2e-2f;
+    for (const int64_t sp : { (int64_t)0, (int64_t)1, (int64_t)7, (int64_t)32, (int64_t)64 }) {
+        std::vector<uint16_t> got;
+        const std::string what = std::string(nm) + (sp ? fmt(" splits %lld", (long long)sp) : " (law)");
+        if (!run(rw, sp, got)) { ok(what.c_str(), false, "the windowed decode row failed to launch"); continue; }
+        float max_err = 0.0f; int nbad = 0;
+        for (size_t i = 0; i < on; ++i) {
+            const float g = h_bf16(got[i]), w = h_bf16(ref[i]);
+            const float d = std::fabs(g - w);
+            if (!(d <= abs_tol + rel_tol * std::fabs(w))) ++nbad;
+            if (d > max_err) max_err = d;
+        }
+        ok(what.c_str(), nbad == 0, fmt("max_diff=%.5g bad=%d/%d", max_err, nbad, (int)on));
+    }
+}
+
 /* The tree verify's parents the cases below share: a main path of eight rows and four branches off
  * it, one of them off another branch; 16 rows, five leaves, every root path eight rows or fewer. */
 static const int32_t kTreeParents16[16] = { -1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 1, 2, 11, 12, 3, 9 };
@@ -27477,6 +27550,89 @@ static void paged_perf(const Plugin& pl, int64_t Q, int64_t CTX, int iters) {
     dfree_all();
 }
 
+/* --perfwin Q CTX [iters]: Muse Glimmer's sliding-window layer (head_dim 128, 32 query heads over 2,
+ * window 2048) at a Q-row step whose context ends at CTX: the scalar windowed kernel
+ * (attn_window_h128_gqa16_*), the windowed decode that replaces it up to 16 rows
+ * (attn_decode_h128_gqa16w_*) at its law's segment count and at pinned counts, and the full layers'
+ * decode (attn_decode_h128_gqa16_*, no window) over the whole CTX for scale; both caches. One line a
+ * launch form, "perfwin ROW kv=KV q=Q ctx=CTX splits=N|law US us", then the windowed decode's
+ * largest difference from the scalar kernel's output. Warm unless --cold is given: the window's
+ * keys (1 MiB a KV head at i8) stay in the caches between launches. */
+static void win_perf(const Plugin& pl, int64_t Q, int64_t CTX, int iters) {
+    if (iters <= 0) iters = 50;
+    if (Q < 1 || Q > 16 || CTX < Q) { std::printf("--perfwin: need 1 <= Q <= 16 and Q <= CTX\n"); return; }
+    const int64_t head_dim = 128, gqa = 16, kv_heads = 2, q_heads = 32, bs = 16, window = 2048;
+    const int64_t max_blocks = (CTX + bs - 1) / bs;
+    std::printf("sliding-window attention (Muse Glimmer), %lld query rows ending a %lld-token context, "
+                "%lld q heads / %lld kv heads x %lld, window %lld, %d launches each%s\n", (long long)Q,
+                (long long)CTX, (long long)q_heads, (long long)kv_heads, (long long)head_dim,
+                (long long)window, iters, g_cold > 0 ? ", cold" : ", warm");
+    for (const char* kvd : { "i8", "bf16" }) {
+        dfree_all();
+        const bool i8 = !std::strcmp(kvd, "i8");
+        const int kvq = kvq_of(kvd);
+        const uint32_t kvdt = i8 ? RAD_I8 : RAD_BF16;
+        const int ew = i8 ? 1 : 2;
+        const int64_t rowe = kvq_row_bytes(head_dim, kvq);
+        std::vector<uint16_t> qh((size_t)(Q * q_heads * head_dim));
+        for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16((uint32_t)i);
+        const int64_t nelem = max_blocks * kv_heads * bs * rowe;
+        std::vector<uint8_t> kv((size_t)(nelem * ew));
+        for (int64_t e = 0; e < nelem; ++e) {
+            const size_t bo = (size_t)e * ew;
+            if (i8) kv[bo] = st_rand_e4m3((uint32_t)e);
+            else { const uint16_t h = st_rand_bf16((uint32_t)e); kv[bo] = (uint8_t)h; kv[bo + 1] = (uint8_t)(h >> 8); }
+        }
+        if (kvq) kvq_fill_rows(kv, nelem, rowe, head_dim, kvq);
+        void* d_q = dput(qh), *d_kv = dput(kv);
+        void* d_ref = dalloc(qh.size() * 2), *d_out = dalloc(qh.size() * 2);
+        if (!d_q || !d_kv || !d_ref || !d_out) { std::printf("--perfwin: hipMalloc failed\n"); dfree_all(); return; }
+        auto time_one = [&](const char* row, int64_t win, int64_t splits, void* dst) -> double {
+            const RadKernelInfo* r = find(pl, row);
+            if (!r) { std::printf("perfwin %s absent\n", row); return -1.0; }
+            std::vector<RadTensor> ts = { T(d_q, RAD_BF16, { Q, q_heads, head_dim }),
+                T(d_kv, kvdt, { max_blocks, kv_heads, bs, rowe }),
+                TI32({ 1, max_blocks }, iota_i32(max_blocks)), TI32({ 1 }, rep_i32(1, (int32_t)CTX)),
+                TF32({ 1, kv_heads }, 1.0f), TF32({ 1, kv_heads }, 1.0f), T(nullptr, RAD_I32, { 2 }),
+                T(dst, RAD_BF16, { Q, q_heads, head_dim }) };
+            if (!i8) { absent(ts[4]); absent(ts[5]); }
+            absent(ts[6]);
+            std::vector<RadParam> ps = { PI("q_len", Q), PI("head_dim", head_dim), PI("gqa", gqa),
+                PI("block_size", bs), PI("causal", 1), PI("window", win), PS("q_dtype", "bf16"),
+                PS("kv_dtype", kvd), PI("max_ctx", 262144) };
+            if (splits > 0) ps.push_back(PI("splits", splits));
+            RadArgs a = make_args(ts, ps, r);
+            const int rc = r->launch(&a, nullptr);
+            if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) {
+                std::printf("perfwin %s kv=%s q=%lld ctx=%lld rc %d\n", row, kvd, (long long)Q, (long long)CTX, rc);
+                return -1.0;
+            }
+            const double us = st_time_us([&](int) { r->launch(&a, nullptr); }, iters, nullptr);
+            std::printf("perfwin %-32s kv=%-4s q=%lld ctx=%lld splits=%s %9.2f us\n", row, kvd, (long long)Q,
+                        (long long)CTX, splits > 0 ? fmt("%lld", (long long)splits).c_str() : "law", us);
+            return us;
+        };
+        const char* rs = i8 ? "attn_window_h128_gqa16_i8kv" : "attn_window_h128_gqa16_bf16kv";
+        const char* rw = i8 ? "attn_decode_h128_gqa16w_i8" : "attn_decode_h128_gqa16w_bf16kv";
+        const char* rg = i8 ? "attn_decode_h128_gqa16_i8" : "attn_decode_h128_gqa16_bf16kv";
+        time_one(rs, window, 0, d_ref);
+        time_one(rw, window, 0, d_out);
+        {
+            const auto a = dget<uint16_t>(d_ref, qh.size()), b = dget<uint16_t>(d_out, qh.size());
+            float mx = 0.0f; double sum = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) {
+                const float d = std::fabs(h_bf16(a[i]) - h_bf16(b[i]));
+                mx = std::max(mx, d); sum += d;
+            }
+            std::printf("perfwin diff %s vs %s kv=%s q=%lld ctx=%lld max_abs %.6g mean_abs %.3g\n", rw, rs, kvd,
+                        (long long)Q, (long long)CTX, mx, sum / (double)a.size());
+        }
+        for (const int64_t sp : { 8, 16, 24, 32, 48, 64 }) time_one(rw, window, sp, d_out);
+        time_one(rg, 0, 0, d_out);
+    }
+    dfree_all();
+}
+
 /* --perfattn M HEADS [iters]: one long non-causal sequence of M rows through the head-128 dense
  * attention at HEADS heads -- attn_dense, and attn_prefix_self without a prefix at bf16 and int8
  * scores -- with q, k and v as columns of one fused projection, as a DiT step issues them. */
@@ -40341,8 +40497,38 @@ static void device_phase(const Plugin& pl) {
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 8, "bf16", 0, 256 },
             { "attn_decode_h128_gqa16_i8", 128, 16, 16, "i8", 0, 256 },
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 16, "bf16", 0, 256 },
+            /* Muse Glimmer's sliding layers (32 query heads over 2, window 2048): the scalar
+             * windowed kernel and the windowed decode that replaces it at decode and verify
+             * heights, at a 16-row verify inside the first window, straddling its edge (row 0
+             * sees from key 0, row 15 from key 12) and deep past it, a plain decode, the
+             * eight- and sixteen-wave forms with idle rows (5 and 9 rows), and a non-causal
+             * window. */
+            { "attn_window_h128_gqa16_i8kv", 128, 16, 16, "i8", 2048, 2060 },
+            { "attn_window_h128_gqa16_i8kv", 128, 16, 16, "i8", 2048, 16384 },
+            { "attn_window_h128_gqa16_bf16kv", 128, 16, 16, "bf16", 2048, 4100 },
+            { "attn_decode_h128_gqa16w_i8", 128, 16, 16, "i8", 2048, 700 },
+            { "attn_decode_h128_gqa16w_i8", 128, 16, 16, "i8", 2048, 2060 },
+            { "attn_decode_h128_gqa16w_i8", 128, 16, 16, "i8", 2048, 16384 },
+            { "attn_decode_h128_gqa16w_i8", 128, 16, 1, "i8", 2048, 4100 },
+            { "attn_decode_h128_gqa16w_i8", 128, 16, 1, "i8", 2048, 40 },
+            { "attn_decode_h128_gqa16w_i8", 128, 16, 5, "i8", 2048, 2050 },
+            { "attn_decode_h128_gqa16w_i8", 128, 16, 9, "i8", 2048, 3001 },
+            { "attn_decode_h128_gqa16w_i8", 128, 16, 16, "i8", 2048, 4096, 16, 0, 0 },
+            { "attn_decode_h128_gqa16w_bf16kv", 128, 16, 16, "bf16", 2048, 4100 },
+            { "attn_decode_h128_gqa16w_bf16kv", 128, 16, 1, "bf16", 2048, 700 },
+            { "attn_decode_h128_gqa16w_bf16kv", 128, 16, 16, "bf16", 2048, 2060 },
         };
         for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex, c.causal);
+        /* ...and the windowed decode against the scalar kernel on the same operands, at every
+         * segment count it may take. */
+        for (const char* kvd : { "i8", "bf16" }) {
+            attn_g16w_vs_scalar_case(pl, kvd, 16, 700);
+            attn_g16w_vs_scalar_case(pl, kvd, 16, 2060);
+            attn_g16w_vs_scalar_case(pl, kvd, 16, 16384);
+            attn_g16w_vs_scalar_case(pl, kvd, 1, 16384);
+        }
+        attn_g16w_vs_scalar_case(pl, "i8", 16, 65536);
+        attn_g16w_vs_scalar_case(pl, "i8", 16, 4096, 0);
         /* Rotated int4 and int6 caches at gqa 12 and gqa 6 (4-token pages). */
         for (const char* dt : { "i4r", "i6r" }) {
             const std::string p12 = fmt("attn_prefill_h256_gqa12_%s", dt);
@@ -43763,6 +43949,11 @@ static void usage(void) {
                 "                       R4D_USEL_SEQU name dumps of a real chunk's qsa_sel / qsa_sequ.\n"
                 "  --perfernie T CTX [iters]:  ERNIE-5.5's prefill attention ops (mla_attn_sparse,\n"
                 "                       hca_attn, vha_postmix) at a T-row chunk ending a CTX context.\n"
+                "  --perfwin Q CTX [iters]:  Muse Glimmer's sliding-window layer (head 128, gqa 16,\n"
+                "                       window 2048) at a Q-row step (Q <= 16) ending a CTX-token\n"
+                "                       context: the scalar windowed kernel, the windowed decode at\n"
+                "                       its law and pinned segment counts, and the full layers'\n"
+                "                       decode over CTX; both caches.\n"
                 "  --perfattn M HEADS [iters]:  the head-128 dense attention over one M-row\n"
                 "                       sequence: attn_dense and attn_prefix_self without a prefix at\n"
                 "                       bf16 and int8 scores, bf16 and fp8 P.V, and quant_cols_fp8\n"
@@ -43880,6 +44071,8 @@ int main(int argc, char** argv) {
     int video_it = 0;
     int conv_it = 0;
     long long attn_m = 0, attn_h = 0;
+    long long win_q = 0, win_ctx = 0;
+    int win_it = 0;
     int attn_it = 5;
     long long pg_q = 0, pg_ctx = 0;
     long long us_t = 0, us_ctx = 0;
@@ -44141,6 +44334,11 @@ int main(int argc, char** argv) {
             us_t = std::strtoll(argv[++i], nullptr, 0);
             us_ctx = std::strtoll(argv[++i], nullptr, 0);
             opt_int(i, us_it);
+        } else if (!std::strcmp(argv[i], "--perfwin")) {
+            if (i + 2 >= argc) { usage(); return 2; }
+            win_q = std::strtoll(argv[++i], nullptr, 0);
+            win_ctx = std::strtoll(argv[++i], nullptr, 0);
+            opt_int(i, win_it);
         } else if (!std::strcmp(argv[i], "--perfattn")) {
             if (i + 2 >= argc) { usage(); return 2; }
             attn_m = std::strtoll(argv[++i], nullptr, 0);
@@ -44247,6 +44445,8 @@ int main(int argc, char** argv) {
         return g_fail;
     }
     RUN_PERF_MODE(attn_m > 0 && attn_h > 0, "attention timing", attn_perf(pl, attn_m, attn_h, attn_it), 0);
+    RUN_PERF_MODE(win_q > 0 && win_ctx > 0, "sliding-window attention timing",
+                  win_perf(pl, win_q, win_ctx, win_it), 0);
     RUN_PERF_MODE(conv_it, "convolution timing", { conv_perf(pl, conv_it); dfree_all(); }, 0);
     RUN_PERF_MODE(video_it, "video generator timing", { video_perf(pl, video_it, video_sec); dfree_all(); }, 0);
     RUN_PERF_MODE(vsa_it, "video sparse attention timing", { vsa_perf(pl, vsa_it, vsa_local); dfree_all(); }, 0);

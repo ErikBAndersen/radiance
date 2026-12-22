@@ -169,6 +169,12 @@ int     r4d_rad_attn_decode_h128_gqa8w_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8w_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_scratch(const RadArgs*);
+/* Muse Glimmer's sliding-window layers at decode and verify heights (r4d_attn_paged_h128_gqa16w.hip):
+ * head_dim 128, 16 queries per KV head, window >= 1, q_len <= 16. */
+int     r4d_rad_attn_decode_h128_gqa16w_i8   (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16w_bf16  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_scratch(const RadArgs*);
 /* A DFlash2 drafter's sliding window (r4d_attn_paged_h128_gqa4w.hip): head_dim 128, 4 queries per
  * KV head, window >= 1. */
 int     r4d_rad_attn_prefill_h128_gqa4w_i8  (const RadArgs*, RadStream);

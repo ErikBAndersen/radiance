@@ -138,6 +138,11 @@ int  r4d_attn_prefill_h128_gqa8w_bf16kv(const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h128_gqa8w_i8kv   (const R4DArgs* a, hipStream_t stream);
 int  r4d_attn_decode_h128_gqa8w_bf16kv (const R4DArgs* a, hipStream_t stream);
 long r4d_attn_decode_h128_gqa8w_scratch_bytes(const R4DArgs* a);
+/* Muse Glimmer's sliding-window layers at decode and verify heights
+ * (r4d_attn_paged_h128_gqa16w.hip): head_dim 128, gqa 16, window >= 1, q_len <= 16. */
+int  r4d_attn_decode_h128_gqa16w_i8kv  (const R4DArgs* a, hipStream_t stream);
+int  r4d_attn_decode_h128_gqa16w_bf16kv(const R4DArgs* a, hipStream_t stream);
+long r4d_attn_decode_h128_gqa16w_scratch_bytes(const R4DArgs* a);
 /* A DFlash2 drafter's sliding window (r4d_attn_paged_h128_gqa4w.hip): head_dim 128, gqa 4,
  * window >= 1. */
 int  r4d_attn_prefill_h128_gqa4w_i8kv  (const R4DArgs* a, hipStream_t stream);

@@ -20,6 +20,9 @@
 #include "r4d_attn_args.h"
 #include "r4d_common.h"
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <algorithm>
 using std::max;
 #include "r4d_attn_prefill_h256_gqa6.hip"
@@ -283,7 +286,8 @@ extern "C" int r4d_rad_attn_prefill_h256_bf16(const RadArgs* a, RadStream s) {
  * rows a sequence need 1.67x the band bound 6's). The laws are closed forms, so the sweep is cheap. */
 // Per-geometry byte counts over the shared partial layout, so one sweep serves all.
 // which: 0 = h256/gqa6, 1 = h128/gqa4, 2 = h256/gqa2 (Gemma 4 windowed), 3 = h128/gqa2
-// windowed (Gemma 3), 4 = h128/gqa8 windowed (a DFlash2 drafter).
+// windowed (Gemma 3), 4 = h128/gqa8 windowed (a DFlash2 drafter), 7 = h128/gqa16 windowed (Muse
+// Glimmer's sliding layers).
 static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
     if (which == 1) return (int64_t)r4d_attn_decode_h128_gqa4_scratch_bytes(r);
     if (which == 2) return (int64_t)r4d_attn_decode_h256_gqa2_scratch_bytes(r);
@@ -291,6 +295,7 @@ static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
     if (which == 4) return (int64_t)r4d_attn_decode_h128_gqa8w_scratch_bytes(r);
     if (which == 5) return (int64_t)r4d_attn_decode_h128_gqa4w_scratch_bytes(r);
     if (which == 6) return (int64_t)r4d_attn_decode_h128_gqa3_scratch_bytes(r);
+    if (which == 7) return (int64_t)r4d_attn_decode_h128_gqa16w_scratch_bytes(r);
     return (int64_t)r4d_attn_decode_h256_gqa6_scratch_bytes(r);
 }
 
@@ -420,6 +425,54 @@ DEF_SCR(r4d_rad_attn_decode_h128_gqa9w_scratch, 128, 4)
 DEF_SCR(r4d_rad_attn_decode_h128_gqa9w_i8_scratch, 128, 4, 260)
 DEF_DEC(r4d_rad_attn_decode_h128_gqa9w_i8, r4d_attn_decode_h128_gqa9w_i8kv, false, 128, 4, 260)
 DEF_DEC(r4d_rad_attn_decode_h128_gqa9w_bf16, r4d_attn_decode_h128_gqa9w_bf16kv, false, 128, 4)
+
+/* Muse Glimmer's sliding-window layers (head_dim 128, gqa 16, window 2048) at decode and verify
+ * heights; the kernels are in r4d_attn_paged_h128_gqa16w.hip. Before these rows every launch of
+ * those layers ran the scalar windowed kernel (r4d_attn_paged_window.hip), and
+ * RADIANCE_R4D_WIN_DECODE=0 (read once a process) hands each launch back to it, for A/B runs: the
+ * same row, operands and arena, so only the kernel differs. The scratch is the larger of the
+ * two kernels' needs. */
+extern "C" int     r4d_rad_attn_window_h128_gqa16_i8(const RadArgs*, RadStream);
+extern "C" int     r4d_rad_attn_window_h128_gqa16_bf16(const RadArgs*, RadStream);
+extern "C" int64_t r4d_rad_attn_window_h128_scratch(const RadArgs*);
+static bool g16w_scalar(void) {
+    static const bool v = [] {
+        const char* e = std::getenv("RADIANCE_R4D_WIN_DECODE");
+        if (!e || !e[0] || !std::strcmp(e, "1")) return false;
+        if (!std::strcmp(e, "0")) {
+            std::fprintf(stderr, "[r4d] RADIANCE_R4D_WIN_DECODE=0: the gqa-16 windowed decode rows "
+                                 "run the scalar windowed kernel (attn_window_h128_gqa16)\n");
+            return true;
+        }
+        std::fprintf(stderr, "[r4d] RADIANCE_R4D_WIN_DECODE='%s' ignored: want 0 or 1\n", e);
+        return false;
+    }();
+    return v;
+}
+static int64_t g16w_scratch(const RadArgs* a, long long row) {
+    const int64_t d = decode_scratch(a, 128, 7, row);
+    if (d < 0) return d;
+    const int64_t w = r4d_rad_attn_window_h128_scratch(a);
+    return w > d ? w : d;
+}
+extern "C" int64_t r4d_rad_attn_decode_h128_gqa16w_scratch(const RadArgs* a) {
+    return g16w_scratch(a, 0);
+}
+extern "C" int64_t r4d_rad_attn_decode_h128_gqa16w_i8_scratch(const RadArgs* a) {
+    return g16w_scratch(a, 260);
+}
+extern "C" int r4d_rad_attn_decode_h128_gqa16w_i8(const RadArgs* a, RadStream s) {
+    if (g16w_scalar()) return r4d_rad_attn_window_h128_gqa16_i8(a, s);
+    R4DArgs r;
+    const int rc = decode_common(a, &r, 128, 7, 260);
+    return rc != RAD_OK ? rc : r4d_attn_decode_h128_gqa16w_i8kv(&r, (hipStream_t)s);
+}
+extern "C" int r4d_rad_attn_decode_h128_gqa16w_bf16(const RadArgs* a, RadStream s) {
+    if (g16w_scalar()) return r4d_rad_attn_window_h128_gqa16_bf16(a, s);
+    R4DArgs r;
+    const int rc = decode_common(a, &r, 128, 7);
+    return rc != RAD_OK ? rc : r4d_attn_decode_h128_gqa16w_bf16kv(&r, (hipStream_t)s);
+}
 
 /* attn_paged_qrow: q read at its own row pitch (R4DArgs::q_ld). */
 DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_scratch, 256, 2, 0, 1, true)
