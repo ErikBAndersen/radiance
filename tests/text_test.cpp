@@ -2296,6 +2296,23 @@ TEST(gguf_vocabularies_are_rebuilt_from_the_pre_name) {
         CHECK(!v35.ignore_merges);
     }
     {
+        /* Muse Glimmer's inkling2 splits as gpt-4o (llama.cpp's LLAMA_VOCAB_PRE_TYPE_GPT4O) and
+         * takes whole pre-tokens from the vocab unmerged, as its tokenizer.json's ignore_merges. */
+        TokGguf ti = tok_gguf("gpt2", "inkling2"), to = tok_gguf("gpt2", "gpt-4o");
+        VocabBuild vi, vo;
+        CHECK_OK(ti.build(&vi));
+        CHECK_OK(to.build(&vo));
+        REQUIRE_EQ(vi.steps.size(), (size_t)3);
+        REQUIRE_EQ(vo.steps.size(), (size_t)3);
+        CHECK_EQ(vi.steps[0].kind, (uint32_t)RAD_PRE_SPLIT);
+        CHECK(vi.steps[0].arg0 == vo.steps[0].arg0);
+        CHECK_EQ(vi.steps[1].kind, (uint32_t)RAD_PRE_BYTELEVEL);
+        CHECK_EQ(vi.steps[2].kind, (uint32_t)RAD_DEC_BYTELEVEL);
+        CHECK(vi.ignore_merges);
+        CHECK(!vo.ignore_merges);
+        CHECK_EQ(vi.bos, 3);
+    }
+    {
         TokGguf t = tok_gguf("gpt2", "no-such-pre");
         VocabBuild vb;
         const std::string err = stderr_of([&] { CHECK_EQ(t.build(&vb), RAD_E_UNSUPPORTED); });
