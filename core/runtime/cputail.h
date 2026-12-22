@@ -1,22 +1,24 @@
 /* cputail.h -- the CPU tail: routed experts that sit in the pinned host pool computed on the CPU at
  * decode, beside the card computing the VRAM-resident ones. Off unless RADIANCE_CPU_TAIL=1. It
  * serves MoeQ's int8 rotated experts (i8a8h for both projections, two parity classes), e.g. an
- * all-int8 Qwen3.8-Flash-Next or Qwen3.6-35B-A3B under expert_tiered; every other layer form stays on
- * the card. The workers start when the first layer of that form binds, so a process serving another
- * form never runs them. docs/CPU-TAIL.md has the measurements.
+ * all-int8 Qwen3.8-Flash-Next or Qwen3.6-35B-A3B under expert_tiered, and with
+ * RADIANCE_CPU_TAIL_RESCUE=1 its IQR-V4 trellis and MXFP4 experts (CtFormat, cputail_state.h); every
+ * other layer form stays on the card. The workers start when the first layer of a served form binds,
+ * so a process serving another form never runs them. docs/CPU-TAIL.md has the measurements.
  *
- * Per routed layer and rank, for a pass of at most kCtMaxRows tokens (int8 rotated experts, i8a8h,
- * two parity classes, no protected experts):
+ * Per routed layer and rank, for a pass of at most kCtMaxRows tokens (a served form, two parity
+ * classes, no protected experts):
  *
  *   Ctx::ct_post first brings the layer's weight tables up to the mover's residency (a host step
  *     of a recorded pass, kTapeCtTable), since a table is otherwise refreshed only at its GEMM's
  *     issue, after the post;
  *   ct_post (one block, after the scatter): finds every routed expert whose four table entries all
- *     point into the host pool, rewrites `sorted` (and the inverse `inv`, when the gather reads it) and `eoff` in place so those experts' runs are
- *     empty and their rows sit past the live count (eoff[n]), and writes a mailbox in pinned host
- *     memory: the experts' weight pointers, their rows' slots, and the pass's activation rows. The
- *     mailbox number comes from a device counter, so the dispatch's arguments are the same at every
- *     play and the kernel is recorded into the pass's tape like any other.
+ *     point into the host pool, rewrites `sorted` (and the inverse `inv`, when the gather reads it)
+ *     and `eoff` in place so those experts' runs are empty and their rows sit past the live count
+ *     (eoff[n]), and writes a mailbox in pinned host memory: the experts' weight pointers, their
+ *     rows' slots, and the pass's activation rows. The mailbox number comes from a device counter,
+ *     so the dispatch's arguments are the same at every play and the kernel is recorded into the
+ *     pass's tape like any other.
  *   the card runs the grouped GEMMs over the VRAM experts only (their runs are what is left);
  *   a worker pool per rank (cputail.cpp) sees the number, computes gate_up -> silu*up -> FWHT128 ->
  *     int8 -> down for the tail rows (AVX-512 VNNI, AVX-VNNI or AVX2), writes bf16 rows to a pinned plane and the

@@ -11,11 +11,12 @@ The CPU tail moves that work to the CPU for small passes (16 tokens or fewer, wh
 verify and draft passes). The CPU reads the same bytes from its own DRAM while the card computes
 the experts that live in VRAM.
 
-It serves one layer form: MoeQ (`arch/common/rad_block_moe_q.h`) with int8 rotated experts read at
-`i8a8h` for both projections, two parity classes, no protected experts, no trellis gate_up and a
-gather that does not read the scatter's inverse. Every other layer and model is untouched. Recipes
-that produce the form use `rtn codes=i8 group=128 scale=bf16 transform=fwht128` for the routed
-experts, as `data/recipes/q36-35b-a3b-iq8r.recipe` does.
+It serves MoeQ (`arch/common/rad_block_moe_q.h`) layers with two parity classes and no protected
+experts, in the forms listed under "Layer forms" below: int8 rotated experts read at `i8a8h` for
+both projections, and, with `RADIANCE_CPU_TAIL_RESCUE=1`, IQR-V4 trellis and MXFP4 experts. Every
+other layer and model is untouched. Recipes that produce the int8 form use
+`rtn codes=i8 group=128 scale=bf16 transform=fwht128` for the routed experts, as
+`data/recipes/q36-35b-a3b-iq8r.recipe` does.
 
 Per routed layer and rank (`core/runtime/cputail.h`):
 
