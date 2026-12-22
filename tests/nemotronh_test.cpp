@@ -1061,4 +1061,54 @@ TEST(only_a_gguf_probes_split_attention_and_a_block_table_refuses_the_drafter) {
     }
 }
 
+/* data/recipes/cascade3-30b-a3b-w4nl64-rtn-i8head.recipe: the w4nl64-rtn forms with the head as
+ * int8 codes under a bf16 scale a (row, 128 of K), unrotated. The head is declared at its codes'
+ * dtype and stays one logits_gemm over output.weight, which the planner serves from the head's
+ * encoding (libr4d's logits_gemm_i8, the host's joined head); with that one dtype put back, the
+ * graph is the bf16 head's. Lint-clean at decode, prefill and verify. */
+TEST(cascade_with_an_int8_head_declares_the_same_graph_around_it) {
+    Cascade f;
+    RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_spec = 3;
+    uint64_t bf16_head = 0;
+    {
+        RadBuilder base;
+        cascade_w4_encs(base);
+        REQUIRE_EQ(nemotronh::declare(&base, f.meta(), &ctx), RAD_OK);
+        bf16_head = graph_hash(base);
+    }
+    RadBuilder b;
+    cascade_w4_encs(b);
+    /* Last, so "blk.*.attn_output.weight" keeps the trunk's form (the fake takes the first key a
+     * name contains). */
+    b.encs.push_back({ "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) });
+    REQUIRE_EQ(nemotronh::declare(&b, f.meta(), &ctx), RAD_OK);
+    int head_decls = 0;
+    for (RecWeight& w : b.weights)
+        if (w.name == "output.weight") {
+            ++head_decls;
+            CHECK_EQ((int)w.d.dtype, (int)RAD_I8);
+        }
+    CHECK_EQ(head_decls, 1);
+    {
+        RadBuilder same = b;
+        for (RecWeight& w : same.weights)
+            if (w.name == "output.weight") w.d.dtype = RAD_BF16;
+        CHECK_EQ(graph_hash(same), bf16_head);
+    }
+    int heads = 0;
+    for (const RecOp& o : b.ops)
+        if (o.op == "logits_gemm") {
+            REQUIRE(!o.w.empty());
+            heads += b.weights[(size_t)o.w[0] - 1].name == "output.weight";
+        }
+    CHECK_EQ(heads, 1);
+    CHECK_EQ(count_ops(b, "logits_gemm_ggml"), 0);
+    auto dec = kit(b, { 1, 1 }, {});
+    auto pre = kit(b, {}, { 8 });
+    auto ver = kit(b, { 4, 4 }, {});
+    auto vv = run_passes(b, nemotronh::step, { dec.get(), pre.get(), ver.get() }, 0, 1);
+    CHECK_PASSES(b, vv);
+}
+
 RAD_TEST_MAIN()

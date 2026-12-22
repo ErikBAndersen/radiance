@@ -1146,13 +1146,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.token = decl_w(b, nm.f("token_embd.weight"),
                      m.token_type ? ggml_codes_dtype(te) : (uint32_t)RAD_BF16,
                      { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
-    /* The head as the release holds it: when its planes are a llama.cpp block type (rad_ggml.h) it
-     * is declared at the codes' dtype and served by logits_gemm_ggml; m.head_type names the type
-     * for the op, and stays null for a plain weight. */
+    /* The head as the container holds it: when its planes are a llama.cpp block type (rad_ggml.h)
+     * it is declared at the codes' dtype and served by logits_gemm_ggml, and m.head_type names the
+     * type for the op. Otherwise it is declared at its codes' dtype (bf16 as the release holds it,
+     * or a recipe's int8 or E4M3 codes under a scale plane, which logits_gemm serves from the
+     * weight: libr4d's logits_gemm_i8, the host's joined head) and m.head_type stays null. */
     RadEncoding he{};
     m.head_type = weight_enc(b, nm.f("output.weight"), &he) ? ggml_type_of(he) : nullptr;
     m.head = decl_w(b, nm.f("output.weight"),
-                    m.head_type ? ggml_codes_dtype(he) : (uint32_t)RAD_BF16,
+                    m.head_type ? ggml_codes_dtype(he)
+                                : weight_codes_dtype(b, nm.f("output.weight"), RAD_BF16),
                     { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { g.n_embd },
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
