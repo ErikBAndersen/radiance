@@ -5063,8 +5063,9 @@ TEST(raon_mhc_fuses_the_release_selectors_into_the_plugin_triple) {
  * planes and packed again, come back unchanged (every bit pattern is a valid block of these
  * types: codes, scales and signs are copied, never interpreted). */
 TEST(ggml_pack_inverts_unpack_for_every_block) {
-    const uint32_t types[] = { 7 /* q5_1 */, 8 /* q8_0 */, 13 /* q5_K */, 14 /* q6_K */,
-                               20 /* iq4_nl */, 16 /* iq2_xxs */, 19 /* iq1_s */, 18 /* iq3_xxs */ };
+    const uint32_t types[] = { 7 /* q5_1 */, 8 /* q8_0 */, 12 /* q4_K */, 13 /* q5_K */,
+                               14 /* q6_K */, 20 /* iq4_nl */, 16 /* iq2_xxs */, 19 /* iq1_s */,
+                               18 /* iq3_xxs */ };
     uint64_t seed = 0x9E3779B97F4A7C15ull;
     for (uint32_t ty : types) {
         const lq::ggml::PlaneKind* k = lq::ggml::plane_kind(ty);

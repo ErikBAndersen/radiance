@@ -1141,6 +1141,7 @@ TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
     const Ty types[] = {
         { "q5_1",    7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
         { "q8_0",    8,  { offsetof(lq::ggml::block_q8_0, d) } },
+        { "q4_K",    12, { offsetof(lq::ggml::block_q4_K, d), offsetof(lq::ggml::block_q4_K, dmin) } },
         { "q5_K",    13, { offsetof(lq::ggml::block_q5_K, d), offsetof(lq::ggml::block_q5_K, dmin) } },
         { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
         { "iq4_nl",  20, { offsetof(lq::ggml::block_iq4_nl, d) } },
@@ -1202,6 +1203,7 @@ TEST(moe_gemm_ggml_routes_rows_to_native_block_experts) {
     const Ty types[] = {
         { "q5_1",    7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
         { "q8_0",    8,  { offsetof(lq::ggml::block_q8_0, d) } },
+        { "q4_K",    12, { offsetof(lq::ggml::block_q4_K, d), offsetof(lq::ggml::block_q4_K, dmin) } },
         { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
         { "iq2_xxs", 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
         { "iq1_s",   19, { offsetof(lq::ggml::block_iq1_s, d) } },
