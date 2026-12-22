@@ -436,6 +436,9 @@ struct Model {
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     Mamba::Wire mw{};
     AttnQ::Wire aw{};
+    /* The same wire with q, k and v projected apart, for a GGUF layer whose three are stored as
+     * different llama.cpp block types (attention_split); declared at the first such layer. */
+    AttnQ::Wire aw_split{};
     MoeFfn::Wire ew{};
     /* The routed arm's planes by full workspace shape + quant format: matching layers share them. */
     using MoeClassKey = std::tuple<int64_t, int64_t, int64_t, int64_t, int64_t, bool>;
@@ -445,8 +448,10 @@ struct Model {
     }
     std::map<MoeClassKey, MoeQ::Wire> classes;
     rad_weight token = 0, head = 0, final_gain = 0;
-    /* The llama.cpp block type the head is stored as (rad_ggml.h); null for a plain weight. */
+    /* The llama.cpp block type the head and the token table are stored as (rad_ggml.h); null
+     * for a plain weight. */
     const char* head_type = nullptr;
+    const char* token_type = nullptr;
     rad_op embed = 0, embed_ar = 0, norm = 0, gather = 0, head_op = 0;
     /* The vision encoder (C-RADIO and its projector) and the scatter of its rows over the token
      * embeddings they replace. */
@@ -601,6 +606,28 @@ static void slice_of(int64_t blocks, int world, int rank, int first, int64_t* lo
 }
 
 /* ------------------------------------------------------------------ declare */
+/* A GGUF stores each projection at the block type llama.cpp chose for it, and a width a K-quant
+ * cannot cover falls back per tensor (Cascade-3's Q5_K_M: q and k Q5_1, v Q8_0 in two layers),
+ * so q, k and v are not always one type, and one fused projection cannot join them. Such a layer
+ * projects them apart. Only a GGUF's layers are probed (meta quant gguf_ftype_*): a release's
+ * graph is unchanged. At serve the container decides: a fused layer stores no attn_q. */
+static int attention_split(RadBuilder* b, const RadModelMeta* meta, Model& m, AttnQ& at, int l,
+                           const AttnQ::Src& as, bool* split) {
+    *split = false;
+    if (!meta->quant || std::strncmp(meta->quant, "gguf_ftype_", 11)) return RAD_OK;
+    Names& nm = m.nm;
+    RAD_ARCH_TRY(at.q.probe(b, nm, m.g, nm.f("blk.%d.attn_q", l), { as.q }));
+    RAD_ARCH_TRY(at.k.probe(b, nm, m.g, nm.f("blk.%d.attn_k", l), { as.k }));
+    RAD_ARCH_TRY(at.v.probe(b, nm, m.g, nm.f("blk.%d.attn_v", l), { as.v }));
+    RadEncoding eq{}, ek{}, ev{};
+    if (!weight_enc(b, nm.f("blk.%d.attn_q.weight", l), &eq) ||
+        !weight_enc(b, nm.f("blk.%d.attn_k.weight", l), &ek) ||
+        !weight_enc(b, nm.f("blk.%d.attn_v.weight", l), &ev))
+        return RAD_OK;
+    *split = !rad_enc_equal(&eq, &ek) || !rad_enc_equal(&eq, &ev);
+    return RAD_OK;
+}
+
 static int buffers(RadBuilder* b, Model& m) {
     auto& g = m.g;
     auto& s = m.s;
@@ -734,6 +761,13 @@ static int declare_lilicorr(RadBuilder* b, const RadModelMeta* meta, const RadBu
                             Model& m, int base_layer) {
     Names& nm = m.nm;
     Geom   dg{};
+    /* The drafter embeds its tokens from the trunk's table as bf16 rows (Dflash2). */
+    if (m.token_type) {
+        fprintf(stderr, "radiance: nemotronh: the LiLiCorr drafter reads the token table as "
+                        "bf16, and this container stores it as llama.cpp's %s blocks\n",
+                m.token_type);
+        return RAD_E_UNSUPPORTED;
+    }
     /* Two KV heads: at four ranks each is replicated over two (Dflash2 reads k and v at kv_off). */
     RAD_ARCH_TRY(drafter_geom(dg, m.g, meta, "LiLiCorr", true));
     auto dc_i = [&](const char* k, long long d) {
@@ -1097,8 +1131,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(map_copy(b, nm.f("output.weight"), nm.ckpt("%slm_head.weight", s.lm)));
     RAD_ARCH_TRY(map_copy(b, nm.f("output_norm.weight"),
                           nm.ckpt("%sbackbone.norm_f.weight", s.lm)));
-    m.token = decl_w(b, nm.f("token_embd.weight"), RAD_BF16, { g.n_vocab, g.n_embd },
-                     RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
+    /* The table as the release holds it, like the head: a llama.cpp block type is declared at
+     * its codes' dtype and gathered by embed_lookup_ggml (m.token_type); null for a plain one. */
+    RadEncoding te{};
+    m.token_type = weight_enc(b, nm.f("token_embd.weight"), &te) ? ggml_type_of(te) : nullptr;
+    m.token = decl_w(b, nm.f("token_embd.weight"),
+                     m.token_type ? ggml_codes_dtype(te) : (uint32_t)RAD_BF16,
+                     { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     /* The head as the release holds it: when its planes are a llama.cpp block type (rad_ggml.h) it
      * is declared at the codes' dtype and served by logits_gemm_ggml; m.head_type names the type
      * for the op, and stays null for a plain weight. */
@@ -1109,13 +1148,23 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     { g.n_vocab, g.n_embd }, RAD_ACCESS_VOCAB, RAD_SHARD_ROW, grp_model());
     m.final_gain = decl_w(b, nm.f("output_norm.weight"), RAD_F32, { g.n_embd },
                           RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_model());
-    m.embed = rw(b,
-                 RAD_OP(b, "embed_lookup",
-                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
-                                   RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
-                                   RAD_INT("vocab_offset", g.vocab_off)),
-                        RAD_WEIGHTS(m.token)),
-                 {}, { m.x });
+    if (m.token_type)
+        m.embed = rw(b,
+                     RAD_OP(b, "embed_lookup_ggml",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
+                                       RAD_INT("n_vocab", g.n_vocab),
+                                       RAD_STR("type", m.token_type), RAD_STR("dtype", "bf16"),
+                                       RAD_INT("vocab_offset", g.vocab_off)),
+                            RAD_WEIGHTS(m.token)),
+                     {}, { m.x });
+    else
+        m.embed = rw(b,
+                     RAD_OP(b, "embed_lookup",
+                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n_embd", g.n_embd),
+                                       RAD_INT("n_vocab", g.n_vocab), RAD_STR("dtype", "bf16"),
+                                       RAD_INT("vocab_offset", g.vocab_off)),
+                            RAD_WEIGHTS(m.token)),
+                     {}, { m.x });
     /* Exact: each token's embedding comes from one rank and the others add zero. */
     m.embed_ar = reduce(b, g, m.x, true);
     /* Images and video: the tower's rows replace their placeholders' embeddings before that
@@ -1157,7 +1206,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             as.v = nm.ckpt("%s.v_proj.weight", mx);
             as.o = nm.ckpt("%s.o_proj.weight", mx);
             RAD_ARCH_TRY(rad_bind_layer_kv(b, l, m.kv_attn));
-            RAD_ARCH_TRY(lay.attn.declare(b, nm, g, l, m.kv_attn, 0, m.aw, as));
+            bool split = false;
+            RAD_ARCH_TRY(attention_split(b, meta, m, lay.attn, l, as, &split));
+            if (split && !m.aw_split.v) {
+                m.aw_split = m.aw;
+                m.aw_split.qkv = 0;
+                m.aw_split.k = decl_b(b, nm.f("attn_k"), RAD_BF16, { g.max_tok, g.kv_dim() });
+                m.aw_split.v = decl_b(b, nm.f("attn_v"), RAD_BF16, { g.max_tok, g.kv_dim() });
+                if (!m.aw_split.k || !m.aw_split.v) return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(lay.attn.declare(b, nm, g, l, m.kv_attn, 0, split ? m.aw_split : m.aw,
+                                          as));
             continue;
         }
         const char* nn = nm.f(lay.kind == kMoe ? "blk.%d.ffn_norm.weight"
@@ -1361,7 +1420,16 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
 RAD_ARCH_PROBE(nemotronh)
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(nemotronh, "nemotronh", "", "0.1.0",
-                "Nemotron-H (nemotron_h, nemotron_h_omni/puzzle): Mamba-2, latent or plain "
-                "relu^2 MoE and NoPE attention")
+/* llama.cpp's nemotron_h_moe GGUFs (core/format/checkpoint.cpp spells them as the release) at
+ * the file types whose tensors are all of the block types the GGUF linears serve (rad_ggml.h):
+ * Q8_0, Q5_K_S, Q5_K_M (K-quant widths that are not whole 256-blocks fall back to Q5_1 and Q8_0)
+ * and Q6_K. Each weight is declared at the type it is stored as. */
+RAD_ARCH_PLUGIN_CLAIMS(nemotronh, "0.1.0",
+                       "Nemotron-H (nemotron_h, nemotron_h_omni/puzzle): Mamba-2, latent or plain "
+                       "relu^2 MoE and NoPE attention",
+                       { "nemotronh", "", 0, 0 },
+                       { "nemotronh", "gguf_ftype_7",  RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "nemotronh", "gguf_ftype_16", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "nemotronh", "gguf_ftype_17", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+                       { "nemotronh", "gguf_ftype_18", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
 #endif

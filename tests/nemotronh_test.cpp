@@ -906,4 +906,131 @@ TEST(bolt_keeps_its_language_model_prefix) {
     CHECK_EQ(gated, 4);
 }
 
+/* ==================================================================== nemotron_h_moe from a GGUF */
+namespace {
+
+/* llama.cpp's Q5_K_M of Cascade-3 as rad-convert imports it (core/format/checkpoint.cpp spells it
+ * as the release): the K-quant widths that are no whole 256-blocks fall back, so the token table,
+ * in_proj, q, k, the routed and shared up projections are Q5_1; the head, the routed and shared
+ * down projections Q8_0; out_proj and o_proj (4096 wide) Q5_K; `v_q8` stores v Q8_0 beside Q5_1
+ * q and k, as two of its six attention layers do. Vectors stay plain. */
+void cascade_q5km_encs(RadBuilder& b, bool v_q8) {
+    using namespace lq::ggml;
+    const RadEncoding q51 = encoding_of(GGML_TYPE_Q5_1), q8 = encoding_of(GGML_TYPE_Q8_0),
+                      q5k = encoding_of(GGML_TYPE_Q5_K);
+    b.encs = { { "token_embd", q51 },    { "output.weight", q8 },   { "attn_output", q5k },
+               { "ssm_out", q5k },       { "attn_v", v_q8 ? q8 : q51 }, { "attn_q", q51 },
+               { "attn_k", q51 },        { "attn_qkv", q51 },       { "ssm_in", q51 },
+               { "ssm_dt.weight", q51 }, { "ffn_down", q8 },        { "_exps", q51 },
+               { "_shexp", q51 },        { "blk.", rad_enc_plain(RAD_F32) } };
+    b.encs_after_map = true;   /* as rad-convert: a name with no map yet has no encoding */
+}
+
+const char* op_type(const RecOp& o) {
+    for (const RecParam& q : o.p)
+        if (q.key == "type") return q.sval.c_str();
+    return "";
+}
+
+}  // namespace
+
+/* Cascade-3 from llama.cpp's Q5_K_M GGUF declares every weight at the block type it is stored as:
+ * the token table gathered by embed_lookup_ggml, the head by logits_gemm_ggml, the Mamba-2,
+ * attention and shared projections by gemm_nt_ggml, the routed experts by moe_gemm_ggml at the
+ * padded 1920. An attention layer whose q, k and v are one type keeps the fused projection; one
+ * whose v is Q8_0 beside Q5_1 q and k projects them apart into their own planes. Every step is
+ * lint-clean at one rank and at two. */
+TEST(a_nemotron_h_moe_gguf_serves_its_llama_cpp_blocks_as_stored) {
+    for (bool v_q8 : { false, true })
+        for (int world : { 1, 2 })
+            for (int rank = 0; rank < world; ++rank) {
+                Cascade f;
+                f.m.quant = "gguf_ftype_17";
+                RadBuilder b;
+                cascade_q5km_encs(b, v_q8);
+                RadBuildCtx ctx = build_ctx(rank, world);
+                ctx.max_spec = 3;
+                const int rc = nemotronh::declare(&b, f.meta(), &ctx);
+                if (rc != RAD_OK) fprintf(stderr, "    v_q8 %d tp%d r%d: rc %d\n", v_q8, world, rank, rc);
+                REQUIRE_EQ(rc, RAD_OK);
+                int embed = 0, head = 0, moe_up = 0, moe_down = 0, qkv = 0, q = 0, k = 0, v = 0;
+                int other_moe = 0, plain_lin = 0;
+                const int64_t qd = 4096 / world, kvd = 256 / world;
+                for (const RecOp& o : b.ops) {
+                    const std::string t = op_type(o);
+                    if (o.op == "embed_lookup_ggml") embed += t == "q5_1";
+                    if (o.op == "logits_gemm_ggml") head += t == "q8_0";
+                    if (o.op == "moe_gemm_ggml") {
+                        moe_up += t == "q5_1" && pint(&o, "N") == 1920 && pint(&o, "K") == 2688;
+                        moe_down += t == "q8_0" && pint(&o, "N") == 2688 && pint(&o, "K") == 1920;
+                    } else if (o.op.rfind("moe_gemm", 0) == 0) {
+                        ++other_moe;
+                    }
+                    const std::string wn =
+                        o.w.empty() ? std::string() : b.weights[(size_t)o.w[0] - 1].name;
+                    if (o.op == "gemm_nt_ggml" && wn.find("blk.5.attn_") == 0) {
+                        qkv += wn == "blk.5.attn_qkv.weight" && t == "q5_1" &&
+                               pint(&o, "N") == qd + 2 * kvd;
+                        q += wn == "blk.5.attn_q.weight" && t == "q5_1" && pint(&o, "N") == qd;
+                        k += wn == "blk.5.attn_k.weight" && t == "q5_1" && pint(&o, "N") == kvd;
+                        v += wn == "blk.5.attn_v.weight" && pint(&o, "N") == kvd &&
+                             t == (v_q8 ? std::string("q8_0") : std::string("q5_1"));
+                    }
+                    plain_lin += o.op == "gemm_nt" || o.op == "embed_lookup" || o.op == "logits_gemm";
+                }
+                CHECK_EQ(embed, 1);
+                CHECK_EQ(head, 1);
+                CHECK_EQ(moe_up, 3);
+                CHECK_EQ(moe_down, 3);
+                CHECK_EQ(other_moe, 0);
+                CHECK_EQ(plain_lin, 0);
+                if (v_q8) {
+                    CHECK_EQ(qkv, 0);
+                    CHECK_EQ(q, 1);
+                    CHECK_EQ(k, 1);
+                    CHECK_EQ(v, 1);
+                    CHECK(buf_named(b, "attn_v") != 0);
+                } else {
+                    CHECK_EQ(qkv, 1);
+                    CHECK_EQ(q + k + v, 0);
+                    CHECK_EQ(buf_named(b, "attn_v"), 0);
+                }
+                const RadEncoding q51 = lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q5_1);
+                for (const RecWeight& w : b.weights)
+                    if (w.name == "token_embd.weight")
+                        CHECK_EQ((int)w.d.dtype, (int)rad::arch::ggml_codes_dtype(q51));
+                auto dec = kit(b, { 1, 1 }, {});
+                auto pre = kit(b, {}, { 8 });
+                auto ver = kit(b, { 4, 4 }, {});
+                auto vv = run_passes(b, nemotronh::step, { dec.get(), pre.get(), ver.get() }, rank,
+                                     world);
+                CHECK_PASSES(b, vv);
+            }
+}
+
+/* Only a GGUF's attention layers are probed for split projections: a release's container (quant
+ * "") declares no q, k or v map of its own, so its graph is the one it had. And the LiLiCorr
+ * drafter, which embeds from the trunk's table as bf16 rows, is refused over a table stored as
+ * llama.cpp blocks. */
+TEST(only_a_gguf_probes_split_attention_and_a_block_table_refuses_the_drafter) {
+    {
+        Cascade f;
+        RadBuilder b;
+        cascade_w4_encs(b);
+        const RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(nemotronh::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK(find_map(b, "blk.5.attn_q.weight") == nullptr);
+        CHECK(find_map(b, "blk.5.attn_qkv.weight") != nullptr);
+    }
+    {
+        Nemo f;
+        const RadModelMeta meta = f.meta();
+        RadBuilder b;
+        nemo_encs(b);
+        b.encs.insert(b.encs.begin(), { "token_embd", lq::ggml::encoding_of(lq::ggml::GGML_TYPE_Q8_0) });
+        const RadBuildCtx ctx = nemo_ctx(0, 1);
+        CHECK_EQ(nemotronh::declare(&b, &meta, &ctx), (int)RAD_E_UNSUPPORTED);
+    }
+}
+
 RAD_TEST_MAIN()
