@@ -118,6 +118,7 @@ struct SchedReq {
      * and extended by each later one. It depends on the tokens alone, so preemption keeps it; it
      * is keyed by request id, so a recycled slot starts over, and a closed request frees it. */
     NgramIndex ngram_ix;
+    NgramIndex guard_ix;
     /* Prompt lookup's record on this text for the verify gate (lookup.h): it describes the text,
      * so preemption keeps it; a new request starts it over. */
     LookupSeq  look;
@@ -170,7 +171,7 @@ struct SchedReq {
     bool     media_no_skip = false;
     bool     media_skip_checked = false;
 
-    /* --sched-policy throughput: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
+    /* throughput admission: the waiting queue's sort keys (Scheduler::score_waiting). `cost`
      * is the prefill left after the cache, a restored token counted at a fraction of a computed
      * one; until the request is scored it is the whole sequence. `aged`: it has waited past
      * --sched-max-wait-ms since it arrived or was last preempted, and goes first in its priority.
@@ -272,6 +273,9 @@ public:
     /* Frees blocks immediately rather than at completion (spec §14); otherwise the pool shrinks
      * under exactly the load that cancels. */
     int      cancel(uint64_t id);
+    /* A draft batch could not be staged for one request (e.g. its state/KV ran out): fail just
+     * that sequence with status/why, as a prefill build fault does, rather than the engine. */
+    int      fail_request(uint64_t id, int status, const char* why);
     Request* find(uint64_t id);
     /* Fail every request prefilling in the step just committed, with `why` for the client: a streamed
      * group's resolve latched overflow, so their selection tables no longer address the pool
@@ -511,8 +515,21 @@ public:
     int             commit(StepResult& r);
     /* Ends the step for timing; call once per loop iteration that ran a step, after the drafter,
      * so the draft rounds are charged to the step (see the definition). Without it the counters
-     * stay correct but there is no timing. */
-    void            step_finished();
+     * stay correct but there is no timing. When the step has not synchronised with the device
+     * (a non-final prefill chunk with no sampled row), pass `synced = false` and a local event
+     * recorded after the chunk on rank 0's stream: its tokens enter the throughput window only
+     * once the device completes the event (polled non-blockingly by metrics/observers or flushed
+     * on the next synchronised step), so back-to-back async chunks cannot inflate prefill_tps. */
+    static constexpr int kTpsPendingCap = 128;
+    void            step_finished(RadEvent done_ev = nullptr, bool synced = true);
+    /* Non-blocking poll of pending async throughput events; retires completed handles. */
+    void            poll_tps_pending();
+    /* Called after the engine drains all device streams: credits any pending async chunks now. */
+    void            flush_tps_pending();
+    /* Drops pending and retired event handles without querying them (before destroying events). */
+    void            clear_tps_pending();
+    /* Reclaims completed event handles retired by poll/flush so the engine can reuse them. */
+    int             take_retired_tps_events(RadEvent* out, int max);
     /* Feed the open mixed step a completed service time, as step_finished does. Visible for
      * deterministic scheduler tests and timed host simulations. */
     void            note_mixed_step_cost(int64_t ns);
@@ -540,7 +557,7 @@ public:
         int32_t  card = -1;
     };
     int serial_begin(int* rounds, SerialRow* out, int max);
-    const RadBatch* serial_batch(int round, int step);
+    const RadBatch* serial_batch(int round, int step, BatchBuilder::BuildFault* fault = nullptr);
     /* Round 0 is the history pass (null when no row needs one); round 1 is always null, because
      * round 0 carries it. Call serial_end() once the step has committed. */
     void serial_end(int rounds_done);
@@ -583,6 +600,9 @@ public:
      * in the order block_query() emits them. */
     int block_begin(int block, int depth, int window, int32_t mask, BlockRow* out, int max,
                     bool on_card = false);
+    /* Drop the snapshot after a failed draft batch build without advancing its watermarks. */
+    void block_cancel();
+    void serial_cancel();
     /* How many running sequences the step just run decoded (produced a token for), the load a
      * block drafter's block length is chosen by. Read before block_begin(). */
     int decoded_seqs() const;
@@ -597,7 +617,9 @@ public:
         if (decoded <= 1 || decoded + 2 <= from) return false;
         return was_on;
     }
-    const RadBatch* block_context(int step);
+    /* Null when there is nothing to build (`block_` empty) and on a step --draft-max-lanes skipped
+     * whole (block_skip_, the zero-draft path below). */
+    const RadBatch* block_context(int step, BatchBuilder::BuildFault* fault = nullptr);
     /* The engine saved the checkpoint of `seq` at `pos` without a valid drafter window (no
      * context pass behind its step, or the drafter group's window rows were not held): do not
      * commit it, and count it. The slot is released when the next step begins. */
@@ -609,8 +631,17 @@ public:
     /* Consumes the mark for (seq, pos), if any. Every entry of a step's checkpoint consumes its
      * mark in commit (running or not), so none outlives the step that made it. */
     bool take_ckpt_skip(uint64_t seq, int64_t pos);
-    const RadBatch* block_query(int step);
+    const RadBatch* block_query(int step, BatchBuilder::BuildFault* fault = nullptr);
+    /* After commit: move each row's filled drafter range over what its context pass wrote, or, on
+     * a step the gate skipped, invalidate it at the committed end (see block_skip_). Also clears
+     * the block snapshot and the skip marker. */
     void block_end();
+    /* Visible for tests: the block drafter's valid range [draft_lo, draft_hi) of `seq`, false when
+     * no slot holds it. */
+    bool draft_range(uint64_t seq, int64_t* lo, int64_t* hi) const;
+    /* Whether the step between block_begin() and block_end() had its context pass skipped by
+     * --draft-max-lanes (for the checkpoint warning: the two causes read differently). */
+    bool block_context_skipped() const;
 
     const StepPlan&      plan() const { return plan_; }
     const ChunkGeometry& geometry() const { return geo_; }
@@ -772,6 +803,13 @@ private:
     bool          hit_holes_draft_ = true;
     /* --draft-max-lanes: whether the last block_begin found the load above the gate (for the log). */
     bool          draft_gate_off_ = false;
+    /* --draft-max-lanes, the true zero-draft step: the last block_begin found the load above the
+     * gate on a step of decode rows only, beside a drafter whose reads are windowed, so this step
+     * runs neither pass. block_context() answers null rather than building rows, and block_end()
+     * invalidates each row's drafter range at the committed end (draft_lo = draft_hi =
+     * n_computed) rather than moving draft_hi over positions nothing wrote. Cleared by block_end()
+     * and by every block_begin that does not skip. */
+    bool          block_skip_ = false;
     /* (sequence, position) checkpoints this step saved without a valid drafter window
      * (skip_ckpt_commit): collect does not commit them. */
     std::vector<std::pair<uint64_t, int64_t>> ckpt_skip_;
@@ -1103,7 +1141,7 @@ private:
     double  ema_chunk_s_ = 0.0, ema_decode_s_ = 0.0;
     bool    has_decoding_locked() const;
     void    step_cost_locked(bool chunk, double seconds);
-    /* --mixed-step-target-ms: learned mixed-step cap and whether this planning pass has a decoder
+    /* optional mixed-step target: learned mixed-step cap and whether this planning pass has a decoder
      * whose output latency the cap protects. */
     MixedStepTarget mixed_target_;
     bool            mixed_target_active_ = false;
@@ -1114,9 +1152,40 @@ private:
      * prompt tail, a policy or checkpoint-limited chunk is representative feedback. */
     bool            mixed_target_prefill_continues_ = false;
     void            mixed_target_observe_locked(int64_t ns);
-    /* The throughput window (step_finished): each kind's tokens and the wall time the steps
-     * covered, both decayed with the same time constant, so their ratio is tokens over time. */
-    double  tps_win_prefill_ = 0.0, tps_win_decode_ = 0.0, tps_win_time_ = 0.0;
+    /* The throughput window (step_finished / observed_metrics): each kind's GPU-completed tokens
+     * and the wall time they covered, decayed with one time constant, so their ratio is tokens
+     * over time. Protected by its own leaf lock `tps_mu_` so observed_metrics() can poll async
+     * prefill completions live without contending on `mu_`. Fixed-size rings avoid step-path
+     * allocation. */
+    struct TpsPending {
+        RadEvent ev = nullptr;
+        int64_t  prefill_tok = 0;
+        int64_t  decode_tok = 0;
+        std::chrono::steady_clock::time_point start{};
+    };
+    mutable std::mutex tps_mu_;
+    mutable TpsPending tps_pending_[kTpsPendingCap] = {};
+    mutable int        tps_pend_head_ = 0;
+    mutable int        tps_pend_count_ = 0;
+    mutable int64_t    tps_overflow_prefill_ = 0;
+    mutable int64_t    tps_overflow_decode_ = 0;
+    mutable std::chrono::steady_clock::time_point tps_overflow_start_{};
+    mutable RadEvent   tps_retired_[kTpsPendingCap] = {};
+    mutable int        tps_retired_n_ = 0;
+    mutable double  tps_win_prefill_ = 0.0, tps_win_decode_ = 0.0, tps_win_time_ = 0.0;
+    mutable float   tps_prefill_ = 0.0f, tps_decode_ = 0.0f;
+    mutable std::chrono::steady_clock::time_point last_tps_at_{};
+    void tps_observe_locked(int64_t prefill_tok, int64_t decode_tok,
+                            std::chrono::steady_clock::time_point start,
+                            std::chrono::steady_clock::time_point done) const;
+    void poll_tps_locked(std::chrono::steady_clock::time_point now) const;
+    void flush_tps_pending_locked(int64_t extra_prefill, int64_t extra_decode,
+                                  std::chrono::steady_clock::time_point extra_start,
+                                  bool has_extra,
+                                  std::chrono::steady_clock::time_point done) const;
+    void read_tps_locked(float* prefill_tps, float* decode_tps, bool open,
+                         std::chrono::steady_clock::time_point open_start,
+                         std::chrono::steady_clock::time_point now) const;
     bool    step_open_ = false;
     /* The step just committed: its sequences' committed length and liveness, in plan order. */
     std::vector<CommittedSeq> committed_;
@@ -1128,7 +1197,7 @@ private:
 
     /* ordering */
     bool ahead_of(int32_t a, int32_t b) const;
-    /* waiting_'s order: ahead_of under --sched-policy latency; under throughput priority, then
+    /* waiting_'s order: ahead_of under latency admission; under throughput priority, then
      * the aged by how long they waited, then the cheapest to start (SchedReq::cost). */
     bool waits_ahead_of(int32_t a, int32_t b) const;
     bool throughput() const { return cfg_.sched_policy == Config::SchedPolicy::Throughput; }
@@ -1205,6 +1274,9 @@ private:
      * preempted request: after --preempt-wait-ms the scheduler reclaims cache blocks and preempts
      * a decoding runner until one of them can prefill. A runner still prefilling is not a victim. */
     bool preempted_can_prefill(const SchedReq& s) const;
+    /* True when reclaiming cache-only blocks (without preempting any runner or assuming a prefix
+     * hit on `s`) gives enough room for `s`'s whole recompute beside every runner. */
+    bool preempted_could_prefill(const SchedReq& s) const;
     int64_t blocks_still_needed(const Request& r, int32_t g, int64_t block_size) const;
     bool refill_cap(const Request& r, HitCap* cap) const;
     /* A fresh prefill: the whole prompt plus one decode position fits in every FULL paged group,
