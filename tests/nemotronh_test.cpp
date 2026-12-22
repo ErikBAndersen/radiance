@@ -1111,4 +1111,69 @@ TEST(cascade_with_an_int8_head_declares_the_same_graph_around_it) {
     CHECK_PASSES(b, vv);
 }
 
+/* A rotated int8 trunk quantises each block input once (Model::trunk_rot). On Cascade-3's 4-bit
+ * recipe, where the kernels declare rmsnorm_had_quant_i8g, each of the cut's seven block norms
+ * writes the rotated int8 pair itself and no op quantises `normed` again: in_z, in_xbc, q|k|v, the
+ * shared expert's up projection and the routed gate_up all read normed.q8. Where the fused form is
+ * not declared (the CPU kernels), the Mamba and MoE norms write bf16 and one had_quant_act_i8g
+ * writes the pair for all their readers, and the attention block's q|k|v quantises its own. Either
+ * way the block input has no E4M3 plane and the routed arm no rotated copy, and a decode, a
+ * prefill and a verify step are lint-clean. Bolt (a latent, a plain int8 trunk) keeps its E4M3
+ * norms. */
+TEST(a_rotated_int8_trunk_quantises_each_block_input_once) {
+    Cascade f;
+    RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_spec = 3;
+    for (int fused : { 1, 0 }) {
+        RadBuilder b;
+        cascade_w4_encs(b);
+        if (!fused) b.undeclared.insert("rmsnorm_had_quant_i8g");
+        REQUIRE_EQ(nemotronh::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK(buf_named(b, "normed.q8") != 0);
+        CHECK_EQ(buf_named(b, "normed.q"), 0);
+        CHECK_EQ(buf_named(b, "normed.s"), 0);
+        int rot_copies = 0;
+        for (const RecBuf& x : b.bufs) rot_copies += x.name.find("normed_rot") != std::string::npos;
+        CHECK_EQ(rot_copies, 0);
+        CHECK_EQ(count_ops(b, "rmsnorm_quant_fp8"), 0);
+        CHECK_EQ(count_ops(b, "rmsnorm_had_quant_i8g"), fused ? 7 : 0);
+        auto dec = kit(b, { 1, 1 }, {});
+        auto pre = kit(b, {}, { 8 });
+        auto ver = kit(b, { 4, 4 }, {});
+        auto vv = run_passes(b, nemotronh::step, { dec.get(), pre.get(), ver.get() }, 0, 1);
+        CHECK_PASSES(b, vv);
+        for (const auto& c : vv) {
+            auto buf = [&](const RadOperand& d) {
+                return d.kind == RAD_OPK_BUF && d.handle && d.handle <= b.bufs.size()
+                           ? b.bufs[d.handle - 1].name
+                           : std::string();
+            };
+            int requant = 0, norms = 0, readers = 0;
+            for (const RecIssue& r : c->issues) {
+                const RecOp* o = b.op_of(r.op);
+                REQUIRE(o);
+                if (o->op == "had_quant_act_i8g" && !r.opd.empty() && buf(r.opd[0]) == "normed")
+                    ++requant;
+                norms += o->op == "rmsnorm_had_quant_i8g";
+                if (o->op != "gemm_nt_q" && o->op != "moe_gemm_q") continue;
+                for (const RadOperand& d : r.opd)
+                    if (buf(d) == "normed.q8") { ++readers; break; }
+            }
+            /* two per Mamba block, two per MoE block, the attention's q|k|v */
+            CHECK_EQ(readers, 3 * 2 + 3 * 2 + 1);
+            CHECK_EQ(norms, fused ? 7 : 0);
+            CHECK_EQ(requant, fused ? 0 : 3 + 3 + 1);
+        }
+    }
+    Nemo bolt;
+    const RadModelMeta meta = bolt.meta();
+    RadBuilder b;
+    int8_trunk_encs(b);
+    const RadBuildCtx bctx = build_ctx(0, 1);
+    REQUIRE_EQ(nemotronh::declare(&b, &meta, &bctx), RAD_OK);
+    CHECK(buf_named(b, "normed.q") != 0);
+    CHECK(count_ops(b, "rmsnorm_quant_fp8") > 0);
+    CHECK_EQ(count_ops(b, "rmsnorm_had_quant_i8g"), 0);
+}
+
 RAD_TEST_MAIN()

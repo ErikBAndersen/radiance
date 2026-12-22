@@ -359,11 +359,11 @@ struct MoeFfn {
             mw.route = w.h.x;
         } else {
             /* The normed hidden state is the experts' input and the router's (the block norm
-             * wrote its E4M3 codes); the gather writes the routed sum over it, so the shared
-             * expert reads it first (step). Its ops are declared first too: the buffer plan
-             * sizes lifetimes over the declared order, and declared after the routed arm the
-             * shared output would look dead while the router runs, free to share bytes with
-             * the router's buffers that step writes between the two. */
+             * wrote its E4M3 codes, or on a rotated trunk its int8 pair); the gather writes the
+             * routed sum over it, so the shared expert reads it first (step). Its ops are declared
+             * first too: the buffer plan sizes lifetimes over the declared order, and declared
+             * after the routed arm the shared output would look dead while the router runs, free
+             * to share bytes with the router's buffers that step writes between the two. */
             if (sh_w <= 0) return RAD_E_INVAL;
             mw.h = w.h;
             mw.route = 0;
@@ -424,6 +424,10 @@ struct Layer {
     Kind kind = kMamba;
     rad_weight gain = 0;
     NormQuant norm{};
+    /* The Mamba and MoE blocks' norm on a rotated trunk (Model::trunk_rot): one rotated int8 pair
+     * for every reader, from rmsnorm_had_quant_i8g where a loaded library declares it, else from
+     * rmsnorm and one had_quant_act_i8g. */
+    NormQuantPair norm_rot{};
     Mamba mamba{};
     MoeFfn moe{};
     AttnQ attn{};
@@ -442,6 +446,16 @@ struct Model {
      * from the bf16 plane. From the first Mamba block's out projection, probed in declare(). */
     bool    trunk_i8 = false;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
+    /* A rotated int8 trunk (i8a8h, at 128 columns a scale) whose block input is read as codes only
+     * by rotated int8 linears and rotated experts: in_z, in_xbc, q|k|v, the shared expert's up
+     * projection and the routed arm all take the same bytes, had_quant_act_i8g of the bf16 norm
+     * output. The Mamba and MoE norms then write that pair once (Layer::norm_rot), no reader
+     * quantises it again, and the block input has no E4M3 plane, which no op read. The attention
+     * block's own norm is fed too where rmsnorm_had_quant_i8g is declared (`attn_fed`); where it
+     * is not (the CPU kernels) that norm writes bf16 and q|k|v quantises it, one quantiser either
+     * way. Without a latent only, and not for a calibration run; from the probes in declare(). */
+    bool    trunk_rot = false;
+    bool    attn_fed = false;
     Mamba::Wire mw{};
     AttnQ::Wire aw{};
     /* The same wire with q, k and v projected apart, for a GGUF layer whose three are stored as
@@ -650,8 +664,11 @@ static int buffers(RadBuilder* b, Model& m) {
     m.act.x = bf("normed", { T, E });
     /* An int8 trunk's linears read the int8 pair, each quantising the bf16 plane itself, so the
      * activations below declare no E4M3 pair. The block norms still write E4M3 codes here, which
-     * no linear of an int8 trunk reads: NormQuant has no unrotated int8 form. */
-    RAD_ARCH_TRY(m.act.declare_qs(b, nm, g, "normed", E, 0, m.trunk_i8, true, m.trunk_g8));
+     * no linear of an int8 trunk reads: NormQuant has no unrotated int8 form. A rotated trunk
+     * (Model::trunk_rot) feeds the pair from its norms instead and declares no E4M3 plane. */
+    m.act.q8_fed = m.act.q8_rot = m.trunk_rot;
+    RAD_ARCH_TRY(m.act.declare_qs(b, nm, g, "normed", E, 0, m.trunk_i8, !m.trunk_rot,
+                                  m.trunk_g8));
     m.final_hidden = decl_b(b, nm.f("final_hidden"), RAD_BF16, { T, E }, RAD_BUF_PERSIST);
     m.logit_input = bf("logit_input", { g.max_logit_rows, E });
     m.logits = decl_b(b, nm.f("logits"), RAD_F32, { g.max_logit_rows, g.n_vocab });
@@ -672,6 +689,7 @@ static int buffers(RadBuilder* b, Model& m) {
     auto& aw = m.aw;
     aw.x = m.x;
     aw.h = m.act;
+    if (m.trunk_rot && !m.attn_fed) aw.h.q8_fed = aw.h.q8_rot = false;
     aw.qkv = bf("attn_qkv", { T, g.qkv_dim() });
     aw.q = bf("attn_q", { T, g.q_dim() });
     aw.attn.x = bf("attn_out", { T, g.q_dim() });
@@ -744,7 +762,9 @@ static int moe_buffers(RadBuilder* b, Model& m, const std::vector<MoeQ::Src>& ms
                                       !i8arm, RAD_SCALE_GROUP));
         w.eff.q8_fed = w.eff.q8_rot = i8arm;
         w.edn = bf(nm.f("%s.expert_down", tag), { rows * k, L });
-        if (i8arm) {
+        /* On a rotated trunk the routed arm reads the norm's own pair (MoeQ takes `h`'s codes when
+         * they are fed rotated), so there is no copy to declare. */
+        if (i8arm && !m.trunk_rot) {
             const char* in = s.latent > 0 ? "latent" : "normed";
             w.hr.q8 = decl_b(b, nm.f("%s.%s_rot.q8", tag, in), RAD_I8, { T, L });
             w.hr.s8 = decl_b(b, nm.f("%s.%s_rot.s8", tag, in), RAD_F32,
@@ -1068,8 +1088,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          l) }));
         m.trunk_i8 = out.probed_i8;
         m.trunk_g8 = out.probed_g8;
+        RadEncoding oe{};
+        m.trunk_rot = out.probed_i8 && weight_enc(b, nm.f("blk.%d.ssm_out.weight", l), &oe) &&
+                      linear_is_w8h(oe);
         break;
     }
+    /* The rotated trunk's single quantiser (Model::trunk_rot): only where every routed arm reads
+     * rotated int8 codes of the block input itself (no latent, rotated experts) at 128 columns a
+     * scale, and not for a calibration run, whose taps read E4M3 codes. */
+    m.trunk_rot = m.trunk_rot && m.trunk_g8 == RAD_SCALE_GROUP && s.latent <= 0 && !calib;
+    for (int l = 0; m.trunk_rot && l < (int)s.n_layer; ++l)
+        if (s.kind[(size_t)l] == kMoe && !msrc[(size_t)l].cfg.expert_rot) m.trunk_rot = false;
+    m.attn_fed = m.trunk_rot && rad_op_declared(b, "rmsnorm_had_quant_i8g") != 0;
     /* The shared expert's slice: even, or slice_of's whole scale groups. Its down projection
      * reads the slice along K, and an int8 trunk keeps one scale a group of K there: 128 columns,
      * or IQ8R's 256 (asked after the probe above). Bolt's 5376 is 42 blocks of 128 but 21 groups
@@ -1235,7 +1265,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(map_copy(b, nn, nm.ckpt("%s.norm.weight", pre)));
         lay.gain = decl_w(b, nn, RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
                           grp_layer(l));
-        RAD_ARCH_TRY(lay.norm.declare(b, g, lay.gain, m.x, m.act, g.n_embd));
+        if (m.trunk_rot)
+            RAD_ARCH_TRY(lay.norm_rot.declare(b, g, lay.gain, m.x, m.act, g.n_embd));
+        else
+            RAD_ARCH_TRY(lay.norm.declare(b, g, lay.gain, m.x, m.act, g.n_embd));
         if (lay.kind == kMamba) {
             RAD_ARCH_TRY(lay.mamba.declare(b, nm, g, s, l, m.mw, mx, m.kv_state, m.kv_conv));
         } else {
@@ -1381,7 +1414,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.kind == kAttn) {
             l.attn.step(c, batch);
         } else {
-            l.norm.step(c, T);
+            if (m.trunk_rot)
+                l.norm_rot.step(c, T, l.gain, m.x, m.act);
+            else
+                l.norm.step(c, T);
             if (l.kind == kMamba)
                 l.mamba.step(c, batch);
             else
