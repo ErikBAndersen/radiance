@@ -1115,7 +1115,7 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
     x->group_key = registry_;
     x->group_dead = ct_group_dead_acquire(x->group_key);
     CtState* xs = x.get();
-    RAD_INFO("rank %d: cpu tail armed (int8 rotated experts): %d workers once a layer binds, at "
+    RAD_INFO("rank %d: cpu tail armed (each layer in the form it binds as: int8 rotated, IQR-V4 trellis or MXFP4): %d workers once a layer binds, at "
              "most %d experts a layer%s, %d pool range(s), "
              "workers block after %llu ms idle, watchdog %llu ms (%llu kHz wall clock) then the "
              "card recomputes, off after %d timeouts%s",

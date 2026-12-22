@@ -79,7 +79,7 @@ int mx_scan(const int8_t* q, int n, float* sc) {
     return bad;
 }
 
-int64_t mx_bytes(int64_t fc, int64_t embd) { return fc * embd * 33 / 32; }   /* both projections */
+int64_t mx_bytes(int64_t fc, int64_t embd) { return fc * embd * 17 / 16; }   /* both projections: half a byte and an E8M0 a 32 each */
 
 /* The pool's own bytes: codes [N][K/2] and E8M0 [N][K/32], no relayout. */
 int mx_bind_part(const WeightInfo& wi, int k, int64_t fc, int64_t embd, CtFmtParams*,
