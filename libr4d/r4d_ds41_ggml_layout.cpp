@@ -8,8 +8,8 @@
  * libref's so a weight both libraries read is stored once. The unrelayout unpacks the blocks
  * back into the planes and writes the shared tables (an IQ grid). The row length is `K` for the
  * GEMMs and `n_embd` for the vocabulary ops. Only the types the kernels decode are served (pack
- * and dequant both written in libquant): q8_0, q5_1, q5_K, q6_K, iq4_nl, iq2_xxs, iq1_s, iq3_xxs
- * (r4d_ds41_ggml). */
+ * and dequant both written in libquant): q8_0, q5_1, q4_K, q5_K, q6_K, iq4_nl, iq2_xxs, iq1_s,
+ * iq3_xxs (r4d_ds41_ggml). */
 #include "r4d_plugin.h"
 
 #include "lq_ggml_dequant.h"
@@ -76,6 +76,7 @@ const char* gg_tag(const lq::ggml::PlaneKind* k) {
         { "q8_0", "ggml_q8_0" },     { "q5_K", "ggml_q5_K" },       { "q6_K", "ggml_q6_K" },
         { "iq4_nl", "ggml_iq4_nl" }, { "iq2_xxs", "ggml_iq2_xxs" }, { "iq1_s", "ggml_iq1_s" },
         { "iq3_xxs", "ggml_iq3_xxs" }, { "q5_1", "ggml_q5_1" },
+        { "q4_K", "ggml_q4_K" },
     };
     for (const auto& t : kTags)
         if (!std::strcmp(t[0], k->name)) return t[1];
