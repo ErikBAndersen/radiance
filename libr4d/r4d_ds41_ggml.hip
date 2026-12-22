@@ -18,14 +18,15 @@
  *         row's 32-value units (lane = unit mod 32), each unit decoded into registers and dotted
  *         with every activation row, the activation chunk staged once a block in LDS as f32. A
  *         wave butterfly closes each sum. Up to 8 activation rows a pass, 16 in two.
- *   WMMA  (above the decode bands; every block type but iq4_nl): gg_wm_kernel, RDNA4's
- *         v_wmma_f32_16x16x16_bf16 on bf16-exact unscaled grid values with each scale group's f32
- *         scale applied once to the group's f32 partial (see its section): libref's weight values,
- *         another summation order.
- *   tiled (the rest: the float form, IQ4_NL, K not a multiple of 128): 128 x 128 output tiles, the
- *         weight tile dequantised into LDS once a 32-value slab and reused by 128 activation rows,
- *         the next slab's raw blocks prefetched into registers; f32 multiply-add on 8 x 8 register
- *         tiles.
+ *   WMMA  (above the decode bands; every block type but iq4_nl, dense and experts): gg_wm_kernel,
+ *         RDNA4's v_wmma_f32_16x16x16_bf16 on bf16-exact unscaled grid values with each scale group's
+ *         f32 scale applied once to the group's f32 partial (see its section): libref's weight
+ *         values, another summation order. K whole pairs of 128-value slabs, or for q8_0 and q5_1
+ *         (gg_wm_odd) an odd count of slabs too, bf16 out.
+ *   tiled (the rest: the float form, IQ4_NL, a K the WMMA kernel does not take): 128 x 128 output
+ *         tiles, the weight tile dequantised into LDS once a 32-value slab and reused by 128
+ *         activation rows, the next slab's raw blocks prefetched into registers; f32 multiply-add
+ *         on 8 x 8 register tiles.
  * A unit is 32 values of one block in four groups of 8 consecutive values; for the K-quants its
  * groups follow llama.cpp's own bit layout (Q6_K: one l-range of 8 over the four quarter planes of
  * a half), so every byte a lane loads is used once.
@@ -3297,7 +3298,10 @@ template <> struct Wq<GG_Q5_1> : WqBase {
     __device__ static __forceinline__ void table(uint8_t*) {}
 };
 
-template <int T, int MT, bool MOE, typename OT>
+/* ODD: K is an odd number of slabs (a multiple of 128, not of 256; gg_wm_odd's types). The slab pairs
+ * run as for an even count, then the last slab, an even one, alone from buffer and raw set 0; with ODD
+ * false the kernel is the even-count one. */
+template <int T, int MT, bool MOE, typename OT, bool ODD = false>
 __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
     using W = Wq<T>;
     using Pf = typename W::Pf;
@@ -3470,7 +3474,7 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
             }
         }
         xstore(0);
-        xload(1);
+        xload(ODD && S == 1 ? 0 : 1);   /* K = 128: no slab 1 */
         /* B fragments run a K step ahead: step J computes step J + 1's (step 7 the next slab's step
          * 0) after issuing its own WMMAs, which hide the table reads (issued at the step's start)
          * and give the WMMAs' results time before the scale fmas. */
@@ -3643,9 +3647,20 @@ __global__ __launch_bounds__(256) void gg_wm_kernel(GgTiledArgs A) {
             });
             lds_barrier();
         };
-        for (int s = 0; s < S; s += 2) {   /* S is even (K % 256 == 0) */
-            slab(std::integral_constant<int, 0>{}, s);
-            slab(std::integral_constant<int, 1>{}, s + 1);
+        if constexpr (ODD) {
+            /* S odd: the pairs, then slab S - 1 alone. It reads buffer 0 and raw set 0, which slab
+             * S - 2 filled with it as it fills them for a next pair; its own look-ahead rereads the
+             * last slab, as an even count's last slab does. S = 1: slab 0 alone. */
+            for (int s = 0; s + 1 < S; s += 2) {
+                slab(std::integral_constant<int, 0>{}, s);
+                slab(std::integral_constant<int, 1>{}, s + 1);
+            }
+            slab(std::integral_constant<int, 0>{}, S - 1);
+        } else {
+            for (int s = 0; s < S; s += 2) {   /* S is even (K % 256 == 0) */
+                slab(std::integral_constant<int, 0>{}, s);
+                slab(std::integral_constant<int, 1>{}, s + 1);
+            }
         }
         gg_for<MT>([&](auto mc) {
             constexpr int mt = decltype(mc)::value;
@@ -3934,9 +3949,26 @@ int gg_wm_mt(int ty, bool moe, long long M, long long L, long long N, long long 
     const auto waves = [&](long long bm) { return ((M + bm - 1) / bm * cols + wgp - 1) / wgp; };
     return 5 * waves(64) < 4 * waves(48) ? 4 : 3;
 }
+/* The 32-value types the WMMA kernel also takes at an odd count of slabs, bf16 out (dense and experts):
+ * Cascade-3's q5_1 and q8_0 linears and experts at K = 2688, 3712 and 1920 (21, 29 and 15 slabs). The
+ * 256-value types always have slab pairs; f32 out (the head) keeps pairs only. */
+constexpr bool gg_wm_odd(int ty) { return ty == GG_Q8_0 || ty == GG_Q5_1; }
+/* K that gg_launch_wm takes for block type ty. */
+constexpr bool gg_wm_k(int ty, long long K, bool f32out) {
+    return K % (2 * kWmS) == 0 || (K % kWmS == 0 && !f32out && gg_wm_odd(ty));
+}
 template <int T, int MT = T == GG_IQ1_S ? 4 : 3>
 int gg_launch_wm_t(bool moe, bool f32out, RadStream s, const GgTiledArgs& A, dim3 grid) {
     const unsigned lds = gg_wm_lds<T>(16 * MT);
+    if (A.K % (2 * kWmS) != 0) {   /* an odd count of slabs: gg_wm_k's types and output only */
+        if constexpr (gg_wm_odd(T)) {
+            if (A.K % kWmS == 0 && !f32out) {
+                if (moe) return R4D_EMIT(s, (gg_wm_kernel<T, MT, true, uint16_t, true>), grid, dim3(256), lds, A);
+                return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, uint16_t, true>), grid, dim3(256), lds, A);
+            }
+        }
+        return R4D_NO(RAD_E_SHAPE);
+    }
     if (moe) return R4D_EMIT(s, (gg_wm_kernel<T, MT, true, uint16_t>), grid, dim3(256), lds, A);
     if (f32out) return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, float>), grid, dim3(256), lds, A);
     return R4D_EMIT(s, (gg_wm_kernel<T, MT, false, uint16_t>), grid, dim3(256), lds, A);
@@ -4083,7 +4115,7 @@ int gg_gemm(const RadArgs* a, RadStream s, const char* nN, const char* nK, bool 
     A.M = (int)M; A.N = (int)N; A.K = (int)K;
     A.x_al = x_al; A.tab_bytes = (int)tb;
     /* The WMMA kernel (factored scales) for every block type but iq4_nl and the float form. */
-    if (x_al && ty != GG_F32 && ty != GG_IQ4_NL && K % (2 * kWmS) == 0 && (N + kWmBN - 1) / kWmBN <= 65535) {
+    if (x_al && ty != GG_F32 && ty != GG_IQ4_NL && gg_wm_k(ty, K, logits) && (N + kWmBN - 1) / kWmBN <= 65535) {
         const int mt = gg_wm_mt(ty, false, M, 0, N, K), bmw = 16 * mt;
         const long long gx = (M + bmw - 1) / bmw, gyw = (N + kWmBN - 1) / kWmBN;
         return gg_launch_wm(s, ty, mt, false, logits, A, dim3((unsigned)gx, (unsigned)gyw));
@@ -4301,8 +4333,9 @@ int gg_moe(const RadArgs* a, RadStream s, bool gemv) {
     A.n_expert = (int)ne; A.top_k = (int)top_k; A.a_sorted = a_sorted ? 1 : 0; A.AR = (int)AR;
     A.x_al = gg_al16(A_->data, x_ld) ? 1 : 0;
     A.tab_bytes = (int)tb;
-    /* The WMMA kernel for the I-quants (DeepSeek-V4.1's experts among them): 16 MT-row tiles. */
-    if (A.x_al && (ty == GG_IQ1_S || ty == GG_IQ2_XXS || ty == GG_IQ3_XXS) && K % (2 * kWmS) == 0) {
+    /* The WMMA kernel for every block type but iq4_nl (DeepSeek-V4.1's I-quant experts; a llama.cpp
+     * K-quant mix's q4_K, q5_K, q6_K, q5_1 and q8_0 experts): 16 MT-row tiles. */
+    if (A.x_al && ty != GG_F32 && ty != GG_IQ4_NL && gg_wm_k(ty, K, false)) {
         const int mt = gg_wm_mt(ty, true, T, L, N, K), bmw = 16 * mt;
         const long long gx = (T + bmw - 1) / bmw + L, gy = (N + kWmBN - 1) / kWmBN;
         if (gy > 65535 || gx > 0x7fffffffLL) return R4D_NO(RAD_E_SHAPE);
