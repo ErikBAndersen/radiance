@@ -590,6 +590,7 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
     const std::string a = out->arch;
     if (a == "hy_v3") out->arch = "hyv3";
     if (a == "bailingmoe3") out->arch = "bailinghybrid";
+    if (a == "nemotron_h_moe") out->arch = "nemotronh";
     auto gi = [&](const char* suffix, int64_t dflt) -> int64_t {
         int64_t v = 0;
         return g.get_i64(a + "." + suffix, &v) ? v : dflt;
@@ -905,6 +906,122 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         out->kv("score_function", gating);
     }
 
+    if (a == "nemotron_h_moe") {
+        /* Nemotron-H MoE (Nemotron 3 Nano, Cascade-3), as llama.cpp's converter writes it
+         * (convert_hf_to_gguf.py, NemotronHModel). arch/nemotronh reads the release's config.json
+         * names, so they are spelled here from the GGUF's keys; nemotronh_layouts spells the
+         * tensors. The block of each layer is not stated: llama.cpp gives every attention layer
+         * its KV heads and every MLP or MoE layer its width, a zero for the others, and an MoE
+         * layer a router. The values llama.cpp fixes for the architecture rather than reading
+         * them (the SiLU Mamba activation, relu^2 experts, sigmoid routing) are stated as
+         * constants, as its graph applies them. */
+        const int64_t n_layer = m.n_layers;
+        if (n_layer < 1 || n_layer > 4096) {
+            RAD_ERR("nemotron_h_moe: block_count %lld is not a layer count", (long long)n_layer);
+            return RAD_E_FORMAT;
+        }
+        int64_t mtp = 0;
+        if (g.get_i64(a + ".nextn_predict_layers", &mtp) && mtp != 0) {
+            RAD_ERR("nemotron_h_moe: the GGUF carries %lld MTP layer(s) (nextn_predict_layers); "
+                    "arch/nemotronh serves none", (long long)mtp);
+            return RAD_E_UNSUPPORTED;
+        }
+        std::vector<int64_t> kv_heads, ff;
+        if (!g.get_i64s(a + ".attention.head_count_kv", &kv_heads) ||
+            !g.get_i64s(a + ".feed_forward_length", &ff) ||
+            (int64_t)kv_heads.size() != n_layer || (int64_t)ff.size() != n_layer) {
+            RAD_ERR("nemotron_h_moe: attention.head_count_kv and feed_forward_length must be "
+                    "per-layer arrays of block_count (%lld) entries", (long long)n_layer);
+            return RAD_E_FORMAT;
+        }
+        std::string pattern;
+        int64_t kv = 0;
+        for (int64_t l = 0; l < n_layer; ++l) {
+            const bool router = tensor(fmt("blk.%lld.ffn_gate_inp.weight", (long long)l));
+            if (kv_heads[(size_t)l] > 0 && ff[(size_t)l] > 0) {
+                RAD_ERR("nemotron_h_moe: layer %lld states both KV heads and a feed-forward "
+                        "width; a Nemotron-H block is one or the other", (long long)l);
+                return RAD_E_FORMAT;
+            }
+            if (kv_heads[(size_t)l] > 0) {
+                if (kv && kv != kv_heads[(size_t)l]) {
+                    RAD_ERR("nemotron_h_moe: attention layers with %lld and %lld KV heads; "
+                            "arch/nemotronh serves one count", (long long)kv,
+                            (long long)kv_heads[(size_t)l]);
+                    return RAD_E_UNSUPPORTED;
+                }
+                kv = kv_heads[(size_t)l];
+                pattern += '*';
+            } else if (ff[(size_t)l] > 0) {
+                /* A dense MLP block ('-') is passed on; the plugin refuses it by name. */
+                pattern += router ? 'E' : '-';
+            } else {
+                pattern += 'M';
+            }
+        }
+        const int64_t expert_ff = gi("expert_feed_forward_length", 0);
+        for (int64_t l = 0; l < n_layer; ++l)
+            if (pattern[(size_t)l] == 'E' && ff[(size_t)l] != expert_ff) {
+                RAD_ERR("nemotron_h_moe: MoE layer %lld is %lld wide and expert_feed_forward_length "
+                        "is %lld; per-layer expert widths (Puzzle) are not read from a GGUF",
+                        (long long)l, (long long)ff[(size_t)l], (long long)expert_ff);
+                return RAD_E_UNSUPPORTED;
+            }
+        m.n_head_kv = kv;
+        m.n_ff = expert_ff;
+        const int64_t d_inner = gi("ssm.inner_size", 0), ssm_heads = gi("ssm.time_step_rank", 0);
+        if (ssm_heads <= 0 || d_inner <= 0 || d_inner % ssm_heads) {
+            RAD_ERR("nemotron_h_moe: ssm.inner_size %lld is not whole heads of ssm.time_step_rank "
+                    "%lld", (long long)d_inner, (long long)ssm_heads);
+            return RAD_E_FORMAT;
+        }
+        const int64_t value_len = gi("attention.value_length", m.head_dim);
+        if (value_len != m.head_dim) {
+            RAD_ERR("nemotron_h_moe: attention.value_length %lld differs from key_length %lld",
+                    (long long)value_len, (long long)m.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The attention is unrotated (NoPE) and llama.cpp scales it by attention.scale when the
+         * key is there, else by 1/sqrt(head_dim) as the release and the plugin do. */
+        const double scale = gf("attention.scale", 0.0);
+        if (scale != 0.0 && m.head_dim > 0 &&
+            std::fabs(scale * std::sqrt((double)m.head_dim) - 1.0) > 1e-6) {
+            RAD_ERR("nemotron_h_moe: attention.scale %g is not 1/sqrt(head_dim %lld)", scale,
+                    (long long)m.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
+        out->kv("model_type", "nemotron_h");
+        out->kv("hybrid_override_pattern", pattern);
+        out->kv("num_key_value_heads", fmt("%lld", (long long)kv));
+        out->kv("head_dim", fmt("%lld", (long long)m.head_dim));
+        out->kv("mamba_num_heads", fmt("%lld", (long long)ssm_heads));
+        out->kv("mamba_head_dim", fmt("%lld", (long long)(d_inner / ssm_heads)));
+        out->kv("ssm_state_size", fmt("%lld", (long long)gi("ssm.state_size", 0)));
+        out->kv("n_groups", fmt("%lld", (long long)gi("ssm.group_count", 0)));
+        out->kv("conv_kernel", fmt("%lld", (long long)gi("ssm.conv_kernel", 0)));
+        out->kv("mamba_hidden_act", "silu");
+        out->kv("mlp_hidden_act", "relu2");
+        out->kv("scoring_func", "sigmoid");
+        /* Biases llama.cpp would load are tensors; nemotronh_layouts refuses each by name. */
+        const GgufTensor* conv0 = nullptr;
+        for (int64_t l = 0; l < n_layer && !conv0; ++l)
+            if (pattern[(size_t)l] == 'M')
+                conv0 = tensor(fmt("blk.%lld.ssm_conv1d.bias", (long long)l));
+        out->kv("use_conv_bias", conv0 ? "1" : "0");
+        out->kv("n_routed_experts", fmt("%lld", (long long)m.n_expert));
+        out->kv("num_experts_per_tok", fmt("%lld", (long long)m.n_expert_used));
+        out->kv("moe_intermediate_size", fmt("%lld", (long long)expert_ff));
+        out->kv("moe_shared_expert_intermediate_size",
+                fmt("%lld", (long long)gi("expert_shared_feed_forward_length", 0)));
+        out->kv("n_shared_experts", fmt("%lld", (long long)m.n_expert_shared));
+        out->kv("moe_latent_size", fmt("%lld", (long long)gi("moe_latent_size", 0)));
+        out->kv("routed_scaling_factor", fmt("%.17g", gf("expert_weights_scale", 1.0)));
+        out->kv("norm_topk_prob", fmt("%lld", (long long)gi("expert_weights_norm", 0)));
+        out->kv("n_group", fmt("%lld", (long long)gi("expert_group_count", 1)));
+        out->kv("topk_group", fmt("%lld", (long long)gi("expert_group_used_count", 1)));
+        out->kv("tie_word_embeddings", tensor("output.weight") ? "0" : "1");
+    }
+
     /* Everything else, stringified, for the plugin. Arrays are summarised (small integer arrays
      * spelled out); tokenizer keys are skipped, since the vocab has its own section. */
     for (const GgufKV& kv : g.kv()) {
@@ -1060,6 +1177,7 @@ int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(meta_from_gguf(gguf_, &meta_, parts));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
+    if (meta_.arch == "nemotronh") RAD_TRY(nemotronh_layouts());
     return RAD_OK;
 }
 
@@ -7120,6 +7238,188 @@ int Checkpoint::bailingmoe3_layouts() {
             std::vector<float> v;
             RAD_TRY(whole(t, v));
             RAD_TRY(add(fmt("blk.%lld.%s", (long long)l, shd[q]), t->shape, std::move(v)));
+        }
+    }
+    return RAD_OK;
+}
+
+int Checkpoint::nemotronh_layouts() {
+    /* meta_from_gguf derived the block of each layer (hybrid_override_pattern) from the GGUF's
+     * per-layer KV heads, widths and routers; each tensor is placed by the block it is in. */
+    const char* pat = meta_.get("hybrid_override_pattern");
+    const std::string pattern = pat ? pat : "";
+    const int64_t n_layer = meta_.m.n_layers, hd = meta_.m.head_dim;
+    const int64_t n_expert = meta_.m.n_expert;
+    if ((int64_t)pattern.size() != n_layer || hd <= 0 || hd % 2) return RAD_E_FORMAT;
+
+    std::vector<SrcTensor> out;
+    std::vector<std::string> refused;
+    out.reserve(tensors_.size() + (size_t)(2 * n_expert * n_layer));
+    /* `t` under `name`, the same bytes; `shape` re-reads them in the release's shape (a vector
+     * llama.cpp stores [n, 1], the norm's groups it stores [groups, width]). */
+    /* A GGUF may state unit dimensions above a tensor's own (llama-quantize writes the expert
+     * stacks at four); they are dropped down to the tensor's rank. */
+    auto squeezed = [](std::vector<int64_t> shape, size_t rank) {
+        while (shape.size() > rank && shape.front() == 1) shape.erase(shape.begin());
+        return shape;
+    };
+    auto put = [&](const SrcTensor& t, std::string name, std::vector<int64_t> shape = {}) {
+        SrcTensor s;
+        s.name = std::move(name);
+        s.ggml = t.ggml;
+        s.rad_dtype = t.rad_dtype;
+        s.shape = shape.empty() ? squeezed(t.shape, 2) : std::move(shape);
+        s.data = t.data;
+        s.bytes = t.bytes;
+        out.push_back(std::move(s));
+    };
+    for (const SrcTensor& t : tensors_) {
+        const std::string& n = t.name;
+        if (n == "token_embd.weight") { put(t, "backbone.embeddings.weight"); continue; }
+        if (n == "output_norm.weight") { put(t, "backbone.norm_f.weight"); continue; }
+        if (n == "output.weight") { put(t, "lm_head.weight"); continue; }
+        long long l = -1;
+        int used = 0;
+        if (std::sscanf(n.c_str(), "blk.%lld.%n", &l, &used) != 1 || used <= 0 || l < 0 ||
+            l >= n_layer) {
+            refused.push_back(n);
+            continue;
+        }
+        const std::string rest = n.substr((size_t)used);
+        const char kind = pattern[(size_t)l];
+        const std::string pre = fmt("backbone.layers.%lld.", l), mx = pre + "mixer.";
+        if (rest == "attn_norm.weight") { put(t, pre + "norm.weight"); continue; }
+        if (kind == 'M') {
+            if (rest == "ssm_in.weight") { put(t, mx + "in_proj.weight"); continue; }
+            if (rest == "ssm_conv1d.weight") { put(t, mx + "conv1d.weight"); continue; }
+            if (rest == "ssm_conv1d.bias") { put(t, mx + "conv1d.bias"); continue; }
+            if (rest == "ssm_dt.bias") { put(t, mx + "dt_bias"); continue; }
+            if (rest == "ssm_d") { put(t, mx + "D", { t.numel() }); continue; }
+            if (rest == "ssm_norm.weight") { put(t, mx + "norm.weight", { t.numel() }); continue; }
+            if (rest == "ssm_out.weight") { put(t, mx + "out_proj.weight"); continue; }
+            if (rest == "ssm_a") {
+                /* llama.cpp writes -exp(A_log) (NemotronHModel.modify_tensors); the release and
+                 * the plugin hold A_log. */
+                const int64_t h = t.numel();
+                std::vector<float> a((size_t)h);
+                if (h <= 0 || piece_f32(t, 0, h, a.data()) != RAD_OK) {
+                    RAD_ERR("nemotron_h_moe: '%s' cannot be read as f32", n.c_str());
+                    return RAD_E_FORMAT;
+                }
+                for (int64_t i = 0; i < h; ++i) {
+                    if (!(a[(size_t)i] < 0.0f) || !std::isfinite(a[(size_t)i])) {
+                        RAD_ERR("nemotron_h_moe: '%s' holds %g at %lld, and llama.cpp writes "
+                                "-exp(A_log), which is negative", n.c_str(), (double)a[(size_t)i],
+                                (long long)i);
+                        return RAD_E_FORMAT;
+                    }
+                    a[(size_t)i] = std::log(-a[(size_t)i]);
+                }
+                SrcTensor s;
+                s.name = mx + "A_log";
+                s.rad_dtype = RAD_F32;
+                s.shape = { h };
+                s.owned = std::move(a);
+                s.data = s.owned.data();
+                s.bytes = h * (int64_t)sizeof(float);
+                out.push_back(std::move(s));
+                continue;
+            }
+        } else if (kind == 'E') {
+            if (rest == "ffn_gate_inp.weight") { put(t, mx + "gate.weight"); continue; }
+            if (rest == "exp_probs_b.bias") {
+                put(t, mx + "gate.e_score_correction_bias");
+                continue;
+            }
+            if (rest == "ffn_up_shexp.weight") { put(t, mx + "shared_experts.up_proj.weight"); continue; }
+            if (rest == "ffn_down_shexp.weight") {
+                put(t, mx + "shared_experts.down_proj.weight");
+                continue;
+            }
+            if (rest == "ffn_latent_down.weight") { put(t, mx + "fc1_latent_proj.weight"); continue; }
+            if (rest == "ffn_latent_up.weight") { put(t, mx + "fc2_latent_proj.weight"); continue; }
+            if (rest == "ffn_up_exps.weight" || rest == "ffn_down_exps.weight") {
+                /* The release stores the experts one by one, which the plugin reads (ungated
+                 * experts are padded one by one): one view of the stack an expert. */
+                const std::vector<int64_t> st = squeezed(t.shape, 3);
+                if (st.size() != 3 || st[0] != n_expert || n_expert <= 0 || t.bytes % n_expert) {
+                    std::string dims;
+                    for (int64_t d : t.shape) dims += (dims.empty() ? "" : ", ") + std::to_string(d);
+                    RAD_ERR("nemotron_h_moe: '%s' is [%s], %lld bytes, which is not a stack of "
+                            "expert_count (%lld) experts", n.c_str(), dims.c_str(),
+                            (long long)t.bytes, (long long)n_expert);
+                    return RAD_E_SHAPE;
+                }
+                const char* which = rest == "ffn_up_exps.weight" ? "up_proj" : "down_proj";
+                const int64_t eb = t.bytes / n_expert;
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    SrcTensor s;
+                    s.name = fmt("%sexperts.%lld.%s.weight", mx.c_str(), (long long)e, which);
+                    s.ggml = t.ggml;
+                    s.rad_dtype = t.rad_dtype;
+                    s.shape.assign(st.begin() + 1, st.end());
+                    s.data = (const uint8_t*)t.data + e * eb;
+                    s.bytes = eb;
+                    out.push_back(std::move(s));
+                }
+                continue;
+            }
+        } else if (kind == '-') {
+            if (rest == "ffn_up.weight") { put(t, mx + "up_proj.weight"); continue; }
+            if (rest == "ffn_down.weight") { put(t, mx + "down_proj.weight"); continue; }
+        } else if (kind == '*') {
+            if (rest == "attn_v.weight") { put(t, mx + "v_proj.weight"); continue; }
+            if (rest == "attn_output.weight") { put(t, mx + "o_proj.weight"); continue; }
+            if (rest == "attn_q.weight" || rest == "attn_k.weight") {
+                /* llama.cpp permutes q and k rows for its rotary (LlamaModel.permute: within a
+                 * head, row 2j + i holds the release's row i * hd/2 + j). Nemotron-H attention is
+                 * unrotated, so either order gives the same scores; the release's is restored, a
+                 * row (whole blocks) at a time, so the container holds the release's rows. */
+                const bool q = rest == "attn_q.weight";
+                const int64_t heads = q ? meta_.m.n_head : meta_.m.n_head_kv;
+                const std::vector<int64_t> st = squeezed(t.shape, 2);
+                const int64_t rows = st.empty() ? 0 : st[0];
+                if (st.size() != 2 || heads <= 0 || rows != heads * hd || t.bytes % rows) {
+                    RAD_ERR("nemotron_h_moe: '%s' is not %lld heads of %lld rows", n.c_str(),
+                            (long long)heads, (long long)hd);
+                    return RAD_E_SHAPE;
+                }
+                const int64_t rb = t.bytes / rows;
+                SrcTensor s;
+                s.name = mx + (q ? "q_proj.weight" : "k_proj.weight");
+                s.ggml = t.ggml;
+                s.rad_dtype = t.rad_dtype;
+                s.shape = st;
+                s.owned_raw.resize((size_t)t.bytes);
+                const uint8_t* from = (const uint8_t*)t.data;
+                for (int64_t h = 0; h < heads; ++h)
+                    for (int64_t i = 0; i < 2; ++i)
+                        for (int64_t j = 0; j < hd / 2; ++j)
+                            std::memcpy(s.owned_raw.data() + (h * hd + i * (hd / 2) + j) * rb,
+                                        from + (h * hd + 2 * j + i) * rb, (size_t)rb);
+                s.data = s.owned_raw.data();
+                s.bytes = t.bytes;
+                out.push_back(std::move(s));
+                continue;
+            }
+        }
+        refused.push_back(n + " (in a '" + std::string(1, kind) + "' block)");
+    }
+    if (!refused.empty()) {
+        std::string list;
+        for (size_t i = 0; i < refused.size() && i < 8; ++i) list += (i ? ", " : "") + refused[i];
+        RAD_ERR("nemotron_h_moe: %zu GGUF tensor(s) have no place in arch/nemotronh's model "
+                "(a fused QKV, a projection bias, MTP layers or a tensor this reader does not "
+                "know), and none is dropped: %s%s", refused.size(), list.c_str(),
+                refused.size() > 8 ? ", ..." : "");
+        return RAD_E_UNSUPPORTED;
+    }
+    tensors_ = std::move(out);
+    index_.clear();
+    for (size_t i = 0; i < tensors_.size(); ++i) {
+        if (!index_.emplace(tensors_[i].name, i).second) {
+            RAD_ERR("nemotron_h_moe: two GGUF tensors are spelled '%s'", tensors_[i].name.c_str());
+            return RAD_E_FORMAT;
         }
     }
     return RAD_OK;

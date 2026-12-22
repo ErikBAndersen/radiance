@@ -2811,6 +2811,16 @@ GTensor random_blocks(const char* name, uint32_t type, std::vector<uint64_t> ne,
     return t;
 }
 
+GTensor f32_tensor(const char* name, std::vector<uint64_t> ne, std::vector<float> v = {}) {
+    uint64_t n = 1;
+    for (uint64_t d : ne) n *= d;
+    if (v.empty())
+        for (uint64_t i = 0; i < n; ++i) v.push_back(0.25f + 0.125f * (float)(i % 7));
+    GTensor t{ name, 0, ne, std::vector<uint8_t>(n * 4) };
+    std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
+    return t;
+}
+
 /* Every value of `w` through its planes (read_planes) and through ckpt_rows_f32. */
 std::vector<float> plane_values(const CkptWeight& w) {
     std::vector<std::vector<uint8_t>> planes;
@@ -2922,6 +2932,286 @@ TEST(a_gguf_block_tensor_pads_with_zero_blocks) {
     CHECK(has(why, "would cut a block"));
     CHECK_EQ(ckpt_resolve(ck, prog, "down_cut", false, &cut, &why), (int)RAD_E_SHAPE);
     CHECK(has(why, "would cut a block"));
+}
+
+namespace {
+
+/* A three-block cut of llama.cpp's nemotron_h_moe GGUF (convert_hf_to_gguf.py's NemotronHModel,
+ * then llama-quantize): a Mamba-2 block, an MoE block and an attention block, each tensor at a
+ * type Cascade-3's Q5_K_M holds it in (Q5_1 and Q8_0 linears, F32 vectors), the expert stacks
+ * one of them at the four dimensions llama-quantize writes. Small widths: 2 Mamba heads of 4 in
+ * 2 groups of state 2, 4 experts of 32, 2 query heads over 1 KV head of 4. */
+struct NemoGguf {
+    std::vector<GKv> kvs;
+    std::vector<GTensor> ts;
+    const GTensor& t(const std::string& name) const {
+        for (const GTensor& x : ts)
+            if (x.name == name) return x;
+        static const GTensor none{};
+        return none;
+    }
+    void drop(const std::string& name) {
+        for (size_t i = 0; i < ts.size(); ++i)
+            if (ts[i].name == name) { ts.erase(ts.begin() + (long)i); return; }
+    }
+    void set(const std::string& key, uint32_t type, double v) {
+        for (GKv& k : kvs)
+            if (k.key == key) { k.type = type; k.num = v; return; }
+        kvs.push_back({ key, type, v, {} });
+    }
+};
+
+NemoGguf nemo_gguf() {
+    NemoGguf g;
+    const std::string a = "nemotron_h_moe.";
+    auto k = [&](const char* key, uint32_t type, double v) { g.kvs.push_back({ a + key, type, v, {} }); };
+    g.kvs.push_back({ "general.architecture", 8, 0, { "nemotron_h_moe" } });
+    g.kvs.push_back({ "general.file_type", 4, 17, {} });
+    k("block_count", 4, 3);
+    k("context_length", 4, 4096);
+    k("embedding_length", 4, 64);
+    g.kvs.push_back({ a + "feed_forward_length", 9, 0, {}, { 0, 32, 0 } });
+    k("attention.head_count", 4, 2);
+    g.kvs.push_back({ a + "attention.head_count_kv", 9, 0, {}, { 0, 0, 1 } });
+    k("rope.freq_base", 6, 10000);
+    k("attention.layer_norm_rms_epsilon", 6, 1e-5);
+    k("expert_count", 4, 4);
+    k("expert_used_count", 4, 2);
+    k("expert_group_count", 4, 1);
+    k("expert_group_used_count", 4, 1);
+    k("ssm.conv_kernel", 4, 4);
+    k("ssm.state_size", 4, 2);
+    k("ssm.group_count", 4, 2);
+    k("ssm.inner_size", 4, 8);
+    k("ssm.time_step_rank", 4, 2);
+    k("attention.key_length", 4, 4);
+    k("attention.value_length", 4, 4);
+    k("expert_feed_forward_length", 4, 32);
+    k("expert_shared_feed_forward_length", 4, 64);
+    k("expert_shared_count", 4, 1);
+    k("expert_weights_norm", 4, 1);
+    k("expert_weights_scale", 6, 2.5);
+    g.kvs.push_back({ "tokenizer.ggml.tokens", 9, 0, { "a", "b", "c", "<s>", "</s>", "x", "y", "z" } });
+    g.ts = {
+        random_blocks("token_embd.weight", 8, { 64, 8 }, 1),
+        f32_tensor("output_norm.weight", { 64 }),
+        random_blocks("output.weight", 8, { 64, 8 }, 2),
+        f32_tensor("blk.0.attn_norm.weight", { 64 }),
+        random_blocks("blk.0.ssm_in.weight", 7, { 64, 26 }, 3),     /* z 8 | xBC 16 | dt 2 */
+        f32_tensor("blk.0.ssm_conv1d.weight", { 4, 16 }),
+        f32_tensor("blk.0.ssm_conv1d.bias", { 16 }),
+        f32_tensor("blk.0.ssm_dt.bias", { 2 }),
+        f32_tensor("blk.0.ssm_a", { 1, 2 }, { -1.5f, -0.25f }),
+        f32_tensor("blk.0.ssm_d", { 1, 2 }),
+        f32_tensor("blk.0.ssm_norm.weight", { 4, 2 }),
+        f32_tensor("blk.0.ssm_out.weight", { 8, 64 }),
+        f32_tensor("blk.1.attn_norm.weight", { 64 }),
+        f32_tensor("blk.1.ffn_gate_inp.weight", { 64, 4 }),
+        f32_tensor("blk.1.exp_probs_b.bias", { 4 }),
+        random_blocks("blk.1.ffn_up_exps.weight", 7, { 64, 32, 4 }, 4),
+        random_blocks("blk.1.ffn_down_exps.weight", 8, { 32, 64, 4, 1 }, 5),
+        random_blocks("blk.1.ffn_up_shexp.weight", 7, { 64, 64 }, 6),
+        random_blocks("blk.1.ffn_down_shexp.weight", 8, { 64, 64 }, 7),
+        f32_tensor("blk.2.attn_norm.weight", { 64 }),
+        random_blocks("blk.2.attn_q.weight", 7, { 64, 8 }, 8),
+        random_blocks("blk.2.attn_k.weight", 7, { 64, 4 }, 9),
+        random_blocks("blk.2.attn_v.weight", 8, { 64, 4 }, 10),
+        f32_tensor("blk.2.attn_output.weight", { 8, 64 }),
+    };
+    return g;
+}
+
+}  /* namespace */
+
+/* llama.cpp's nemotron_h_moe GGUF reads as the release's nemotron_h checkpoint, which
+ * arch/nemotronh serves: the config.json keys from the GGUF's (the block order from the per-layer
+ * KV heads, widths and routers), every tensor under the release's name with its bytes unchanged
+ * (the experts one view each; the vectors in the release's shapes), A_log from llama.cpp's
+ * -exp(A_log), the q and k rows llama.cpp permutes put back, and nothing left under a GGUF name.
+ * in_proj's z, x|B|C and dt row maps read whole rows of blocks. */
+TEST(a_nemotron_h_moe_gguf_reads_as_the_release_checkpoint) {
+    const NemoGguf g = nemo_gguf();
+    const std::string path = fresh_dir() + "/m.gguf";
+    write_gguf(path, g.kvs, g.ts);
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    const MetaOwn& meta = ck.meta();
+    CHECK_EQ(meta.arch, std::string("nemotronh"));
+    CHECK_EQ(meta.quant, std::string("gguf_ftype_17"));
+    CHECK_EQ(meta.m.n_head_kv, (int64_t)1);
+    CHECK_EQ(meta.m.n_ff, (int64_t)32);
+    const struct { const char* key; const char* val; } want[] = {
+        { "model_type", "nemotron_h" }, { "hybrid_override_pattern", "ME*" },
+        { "num_key_value_heads", "1" }, { "head_dim", "4" }, { "mamba_num_heads", "2" },
+        { "mamba_head_dim", "4" }, { "ssm_state_size", "2" }, { "n_groups", "2" },
+        { "conv_kernel", "4" }, { "use_conv_bias", "1" }, { "mamba_hidden_act", "silu" },
+        { "mlp_hidden_act", "relu2" }, { "scoring_func", "sigmoid" }, { "n_routed_experts", "4" },
+        { "num_experts_per_tok", "2" }, { "moe_intermediate_size", "32" },
+        { "moe_shared_expert_intermediate_size", "64" }, { "n_shared_experts", "1" },
+        { "moe_latent_size", "0" }, { "routed_scaling_factor", "2.5" }, { "norm_topk_prob", "1" },
+        { "n_group", "1" }, { "topk_group", "1" }, { "tie_word_embeddings", "0" },
+    };
+    for (const auto& w : want) {
+        const char* v = meta.get(w.key);
+        if (!v || std::string(v) != w.val)
+            fprintf(stderr, "    %s = %s, want %s\n", w.key, v ? v : "(absent)", w.val);
+        CHECK(v && std::string(v) == w.val);
+    }
+
+    /* 24 tensors, the two stacks of 4 experts each spelled one by one: 30, none a GGUF name. */
+    CHECK_EQ(ck.tensors().size(), (size_t)30);
+    for (const SrcTensor& t : ck.tensors()) CHECK(t.name.rfind("blk.", 0) != 0);
+    auto same = [&](const char* name, const char* gname, std::vector<int64_t> shape) {
+        const SrcTensor* t = ck.find(name);
+        const GTensor& s = g.t(gname);
+        REQUIRE(t != nullptr);
+        CHECK(t->shape == shape);
+        CHECK_EQ(t->bytes, (int64_t)s.bytes.size());
+        CHECK_EQ(std::memcmp(t->data, s.bytes.data(), s.bytes.size()), 0);
+    };
+    same("backbone.embeddings.weight", "token_embd.weight", { 8, 64 });
+    same("lm_head.weight", "output.weight", { 8, 64 });
+    same("backbone.norm_f.weight", "output_norm.weight", { 64 });
+    same("backbone.layers.0.norm.weight", "blk.0.attn_norm.weight", { 64 });
+    same("backbone.layers.0.mixer.in_proj.weight", "blk.0.ssm_in.weight", { 26, 64 });
+    same("backbone.layers.0.mixer.conv1d.weight", "blk.0.ssm_conv1d.weight", { 16, 4 });
+    same("backbone.layers.0.mixer.conv1d.bias", "blk.0.ssm_conv1d.bias", { 16 });
+    same("backbone.layers.0.mixer.dt_bias", "blk.0.ssm_dt.bias", { 2 });
+    same("backbone.layers.0.mixer.D", "blk.0.ssm_d", { 2 });
+    same("backbone.layers.0.mixer.norm.weight", "blk.0.ssm_norm.weight", { 8 });
+    same("backbone.layers.0.mixer.out_proj.weight", "blk.0.ssm_out.weight", { 64, 8 });
+    same("backbone.layers.1.mixer.gate.weight", "blk.1.ffn_gate_inp.weight", { 4, 64 });
+    same("backbone.layers.1.mixer.gate.e_score_correction_bias", "blk.1.exp_probs_b.bias", { 4 });
+    same("backbone.layers.1.mixer.shared_experts.up_proj.weight", "blk.1.ffn_up_shexp.weight",
+         { 64, 64 });
+    same("backbone.layers.1.mixer.shared_experts.down_proj.weight", "blk.1.ffn_down_shexp.weight",
+         { 64, 64 });
+    same("backbone.layers.2.mixer.v_proj.weight", "blk.2.attn_v.weight", { 4, 64 });
+    same("backbone.layers.2.mixer.o_proj.weight", "blk.2.attn_output.weight", { 64, 8 });
+
+    const SrcTensor* al = ck.find("backbone.layers.0.mixer.A_log");
+    REQUIRE(al != nullptr);
+    CHECK_EQ(al->rad_dtype, (uint32_t)RAD_F32);
+    REQUIRE(al->shape == std::vector<int64_t>{ 2 });
+    CHECK_EQ(((const float*)al->data)[0], std::log(1.5f));
+    CHECK_EQ(((const float*)al->data)[1], std::log(0.25f));
+
+    /* Expert e: the e-th quarter of its stack, rank 2. */
+    for (const char* which : { "up_proj", "down_proj" }) {
+        const bool up = which[0] == 'u';
+        const GTensor& s = g.t(up ? "blk.1.ffn_up_exps.weight" : "blk.1.ffn_down_exps.weight");
+        const size_t eb = s.bytes.size() / 4;
+        for (int e = 0; e < 4; ++e) {
+            const SrcTensor* t =
+                ck.find("backbone.layers.1.mixer.experts." + std::to_string(e) + "." + which +
+                        ".weight");
+            REQUIRE(t != nullptr);
+            CHECK(t->shape == (up ? std::vector<int64_t>{ 32, 64 } : std::vector<int64_t>{ 64, 32 }));
+            CHECK_EQ(t->ggml, s.type);
+            CHECK_EQ(t->bytes, (int64_t)eb);
+            CHECK_EQ(std::memcmp(t->data, s.bytes.data() + e * eb, eb), 0);
+        }
+    }
+
+    /* q (2 heads) and k (1 head) of 4 rows: release row h*4 + i*2 + j is GGUF row h*4 + 2j + i. */
+    for (const char* which : { "q", "k" }) {
+        const bool q = which[0] == 'q';
+        const SrcTensor* t = ck.find(std::string("backbone.layers.2.mixer.") + which + "_proj.weight");
+        const GTensor& s = g.t(q ? "blk.2.attn_q.weight" : "blk.2.attn_k.weight");
+        REQUIRE(t != nullptr);
+        const int64_t heads = q ? 2 : 1, rb = 2 * 24;
+        REQUIRE_EQ(t->bytes, (int64_t)s.bytes.size());
+        CHECK(t->shape == (std::vector<int64_t>{ heads * 4, 64 }));
+        int bad = 0;
+        for (int64_t h = 0; h < heads; ++h)
+            for (int64_t i = 0; i < 2; ++i)
+                for (int64_t j = 0; j < 2; ++j)
+                    bad += std::memcmp((const uint8_t*)t->data + (h * 4 + i * 2 + j) * rb,
+                                       s.bytes.data() + (h * 4 + 2 * j + i) * rb, (size_t)rb) != 0;
+        CHECK_EQ(bad, 0);
+    }
+
+    /* The plugin's row maps over in_proj: each a run of whole block rows, imported as its planes. */
+    Program prog;
+    prog.name_map.push_back(map("in", RAD_MAP_COPY, { "backbone.layers.0.mixer.in_proj.weight" }));
+    const struct { const char* name; int first; int rows; } parts[] = {
+        { "z", 0, 8 }, { "xbc", 8, 16 }, { "dt", 24, 2 } };
+    for (const auto& p : parts) {
+        RadNameMap m = map(p.name, RAD_MAP_ROWS, { "backbone.layers.0.mixer.in_proj.weight" });
+        m.src_index[0] = p.first;
+        m.src_rows[0] = p.rows;
+        prog.name_map.push_back(m);
+    }
+    std::string why;
+    CkptWeight whole;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "in", false, &whole, &why), RAD_OK);
+    const std::vector<float> all = plane_values(whole);
+    for (const auto& p : parts) {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, p.name, false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        CHECK(rad_enc_equal(&w.enc, &whole.enc));
+        CHECK_EQ(w.rows, (int64_t)p.rows);
+        const std::vector<float> v = plane_values(w);
+        CHECK(std::equal(v.begin(), v.end(), all.begin() + p.first * 64));
+    }
+}
+
+/* What the reader cannot place is refused by name, never dropped: a projection bias, a fused QKV,
+ * an unknown tensor, MTP layers, a positive ssm_a, an attention scale other than 1/sqrt(head_dim)
+ * and a per-layer expert width (Puzzle). */
+TEST(a_nemotron_h_moe_gguf_refuses_what_it_cannot_place) {
+    const std::string dir = fresh_dir();
+    int i = 0;
+    auto refused = [&](NemoGguf g, int want, const char* what) {
+        const std::string path = dir + "/m" + std::to_string(i++) + ".gguf";
+        write_gguf(path, g.kvs, g.ts);
+        Checkpoint ck;
+        const int rc = ck.open(path);
+        if (rc != want) fprintf(stderr, "    %s: rc %d, want %d\n", what, rc, want);
+        CHECK_EQ(rc, want);
+    };
+    {
+        NemoGguf g = nemo_gguf();
+        g.ts.push_back(f32_tensor("blk.2.attn_q.bias", { 8 }));
+        refused(g, RAD_E_UNSUPPORTED, "attn_q.bias");
+    }
+    {
+        NemoGguf g = nemo_gguf();
+        g.ts.push_back(random_blocks("blk.2.attn_qkv.weight", 7, { 64, 16 }, 20));
+        g.drop("blk.2.attn_q.weight");
+        g.drop("blk.2.attn_k.weight");
+        g.drop("blk.2.attn_v.weight");
+        refused(g, RAD_E_UNSUPPORTED, "attn_qkv");
+    }
+    {
+        NemoGguf g = nemo_gguf();
+        g.ts.push_back(f32_tensor("blk.0.ssm_mystery", { 2 }));
+        refused(g, RAD_E_UNSUPPORTED, "unknown");
+    }
+    {
+        NemoGguf g = nemo_gguf();
+        g.set("nemotron_h_moe.nextn_predict_layers", 4, 1);
+        refused(g, RAD_E_UNSUPPORTED, "MTP");
+    }
+    {
+        NemoGguf g = nemo_gguf();
+        g.drop("blk.0.ssm_a");
+        g.ts.push_back(f32_tensor("blk.0.ssm_a", { 1, 2 }, { -1.5f, 0.25f }));
+        refused(g, RAD_E_FORMAT, "ssm_a > 0");
+    }
+    {
+        NemoGguf g = nemo_gguf();
+        g.set("nemotron_h_moe.attention.scale", 6, 0.3);
+        refused(g, RAD_E_UNSUPPORTED, "attention.scale");
+    }
+    {
+        NemoGguf g = nemo_gguf();
+        g.set("nemotron_h_moe.expert_feed_forward_length", 4, 64);
+        refused(g, RAD_E_UNSUPPORTED, "Puzzle widths");
+    }
+    /* And the cut itself opens: each refusal above is its change alone. */
+    refused(nemo_gguf(), RAD_OK, "the cut");
 }
 
 /* llama.cpp stores the delta net's value heads tiled (GGUF head r*Hk + k is the release's k*R + r);

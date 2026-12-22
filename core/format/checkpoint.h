@@ -355,6 +355,12 @@ private:
      * multipliers, the per-head vocabulary sizes and their prefix-sum offsets. The plugin reads
      * them as int64 weights, so this adds the three small tensors under the names it declares. */
     int qwen4exp_layouts();
+    /* The Nemotron-H MoE GGUF (llama.cpp's nemotron_h_moe) spelled as the release's checkpoint,
+     * which arch/nemotronh reads: each tensor under its config.json-era name, the routed stacks
+     * as one view an expert, ssm_a (llama.cpp's -exp(A_log)) logged back to A_log, the Mamba
+     * vectors and the norm's groups in the release's shapes, and the q and k rows llama.cpp
+     * permutes for its rotary put back. Every GGUF tensor is spelled or refused by name. */
+    int nemotronh_layouts();
     /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
      * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
      * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the
