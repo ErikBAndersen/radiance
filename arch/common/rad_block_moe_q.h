@@ -437,6 +437,12 @@ struct MoeQ {
         const char* expert_gate = "gate_proj";
         const char* expert_up   = "up_proj";
         const char* expert_down = "down_proj";
+        /* Ungated experts stored one by one whose intermediate width is not whole 128-column scale
+         * blocks (Nemotron-3-Nano and Cascade-3: 1856): the width they are served at, each
+         * `up_proj` zero-padded in rows and each `down_proj` in columns up to it (RAD_MAP_PAD).
+         * Exact, since relu(0)^2 = 0 and zero columns of down add nothing; Config::n_ff_exp is
+         * then this width. 0: as stored. */
+        int64_t     expert_pad  = 0;
         const char* shared      = nullptr;   /* prefix; ".{gate,up,down}_proj.weight" */
         /* Stacked checkpoints (recent releases) store all experts in two tensors:
          * `mlp.experts.gate_up_proj` [n_expert, 2*n_ff, n_embd] and `mlp.experts.down_proj`
@@ -931,8 +937,12 @@ inline int moe_map_gate_up(RadBuilder* b, Names& nm, const MoeQ::Src& src, const
     if (src.experts_gate_up) return map_slice(b, guw, src.experts_gate_up, (int)ge);
     if (src.experts_gate && src.experts_up)
         return map_slice_concat(b, guw, {src.experts_gate, src.experts_up}, (int)ge);
-    /* Ungated experts (Nemotron-H) have no gate_proj: the first GEMM is up_proj alone. */
-    if (ungated) return map_copy(b, guw, nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_up));
+    /* Ungated experts (Nemotron-H) have no gate_proj: the first GEMM is up_proj alone, its rows
+     * zero-padded to Src::expert_pad when that is set. */
+    if (ungated) {
+        const char* up = nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_up);
+        return src.expert_pad > 0 ? map_pad(b, guw, up, 0, src.expert_pad) : map_copy(b, guw, up);
+    }
     return map_concat(b, guw, {nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_gate),
                                 nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_up)});
 }
@@ -942,7 +952,8 @@ inline int moe_map_expert(RadBuilder* b, Names& nm, const MoeQ::Src& src, const 
     if (gate_up) RAD_ARCH_TRY(moe_map_gate_up(b, nm, src, guw, ge, src.cfg.ungated));
     if (src.experts_gate_up || src.experts_gate)
         return map_slice(b, dnw, src.experts_down, (int)ge);
-    return map_copy(b, dnw, nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_down));
+    const char* down = nm.ckpt("%s.%lld.%s.weight", src.experts, ge, src.expert_down);
+    return src.expert_pad > 0 ? map_pad(b, dnw, down, 1, src.expert_pad) : map_copy(b, dnw, down);
 }
 
 inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* cfg) {
@@ -952,6 +963,13 @@ inline int MoeQ::probe(RadBuilder* b, Names& nm, int l, const Src& src, Config* 
         (split_stack && (!src.experts_gate || !src.experts_up || !src.experts_down ||
                          src.experts)) ||
         (src.experts_gate_up && (!src.experts_down || src.experts))) return RAD_E_INVAL;
+    /* The pad (Src::expert_pad) maps ungated experts stored one by one; the converter refuses a
+     * pad narrower than the stored expert (RAD_MAP_PAD). */
+    if (src.expert_pad < 0 || (src.expert_pad > 0 && (!cfg->ungated || !src.experts))) {
+        fprintf(stderr, "radiance: layer %d: an expert pad (%lld columns) is for ungated experts "
+                        "stored one by one\n", l, (long long)src.expert_pad);
+        return RAD_E_INVAL;
+    }
     /* The caller names the expert in model numbering (the first this rank owns under expert
      * parallelism); declare() skips the ones mapped here.
      *
