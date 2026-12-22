@@ -39,7 +39,11 @@
 #include <optional>
 #include <thread>
 
+#include <sys/stat.h>
 #include <sys/statvfs.h>
+#ifdef __linux__
+#include <sys/statfs.h>
+#endif
 #include <unistd.h>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -423,8 +427,9 @@ private:
 
     /* What a model is doing, at most one thing at a time, so no other work on it starts meanwhile.
      * kEvict: it leaves or gives room (its ttl ran out, an admin park, or another worker taking
-     * room from it). */
-    enum Op { kIdle = 0, kLoad, kRestore, kEvict, kUnload, kFill, kYield };
+     * room from it). kUnloadIdle: --prefix-cache-ttl-stop reached; a one-model process exits after
+     * the graceful unload rather than keeping an empty listener. */
+    enum Op { kIdle = 0, kLoad, kRestore, kEvict, kUnload, kUnloadIdle, kFill, kYield };
     /* Who asked a load or restore to stop: none, an admin load's client that left (it stops only
      * if still nothing demands the model at its next safe point), the same once that point has
      * stopped it (it stays stopped), or an unload (it stops). */
@@ -700,10 +705,14 @@ private:
     std::vector<Resident> residents(const Model* except);
     void   reap();
     void   ttl_tick();
+    /* --prefix-cache-ttl-stop: unload an idle model at its prefix-cache TTL instead of letting
+     * the engine expire the cached conversations. */
+    void   prefix_ttl_tick();
     /* Why reload would refuse `text` as the fleet's file, or empty with it parsed into *out;
      * `origin` names the text in messages. Changes nothing: reload acts on it and
      * POST /admin/reload/check answers with it. */
-    std::string check(const std::string& text, const std::string& origin, FleetConfig* out);
+    std::string check(const std::string& text, const std::string& origin, FleetConfig* out,
+                      bool dry_run = false);
     std::string reload();
     void   stop_all();
     void   add_routes();
@@ -715,6 +724,10 @@ private:
     void   history_loop();
     json   placement(const std::string& name);
     std::string describe(const std::string& name);
+    /* Front::set_counter's server for a model not loaded (Engine::prompt_server), built once per
+     * identity of its entry (CapsCache::identity: its flags, cards and file). A model that has
+     * none is remembered as such, so its file is read once. */
+    std::shared_ptr<server::Server> counter(const std::string& name);
     /* Adapters a resident model serves from memory: the names /v1/models lists as its cards. */
     std::vector<std::string> adapters_of(const std::string& name);
     std::string metrics();
@@ -746,6 +759,14 @@ private:
     const OperatorView op_;
     /* What each model did when it last opened, across restarts (server.capabilities-cache). */
     CapsCache          caps_cache_;
+    /* counter()'s servers, the few last asked; each holds a vocabulary and a compiled template. */
+    struct Counter {
+        std::string                     identity;
+        std::shared_ptr<server::Server> srv;
+        uint64_t                        used_ns = 0;
+    };
+    std::mutex                     counters_mu_;
+    std::map<std::string, Counter> counters_;
     /* Startup-immutable (reload refuses card-headroom-mib changes), read locklessly from engines
      * and background threads so `fc_ = std::move(nf)` in reload() cannot race on it. */
     const std::map<int, int64_t> card_headroom_mib_;
@@ -811,10 +832,15 @@ Fleet::Fleet(FleetConfig fc)
     publish_view();
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
     dev_pinned_numa_node.store(fc_.pinned_numa_node, std::memory_order_relaxed);
+    dev_pinned_numa_bind.store(fc_.pinned_numa_bind, std::memory_order_relaxed);
     sweep_buffers_keep(fc_.keep_sweep_buffers_enabled());
     if (fc_.pinned_numa_node >= 0)
-        RAD_INFO("memory: pinned host memory prefers NUMA node %d (memory.pinned-numa-node), "
-                 "not the node nearest each card", fc_.pinned_numa_node);
+        RAD_INFO("memory: pinned host memory %s NUMA node %d (memory.pinned-numa-node), "
+                 "not the node nearest each card",
+                 fc_.pinned_numa_bind ? "binds to" : "prefers", fc_.pinned_numa_node);
+    else if (fc_.pinned_numa_bind)
+        RAD_INFO("memory: pinned host memory binds to each card's NUMA node "
+                 "(memory.pinned-numa-policy: bind)");
     bool any = false;
     int64_t head = 0;
     for (const ModelEntry& e : fc_.models) {
@@ -1876,6 +1902,11 @@ int Fleet::park(Model& m, const std::map<int, int64_t>& want, const std::string&
     req.want = want;
     req.host_budget = host_room();
     req.dir = fc_.disk_tier;
+    /* park: {weights: ram}: the weights its container rebuilds take host copies with what is left
+     * past the park's own copies (those have no other, so they come first), less a slack for the
+     * load this park makes room for. Nothing is evicted for them: they are copies of copies. */
+    if (m.entry.park.weights == ParkSpec::Weights::Ram)
+        req.refill_budget = std::max<int64_t>(req.host_budget - copy - kFillSlack, 0);
     PageResult got;
     std::string w;
     if (const int rc = m.engine->park(fc_.drain_timeout_ms, req, &got, &w); rc < 0) {
@@ -2047,9 +2078,11 @@ void Fleet::start_promote(Model& m) {
     Engine* const eng = m.engine.get();   /* park and unload join this thread first */
     /* Weights read in place move on only into free memory, never into room another model is
      * owed; unbounded otherwise (the restore's room holds them). */
+    std::vector<int> promote_cards;
     std::function<int64_t()> cap = [] { return INT64_MAX; };
     {
         std::lock_guard<std::mutex> lk(mu_);
+        promote_cards = m.cards;
         if (m.in_place) cap = [this, cards = m.cards] { return free_room(cards); };
     }
     const bool capped = cap() != INT64_MAX;
@@ -2059,7 +2092,7 @@ void Fleet::start_promote(Model& m) {
         m.spill.join();
     }
     m.new_spill_flags();
-    m.spill = std::thread([this, owner, name, eng, cap, capped, abort = m.spill_abort, done = m.spill_done,
+    m.spill = std::thread([this, owner, name, eng, promote_cards, cap, capped, abort = m.spill_abort, done = m.spill_done,
                            end = m.spill_end] {
         const SetOnExit ended{ *end };
         /* A GiB at a time, each batch swapped in between two steps. One that finds no device
@@ -2087,8 +2120,11 @@ void Fleet::start_promote(Model& m) {
             if (room < kPromoteChunk) break;
             const int64_t batch = room == INT64_MAX ? kPromoteBatch
                                                     : std::min(room - kPromoteChunk, kPromoteBatch);
-            const int64_t n = dev_page_promote(owner, batch,
-                                               [eng](const std::function<int()>& fn) { return eng->run_quiet(fn); });
+            const int64_t n = dev_page_promote(
+                owner, batch,
+                [eng](const std::function<int()>& fn) { return eng->run_quiet(fn); },
+                [promote_cards](const std::function<int()>& fn) { return run_with_card_pause(promote_cards, fn); },
+                [promote_cards](const std::function<int()>& fn) { return run_with_step_lock(promote_cards, fn); });
             if (n == 0) break;
             if (n < 0) {
                 if (++fails > 50) break;
@@ -2311,13 +2347,20 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
     };
     if (fits()) return true;
     /* Idle staging pools (sweep rings/windows, paging scratch) and glibc arenas first: they belong
-     * to no model and returning them costs no eviction (#718). */
-    trim_host_caches(/*drop_pinned_pools=*/true);
+     * to no model and returning them costs no eviction (#718). Pause active GPU steps around the
+     * pinned-pool unlocks so KFD never evicts running kernels mid-flight. */
+    (void)run_with_all_cards_pause([&] {
+        trim_host_caches(/*drop_pinned_pools=*/true);
+        return RAD_OK;
+    });
     if (fits()) return true;
     /* Kept copies first: they cost the next park a copy, nothing more. */
     for (auto& m : models_) {
         if (m.get() == keep || m->op.load() != kIdle || !m->engine || m->parked) continue;
-        dev_page_drop_copies(m->engine->owner());
+        (void)run_with_card_pause(m->cards, [&] {
+            dev_page_drop_copies(m->engine->owner());
+            return RAD_OK;
+        });
         if (fits()) return true;
     }
     std::vector<Model*> parked;
@@ -2344,7 +2387,10 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
         if (!m->op.compare_exchange_strong(expect, kEvict)) continue;
         if (m->engine && m->parked) {
             join_spill(*m);
-            dev_page_drop_host(m->engine->owner());
+            (void)run_with_card_pause(m->cards, [&] {
+                dev_page_drop_host(m->engine->owner());
+                return RAD_OK;
+            });
         }
         m->op.store(kIdle);
         if (fits()) return true;
@@ -2363,7 +2409,10 @@ bool Fleet::make_host_room(int64_t need, const Model* keep, bool force, bool unl
                 const auto t0 = std::chrono::steady_clock::now();
                 const int64_t n = dev_page_spill(m->engine->owner(), fc_.disk_tier);
                 if (n >= 0) {
-                    dev_page_drop_host(m->engine->owner());
+                    (void)run_with_card_pause(m->cards, [&] {
+                        dev_page_drop_host(m->engine->owner());
+                        return RAD_OK;
+                    });
                     if (n > 0)
                         RAD_INFO("model %s: %s of its parked copies written to disk in %.1f s for host room",
                                  m->entry.name.c_str(), humanb(n).c_str(), secs_since(t0));
@@ -2783,6 +2832,22 @@ bool Fleet::start_op(Model& m, int op) {
         if (op == kLoad) load_op(m);
         else if (op == kRestore) restore_op(m);
         else if (op == kEvict) park_op(m, "idle for its ttl");
+        else if (op == kUnloadIdle) {
+            const bool gone = unload(m, fc_.drain_timeout_ms,
+                                     "its prefix cache went unused for its ttl");
+            /* A one-model process leaves entirely, so the idle server gives its cards back and
+             * the launcher starts a fresh one on the next request. A multi-model process keeps
+             * serving the others; this model comes back on demand. */
+            if (gone && models_.size() == 1 && !g_stop.load() &&
+                !m.pinned.load(std::memory_order_acquire)) {
+                const server::Front::Activity a = front_.activity(m.entry.name);
+                if (a.leases == 0 && a.waiting == 0) {
+                    RAD_INFO("model %s: prefix cache idle; stopping the server (the next request "
+                             "loads it again)", m.entry.name.c_str());
+                    g_stop.store(true);
+                }
+            }
+        }
         else if (op == kFill) fill_op(m);
         else if (op == kYield) yield_op(m);
         /* A cancel asked up to the moment the op goes idle is seen here, past the last safe point. */
@@ -2970,19 +3035,33 @@ void Fleet::restore_op(Model& m) {
      * unpark() / unpark_live(). */
     join_spill(m);
     std::string w;
-    /* Its snapshot store, if a squeeze on host memory released it, is pinned again first. */
-    if (const int64_t pin = m.engine->host_spare_released(); pin > 0) (void)make_host_room(pin, &m);
+    /* Its snapshot store (if a squeeze on host memory released it) and the refill staging buffer
+     * both pin host memory inside unpark(). Make room aggressively (spilling parked copies to
+     * disk and unloading idle models if needed) and reserve the combined amount; if the host
+     * still cannot stay above host_floor_, unload and hand off to load_op() rather than pinning
+     * straight into the kernel OOM killer. */
+    const int64_t pin = m.engine->host_spare_released();
+    const int64_t need_host = pin + Engine::kRefillHost;
+    if (!make_host_room(need_host, &m, /*force=*/true, /*unload_parked=*/true)) {
+        RAD_INFO("model %s: no host room for %s restore pin above host floor; it loads fresh",
+                 m.entry.name.c_str(), humanb(need_host).c_str());
+        if (!unload(m, 0, "no host room for its restore")) {
+            front_.fail(m.entry.name, "device fence prevents restore reload", "load_failed", 15000);
+            return;
+        }
+        room.unlock();
+        in_flight.reset();
+        load_op(m);
+        return;
+    }
     /* park.restore live, or a one-step model read in place: it serves at once, what is parked in
      * host memory read in place until it is moved. */
     int64_t live = 0;
-    /* Room for the refill of its weights from the container while it runs, held against other
-     * pins meanwhile. */
-    (void)make_host_room(Engine::kRefillHost, &m);
-    host_reserve_.fetch_add(Engine::kRefillHost);
+    host_reserve_.fetch_add(need_host);
     const int urc = m.entry.park.restore == ParkSpec::Restore::Live || in_place
                         ? m.engine->unpark_live(&w, &live)
                         : m.engine->unpark(&w);
-    host_reserve_.fetch_sub(Engine::kRefillHost);
+    host_reserve_.fetch_sub(need_host);
     if (urc < 0) {
         RAD_ERR("model %s: could not come back: %s", m.entry.name.c_str(), w.c_str());
         if (!unload(m, 0, "it could not come back")) {
@@ -3710,6 +3789,57 @@ void Fleet::reap() {
     }
 }
 
+/* --prefix-cache-ttl-stop: normal TTL expiry still discards older conversations, but the engine
+ * keeps the last cached conversation instead of expiring it and reports that here. The idle model is then
+ * unloaded gracefully: unload() drains it, serve() writes --prefix-cache-save, and the next request
+ * loads the model and its cache again. Every other expired entry still leaves as usual. A together
+ * group leaves as one, as for the model ttl below; a kept (pinned or held) model and a parked one
+ * stay. */
+void Fleet::prefix_ttl_tick() {
+    for (auto& mp : models_) {
+        std::unique_lock<std::recursive_mutex> room(room_mu_, std::try_to_lock);
+        if (!room.owns_lock()) return;
+        Model& m = *mp;
+        const Config& c = m.entry.cfg;
+        if (!c.prefix_cache_ttl_stop || c.prefix_cache_ttl <= 0 || c.prefix_cache_save.empty())
+            continue;
+        if (m.op.load() != kIdle || !m.engine || m.parked || m.entry.pin) continue;
+        if (!m.engine->prefix_ttl_stop_pending()) continue;
+        const server::Front::Activity a = front_.activity(m.entry.name);
+        if (a.leases > 0 || a.waiting > 0 || m.engine->background_jobs() > 0) continue;
+        /* A together group leaves as one: do not unload while a loaded partner is active, has no
+         * prefix-cache-ttl-stop of its own, or has not reached its own last-entry expiry. */
+        bool partner_kept = false;
+        for (const std::string& p : group_partners(m.entry.name, Group::Kind::Together)) {
+            Model* pm = find(p);
+            if (!pm || pm == &m) continue;
+            if (pm->op.load() != kIdle) { partner_kept = true; break; }
+            if (!pm->engine || pm->parked) continue;
+            if (pm->entry.pin) { partner_kept = true; break; }
+            const Config& pc = pm->entry.cfg;
+            if (!pc.prefix_cache_ttl_stop || pc.prefix_cache_ttl <= 0 ||
+                pc.prefix_cache_save.empty()) {
+                partner_kept = true;
+                break;
+            }
+            const server::Front::Activity pa = front_.activity(pm->entry.name);
+            if (pa.leases > 0 || pa.waiting > 0 ||
+                (pm->engine && pm->engine->background_jobs() > 0)) {
+                partner_kept = true;
+                break;
+            }
+            if (!pm->engine->prefix_ttl_stop_pending()) {
+                partner_kept = true;
+                break;
+            }
+        }
+        if (partner_kept) continue;
+        RAD_INFO("model %s: its last cached KV conversation would expire (prefix-cache-ttl): unloading it "
+                 "gracefully instead of discarding the last cache", m.entry.name.c_str());
+        (void)start_op(m, kUnloadIdle);
+    }
+}
+
 void Fleet::ttl_tick() {
     const uint64_t now = rad_mono_ns();
     for (auto& mp : models_) {
@@ -3746,25 +3876,23 @@ void Fleet::ttl_tick() {
     }
 }
 
-std::string Fleet::check(const std::string& text, const std::string& origin, FleetConfig* out) {
+std::string Fleet::check(const std::string& text, const std::string& origin, FleetConfig* out,
+                         bool dry_run) {
     FleetConfig& nf = *out;
     {
         LogErrors errors;
-        if (fleet::parse(text, origin, &nf) != RAD_OK)
+        if (fleet::parse(text, origin, &nf, dry_run) != RAD_OK)
             return "the file does not load: " + errors.text();
     }
     if (const std::string u = unsupported(nf); !u.empty())
         return "this build does not act on " + u + " yet";
-    {
-        LogErrors errors;
-        if (check_plugin_options(nf, false) != RAD_OK)
-            return errors.text().empty()
-                       ? "plugin-options do not match what the plugins declare (see the log)"
-                       : "plugin-options do not match what the plugins declare: " + errors.text();
-    }
     const Config& a = fc_.models.front().cfg;
     const Config& b = nf.models.front().cfg;
-    if (a.host != b.host || a.port != b.port || a.api_key != b.api_key ||
+    const bool api_key_changed = dry_run && !b.api_key_env.empty()
+                                     ? (a.api_key_env != b.api_key_env)
+                                     : (a.api_key != b.api_key || a.api_key_env != b.api_key_env);
+    if (a.host != b.host || a.port != b.port || api_key_changed ||
+        a.radiance_home != b.radiance_home || a.kernel_hierarchy != b.kernel_hierarchy ||
         a.http_threads != b.http_threads || a.cors != b.cors || a.allow_hosts != b.allow_hosts ||
         a.keyless_remote_access != b.keyless_remote_access ||
         a.http_read_timeout_s != b.http_read_timeout_s ||
@@ -3776,6 +3904,15 @@ std::string Fleet::check(const std::string& text, const std::string& origin, Fle
         nf.capabilities_cache != fc_.capabilities_cache ||
         nf.cards != fc_.cards)
         return "server: and cards: changes need a restart";
+    /* Validate plugin-options only after confirming radiance_home / kernel_hierarchy did not
+     * change, and never dlopen() during HTTP dry-run checks. */
+    {
+        LogErrors errors;
+        if (check_plugin_options(nf, false, /*allow_dlopen=*/!dry_run) != RAD_OK)
+            return errors.text().empty()
+                       ? "plugin-options do not match what the plugins declare (see the log)"
+                       : "plugin-options do not match what the plugins declare: " + errors.text();
+    }
     /* A loaded single-model engine has already split its pools against these reserves. */
     if (nf.card_headroom_mib != fc_.card_headroom_mib)
         return "memory.card-headroom-mib changes need a restart";
@@ -3939,11 +4076,42 @@ std::string Fleet::reload() {
     }
     dev_stuck_exit_ms.store(fc_.stuck_exit_ms, std::memory_order_relaxed);
     dev_pinned_numa_node.store(fc_.pinned_numa_node, std::memory_order_relaxed);
+    dev_pinned_numa_bind.store(fc_.pinned_numa_bind, std::memory_order_relaxed);
     sweep_buffers_keep(fc_.keep_sweep_buffers_enabled());
     for (const ModelEntry& e : fc_.models)
         if (e.pin || e.preload == ModelEntry::Preload::Yes) demand(e.name);
     RAD_INFO("reload: %s applied, %zu model(s)", fc_.path.c_str(), fc_.models.size());
     return "";
+}
+
+std::shared_ptr<server::Server> Fleet::counter(const std::string& name) {
+    ModelEntry e;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const Model* m = find(name);
+        if (!m) return nullptr;
+        e = m->entry;
+    }
+    /* Empty when the file is not there to read (a repository not fetched yet). */
+    const std::string id = CapsCache::identity(e);
+    if (id.empty()) return nullptr;
+    std::lock_guard<std::mutex> lk(counters_mu_);
+    Counter& c = counters_[name];
+    if (c.identity != id) {
+        c.identity = id;
+        if (Engine::prompt_server(e.cfg, &c.srv) == RAD_OK)
+            RAD_INFO("model %s: prompt token counts come from its tokenizer while it is not loaded",
+                     name.c_str());
+    }
+    c.used_ns = rad_mono_ns();
+    const std::shared_ptr<server::Server> s = c.srv;
+    constexpr size_t kKeep = 4;
+    while (counters_.size() > kKeep)
+        counters_.erase(std::min_element(counters_.begin(), counters_.end(),
+                                         [](const auto& a, const auto& b) {
+                                             return a.second.used_ns < b.second.used_ns;
+                                         }));
+    return s;
 }
 
 std::string Fleet::describe(const std::string& name) {
@@ -4086,7 +4254,8 @@ json Fleet::placement(const std::string& name) {
         { "restore", e.park.restore == ParkSpec::Restore::Full ? "full"
                      : e.park.restore == ParkSpec::Restore::Live ? "live" : "auto" },
         { "vram", e.park.vram == ParkSpec::Vram::Statics ? "statics"
-                  : e.park.vram == ParkSpec::Vram::Mib   ? "mib" : "none" }
+                  : e.park.vram == ParkSpec::Vram::Mib   ? "mib" : "none" },
+        { "weights", e.park.weights == ParkSpec::Weights::Ram ? "ram" : "container" }
     };
     return j;
 }
@@ -4350,8 +4519,27 @@ void Fleet::add_routes() {
     front_.route("GET", "/history", [this, guard, ok](const server::HttpRequest& q) {
         double since = 0;
         if (auto it = q.query.find("since"); it != q.query.end()) since = std::strtod(it->second.c_str(), nullptr);
-        if (auto it = q.query.find("model"); it != q.query.end() && !it->second.empty())
-            return server::HttpResponse::json_body(200, history_.model_body(it->second, since));
+        if (auto it = q.query.find("model"); it != q.query.end() && !it->second.empty()) {
+            std::string body = history_.model_body(it->second, since);
+            if (!operator_ok(q)) {
+                try {
+                    json h = json::parse(body);
+                    if (h.is_object() && h.contains("live") && h["live"].is_object() &&
+                        h["live"].contains("control_vector") && h["live"]["control_vector"].is_object()) {
+                        json& cv = h["live"]["control_vector"];
+                        cv.erase("file");
+                        cv.erase("source");
+                        if (cv.contains("slots") && cv["slots"].is_array()) {
+                            for (json& sl : cv["slots"]) {
+                                if (sl.is_object()) { sl.erase("file"); sl.erase("source"); }
+                            }
+                        }
+                        body = h.dump();
+                    }
+                } catch (const std::exception&) {}
+            }
+            return server::HttpResponse::json_body(200, std::move(body));
+        }
         if (auto g = guard(q)) return *g;
         return server::HttpResponse::json_body(200, history_.fleet_body(since));
     });
@@ -4547,10 +4735,13 @@ void Fleet::add_routes() {
      * itself. */
     front_.route("POST", "/admin/reload/check", [this, guard, ok, bad, run_cmd](const server::HttpRequest& q) {
         if (auto g = guard(q)) return *g;
+        constexpr size_t kMaxCheckBytes = 1u << 20;
+        if (q.body.size() > kMaxCheckBytes)
+            return bad(q, 413, "reload check body exceeds 1 MiB");
         auto out = std::make_shared<json>(json{ { "models", json::array() }, { "virtual", json::array() } });
         const auto r = run_cmd([this, out, text = q.body] {
             FleetConfig nf;
-            const std::string why = check(text, "<request body>", &nf);
+            const std::string why = check(text, "<request body>", &nf, /*dry_run=*/true);
             if (why.empty()) {
                 for (const ModelEntry& e : nf.models) (*out)["models"].push_back(e.name);
                 for (const VirtualEntry& v : nf.virtuals) (*out)["virtual"].push_back(v.name);
@@ -4615,6 +4806,7 @@ void Fleet::loop() {
                 m->spill.join();
         }
         reap();
+        prefix_ttl_tick();
         ttl_tick();
         /* A request for a warm model makes it an ordinary one. */
         for (auto& m : models_)
@@ -4741,6 +4933,16 @@ int Fleet::run() {
      * radiance-park-PID-N.bin (pageable chunks) and radiance-vmem-PID-N.bin (elastic ranges)
      * of a PID that no longer runs. */
     if (!fc_.disk_tier.empty()) {
+#ifdef __linux__
+        struct statfs sfs {};
+        if (statfs(fc_.disk_tier.c_str(), &sfs) == 0 &&
+            ((long)sfs.f_type == 0x01021994L || (long)sfs.f_type == 0x858458f6L)) {
+            RAD_WARN("memory.disk-tier: %s is on a tmpfs/ramfs (backed by host RAM); "
+                     "spilled park and prefix-cache files consume host RAM beside pinned memory "
+                     "and can trigger OOM unless memory.host-mib leaves headroom for them",
+                     fc_.disk_tier.c_str());
+        }
+#endif
         namespace fs = std::filesystem;
         std::error_code ec;
         for (const auto& f : fs::directory_iterator(fc_.disk_tier, ec)) {
@@ -4748,8 +4950,12 @@ int Fleet::run() {
             long long pid = 0;
             if ((std::sscanf(n.c_str(), "radiance-park-%lld-", &pid) == 1 ||
                  std::sscanf(n.c_str(), "radiance-vmem-%lld-", &pid) == 1) && pid > 0 &&
-                kill((pid_t)pid, 0) != 0 && errno == ESRCH)
-                fs::remove(f.path(), ec);
+                kill((pid_t)pid, 0) != 0 && errno == ESRCH) {
+                struct stat st{};
+                if (::lstat(f.path().c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+                    st.st_uid == ::geteuid())
+                    fs::remove(f.path(), ec);
+            }
         }
     }
     struct sigaction sa {};
@@ -4792,6 +4998,7 @@ int Fleet::run() {
      * operator_ok predicate add_routes' guard reads, keyed deployments always. */
     front_.set_operator_rule([this](const server::HttpRequest& q) { return operator_ok(q); });
     front_.set_describe([this](const std::string& n) { return describe(n); });
+    front_.set_counter([this](const std::string& n) { return counter(n); });
     front_.set_metrics([this] { return metrics(); });
     add_routes();
     const std::vector<int> qcards = startup_queue_cards();

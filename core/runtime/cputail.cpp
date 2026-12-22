@@ -984,9 +984,9 @@ void ct_worker(CtState& x, int id) {
 }
 
 namespace {
-/* Ranks that already took a slice, by rank: the node they sit on and their slot among that node's. */
+/* Active tail instances that took a slice: the node they sit on and their slot among that node's. */
 std::mutex g_place_mu;
-std::map<int, std::pair<int, int>> g_place;
+std::map<const CtState*, std::pair<int, int>> g_place;
 
 /* The default placement for `x` (its card is `device`): fills x.cpus and logs it. Nothing to do
  * when RADIANCE_CPU_TAIL_CPU0 or a hybrid host's core lists decide. */
@@ -1017,10 +1017,10 @@ void ct_choose_cpus(CtState& x, int device) {
     int slot = 0;
     {
         std::lock_guard<std::mutex> lk(g_place_mu);
-        g_place.erase(x.rank);
+        g_place.erase(&x);
         for (const auto& kv : g_place)
             if (kv.second.first == t.node) slot = std::max(slot, kv.second.second + 1);
-        g_place[x.rank] = { t.node, slot };
+        g_place[&x] = { t.node, slot };
     }
     std::string how;
     x.cpus = ct_place_cpus(t, slot, x.nthr, &how);
@@ -1155,6 +1155,10 @@ void Ctx::ct_close() {
                  (unsigned long long)x.hst->checked_rows, rel, x.hst->max_abs);
     }
     ct_group_dead_release(x.group_key, x.group_dead);
+    {
+        std::lock_guard<std::mutex> lk(g_place_mu);
+        g_place.erase(&x);
+    }
     ct_free(x);
     ct_.reset();
 }
