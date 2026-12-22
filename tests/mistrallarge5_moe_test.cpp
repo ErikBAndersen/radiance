@@ -597,8 +597,6 @@ TEST(mistrallarge5_moe_posts_to_the_cpu_tail_with_the_sort_inverse) {
     CHECK_EQ(d.format, (int)RAD_CPU_TAIL_FMT_MXFP4_RELU2);
     CHECK_EQ((int)d.top_k, 10);
     CHECK_EQ((int)d.n_reg, 512);
-    CHECK_EQ(d.block_fmt[0], 8);
-    CHECK_EQ(d.block_fmt[1], 8);
     CHECK(d.inv != 0);
     CHECK_EQ(d.inv, r.w.moe.inv);
 }

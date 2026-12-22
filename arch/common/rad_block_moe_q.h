@@ -3019,8 +3019,6 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
         d.wq[0] = ct_wq[0]; d.wq[1] = ct_wq[1]; d.wmax = c.n_ff_exp;
         d.parts = ct_parts.data();
         d.format = ct_fmt;
-        d.n_handles = 4;
-        d.block_fmt[0] = (int32_t)cohorts[0].s[0].f; d.block_fmt[1] = (int32_t)cohorts[0].s[1].f;
         d.sorted = w.sorted; d.inv = gather_inv ? w.inv : 0; d.eoff = w.eoff; d.aq = gin_q; d.as = gin_s;
         ct_posted = rad_cpu_tail_post(c_, &d) > 0;
     }
