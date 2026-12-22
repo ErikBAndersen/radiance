@@ -1126,9 +1126,10 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
                                         xs->stall_layer, (unsigned long long)xs->stall_after).c_str()
                                   : "");
     if (xs->rescue)
-        RAD_INFO("rank %d: cpu tail: RADIANCE_CPU_TAIL_RESCUE=1 (fork only): formats with no on-card "
-                 "recompute are served; their merge waits %llu ms for the CPU and then recomputes "
-                 "nothing", rank_, xs->rescue_limit / xs->wall_khz);
+        RAD_INFO("rank %d: cpu tail: RADIANCE_CPU_TAIL_RESCUE=1: formats with no on-card recompute "
+                 "yet are served; their merge waits up to %llu ms for the CPU and then recomputes "
+                 "nothing, so a stuck CPU stalls the request", rank_,
+                 xs->rescue_limit / xs->wall_khz);
     ct_ = std::move(x);
 #endif
 }
@@ -1284,9 +1285,9 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
                       (int)d.format, ct_isa());
     } else if (!cf->card_fallback && !x.rescue) {
         fmt_no = 6;
-        fmt_why = fmt("format '%s' has no on-card recompute for a late CPU; RADIANCE_CPU_TAIL_RESCUE=1 "
-                      "(fork only) serves it without one: the merge then waits and a stuck CPU stalls "
-                      "the request", cf->name);
+        fmt_why = fmt("format '%s' has no on-card recompute for a late CPU yet, so it is opt-in: "
+                      "RADIANCE_CPU_TAIL_RESCUE=1 serves it, the merge then waits for the CPU and a "
+                      "stuck CPU stalls the request", cf->name);
     }
     for (int64_t e = 0; e < d.n_reg; ++e) {
         void** ent[4] = {};

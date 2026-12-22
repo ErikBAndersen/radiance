@@ -57,8 +57,9 @@ struct CtState {
     std::vector<int> cpus;             /* default placement: worker id -> CPU (-1: unpinned); empty: none */
     int      cap = kCtMaxJobs;
     int      check = 0;
-    /* RADIANCE_CPU_TAIL_RESCUE=1 (fork only, off by default): serve formats that have no on-card
-     * recompute (CtFormat::card_fallback false). The merge then waits for the CPU up to
+    /* RADIANCE_CPU_TAIL_RESCUE=1 (off by default): serve formats that have no on-card recompute
+     * yet (CtFormat::card_fallback false); it is opt-in because a late CPU then makes the merge
+     * wait instead of being covered by the card. The merge waits for the CPU up to
      * `rescue_limit` ticks and, past it, copies nothing and recomputes nothing; the engine's stall
      * watchdog fails the request. `no_fb` is set when such a layer posts: the merge is issued
      * without the fallback's buffer. */
