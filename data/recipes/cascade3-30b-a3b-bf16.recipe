@@ -1,0 +1,10 @@
+# cascade3-30b-a3b-bf16.recipe -- Nemotron-Labs-Cascade-3-30B-A3B (nemotron_h) at bf16: every weight
+# as the checkpoint holds it, the reference the quantised containers are measured against
+# (--kld-record). The nemotronh plugin serves the 1856-wide routed experts zero-padded to 1920, so
+# the container's experts are 3.4 % larger than the checkpoint's; the rule below only states that
+# they stay bf16. About 65 GB (61 GiB): two cards, or the host.
+#
+#   rad-convert <Nemotron-Labs-Cascade-3-30B-A3B> \
+#       --recipe data/recipes/cascade3-30b-a3b-bf16.recipe -o cascade3-30b-a3b-bf16.rad
+
+blk.*.ffn_*_exps.*.weight            cast dtype=bf16

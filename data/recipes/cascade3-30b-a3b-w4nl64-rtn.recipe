@@ -1,0 +1,28 @@
+# cascade3-30b-a3b-w4nl64-rtn.recipe -- Nemotron-Labs-Cascade-3-30B-A3B (nemotron_h; the geometry of
+# Nemotron-3-Nano-30B-A3B) from its bf16 checkpoint, data-free: the routed experts as rotated u4 codes
+# into the w4nl codebook with one E4M3 scale a (row, 64 of K) under a fixed f32 of 2^-13 (libr4d's
+# w4nl64a8h), rounded to nearest; every trunk linear rotated int8 with a bf16 scale a (row, 128 of K);
+# the rest as the checkpoint holds it: dt's 64 rows of in_proj (no whole 128-row scale block), the
+# convolution, A_log, dt_bias, D, the norms, the router, the embedding and lm_head (bf16).
+#
+#   rad-convert <Nemotron-Labs-Cascade-3-30B-A3B> \
+#       --recipe data/recipes/cascade3-30b-a3b-w4nl64-rtn.recipe -o cascade3-30b-a3b-w4nl64-rtn.rad
+#
+# The experts are 1856 wide; the nemotronh plugin serves them zero-padded to 1920 (fifteen 128-column
+# blocks), so the codes cover the padded width. The trunk is at 128 columns a scale, not IQ8R's 256:
+# the hidden width 2688 is 21 blocks of 128 and no whole number of 256. About 17 GiB.
+#
+# The bf16 reference for KL (rad-convert with no recipe, or the checkpoint directory served as it is)
+# needs two cards or the host.
+
+blk.*.ffn_gate_up_exps.*.weight      rtn  table=w4nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=search
+blk.*.ffn_down_exps.*.weight         rtn  table=w4nl group=64 scale=fp8_e4m3 scale2=f32 block2=*x* scale2_value=0.0001220703125 transform=fwht128 rule=search
+
+blk.*.ssm_in_z.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_in_xbc.weight              rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ssm_dt.weight                  cast dtype=bf16
+blk.*.ssm_out.weight                 rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_qkv.weight                rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.attn_output.weight             rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_up_shexp.weight            rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
