@@ -22502,6 +22502,459 @@ static void ds_mr_perf(const Plugin& pl, const char* mlist, int iters, const cha
                 nsum == 0 ? "NO DATA" : ndiff ? fmt("DIFFER at %d", ndiff).c_str() : "identical everywhere");
 }
 
+/* ---- the GGUF block family (r4d_ds41_ggml.hip) type by type: --ggcheck against libref, --perfgg timing.
+ *
+ * The types the dense-row and expert models in view store: q8_0 and q5_1 (32-value blocks), q4_K, q5_K and q6_K
+ * (256). Weights are random blocks whose f16 scales and mins are finite and moderate (2^-5 .. 2^-1, either
+ * sign), so every 32-value group counts at its own scale. The oracle is libref: its embed_lookup_ggml into f32
+ * (mult 1) gives each weight value exactly as llama.cpp's dequantize_row_<type> does, and the host sums those
+ * in double. The K extents are Nemotron-Labs-Cascade-3's (2688: q/k/v, in_proj, the up projections; 3712: the
+ * shared down; 1920: the routed down, padded) and Muse Glimmer 1.5's (6656; 19968: the down projection). */
+struct GgTy { const char* name; int qk, bb; int f16_at[2]; };
+static const GgTy kGgTys[] = {
+    { "q8_0", 32, 34, { 0, -1 } },  { "q5_1", 32, 24, { 0, 2 } },   { "q4_K", 256, 144, { 0, 2 } },
+    { "q5_K", 256, 176, { 0, 2 } }, { "q6_K", 256, 210, { 208, -1 } },
+};
+static void gg_blocks(std::vector<uint8_t>& hw, const GgTy& ty, int64_t rows, int64_t K, uint64_t seed) {
+    StXorShift64 rnd(seed);
+    const int64_t rb = K / ty.qk * ty.bb;
+    hw.resize((size_t)(rows * rb));
+    for (size_t i = 0; i < hw.size(); i += 8) { const uint64_t v = rnd(); std::memcpy(&hw[i], &v, std::min<size_t>(8, hw.size() - i)); }
+    for (int64_t b = 0; b < rows * (K / ty.qk); ++b)
+        for (int at : ty.f16_at) {
+            if (at < 0) continue;
+            const uint16_t h = (uint16_t)(((rnd() & 1) << 15) | ((10 + rnd() % 4) << 10) | (rnd() & 0x3ff));
+            std::memcpy(&hw[(size_t)(b * ty.bb + at)], &h, 2);
+        }
+}
+static std::vector<uint16_t> gg_acts(int64_t M, int64_t K, uint64_t seed) {
+    StXorShift64 rnd(seed);
+    std::vector<uint16_t> x((size_t)(M * K));
+    for (auto& v : x) v = h_to_bf16((float)((int)(rnd() % 4001) - 2000) / 1000.0f);
+    return x;
+}
+/* Probe rows: row g holds values only in the 32-value group g (none zero), so each output is one group's dot
+ * and a wrong code, scale or min anywhere in the row shows at full size. */
+static std::vector<uint16_t> gg_probe(int64_t K, uint64_t seed) {
+    StXorShift64 rnd(seed);
+    const int64_t G = K / 32;
+    std::vector<uint16_t> x((size_t)(G * K), 0);
+    for (int64_t g = 0; g < G; ++g)
+        for (int64_t k = 0; k < 32; ++k) {
+            const float v = (float)((int)(rnd() % 1900) + 100) / 1000.0f;
+            x[(size_t)(g * K + 32 * g + k)] = h_to_bf16(rnd() & 1 ? -v : v);
+        }
+    return x;
+}
+/* The oracle's values: libref's embed_lookup_ggml of every row into f32. */
+static bool gg_dequant(const GgTy& ty, const std::vector<uint8_t>& hw, int64_t N, int64_t K, std::vector<float>& wf) {
+    const RadKernelInfo* r = find_libref_row("embed_lookup_ggml");
+    if (!r) return false;
+    std::vector<int32_t> tok((size_t)N);
+    for (int64_t i = 0; i < N; ++i) tok[(size_t)i] = (int32_t)i;
+    wf.assign((size_t)(N * K), 0.0f);
+    std::vector<RadTensor> ts = { T(tok.data(), RAD_I32, { N }), T((void*)hw.data(), RAD_U8, { N, K / ty.qk * ty.bb }),
+                                  T(wf.data(), RAD_F32, { N, K }) };
+    std::vector<RadParam> ps = { PI("M", N), PI("n_vocab", N), PI("n_embd", K), PS("type", ty.name), PS("dtype", "f32") };
+    const RadArgs a = make_args(ts, ps);
+    return r->launch(&a, nullptr) == RAD_OK;
+}
+/* Per output (m, n): the double sum, sum |x w|, and sum |x| S (S: the largest |w| of the value's 32-group, the
+ * size of the WMMA's folded-min terms). */
+struct GgRef { std::vector<double> y, l1, ls; };
+static void gg_ref(const std::vector<uint16_t>& x, int64_t M, const std::vector<float>& wf, int64_t N, int64_t K,
+                   const std::vector<int32_t>* rowmap, GgRef& o) {
+    std::vector<float> gs((size_t)(N * (K / 32)));
+    for (int64_t n = 0; n < N; ++n)
+        for (int64_t g = 0; g < K / 32; ++g) {
+            float s = 0;
+            for (int k = 0; k < 32; ++k) s = std::max(s, std::fabs(wf[(size_t)(n * K + 32 * g + k)]));
+            gs[(size_t)(n * (K / 32) + g)] = s;
+        }
+    o.y.assign((size_t)(M * N), 0); o.l1.assign(o.y.size(), 0); o.ls.assign(o.y.size(), 0);
+    std::vector<int32_t> nz;
+    std::vector<double> xv;
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t xr = rowmap ? (*rowmap)[(size_t)m] : m;
+        if (xr < 0) continue;
+        nz.clear(); xv.clear();
+        for (int64_t k = 0; k < K; ++k) {
+            const double v = h_bf16(x[(size_t)(xr * K + k)]);
+            if (v != 0) { nz.push_back((int32_t)k); xv.push_back(v); }
+        }
+        for (int64_t n = 0; n < N; ++n) {
+            const float* wr = &wf[(size_t)(n * K)];
+            const float* g = &gs[(size_t)(n * (K / 32))];
+            double s = 0, a = 0, b = 0;
+            for (size_t j = 0; j < nz.size(); ++j) {
+                const double p = xv[j] * wr[nz[j]];
+                s += p; a += std::fabs(p); b += std::fabs(xv[j]) * g[nz[j] / 32];
+            }
+            o.y[(size_t)(m * N + n)] = s; o.l1[(size_t)(m * N + n)] = a; o.ls[(size_t)(m * N + n)] = b;
+        }
+    }
+}
+/* got (f32 or bf16 values) against the reference: |got - y| <= rel |y| + a l1 + b ls. Returns the count over;
+ * `worst` the largest error over its bound. */
+static int64_t gg_cmp(const std::vector<float>& got, const GgRef& r, double rel, double a, double b, double* worst,
+                      int64_t* first) {
+    int64_t bad = 0;
+    *worst = 0;
+    *first = -1;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double tol = rel * std::fabs(r.y[i]) + a * r.l1[i] + b * r.ls[i] + 1e-30;
+        const double e = std::isfinite(got[i]) ? std::fabs((double)got[i] - r.y[i]) / tol : 1e30;
+        if (e > *worst) *worst = e;
+        if (e > 1.0) { if (!bad) *first = (int64_t)i; ++bad; }
+    }
+    return bad;
+}
+
+struct GgShape { const char* name; int64_t N, K; };
+/* --ggcheck: N cut to 520 (two 256-row WMMA blocks and a tail, four 128-row tiles and a tail); K as served,
+ * and 128 (one slab: the WMMA kernel's odd count at its smallest). */
+static const GgShape kGgCheckShapes[] = {
+    { "c3_k2688", 520, 2688 }, { "c3_k3712", 520, 3712 }, { "c3_k1920", 520, 1920 },
+    { "gl_k6656", 520, 6656 }, { "gl_k19968", 520, 19968 }, { "k128", 520, 128 },
+};
+
+/* --ggcheck [types]: every row of the family for each type at each shape's K, on the card against libref:
+ *   probe-dec   logits_gemm_ggml (f32 out) over the probe rows in decode passes of <= 48 rows: within 2^-16 of
+ *               sum |x w| (the decode band's products are libref's values; a sum of 32 in f32);
+ *   probe-pre   the same probe rows in one pass (M = K / 32 > 48: the WMMA or the tiled kernel), f32 out:
+ *               within 2^-15 of sum |x| S (the WMMA folds the min and the code offset into one f32 term);
+ *   dense-dec   gemm_nt_ggml (bf16 out) over 48 random rows: within 2^-8 |y| + 2^-10 sum |x w|; and each row's
+ *               bits at M = 48, 8 and 3 equal to the row alone (the decode band's promise);
+ *   dense-pre   gemm_nt_ggml over 200 random rows: within 2^-8 |y| + 2^-10 sum |x| S;
+ *   moe-dec     moe_gemm_ggml, 8 experts at top-2, 24 tokens (48 sorted rows, the decode kernel), one slot dropped:
+ *               within the dense-dec bound, the dropped row zero; GGINFO: rows equal to gemm_nt_ggml's alone;
+ *   moe-pre     the same over 160 tokens (320 sorted rows: the WMMA or the tiled kernel): the dense-pre bound;
+ *   embed       embed_lookup_ggml of 37 ids (one negative, one past the table): bf16 of libref's value, exactly.
+ * One GGCHECK line a (type, shape); GGVERDICT at the end. */
+static void ds_gg_check(const Plugin& pl, const char* tlist) {
+    const std::string want = tlist && *tlist && std::strcmp(tlist, "all") ? tlist : "q8_0,q5_1,q4_K,q5_K,q6_K";
+    int planned = 0, done = 0, failed = 0;
+    std::printf("GGUF block family check against libref: probe and dense rows, decode band and prefill, experts, embedding\n");
+    for (const GgTy& ty : kGgTys) {
+        if (!mr_in(want.c_str(), ty.name)) continue;
+        const char* q = ty.qk == 256 ? "qk256" : "qk32";
+        const RadKernelInfo* rg = find(pl, fmt("gemm_nt_ggml_%s_gemv", q).c_str());
+        const RadKernelInfo* rl = find(pl, fmt("logits_gemm_ggml_%s_gemv", q).c_str());
+        const RadKernelInfo* rm = find(pl, fmt("moe_gemm_ggml_%s_gemv", q).c_str());
+        const RadKernelInfo* re = find(pl, fmt("embed_lookup_ggml_%s", q).c_str());
+        for (const GgShape& sh : kGgCheckShapes) {
+            if (sh.K % ty.qk) continue;
+            ++planned;
+            dfree_all();
+            const int64_t N = sh.N, K = sh.K, G = K / 32, rb = K / ty.qk * ty.bb;
+            std::string res, fails;
+            bool bad = false;
+            auto note = [&](const char* what, int64_t nbad, int64_t n, double worst, int64_t first) {
+                res += fmt(" %s %s (worst %.3g of bound%s);", what, nbad ? "FAIL" : "ok", worst,
+                           nbad ? fmt(", %lld of %lld over, first %lld", (long long)nbad, (long long)n, (long long)first).c_str() : "");
+                if (nbad) bad = true;
+            };
+            if (!rg || !rl || !rm || !re) { std::printf("  FAIL %s %s: a row is absent\n", ty.name, sh.name); ++g_fail; ++failed; continue; }
+            std::vector<uint8_t> hw;
+            gg_blocks(hw, ty, N, K, 0xC0FFEEull ^ (uint64_t)(K * 131 + ty.bb));
+            std::vector<float> wf;
+            if (!gg_dequant(ty, hw, N, K, wf)) { std::printf("  FAIL %s %s: libref embed_lookup_ggml (the oracle) refused\n", ty.name, sh.name); ++g_fail; ++failed; continue; }
+            void* d_w = dput(hw);
+            /* probe-dec and probe-pre (f32 out) */
+            {
+                const std::vector<uint16_t> xp = gg_probe(K, 0x5EEDull ^ (uint64_t)K);
+                GgRef r;
+                gg_ref(xp, G, wf, N, K, nullptr, r);
+                void* d_x = dput(xp), *d_y = dalloc((size_t)(G * N) * 4);
+                std::vector<float> got((size_t)(G * N), 0.0f);
+                int rc = RAD_OK;
+                for (int64_t m0 = 0; m0 < G && rc == RAD_OK; m0 += 48) {
+                    const int64_t M = std::min<int64_t>(48, G - m0);
+                    rc = st_r4d_launch(rl, { T((uint16_t*)d_x + m0 * K, RAD_BF16, { M, K }), T(d_w, RAD_U8, { N, rb }),
+                                         T((float*)d_y + m0 * N, RAD_F32, { M, N }) },
+                                   { PI("M", M), PI("n_vocab", N), PI("n_embd", K), PS("type", ty.name), PS("dtype", "bf16") });
+                }
+                double w = 0; int64_t f = -1;
+                if (rc != RAD_OK) { res += fmt(" probe-dec rc %d;", rc); bad = true; }
+                else { dget_into(d_y, got); note("probe-dec", gg_cmp(got, r, 0, 0x1p-16, 0, &w, &f), (int64_t)got.size(), w, f); }
+                st_memset(d_y, 0xff, (size_t)(G * N) * 4);
+                rc = st_r4d_launch(rl, { T(d_x, RAD_BF16, { G, K }), T(d_w, RAD_U8, { N, rb }), T(d_y, RAD_F32, { G, N }) },
+                               { PI("M", G), PI("n_vocab", N), PI("n_embd", K), PS("type", ty.name), PS("dtype", "bf16") });
+                if (rc != RAD_OK) { res += fmt(" probe-pre rc %d;", rc); bad = true; }
+                else { dget_into(d_y, got); note("probe-pre", gg_cmp(got, r, 0, 0, 0x1p-15, &w, &f), (int64_t)got.size(), w, f); }
+            }
+            /* dense-dec (with the bits of a row alone) and dense-pre (bf16 out) */
+            {
+                const int64_t MP = 200;
+                const std::vector<uint16_t> xd = gg_acts(MP, K, 0xACE1ull ^ (uint64_t)K);
+                GgRef r;
+                gg_ref(xd, MP, wf, N, K, nullptr, r);
+                void* d_x = dput(xd), *d_y = dalloc((size_t)(MP * N) * 2);
+                auto run = [&](int64_t m0, int64_t M, void* y) {
+                    return st_r4d_launch(rg, { T((uint16_t*)d_x + m0 * K, RAD_BF16, { M, K }), T(d_w, RAD_U8, { N, rb }), T(y, RAD_BF16, { M, N }) },
+                                     { PI("M", M), PI("N", N), PI("K", K), PS("type", ty.name), PS("dtype", "bf16") });
+                };
+                std::vector<uint16_t> alone((size_t)(48 * N));
+                int rc = RAD_OK;
+                for (int64_t m = 0; m < 48 && rc == RAD_OK; ++m) rc = run(m, 1, (uint16_t*)d_y + m * N);
+                if (rc == RAD_OK) dget_into(d_y, alone);
+                std::vector<float> got((size_t)(48 * N));
+                int64_t diff_rows = 0;
+                for (int64_t M : { 48, 8, 3 }) {
+                    if (rc != RAD_OK) break;
+                    st_memset(d_y, 0xff, (size_t)(MP * N) * 2);
+                    rc = run(0, M, d_y);
+                    if (rc != RAD_OK) break;
+                    std::vector<uint16_t> g = dget<uint16_t>(d_y, (size_t)(M * N));
+                    for (int64_t m = 0; m < M; ++m)
+                        if (std::memcmp(&g[(size_t)(m * N)], &alone[(size_t)(m * N)], (size_t)N * 2)) ++diff_rows;
+                    if (M == 48) for (size_t i = 0; i < got.size(); ++i) got[i] = h_bf16(g[i]);
+                }
+                double w = 0; int64_t f = -1;
+                if (rc != RAD_OK) { res += fmt(" dense-dec rc %d;", rc); bad = true; }
+                else {
+                    GgRef r48 = r;
+                    r48.y.resize(got.size()); r48.l1.resize(got.size()); r48.ls.resize(got.size());
+                    note("dense-dec", gg_cmp(got, r48, 0x1p-8, 0x1p-10, 0, &w, &f), (int64_t)got.size(), w, f);
+                    res += fmt(" bits-vs-alone %s (%lld of 59 rows differ);", diff_rows ? "FAIL" : "ok", (long long)diff_rows);
+                    if (diff_rows) bad = true;
+                }
+                st_memset(d_y, 0xff, (size_t)(MP * N) * 2);
+                rc = run(0, MP, d_y);
+                if (rc != RAD_OK) { res += fmt(" dense-pre rc %d;", rc); bad = true; }
+                else {
+                    std::vector<float> gp((size_t)(MP * N));
+                    std::vector<uint16_t> g = dget<uint16_t>(d_y, gp.size());
+                    for (size_t i = 0; i < gp.size(); ++i) gp[i] = h_bf16(g[i]);
+                    note("dense-pre", gg_cmp(gp, r, 0x1p-8, 0, 0x1p-10, &w, &f), (int64_t)gp.size(), w, f);
+                }
+            }
+            /* moe-dec and moe-pre: 8 experts (expert e = rows [65 e, 65 e + 65) of the weight, so the oracle's
+             * values are already there), top-2 */
+            {
+                const int64_t NE = 8, TK = 2, NX = 65;
+                std::vector<uint8_t> hwe((size_t)(NE * NX * rb));
+                std::memcpy(hwe.data(), hw.data(), hwe.size());
+                void* d_we = dput(hwe);
+                for (int64_t tokens : { 24, 160 }) {
+                    const int64_t Tn = tokens * TK;
+                    const std::vector<uint16_t> xm = gg_acts(tokens, K, 0xBEEFull ^ (uint64_t)(K + tokens));
+                    /* routing: token t -> experts (3t + 1) % 8 and (5t + 2) % 8 (distinct unless equal: then +1) */
+                    std::vector<std::vector<int32_t>> by((size_t)NE);
+                    for (int64_t t = 0; t < tokens; ++t) {
+                        const int64_t e0 = (3 * t + 1) % NE;
+                        int64_t e1 = (5 * t + 2) % NE;
+                        if (e1 == e0) e1 = (e1 + 1) % NE;
+                        by[(size_t)e0].push_back((int32_t)(t * TK));
+                        by[(size_t)e1].push_back((int32_t)(t * TK + 1));
+                    }
+                    std::vector<int32_t> sorted, off((size_t)NE + 1, 0), rowmap, expert;
+                    for (int64_t e = 0; e < NE; ++e) {
+                        off[(size_t)e] = (int32_t)sorted.size();
+                        for (int32_t s : by[(size_t)e]) { sorted.push_back(s); expert.push_back((int32_t)e); }
+                    }
+                    off[(size_t)NE] = (int32_t)sorted.size();
+                    sorted[5] = -1;   /* a dropped slot: a row of zeros */
+                    for (size_t i = 0; i < sorted.size(); ++i) rowmap.push_back(sorted[i] < 0 ? -1 : sorted[i] / (int32_t)TK);
+                    /* reference per sorted row: its token's row against its expert's weight rows */
+                    GgRef r;
+                    r.y.assign((size_t)(Tn * NX), 0); r.l1 = r.y; r.ls = r.y;
+                    for (int64_t e = 0; e < NE; ++e) {
+                        const int64_t s0 = off[(size_t)e], s1 = off[(size_t)e + 1];
+                        if (s1 == s0) continue;
+                        std::vector<int32_t> rm(rowmap.begin() + s0, rowmap.begin() + s1);
+                        std::vector<float> we(wf.begin() + e * NX * K, wf.begin() + (e + 1) * NX * K);
+                        GgRef re_;
+                        gg_ref(xm, s1 - s0, we, NX, K, &rm, re_);
+                        std::copy(re_.y.begin(), re_.y.end(), r.y.begin() + s0 * NX);
+                        std::copy(re_.l1.begin(), re_.l1.end(), r.l1.begin() + s0 * NX);
+                        std::copy(re_.ls.begin(), re_.ls.end(), r.ls.begin() + s0 * NX);
+                    }
+                    void* d_x = dput(xm), *d_s = dput(sorted), *d_o = dput(off), *d_y = dalloc((size_t)(Tn * NX) * 2);
+                    st_memset(d_y, 0xff, (size_t)(Tn * NX) * 2);
+                    const int rc = st_r4d_launch(rm, { T(d_x, RAD_BF16, { tokens, K }), T(d_we, RAD_U8, { NE, NX, rb }), T(d_s, RAD_I32, { Tn }),
+                                                   T(d_o, RAD_I32, { NE + 1 }), T(d_y, RAD_BF16, { Tn, NX }) },
+                                             { PI("M", tokens), PI("N", NX), PI("K", K), PI("n_expert", NE), PI("top_k", TK),
+                                               PS("a_order", "token"), PS("type", ty.name), PS("dtype", "bf16") });
+                    const char* nm = tokens == 24 ? "moe-dec" : "moe-pre";
+                    if (rc != RAD_OK) { res += fmt(" %s rc %d;", nm, rc); bad = true; continue; }
+                    std::vector<uint16_t> g = dget<uint16_t>(d_y, (size_t)(Tn * NX));
+                    std::vector<float> gf(g.size());
+                    for (size_t i = 0; i < g.size(); ++i) gf[i] = h_bf16(g[i]);
+                    double w = 0; int64_t f = -1;
+                    note(nm, tokens == 24 ? gg_cmp(gf, r, 0x1p-8, 0x1p-10, 0, &w, &f) : gg_cmp(gf, r, 0x1p-8, 0, 0x1p-10, &w, &f),
+                         (int64_t)gf.size(), w, f);
+                    if (tokens == 24) {
+                        /* GGINFO: each live row against gemm_nt_ggml of its token alone over its expert */
+                        int64_t same = 0, live = 0;
+                        void* d_y1 = dalloc((size_t)NX * 2);
+                        for (int64_t i = 0; i < Tn; ++i) {
+                            if (rowmap[(size_t)i] < 0) continue;
+                            ++live;
+                            const int64_t e = expert[(size_t)i];
+                            if (st_r4d_launch(rg, { T((uint16_t*)d_x + rowmap[(size_t)i] * K, RAD_BF16, { 1, K }),
+                                                T((uint8_t*)d_we + e * NX * rb, RAD_U8, { NX, rb }), T(d_y1, RAD_BF16, { 1, NX }) },
+                                          { PI("M", 1), PI("N", NX), PI("K", K), PS("type", ty.name), PS("dtype", "bf16") }) != RAD_OK)
+                                continue;
+                            std::vector<uint16_t> g1 = dget<uint16_t>(d_y1, (size_t)NX);
+                            same += std::memcmp(g1.data(), &g[(size_t)(i * NX)], (size_t)NX * 2) == 0;
+                        }
+                        res += fmt(" GGINFO moe-dec rows == gemm_nt_ggml alone %lld of %lld;", (long long)same, (long long)live);
+                    }
+                }
+            }
+            /* embed */
+            {
+                const int64_t ME = 37;
+                std::vector<int32_t> ids((size_t)ME);
+                for (int64_t i = 0; i < ME; ++i) ids[(size_t)i] = (int32_t)((i * 97 + 13) % N);
+                ids[3] = -1;
+                ids[7] = (int32_t)N + 5;
+                void* d_t = dput(ids), *d_x = dalloc((size_t)(ME * K) * 2);
+                st_memset(d_x, 0xff, (size_t)(ME * K) * 2);
+                const int rc = st_r4d_launch(re, { T(d_t, RAD_I32, { ME }), T(d_w, RAD_U8, { N, rb }), T(d_x, RAD_BF16, { ME, K }) },
+                                         { PI("M", ME), PI("n_vocab", N), PI("n_embd", K), PS("type", ty.name), PS("dtype", "bf16") });
+                if (rc != RAD_OK) { res += fmt(" embed rc %d;", rc); bad = true; }
+                else {
+                    std::vector<uint16_t> g = dget<uint16_t>(d_x, (size_t)(ME * K));
+                    int64_t nb = 0;
+                    for (int64_t i = 0; i < ME; ++i)
+                        for (int64_t k = 0; k < K; ++k) {
+                            const int32_t id = ids[(size_t)i];
+                            const uint16_t wnt = id < 0 || id >= N ? 0 : h_to_bf16(wf[(size_t)(id * K + k)]);
+                            nb += g[(size_t)(i * K + k)] != wnt;
+                        }
+                    res += fmt(" embed %s (%lld of %lld values differ);", nb ? "FAIL" : "ok", (long long)nb, (long long)(ME * K));
+                    if (nb) bad = true;
+                }
+            }
+            ++done;
+            if (bad) { ++g_fail; ++failed; }
+            std::printf("GGCHECK %s %s %lldx%lld: %s;%s\n", ty.name, sh.name, (long long)N, (long long)K, bad ? "FAIL" : "PASS", res.c_str());
+            std::fflush(stdout);
+        }
+    }
+    dfree_all();
+    const bool complete = done == planned && planned > 0;
+    if (!complete) ++g_fail;
+    std::printf("GGVERDICT check: %d of %d (type, shape) ran, %d failed -> %s\n", done, planned, failed,
+                !complete ? "INCOMPLETE" : failed ? "FAIL" : "PASS");
+}
+
+/* --perfgg [types] [Ms] [iters]: the family's time a call per type at the served shapes, weights streamed from
+ * DRAM (rotated copies past 256 MiB; routings rotated over a 128-expert stack), mean of `iters`. Dense: GB/s of
+ * the weight at M <= 48, TFLOP/s above. Experts: Cascade-3's routed up (1920 x 2688) and down (2688 x 1920,
+ * padded) at top-6 of 128: 1 and 4 tokens (the decode kernel), 512 tokens (prefill). One GGPERF line each. */
+static const GgShape kGgPerfShapes[] = {
+    { "c3_attn_q", 4096, 2688 },      { "c3_ssm_in", 10304, 2688 },    { "c3_shexp_up", 3712, 2688 },
+    { "c3_shexp_down", 2688, 3712 },  { "c3_ssm_out", 2688, 4096 },    { "gl_attn_q", 4096, 6656 },
+    { "gl_ffn_up", 19968, 6656 },     { "gl_ffn_down", 6656, 19968 },
+};
+static void ds_gg_perf(const Plugin& pl, const char* tlist, const char* mlist, int iters) {
+    if (iters <= 0) iters = 50;
+    const std::string want = tlist && *tlist && std::strcmp(tlist, "all") ? tlist : "q8_0,q5_1,q4_K,q5_K,q6_K";
+    std::vector<int64_t> Ms;
+    { std::string m = mlist && *mlist ? mlist : "1,4,2048"; size_t p = 0;
+      while (p < m.size()) { size_t q = m.find(',', p); if (q == std::string::npos) q = m.size(); Ms.push_back(std::strtoll(m.substr(p, q - p).c_str(), nullptr, 10)); p = q + 1; } }
+    std::printf("GGUF block family timing: rotated weight copies / routings, mean of %d\n", iters);
+    int lines = 0;
+    for (const GgTy& ty : kGgTys) {
+        if (!mr_in(want.c_str(), ty.name)) continue;
+        const char* q = ty.qk == 256 ? "qk256" : "qk32";
+        const RadKernelInfo* rg = find(pl, fmt("gemm_nt_ggml_%s_gemv", q).c_str());
+        const RadKernelInfo* rm = find(pl, fmt("moe_gemm_ggml_%s_gemv", q).c_str());
+        if (!rg || !rm) { std::printf("  %s: rows absent\n", ty.name); ++g_fail; continue; }
+        for (const GgShape& sh : kGgPerfShapes) {
+            if (sh.K % ty.qk) continue;
+            const int64_t rb = sh.K / ty.qk * ty.bb, wbytes = sh.N * rb;
+            dfree_all();
+            std::vector<uint8_t> hw;
+            gg_blocks(hw, ty, sh.N, sh.K, 0x51ED2701ull ^ (uint64_t)(sh.N * 7 + sh.K));
+            const int copies = (int)std::max<int64_t>(2, (256ll << 20) / wbytes + 1);
+            void* d_w = dalloc((size_t)wbytes * (size_t)copies);
+            if (!d_w) { std::printf("  %s %s: alloc failed\n", ty.name, sh.name); continue; }
+            for (int c = 0; c < copies; ++c) st_memcpy((uint8_t*)d_w + (size_t)c * wbytes, hw.data(), (size_t)wbytes, hipMemcpyHostToDevice);
+            for (int64_t M : Ms) {
+                const std::vector<uint16_t> hx = gg_acts(M, sh.K, 0xABCDull ^ (uint64_t)M);
+                void* d_x = dput(hx), *d_y = dalloc((size_t)(M * sh.N) * 2);
+                std::vector<RadTensor> ts = { T(d_x, RAD_BF16, { M, sh.K }), T(d_w, RAD_U8, { sh.N, rb }), T(d_y, RAD_BF16, { M, sh.N }) };
+                std::vector<RadParam> ps = { PI("M", M), PI("N", sh.N), PI("K", sh.K), PS("type", ty.name), PS("dtype", "bf16") };
+                const RadArgs a = make_args(ts, ps, rg);
+                const int rc = rg->launch(&a, nullptr);
+                if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { std::printf("GGPERF %s %s M=%lld: rc %d\n", ty.name, sh.name, (long long)M, rc); ++g_fail; continue; }
+                const int it = M > 48 ? std::max(5, iters / 5) : iters;
+                const double us = st_time_us([&](int i) { ts[1].data = (uint8_t*)d_w + (size_t)(i % copies) * wbytes; rg->launch(&a, nullptr); }, it, nullptr);
+                std::printf("GGPERF %s %s %lldx%lld M=%lld: %.1f us, %.0f GB/s%s\n", ty.name, sh.name, (long long)sh.N, (long long)sh.K,
+                            (long long)M, us, wbytes / (us * 1e3),
+                            M > 48 ? fmt(", %.1f TFLOP/s", 2.0 * M * sh.N * sh.K / (us * 1e6)).c_str() : "");
+                std::fflush(stdout);
+                ++lines;
+            }
+        }
+        /* experts */
+        for (int ex = 0; ex < 2; ++ex) {
+            const int64_t N = ex ? 2688 : 1920, K = ex ? 1920 : 2688, NE = 128, TK = 6;
+            if (K % ty.qk) continue;
+            const int64_t rb = K / ty.qk * ty.bb, ebytes = N * rb;
+            dfree_all();
+            std::vector<uint8_t> hw;
+            gg_blocks(hw, ty, N, K, 0xE0E0ull ^ (uint64_t)K);
+            void* d_w = dalloc((size_t)(ebytes * NE));
+            if (!d_w) { std::printf("  %s experts: alloc failed\n", ty.name); continue; }
+            for (int64_t e = 0; e < NE; ++e) st_memcpy((uint8_t*)d_w + e * ebytes, hw.data(), (size_t)ebytes, hipMemcpyHostToDevice);
+            for (int64_t tokens : { (int64_t)1, (int64_t)4, (int64_t)512 }) {
+                const int64_t Tn = tokens * TK, NR = 16;
+                StXorShift64 rnd(0x7777ull + (uint64_t)tokens);
+                std::vector<void*> d_s((size_t)NR), d_o((size_t)NR);
+                int64_t live_experts = 0;
+                for (int64_t r = 0; r < NR; ++r) {
+                    std::vector<std::vector<int32_t>> by((size_t)NE);
+                    for (int64_t t = 0; t < tokens; ++t) {
+                        int64_t pick[6];
+                        for (int k = 0; k < TK; ++k) {
+                            int64_t e;
+                            bool dup;
+                            do { e = (int64_t)(rnd() % NE); dup = false; for (int j = 0; j < k; ++j) dup |= pick[j] == e; } while (dup);
+                            pick[k] = e;
+                            by[(size_t)e].push_back((int32_t)(t * TK + k));
+                        }
+                    }
+                    std::vector<int32_t> sorted, off((size_t)NE + 1);
+                    for (int64_t e = 0; e < NE; ++e) {
+                        off[(size_t)e] = (int32_t)sorted.size();
+                        sorted.insert(sorted.end(), by[(size_t)e].begin(), by[(size_t)e].end());
+                        live_experts += !by[(size_t)e].empty();
+                    }
+                    off[(size_t)NE] = (int32_t)sorted.size();
+                    d_s[(size_t)r] = dput(sorted);
+                    d_o[(size_t)r] = dput(off);
+                }
+                const double live_mean = (double)live_experts / NR;
+                const std::vector<uint16_t> hx = gg_acts(tokens, K, 0x4321ull ^ (uint64_t)tokens);
+                void* d_x = dput(hx), *d_y = dalloc((size_t)(Tn * N) * 2);
+                std::vector<RadTensor> ts = { T(d_x, RAD_BF16, { tokens, K }), T(d_w, RAD_U8, { NE, N, rb }), T(d_s[0], RAD_I32, { Tn }),
+                                              T(d_o[0], RAD_I32, { NE + 1 }), T(d_y, RAD_BF16, { Tn, N }) };
+                std::vector<RadParam> ps = { PI("M", tokens), PI("N", N), PI("K", K), PI("n_expert", NE), PI("top_k", TK),
+                                             PS("a_order", "token"), PS("type", ty.name), PS("dtype", "bf16") };
+                const RadArgs a = make_args(ts, ps, rm);
+                const int rc = rm->launch(&a, nullptr);
+                if (rc != RAD_OK || st_stream_sync(nullptr) != hipSuccess) { std::printf("GGPERF %s experts M=%lld: rc %d\n", ty.name, (long long)tokens, rc); ++g_fail; continue; }
+                const int it = tokens > 48 ? std::max(5, iters / 5) : iters;
+                const double us = st_time_us([&](int i) {
+                    ts[2].data = d_s[(size_t)(i % NR)]; ts[3].data = d_o[(size_t)(i % NR)]; rm->launch(&a, nullptr); }, it, nullptr);
+                std::printf("GGPERF %s experts_%s %lldx%lld top-%lld/%lld tokens=%lld: %.1f us, %.1f experts read, %.0f GB/s%s\n", ty.name,
+                            ex ? "down" : "up", (long long)N, (long long)K, (long long)TK, (long long)NE, (long long)tokens, us, live_mean,
+                            live_mean * ebytes / (us * 1e3), tokens > 48 ? fmt(", %.1f TFLOP/s", 2.0 * Tn * N * K / (us * 1e6)).c_str() : "");
+                std::fflush(stdout);
+                ++lines;
+            }
+        }
+    }
+    dfree_all();
+    if (!lines) ++g_fail;
+    std::printf("GGPERFDONE %d lines\n", lines);
+}
+
 /* The gated residual's read at int8 codes. The same inputs run with the code planes as E4M3 and
  * as I8: the bf16 block input must be byte-identical, the int8 codes must equal quant_act_i8g's
  * over the bf16 input (per (row, 128) at amax / 127), and the rotated pair, which takes the plain
@@ -43691,6 +44144,13 @@ static void usage(void) {
                 "             with one of the prefixes (e.g. tp2_).\n"
                 "  --perfmr [Ms] [iters] [types]:  the decode band's timing: stock rule, multi-row forms\n"
                 "             (MRPERF / MRSUM a (type, shape, M), MRVERDICT).\n"
+                "  --ggcheck [types]:  gemm_nt_ggml, logits_gemm_ggml, moe_gemm_ggml and\n"
+                "             embed_lookup_ggml per block type (q8_0,q5_1,q4_K,q5_K,q6_K; `all`) against\n"
+                "             libref's dequantised weights at Cascade-3's and Muse Glimmer's K: probe\n"
+                "             rows (one 32-value group each) and random rows, the decode band and\n"
+                "             prefill, experts, the embedding exact (GGCHECK a (type, shape), GGVERDICT).\n"
+                "  --perfgg [types] [Ms] [iters]:  the same rows' time a call and GB/s per type at\n"
+                "             those models' shapes, weight copies rotated past 256 MiB (GGPERF).\n"
                 "  --cold MIB:  with a --perf mode, time cold: read MIB through the caches before\n"
                 "             every timed launch (256 empties this card's L2 and last level) and\n"
                 "             time each launch alone, the median reported. Warm, a weight under\n"
@@ -43809,6 +44269,7 @@ static void usage(void) {
 
 int main(int argc, char** argv) {
     bool mrc = false, mrp = false; const char* mr_m = nullptr; int mr_it = 0; const char* mr_t = nullptr;   /* --mrcheck / --perfmr */
+    bool ggc = false, ggp = false; const char* gg_t = nullptr; const char* gg_m = nullptr; int gg_it = 0;   /* --ggcheck / --perfgg */
     /* Before the runtime starts: eight ranks on one card need a hardware queue each. */
     if (st_one_card() && !std::getenv("GPU_MAX_HW_QUEUES")) setenv("GPU_MAX_HW_QUEUES", "16", 0);
     const char* path = nullptr;
@@ -43987,6 +44448,10 @@ int main(int argc, char** argv) {
             if (i + 1 < argc && argv[i + 1][0] != 0x2d && !digits(argv[i + 1])) mla_fill = argv[++i];
         } else if (!std::strcmp(argv[i], "--mrcheck")) {
             mrc = true; opt_str(i, mr_t);
+        } else if (!std::strcmp(argv[i], "--ggcheck")) {
+            ggc = true; opt_str(i, gg_t);
+        } else if (!std::strcmp(argv[i], "--perfgg")) {
+            ggp = true; opt_str(i, gg_t); opt_str(i, gg_m); opt_int(i, gg_it);
         } else if (!std::strcmp(argv[i], "--mr-shapes")) {
             if (i + 1 >= argc) { usage(); return 2; }
             g_mr_shapes = argv[++i];
@@ -44194,6 +44659,9 @@ int main(int argc, char** argv) {
                   usel_perf(pl, us_t, us_ctx, us_it), 0);
     RUN_PERF_MODE(mrc || mrp, "multi-row decode form",
                   { if (mrc) ds_mr_check(pl, mr_t); if (mrp) ds_mr_perf(pl, mr_m, mr_it, mr_t); dfree_all(); },
+                  g_fail ? 1 : 0);
+    RUN_PERF_MODE(ggc || ggp, "GGUF block family check and timing",
+                  { g_plugin = path; if (ggc) ds_gg_check(pl, gg_t); if (ggp) ds_gg_perf(pl, gg_t, gg_m, gg_it); dfree_all(); },
                   g_fail ? 1 : 0);
     RUN_PERF_MODE(pg_q > 0 && pg_ctx > 0, "paged attention timing",
                   paged_perf(pl, pg_q, pg_ctx, pg_it), 0);
