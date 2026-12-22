@@ -529,6 +529,26 @@ void pack_q8_0(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+/* q5_1: value j's low four bits are the low nibble of qs[j] (j < 16) or the high one of
+ * qs[j - 16], its fifth bit j of qh; m is the min plane negated back. */
+void pack_q5_1(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q5_1* b = (block_q5_1*)v;
+    BitsIn c(row[0]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_q5_1& x = b[i];
+        uint32_t qh = 0;
+        std::memset(x.qs, 0, sizeof x.qs);
+        for (int j = 0; j < QK5_1; ++j) {
+            const uint32_t q = c.get(5);
+            x.qs[j % 16] |= (uint8_t)(j < 16 ? (q & 15) : (q & 15) << 4);
+            qh |= ((q >> 4) & 1u) << j;
+        }
+        for (int k = 0; k < 4; ++k) x.qh[k] = (uint8_t)(qh >> (8 * k));
+        x.d = get16(row[1], i);
+        x.m = (uint16_t)(get16(row[2], i) ^ 0x8000u);
+    }
+}
+
 void pack_iq4_nl(const uint8_t* const* row, int64_t nb, void* v) {
     block_iq4_nl* b = (block_iq4_nl*)v;
     for (int64_t i = 0; i < nb; ++i) {
@@ -651,6 +671,7 @@ void pack_iq1_s(const uint8_t* const* row, int64_t nb, void* v) {
 
 struct PackEntry { ggml_type type; PackFn fn; };
 const PackEntry kPacks[] = {
+    { GGML_TYPE_Q5_1,    pack_q5_1 },
     { GGML_TYPE_Q8_0,    pack_q8_0 },
     { GGML_TYPE_Q5_K,    pack_q5_K },
     { GGML_TYPE_Q6_K,    pack_q6_K },

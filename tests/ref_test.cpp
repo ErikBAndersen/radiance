@@ -1139,6 +1139,7 @@ TEST(token_map_and_stream_gate_add) {
 TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
     struct Ty { const char* name; uint32_t type; std::vector<size_t> f16_at; };
     const Ty types[] = {
+        { "q5_1",    7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
         { "q8_0",    8,  { offsetof(lq::ggml::block_q8_0, d) } },
         { "q5_K",    13, { offsetof(lq::ggml::block_q5_K, d), offsetof(lq::ggml::block_q5_K, dmin) } },
         { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
@@ -1199,6 +1200,7 @@ TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
 TEST(moe_gemm_ggml_routes_rows_to_native_block_experts) {
     struct Ty { const char* name; uint32_t type; std::vector<size_t> f16_at; };
     const Ty types[] = {
+        { "q5_1",    7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
         { "q8_0",    8,  { offsetof(lq::ggml::block_q8_0, d) } },
         { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
         { "iq2_xxs", 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
