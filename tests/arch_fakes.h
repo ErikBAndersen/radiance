@@ -753,14 +753,18 @@ extern "C" int rad_expert_prefetch(RadCtx* c, const RadPrefetchNext* next, rad_b
 }
 extern "C" int rad_expert_prefetch_mark(RadCtx* c) { (void)c; return RAD_OK; }
 extern "C" int rad_expert_prefetch_step(RadCtx* c, int layer) { (void)c; (void)layer; return RAD_OK; }
-/* Off unless a test turns it on; then the posts a step makes are kept, and none is taken (the card
- * serves the layer) unless g_fake_ct_takes. g_fake_ct_merge is what the merge returns. */
+/* Off unless a test turns it on; then the posts a step makes are kept, each with the number of
+ * issues its pass had made before it, and none is taken (the card serves the layer) unless
+ * g_fake_ct_takes. g_fake_ct_merge is what the merge returns. */
 inline int g_fake_ct_on = 0, g_fake_ct_takes = 0, g_fake_ct_merge = RAD_OK;
 inline std::vector<RadCpuTail> g_fake_ct_posts;
+inline std::vector<size_t> g_fake_ct_post_at;
 extern "C" int rad_cpu_tail_on(RadCtx* c) { (void)c; return g_fake_ct_on; }
 extern "C" int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d) {
-    (void)c;
-    if (g_fake_ct_on) g_fake_ct_posts.push_back(*d);
+    if (g_fake_ct_on) {
+        g_fake_ct_posts.push_back(*d);
+        g_fake_ct_post_at.push_back(c ? c->issues.size() : 0);
+    }
     return g_fake_ct_on && g_fake_ct_takes ? 1 : 0;
 }
 extern "C" int rad_cpu_tail_merge(RadCtx* c, rad_buf e, int64_t n) {

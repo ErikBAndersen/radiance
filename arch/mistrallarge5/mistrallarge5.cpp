@@ -26,6 +26,11 @@
  *             mixer -> write(S); x_ffn = norm(read(S));
  *             U = routed(x_route) + shared(x_ffn)  ->  write(S)
  *
+ * At one rank a shortcut block issues its routed arm's first half (down projection, router,
+ * scatter and the CPU tail's post, all over x_route) between the two reads and the mixer, and the
+ * rest after the ffn read: the CPU tail's experts run beside the mixer (docs/CPU-TAIL.md). Only the
+ * issue order moves; the ops and their arithmetic are the same.
+ *
  * and the final read, the model norm and the untied head close it (skeleton.md §3.6, fp32 logits
  * from bf16 operands). Every read and norm runs redundantly on every rank: the branch outputs are
  * all-reduced by their blocks, so the streams stay identical with no collective of their own.
@@ -460,6 +465,9 @@ struct Model {
      * a bf16 trunk sets Geom::w_bf16 instead. */
     bool    trunk_i8 = false;
     bool    dual_lane = false;
+    /* One rank: every shortcut block issues its routed arm's first half before its mixer
+     * (NemoChonkMoe::step_route), declared in that order. */
+    bool    headstart = false;
     int64_t trunk_g8 = RAD_SCALE_GROUP;
     rad_buf embd = 0, S = 0, rd = 0, y = 0, final_hidden = 0, logit_input = 0, logits = 0;
     ActQ    act{}, route{};
@@ -1241,6 +1249,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     Sdsa::Config trunk_sdsa_cfg = m.sdsa_cfg;
     trunk_sdsa_cfg.reduce_out = !fuse_ar_wres;
     const bool lane1_win = g.world > 1 && s.n_moe > 0;
+    /* At one rank a shortcut block's routed arm, through MoeQ, is declared between its reads and
+     * its mixer, as step() issues its first half there; the mixer, its write and the ffn read are
+     * declared inside the MoE's declare (`between`), before the latent norm. MoeQ declares its ops
+     * as one unit, so its second half (GEMMs, gather) is declared ahead of the mixer that step()
+     * issues before it: every buffer it touches is the model-wide MoE wire, live from the first
+     * shortcut block's MoE to the last one's, so none shares bytes with what the mixer, its write
+     * or the ffn read write in between. That takes two shortcut blocks: a lone one's wire ends with
+     * its gather, and the mixer declared behind it may get the same bytes. The expert planes are one
+     * a local expert width (moe_exp_wires), so with several widths a plane need not live that long.
+     * No headstart in either case. */
+    m.headstart = g.world == 1 && m.moe_exp_wires.size() == 1 && s.n_moe >= 2;
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     WideWrite* pending = nullptr;
     bool lane1_gather_inv = false;
@@ -1264,27 +1283,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         pending = nullptr;
 
         const char* pre = nm.ckpt("layers.%d.attention", i);
-        if (bl.mixer == 'M') {
-            lay.gdp.own_reduce = !fuse_ar_wres;
-            RAD_ARCH_TRY(lay.gdp.declare(b, nm, g, m.gdp_cfg, i, m.gdp_state, m.gdp_conv,
-                                         m.gdp_wire, GdpQ::Src::from(nm, pre)));
-        } else {
-            RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, m.sdsa_wire, pre, &m.sdsa_caches,
-                                          trunk_sdsa_cfg));
-        }
-        RAD_ARCH_TRY(lay.mix_write.declare_weights(
-            b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
-            write_src(nm, i, "attention_connection"), m.y, 0, m.S, fuse_ar_wres));
-        pending = &lay.mix_write;
-        if (!bl.ffn) continue;
-
         const int j = bl.ffn_at;
-        RAD_ARCH_TRY(lay.ffn_read.declare_weights(
-            b, nm, g, s.wr, j, nm.f("blk.%d.ffn_read", j),
-            read_src(nm, j, "ffn_connection", "ffn_norm"), m.S, m.rd, m.act));
-        RAD_ARCH_TRY(lay.ffn_junc.declare(b, g, s.wr, pending, &lay.ffn_read, nullptr,
-                                          bl.ffn == 'E' && lane1_win && fuse_ar_wres));
-        pending = nullptr;
+        /* The mixer and its write, then the FFN's read (the junction declares the write's ops). */
+        auto mixer_and_ffn_read = [&]() -> int {
+            if (bl.mixer == 'M') {
+                lay.gdp.own_reduce = !fuse_ar_wres;
+                RAD_ARCH_TRY(lay.gdp.declare(b, nm, g, m.gdp_cfg, i, m.gdp_state, m.gdp_conv,
+                                             m.gdp_wire, GdpQ::Src::from(nm, pre)));
+            } else {
+                RAD_ARCH_TRY(lay.sdsa.declare(b, nm, g, i, m.sdsa_wire, pre, &m.sdsa_caches,
+                                              trunk_sdsa_cfg));
+            }
+            RAD_ARCH_TRY(lay.mix_write.declare_weights(
+                b, nm, g, s.wr, i, nm.f("blk.%d.attn_write", i),
+                write_src(nm, i, "attention_connection"), m.y, 0, m.S, fuse_ar_wres));
+            pending = &lay.mix_write;
+            if (!bl.ffn) return RAD_OK;
+            RAD_ARCH_TRY(lay.ffn_read.declare_weights(
+                b, nm, g, s.wr, j, nm.f("blk.%d.ffn_read", j),
+                read_src(nm, j, "ffn_connection", "ffn_norm"), m.S, m.rd, m.act));
+            RAD_ARCH_TRY(lay.ffn_junc.declare(b, g, s.wr, pending, &lay.ffn_read, nullptr,
+                                              bl.ffn == 'E' && lane1_win && fuse_ar_wres));
+            pending = nullptr;
+            return RAD_OK;
+        };
+        const bool headstart = m.headstart && bl.ffn == 'E';
+        if (!headstart) RAD_ARCH_TRY(mixer_and_ffn_read());
+        if (!bl.ffn) continue;
 
         rad_buf u2 = 0;
         bool ffn_reduce = false;
@@ -1309,7 +1334,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             mw.moe.eff = ewit->second.eff;
             RAD_ARCH_TRY(lay.moe.declare(b, nm, g, j, lay.moe_shape, lc, mw,
                                          nm.ckpt("layers.%d", j),
-                                         lay.has_probed_moe ? &lay.probed_moe : nullptr));
+                                         lay.has_probed_moe ? &lay.probed_moe : nullptr,
+                                         headstart ? std::function<int()>(mixer_and_ffn_read)
+                                                   : std::function<int()>()));
             u2 = lay.moe.combined_out() ? 0 : m.moe_wire.sout;
             ffn_reduce = lay.moe.needs_reduce();
             if (lane1_win && lay.ffn_junc.op_arw && lay.moe.can_overlap()) {
@@ -1460,9 +1487,19 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     RAD_ISSUE_N(c, m.op_tap_copy, T, brows(m.act.x, T),
                                 bcol(m.b_dfsrc, (int64_t)ti * E, E, T));
         }
+        /* The routed arm's first half reads only the route read just written, so it goes in ahead
+         * of the mixer, and with the CPU tail on, the post's experts run on the CPU while the card
+         * runs the mixer (declare(): the mixer is declared inside the MoE's, in this order). */
+        const bool headstart = m.headstart && l.bl.ffn == 'E';
+        if (headstart) l.moe.step_route(c, batch);
         if (l.bl.mixer == 'M') l.gdp.step(c, batch);
         else                   l.sdsa.step(c, batch);
         if (!l.bl.ffn) continue;
+        if (headstart) {
+            l.ffn_junc.step(c, T);
+            l.moe.step_experts(c, batch);
+            continue;
+        }
         if (l.bl.ffn == 'E' && m.dual_lane && l.ffn_junc.op_arw && l.moe.can_overlap()) {
             /* Overlap #1: mixer wide-residual all-reduce/read (lane 1) beside routed MoE
              * compute over m.route (lane 0). Acyclic cross-join orders m.act into shared and

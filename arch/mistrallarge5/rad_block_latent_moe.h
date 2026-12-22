@@ -89,6 +89,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <functional>
 
 namespace rad {
 namespace arch {
@@ -695,10 +696,13 @@ struct NemoChonkMoe {
 
     /* `pre`: the checkpoint's "layers.L", L the index of the mixer before the `E` (MoE tensors are
      * filed there, §2), or "mtp_layers.0". `probed`: this layer's probe() result, or null to probe
-     * here. */
+     * here. `between`: the caller's declares to place after the routed arm (down projection,
+     * quantiser and MoeQ) and before the latent norm, for a step that issues step_route, then
+     * that work, then step_experts. */
     int declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const NemoChonkFfnShape& shape,
                 const Config& config, const Wire& wire, const char* pre,
-                const MoeQ::Src* probed = nullptr) {
+                const MoeQ::Src* probed = nullptr,
+                const std::function<int()>& between = {}) {
         g = geom;
         s = shape;
         cfg = config;
@@ -796,6 +800,16 @@ struct NemoChonkMoe {
 
         const bool fc2_needs_x = fc2.reads_x && !(w.ln.q8_fed && fc2.probed_i8);
         fc2_write_x_ = fc2_needs_x;
+        /* step_route issues MoeQ as one pass over the whole step. */
+        if (between) {
+            if (pass_rows(g, cfg) < g.max_tok) {
+                fprintf(stderr, "radiance: layer %d: the routed arm split around the mixer needs "
+                                "one pass of %lld rows, not %lld\n", l, (long long)g.max_tok,
+                        (long long)pass_rows(g, cfg));
+                return RAD_E_INVAL;
+            }
+            RAD_ARCH_TRY(between());
+        }
 
         /* ---- routed_expert_norm over the (whole) latent sum, then routed_expert_up_proj back to
          * the hidden width (§4.3). */
@@ -921,22 +935,27 @@ struct NemoChonkMoe {
      * MoE at the proposal rows, gathered to the front: rad_block_ml5_mtp.h). */
     void step_rows(RadCtx* c, int64_t T) const { step_impl(c, nullptr, T); }
 
+    /* step() in two halves around the shortcut block's mixer (declared with `between`):
+     * step_route issues the down projection, the latent's codes and MoeQ through the CPU tail's
+     * post, all over `shortcut` (the block input's route read); step_experts the routed GEMMs, the
+     * tail's merge and the gather, then the rest of step(). The mixer between reads and writes
+     * none of this block's buffers, and the post's experts run on the CPU beside it. */
+    void step_route(RadCtx* c, const RadBatch* batch) const {
+        step_latent_in(c, batch->n_tok);
+        moe.step_route(c, batch);
+    }
+    void step_experts(RadCtx* c, const RadBatch* batch) const {
+        moe.step_experts(c, batch);
+        step_after_routed(c, batch->n_tok);
+    }
+
     /* Composable phases for dual-lane overlap on shortcut blocks (can_overlap() == true):
      *   1. step_routed_compute: reads w.shortcut, writes w.lat & w.moe.* (0 collectives)
      *   2. step_routed_ar_norm: reads w.moe.{edn,ew,inv/sorted} or w.lat.x, writes w.ln.* (1 AR)
      *   3. step_shared:         reads w.in, writes w.sup, w.sff.*, w.sout (0 collectives)
      *   4. step_routed_finish:  reads w.ln, writes w.out (fc2) */
     void step_routed_compute(RadCtx* c, const RadBatch* batch, int64_t T) const {
-        if (op_fc1_qfp8 && T <= fc1_qfp8_rows) {
-            RAD_ISSUE_N(c, op_fc1_qfp8, T,
-                        brows(w.shortcut.cq(), T), brows(w.shortcut.cs(), T),
-                        RAD_W(fc1.w), RAD_W(fc1.ws),
-                        brows(w.lat.q, T), brows(w.lat.s, T),
-                        RAD_NONE);
-        } else {
-            fc1.step(c, w.shortcut, w.lat.x, T);
-            lat_q.step(c, T);
-        }
+        step_latent_in(c, T);
         if (batch) moe.step(c, batch);
         else       moe.step_rows(c, T);
     }
@@ -971,8 +990,25 @@ struct NemoChonkMoe {
     }
 
 private:
+    /* routed_expert_down_proj and the latent's MXFP8 codes (one launch at decode heights). */
+    void step_latent_in(RadCtx* c, int64_t T) const {
+        if (op_fc1_qfp8 && T <= fc1_qfp8_rows) {
+            RAD_ISSUE_N(c, op_fc1_qfp8, T,
+                        brows(w.shortcut.cq(), T), brows(w.shortcut.cs(), T),
+                        RAD_W(fc1.w), RAD_W(fc1.ws),
+                        brows(w.lat.q, T), brows(w.lat.s, T),
+                        RAD_NONE);
+        } else {
+            fc1.step(c, w.shortcut, w.lat.x, T);
+            lat_q.step(c, T);
+        }
+    }
     void step_impl(RadCtx* c, const RadBatch* batch, int64_t T) const {
         step_routed_compute(c, batch, T);
+        step_after_routed(c, T);
+    }
+    /* The latent norm, the up projection, the shared expert and the combine. */
+    void step_after_routed(RadCtx* c, int64_t T) const {
         step_routed_ar_norm(c, T);
         step_routed_finish(c, T);
         step_shared(c, T);

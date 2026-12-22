@@ -461,6 +461,76 @@ TEST(mistrallarge5_serves_an_int8_head) {
         }
 }
 
+/* At one rank a shortcut block issues its routed arm's first half between its reads and its mixer:
+ * the CPU tail's post comes right behind the block's router, and the block's mixer, its write and
+ * the ffn read sit between the post and the routed GEMMs. Decode, prefill, mixed and speculative
+ * steps stay lint-clean, on the bf16 and on the IQ8R trunk with its int8 head, with and without
+ * the MTP head. At two ranks nothing moves: the router follows the mixer, and nothing is posted (a rank
+ * that holds whole experts of its own keeps them on the card). */
+TEST(mistrallarge5_posts_the_cpu_tail_before_the_mixer) {
+    Chonk f;
+    for (int i8 : { 0, 1 })
+    for (int spec : { 0, 3 })
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        if (i8) {
+            iq8r_encs(b);
+            b.encs.insert(b.encs.begin(),
+                          { { "attn_output.weight", rad_enc_plain(RAD_BF16) },
+                            { "output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } });
+        } else {
+            native_encs(b);
+        }
+        RadBuildCtx ctx = build_ctx(0, world);
+        ctx.max_spec = spec;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK_EQ(mistrallarge5::models[0]->headstart, world == 1);
+        for (const std::vector<int>& dq : { std::vector<int>{ 1 }, std::vector<int>{ 1, 1, 1 } }) {
+            auto k = kit(b, dq, {});
+            g_fake_ct_posts.clear();
+            g_fake_ct_post_at.clear();
+            g_fake_ct_on = 1;
+            auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, world);
+            g_fake_ct_on = 0;
+            CHECK_PASSES(b, v);
+            const auto is = issued_ops(b, *v[0]);
+            /* One router a shortcut block (2 in the cut), at one rank with its post right behind. */
+            std::vector<size_t> behind;
+            for (size_t x = 0; x < is.size(); ++x)
+                if (is[x] == "router_sigmoid_gemm_topk_scatter") behind.push_back(x + 1);
+            REQUIRE_EQ(behind.size(), (size_t)2);
+            CHECK(g_fake_ct_post_at == (world == 1 ? behind : std::vector<size_t>()));
+            for (size_t p : behind) {
+                size_t gemm = p;
+                while (gemm < is.size() && is[gemm].rfind("moe_gemm", 0) != 0) ++gemm;
+                REQUIRE(gemm < is.size());
+                int mixer = 0, writes = 0;
+                for (size_t x = p; x < gemm; ++x) {
+                    mixer += is[x] == "gdp_update" || is[x] == "mqa_attn_sparse";
+                    writes += is[x] == "wres_write" || is[x] == "ar_wres_write";
+                }
+                CHECK_EQ(mixer, world == 1 ? 1 : 0);
+                CHECK_EQ(writes, world == 1 ? 1 : 0);
+            }
+        }
+        /* A prefill (no post past 16 rows) and a mixed step keep the order and stay lint-clean. */
+        auto pf = kit(b, {}, { 64 });
+        auto mixed = kit(b, { 1, 1 }, { 8 });
+        auto v1 = run_passes(b, mistrallarge5::step, { pf.get() }, 0, world);
+        CHECK_PASSES(b, v1);
+        auto v2 = run_passes(b, mistrallarge5::step, { mixed.get() }, 0, world);
+        CHECK_PASSES(b, v2);
+        if (spec) {
+            auto ver = kit(b, {}, std::vector<int>(2, 4), 40);
+            auto his = history_pass(b, *ver);
+            auto r2 = round_pass(b, 2, 2);
+            auto w = run_passes(b, mistrallarge5::step, { ver.get(), his.get(), r2.get() }, 0,
+                                world);
+            CHECK_PASSES(b, w);
+        }
+    }
+}
+
 /* Every op the skeleton (with the placeholders) declares is in libref's vocabulary, so a CPU-only
  * engine could start it: the two wide-residual ops included. */
 TEST(mistrallarge5_declares_on_librefs_vocabulary) {
