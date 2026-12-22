@@ -3,7 +3,8 @@
  *
  * The metadata is a nine-block cut of the released config, as rad-info --meta prints a container
  * converted from it (the vision tower's keys left out): every block kind, one attention block, and
- * the drafter with 32 query heads over 2 KV heads of 128. */
+ * the drafter with 32 query heads over 2 KV heads of 128. The plain `nemotron_h` MoE
+ * (Nemotron-Labs-Cascade-3-30B-A3B) is a seven-block cut of its own config, at the end. */
 #define RAD_ARCH_NO_EXPORTS 1
 
 #include "arch_fakes.h"
@@ -637,6 +638,272 @@ TEST(nemotronh_probe_guards_enc_merge_overflow) {
         REQUIRE_EQ(nemotronh::probe(ov.meta(), &q), RAD_OK);
         CHECK_EQ(q.enc_merge, 0);
     }
+}
+
+/* ==================================================================== plain nemotron_h (Cascade-3) */
+namespace {
+
+/* Nemotron-Labs-Cascade-3-30B-A3B (`model_type: nemotron_h`, Nemotron-3-Nano's geometry), its
+ * config.json's keys as the checkpoint reader flattens them, cut to seven blocks of every kind:
+ * the block order from `hybrid_override_pattern` (no `layers_block_type`), no latent, no
+ * `scoring_func`, 128 experts of 1856 at the model width, 64 Mamba heads in 8 groups. */
+const char* const k_cascade[][2] = {
+    { "model_type", "nemotron_h" },
+    { "architectures", "NemotronHForCausalLM" },
+    { "attention_bias", "0" },
+    { "conv_kernel", "4" },
+    { "hybrid_override_pattern", "MEMEM*E" },
+    { "mamba_head_dim", "64" },
+    { "mamba_hidden_act", "silu" },
+    { "mamba_num_heads", "64" },
+    { "mamba_proj_bias", "0" },
+    { "mlp_bias", "0" },
+    { "mlp_hidden_act", "relu2" },
+    { "moe_intermediate_size", "1856" },
+    { "moe_shared_expert_intermediate_size", "3712" },
+    { "n_group", "1" },
+    { "n_groups", "8" },
+    { "n_routed_experts", "128" },
+    { "n_shared_experts", "1" },
+    { "norm_topk_prob", "1" },
+    { "num_experts_per_tok", "6" },
+    { "residual_in_fp32", "0" },
+    { "routed_scaling_factor", "2.5" },
+    { "ssm_state_size", "128" },
+    { "tie_word_embeddings", "0" },
+    { "topk_group", "1" },
+    { "use_bias", "0" },
+    { "use_conv_bias", "1" },
+};
+
+RadModelMeta cascade_base() {
+    RadModelMeta m{};
+    m.arch_id     = "nemotronh";
+    m.name        = "test-cascade-3-30b-a3b-c7";
+    m.quant       = "";
+    m.n_layers    = 7;
+    m.n_embd      = 2688;
+    m.n_head      = 32;
+    m.n_head_kv   = 2;
+    m.head_dim    = 128;
+    m.n_ff        = 1856;
+    m.n_vocab     = 131072;
+    m.n_ctx_train = 1048576;
+    m.rms_eps     = 1e-5f;
+    m.rope_theta  = 10000.0f;
+    m.rope_scale  = 1.0f;
+    return m;
+}
+
+struct Cascade : MetaKV {
+    Cascade() : MetaKV(cascade_base()) {
+        for (const auto& kv : k_cascade) set(kv[0], kv[1]);
+    }
+};
+
+/* The 4-bit recipe's forms (data/recipes/cascade3-30b-a3b-w4nl64-rtn.recipe): the routed experts
+ * w4nl64, every trunk linear rotated int8 at 128 (2688 is no whole number of IQ8R's 256), dt's
+ * rows bf16. */
+void cascade_w4_encs(RadBuilder& b) {
+    RadEncoding nl = rad_enc_affine(RAD_U4, RAD_F8E4M3, 1, 64);
+    rad_enc_add_plane(&nl, "scale.1", RAD_F32, 0, 0);
+    rad_enc_add_table(&nl, "table", RAD_F32, 1, 16);
+    rad_enc_copy_str(nl.transform, "fwht128");
+    RadEncoding r8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(r8.transform, "fwht128");
+    b.encs = { { "ssm_dt", rad_enc_plain(RAD_BF16) }, { "_exps", nl }, { "blk.", r8 } };
+}
+
+/* The bf16 reference: every weight as the checkpoint holds it. */
+void cascade_bf16_encs(RadBuilder& b) {
+    b.encs = { { "blk.", rad_enc_plain(RAD_BF16) } };
+}
+
+int count_ops(const RadBuilder& b, const char* op, const char* key = nullptr, long long v = 0) {
+    int n = 0;
+    for (const RecOp& o : b.ops)
+        if (o.op == op && (!key || pint(&o, key) == v)) ++n;
+    return n;
+}
+
+}  // namespace
+
+/* Cascade-3's cut declares at one rank on the 4-bit recipe's forms: the block order comes from
+ * hybrid_override_pattern (3 Mamba-2, 3 MoE, 1 attention), the gated norm runs over groups of 512
+ * (4096 / 8), the routed arm is MoeQ at the model width with no latent projection, its experts
+ * served at 1920 from name maps that zero-pad the checkpoint's 1856 (up_proj's rows, down_proj's
+ * columns), the checkpoint names carry no `language_model.` prefix, and a decode, a prefill and a
+ * verify step are lint-clean. */
+TEST(a_plain_nemotron_h_moe_declares_with_padded_experts) {
+    Cascade f;
+    RadBuilder b;
+    cascade_w4_encs(b);
+    RadBuildCtx ctx = build_ctx(0, 1);
+    ctx.max_spec = 3;   /* prompt-lookup drafting: the Mamba-2 verify pass */
+    REQUIRE_EQ(nemotronh::declare(&b, f.meta(), &ctx), RAD_OK);
+    const auto& s = nemotronh::models[0]->s;
+    REQUIRE_EQ((int)s.kind.size(), 7);
+    CHECK_EQ(s.norm_group, (int64_t)512);
+    CHECK_EQ(s.ff_served[1], (int64_t)1920);
+    CHECK_EQ(std::string(s.lm), std::string(""));
+    CHECK_EQ(count_ops(b, "rmsnorm", "n", 512), 3);
+    CHECK_EQ(count_ops(b, "rmsnorm", "n", 1024), 0);
+    CHECK_EQ(count_ops(b, "ssd_update", "heads", 64), 6);   /* prefill and verify a block */
+    /* no latent: no fc1/fc2 and no latent plane */
+    for (const RecWeight& w : b.weights) CHECK(w.name.find("ffn_latent") == std::string::npos);
+    CHECK_EQ(buf_named(b, "latent"), 0);
+    /* both grouped GEMMs at the padded width, against the model width */
+    int up = 0, down = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op.rfind("moe_gemm_q", 0) != 0) continue;
+        if (pint(&o, "N") == 1920 && pint(&o, "K") == 2688) ++up;
+        if (pint(&o, "N") == 2688 && pint(&o, "K") == 1920) ++down;
+    }
+    CHECK_EQ(up, 3);
+    CHECK_EQ(down, 3);
+    /* the pad maps: rows of up, columns of down, from the unprefixed names */
+    const RecMap* gu = find_map(b, "blk.1.ffn_gate_up_exps.5.weight");
+    const RecMap* dn = find_map(b, "blk.1.ffn_down_exps.5.weight");
+    REQUIRE(gu != nullptr && dn != nullptr);
+    CHECK_EQ(gu->mode, (int)RAD_MAP_PAD);
+    CHECK_EQ(gu->concat_dim, 0);
+    CHECK_EQ(gu->src_rows[0], (int64_t)1920);
+    CHECK_EQ(gu->src[0], std::string("backbone.layers.1.mixer.experts.5.up_proj.weight"));
+    CHECK_EQ(dn->mode, (int)RAD_MAP_PAD);
+    CHECK_EQ(dn->concat_dim, 1);
+    CHECK_EQ(dn->src_rows[0], (int64_t)1920);
+    CHECK_EQ(dn->src[0], std::string("backbone.layers.1.mixer.experts.5.down_proj.weight"));
+    const RecMap* emb = find_map(b, "token_embd.weight");
+    const RecMap* head = find_map(b, "output.weight");
+    REQUIRE(emb != nullptr && head != nullptr);
+    CHECK_EQ(emb->src[0], std::string("backbone.embeddings.weight"));
+    CHECK_EQ(head->src[0], std::string("lm_head.weight"));
+    /* the shared expert's 3712 columns, whole */
+    const int sup = buf_named(b, "shared_up");
+    REQUIRE(sup != 0);
+    CHECK_EQ(b.bufs[(size_t)sup - 1].d.shape[1], (int64_t)3712);
+    CHECK(noted(b, "plain MoE"));
+    CHECK(noted(b, "1856 wide zero-padded to 1920"));
+    auto dec = kit(b, { 1, 1 }, {});
+    auto pre = kit(b, {}, { 8 });
+    auto ver = kit(b, { 4, 4 }, {});
+    auto v = run_passes(b, nemotronh::step, { dec.get(), pre.get(), ver.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+}
+
+/* The bf16 reference container (every weight as the checkpoint holds it) declares at one rank:
+ * the routed experts run as plain bf16 grouped GEMMs, still at the padded width. */
+TEST(a_plain_nemotron_h_moe_declares_its_bf16_reference) {
+    Cascade f;
+    RadBuilder b;
+    cascade_bf16_encs(b);
+    const RadBuildCtx ctx = build_ctx(0, 1);
+    REQUIRE_EQ(nemotronh::declare(&b, f.meta(), &ctx), RAD_OK);
+    int bf16 = 0, quant = 0;
+    for (const RecOp& o : b.ops) {
+        if (o.op == "moe_gemm") ++bf16;
+        else if (o.op.rfind("moe_gemm", 0) == 0) ++quant;
+    }
+    CHECK_EQ(bf16, 6);
+    CHECK_EQ(quant, 0);
+    auto pre = kit(b, {}, { 8 });
+    auto v = run_passes(b, nemotronh::step, { pre.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+}
+
+/* Ranks: 1920 is fifteen 128-column blocks. At four ranks each expert is sliced by number mod 4
+ * (4, 4, 4, 3 blocks) and every rank's step is lint-clean; at two ranks there is no even split,
+ * so the 4-bit container is refused by name, while bf16 experts are served whole per rank. */
+TEST(a_plain_nemotron_h_moe_splits_its_experts_at_four_ranks_not_two) {
+    Cascade f;
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        cascade_w4_encs(b);
+        const RadBuildCtx ctx = build_ctx(rank, 4);
+        REQUIRE_EQ(nemotronh::declare(&b, f.meta(), &ctx), RAD_OK);
+        auto trunk = kit(b, { 1, 1 }, { 8 });
+        auto v = run_passes(b, nemotronh::step, { trunk.get() }, rank, 4);
+        CHECK_PASSES(b, v);
+    }
+    {
+        RadBuilder b;
+        cascade_w4_encs(b);
+        const RadBuildCtx ctx = build_ctx(0, 2);
+        CHECK_EQ(nemotronh::declare(&b, f.meta(), &ctx), (int)RAD_E_UNSUPPORTED);
+    }
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        cascade_bf16_encs(b);
+        const RadBuildCtx ctx = build_ctx(rank, 2);
+        REQUIRE_EQ(nemotronh::declare(&b, f.meta(), &ctx), RAD_OK);
+        CHECK(noted(b, "whole per rank"));
+    }
+}
+
+/* The gated norm's group is the Mamba inner width over n_groups, never a constant: the same cut
+ * with 4 groups norms over 1024. */
+TEST(the_gated_norm_group_follows_n_groups) {
+    Cascade f;
+    f.set("n_groups", "4");
+    RadBuilder b;
+    cascade_w4_encs(b);
+    const RadBuildCtx ctx = build_ctx(0, 1);
+    REQUIRE_EQ(nemotronh::declare(&b, f.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_ops(b, "rmsnorm", "n", 1024), 3);
+    CHECK_EQ(count_ops(b, "rmsnorm", "n", 512), 0);
+}
+
+/* What the plugin does not serve is refused by name, not served wrongly: a dense MLP block (`-`)
+ * or an unknown letter in the pattern, a pattern of the wrong length, groups that do not divide
+ * the heads, a softmax router, grouped routing, a latent that is no whole number of 128-column
+ * blocks, and a clamped dt. */
+TEST(a_plain_nemotron_h_variant_it_does_not_serve_is_refused) {
+    const struct {
+        const char* key;
+        const char* val;
+    } bad[] = {
+        { "hybrid_override_pattern", "MEM-M*E" },
+        { "hybrid_override_pattern", "MEMXM*E" },
+        { "hybrid_override_pattern", "MEMEM*" },
+        { "n_groups", "6" },
+        { "scoring_func", "softmax" },
+        { "n_group", "2" },
+        { "moe_latent_size", "1000" },
+        { "time_step_limit", "[0.0, 0.1]" },
+    };
+    for (const auto& x : bad) {
+        Cascade f;
+        f.set(x.key, x.val);
+        RadBuilder b;
+        cascade_w4_encs(b);
+        const RadBuildCtx ctx = build_ctx(0, 1);
+        const int rc = nemotronh::declare(&b, f.meta(), &ctx);
+        if (rc == RAD_OK) fprintf(stderr, "    %s = %s was served\n", x.key, x.val);
+        CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+    }
+}
+
+/* Bolt keeps its prefix: a meta without model_type nemotron_h (the omni wrapper's) names the
+ * checkpoint's tensors under `language_model.`, its experts are not padded, and its gated norm
+ * still runs over groups of 1024 (8192 / 8): eight rows a token in each of the four Mamba blocks.
+ * (LiLiCorr's own norms are 1024 wide too, at one row a token.) */
+TEST(bolt_keeps_its_language_model_prefix) {
+    Nemo f;
+    const RadModelMeta meta = f.meta();
+    RadBuilder b;
+    nemo_encs(b);
+    const RadBuildCtx ctx = nemo_ctx(0, 1);
+    REQUIRE_EQ(nemotronh::declare(&b, &meta, &ctx), RAD_OK);
+    const RecMap* emb = find_map(b, "token_embd.weight");
+    REQUIRE(emb != nullptr);
+    CHECK_EQ(emb->src[0], std::string("language_model.backbone.embeddings.weight"));
+    for (const RecMap& m : b.maps) CHECK(m.mode != (int)RAD_MAP_PAD);
+    int gated = 0;
+    for (const RecOp& o : b.ops) {
+        const RecParam* m = param(&o, "M");
+        if (o.op == "rmsnorm" && pint(&o, "n") == 1024 && m && m->ihi == 8 * ctx.max_tok) ++gated;
+    }
+    CHECK_EQ(gated, 4);
 }
 
 RAD_TEST_MAIN()
