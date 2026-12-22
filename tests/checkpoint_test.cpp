@@ -2833,7 +2833,8 @@ std::vector<float> plane_values(const CkptWeight& w) {
 
 /* RAD_MAP_PAD over GGUF blocks (MoeQ's 1856 -> 1920 expert pad): the pad is zero blocks, every
  * byte 0, so d (and Q5_1's m) are 0 and each padded value is exactly 0, the source's blocks kept
- * byte for byte. Rows pad in any block type; the last dimension pads by whole blocks only, so a
+ * byte for byte. Rows pad in any block type, columns by whole blocks in Q8_0 and Q5_1 (a Q5_K_M's
+ * down_proj experts are either); the last dimension pads by whole blocks only, so a
  * Q5_K (256-value blocks) column pad of 64 is refused by name rather than decoded and re-quantised,
  * as is a Q8_0 pad that would cut a 32-value block. */
 TEST(a_gguf_block_tensor_pads_with_zero_blocks) {
@@ -2854,15 +2855,17 @@ TEST(a_gguf_block_tensor_pads_with_zero_blocks) {
     prog.name_map.push_back(map("down", RAD_MAP_COPY, { "down" }));
     pad("up_rows", "up", 0, 5);
     pad("down_cols", "down", 1, 128);
+    pad("up_cols", "up", 1, 128);
     pad("k5_rows", "k5", 0, 3);
     pad("k5_cols", "k5", 1, 320);
     pad("down_cut", "down", 1, 80);
     std::string why;
-    CkptWeight u, d, ur, dc, kr, kc, cut;
+    CkptWeight u, d, ur, dc, uc, kr, kc, cut;
     REQUIRE_EQ(ckpt_resolve(ck, prog, "up", false, &u, &why), RAD_OK);
     REQUIRE_EQ(ckpt_resolve(ck, prog, "down", false, &d, &why), RAD_OK);
     REQUIRE_EQ(ckpt_resolve(ck, prog, "up_rows", false, &ur, &why), RAD_OK);
     REQUIRE_EQ(ckpt_resolve(ck, prog, "down_cols", false, &dc, &why), RAD_OK);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "up_cols", false, &uc, &why), RAD_OK);
     REQUIRE_EQ(ckpt_resolve(ck, prog, "k5_rows", false, &kr, &why), RAD_OK);
     CHECK(ur.imported && ur.ggml_blocks && ur.padded && !ur.trivial);
     CHECK(dc.imported && dc.ggml_blocks && dc.padded && !dc.trivial);
@@ -2921,6 +2924,22 @@ TEST(a_gguf_block_tensor_pads_with_zero_blocks) {
         std::vector<uint8_t> part((size_t)(2 * rb));
         REQUIRE_EQ(ckpt_plane_rows(dc, 0, 1, 2, part.data(), &why), RAD_OK);
         CHECK_EQ(std::memcmp(part.data(), dcp[0].data() + rb, part.size()), 0);
+    }
+
+    /* Q5_1 columns: each row's 64 values, then 64 exact zeros (d = m = 0 in the zero blocks). */
+    {
+        CHECK(uc.imported && uc.ggml_blocks && uc.padded && rad_enc_equal(&uc.enc, &u.enc));
+        CHECK_EQ(uc.rows, (int64_t)3);
+        CHECK_EQ(uc.cols, (int64_t)128);
+        const std::vector<float> ucv = plane_values(uc);
+        bad = 0;
+        for (int64_t r = 0; r < 3; ++r)
+            for (int64_t c = 0; c < 128; ++c)
+                bad += !(ucv[(size_t)(r * 128 + c)] == (c < 64 ? uv[(size_t)(r * 64 + c)] : 0.0f));
+        CHECK_EQ(bad, 0);
+        f.assign((size_t)(3 * 128), -1.0f);
+        REQUIRE_EQ(ckpt_rows_f32(uc, 0, 3, f.data(), &why), RAD_OK);
+        CHECK(f == ucv);
     }
 
     /* Q5_K rows pad; its columns and a Q8_0 pad of half a block do not. */
