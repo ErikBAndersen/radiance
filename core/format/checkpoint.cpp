@@ -5246,8 +5246,13 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
 }
 
 const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, const char* declared) {
-    if (st.shape.empty() || st.rad_dtype == RAD_DT_INVALID || st.gptq_bits || st.ct_group ||
-        st.pbits) {
+    /* A GGUF block tensor's row is whole blocks along its last dimension (llama.cpp quantises a
+     * row at a time), so its rows are byte ranges like a plain tensor's. */
+    const bool blocks = st.rad_dtype == RAD_DT_INVALID && st.ggml && gguf_dtype(st.ggml) &&
+                        gguf_dtype(st.ggml)->blck > 0 && st.shape.size() >= 2 &&
+                        st.shape.back() % gguf_dtype(st.ggml)->blck == 0;
+    if (st.shape.empty() || (st.rad_dtype == RAD_DT_INVALID && !blocks) || st.gptq_bits ||
+        st.ct_group || st.pbits) {
         RAD_ERR("'%s' asks for rows of '%s', which is not a plainly stored tensor of rows",
                 declared, st.name.c_str());
         return nullptr;
@@ -5707,8 +5712,8 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
 
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
     if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
-        ggml_type != lq::ggml::GGML_TYPE_Q6_K && ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS &&
-        ggml_type != lq::ggml::GGML_TYPE_Q5_1)
+        ggml_type != lq::ggml::GGML_TYPE_Q5_K && ggml_type != lq::ggml::GGML_TYPE_Q6_K &&
+        ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS && ggml_type != lq::ggml::GGML_TYPE_Q5_1)
         return false;
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
     if (!pk) return false;
@@ -5725,7 +5730,10 @@ static void ggml_plane_row(uint32_t ggml_type, const RadEncoding& enc,
     lq::ggml::write_shared(pk->type, enc, shared);
 }
 
-/* RAD_MAP_PAD: zero-pads plain unscaled src[0] at the tail of concat_dim up to src_rows[0]. */
+/* RAD_MAP_PAD: zero-pads plain unscaled src[0] at the tail of concat_dim up to src_rows[0]. A GGUF
+ * block tensor of a type rad-convert imports as its planes is padded with zero blocks (every byte
+ * 0: d, and any min, 0, so each value is exactly 0), along its rows or, in whole blocks, along its
+ * last dimension; its blocks are never decoded or re-quantised. */
 static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptWeight* out,
                        std::string* why) {
     auto refuse = [&](int rc, std::string msg) {
@@ -5750,13 +5758,17 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
     const SrcTensor* ic = nullptr;
     const SrcTensor* is = nullptr;
     std::string iwhy;
-    if (a->rad_dtype == RAD_DT_INVALID || a->gptq_bits || a->ct_group || a->pbits ||
+    RadEncoding genc{};
+    const bool gblocks = a->rad_dtype == RAD_DT_INVALID && a->ggml &&
+                         ggml_plane_encoding(a->ggml, &genc) && a->loras.empty();
+    if ((a->rad_dtype == RAD_DT_INVALID && !gblocks) || a->gptq_bits || a->ct_group || a->pbits ||
         ck.import_piece(a->name, &ic, &is, &iwhy) != RAD_E_NOTFOUND ||
         ck.find(a->name + "_scale_inv") || ck.find(a->name + "_scale") ||
         a->rad_dtype == RAD_F8E4M3 || a->rad_dtype == RAD_F8E5M2 ||
-        rad_dtype_bits(a->rad_dtype) < 8) {
+        (!gblocks && rad_dtype_bits(a->rad_dtype) < 8)) {
         return refuse(RAD_E_UNSUPPORTED, "'" + a->name + "' is not a plain unscaled tensor; "
-                                         "RAD_MAP_PAD pads plain >= 8-bit tensors only");
+                                         "RAD_MAP_PAD pads plain >= 8-bit tensors and the GGUF "
+                                         "block types rad-convert imports");
     }
     const size_t rank = a->shape.size();
     if (rank < 1 || rank > RAD_MAX_RANK)
@@ -5771,6 +5783,18 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
         return refuse(RAD_E_SHAPE, "pad target " + std::to_string(target) + " along dim " +
                                    std::to_string(d) + " is smaller than '" + a->name + "' (" +
                                    std::to_string(a->shape[(size_t)d]) + ")");
+    if (gblocks) {
+        /* Blocks run along the last dimension: padding it adds whole blocks a row, padding any
+         * other adds whole rows of them. */
+        const int64_t blk = gguf_dtype(a->ggml)->blck;
+        if (rank < 2 || a->shape.back() % blk ||
+            ((size_t)d == rank - 1 && (target - a->shape[(size_t)d]) % blk))
+            return refuse(RAD_E_SHAPE, "'" + a->name + "' is GGUF " + gguf_dtype(a->ggml)->name +
+                                       ", whose blocks cover " + std::to_string(blk) +
+                                       " values; padding its last dimension from " +
+                                       std::to_string(a->shape.back()) + " to " +
+                                       std::to_string(target) + " would cut a block");
+    }
     out->rank = (uint32_t)rank;
     for (size_t i = 0; i < rank; ++i) out->shape[i] = a->shape[i];
     out->shape[(size_t)d] = target;
@@ -5778,9 +5802,17 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
     out->pieces.assign(1, a);
     out->scales.assign(1, nullptr);
     out->concat_dim = d;
+    out->padded = true;
+    if (gblocks) {
+        out->enc = genc;
+        out->imported = true;
+        out->ggml_blocks = true;
+        out->why = "it is GGUF " + std::string(gguf_dtype(a->ggml)->name) + " zero-padded, which "
+                   "rad-convert imports as its planes -- serve the container it writes";
+        return RAD_OK;
+    }
     out->enc = rad_enc_plain(a->rad_dtype);
     out->trivial = true;
-    out->padded = true;
     return RAD_OK;
 }
 
@@ -6073,9 +6105,10 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
     if (dt == RAD_DT_INVALID) {
         out->why = std::string("'") + p0.name + "' is a GGUF " +
                    (gguf_dtype(p0.ggml) ? gguf_dtype(p0.ggml)->name : "block") + " tensor";
-        /* Q8_0, Q4_K and Q6_K become their planes when every piece is of that type and they join
-         * along rows, so each row of the weight is one source row of blocks. rad-convert imports
-         * them; the loader refuses them, since the blocks interleave what the planes hold apart. */
+        /* Q8_0, Q5_1, Q4_K, Q5_K, Q6_K and IQ2_XXS become their planes when every piece is of
+         * that type and they join along rows, so each row of the weight is one source row of
+         * blocks. rad-convert imports them; the loader refuses them, since the blocks interleave
+         * what the planes hold apart. */
         bool one_type = true;
         for (const SrcTensor* pk : out->pieces) one_type = one_type && pk->ggml == p0.ggml;
         RadEncoding enc;
@@ -8167,9 +8200,20 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         uint8_t* row[RAD_ENC_MAX_PLANES] = { nullptr };
         for (int i = 0; i < w.enc.n_planes; ++i) row[i] = split.data() + at[i];
         const RadEncPlane& pk = w.enc.plane[k];
+        /* A zero-padded weight (resolve_pad): each row's blocks assembled from the source's and
+         * zero blocks, then split like any row. */
+        std::vector<uint8_t> padrow;
+        const GgufDtype* pgd = w.padded ? gguf_dtype(w.pieces[0]->ggml) : nullptr;
+        if (w.padded) {
+            if (!pgd || pgd->blck <= 0 || w.cols <= 0 || w.cols % pgd->blck)
+                return refuse(RAD_E_SHAPE, "'" + w.name + "' is padded to " +
+                                           std::to_string(w.cols) + " columns, no whole blocks");
+            padrow.assign((size_t)(w.cols / pgd->blck * (int64_t)pgd->block_bytes), 0);
+        }
         if (pk.kind == RAD_PLANE_TABLE) {
             const SrcTensor& p0 = *w.pieces[0];
-            ggml_plane_row(p0.ggml, w.enc, (const uint8_t*)p0.data, w.cols, row);
+            ggml_plane_row(p0.ggml, w.enc, w.padded ? padrow.data() : (const uint8_t*)p0.data,
+                           w.cols, row);
             const int64_t trow = rad_enc_row_bytes(pk.dtype, pk.extent[1]);
             for (int64_t r = 0; r < nr; ++r)
                 std::memcpy(o + r * trow, row[k] + (r0 + r) * trow, (size_t)trow);
@@ -8177,6 +8221,40 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         }
         if (w.cols <= 0)
             return refuse(RAD_E_SHAPE, "'" + w.name + "' has no columns");
+        if (w.padded) {
+            const SrcTensor& a = *w.pieces[0];
+            const int64_t acols = a.shape.empty() ? 0 : a.shape.back();
+            const int64_t bb = (int64_t)pgd->block_bytes;
+            if (acols <= 0 || acols % pgd->blck || a.bytes != a.numel() / pgd->blck * bb)
+                return refuse(RAD_E_SHAPE, "'" + a.name + "' is not whole rows of " +
+                                           pgd->name + " blocks");
+            const int64_t arb = acols / pgd->blck * bb;
+            for (int64_t r = r0; r < r0 + nr; ++r) {
+                uint8_t* dst = padrow.data();
+                const int rc = walk_padded(
+                    w, r * w.cols, (r + 1) * w.cols,
+                    [&](const SrcTensor& src, int64_t e, int64_t run) {
+                        if ((e % acols) % pgd->blck || run % pgd->blck) return (int)RAD_E_SHAPE;
+                        const int64_t n = run / pgd->blck * bb;
+                        std::memcpy(dst, (const uint8_t*)src.data + (e / acols) * arb +
+                                             (e % acols) / pgd->blck * bb, (size_t)n);
+                        dst += n;
+                        return (int)RAD_OK;
+                    },
+                    [&](int64_t run) {
+                        const int64_t n = run / pgd->blck * bb;
+                        std::memset(dst, 0, (size_t)n);
+                        dst += n;
+                    });
+                if (rc != RAD_OK)
+                    return refuse(RAD_E_SHAPE, "'" + w.name + "': row " + std::to_string(r) +
+                                               " does not fall on whole blocks");
+                ggml_plane_row(a.ggml, w.enc, padrow.data(), w.cols, row);
+                std::memcpy(o, row[k], (size_t)(at[k + 1] - at[k]));
+                o += at[k + 1] - at[k];
+            }
+            return RAD_OK;
+        }
         int64_t base = 0;
         for (const SrcTensor* piece : w.pieces) {
             const int64_t prows = piece->numel() / w.cols;

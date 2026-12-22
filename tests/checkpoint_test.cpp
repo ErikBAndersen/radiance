@@ -2559,10 +2559,10 @@ GTensor k_blocks(const char* name, uint32_t type, int64_t rows, int64_t cols, ui
     };
     for (int64_t b = 0; b < rows * cols / 256; ++b) {
         const float d = 0.0625f * (float)(1 + (b + seed) % 7);
-        if (type == 12) {
+        if (type == 12 || type == 13) {          /* Q4_K, Q5_K: d, dmin, scales, (qh,) qs */
             push16(d);
             push16(d / 2);
-            fill(12 + 128);
+            fill(type == 12 ? 12 + 128 : 12 + 32 + 128);
         } else {
             fill(128 + 64 + 16);
             push16(d);
@@ -2609,15 +2609,17 @@ void check_planes_decode_by_definition(const CkptWeight& w) {
 
 }  /* namespace */
 
-TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
+TEST(a_gguf_q8_0_q5_1_q4_k_q5_k_or_q6_k_tensor_is_imported_as_its_planes) {
     const std::string path = fresh_dir() + "/m.gguf";
     std::vector<float> w8, w51;
     const GTensor q8 = legacy_blocks("t.q8_0", 8, &w8);
     const GTensor q51 = legacy_blocks("t.q5_1", 7, &w51);
     const GTensor g = k_blocks("g", 12, 2, 512, 1), u = k_blocks("u", 12, 3, 512, 2);
     const GTensor s = k_blocks("s", 12, 2, 256, 3), k6 = k_blocks("k6", 14, 2, 256, 4);
-    const GTensor q5{ "t.q5_k", 13, { 256, 1 }, std::vector<uint8_t>(176, 0) };
-    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q5 });
+    const GTensor q5 = k_blocks("t.q5_k", 13, 2, 512, 5);
+    std::vector<float> w50;
+    const GTensor q50 = legacy_blocks("t.q5_0", 6, &w50);
+    write_gguf(path, llama_kvs(15), { q8, q51, g, u, s, k6, q5, q50 });
     Checkpoint ck;
     REQUIRE_EQ(ck.open(path), RAD_OK);
     Program prog;
@@ -2629,6 +2631,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
     prog.name_map.push_back(map("across", RAD_MAP_CONCAT, { "g", "s" }, {}, 1));
     prog.name_map.push_back(map("t.q5_k", RAD_MAP_COPY, { "t.q5_k" }));
     prog.name_map.push_back(map("t.q5_1", RAD_MAP_COPY, { "t.q5_1" }));
+    prog.name_map.push_back(map("t.q5_0", RAD_MAP_COPY, { "t.q5_0" }));
     std::string why;
 
     /* Q8_0: the codes plane is each block's quants and the scale plane its d, byte for byte. */
@@ -2708,6 +2711,17 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         check_planes_decode_by_definition(w);
     }
 
+    /* Q5_K (llama.cpp's Q5_K_M linears whose width is whole 256-blocks). */
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q5_k", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        CHECK(!w.trivial);
+        REQUIRE(rad_enc_valid(&w.enc));
+        REQUIRE_EQ(w.enc.n_planes, 5);
+        check_planes_decode_by_definition(w);
+    }
+
     /* Q6_K. */
     {
         CkptWeight w;
@@ -2728,7 +2742,7 @@ TEST(a_gguf_q8_0_q4_k_or_q6_k_tensor_is_imported_as_its_planes) {
         REQUIRE_EQ(ckpt_resolve(ck, prog, "across", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "joined along a column"));
-        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q5_k", false, &w, &why), RAD_OK);
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q5_0", false, &w, &why), RAD_OK);
         CHECK(!w.imported && !w.ggml_blocks && !w.trivial);
         CHECK(has(w.why, "GGUF"));
     }
@@ -2765,6 +2779,149 @@ TEST(a_slice_of_a_stacked_gguf_block_tensor_is_imported_as_its_planes) {
     read_planes(w, &got, &fg);
     read_planes(o, &want, &fo);
     for (int k = 0; k < w.enc.n_planes; ++k) CHECK(got[(size_t)k] == want[(size_t)k]);
+}
+
+namespace {
+
+/* `ne` (fastest first) of llama.cpp blocks with random codes under finite scales: Q5_1 (d, m),
+ * Q8_0 (d) or Q5_K (d, dmin), seeded. */
+GTensor random_blocks(const char* name, uint32_t type, std::vector<uint64_t> ne, uint32_t seed) {
+    GTensor t{ name, type, ne, {} };
+    uint64_t n = 1;
+    for (uint64_t d : ne) n *= d;
+    uint32_t x = seed;
+    auto byte = [&]() {
+        x = x * 1664525u + 1013904223u;
+        return (uint8_t)(x >> 24);
+    };
+    auto push16 = [&](float v) {
+        const uint16_t h = h16(v);
+        t.bytes.push_back((uint8_t)h);
+        t.bytes.push_back((uint8_t)(h >> 8));
+    };
+    const uint64_t blk = type == 13 ? 256 : 32;
+    for (uint64_t b = 0; b < n / blk; ++b) {
+        const float d = 0.03125f * (float)(1 + (b + seed) % 5);
+        push16(d);
+        if (type == 7) push16(-0.5f * (float)(1 + b % 3));
+        if (type == 13) push16(d / 4);
+        const int rest = type == 7 ? 20 : type == 8 ? 32 : 12 + 32 + 128;
+        for (int i = 0; i < rest; ++i) t.bytes.push_back(byte());
+    }
+    return t;
+}
+
+/* Every value of `w` through its planes (read_planes) and through ckpt_rows_f32. */
+std::vector<float> plane_values(const CkptWeight& w) {
+    std::vector<std::vector<uint8_t>> planes;
+    std::vector<float> got;
+    read_planes(w, &planes, &got);
+    return got;
+}
+
+}  /* namespace */
+
+/* RAD_MAP_PAD over GGUF blocks (MoeQ's 1856 -> 1920 expert pad): the pad is zero blocks, every
+ * byte 0, so d (and Q5_1's m) are 0 and each padded value is exactly 0, the source's blocks kept
+ * byte for byte. Rows pad in any block type; the last dimension pads by whole blocks only, so a
+ * Q5_K (256-value blocks) column pad of 64 is refused by name rather than decoded and re-quantised,
+ * as is a Q8_0 pad that would cut a 32-value block. */
+TEST(a_gguf_block_tensor_pads_with_zero_blocks) {
+    const std::string path = fresh_dir() + "/m.gguf";
+    const GTensor up = random_blocks("up", 7, { 64, 3 }, 11);       /* Q5_1 [3, 64] */
+    const GTensor down = random_blocks("down", 8, { 64, 4 }, 12);   /* Q8_0 [4, 64] */
+    const GTensor k5 = random_blocks("k5", 13, { 256, 2 }, 13);     /* Q5_K [2, 256] */
+    write_gguf(path, llama_kvs(17), { up, down, k5 });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    Program prog;
+    auto pad = [&](const char* name, const char* src, int dim, int64_t target) {
+        RadNameMap m = map(name, RAD_MAP_PAD, { src }, {}, dim);
+        m.src_rows[0] = target;
+        prog.name_map.push_back(m);
+    };
+    prog.name_map.push_back(map("up", RAD_MAP_COPY, { "up" }));
+    prog.name_map.push_back(map("down", RAD_MAP_COPY, { "down" }));
+    pad("up_rows", "up", 0, 5);
+    pad("down_cols", "down", 1, 128);
+    pad("k5_rows", "k5", 0, 3);
+    pad("k5_cols", "k5", 1, 320);
+    pad("down_cut", "down", 1, 80);
+    std::string why;
+    CkptWeight u, d, ur, dc, kr, kc, cut;
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "up", false, &u, &why), RAD_OK);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "down", false, &d, &why), RAD_OK);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "up_rows", false, &ur, &why), RAD_OK);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "down_cols", false, &dc, &why), RAD_OK);
+    REQUIRE_EQ(ckpt_resolve(ck, prog, "k5_rows", false, &kr, &why), RAD_OK);
+    CHECK(ur.imported && ur.ggml_blocks && ur.padded && !ur.trivial);
+    CHECK(dc.imported && dc.ggml_blocks && dc.padded && !dc.trivial);
+    CHECK(kr.imported && kr.ggml_blocks && kr.padded);
+    CHECK(rad_enc_equal(&ur.enc, &u.enc));
+    CHECK(rad_enc_equal(&dc.enc, &d.enc));
+    CHECK_EQ(ur.rows, (int64_t)5);
+    CHECK_EQ(ur.cols, (int64_t)64);
+    CHECK_EQ(dc.rows, (int64_t)4);
+    CHECK_EQ(dc.cols, (int64_t)128);
+    CHECK_EQ(kr.rows, (int64_t)3);
+
+    /* Rows: the source's rows, then zero rows; the f32 view agrees with the planes. */
+    const std::vector<float> uv = plane_values(u), urv = plane_values(ur);
+    int bad = 0, nonzero = 0;
+    for (int64_t i = 0; i < 5 * 64; ++i) {
+        const float want = i < 3 * 64 ? uv[(size_t)i] : 0.0f;
+        bad += !(urv[(size_t)i] == want);
+        nonzero += want != 0.0f;
+    }
+    CHECK_EQ(bad, 0);
+    CHECK(nonzero > 3 * 64 / 2);
+    std::vector<float> f((size_t)(5 * 64));
+    REQUIRE_EQ(ckpt_rows_f32(ur, 0, 5, f.data(), &why), RAD_OK);
+    CHECK(f == urv);
+
+    /* Columns: each row's 64 values, then 64 zeros; the codes and scales planes hold zero bytes
+     * in the pad, and the source's bytes where it was. */
+    const std::vector<float> dv = plane_values(d);
+    std::vector<std::vector<uint8_t>> dp, dcp;
+    std::vector<float> dcv;
+    read_planes(d, &dp, &dcv);
+    read_planes(dc, &dcp, &dcv);
+    bad = 0;
+    for (int64_t r = 0; r < 4; ++r)
+        for (int64_t c = 0; c < 128; ++c)
+            bad += !(dcv[(size_t)(r * 128 + c)] == (c < 64 ? dv[(size_t)(r * 64 + c)] : 0.0f));
+    CHECK_EQ(bad, 0);
+    REQUIRE_EQ(dcp.size(), (size_t)2);
+    int bytes_bad = 0;
+    for (int64_t r = 0; r < 4; ++r) {
+        bytes_bad += std::memcmp(dcp[0].data() + r * 128, dp[0].data() + r * 64, 64) != 0;
+        bytes_bad += std::memcmp(dcp[1].data() + r * 8, dp[1].data() + r * 4, 4) != 0;
+        for (int i = 64; i < 128; ++i) bytes_bad += dcp[0][(size_t)(r * 128 + i)] != 0;
+        for (int i = 4; i < 8; ++i) bytes_bad += dcp[1][(size_t)(r * 8 + i)] != 0;
+    }
+    CHECK_EQ(bytes_bad, 0);
+    f.assign((size_t)(4 * 128), -1.0f);
+    REQUIRE_EQ(ckpt_rows_f32(dc, 0, 4, f.data(), &why), RAD_OK);
+    CHECK(f == dcv);
+    /* A range of rows is the same bytes as the whole. */
+    {
+        int64_t pr = 0, pc = 0;
+        rad_enc_plane_dims(&dc.enc.plane[0], dc.rows, dc.cols, &pr, &pc);
+        const int64_t rb = rad_enc_row_bytes(dc.enc.plane[0].dtype, pc);
+        std::vector<uint8_t> part((size_t)(2 * rb));
+        REQUIRE_EQ(ckpt_plane_rows(dc, 0, 1, 2, part.data(), &why), RAD_OK);
+        CHECK_EQ(std::memcmp(part.data(), dcp[0].data() + rb, part.size()), 0);
+    }
+
+    /* Q5_K rows pad; its columns and a Q8_0 pad of half a block do not. */
+    const std::vector<float> krv = plane_values(kr);
+    bad = 0;
+    for (int64_t i = 2 * 256; i < 3 * 256; ++i) bad += krv[(size_t)i] != 0.0f;
+    CHECK_EQ(bad, 0);
+    CHECK_EQ(ckpt_resolve(ck, prog, "k5_cols", false, &kc, &why), (int)RAD_E_SHAPE);
+    CHECK(has(why, "would cut a block"));
+    CHECK_EQ(ckpt_resolve(ck, prog, "down_cut", false, &cut, &why), (int)RAD_E_SHAPE);
+    CHECK(has(why, "would cut a block"));
 }
 
 /* llama.cpp stores the delta net's value heads tiled (GGUF head r*Hk + k is the release's k*R + r);
