@@ -37,13 +37,18 @@ void mx_rows(const CtJob& jb, bool gate_up, int64_t n0, int64_t n1, int64_t N, i
     w.scale_pitch = K / ctmx::kGroup;
     w.N = (int)N;
     w.K = (int)K;
+    /* Every row of `a`, kMaxRows at a time: the worker reads all a.nr rows' outputs (cputail.cpp
+     * phases A and C). A job has more than kMaxRows rows only when tokens whose router scores are
+     * all NaN take expert 0 for their missing picks (the sigmoid router's fallback). */
     Planes pl[ctmx::kMaxRows];
-    const int nr = a.nr < ctmx::kMaxRows ? a.nr : ctmx::kMaxRows;
-    for (int r = 0; r < nr; ++r) {
-        const int16_t* lo = (const int16_t*)a.aq[r];
-        pl[r] = Planes{ lo, lo + K, a.asc[r] };
+    for (int r0 = 0; r0 < a.nr; r0 += ctmx::kMaxRows) {
+        const int nr = a.nr - r0 < ctmx::kMaxRows ? a.nr - r0 : ctmx::kMaxRows;
+        for (int r = 0; r < nr; ++r) {
+            const int16_t* lo = (const int16_t*)a.aq[r0 + r];
+            pl[r] = Planes{ lo, lo + K, a.asc[r0 + r] };
+        }
+        ctmx::dot_rows(LV, w, (int)n0, (int)n1, nr, pl, out + (size_t)r0 * kCtChunkMax, kCtChunkMax);
     }
-    ctmx::dot_rows(LV, w, (int)n0, (int)n1, nr, pl, out, kCtChunkMax);
 }
 template <int LV>
 void mx_gu(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const CtRows& a,
@@ -60,7 +65,9 @@ void mx_dn(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const 
  * quantiser a 32, then the planes the second projection reads. */
 void mx_epi(CtState& x, int64_t ti, int64_t fc) {
     const float* h = x.gbuf.data() + (size_t)ti * (size_t)x.g_str;
-    uint8_t q[kCtWideFf];
+    /* fc is a multiple of 128 within kCtWideFf (ct_post_refusal 9, 10 and 14, the format's max_ff): the
+     * quantiser sets q on [0, fc), 32 at a time, before prep reads [0, fc). */
+    RAD_NOINIT uint8_t q[kCtWideFf];
     ctmx::relu2_quant_row(h, (int)fc, ctmx::Relu2{}, q, x.q_sc.data() + (size_t)ti * (size_t)x.q_sc_str);
     x.kern->prep((const int8_t*)q, (int)fc, x.q_q.data() + (size_t)ti * (size_t)x.q_str, nullptr);
 }

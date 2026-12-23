@@ -285,8 +285,8 @@ void relu2_quant_row(const float* h, int cols, const Relu2& p, uint8_t* q, float
     const float limit = p.limit;
     const float neg_k = -2.8853900817779268147f / limit;   /* -2 log2(e) / limit */
     const float small_thr = 0.004f * limit;
+    float v[kGroup];   /* once a row: a build with -ftrivial-auto-var-init clears it where it is declared */
     for (int g = 0; g < cols / kGroup; ++g) {
-        float v[kGroup];
         for (int i = 0; i < kGroup; ++i)
             v[i] = relu2c(h[g * kGroup + i], limit, neg_k, small_thr, p.round);
         quant_group(v, q + g * kGroup, s + g);

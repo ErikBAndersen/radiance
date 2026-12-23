@@ -901,7 +901,9 @@ void ct_worker(CtState& x, int id) {
                 abias[r] = x.a_bias.data() + (size_t)t * (kCtMaxEmbd / 8);
                 asc[r] = x.a_sc.data() + (size_t)t * x.a_sc_str;
             }
-            float out[(size_t)kCtMaxSlots * kCtChunkMax];
+            /* Every format's kernels set out[r * kCtChunkMax + n - n0] for r in [0, nr) and n in [n0, n1)
+             * (n1 - n0 <= the format's chunk <= kCtChunkMax), and that is all that is read. */
+            RAD_NOINIT float out[(size_t)kCtMaxSlots * kCtChunkMax];
             const CtRows ar{ aq, abias, asc, nr, ash };
             x.kern->gu(jb, n0, n1, x.gu_mult * fc, n_embd, ar, x.fp, out);
             for (int64_t n = n0; n < n1; ++n) {
@@ -942,7 +944,7 @@ void ct_worker(CtState& x, int id) {
                 abias[r] = x.q_bias.data() + (size_t)ti * x.q_bias_str;
                 asc[r] = x.q_sc.data() + (size_t)ti * x.q_sc_str;
             }
-            float out[(size_t)kCtMaxSlots * kCtChunkMax];
+            RAD_NOINIT float out[(size_t)kCtMaxSlots * kCtChunkMax];   /* as in phase A */
             const CtRows ar{ aq, abias, asc, nr, 0 };
             x.kern->dn(jb, n0, n1, n_embd, fc, ar, x.fp, out);
             for (int64_t n = n0; n < n1; ++n)
