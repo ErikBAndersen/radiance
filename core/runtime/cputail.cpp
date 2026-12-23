@@ -711,6 +711,9 @@ static void ct_layer_strides(CtState& x, const CtFormat* cf, int box_group) {
     x.q_sc_str = (int)ffw / qg;
     x.g_str = (int)ffw * x.gu_mult;
     x.epi = cf && cf->epi ? cf->epi : ct_epi_silu_i8;
+    x.epi_part = cf && cf->epi_part && cf->epi_chunk > 0 ? cf->epi_part : nullptr;
+    x.epi_chunk = x.epi_part ? cf->epi_chunk : 0;
+    x.epi_per = x.epi_part ? std::max<int>(1, (int)((x.wmax + x.epi_chunk - 1) / x.epi_chunk)) : 1;
 }
 
 /* The pool's main loop; `id` 0 waits for the mailbox. */
@@ -846,7 +849,7 @@ void ct_worker(CtState& x, int id) {
                     }
                 }
             }
-            x.n_items[0] = ia; x.n_items[1] = ti; x.n_items[2] = ic;
+            x.n_items[0] = ia; x.n_items[1] = ti * x.epi_per; x.n_items[2] = ic;
             for (int p = 0; p < 3; ++p) x.base[p] = x.items[p].load(std::memory_order_relaxed);
             /* The test hook: one late answer, which the merge must survive. */
             if (x.stall_layer >= 0 && !x.stalled && x.rank == 0 && x.layer == x.stall_layer &&
@@ -916,11 +919,19 @@ void ct_worker(CtState& x, int id) {
         barrier();
 
         /* Phase B: per tail row, the format's epilogue between the projections (silu(gate) * up, the
-         * rotation and the int8 quantiser for the int8 and trellis forms). */
+         * rotation and the int8 quantiser for the int8 and trellis forms), or per epi_chunk columns
+         * of a tail row for a format whose epilogue is local to them. */
         for (;;) {
-            const int64_t ti = (int64_t)(x.items[1].fetch_add(1, std::memory_order_relaxed) - x.base[1]);
-            if (ti >= x.n_items[1]) break;
-            x.epi(x, ti, x.wq[x.jobs[x.ti_job[ti]].cls & 1]);
+            const int64_t k = (int64_t)(x.items[1].fetch_add(1, std::memory_order_relaxed) - x.base[1]);
+            if (k >= x.n_items[1]) break;
+            const int64_t ti = k / x.epi_per;
+            const int64_t fc = x.wq[x.jobs[x.ti_job[ti]].cls & 1];
+            if (!x.epi_part) {
+                x.epi(x, ti, fc);
+                continue;
+            }
+            const int64_t c0 = (k % x.epi_per) * x.epi_chunk;
+            if (c0 < fc) x.epi_part(x, ti, fc, c0, std::min<int64_t>(c0 + x.epi_chunk, fc));
         }
         barrier();
 

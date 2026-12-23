@@ -156,6 +156,10 @@ struct CtState {
     int      q_str = kCtMaxFf, q_bias_str = kCtMaxFf / 8, q_sc_str = kCtMaxFf / 128;
     int      g_str = 2 * kCtMaxFf;
     void   (*epi)(CtState& x, int64_t ti, int64_t fc) = nullptr;
+    /* The epilogue by columns (CtFormat::epi_part): null, or the function, its columns an item and the
+     * items a tail row (the widest class's). */
+    void   (*epi_part)(CtState& x, int64_t ti, int64_t fc, int64_t c0, int64_t c1) = nullptr;
+    int      epi_chunk = 0, epi_per = 1;
     CtJob    jobs[kCtMaxJobs];
     int32_t  job_ti[kCtMaxJobs + 1];      /* first tail index of each job */
     int32_t  item0[3][kCtMaxJobs + 1];    /* first item of each job, per phase */
@@ -250,6 +254,12 @@ struct CtFormat {
      * copied): returns the number of codes the card's matrix unit turns into NaN, and sets the
      * scale of each one's group to NaN so the CPU's outputs carry it as the card's do (null: none). */
     int       (*scan_act)(const int8_t* q, int n, float* sc);
+    /* For a format whose epilogue is local to `epi_chunk` columns (a multiple of its q_group and of
+     * 128): the epilogue of columns [c0, c1) of tail row `ti`, c0 a multiple of epi_chunk, leaving
+     * what `epi` leaves for those columns. The workers then take a tail row epi_chunk columns an item
+     * instead of one worker a row (0 / null: `epi`, the whole row). */
+    int         epi_chunk;
+    void      (*epi_part)(CtState& x, int64_t ti, int64_t fc, int64_t c0, int64_t c1);
 };
 const CtFormat* ct_find_format(int format);
 /* The kernel for `format` at the host's level `isa` (ct_isa()): the exact level when the format has

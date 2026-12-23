@@ -138,9 +138,10 @@ TEST(an_mxfp4_expert_stored_narrower_than_the_posted_width_stays_on_the_card) {
 }
 
 namespace {
-/* One layer of `ex.size()` experts, each routed from `rows` tokens, through a pool of `nthr` workers. */
-long run_layer(std::vector<std::unique_ptr<Ex>>& ex, int nthr, int rows, long* total) {
-    const int64_t E = 768, fc = 4096;
+/* One layer of `ex.size()` experts of `fc` columns, each routed from `rows` tokens, through a pool of
+ * `nthr` workers. */
+long run_layer(std::vector<std::unique_ptr<Ex>>& ex, int nthr, int rows, long* total, int64_t fc = 4096) {
+    const int64_t E = 768;
     const int nex = (int)ex.size(), top_k = nex;
     long diff = 0, tot = 0;
     {
@@ -191,6 +192,43 @@ long run_layer(std::vector<std::unique_ptr<Ex>>& ex, int nthr, int rows, long* t
 }
 }  // namespace
 
+/* The epilogue by columns (CtFormat::epi_part, epi_chunk of them an item) leaves what the whole row's
+ * steps leave, the second projection's prepared row and its scales, at every kernel level: full width,
+ * widths that are not whole items, and values that are negative, past the clamp or NaN. */
+TEST(the_mxfp4_epilogue_by_columns_writes_the_whole_rows_bytes) {
+    const CtFormat* f = ct_find_format(RAD_CPU_TAIL_FMT_MXFP4_RELU2);
+    REQUIRE(f != nullptr && f->epi_part != nullptr && f->epi_chunk > 0);
+    CHECK_EQ(f->epi_chunk % 128, 0);
+    const int ffw = kCtWideFf, rows = 2;
+    std::vector<int> levels{ kCtLvScalar };
+    if (have_avx2()) levels.push_back(3);
+    for (int lv : levels) {
+        CtState x;
+        x.kern = ct_find_kernel(RAD_CPU_TAIL_FMT_MXFP4_RELU2, lv);
+        REQUIRE(x.kern != nullptr);
+        CHECK_EQ(x.kern->level, lv);
+        x.g_str = ffw; x.q_str = ffw * 4; x.q_sc_str = ffw / 32;
+        x.gbuf.assign((size_t)rows * ffw, 0.f);
+        for (float& v : x.gbuf) v = (float)((int)(rnd() % 4001) - 2000) / 64.0f;   /* -31.25 .. 31.25 */
+        x.gbuf[(size_t)ffw + 77] = __builtin_nanf("");
+        for (int64_t fc : { (int64_t)4096, (int64_t)3968, (int64_t)384, (int64_t)128 }) {
+            x.q_q.assign((size_t)rows * ffw * 4, 0x55);
+            x.q_sc.assign((size_t)rows * (ffw / 32), -1.f);
+            for (int ti = 0; ti < rows; ++ti) {
+                for (int64_t c0 = 0; c0 < fc; c0 += f->epi_chunk)
+                    f->epi_part(x, ti, fc, c0, std::min<int64_t>(c0 + f->epi_chunk, fc));
+                std::vector<uint8_t> q((size_t)fc);
+                std::vector<float> sc((size_t)(fc / 32));
+                std::vector<int8_t> row((size_t)fc * 4);
+                ctmx::relu2_quant_row(x.gbuf.data() + (size_t)ti * ffw, (int)fc, ctmx::Relu2{}, q.data(), sc.data());
+                x.kern->prep((const int8_t*)q.data(), (int)fc, row.data(), nullptr);
+                CHECK_EQ(std::memcmp(x.q_q.data() + (size_t)ti * x.q_str, row.data(), row.size()), 0);
+                CHECK_EQ(std::memcmp(x.q_sc.data() + (size_t)ti * x.q_sc_str, sc.data(), sc.size() * sizeof(float)), 0);
+            }
+        }
+    }
+}
+
 TEST(the_pool_serves_an_mxfp4_layer_as_the_kernels_whole_expert_reference) {
     if (!have_avx2()) SKIP("the host has no AVX2 + FMA");
     std::vector<std::unique_ptr<Ex>> ex;
@@ -201,6 +239,12 @@ TEST(the_pool_serves_an_mxfp4_layer_as_the_kernels_whole_expert_reference) {
         std::printf("mxfp4 pool, %d threads: %ld of %ld bf16 outputs differ from the whole-expert reference\n", nthr, diff, tot);
         CHECK_EQ(diff, 0);
     }
+    /* A pruned layer's width (moe.expert_hidden_dim_per_layer), not whole epilogue items. */
+    std::vector<std::unique_ptr<Ex>> pr;
+    for (int i = 0; i < 2; ++i) pr.emplace_back(new Ex(768, 2176));
+    long tot = 0;
+    CHECK_EQ(run_layer(pr, 4, 2, &tot, 2176), 0);
+    CHECK_EQ(tot, 2 * 2 * 768);
 }
 
 /* The same on NemoChonk's own expert bytes: RAD_MXFP4_REAL_MODEL = the .rad, RAD_MXFP4_REAL_PLANES = the

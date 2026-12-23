@@ -22,9 +22,13 @@ namespace {
 using ctmx::Planes;
 using ctmx::Wt;
 
-void mx_prep(const int8_t* q, int n, int8_t* dst, int32_t*) {
+/* Columns [c0, c0 + n) of a row of K columns (c0 and n multiples of 32) into its slot `dst`. */
+void mx_prep_cols(const uint8_t* q, int64_t c0, int n, int64_t K, int8_t* dst) {
     int16_t* lo = (int16_t*)dst;
-    (void)ctmx::prep_planes((const uint8_t*)q, n, lo, lo + n);
+    (void)ctmx::prep_planes(q, n, lo + c0, lo + K + c0);
+}
+void mx_prep(const int8_t* q, int n, int8_t* dst, int32_t*) {
+    mx_prep_cols((const uint8_t*)q, 0, n, n, dst);
 }
 
 template <int LV>
@@ -62,14 +66,24 @@ void mx_dn(const CtJob& jb, int64_t n0, int64_t n1, int64_t N, int64_t K, const 
 }
 
 /* Between the projections: the clamped relu^2 (limit 16, rounded) and the card's E4M3 / E8M0
- * quantiser a 32, then the planes the second projection reads. */
+ * quantiser a 32, then the planes the second projection reads. Every step is local to a 32 of
+ * columns, so the workers take a tail row kMxEpiCols columns at a time (CtFormat::epi_part) and any
+ * split gives the same bits; the row was one worker's before, about a third of the layer's time
+ * with the other workers waiting. */
+constexpr int kMxEpiCols = 256;
+void mx_epi_part(CtState& x, int64_t ti, int64_t fc, int64_t c0, int64_t c1) {
+    const float* h = x.gbuf.data() + (size_t)ti * (size_t)x.g_str + c0;
+    /* fc is a multiple of 128 (ct_post_refusal 10) and so is c0, so [c0, c1) is whole 32s, at most
+     * kMxEpiCols: the quantiser sets q on [0, c1 - c0), 32 at a time, before prep reads it. */
+    RAD_NOINIT uint8_t q[kMxEpiCols];
+    const int n = (int)(c1 - c0);
+    ctmx::relu2_quant_row(h, n, ctmx::Relu2{}, q,
+                          x.q_sc.data() + (size_t)ti * (size_t)x.q_sc_str + c0 / ctmx::kGroup);
+    mx_prep_cols(q, c0, n, fc, x.q_q.data() + (size_t)ti * (size_t)x.q_str);
+}
 void mx_epi(CtState& x, int64_t ti, int64_t fc) {
-    const float* h = x.gbuf.data() + (size_t)ti * (size_t)x.g_str;
-    /* fc is a multiple of 128 within kCtWideFf (ct_post_refusal 9, 10 and 14, the format's max_ff): the
-     * quantiser sets q on [0, fc), 32 at a time, before prep reads [0, fc). */
-    RAD_NOINIT uint8_t q[kCtWideFf];
-    ctmx::relu2_quant_row(h, (int)fc, ctmx::Relu2{}, q, x.q_sc.data() + (size_t)ti * (size_t)x.q_sc_str);
-    x.kern->prep((const int8_t*)q, (int)fc, x.q_q.data() + (size_t)ti * (size_t)x.q_str, nullptr);
+    for (int64_t c0 = 0; c0 < fc; c0 += kMxEpiCols)
+        mx_epi_part(x, ti, fc, c0, c0 + kMxEpiCols < fc ? c0 + kMxEpiCols : fc);
 }
 
 /* An E4M3 NaN code (S1111111) in the activation is NaN in the card's matrix unit (the fp8 WMMA at
@@ -122,7 +136,7 @@ const CtKernel kMxKernels[] = {
  * RADIANCE_CPU_TAIL_RESCUE=1 only. Gate_up is 4096 rows of 768, down 768 rows of 4096. */
 const CtFormat kMxFormat = {
     RAD_CPU_TAIL_FMT_MXFP4_RELU2, "MXFP4, ungated clamped relu^2", false, kCtWideFf, 0, 64, 48,
-    mx_bind_part, ctmx::kGroup, ctmx::kGroup, 1, 4, mx_epi, mx_bytes, mx_scan,
+    mx_bind_part, ctmx::kGroup, ctmx::kGroup, 1, 4, mx_epi, mx_bytes, mx_scan, kMxEpiCols, mx_epi_part,
 };
 
 }  // namespace
