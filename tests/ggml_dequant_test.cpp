@@ -1,10 +1,11 @@
 /* ggml_dequant_test.cpp -- libquant's dequantize_row_<type> (lq_ggml_dequant.h) against llama.cpp.
  *
- * Every type dequant_of serves decodes the same deterministic blocks (random bytes, the f16
+ * Every type dequant_of serves decodes the same deterministic blocks (random bytes, the f16 / e8m0
  * scale fields forced to finite, moderate values) to a pinned FNV-1a of the f32 bytes. Each pin was
  * confirmed equal to llama.cpp's own ggml_get_type_traits(type)->to_float on the same bytes, built
- * at 3a4d30417, so a pin that moves is a value that is no longer llama.cpp's. Each row spans
- * several blocks, so a block's state leaking into the next shows too.
+ * at 3a4d30417 (the tq1_0, tq2_0, mxfp4, nvfp4 and q1_0 rows at b9fcf77a4), so a pin that moves is
+ * a value that is no longer llama.cpp's. Each row spans several blocks, so a block's state leaking
+ * into the next shows too.
  */
 #include "rad_test.h"
 #include "../libquant/lq_ggml_dequant.h"
@@ -16,7 +17,7 @@
 
 namespace {
 
-enum Fix { F16, F16_F16, IQ1M };
+enum Fix { F16, F16_F16, E8M0, IQ1M, NONE };
 
 struct Type {
     const char* name;
@@ -24,7 +25,7 @@ struct Type {
     int64_t     block;      /* values one block covers */
     size_t      bytes;      /* bytes one block occupies */
     Fix         fix;
-    size_t      at0, at1;   /* where the f16 fields sit in a block */
+    size_t      at0, at1;   /* where the f16 fields (or the e8m0 byte) sit in a block */
     uint64_t    fnv;        /* of the f32 bytes of NB blocks */
 };
 
@@ -50,6 +51,11 @@ const Type kTypes[] = {
     { "iq2_s",   22, 256, 82, F16,     0,   0, 0x4c3d4b0e32b6557cull },
     { "iq4_xs",  23, 256, 136, F16,    0,   0, 0x4cc985ba7f14b915ull },
     { "iq1_m",   29, 256, 56, IQ1M,    0,   0, 0xe6528fad18fe5368ull },
+    { "tq1_0",   34, 256, 54, F16,     52,  0, 0x8930b03c2c8b7e2full },
+    { "tq2_0",   35, 256, 66, F16,     64,  0, 0x0ea6cb533d7edaebull },
+    { "mxfp4",   39, 32, 17,  E8M0,    0,   0, 0x46ab1afef50c59acull },
+    { "nvfp4",   40, 64, 36,  NONE,    0,   0, 0x6c6546ab95fe7ceaull },
+    { "q1_0",    41, 128, 18, F16,     0,   0, 0xcbc0181dfee83e25ull },
 };
 
 uint64_t seed = 0xD1B54A32D192ED03ull;
@@ -73,12 +79,17 @@ std::vector<uint8_t> blocks_of(const Type& t) {
         case F16:
             h = f16_bits(); std::memcpy(p + t.at0, &h, 2);
             break;
+        case E8M0:
+            p[t.at0] = (uint8_t)(110 + rnd() % 30);
+            break;
         case IQ1M:   /* the f16 scale is spread over the top nibble of the four u16 scales */
             h = f16_bits();
             for (int j = 0; j < 4; ++j) {
                 uint8_t* s = p + 48 + 2 * j + 1;     /* high byte of scales[j] */
                 *s = (uint8_t)((*s & 0x0F) | (((h >> (4 * j)) & 0xF) << 4));
             }
+            break;
+        case NONE:
             break;
         }
     }
