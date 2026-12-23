@@ -27,6 +27,7 @@ const int8_t kFp4x2[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, 
 struct Tables {
     float   e8m0[256];      /* rad_e8m0_to_f32: 2^(e-127), code 0 = 2^-127, 255 = NaN */
     int32_t e4m3u[256];     /* the E4M3 value in units of 2^-10 (an integer below 2^19); NaN codes 0 */
+    float   e4m3f[256];     /* the same times 2^-11, the unit of a block sum (exact): prep_f32's entries */
     Tables() {
         for (int e = 0; e < 256; ++e) e8m0[e] = rad_e8m0_to_f32((uint8_t)e);
         for (int c = 0; c < 256; ++c) {
@@ -35,6 +36,7 @@ struct Tables {
             if (ex == 15 && m == 7) v = 0;                  /* NaN */
             else v = ex == 0 ? 2 * m : (8 + m) << ex;       /* subnormal m * 2^-9; normal (8 + m) * 2^(ex - 10) */
             e4m3u[c] = (c & 0x80) ? -v : v;
+            e4m3f[c] = (float)e4m3u[c] * 0x1p-11f;
         }
     }
 };
@@ -151,6 +153,101 @@ void dot_avx2(const Wt& w, int n0, int n1, int nr, const Planes* a, float* out, 
         default: break;
     }
 }
+/* ---- AVX2 level on f32 planes (prep_f32): the pool's kernels ------------------------------- */
+
+/* A block's weights as four f32 vectors: lane j of (f0, f1, f2, f3) is element 2j, 2j+1, 16+2j,
+ * 17+2j, the lanes fp4_to_i16's pmaddwd pairs make. */
+__attribute__((target("avx2,fma"))) inline void fp4_to_f32(const uint8_t* p, __m256& f0, __m256& f1,
+                                                           __m256& f2, __m256& f3) {
+    const __m128i lut = _mm_loadu_si128((const __m128i*)kFp4x2);
+    const __m128i b = _mm_loadu_si128((const __m128i*)p), mk = _mm_set1_epi8(0x0f);
+    const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(b, mk));                      /* elements 0, 2, .. 30 */
+    const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(b, 4), mk));   /* elements 1, 3, .. 31 */
+    f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo));
+    f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi));
+    f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_unpackhi_epi64(lo, lo)));
+    f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_unpackhi_epi64(hi, hi)));
+}
+
+__attribute__((target("avx2,fma"))) inline float fold8v(__m256 acc) {
+    /* lane i + lane i+4, then 0+2 and 1+3, then those: fold8 */
+    const __m128 t = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+    const __m128 u = _mm_add_ps(t, _mm_movehl_ps(t, t));
+    return _mm_cvtss_f32(_mm_add_ss(u, _mm_movehdup_ps(u)));
+}
+
+constexpr int kSeg = 128;   /* blocks a pass of the scale products: 4096 of K */
+
+/* Weight rows two at a time (the last of an odd count alone). The products activation scale x E8M0
+ * of a row's blocks are worked out before its block loop and broadcast from memory there. */
+template <int NR>
+__attribute__((target("avx2,fma"))) void dot_f32_t(const Wt& w, int n0, int n1, const float* const* a,
+                                                   const float* const* sa, float* out, int ld) {
+    const float* e8 = tab().e8m0;
+    const int nb = w.K / kGroup;
+    /* Once a call: a build with -ftrivial-auto-var-init clears these where they are declared. */
+    float S0[NR][kSeg], S1[NR][kSeg], es0[kSeg], es1[kSeg];
+    for (int n = n0; n < n1; n += 2) {
+        const bool two = n + 1 < n1;
+        const uint8_t* row0 = w.codes + (int64_t)n * w.code_pitch;
+        const uint8_t* row1 = row0 + w.code_pitch;
+        const uint8_t* sc0 = w.e8m0 + (int64_t)n * w.scale_pitch;
+        const uint8_t* sc1 = sc0 + w.scale_pitch;
+        if (n + 9 < n1) {
+            _mm_prefetch((const char*)(row0 + 8 * w.code_pitch), _MM_HINT_T0);
+            _mm_prefetch((const char*)(row0 + 9 * w.code_pitch), _MM_HINT_T0);
+        }
+        __m256 acc0[NR], acc1[NR];
+        for (int r = 0; r < NR; ++r) acc0[r] = acc1[r] = _mm256_setzero_ps();
+        for (int b0 = 0; b0 < nb; b0 += kSeg) {
+            const int ns = nb - b0 < kSeg ? nb - b0 : kSeg;
+            for (int b = 0; b < ns; ++b) es0[b] = e8[sc0[b0 + b]];
+            for (int r = 0; r < NR; ++r)
+                for (int b = 0; b < ns; ++b) S0[r][b] = sa[r][b0 + b] * es0[b];
+            if (two) {
+                for (int b = 0; b < ns; ++b) es1[b] = e8[sc1[b0 + b]];
+                for (int r = 0; r < NR; ++r)
+                    for (int b = 0; b < ns; ++b) S1[r][b] = sa[r][b0 + b] * es1[b];
+                for (int b = 0; b < ns; ++b) {
+                    __m256 f0, f1, f2, f3, g0, g1, g2, g3;
+                    fp4_to_f32(row0 + (b0 + b) * 16, f0, f1, f2, f3);
+                    fp4_to_f32(row1 + (b0 + b) * 16, g0, g1, g2, g3);
+                    for (int r = 0; r < NR; ++r) {
+                        const float* x = a[r] + (int64_t)(b0 + b) * kGroup;
+                        const __m256 x0 = _mm256_loadu_ps(x), x1 = _mm256_loadu_ps(x + 8);
+                        const __m256 x2 = _mm256_loadu_ps(x + 16), x3 = _mm256_loadu_ps(x + 24);
+                        __m256 s = _mm256_mul_ps(f0, x0), t = _mm256_mul_ps(g0, x0);
+                        s = _mm256_fmadd_ps(f1, x1, s);
+                        t = _mm256_fmadd_ps(g1, x1, t);
+                        s = _mm256_fmadd_ps(f2, x2, s);
+                        t = _mm256_fmadd_ps(g2, x2, t);
+                        s = _mm256_fmadd_ps(f3, x3, s);
+                        t = _mm256_fmadd_ps(g3, x3, t);
+                        acc0[r] = _mm256_fmadd_ps(s, _mm256_broadcast_ss(S0[r] + b), acc0[r]);
+                        acc1[r] = _mm256_fmadd_ps(t, _mm256_broadcast_ss(S1[r] + b), acc1[r]);
+                    }
+                }
+            } else {
+                for (int b = 0; b < ns; ++b) {
+                    __m256 f0, f1, f2, f3;
+                    fp4_to_f32(row0 + (b0 + b) * 16, f0, f1, f2, f3);
+                    for (int r = 0; r < NR; ++r) {
+                        const float* x = a[r] + (int64_t)(b0 + b) * kGroup;
+                        __m256 s = _mm256_mul_ps(f0, _mm256_loadu_ps(x));
+                        s = _mm256_fmadd_ps(f1, _mm256_loadu_ps(x + 8), s);
+                        s = _mm256_fmadd_ps(f2, _mm256_loadu_ps(x + 16), s);
+                        s = _mm256_fmadd_ps(f3, _mm256_loadu_ps(x + 24), s);
+                        acc0[r] = _mm256_fmadd_ps(s, _mm256_broadcast_ss(S0[r] + b), acc0[r]);
+                    }
+                }
+            }
+        }
+        for (int r = 0; r < NR; ++r) {
+            out[(int64_t)r * ld + (n - n0)] = fold8v(acc0[r]);
+            if (two) out[(int64_t)r * ld + (n + 1 - n0)] = fold8v(acc1[r]);
+        }
+    }
+}
 #endif  /* CTMX_X86 */
 
 std::atomic<int> g_level{ -1 };
@@ -198,6 +295,40 @@ int prep_planes(const uint8_t* q, int K, int16_t* lo, int16_t* hi) {
         lo[k] = (int16_t)(v & 255);
     }
     return nan;
+}
+
+int prep_f32(const uint8_t* q, int K, float* p) {
+    const float* f = tab().e4m3f;
+    int nan = 0;
+    for (int b = 0; b < K / kGroup; ++b) {
+        const uint8_t* c = q + b * kGroup;
+        float* d = p + b * kGroup;
+        for (int k = 0; k < kGroup; ++k) nan += ((c[k] & 0x7f) == 0x7f);
+        for (int j = 0; j < 8; ++j) {
+            d[j] = f[c[2 * j]];
+            d[8 + j] = f[c[2 * j + 1]];
+            d[16 + j] = f[c[16 + 2 * j]];
+            d[24 + j] = f[c[17 + 2 * j]];
+        }
+    }
+    return nan;
+}
+
+void dot_rows_f32(const Wt& w, int n0, int n1, int nr, const float* const* a, const float* const* sa,
+                  float* out, int ld) {
+    if (nr <= 0 || n1 <= n0) return;
+#ifdef CTMX_X86
+    int r = 0;
+    for (; r + 4 <= nr; r += 4) dot_f32_t<4>(w, n0, n1, a + r, sa + r, out + (int64_t)r * ld, ld);
+    switch (nr - r) {
+        case 3: dot_f32_t<3>(w, n0, n1, a + r, sa + r, out + (int64_t)r * ld, ld); break;
+        case 2: dot_f32_t<2>(w, n0, n1, a + r, sa + r, out + (int64_t)r * ld, ld); break;
+        case 1: dot_f32_t<1>(w, n0, n1, a + r, sa + r, out + (int64_t)r * ld, ld); break;
+        default: break;
+    }
+#else
+    (void)w; (void)a; (void)sa; (void)out; (void)ld;   /* no kAvx2 level: never asked for */
+#endif
 }
 
 void dot_rows(int lvl, const Wt& w, int n0, int n1, int nr, const Planes* a, float* out, int ld) {

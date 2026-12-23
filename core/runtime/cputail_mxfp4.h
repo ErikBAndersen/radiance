@@ -72,6 +72,21 @@ int prep_planes(const uint8_t* q, int K, int16_t* lo, int16_t* hi);
  * out[r * ld + (n - n0)] f32. Rows of `w` are independent, so any split gives the same bits. */
 void dot_rows(int lvl, const Wt& w, int n0, int n1, int nr, const Planes* a, float* out, int ld);
 
+/* The pool's AVX2 kernels read an activation row as one f32 plane instead of the two int16 planes:
+ * K entries, the E4M3 value times 2^-11 (the block's unit, exact), each 32 laid out as the four
+ * 8-lane vectors the block sum takes: elements 2j, 2j+1, 16+2j, 17+2j of the block at [j], [8+j],
+ * [16+j], [24+j]. The layout is local to a 32, so a row can be prepared a range of blocks at a time.
+ * NaN codes read as 0 and are counted, as prep_planes. */
+int prep_f32(const uint8_t* q, int K, float* p);
+
+/* dot_rows on prep_f32 planes `a[r]` with scales `sa[r]`, for a CPU at kAvx2 (the caller checks
+ * detect_level()). The bits are dot_rows': a lane's four products and every partial sum of them are
+ * even integers below 2^25 times 2^-11, exact in f32, so the block sum is the integer one whatever
+ * the order, and the scale step is the same fma in the same order. FMA on f32 lanes instead of four
+ * pmaddwd and the int32 fix-up, two weight rows a pass, and the row's scale products from memory. */
+void dot_rows_f32(const Wt& w, int n0, int n1, int nr, const float* const* a, const float* const* sa,
+                  float* out, int ld);
+
 /* v[0..cols) (cols a multiple of 32) to the card's activation quantiser (quant_act_fp8 32/ue8m0): codes to
  * q[0..cols), power-of-two scales to s[0..cols/32). */
 void quant_row(const float* v, int cols, uint8_t* q, float* s);

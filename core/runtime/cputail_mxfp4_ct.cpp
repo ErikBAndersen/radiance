@@ -4,7 +4,9 @@
  * The arithmetic is cputail_mxfp4.cpp's; this file only fits it to the worker's calls.
  *
  * A prepared activation row is two int16 planes (lo, then hi, K entries each) in the row's slot of
- * a_q / q_q (act_mul 4 bytes an element); its scales are f32 powers of two, one a 32 of K. */
+ * a_q / q_q (act_mul 4 bytes an element); its scales are f32 powers of two, one a 32 of K. The AVX2
+ * entry on a CPU at that level keeps one f32 plane in the same slot instead (ctmx::prep_f32, the same
+ * 4 bytes an element) and gets the same bits from it faster. */
 #include "cputail_state.h"
 
 #include "cputail_mxfp4.h"
@@ -22,13 +24,22 @@ namespace {
 using ctmx::Planes;
 using ctmx::Wt;
 
+/* Whether level LV's rows are the f32 plane: the AVX2 entry, when the CPU runs ctmx's AVX2 level. */
+inline bool mx_f32(int lv) { return lv == ctmx::kAvx2 && ctmx::detect_level() >= ctmx::kAvx2; }
+
 /* Columns [c0, c0 + n) of a row of K columns (c0 and n multiples of 32) into its slot `dst`. */
-void mx_prep_cols(const uint8_t* q, int64_t c0, int n, int64_t K, int8_t* dst) {
+void mx_prep_cols(int lv, const uint8_t* q, int64_t c0, int n, int64_t K, int8_t* dst) {
+    if (mx_f32(lv)) {
+        (void)ctmx::prep_f32(q, n, (float*)dst + c0);
+        return;
+    }
     int16_t* lo = (int16_t*)dst;
     (void)ctmx::prep_planes(q, n, lo + c0, lo + K + c0);
 }
+
+template <int LV>
 void mx_prep(const int8_t* q, int n, int8_t* dst, int32_t*) {
-    mx_prep_cols((const uint8_t*)q, 0, n, n, dst);
+    mx_prep_cols(LV, (const uint8_t*)q, 0, n, n, dst);
 }
 
 template <int LV>
@@ -44,6 +55,16 @@ void mx_rows(const CtJob& jb, bool gate_up, int64_t n0, int64_t n1, int64_t N, i
     /* Every row of `a`, kMaxRows at a time: the worker reads all a.nr rows' outputs (cputail.cpp
      * phases A and C). A job has more than kMaxRows rows only when tokens whose router scores are
      * all NaN take expert 0 for their missing picks (the sigmoid router's fallback). */
+    if (mx_f32(LV)) {
+        const float* pf[ctmx::kMaxRows];
+        for (int r0 = 0; r0 < a.nr; r0 += ctmx::kMaxRows) {
+            const int nr = a.nr - r0 < ctmx::kMaxRows ? a.nr - r0 : ctmx::kMaxRows;
+            for (int r = 0; r < nr; ++r) pf[r] = (const float*)a.aq[r0 + r];
+            ctmx::dot_rows_f32(w, (int)n0, (int)n1, nr, pf, a.asc + r0, out + (size_t)r0 * kCtChunkMax,
+                               kCtChunkMax);
+        }
+        return;
+    }
     Planes pl[ctmx::kMaxRows];
     for (int r0 = 0; r0 < a.nr; r0 += ctmx::kMaxRows) {
         const int nr = a.nr - r0 < ctmx::kMaxRows ? a.nr - r0 : ctmx::kMaxRows;
@@ -79,7 +100,8 @@ void mx_epi_part(CtState& x, int64_t ti, int64_t fc, int64_t c0, int64_t c1) {
     const int n = (int)(c1 - c0);
     ctmx::relu2_quant_row(h, n, ctmx::Relu2{}, q,
                           x.q_sc.data() + (size_t)ti * (size_t)x.q_sc_str + c0 / ctmx::kGroup);
-    mx_prep_cols(q, c0, n, fc, x.q_q.data() + (size_t)ti * (size_t)x.q_str);
+    mx_prep_cols(x.kern->level == kCtLvScalar ? ctmx::kScalar : ctmx::kAvx2, q, c0, n, fc,
+                 x.q_q.data() + (size_t)ti * (size_t)x.q_str);
 }
 void mx_epi(CtState& x, int64_t ti, int64_t fc) {
     for (int64_t c0 = 0; c0 < fc; c0 += kMxEpiCols)
@@ -127,8 +149,9 @@ int mx_bind_part(const WeightInfo& wi, int k, int64_t fc, int64_t embd, CtFmtPar
 }
 
 const CtKernel kMxKernels[] = {
-    { RAD_CPU_TAIL_FMT_MXFP4_RELU2, 3, "MXFP4 AVX2", mx_prep, mx_gu<ctmx::kAvx2>, mx_dn<ctmx::kAvx2> },
-    { RAD_CPU_TAIL_FMT_MXFP4_RELU2, kCtLvScalar, "MXFP4 scalar reference", mx_prep,
+    { RAD_CPU_TAIL_FMT_MXFP4_RELU2, 3, "MXFP4 AVX2", mx_prep<ctmx::kAvx2>, mx_gu<ctmx::kAvx2>,
+      mx_dn<ctmx::kAvx2> },
+    { RAD_CPU_TAIL_FMT_MXFP4_RELU2, kCtLvScalar, "MXFP4 scalar reference", mx_prep<ctmx::kScalar>,
       mx_gu<ctmx::kScalar>, mx_dn<ctmx::kScalar> },
 };
 

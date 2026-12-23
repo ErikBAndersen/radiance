@@ -234,6 +234,73 @@ TEST(mxfp4_levels_agree_bit_for_bit_at_nemochonk_shapes) {
     }
 }
 
+/* The pool's f32 planes give the integer levels' bits: real shapes, a K past one pass of the scale
+ * products, odd row ranges (the row pairs' remainder), every E4M3 code (NaN codes and both zeros
+ * included), exponents and scales over a wide range, a prep in pieces. */
+TEST(mxfp4_f32_planes_agree_bit_for_bit_with_the_integer_levels) {
+    if (top() < (int)kAvx2) return;
+    const int shapes[][2] = { { 4096, 768 }, { 768, 4096 }, { 37, 96 }, { 5, 32 * 130 }, { 3, 32 } };
+    for (const auto& sh : shapes) {
+        const int N = sh[0], K = sh[1];
+        Mat m(N, K, [](int, int) { return (int)(rnd() & 15); },
+              [](int, int) { return (rnd() % 97 == 0) ? (int)(rnd() % 3) : 90 + (int)(rnd() % 70); });
+        std::vector<Act> acts;
+        std::vector<std::vector<float>> f32p;
+        for (int r = 0; r < 7; ++r) {
+            std::vector<uint8_t> q((size_t)K);
+            for (auto& c : q) c = (uint8_t)(rnd() & 0xff);
+            std::vector<float> sa((size_t)(K / 32));
+            for (auto& s : sa) s = std::ldexp(1.0f, -30 + (int)(rnd() % 61));
+            acts.emplace_back(K, q, sa);
+            /* prepared in pieces of 32, 64, 96, .. columns: the layout is local to a 32 */
+            std::vector<float> p((size_t)K, -1.0f);
+            int nan = 0;
+            for (int c0 = 0, step = 32; c0 < K; c0 += step, step += 32) {
+                if (c0 + step > K) step = K - c0;
+                nan += prep_f32(acts.back().q.data() + c0, step, p.data() + c0);
+            }
+            CHECK_EQ(nan, acts.back().nan);
+            f32p.push_back(std::move(p));
+        }
+        for (int nr : { 1, 2, 3, 4, 5, 7 }) {
+            std::vector<Planes> p;
+            std::vector<const float*> fp, fs;
+            for (int r = 0; r < nr; ++r) {
+                p.push_back(acts[(size_t)r].planes());
+                fp.push_back(f32p[(size_t)r].data());
+                fs.push_back(acts[(size_t)r].sa.data());
+            }
+            std::vector<float> a((size_t)nr * (size_t)N), b((size_t)nr * (size_t)N, -777.0f), c((size_t)nr * (size_t)N, -777.0f);
+            dot_rows(kScalar, m.wt, 0, N, nr, p.data(), a.data(), N);
+            dot_rows_f32(m.wt, 0, N, nr, fp.data(), fs.data(), b.data(), N);
+            /* an odd split, written into the same plane */
+            const int mid = (N / 2) | 1;
+            dot_rows_f32(m.wt, 0, mid, nr, fp.data(), fs.data(), c.data(), N);
+            dot_rows_f32(m.wt, mid, N, nr, fp.data(), fs.data(), c.data() + mid, N);
+            for (size_t i = 0; i < a.size(); ++i) {
+                uint32_t x, y, z;
+                std::memcpy(&x, &a[i], 4); std::memcpy(&y, &b[i], 4); std::memcpy(&z, &c[i], 4);
+                CHECK(x == y);
+                CHECK(y == z);
+            }
+        }
+    }
+    /* A NaN exponent and a NaN activation scale poison their rows, as at the integer levels. */
+    Mat m(3, 64, [](int, int) { return 2; }, [](int n, int b) { return n == 1 && b == 1 ? 255 : 127; });
+    Act a(64, std::vector<uint8_t>(64, 0), std::vector<float>{ 1.0f, 1.0f });
+    Act an(64, std::vector<uint8_t>(64, 0x30), std::vector<float>{ 1.0f, std::nanf("") });
+    std::vector<float> pa(64), pn(64), got(6, -777.0f);
+    (void)prep_f32(a.q.data(), 64, pa.data());
+    (void)prep_f32(an.q.data(), 64, pn.data());
+    const float* fp[2] = { pa.data(), pn.data() };
+    const float* fs[2] = { a.sa.data(), an.sa.data() };
+    dot_rows_f32(m.wt, 0, 3, 2, fp, fs, got.data(), 3);
+    CHECK_EQ(got[0], 0.0f);
+    CHECK(std::isnan(got[1]));
+    CHECK_EQ(got[2], 0.0f);
+    CHECK(std::isnan(got[3]) && std::isnan(got[4]) && std::isnan(got[5]));
+}
+
 /* The block sum is exact at the largest magnitudes: every product at its maximum. */
 TEST(mxfp4_block_sum_exact_at_the_largest_products) {
     for (int lvl = 0; lvl <= top(); ++lvl) {
