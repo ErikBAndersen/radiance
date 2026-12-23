@@ -249,9 +249,11 @@ double search_sym(const Grid& g, const float* w, int64_t cols, int64_t r0, int64
     return best;
 }
 
-/* Asymmetric search: both range ends shrunk to six fractions from 1.00 to 0.80; the pair with
- * least error is kept. The zero is chosen against each candidate's rounded scale, as under the
- * absmax rule. */
+/* Asymmetric search: both range ends shrunk to six fractions from 1.00 to 0.80, and the finest grid
+ * that covers the range at each of the two zeros around its own, which widens one end; the range
+ * with least error is kept. The zero is chosen against each candidate's rounded scale, as under the
+ * absmax rule. The wider grids are for a weight that already is one: {-s, 0, s} is s times a
+ * two-bit code less 1, and no shrunk [-s, s] holds it. */
 void search_asym(const Grid& g, const float* w, int64_t cols, int64_t r0, int64_t r1, int64_t c0,
                  int64_t c1, const float* imp, float* lo, float* hi) {
     const float lo0 = *lo, hi0 = *hi;
@@ -266,6 +268,19 @@ void search_asym(const Grid& g, const float* w, int64_t cols, int64_t r0, int64_
             const double e = block_fit(g, w, cols, r0, r1, c0, c1, imp, sr, z).err;
             if (best_err < 0.0 || e < best_err) { best_err = e; *lo = l; *hi = h; }
         }
+    const int z0 = (int)(-lo0 * (float)g.qmax / (hi0 - lo0));
+    for (int z = z0; z <= std::min(z0 + 1, g.qmax); ++z) {
+        if ((z == 0 && lo0 < 0.0f) || (z == g.qmax && hi0 > 0.0f)) continue;
+        const float s = std::max(z > 0 ? -lo0 / (float)z : 0.0f,
+                                 z < g.qmax ? hi0 / (float)(g.qmax - z) : 0.0f);
+        const float sr = g.lv2 ? s : round_nz(g.scale_dt, s);
+        const double e = block_fit(g, w, cols, r0, r1, c0, c1, imp, sr, z).err;
+        if (e < best_err) {
+            best_err = e;
+            *lo = -(float)z * sr;
+            *hi = (float)(g.qmax - z) * sr;
+        }
+    }
 }
 
 /* x with Phi(x) = p, the standard normal's quantile, by bisection. */
