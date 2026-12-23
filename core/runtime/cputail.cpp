@@ -325,7 +325,7 @@ template <int ISA>
 void int8_rows(const int8_t* W, const uint16_t* S, int64_t n0, int64_t n1, int64_t K,
                const CtRows& a, int ash, float* out) {
     const int nb = (int)(K / 128);
-    float o[kCtMaxSlots];
+    RAD_NOINIT float o[kCtMaxSlots];   /* dot_sel sets o[0, a.nr), all that is read */
     for (int64_t n = n0; n < n1; ++n) {
         dot_sel(ISA, W + n * K, S + n * nb, nb, a.aq, a.abias, a.asc, ash, a.nr, o);
         for (int r = 0; r < a.nr; ++r) out[(size_t)r * kCtChunkMax + (size_t)(n - n0)] = o[r];
@@ -667,12 +667,15 @@ void ct_stop_workers(CtState& x) {
 static void ct_epi_silu_i8(CtState& x, int64_t ti, int64_t fc) {
     const int64_t wmax = x.wmax;
     const float* g = x.gbuf.data() + (size_t)ti * x.g_str;
-    float v[kCtMaxFf];
+    /* fc is a multiple of 128 within kCtMaxFf (ct_post_refusal 9, 10 and 14; the formats that use this
+     * epilogue set no max_ff): v is set on [0, fc) before the rotation reads it a 128 at a time, and q
+     * on [0, fc) before the kernel's prep. */
+    RAD_NOINIT float v[kCtMaxFf];
     for (int64_t i = 0; i < fc; ++i) {
         const float gt = g[i], up = g[wmax + i];
         v[i] = bfr(gt / (1.0f + std::exp(-gt)) * up);
     }
-    int8_t q[kCtMaxFf];
+    RAD_NOINIT int8_t q[kCtMaxFf];
     for (int64_t b0 = 0; b0 < fc; b0 += 128) {
         fwht128(v + b0);
         float amax = 0.f;
@@ -888,9 +891,10 @@ void ct_worker(CtState& x, int id) {
             const int64_t n0 = (k - x.item0[0][j]) * x.gu_chunk;
             const int64_t n1 = std::min<int64_t>(n0 + x.gu_chunk, x.gu_mult * fc);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
-            const int8_t* aq[kCtMaxSlots];
-            const int32_t* abias[kCtMaxSlots];
-            const float* asc[kCtMaxSlots];
+            /* Rows [0, nr) of these are set here and the kernels read no others. */
+            RAD_NOINIT const int8_t* aq[kCtMaxSlots];
+            RAD_NOINIT const int32_t* abias[kCtMaxSlots];
+            RAD_NOINIT const float* asc[kCtMaxSlots];
             for (int r = 0; r < nr; ++r) {
                 const int t = x.ti_tok[x.job_ti[j] + r];
                 aq[r] = x.a_q.data() + (size_t)t * x.a_str;
@@ -929,9 +933,9 @@ void ct_worker(CtState& x, int id) {
             const int64_t n0 = (k - x.item0[2][j]) * x.dn_chunk;
             const int64_t n1 = std::min<int64_t>(n0 + x.dn_chunk, n_embd);
             const int nr = x.job_ti[j + 1] - x.job_ti[j];
-            const int8_t* aq[kCtMaxSlots];
-            const int32_t* abias[kCtMaxSlots];
-            const float* asc[kCtMaxSlots];
+            RAD_NOINIT const int8_t* aq[kCtMaxSlots];      /* as in phase A: rows [0, nr) */
+            RAD_NOINIT const int32_t* abias[kCtMaxSlots];
+            RAD_NOINIT const float* asc[kCtMaxSlots];
             for (int r = 0; r < nr; ++r) {
                 const int ti = x.job_ti[j] + r;
                 aq[r] = x.q_q.data() + (size_t)ti * x.q_str;

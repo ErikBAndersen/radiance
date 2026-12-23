@@ -10,6 +10,19 @@
 #include <thread>
 #include <vector>
 
+/* RAD_NOINIT marks a local array of the workers' hot loops that the code fills before it reads any
+ * of it. The host build's -ftrivial-auto-var-init=zero (CMakeLists.txt) would otherwise clear it
+ * each time its scope is entered, which in the item loops is once an item. Each use says why the
+ * array is written first. Empty where the compiler lacks the attribute (it lacks the flag too). */
+#if defined(__has_attribute)
+#if __has_attribute(uninitialized)
+#define RAD_NOINIT __attribute__((uninitialized))
+#endif
+#endif
+#ifndef RAD_NOINIT
+#define RAD_NOINIT
+#endif
+
 struct RadCpuTail;   /* abi/rad_runtime.h */
 
 namespace rad {
