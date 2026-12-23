@@ -531,6 +531,91 @@ TEST(mistrallarge5_posts_the_cpu_tail_before_the_mixer) {
     }
 }
 
+/* Where a shortcut block issues its shared expert: at one rank in front of the routed GEMMs, so the
+ * card computes it while the CPU tail's merge would wait, at two ranks behind them. Every op is
+ * issued once either way. */
+TEST(mistrallarge5_issues_the_shared_expert_ahead_of_the_routed_gemms_at_one_rank) {
+    Chonk f;
+    for (int i8 : { 0, 1 })
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        if (i8) iq8r_encs(b); else native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, world);
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        auto& m = *mistrallarge5::models[0];
+        for (int T : { 1, 3, 64 }) {
+            auto k = T == 64 ? kit(b, {}, { T }) : kit(b, std::vector<int>((size_t)T, 1), {});
+            /* The places of each block's shared output write and of its routed GEMMs. */
+            auto places = [&](const RadCtx& c, std::vector<size_t>* sh, std::vector<size_t>* gemm) {
+                for (size_t x = 0; x < c.issues.size(); ++x) {
+                    const RecOp* op = b.op_of(c.issues[x].op);
+                    REQUIRE(op != nullptr);
+                    if (in(op->writes, m.moe_wire.sout) && op->op != "all_reduce") sh->push_back(x);
+                    if (op->op.rfind("moe_gemm", 0) == 0) gemm->push_back(x);
+                }
+            };
+            auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, world);
+            CHECK_PASSES(b, v);
+            std::vector<size_t> sh, ge;
+            places(*v[0], &sh, &ge);
+            REQUIRE_EQ(sh.size(), (size_t)2);                       /* two shortcut blocks in the cut */
+            REQUIRE(ge.size() >= 4 && ge.size() % 2 == 0);
+            const size_t per = ge.size() / 2;
+            for (size_t l = 0; l < 2; ++l) {
+                if (world == 1) CHECK(sh[l] < ge[l * per]);
+                else            CHECK(sh[l] > ge[l * per + per - 1]);
+            }
+            if (world > 1) continue;
+            /* The same issues as with the shared expert in its declared place, in another order. */
+            for (auto& l : m.layers) l.moe.shared_first = false;
+            auto w = run_passes(b, mistrallarge5::step, { k.get() }, 0, world);
+            for (auto& l : m.layers) l.moe.shared_first = true;
+            CHECK_PASSES(b, w);
+            auto a = issued_ops(b, *v[0]), o = issued_ops(b, *w[0]);
+            CHECK(a != o);
+            std::sort(a.begin(), a.end());
+            std::sort(o.begin(), o.end());
+            CHECK(a == o);
+        }
+    }
+}
+
+/* One shortcut block alone: its MoE's wires end with its gather, so the buffer plan may lay the
+ * mixer's and the shared expert's over them. The block then issues in declaration order; the early
+ * post and the shared expert ahead of the routed GEMMs are each a finding of the lint. */
+TEST(mistrallarge5_a_lone_shortcut_block_issues_in_declaration_order) {
+    Chonk f;
+    f.kv.set("hybrid_layer_pattern", "M-M*EM-M-");
+    for (int i8 : { 0, 1 }) {
+        RadBuilder b;
+        if (i8) iq8r_encs(b); else native_encs(b);
+        RadBuildCtx ctx = build_ctx(0, 1);
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        auto& m = *mistrallarge5::models[0];
+        CHECK(!m.headstart);
+        auto k = kit(b, { 1, 1, 1 }, {});
+        auto v = run_passes(b, mistrallarge5::step, { k.get() });
+        CHECK_PASSES(b, v);
+        for (auto& l : m.layers) CHECK(!l.moe.shared_first);
+        /* How many findings there are, and how many of them name the shared expert's writes. */
+        auto lint = [&](const char* of) {
+            auto w = run_passes(b, mistrallarge5::step, { k.get() });
+            size_t n = 0;
+            for (const std::string& f : lint_step(b, view(w))) n += f.find(of) != std::string::npos;
+            return n;
+        };
+        const char* shared = "after a write of 'mistrallarge5_moe.shared_";
+        m.headstart = true;                       /* the mixer between the routed arm's halves */
+        CHECK(lint("") > 0);
+        CHECK_EQ(lint(shared), (size_t)0);
+        for (auto& l : m.layers) l.moe.shared_first = l.bl.ffn == 'E';     /* and the shared expert ahead of its GEMMs */
+        CHECK(lint(shared) > 0);
+        for (auto& l : m.layers) l.moe.shared_first = false;
+        m.headstart = false;
+        CHECK_EQ(lint(""), (size_t)0);
+    }
+}
+
 /* Every op the skeleton (with the placeholders) declares is in libref's vocabulary, so a CPU-only
  * engine could start it: the two wide-residual ops included. */
 TEST(mistrallarge5_declares_on_librefs_vocabulary) {

@@ -939,14 +939,22 @@ struct NemoChonkMoe {
      * step_route issues the down projection, the latent's codes and MoeQ through the CPU tail's
      * post, all over `shortcut` (the block input's route read); step_experts the routed GEMMs, the
      * tail's merge and the gather, then the rest of step(). The mixer between reads and writes
-     * none of this block's buffers, and the post's experts run on the CPU beside it. */
+     * none of this block's buffers, and the post's experts run on the CPU beside it.
+     *
+     * With `shared_first` step_experts issues the shared expert in front of the routed GEMMs, so the
+     * card computes it while the tail's merge would wait for the CPU. It reads `in` and writes `sup`,
+     * `sff` and `sout`, which nothing of the routed arm, its norm or its up projection touches, and
+     * runs no collective. It is declared behind them, though, so the caller sets this only where the
+     * buffer plan keeps the three apart from the routed arm's (mistrallarge5.cpp, declare). */
+    bool shared_first = false;
     void step_route(RadCtx* c, const RadBatch* batch) const {
         step_latent_in(c, batch->n_tok);
         moe.step_route(c, batch);
     }
     void step_experts(RadCtx* c, const RadBatch* batch) const {
+        if (shared_first) step_shared(c, batch->n_tok);
         moe.step_experts(c, batch);
-        step_after_routed(c, batch->n_tok);
+        step_after_routed(c, batch->n_tok, shared_first);
     }
 
     /* Composable phases for dual-lane overlap on shortcut blocks (can_overlap() == true):
@@ -1007,11 +1015,11 @@ private:
         step_routed_compute(c, batch, T);
         step_after_routed(c, T);
     }
-    /* The latent norm, the up projection, the shared expert and the combine. */
-    void step_after_routed(RadCtx* c, int64_t T) const {
+    /* The latent norm, the up projection, the shared expert (unless it went first) and the combine. */
+    void step_after_routed(RadCtx* c, int64_t T, bool shared_done = false) const {
         step_routed_ar_norm(c, T);
         step_routed_finish(c, T);
-        step_shared(c, T);
+        if (!shared_done) step_shared(c, T);
         if (op_shared_ar) RAD_ISSUE_N(c, op_shared_ar, T * s.embd, brows(w.sout, T), RAD_NONE);
         if (op_add)
             RAD_ISSUE_N(c, op_add, T, brow_slice(w.out, 0, T, s.embd),

@@ -1258,7 +1258,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * or the ffn read write in between. That takes two shortcut blocks: a lone one's wire ends with
      * its gather, and the mixer declared behind it may get the same bytes. The expert planes are one
      * a local expert width (moe_exp_wires), so with several widths a plane need not live that long.
-     * No headstart in either case. */
+     * No headstart in either case.
+     *
+     * The shared expert then goes in front of the routed GEMMs (NemoChonkMoe::shared_first). Its
+     * wires live from the first shortcut block's shared expert to the last one's, a span that
+     * overlaps the routed arm's by the same two blocks, so the two share no bytes either. */
     m.headstart = g.world == 1 && m.moe_exp_wires.size() == 1 && s.n_moe >= 2;
     if (lane1_win) RAD_ARCH_TRY(rad_lane1_window_begin(b));
     WideWrite* pending = nullptr;
@@ -1337,6 +1341,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          lay.has_probed_moe ? &lay.probed_moe : nullptr,
                                          headstart ? std::function<int()>(mixer_and_ffn_read)
                                                    : std::function<int()>()));
+            lay.moe.shared_first = headstart;
             u2 = lay.moe.combined_out() ? 0 : m.moe_wire.sout;
             ffn_reduce = lay.moe.needs_reduce();
             if (lane1_win && lay.ffn_junc.op_arw && lay.moe.can_overlap()) {

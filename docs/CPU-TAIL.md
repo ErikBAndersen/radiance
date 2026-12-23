@@ -48,7 +48,8 @@ Per routed layer and rank (`core/runtime/cputail.h`):
 Between the post and the merge the workers race the card. NemoChonk's shortcut blocks route from
 the block input, so at one rank `mistrallarge5` issues a block's routed arm up to the post before
 the block's mixer and the routed GEMMs after it (`MoeQ::step_route` / `step_experts`): the workers
-compute beside the mixer as well as beside the card's experts.
+compute beside the mixer as well as beside the card's experts. The block's shared expert goes in
+front of the routed GEMMs there, so it too runs before the merge and not after it.
 
 A late CPU never gives a client wrong tokens. What it costs depends on the form:
 
