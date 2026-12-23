@@ -356,6 +356,7 @@ static const RadParamSpec kRadSp_304[] = { RAD_SP_I("M"), RAD_SP_I("heads"), RAD
 static const RadParamSpec kRadSp_305[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_F("eps"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_306[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("mult"), RAD_SP_S("dtype") };
 static const RadParamSpec kRadSp_307[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("hc"), RAD_SP_F("scale"), RAD_SP_S("dtype") };
+static const RadParamSpec kRadSp_308[] = { RAD_SP_I("M"), RAD_SP_I("n"), RAD_SP_I("block"), RAD_SP_IO("inverse"), RAD_SP_S("dtype") };
 
 static const RadOperandSpec kRadSo_0[] = { RAD_SO_IN("a"), RAD_SO_IN("b"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_1[] = { RAD_SO_IO("x"), RAD_SO_IN("a"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
@@ -699,6 +700,7 @@ static const RadOperandSpec kRadSo_334[] = { RAD_SO_IN("frames"), RAD_SO_WGT("w"
 static const RadOperandSpec kRadSo_335[] = { RAD_SO_IN("x"), RAD_SO_WGT("basis"), RAD_SO_WGT("mel"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_336[] = { RAD_SO_IN("x"), RAD_SO_IN("seed"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_338[] = { RAD_SO_IN("x"), RAD_SO_WGT("w"), RAD_SO_OUT("y") };
+static const RadOperandSpec kRadSo_344[] = { RAD_SO_IN("x"), RAD_SO_WGTO("signs"), RAD_SO_OUT("y") };
 static const RadOperandSpec kRadSo_337[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_IN("cos_sin"), RAD_SO_IN("positions"), RAD_SO_IN("cu_seqlens"), RAD_SO_OUT("out") };
 static const RadOperandSpec kRadSo_339[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_OUT("p"), RAD_SO_OUT("mask"), RAD_SO_INO("geom") };
 static const RadOperandSpec kRadSo_340[] = { RAD_SO_IN("q"), RAD_SO_IN("k"), RAD_SO_IN("v"), RAD_SO_INO("mask"), RAD_SO_OUT("out") };
@@ -931,6 +933,7 @@ static const RadOpSchema kRadOpSchemas[] = {
     { "had_quant_act_fp8", RAD_SCH_ARR(kRadSp_43), RAD_SCH_ARR(kRadSo_58), "the same, with a `group`-wide Hadamard along K applied BEFORE the absmax. Pairs with an expert weight stored at dtype w4a8h, which carries the matching rotation and the residual factor of `group` folded into its scale -- so the consuming GEMM is the unrotated one, unchanged. Substituting it for quant_act_fp8, or the reverse, produces a model that runs and is wrong." },
     { "had_quant_act_i8", RAD_SCH_ARR(kRadSp_43), RAD_SCH_ARR(kRadSo_58), "A Walsh-Hadamard rotation of width `group` along n, then symmetric int8 with ONE SCALE PER ROW carrying the 1/sqrt(group) normalisation. Here `group` is the rotation width, not the scale granularity -- see libref/ref_quant.cpp." },
     { "had_quant_act_i8g", RAD_SCH_ARR(kRadSp_43), RAD_SCH_ARR(kRadSo_58), "quant_act_i8g with a Walsh-Hadamard rotation of width `group` along n first: scale = amax(rotated) / 127 per group, [M, n/group] in f32, n a multiple of `group`. Pairs with an i8 weight rotated the same way, its scale carrying the factor of `group` (dtype i8a8h). A `group` above 128 is whole 128-wide rotations under one scale (IQ8R's 256), the weight's scale carrying the factor of 128." },
+    { "had_rotate", RAD_SCH_ARR(kRadSp_308), RAD_SCH_ARR(kRadSo_344), "y = x . D . H / sqrt(block) per row (D = diag(signs), +-1 a column, the identity without them; H the Sylvester Hadamard block-diagonally over `block` columns), or with `inverse` 1 y = x . H / sqrt(block) . D: the signs first going in, last coming back. f32 inside (the butterflies at ascending strides, then one multiply by the f32 1/sqrt(block), each sign exact), rounded once to dtype. The input of a linear trained in a Walsh-Hadamard basis (prism-ml's Ternary Bonsai: every trunk projection and the lm_head), and with `inverse` a row looked up from a token table stored in it. y may be x." },
     { "hc_cast_add", RAD_SCH_ARR(kRadSp_291), RAD_SCH_ARR(kRadSo_327), "Sequence-latched CAST expert steering (additive, norm-preserving, clamped norm-preserving, or geodesic cosine rotation via optional ecfg)." },
     { "hc_cast_route", RAD_SCH_ARR(kRadSp_290), RAD_SCH_ARR(kRadSo_326), "Sequence-latched CAST activation router with optional OOD subspace abstention and trace output." },
     { "hc_cast_tgate_add", RAD_SCH_ARR(kRadSp_295), RAD_SCH_ARR(kRadSo_331), "Fused CAST sequence-latched and per-token multi-gate steering in a single stream pass." },

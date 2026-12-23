@@ -858,6 +858,28 @@ void shape_cases(std::vector<Hand>& hs) {
             .df(RAD_I4, { 5, 33 }, 53, 7.0f).idx({ 3, -1, 0, 1 })
             .vp(RAD_I4, 4, 33, 34, 54, 7.0f, true).pi("M", 4).pi("n", 33).ps("dtype", "i4");
     }
+    /* ---- had_rotate over the gated delta net's per-head output read whole, as a rotated
+     * ssm_out reads it ([T, 16, 128] as [T, 2048]): dense, then rows 2112 apart in and out, then
+     * in place; half of each head (no one row pitch) is refused. ------------------------------ */
+    {
+        const int64_t T = 5, H = 16, D = 128, n = H * D, P = n + 64;
+        auto signs = [](int64_t i) { return (i * 7) % 3 ? 1.0f : -1.0f; };
+        add(hs, "had_rotate, x a per-head [5, 16, 128] read whole", "had_rotate", 0.0)
+            .vf(RAD_BF16, { T, H, D }, { n, D, 1 }, T * n, 61).dense(RAD_I8, { 1, n }, signs)
+            .z(RAD_BF16, { T, n }).pi("M", T).pi("n", n).pi("block", 512).pi("inverse", 0)
+            .ps("dtype", "bf16");
+        add(hs, "had_rotate, x and y per-head, rows 2112 apart, inverse", "had_rotate", 0.0)
+            .vf(RAD_BF16, { T, H, D }, { P, D, 1 }, T * P, 62).dense(RAD_I8, { 1, n }, signs)
+            .vf(RAD_BF16, { T, H, D }, { P, D, 1 }, T * P, 63, true).pi("M", T).pi("n", n)
+            .pi("block", 512).pi("inverse", 1).ps("dtype", "bf16");
+        add(hs, "had_rotate in place over a per-head view, rows 2112 apart", "had_rotate", 0.0)
+            .vf(RAD_BF16, { T, H, D }, { P, D, 1 }, T * P, 64).dense(RAD_I8, { 1, n }, signs)
+            .alias(0).pi("M", T).pi("n", n).pi("block", 512).pi("inverse", 0).ps("dtype", "bf16");
+        add(hs, "had_rotate refuses half of each head (no one row pitch)", "had_rotate", 0.0)
+            .vf(RAD_BF16, { T, H, D / 2 }, { n, D, 1 }, T * n, 65).none()
+            .z(RAD_BF16, { T, n / 2 }).pi("M", T).pi("n", n / 2).pi("block", 512)
+            .pi("inverse", 0).ps("dtype", "bf16").refuses(RAD_E_STRIDE);
+    }
 }
 
 /* Raw i8 latent rows contain two f16 scales, which a homogeneous integer fill cannot draw.

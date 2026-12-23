@@ -24,6 +24,7 @@ int gen_rad_ssd_update(const RadArgs* a, RadStream stream);
 int gen_rad_gdn_gated_rmsnorm(const RadArgs* a, RadStream stream);
 int gen_rad_dequant_w4(const RadArgs* a, RadStream stream);
 int gen_rad_had_quant_act_i8(const RadArgs* a, RadStream stream);
+int gen_rad_had_rotate(const RadArgs* a, RadStream stream);
 int gen_rad_rmsnorm_had_quant_i8(const RadArgs* a, RadStream stream);
 int gen_rad_gated_had_quant_i8(const RadArgs* a, RadStream stream);
 int gen_rad_gdn_gated_norm_hq_i8(const RadArgs* a, RadStream stream);
@@ -172,6 +173,7 @@ int gen_shape_ssd_update(const RadParam* p, int n_p, int operand, RadOpdDesc* ou
 int gen_shape_gdn_gated_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_dequant_w4(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_had_quant_act_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_had_rotate(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_rmsnorm_had_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_gated_had_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_gdn_gated_norm_had_quant_i8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);

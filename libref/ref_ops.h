@@ -172,6 +172,7 @@ REF_OP_DECL(ref_softmax);
 REF_OP_DECL(ref_quant_act_i8);
 REF_OP_DECL(ref_quant_act_i8g);
 REF_OP_DECL(ref_had_quant_act_i8);
+REF_OP_DECL(ref_had_rotate);
 REF_OP_DECL(ref_quant_act_fp8);
 REF_OP_DECL(ref_quant_cols_fp8);
 REF_OP_DECL(ref_had_quant_act_i8g);

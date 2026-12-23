@@ -35,6 +35,8 @@ using namespace avx;
 
 #include "avx_had.h"
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <vector>
 
 /* Codes are stored with out_row; for RAD_I8 that is the vectorised clamp + cvtps/packs path
@@ -223,6 +225,50 @@ AVX_KERNEL(had_quant_act_i8) {
         const float* v = in_row(x, rowoff(x, r, n), n, buf);
         if (v != buf) std::memcpy(buf, v, (size_t)n * sizeof(float));
         had_emit_i8(buf, n, g, norm, q, s, r, dense_i8);
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ had_rotate */
+/* prism-ml's Walsh-Hadamard basis (libref/ref_quant.cpp ref_had_rotate):
+ * forward, each value times its column's sign, the butterflies, one multiply by the f32
+ * 1/sqrt(block); inverse, the butterflies and the multiply, then the signs. The butterflies are
+ * fwht's, libref's in libref's order, and each product is the one libref forms, so the bits are
+ * libref's. The row is read whole into scratch before it is written, so y may be x. */
+AVX_KERNEL(had_rotate) {
+    const RadTensor *x = rad_arg_in(a, 0), *sg = rad_arg_in(a, 1), *y = rad_arg_in(a, 2);
+    if (!x || !y) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0), blk = p_int(a, "block", 0);
+    const int64_t inv = p_int(a, "inverse", 0);
+    if (n <= 0 || blk < 2 || !pow2(blk) || n % blk) return RAD_E_SHAPE;
+    if (blk > AVX_HAD_MAX) return RAD_E_UNSUPPORTED;
+    if (inv != 0 && inv != 1) return RAD_E_INVAL;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || rows_of(x, n) < rows) return RAD_E_SHAPE;
+    if (sg && numel(sg) != n) return RAD_E_SHAPE;
+    /* A row of n over trailing axes at its leading axis's pitch, as ref_had_rotate reads it. */
+    const int64_t xp = rows_pitch(x, n), yp = rows_pitch(y, n);
+    if (xp < 0 || yp < 0) return RAD_E_STRIDE;
+    std::vector<float> sv;
+    if (sg) {
+        sv.resize((size_t)n);
+        const float* s = in_row(sg, 0, n, sv.data());
+        if (s != sv.data()) std::memcpy(sv.data(), s, (size_t)n * sizeof(float));
+    }
+    const float scale = (float)(1.0 / std::sqrt((double)blk));
+
+    AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < rows; ++r) {
+        float* buf = scratch_f32((size_t)n);
+        const float* v = in_row(x, xp ? r * xp : rowoff(x, r, n), n, buf);
+        if (v != buf) std::memcpy(buf, v, (size_t)n * sizeof(float));
+        if (sg && !inv)
+            for (int64_t c = 0; c < n; ++c) buf[c] = buf[c] * sv[(size_t)c];
+        fwht_row(buf, n, blk);
+        scale_row(buf, n, scale);
+        if (sg && inv)
+            for (int64_t c = 0; c < n; ++c) buf[c] = buf[c] * sv[(size_t)c];
+        out_row(y, yp ? r * yp : rowoff(y, r, n), n, buf);
     }
     return RAD_OK;
 }

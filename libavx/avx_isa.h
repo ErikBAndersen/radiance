@@ -130,7 +130,7 @@ int         avx_par_force(int threads);
     X(dequant)              X(quant_cols_fp8)       X(had_quant_act_i8g)    X(dequant_w4)         \
     X(rmsnorm_quant_fp8)    X(gated_quant_fp8)      X(relu2_clamped_quant_fp8)                    \
     X(relu2_clamped_had_quant_i8g)                  X(wres_read_had_quant_i8g)                    \
-    X(gdp_gate_norm_had_quant_i8g)                                                                \
+    X(gdp_gate_norm_had_quant_i8g)                  X(had_rotate)                                 \
     /* ---- gemm and the vocabulary edges */                                                      \
     X(gemm_nt)              X(gemm_nt_multi)        X(gemm_nt_bias)         X(gemm_nt_q)          \
     X(gemm_nt_q_bias)       X(gemm_nt_q_gated)      X(gemm_nt_q_quant_fp8)  X(gemm_nt_q_relu2_had_i8g) \

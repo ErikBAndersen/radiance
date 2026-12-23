@@ -1403,6 +1403,13 @@ SHAPE_FN(had_quant_act_i8) {
     return Opd().t(D, { M, n }).i8({ M, n }).f32({ M, 1 }).finish("had_quant_act_i8", operand, out);
 }
 
+SHAPE_FN(had_rotate) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), blk = G("block");
+    if (M <= 0 || n <= 0 || blk < 2 || (blk & (blk - 1)) || n % blk) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, n }).i8({ 1, n }).t(D, { M, n }).finish("had_rotate", operand, out);
+}
+
 SHAPE_FN(rmsnorm_had_quant_i8) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n");

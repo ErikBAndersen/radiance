@@ -350,6 +350,18 @@ std::vector<Case> build_cases() {
     add("quant_cols_fp8", { HI("M", 5), HI("n", 256), HS("dtype", "bf16") }, EB(5, 256, 2, 1.5));
     add("quant_cols_fp8", { HI("M", 7), HI("n", 96), HS("dtype", "f32") }, EB(7, 96, 4, 1.25));
 
+    /* prism-ml's Walsh-Hadamard basis (the Ternary Bonsai GGUFs): blocks 512 (v2) and 1024 (v1),
+     * several a row, forward and inverse, bf16 and f32; and a block of 128, the narrowest the
+     * device libraries take. */
+    for (const char* dt : { "bf16", "f32" }) {
+        add("had_rotate", { HI("M", 5), HI("n", 1536), HI("block", 512), HI("inverse", 0),
+                            HS("dtype", dt) });
+        add("had_rotate", { HI("M", 3), HI("n", 2048), HI("block", 1024), HI("inverse", 1),
+                            HS("dtype", dt) });
+        add("had_rotate", { HI("M", 7), HI("n", 384), HI("block", 128), HI("inverse", 1),
+                            HS("dtype", dt) });
+    }
+
     /* IQ8R's activation: one scale per 256 columns, each 128-wide half rotated on its own. */
     add("had_quant_act_i8g", { HI("M", 5), HI("n", 512), HI("group", 256), HS("dtype", "bf16") });
 
