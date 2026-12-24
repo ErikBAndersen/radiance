@@ -37,9 +37,9 @@
  * have no such recompute: their merge waits up to RADIANCE_CPU_TAIL_RESCUE_MS (default and ceiling
  * 5000), and past it the rows are missing (CtStats::lost). Ctx::ct_poll tells the step loop, which
  * fails every running request with that reason before the step's tokens are committed and drops the
- * prefix cache; the engine keeps serving. The late CPU rows are never read. While a timed-out mailbox is still in flight on the
- * CPU workers (`ctl->in_flight == 1`), subsequent `ct_post` launches leave all experts on the card
- * without touching `CtBox` until `*done == ctl->ctr` is observed with acquire ordering. The wait is
+ * prefix cache; the engine keeps serving. The late CPU rows are never read. While a timed-out
+ * mailbox is still in flight on the CPU workers (`ctl->in_flight == 1`), subsequent `ct_post`
+ * launches leave all experts on the card without touching `CtBox` until `*done == ctl->ctr` is observed with acquire ordering. The wait is
  * bounded so a stuck worker cannot hold a kernel past the driver's lockup timeout. After
  * RADIANCE_CPU_TAIL_MAX_TIMEOUTS events (default 3) the merge sets the sticky `dead` word and
  * ct_post hands nothing more to the CPU for this engine (pure GPU path, in stream order, recorded

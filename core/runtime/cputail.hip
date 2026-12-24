@@ -302,8 +302,8 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     if (!s_ok) {
         /* Late CPU: in check mode the card already computed these rows; otherwise compute them. */
         if (check) return;
-        /* No fallback buffer: a form the card cannot recompute (rescue). The rows stay as the down
-         * GEMM left them, zero, and CtStats::lost has the step loop fail the requests. */
+        /* No fallback buffer: a form the card cannot recompute (rescue). The rows stay without
+         * the CPU's values, and CtStats::lost has the step loop fail the requests. */
         if (!fb) return;
         const int nj = box->n_jobs;
         for (int j = blockIdx.x; j < nj; j += gridDim.x) {
