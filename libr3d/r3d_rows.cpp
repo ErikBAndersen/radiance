@@ -3347,7 +3347,7 @@ ROW_DEV_NOTUNE("gemm_bf16_nt_bias_tiled", "gemm_nt_bias", "gemm",
 ROW_DEV("gemm_nt_q_w4a16asym_m64", "gemm_nt_q", "gemm",
     "a[M,K] @ dequant(wq)[N,K]^T: unsigned 4-bit codes with an f16 scale and an integer zero per 128 of K, against an f16 activation, f32 accumulate, one narrowing at the store",
     "1 <= M <= 64, N a multiple of 16, K a multiple of the group and of the split's slab; the weight read in the container's stored order, no permutation; split-K slabs reduced by a second kernel over a grow-only pool",
-    "f16 a, U4 wq with the f16 scale and the integer zero per (row, 128 of K), bf16 y, fp32 accumulation; the dequant is the integer code minus the zero, exact, and the store is the only narrowing",
+    "f16 or bf16 a (bf16 is narrowed as cast_bf16_f16 does), U4 wq with the f16 scale and the integer zero per (row, 128 of K), bf16 y, fp32 accumulation; the dequant is the integer code minus the zero, exact, and the store is the only narrowing",
     R3D_PRIO_GEMM_FP8, cGemmM64W4A16A, tGemmM64, NELEM(tGemmM64), gemm_tune_valid_m64, nullptr, nullptr, r3d_rad_gemm_nt_q_w4a16_m64, r3d_scratch_gemm_nt_q_wa16_m64, r3d_layout_gemm_nt_q_w4a16, r3d_relayout_gemm_nt_q_w4a16, nullptr, nullptr),
 
 /* ------------------------------------------------------------------ r3d_gemm_w5a16_nt_m64.hip

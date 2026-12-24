@@ -6,6 +6,9 @@
  * Bits == 5 (w5a16):      4-bit low codes + fifth-bit hi plane [N/16][K/2] u32, f16 scale and
  *                         u8 zero (0..31) per 128 of K.
  *
+ * The 4-bit row's activation may be bf16 (LinearQ's w4 and G4Linear's a4 at decode heights): the LDS
+ * stage narrows it, once a block, with the cast kernel's rounding (gen_encoder_bf16.hip).
+ *
  * Preserves the exact block-cooperative LDS A stage, pinned barriers, runtime trip counts,
  * per-bit dequant loops, and 128-VGPR ceiling npw==4 && mb>1 refusal.
  */
@@ -86,9 +89,21 @@ __device__ __forceinline__ v16half dequant5(unsigned w0, unsigned w1, unsigned h
                     __float2half((float)c14), __float2half((float)c15) };
 }
 
+/* Four dwords of bf16 pairs as f16 pairs, rounded to nearest even, subnormals kept. */
+__device__ __forceinline__ r3d_u32x4 narrow_bf16x8(r3d_u32x4 v)
+{
+    const auto two = [](uint32_t w) {
+        const _Float16 lo = (_Float16)__builtin_bit_cast(float, w << 16);
+        const _Float16 hi = (_Float16)__builtin_bit_cast(float, w & 0xffff0000u);
+        return (uint32_t)__builtin_bit_cast(uint16_t, lo) |
+               ((uint32_t)__builtin_bit_cast(uint16_t, hi) << 16);
+    };
+    return r3d_u32x4{ two(v.x), two(v.y), two(v.z), two(v.w) };
+}
+
 #define R3D_BARRIER() do { __syncthreads(); asm volatile("" ::: "memory"); } while (0)
 
-template <int Bits, int MT, int NPW, bool NT>
+template <int Bits, int MT, int NPW, bool NT, bool BF>
 __global__ __launch_bounds__(1024, 1) void r3d_wa16_m64_kernel(
     const unsigned short* __restrict__ A, const unsigned char* __restrict__ Wq,
     const unsigned char* __restrict__ Bsz, size_t off_scale, size_t off_zero, size_t off_hi,
@@ -159,7 +174,9 @@ __global__ __launch_bounds__(1024, 1) void r3d_wa16_m64_kernel(
                             const int mr = mrow < M ? mrow : M - 1;
                             const unsigned short* src = A + (size_t)(mr * a_ld + kslab + c);
                             uint32_t* dst = s_a + (size_t)row * kAPitch + c / 2;
-                            *(r3d_u32x4*)dst = *(const r3d_u32x4*)src;
+                            const r3d_u32x4 v = *(const r3d_u32x4*)src;
+                            if constexpr (BF) *(r3d_u32x4*)dst = narrow_bf16x8(v);
+                            else              *(r3d_u32x4*)dst = v;
                         }
                     }
                 }
@@ -290,7 +307,7 @@ template <int Bits>
 int launch_wa16_m64(long a, long wq, long bsz, size_t off_scale, size_t off_zero, size_t off_hi,
                     long y, int M, int N, int K, int a_ld, int y_ld,
                     int wv, int sk, int mb, int npw, int nt, int acc, long stream,
-                    void* scratch_buf = nullptr, size_t scratch_bytes = 0)
+                    void* scratch_buf = nullptr, size_t scratch_bytes = 0, bool bf = false)
 {
     if (!a || !wq || !bsz || !y) return -1;
     if (M < 1 || M > kMaxM) return -2;
@@ -345,7 +362,10 @@ int launch_wa16_m64(long a, long wq, long bsz, size_t off_scale, size_t off_zero
     }
 
 #define R3D_WAL(MT, NP, TT)                                                                     \
-    R3D_KLAUNCH_S(R3D_KNAME((r3d_wa16_m64_kernel<Bits, MT, NP, TT>)), grid, block, 0,           \
+    do { if constexpr (Bits == 4) { if (bf) { R3D_WAL_BF(MT, NP, TT, true); break; } }          \
+         R3D_WAL_BF(MT, NP, TT, false); } while (0)
+#define R3D_WAL_BF(MT, NP, TT, BF)                                                              \
+    R3D_KLAUNCH_S(R3D_KNAME((r3d_wa16_m64_kernel<Bits, MT, NP, TT, BF>)), grid, block, 0,       \
                   (hipStream_t)stream, (const unsigned short*)a, (const unsigned char*)wq,      \
                   (const unsigned char*)bsz, off_scale, off_zero, off_hi, (__hip_bfloat16*)y,   \
                   scr, M, K, N, a_ld, y_ld, wv, sk, mtiles)
@@ -359,6 +379,7 @@ int launch_wa16_m64(long a, long wq, long bsz, size_t off_scale, size_t off_zero
     else          { if (nt) R3D_WAL_MB(4, true); else R3D_WAL_MB(4, false); }
 #undef R3D_WAL_MB
 #undef R3D_WAL
+#undef R3D_WAL_BF
     if (hipGetLastError() != hipSuccess) return -4;
 
     if (sk > 1) {
@@ -390,7 +411,8 @@ int rad_gemm_nt_q_wa16_m64_impl(const RadArgs* a, RadStream s)
     const RadTensor* BR = r3d_opt(a, Q_BREF);
     if (!r3d_p(A) || !r3d_p(B) || !r3d_p(BS) || !r3d_p(Y)) return R3D_NO(RAD_E_INVAL);
     if (r3d_has(AS) || r3d_has(AU) || r3d_has(BR)) return R3D_NO(RAD_E_DTYPE);
-    if (!r3d_is_f16(A)) return R3D_NO(RAD_E_DTYPE);
+    const bool bf = Bits == 4 && r3d_is_bf16(A);
+    if (!r3d_is_f16(A) && !bf) return R3D_NO(RAD_E_DTYPE);
     if (B->dtype != RAD_U4) return R3D_NO(RAD_E_DTYPE);
     if (!r3d_is_bf16(Y)) return R3D_NO(RAD_E_DTYPE);
 
@@ -455,7 +477,7 @@ int rad_gemm_nt_q_wa16_m64_impl(const RadArgs* a, RadStream s)
                                         off_s, off_z, off_h,
                                         r3d_addr(Y), (int)M, (int)N, (int)K, (int)ap, (int)yp,
                                         wv, sk, mb, npw, nt, acc, (long)(uintptr_t)s,
-                                        a->scratch, (size_t)(a->scratch_bytes > 0 ? a->scratch_bytes : 0));
+                                        a->scratch, (size_t)(a->scratch_bytes > 0 ? a->scratch_bytes : 0), bf);
     if (e == 0) return RAD_OK;
     return R3D_NO(e == -1 ? RAD_E_INVAL : e == -2 ? RAD_E_SHAPE : RAD_E_DEVICE);
 }
