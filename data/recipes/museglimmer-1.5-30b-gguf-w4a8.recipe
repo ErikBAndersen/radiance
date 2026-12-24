@@ -1,0 +1,43 @@
+# museglimmer-1.5-30b-gguf-w4a8.recipe -- llama.cpp's Muse Glimmer 1.5 30B GGUF (Meta's INT4 Q4_K
+# release, or any file type of it whose blocks this tree decodes) re-quantised to the grid of
+# museglimmer-30b-w4a8.recipe. The reader puts the GGUF back in the release's names and layouts (q/k
+# rows, norms, qk_scale_factor; core/format/checkpoint.cpp, museglimmer_layouts); the blocks are decoded
+# exactly to f32 and written as the int4/int8 grids below, so this adds rounding to an already
+# quantised source: about 9% relative error a tensor, KL 0.057 and top-1 92.2% on ordinary text
+# against the same file with its Q4_K blocks kept. The embedding and head are cast to the bf16 the
+# w4a8 container keeps them at. Text only: the GGUF carries no vision tower.
+#
+#   rad-convert Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+#       --recipe data/recipes/museglimmer-1.5-30b-gguf-w4a8.recipe \
+#       --set quantization_config.quant_method=compressed-tensors -o muse-glimmer-1.5-30b-gguf-w4a8.rad
+#
+# The INT4 release is the source that suits this grid. w4a8 gives every activation row ONE int8
+# scale, and Meta trained the INT4 release for that (4-bit weights, per-token int8 activations).
+# The BF16 release was not: at some positions it keeps most of a row's energy in a few channels,
+# which one scale a row cannot code. Counted on one R9700 as the positions the reference gives 99%
+# or more and the container answers with another token (counted from the rows --kld-out writes),
+# against the model the weights came from and against the container itself (16-row passes scored
+# on its own 1024-row passes, coding sessions of 3K to 18K tokens):
+#
+#   trunk from, rules                  own source, ordinary text  own source, code  itself, code
+#   BF16 release, this grid            7 of 1642                  no reference      305 of 12509
+#   INT4 Q4_K, this recipe             2 of 1531                  17 of 8822        10 of 8406
+#   INT4 Q4_K, ...-gguf-a4.recipe      1 of 1531                  15 of 8822        1 of 8563
+#
+# (Containers with these trunk rules plus an int8 head and the DFlash2 drafter, on 2.13.0 with the
+# windowed decode rows of #1657.) Sampled tool calls whose opener came out garbled: 22 of 914 from
+# the BF16-sourced container, 0 of 929 and 0 of 833 from the other two. Mean KL does not show the
+# difference: the BF16-sourced container scores 0.098 against bf16 on ordinary text. An IQ8R
+# container of the BF16 release (museglimmer-1.5-30b-iq8r.recipe) answered the position that was
+# traced through the layers as bf16 does.
+
+token_embd.weight         cast dtype=bf16
+output.weight             cast dtype=bf16
+
+blk.*.attn_q.weight       rtn  codes=i4 group=128 scale=f16 rule=search
+blk.*.attn_k.weight       rtn  codes=i4 group=128 scale=f16 rule=search
+blk.*.attn_v.weight       rtn  codes=i8 group=128 scale=f16 rule=search
+blk.*.attn_gate.weight    rtn  codes=i4 group=128 scale=f16 rule=search
+blk.*.attn_output.weight  rtn  codes=i4 group=128 scale=f16 rule=search
+blk.*.ffn_gate_up.weight  rtn  codes=i4 group=128 scale=f16 rule=search
+blk.*.ffn_down.weight     rtn  codes=i4 group=128 scale=f16 rule=search
