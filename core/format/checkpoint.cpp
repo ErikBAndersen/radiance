@@ -7661,6 +7661,7 @@ int Checkpoint::qwen35_hadamard() {
     want.insert("token_embd.weight");
     for (const std::string& n : want) {
         const SrcTensor* t = find(n);
+        if (!t) return refuse("the file has no " + n);
         const int64_t w = t->shape.empty() ? 1 : t->shape.back();
         if (w % block) return refuse(n + " is " + std::to_string(w) + " wide, not whole blocks");
         if (signs.count(w)) continue;

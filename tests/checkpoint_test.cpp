@@ -2864,6 +2864,14 @@ TEST(a_hadamard_folded_qwen35_gguf_names_its_basis) {
         CHECK(has(errs.text(), b.says));
         if (!has(errs.text(), b.says)) std::fprintf(stderr, "    %s: %s\n", b.key, errs.text().c_str());
     }
+    /* The keys name the token table; a cut file without it is refused, not read through null. */
+    std::vector<GTensor> cut = f.ts;
+    std::erase_if(cut, [](const GTensor& t) { return t.name == "token_embd.weight"; });
+    REQUIRE(write_gguf(dir + "/cut.gguf", with("", nullptr), cut));
+    LogErrors errs;
+    Checkpoint ck;
+    CHECK(ck.open(dir + "/cut.gguf") < 0);
+    CHECK(has(errs.text(), "prism.hadamard: the file has no token_embd.weight"));
 }
 
 TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
