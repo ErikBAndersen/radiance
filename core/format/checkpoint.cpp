@@ -6235,6 +6235,15 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
         RadEncoding enc;
         if (!one_type) {
             out->why = "its GGUF pieces are of different block types";
+        } else if (p0.ggml == lq::ggml::TYPE_Q2_0 && out->cols > 0 && out->cols % 128 == 0 &&
+                   (out->pieces.size() == 1 || (d == 0 && out->rank == 2))) {
+            /* prism-ml's ternary weights. Rows of whole blocks, so gate|up and qkv|z join. */
+            set_enc("affine", RAD_U2, RAD_BF16, 1, 128);
+            rad_enc_add_table(&out->enc, "table", RAD_I8, 1, 4);
+            out->imported = true;
+            out->ggml_blocks = true;
+            out->why = "it is a GGUF q2_0 tensor, which rad-convert imports as two-bit codes, their "
+                       "table and a bf16 scale per 128 -- serve the container it writes";
         } else if (ggml_plane_encoding(p0.ggml, &enc)) {
             if (out->pieces.size() > 1 && (d != 0 || out->rank < 2)) {
                 out->why = "its GGUF pieces are joined along a column, across their blocks";
@@ -8402,6 +8411,44 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
                 }
             }
             base += N;
+        }
+        return RAD_OK;
+    }
+    if (w.ggml_blocks && w.pieces[0]->ggml == lq::ggml::TYPE_Q2_0) {
+        /* A Q2_0 block is a half and 16 bytes of codes, value j in bits 2j..2j+1, which is where
+         * the u2 plane keeps element j: the codes are the blocks without their scales. */
+        if (w.enc.plane[k].kind == RAD_PLANE_TABLE) {
+            static const int8_t kLevel[4] = { -1, 0, 1, 2 };
+            std::memcpy(o, kLevel, (size_t)(nr * 4));
+            return RAD_OK;
+        }
+        const bool codes = !std::strcmp(w.enc.plane[k].role, "codes");
+        const int64_t rb = w.cols / 64 * 18;
+        int64_t base = 0;
+        for (const SrcTensor* piece : w.pieces) {
+            const int64_t prows = piece->numel() / w.cols;
+            for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + prows); ++r) {
+                const uint8_t* b = (const uint8_t*)piece->data + (r - base) * rb;
+                for (int64_t g = 0; g < w.cols / 128; ++g, b += 36) {
+                    if (codes) {
+                        std::memcpy(o, b + 2, 16);
+                        std::memcpy(o + 16, b + 20, 16);
+                        o += 32;
+                        continue;
+                    }
+                    if (std::memcmp(b, b + 18, 2))
+                        return refuse(RAD_E_UNSUPPORTED,
+                                      "'" + piece->name + "' row " + std::to_string(r - base) +
+                                          " has two scales in columns " + std::to_string(g * 128) +
+                                          ".." + std::to_string(g * 128 + 127) + ", and the two-bit "
+                                          "form keeps one per 128; give the weight a recipe rule");
+                    uint16_t h;
+                    std::memcpy(&h, b, 2);
+                    rad_store_f32(o, RAD_BF16, 0, lq::ggml::f16_to_f32(h));
+                    o += 2;
+                }
+            }
+            base += prows;
         }
         return RAD_OK;
     }

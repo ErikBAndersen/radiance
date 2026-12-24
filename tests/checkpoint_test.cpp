@@ -2415,6 +2415,163 @@ TEST(a_gguf_iq2_xxs_tensor_imports_and_decodes_as_llama_cpp) {
     CHECK_EQ(bad, 0);
 }
 
+/* GGUF type 42 is upstream ggml's Q2_0 (64 values in 18 bytes; Prism's Ternary Bonsai files) and 43
+ * its F8_E4M3, where the llama.cpp checkout this reader was first written against (06938ac12) used
+ * 42..44 for three types of its own: rad4_q8, rad4_q4 and rad4_q4k. The reader reads a file in the
+ * numbering its tensors' sizes fit -- each tensor's bytes run to the next one's offset, less under
+ * an alignment of padding -- so a Q2_0 file reads as Q2_0 and a file of the old types still reads,
+ * renumbered so that nothing takes a rad4_q8 tensor for a Q2_0 one; a file both numberings fit, or
+ * neither, or whose tensors disagree, is refused by name. */
+TEST(gguf_types_42_to_44_are_read_in_the_numbering_their_sizes_fit) {
+    const std::string dir = fresh_dir();
+    auto bytes = [](size_t n, uint8_t seed) {
+        std::vector<uint8_t> b(n);
+        for (size_t i = 0; i < n; ++i) b[i] = (uint8_t)(seed + 37 * i);
+        return b;
+    };
+    const GTensor norm{ "t.norm", 0, { 4 }, bytes(16, 1) };
+    /* Q2_0 [3, 128]: 6 blocks, 108 bytes (rad4_q8 would be 408). An F8_E4M3 [1, 32] alone could be
+     * either (32 bytes, or rad4_q4's 20 padded to 32); beside the Q2_0 it is upstream's too. */
+    const GTensor q20{ "t.q2_0", 42, { 128, 3 }, bytes(108, 2) };
+    const GTensor f8{ "t.f8", 43, { 32, 1 }, bytes(32, 3) };
+    {
+        const std::string path = dir + "/up.gguf";
+        REQUIRE(write_gguf(path, {}, { q20, f8, norm }));
+        GgufFile g;
+        REQUIRE_EQ(g.open(path.c_str()), RAD_OK);
+        const GgufTensor* t = g.tensor("t.q2_0");
+        REQUIRE(t != nullptr);
+        CHECK_EQ(t->ggml_type, 42u);
+        REQUIRE(gguf_dtype(t->ggml_type) != nullptr);
+        CHECK_EQ(std::string(gguf_dtype(t->ggml_type)->name), std::string("q2_0"));
+        CHECK_EQ(t->bytes, (uint64_t)108);
+        CHECK_EQ(std::memcmp(g.tensor_data(*t), q20.bytes.data(), 108), 0);
+        const GgufTensor* e = g.tensor("t.f8");
+        REQUIRE(e != nullptr);
+        CHECK_EQ(e->ggml_type, 43u);
+        CHECK_EQ(std::string(gguf_dtype(e->ggml_type)->name), std::string("f8_e4m3"));
+        CHECK_EQ(e->bytes, (uint64_t)32);
+        const GgufTensor* n = g.tensor("t.norm");
+        REQUIRE(n != nullptr);
+        CHECK_EQ(std::memcmp(g.tensor_data(*n), norm.bytes.data(), 16), 0);
+    }
+    /* The checkout's own: rad4_q8 [2, 64] (136 bytes; Q2_0 would be 36), rad4_q4 [1, 64] (40),
+     * rad4_q4k [1, 256] (144; upstream has no 44). */
+    const GTensor r8{ "t.r8", 42, { 64, 2 }, bytes(136, 4) };
+    const GTensor r4{ "t.r4", 43, { 64, 1 }, bytes(40, 5) };
+    const GTensor r4k{ "t.r4k", 44, { 256, 1 }, bytes(144, 6) };
+    {
+        const std::string path = dir + "/old.gguf";
+        REQUIRE(write_gguf(path, {}, { r8, r4, r4k, norm }));
+        GgufFile g;
+        REQUIRE_EQ(g.open(path.c_str()), RAD_OK);
+        const char* want[][2] = { { "t.r8", "rad4_q8" }, { "t.r4", "rad4_q4" }, { "t.r4k", "rad4_q4k" } };
+        const GTensor* src[] = { &r8, &r4, &r4k };
+        for (int i = 0; i < 3; ++i) {
+            const GgufTensor* t = g.tensor(want[i][0]);
+            REQUIRE(t != nullptr);
+            CHECK(t->ggml_type != 42u && t->ggml_type != 43u && t->ggml_type != 44u);
+            REQUIRE(gguf_dtype(t->ggml_type) != nullptr);
+            CHECK_EQ(std::string(gguf_dtype(t->ggml_type)->name), std::string(want[i][1]));
+            CHECK_EQ(t->bytes, (uint64_t)src[i]->bytes.size());
+            CHECK_EQ(std::memcmp(g.tensor_data(*t), src[i]->bytes.data(), src[i]->bytes.size()), 0);
+            CHECK(lq::ggml::plane_kind(t->ggml_type) == nullptr);   /* not a ggml block type */
+        }
+        CHECK_EQ(std::memcmp(g.tensor_data(*g.tensor("t.norm")), norm.bytes.data(), 16), 0);
+    }
+    /* Refused: only the ambiguous F8_E4M3 [1, 32]; a type-42 [1, 64] of 64 bytes (Q2_0's 18 leave
+     * more than an alignment of padding, rad4_q8's 68 do not fit); a Q2_0 beside a rad4_q8. */
+    struct Bad { const char* file; std::vector<GTensor> ts; const char* says; };
+    const Bad bad[] = {
+        { "both.gguf", { f8, norm }, "refusing to guess" },
+        { "neither.gguf", { GTensor{ "t.odd", 42, { 64, 1 }, bytes(64, 7) }, norm },
+          "'t.odd' of type 42 (1 x 64) fits neither upstream ggml's q2_0 nor the 06938ac12 "
+          "checkout's rad4_q8" },
+        { "mixed.gguf", { q20, r8 }, "'t.q2_0' fits only upstream ggml's numbering" },
+    };
+    for (const Bad& b : bad) {
+        const std::string path = dir + "/" + b.file;
+        REQUIRE(write_gguf(path, {}, b.ts));
+        GgufFile g;
+        LogErrors errs;
+        CHECK_EQ(g.open(path.c_str()), RAD_E_FORMAT);
+        CHECK(!g.is_open());
+        CHECK(has(errs.text(), b.says));
+        if (!has(errs.text(), b.says)) std::fprintf(stderr, "    %s: %s\n", b.file, errs.text().c_str());
+    }
+}
+
+/* prism-ml's Q2_0 as rad-convert reads it: 64 values under one half, code c (two bits, low bits
+ * first) worth c - 1. It imports as the codes themselves, the table {-1, 0, 1, 2} and a bf16 scale
+ * per 128 columns, so the two halves of a 128 must agree; it reads as f32 where they do not. */
+TEST(a_q2_0_gguf_tensor_imports_as_two_bit_codes_over_a_table) {
+    const std::string dir = fresh_dir();
+    const uint16_t half[3] = { 0x3c00, 0x2e67, 0x1801 };          /* 1, 0.10004, 0.00195 */
+    auto make = [&](bool pairs) {
+        GTensor t{ "t.weight", 42, { 256, 3 }, {} };
+        for (int64_t r = 0; r < 3; ++r)
+            for (int64_t g = 0; g < 4; ++g) {
+                const uint16_t h = half[(size_t)((r + (pairs ? g / 2 : g)) % 3)];
+                t.bytes.push_back((uint8_t)h);
+                t.bytes.push_back((uint8_t)(h >> 8));
+                for (int k = 0; k < 16; ++k) t.bytes.push_back((uint8_t)(r * 91 + g * 37 + k * 53));
+            }
+        return t;
+    };
+    for (const bool pairs : { true, false }) {
+        const std::string path = dir + (pairs ? "/pairs.gguf" : "/odd.gguf");
+        const GTensor t = make(pairs);
+        REQUIRE(write_gguf(path, { { "general.architecture", 8, 0, { "llama" } } }, { t }));
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(path), RAD_OK);
+        CkptWeight w;
+        std::string why;
+        Program prog;
+        prog.name_map.push_back(map("t.weight", RAD_MAP_COPY, { "t.weight" }));
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.weight", false, &w, &why), RAD_OK);
+        CHECK(w.imported && w.ggml_blocks);
+        REQUIRE_EQ(w.enc.n_planes, 3);
+        CHECK_EQ(w.enc.plane[0].dtype, (uint32_t)RAD_U2);
+        CHECK_EQ(w.enc.plane[1].dtype, (uint32_t)RAD_BF16);
+        CHECK_EQ(w.enc.plane[1].block[1], (int64_t)128);
+        CHECK_EQ(w.enc.plane[2].dtype, (uint32_t)RAD_I8);
+        std::vector<float> f(3 * 256);
+        REQUIRE_EQ(ckpt_rows_f32(w, 0, 3, f.data(), &why), RAD_OK);
+        int bad = 0;
+        for (int64_t r = 0; r < 3; ++r)
+            for (int64_t c = 0; c < 256; ++c) {
+                const uint8_t* b = t.bytes.data() + r * 72 + c / 64 * 18;
+                const int code = b[2 + c % 64 / 4] >> (c % 4 * 2) & 3;
+                const float s = lq::ggml::f16_to_f32((uint16_t)(b[0] | b[1] << 8));
+                bad += f[(size_t)(r * 256 + c)] != (float)(code - 1) * s;
+            }
+        CHECK_EQ(bad, 0);
+        std::vector<uint8_t> scale(3 * 2 * 2);
+        const int rc = ckpt_plane_rows(w, 1, 0, 3, scale.data(), &why);
+        if (!pairs) {
+            CHECK_EQ(rc, (int)RAD_E_UNSUPPORTED);
+            CHECK(has(why, "has two scales in columns 0..127"));
+            continue;
+        }
+        REQUIRE_EQ(rc, RAD_OK);
+        for (int64_t r = 0; r < 3; ++r)
+            for (int64_t g = 0; g < 2; ++g) {
+                uint16_t want = 0;
+                rad_store_f32(&want, RAD_BF16, 0, lq::ggml::f16_to_f32(half[(size_t)((r + g) % 3)]));
+                CHECK_EQ(std::memcmp(&want, scale.data() + (r * 2 + g) * 2, 2), 0);
+            }
+        std::vector<uint8_t> codes(3 * 64);
+        REQUIRE_EQ(ckpt_plane_rows(w, 0, 0, 3, codes.data(), &why), RAD_OK);
+        for (int64_t r = 0; r < 3; ++r)
+            for (int64_t g = 0; g < 4; ++g)
+                CHECK_EQ(std::memcmp(codes.data() + r * 64 + g * 16,
+                                     t.bytes.data() + r * 72 + g * 18 + 2, 16), 0);
+        int8_t table[4];
+        REQUIRE_EQ(ckpt_plane_rows(w, 2, 0, 1, table, &why), RAD_OK);
+        CHECK(table[0] == -1 && table[1] == 0 && table[2] == 1 && table[3] == 2);
+    }
+}
+
 /* A dense Qwen3.5 GGUF as llama.cpp's converter writes it: a delta net layer (Hk = 2, Hv = 4 value
  * heads of `dk` in the tiled order) and an MTP block after the trunk. The linears are of ggml type
  * `type`: blocks of `per` values, two bytes of scale (1.0) and 16 of codes. */
@@ -2508,7 +2665,10 @@ TEST(a_qwen35_gguf_opens_as_its_release) {
     const auto q4_0 = [](const uint8_t* c, int64_t i) {
         return (float)((i < 16 ? c[i] & 15 : c[i - 16] >> 4) - 8);
     };
-    const Case cases[] = { { 2, 32, 32, q4_0 }, { 2, 32, 16, q4_0 } };
+    const auto q2_0 = [](const uint8_t* c, int64_t i) {
+        return (float)((c[i / 4] >> (i % 4 * 2) & 3) - 1);
+    };
+    const Case cases[] = { { 2, 32, 32, q4_0 }, { 2, 32, 16, q4_0 }, { 42, 64, 32, q2_0 } };
     for (const Case& cs : cases) {
         const Qwen35File f(cs.type, cs.per, cs.dk);
         const std::string path = dir + "/plain" + std::to_string(&cs - cases) + ".gguf";

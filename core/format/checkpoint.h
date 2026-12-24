@@ -480,7 +480,10 @@ struct CkptWeight {
     bool        paro = false;
     std::vector<const SrcTensor*> pq_pairs, pq_theta, pq_scale, pq_meta;
     /* GGUF Q8_0, Q4_K or Q6_K blocks (also `imported`): ckpt_plane_rows splits each row's blocks
-     * into the planes of `enc` (lq_ggml_planes.h), and ckpt_rows_f32 dequantises them. */
+     * into the planes of `enc` (lq_ggml_planes.h), and ckpt_rows_f32 dequantises them. Q2_0 blocks
+     * become the two-bit table form the int8 GEMMs read: u2 codes over i8{1x4} {-1, 0, 1, 2} with a
+     * bf16 scale per 128 of K. The file's scales are halves per 64, so ckpt_plane_rows rounds
+     * them, and refuses a pair that differs. */
     bool        ggml_blocks = false;
     /* A weight-normalised tensor (RAD_MAP_WNORM): `pieces` is its direction v alone, and every
      * element of v with first index i reads times wnorm_scale[i] = g_i / ||v_i||. Not trivial

@@ -476,7 +476,18 @@ void dq_iq1_m(const void* v, float* y, int64_t k) {
     }
 }
 
-struct Entry { ggml_type type; DequantFn fn; };
+void dq_q2_0(const void* v, float* y, int64_t k) {
+    const uint8_t* b = (const uint8_t*)v;
+    for (int64_t i = 0; i < k / 64; ++i, b += 18) {
+        uint16_t h;
+        std::memcpy(&h, b, 2);
+        const float d = f16_to_f32(h);
+        for (int j = 0; j < 64; ++j)
+            y[i * 64 + j] = (float)((int)((b[2 + j / 4] >> (j % 4 * 2)) & 3) - 1) * d;
+    }
+}
+
+struct Entry { uint32_t type; DequantFn fn; };
 const Entry kDequant[] = {
     { GGML_TYPE_Q4_0,    dq_q4_0 },
     { GGML_TYPE_Q4_1,    dq_q4_1 },
@@ -497,13 +508,14 @@ const Entry kDequant[] = {
     { GGML_TYPE_IQ3_S,   dq_iq3_s },
     { GGML_TYPE_IQ4_XS,  dq_iq4_xs },
     { GGML_TYPE_IQ1_M,   dq_iq1_m },
+    { TYPE_Q2_0,         dq_q2_0 },
 };
 
 }  /* namespace */
 
 DequantFn dequant_of(uint32_t type) {
     for (const Entry& e : kDequant)
-        if ((uint32_t)e.type == type) return e.fn;
+        if (e.type == type) return e.fn;
     return nullptr;
 }
 
