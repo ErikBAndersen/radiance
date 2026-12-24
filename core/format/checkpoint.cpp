@@ -939,14 +939,19 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
          * museglimmer_layouts. Each key changes the mathematics, so an absent one is refused
          * rather than given a default: llama.cpp's own defaults (a softcap of 30, for one) are
          * not the family's. */
-        double logit_scale = 0.0, softcap = 0.0;
+        double logit_scale = 0.0, softcap = 0.0, eps = 0.0;
         int64_t window = 0;
-        if (!g.get_f64("muse-glimmer.logit_scale", &logit_scale) || !(logit_scale > 0.0) ||
-            !g.get_f64("muse-glimmer.final_logit_softcapping", &softcap) || !(softcap > 0.0) ||
+        auto positive = [&](const char* key, double* v) {
+            return g.get_f64(key, v) && *v > 0.0 && std::isfinite(*v);
+        };
+        if (!positive("muse-glimmer.logit_scale", &logit_scale) ||
+            !positive("muse-glimmer.final_logit_softcapping", &softcap) ||
+            !positive("muse-glimmer.attention.layer_norm_rms_epsilon", &eps) ||
             !g.get_i64("muse-glimmer.attention.sliding_window", &window) || window <= 0) {
-            RAD_ERR("muse-glimmer: logit_scale (%g), final_logit_softcapping (%g) and "
-                    "attention.sliding_window (%lld) must all be stated and positive",
-                    logit_scale, softcap, (long long)window);
+            RAD_ERR("muse-glimmer: logit_scale (%g), final_logit_softcapping (%g), "
+                    "attention.layer_norm_rms_epsilon (%g) and attention.sliding_window (%lld) "
+                    "must all be stated, positive and finite", logit_scale, softcap, eps,
+                    (long long)window);
             return RAD_E_FORMAT;
         }
         if (m.n_layers < 1 || m.n_layers > 4096) {
@@ -7600,7 +7605,7 @@ int Checkpoint::qwen4exp_layouts() {
 int Checkpoint::museglimmer_layouts() {
     const int64_t n_layer = meta_.m.n_layers, hd = meta_.m.head_dim;
     const int64_t heads[2] = { meta_.m.n_head, meta_.m.n_head_kv };
-    if (hd <= 0 || hd % 2 || heads[0] <= 0 || heads[1] <= 0 || heads[0] > 4096 ||
+    if (hd <= 0 || hd > 65536 || hd % 2 || heads[0] <= 0 || heads[1] <= 0 || heads[0] > 4096 ||
         heads[1] > heads[0]) {
         RAD_ERR("muse-glimmer: head_count %lld, head_count_kv %lld and key_length %lld do not "
                 "describe whole rotary heads", (long long)heads[0], (long long)heads[1],
@@ -7668,7 +7673,7 @@ int Checkpoint::museglimmer_layouts() {
             if (is_q && l == 0) qk = v[0];
             const float want = is_q ? qk : 1.0f;
             for (const float x : v)
-                if (x != want || !(want > 0.0f)) {
+                if (x != want || !(want > 0.0f) || !std::isfinite(want)) {
                     RAD_ERR("%s holds %.9g where %.9g was expected: llama.cpp's converter "
                             "synthesizes the q norm as qk_scale_factor broadcast and the k norm as "
                             "ones, and another norm here is a model this reader does not know",

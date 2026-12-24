@@ -26,7 +26,7 @@ Common rule: legacy 1.x block-FP8, MXFP4 trunk, M2XFP4 and ParoQuant containers 
 | `arch/nemotronh` | `nemotronh` | NVIDIA Nemotron-3.5-Bolt-74B-A9B hybrid Mamba/attention/MoE, IQ2_XXS/IQ8R, LiliCorr drafter |
 | `arch/flint` | `flint` | Recursive Flint 39.8B-A2.5B, sink attention + 513 sliding window, IQ8R, DFlash2 drafter |
 | `arch/inkling2` | `inkling2` | Inkling 2 Mini loop backbone, relative attention (`RADIANCE_REL_COMPACT_MIN`), vision, DFlash2, `hc=1` control vector |
-| `arch/museglimmer`, `museglimmer_ct` | `museglimmer` | Meta Muse Glimmer 30B (BF16, W4A8, IQ8R, IQR-V4), windowed ViT + video, DFlash2 |
+| `arch/museglimmer`, `museglimmer_ct` | `museglimmer` | Meta Muse Glimmer 30B (BF16, W4A8, IQ8R, IQR-V4), windowed ViT + video, DFlash2; llama.cpp `muse-glimmer` GGUFs via `rad-convert` (`data/recipes/museglimmer-1.5-30b-gguf-*.recipe`) |
 | `arch/llama_fp8`, `llama_dense_fp8` | `llama`, `mistral`, `nanbeige` | LLaMA-family, MiniCPM5-2B, Mistral 7B (a `sliding_window` shorter than the context is refused), Nanbeige 4.3 33B & 3B (looped `num_loops=2`, BF16, IQ8R, DSpark / DFlash2 drafters) |
 | `arch/minicpm5moe` | `minicpm5moe` | MiniCPM5-15B-A2.5B MoE (dense L0, 160-expert top-16 MoE + ungated shared expert L1–27, gated Q attention, BF16 / IQ8R / W4NL64, DSpark drafter) |
 | `arch/relicy2k` | `relicy2k` | Relic-Y2K-20B-Chat, sliding and full attention with distinct RoPE bases, BF16 or IQ8R-V4 |

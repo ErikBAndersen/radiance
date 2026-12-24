@@ -3206,6 +3206,7 @@ TEST(a_museglimmer_gguf_opens_as_the_release_layouts) {
             { "muse-glimmer.logit_scale", 6, 0.1961161345243454, {} },
             { "muse-glimmer.final_logit_softcapping", 6, 20, {} },
             { "muse-glimmer.attention.sliding_window", 4, 2048, {} },
+            { "muse-glimmer.attention.layer_norm_rms_epsilon", 6, 1e-5, {} },
             { "muse-glimmer.vocab_size", 4, 8, {} },
         };
         if (pattern) kvs.push_back({ "muse-glimmer.attention.sliding_window_pattern", 9, 0, {}, { 1, 0 }, 7 });
@@ -3230,6 +3231,7 @@ TEST(a_museglimmer_gguf_opens_as_the_release_layouts) {
     CHECK(get("layer_types") == "sliding_attention full_attention");
     CHECK_EQ(std::strtod(get("rope_theta").c_str(), nullptr), 250000.0);   /* the sliding layers' */
     CHECK_EQ(m.m.rope_theta, 250000.0f);
+    CHECK_EQ(m.m.rms_eps, 1e-5f);
     CHECK_EQ((float)std::strtod(get("output_multiplier").c_str(), nullptr), 0.1961161345243454f);
     CHECK_EQ(std::strtod(get("final_logit_softcapping").c_str(), nullptr), 20.0);
     CHECK(get("sliding_window") == "2048");
@@ -3292,18 +3294,48 @@ TEST(a_museglimmer_gguf_opens_as_the_release_layouts) {
     {
         write_gguf(dir + "/q.gguf", kvs_of(true), tensors_of(2.0f, 1.0f));
         write_gguf(dir + "/k.gguf", kvs_of(true), tensors_of(qk, 0.5f));
-        Checkpoint a, b;
+        std::vector<GTensor> ts = tensors_of(INFINITY, 1.0f);
+        for (GTensor& t : ts)
+            if (t.name == "blk.0.attn_q_norm.weight")
+                t = f32(t.name, { (uint64_t)hd }, std::vector<float>((size_t)hd, INFINITY));
+        write_gguf(dir + "/inf.gguf", kvs_of(true), ts);
+        Checkpoint a, b, c;
+        CHECK_EQ(c.open(dir + "/inf.gguf"), (int)RAD_E_UNSUPPORTED);
         CHECK_EQ(a.open(dir + "/q.gguf"), (int)RAD_E_UNSUPPORTED);
         CHECK_EQ(b.open(dir + "/k.gguf"), (int)RAD_E_UNSUPPORTED);
     }
     /* Keys that change the mathematics are refused when absent, not given llama.cpp's default. */
+    for (const char* key : { "muse-glimmer.final_logit_softcapping",
+                             "muse-glimmer.attention.layer_norm_rms_epsilon" }) {
+        std::vector<GKv> kvs, inf = kvs_of(true);
+        for (GKv& kv : inf) {
+            if (kv.key != key) kvs.push_back(kv);
+            else kv.num = INFINITY;
+        }
+        write_gguf(dir + "/none.gguf", kvs, tensors_of(qk, 1.0f));
+        write_gguf(dir + "/keyinf.gguf", inf, tensors_of(qk, 1.0f));
+        Checkpoint a, b;
+        CHECK_EQ(a.open(dir + "/none.gguf"), (int)RAD_E_FORMAT);
+        CHECK_EQ(b.open(dir + "/keyinf.gguf"), (int)RAD_E_FORMAT);
+    }
+    /* A head width whose product with the head count leaves int64 and comes back as q's rows
+     * (4096 * (2^52 + 2) is 8192) is refused before any row is copied. */
     {
-        std::vector<GKv> kvs;
-        for (const GKv& kv : kvs_of(true))
-            if (kv.key != "muse-glimmer.final_logit_softcapping") kvs.push_back(kv);
-        write_gguf(dir + "/nocap.gguf", kvs, tensors_of(qk, 1.0f));
+        std::vector<GKv> kvs = kvs_of(true);
+        for (GKv& kv : kvs) {
+            if (kv.key == "muse-glimmer.attention.head_count" ||
+                kv.key == "muse-glimmer.attention.head_count_kv")
+                kv.num = 4096;
+            if (kv.key == "muse-glimmer.attention.key_length" ||
+                kv.key == "muse-glimmer.attention.value_length" ||
+                kv.key == "muse-glimmer.rope.dimension_count")
+                kv = { kv.key, 10, 4503599627370498.0, {} };
+        }
+        std::vector<GTensor> ts = tensors_of(qk, 1.0f);
+        ts[0] = f32("blk.0.attn_q.weight", { 8, 8192 }, std::vector<float>(8 * 8192, 1.0f));
+        write_gguf(dir + "/wraps.gguf", kvs, ts);
         Checkpoint c;
-        CHECK_EQ(c.open(dir + "/nocap.gguf"), (int)RAD_E_FORMAT);
+        CHECK_EQ(c.open(dir + "/wraps.gguf"), (int)RAD_E_FORMAT);
     }
     /* Partial rotary is not this family, nor v heads of another width. */
     for (const char* key : { "muse-glimmer.rope.dimension_count",
