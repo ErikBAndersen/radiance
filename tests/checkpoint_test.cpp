@@ -2754,7 +2754,7 @@ TEST(a_qwen35_gguf_opens_as_its_release) {
         { { "qwen35.ssm.state_size", 4, 48, {} }, "do not describe whole value heads" },
         { { "qwen35.rope.dimension_sections", 9, 0, {}, { 16, 16, 0, 0 } }, "names 2 sections" },
         { { "qwen35.attention.recurrent_layers", 9, 0, {}, { 0, 0 } }, "is not every layer but each 4th" },
-        { { "prism.hadamard.version", 4, 1, {} }, "prism.hadamard: version 1" },
+        { { "prism.hadamard.version", 4, 1, {} }, "gdn_v_grouped does not say its value heads" },
         { { "prism.hadamard.block_size", 4, 128, {} },
           "transform (prism.hadamard.block_size) and it states no prism.hadamard.version" },
         { { "qwen35.attention.causal", 4, 0, {} }, "attention.causal is false" } };
