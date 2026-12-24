@@ -987,7 +987,8 @@ int Kld::report() {
                 ++sure;
                 if (top1_[(size_t)r]) continue;
                 ++off;
-                off_max = std::max(off_max, (double)kl_[(size_t)r]);
+                /* A NaN row counts as overturned, and its NaN stays the maximum. */
+                if (const double k = kl_[(size_t)r]; std::isnan(k) || k > off_max) off_max = k;
             }
         }
         Summary g = summarise(std::move(kl), t1, nq, np);
@@ -1010,11 +1011,11 @@ int Kld::report() {
              "differs at %lld (%.3f%%), largest KL there %.4f",
              100.0 * kKldSure, (long long)s.sure, (long long)s.sure_off, 100.0 * off_share,
              s.sure_kl_max);
-    if (s.sure_off >= kKldSureWarnMin && off_share > kKldSureWarn)
-        RAD_WARN("kld: the candidate overturns %lld of the %lld positions the reference is sure of "
-                 "(%.2f%%, the report warns above %.2f%%). The mean does not show this. Text with a "
-                 "fixed form (a tool call, JSON, code syntax) breaks at about that rate: this "
-                 "conversion is not a faithful copy of the reference, whatever its mean KL.",
+    if (kld_sure_warns(s.sure_off, s.sure))
+        RAD_WARN("kld: the candidate's top token differs at %lld of the %lld positions the reference "
+                 "is sure of (%.2f%%, the report warns above %.2f%%). Text with a fixed form (a tool "
+                 "call, JSON, code syntax) is made of such positions; docs/TOOLS.md says what the "
+                 "count means, also when the reference is another model or the same container.",
                  (long long)s.sure_off, (long long)s.sure, 100.0 * off_share, 100.0 * kKldSureWarn);
     json rep;
     rep["model"]     = model_;

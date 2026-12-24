@@ -1649,8 +1649,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::kld_record, "none"),
         opt_str("--kld-ref", "DIR",
                 "instead of serving, score this model against the reference in DIR:\n"
-                "                                    mean, median, 99/99.9/99.99th percentile KL divergence and top-1\n"
-                "                                    agreement, over the positions and tokens DIR was recorded at",
+                "                                    mean, median, 99/99.9/99.99th percentile KL divergence, top-1\n"
+                "                                    agreement and the positions the reference is sure of that this\n"
+                "                                    model answers otherwise, over the positions and tokens DIR was\n"
+                "                                    recorded at",
                 &Config::kld_ref, "none"),
         opt_str("--kld-corpus", "FILE", "JSONL, one {\"prompt\", \"score_from\"?, \"source\"?} a line; --kld-record only",
                 &Config::kld_corpus, "none"),

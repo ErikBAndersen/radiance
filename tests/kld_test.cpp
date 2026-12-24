@@ -647,4 +647,37 @@ TEST(sure_positions_the_candidate_overturns_are_counted) {
     }
 }
 
+/* The warning needs both a count and a share: three overturned positions of a thousand are chance,
+ * and 17 of 8,822 is what a sound 4-bit container does. */
+TEST(the_sure_warning_needs_a_count_and_a_share) {
+    CHECK(kld_sure_warns(305, 12509));
+    CHECK(kld_sure_warns(10, 3999));
+    CHECK(!kld_sure_warns(9, 1000));
+    CHECK(!kld_sure_warns(3, 1000));
+    CHECK(!kld_sure_warns(10, 4000));
+    CHECK(!kld_sure_warns(17, 8822));
+    CHECK(!kld_sure_warns(0, 0));
+}
+
+/* A candidate row of NaN is overturned, and its KL is not hidden behind the finite ones. */
+TEST(a_nan_row_is_the_largest_kl_of_the_sure_positions) {
+    TmpDir t;
+    std::vector<float> ra = make_logits(40, 21), rb = make_logits(25, 22);
+    for (int64_t r = 0; r < 40; r += 2) ra[(size_t)(r * V + (r * 131 + 7) % V)] += 30.0f;
+    record(t.path + "/ref", ra, rb);
+    std::vector<float> ca = ra;
+    for (int64_t i = 0; i < V; ++i) ca[(size_t)(10 * V + i)] = NAN;
+    ca[(size_t)(20 * V + (argmax(ca.data() + 20 * V) + 1) % V)] += 70.0f;
+    Kld k;
+    CHECK_OK(k.score_against(t.path + "/ref", t.path + "/rep.json", V, "candidate"));
+    feed(k, 1, 40, ca);
+    feed(k, 2, 25, rb);
+    CHECK_OK(k.finish());
+    std::ifstream in(t.path + "/rep.json");
+    const Json rep = Json::parse(in, nullptr, false);
+    REQUIRE(!rep.is_discarded());
+    CHECK_EQ(rep["all"]["sure"]["top1_differs"].get<int64_t>(), (int64_t)2);
+    CHECK(rep["all"]["sure"]["kld_max"].is_null());   /* JSON's NaN */
+}
+
 RAD_TEST_MAIN()

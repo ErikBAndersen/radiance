@@ -92,16 +92,20 @@ struct KldShard {
 static constexpr int kKldTop = 16;
 /* A position is one the reference is sure of when its most likely token has this probability or
  * more. A candidate whose own top token differs there has overturned a decision the reference did
- * not hedge: the count of such positions is reported beside the KL statistics, because a mean can
- * stay small while they exist, and text with a fixed form (a tool call, JSON, code syntax) breaks
- * at about their rate. The report warns when at least kKldSureWarnMin of them are overturned and
- * their share is above kKldSureWarn. (Set from three 4-bit conversions of one 30B model, each
- * scored against the model its weights came from: the two that wrote sound tool calls overturned
- * 0.07-0.19%, the one that garbled some overturned 0.43%, and 2.4% when scored against itself on
- * its other kernel path, where the two sound ones stayed at 0.01-0.12%.) */
+ * not hedge: the count of such positions is reported beside the KL statistics, because text with a
+ * fixed form (a tool call, JSON, code syntax) is made of them, and no mean says how many moved. */
 static constexpr double kKldSure = 0.99;
+/* Whether the report warns: at least kKldSureWarnMin of them overturned and more than kKldSureWarn
+ * of them. (Set from three 4-bit conversions of one 30B model. The two that wrote sound tool calls
+ * overturned 0.07-0.19% against the model their weights came from and 0.01-0.12% against
+ * themselves on the other kernel path, the one that garbled some 0.43% and 2.4%. The minimum keeps
+ * a sound one quiet on a corpus of a thousand or two sure positions, where three is chance; the
+ * garbling one's 0.43% was 7 positions, so there only its self-check warns.) */
 static constexpr double kKldSureWarn = 0.0025;
-static constexpr long long kKldSureWarnMin = 3;
+static constexpr int64_t kKldSureWarnMin = 10;
+inline bool kld_sure_warns(int64_t overturned, int64_t sure) {
+    return overturned >= kKldSureWarnMin && (double)overturned > kKldSureWarn * (double)sure;
+}
 /* The largest --kld-top: a row of the sparse form is 8 bytes a token. */
 static constexpr int kKldTopMax = 8192;
 

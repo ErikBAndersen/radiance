@@ -192,7 +192,25 @@ kld: sure positions (reference top token >= 99%): 41000; the candidate's top tok
 kld:   code                      60000 pos  mean 0.01100  median 0.002500  p99 0.0800  p99.9 0.4000  top-1 95.00%  sure 20000, differs 5
 ```
 
-(The numbers above only show the layout.) Read the tail as well as the mean: a small mean can hide confidently wrong positions, which is why p99.9, p99.99 and the maximum are printed. The `sure positions` line counts them: the positions where the reference gives its most likely token 99% or more, and how many of those the candidate answers with another token (`"sure"` in the JSON, overall and per source; each per-source line ends with the two counts). Text with a fixed form (a tool call, JSON, code syntax) is made of such positions. The report warns when at least 3 are overturned and they are more than 0.25% of the sure ones. That threshold rests on one model family: of three 4-bit conversions of a 30B model, each scored against the model its weights came from, the two that wrote sound tool calls overturned 0.07 to 0.19% and the one that garbled some overturned 0.43%. Score a candidate against the model its weights were made from: a release trained separately for 4-bit weights is a different model from its bf16 sibling, and its distance from that sibling is not conversion damage. The count also works without a second model: record the container itself (`--kld-record`, `max-num-batched-tokens: 1024`) and score it against that recording with `max-num-batched-tokens: 16`, so that the prefill kernels are compared with the decode kernels on the same weights. The same three containers overturned 0.01%, 0.12% and 2.4% of their own sure positions that way on documents of 3K to 18K tokens; on 900-token documents the third overturned 2 of 1,492, so use documents as long as the intended requests. Give different kinds of text different `source` values and compare the lines; a conversion that damages code or non-English text shows there first. `--kld-lora NAME` scores a runtime adapter named by `--lora` through the same steps.
+(The numbers above only show the layout.) Read the tail as well as the mean: a small mean can hide confidently wrong positions, which is why p99.9, p99.99 and the maximum are printed. Give different kinds of text different `source` values and compare the lines; a conversion that damages code or non-English text shows there first. `--kld-lora NAME` scores a runtime adapter named by `--lora` through the same steps.
+
+**Sure positions.** The `sure positions` line counts the positions where the reference gives its most likely token 99% or more, and how many of those the candidate answers with another token (`"sure"` in the JSON, overall and per source; each per-source line ends with the two counts). Text with a fixed form (a tool call, JSON, code syntax) is made of such positions. A tool call has many of them, so the share of broken calls can be well above the share of overturned positions.
+
+What the count means depends on the reference:
+
+- The model the weights were made from: conversion damage.
+- Another model, such as the bf16 sibling of a release trained separately for 4-bit weights, or the base model of an adapter (`--kld-lora`): the distance between the two, which is no damage.
+- The container itself: how far its prefill and decode kernels disagree on the same weights. Record it with `--kld-record` at `max-num-batched-tokens: 1024` and score it against that recording at `max-num-batched-tokens: 16`; no second model is needed.
+
+The report warns when at least 10 sure positions are overturned and they are more than 0.25% of all. That threshold rests on one model family, three 4-bit conversions of a 30B model:
+
+| | against the model its weights came from, 1,531 to 1,642 sure positions of ordinary text | the same, 8,822 of coding sessions | against itself, coding sessions |
+|---|---|---|---|
+| garbled some tool calls | 7 (0.43%) | not measured | 305 of 12,509 (2.4%) |
+| sound | 2 (0.13%) | 17 (0.19%) | 10 of 8,406 (0.12%) |
+| sound | 1 (0.07%) | 15 (0.17%) | 1 of 8,563 (0.01%) |
+
+So a corpus with a thousand or two sure positions is too small to tell them apart, and there only the self-check warns of the first. Use documents as long as the intended requests: on 900-token documents the first overturned 2 of 1,492 of its own sure positions, on documents of 3K to 18K tokens 305 of 12,509. Positions of one document are not independent, so a sound container can still pass 0.25% by chance.
 
 `--kld-record` and `--kld-ref` exclude each other; `--kld-corpus` belongs to `--kld-record` alone. With `--calib-dir`, a `--kld-record` run also records the calibration statistics over the same corpus (see [`docs/IQR.md`](IQR.md)).
 
