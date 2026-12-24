@@ -601,6 +601,28 @@ TEST(mistrallarge5_moe_posts_to_the_cpu_tail_with_the_sort_inverse) {
     CHECK_EQ(d.inv, r.w.moe.inv);
 }
 
+/* At two ranks the default split gives each rank whole experts of its own (expert-split=experts),
+ * and the sort drops the other rank's slots. The post kernel would then refuse every pass, so the
+ * layer does not post and keeps the routed GEMM it has with the tail off. */
+TEST(mistrallarge5_moe_with_whole_experts_a_rank_does_not_post_to_the_cpu_tail) {
+    for (int rank : { 0, 1 }) {
+        RadBuilder b;
+        nc_encs(b);
+        b.encs.push_back({ "glm_router.weight", rad_enc_plain(RAD_BF16) });
+        MoeRig r;
+        REQUIRE_EQ(r.declare(&b, nc_geom(2, rank)), RAD_OK);
+        g_moe = &r;
+        g_fake_ct_posts.clear();
+        g_fake_ct_on = 1;
+        auto dec = kit(b, { 1, 1, 1, 1 }, {});
+        auto v = run_passes(b, moe_step, { dec.get() }, rank, 2);
+        g_fake_ct_on = 0;
+        CHECK_PASSES(b, v);
+        CHECK(g_fake_ct_posts.empty());
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "moe_gemm_q_relu2_fp8"), 1);
+    }
+}
+
 /* A merge that cannot be issued fails the step: its post already took the CPU's rows out of the
  * grouped GEMMs. */
 TEST(mistrallarge5_moe_fails_the_step_whose_cpu_tail_merge_is_refused) {
