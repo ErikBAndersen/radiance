@@ -2415,6 +2415,201 @@ TEST(a_gguf_iq2_xxs_tensor_imports_and_decodes_as_llama_cpp) {
     CHECK_EQ(bad, 0);
 }
 
+/* A dense Qwen3.5 GGUF as llama.cpp's converter writes it: a delta net layer (Hk = 2, Hv = 4 value
+ * heads of `dk` in the tiled order) and an MTP block after the trunk. The linears are of ggml type
+ * `type`: blocks of `per` values, two bytes of scale (1.0) and 16 of codes. */
+struct Qwen35File {
+    uint32_t type;
+    int64_t  per, dk;
+    int64_t  H = 128, hk = 2, hv = 4, ffn = 256;
+    std::vector<GTensor> ts;
+    std::vector<GKv>     kvs;
+
+    int64_t inner() const { return hv * dk; }
+    void blocks(const std::string& name, int64_t rows, int64_t cols) {
+        GTensor t{ name, type, { (uint64_t)cols, (uint64_t)rows }, {} };
+        const size_t seed = ts.size() + 1;
+        for (int64_t g = 0; g < rows * cols / per; ++g) {
+            t.bytes.push_back(0x00);
+            t.bytes.push_back(0x3c);
+            for (int k = 0; k < 16; ++k) t.bytes.push_back((uint8_t)(g * 29 + k * 7 + (int64_t)seed * 13));
+        }
+        ts.push_back(std::move(t));
+    }
+    void f32(const std::string& name, std::vector<uint64_t> ne, float base) {
+        GTensor t{ name, 0, ne, {} };
+        size_t n = 1;
+        for (uint64_t d : ne) n *= (size_t)d;
+        for (size_t i = 0; i < n; ++i) {
+            const float v = base + (float)i * 0.0078125f * (base < 0 ? -1.0f : 1.0f);
+            t.bytes.insert(t.bytes.end(), (const uint8_t*)&v, (const uint8_t*)&v + 4);
+        }
+        ts.push_back(std::move(t));
+    }
+    const GTensor& src(const std::string& name) const {
+        for (const GTensor& t : ts) if (t.name == name) return t;
+        throw std::runtime_error("no " + name);
+    }
+    std::vector<GKv> with(const GKv& repl) const {
+        std::vector<GKv> out = kvs;
+        for (GKv& k : out)
+            if (k.key == repl.key) { k = repl; return out; }
+        out.push_back(repl);
+        return out;
+    }
+
+    Qwen35File(uint32_t type_, int64_t per_, int64_t dk_) : type(type_), per(per_), dk(dk_) {
+        const int64_t conv = 2 * hk * dk + inner();
+        const uint64_t h = (uint64_t)H, v = (uint64_t)hv;
+        blocks("token_embd.weight", 8, H);
+        f32("output_norm.weight", { h }, 1.5f);
+        blocks("blk.0.attn_qkv.weight", conv, H);
+        blocks("blk.0.attn_gate.weight", inner(), H);
+        blocks("blk.0.ssm_out.weight", H, inner());
+        blocks("blk.0.ffn_gate.weight", ffn, H);
+        blocks("blk.0.ffn_up.weight", ffn, H);
+        blocks("blk.0.ffn_down.weight", H, ffn);
+        f32("blk.0.ssm_alpha.weight", { h, v }, 0.25f);
+        f32("blk.0.ssm_beta.weight", { h, v }, 0.5f);
+        f32("blk.0.ssm_conv1d.weight", { 4, (uint64_t)conv }, 0.125f);
+        f32("blk.0.ssm_dt.bias", { v }, 2.0f);
+        f32("blk.0.ssm_a", { v }, -1.0f);
+        f32("blk.0.ssm_norm.weight", { (uint64_t)dk }, 1.0f);
+        f32("blk.0.attn_norm.weight", { h }, 1.0f);
+        f32("blk.0.post_attention_norm.weight", { h }, 1.0f);
+        f32("blk.1.nextn.eh_proj.weight", { 2 * h, h }, 0.5f);
+        f32("blk.1.nextn.enorm.weight", { h }, 0.5f);
+        f32("blk.1.nextn.hnorm.weight", { h }, 0.75f);
+        f32("blk.1.nextn.shared_head_norm.weight", { h }, 2.0f);
+        f32("blk.1.attn_q.weight", { h, h }, 0.5f);
+        f32("blk.1.attn_q_norm.weight", { 64 }, 1.25f);
+        kvs = {
+            { "general.architecture", 8, 0, { "qwen35" } },
+            { "general.file_type", 4, 2, {} },
+            { "qwen35.block_count", 4, 2, {} },
+            { "qwen35.nextn_predict_layers", 4, 1, {} },
+            { "qwen35.embedding_length", 4, (double)H, {} },
+            { "qwen35.ssm.group_count", 4, (double)hk, {} },
+            { "qwen35.ssm.time_step_rank", 4, (double)hv, {} },
+            { "qwen35.ssm.state_size", 4, (double)dk, {} },
+            { "qwen35.ssm.inner_size", 4, (double)inner(), {} },
+            { "qwen35.rope.dimension_sections", 9, 0, {}, { 11, 11, 10, 0 } },
+        };
+    }
+};
+
+/* It opens under the release's names for arch/qwen35_fp8, the value heads grouped, and every norm
+ * but the delta net's own without the 1 the converter added. */
+TEST(a_qwen35_gguf_opens_as_its_release) {
+    const std::string dir = fresh_dir();
+    /* Value `i` of a block whose scale is 1. ssm_out's columns move with their heads: as blocks where
+     * a head is whole blocks, decoded where one spans two heads. */
+    struct Case { uint32_t type; int64_t per, dk; float (*value)(const uint8_t* codes, int64_t i); };
+    const auto q4_0 = [](const uint8_t* c, int64_t i) {
+        return (float)((i < 16 ? c[i] & 15 : c[i - 16] >> 4) - 8);
+    };
+    const Case cases[] = { { 2, 32, 32, q4_0 }, { 2, 32, 16, q4_0 } };
+    for (const Case& cs : cases) {
+        const Qwen35File f(cs.type, cs.per, cs.dk);
+        const std::string path = dir + "/plain" + std::to_string(&cs - cases) + ".gguf";
+        REQUIRE(write_gguf(path, f.kvs, f.ts));
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(path), RAD_OK);
+        CHECK_EQ(ck.meta().quant, std::string("gguf_ftype_2"));
+        CHECK_EQ(ck.meta().m.n_layers, (int64_t)1);
+        CHECK_EQ(ck.meta().m.n_vocab, (int64_t)8);
+        CHECK_EQ(std::string(ck.meta().get("rope_parameters.mrope_section")), std::string("11 11 10"));
+        const std::string L = "model.language_model.layers.0.";
+        const char* names[][2] = {
+            { "blk.0.ffn_down.weight", "mlp.down_proj.weight" },
+            { "blk.0.ffn_gate.weight", "mlp.gate_proj.weight" },
+            { "blk.0.ffn_up.weight", "mlp.up_proj.weight" },
+            { "blk.0.ssm_norm.weight", "linear_attn.norm.weight" } };
+        for (const auto& n : names) {
+            const SrcTensor* t = ck.find(L + n[1]);
+            REQUIRE(t != nullptr);
+            REQUIRE_EQ(t->bytes, (int64_t)f.src(n[0]).bytes.size());
+            CHECK_EQ(std::memcmp(t->data, f.src(n[0]).bytes.data(), (size_t)t->bytes), 0);
+        }
+        const char* norms[][2] = {
+            { "blk.0.attn_norm.weight", "model.language_model.layers.0.input_layernorm.weight" },
+            { "blk.0.post_attention_norm.weight",
+              "model.language_model.layers.0.post_attention_layernorm.weight" },
+            { "output_norm.weight", "model.language_model.norm.weight" },
+            { "blk.1.nextn.enorm.weight", "mtp.pre_fc_norm_embedding.weight" },
+            { "blk.1.nextn.hnorm.weight", "mtp.pre_fc_norm_hidden.weight" },
+            { "blk.1.nextn.shared_head_norm.weight", "mtp.norm.weight" },
+            { "blk.1.attn_q_norm.weight", "mtp.layers.0.self_attn.q_norm.weight" } };
+        for (const auto& n : norms) {
+            const SrcTensor* t = ck.find(n[1]);
+            REQUIRE(t != nullptr);
+            const float* was = (const float*)f.src(n[0]).bytes.data();
+            for (int64_t i = 0; i < t->numel(); ++i)
+                CHECK_EQ(((const float*)t->data)[i], was[i] - 1.0f);
+        }
+        CHECK(ck.find("mtp.fc.weight") && ck.find("mtp.layers.0.self_attn.q_proj.weight"));
+        CHECK(ck.find("model.language_model.embed_tokens.weight") && !ck.find("lm_head.weight"));
+
+        /* Grouped head h is GGUF head p = (h % R) * Hk + h / R, R = 2. */
+        auto head = [&](int64_t h) { return h % 2 * f.hk + h / 2; };
+        const SrcTensor* al = ck.find(L + "linear_attn.A_log");
+        const SrcTensor* z  = ck.find(L + "linear_attn.in_proj_z.weight");
+        REQUIRE(al && z);
+        const int64_t zb = cs.dk * f.H / cs.per * 18;
+        for (int64_t h = 0; h < f.hv; ++h) {
+            CHECK_EQ(((const float*)al->data)[h], std::log(1.0f + (float)head(h) * 0.0078125f));
+            CHECK_EQ(std::memcmp((const uint8_t*)z->data + h * zb,
+                                 f.src("blk.0.attn_gate.weight").bytes.data() + head(h) * zb,
+                                 (size_t)zb), 0);
+        }
+        const SrcTensor* o = ck.find(L + "linear_attn.out_proj.weight");
+        REQUIRE(o != nullptr);
+        const uint8_t* was = f.src("blk.0.ssm_out.weight").bytes.data();
+        const int64_t rb = f.inner() / cs.per * 18;
+        int bad = 0;
+        if (cs.dk % cs.per == 0) {
+            REQUIRE_EQ(o->bytes, f.H * rb);
+            const int64_t hb = cs.dk / cs.per * 18;
+            for (int64_t r = 0; r < f.H; ++r)
+                for (int64_t h = 0; h < f.hv; ++h)
+                    bad += std::memcmp((const uint8_t*)o->data + r * rb + h * hb,
+                                       was + r * rb + head(h) * hb, (size_t)hb) != 0;
+        } else {
+            CHECK_EQ(o->rad_dtype, (uint32_t)RAD_F32);
+            REQUIRE_EQ(o->bytes, f.H * f.inner() * 4);
+            for (int64_t r = 0; r < f.H; ++r)
+                for (int64_t c = 0; c < f.inner(); ++c) {
+                    const int64_t at = head(c / cs.dk) * cs.dk + c % cs.dk;
+                    bad += ((const float*)o->data)[r * f.inner() + c] !=
+                           cs.value(was + r * rb + at / cs.per * 18 + 2, at % cs.per);
+                }
+        }
+        CHECK_EQ(bad, 0);
+    }
+
+    /* What the plugin would run as something else is refused. */
+    Qwen35File f(2, 32, 32);
+    const struct { GKv kv; const char* says; } refused[] = {
+        { { "qwen35.nextn_predict_layers", 4, 2, {} }, "nextn_predict_layers 2 of block_count 2" },
+        { { "qwen35.ssm.state_size", 4, 48, {} }, "do not describe whole value heads" },
+        { { "qwen35.rope.dimension_sections", 9, 0, {}, { 16, 16, 0, 0 } }, "names 2 sections" },
+        { { "qwen35.attention.recurrent_layers", 9, 0, {}, { 0, 0 } }, "is not every layer but each 4th" } };
+    for (const auto& r : refused) {
+        const std::string path = dir + "/refused" + std::to_string(&r - refused) + ".gguf";
+        REQUIRE(write_gguf(path, f.with(r.kv), f.ts));
+        LogErrors errs;
+        Checkpoint ck;
+        CHECK(ck.open(path) < 0);
+        CHECK(has(errs.text(), r.says));
+    }
+    f.f32("blk.0.surprise.weight", { 4 }, 1.0f);
+    REQUIRE(write_gguf(dir + "/unknown.gguf", f.kvs, f.ts));
+    LogErrors errs;
+    Checkpoint ck;
+    CHECK(ck.open(dir + "/unknown.gguf") < 0);
+    CHECK(has(errs.text(), "'blk.0.surprise.weight' is no tensor"));
+}
+
 TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
     const std::string dir = fresh_dir();
     const std::string path = dir + "/m.gguf";

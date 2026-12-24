@@ -872,6 +872,42 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
             out->kv("ple_layer_ids", s);
         }
     }
+    if (a == "qwen35") {
+        /* Dense Qwen3.5 / 3.6 / 3.8 as llama.cpp converts it (conversion/qwen.py,
+         * Qwen3_5TextModel), read for arch/qwen35_fp8 under the release's tensor names
+         * (Checkpoint::qwen35_layouts). The plugin reads the geometry from the qwen35.* keys as they
+         * are, except what follows. */
+        /* The token table's rows, which pad the tokenizer's strings. */
+        if (const GgufTensor* emb = tensor("token_embd.weight"); emb && emb->n_dims >= 2)
+            m.n_vocab = emb->ne[1];
+        /* block_count counts the MTP block after the trunk. */
+        const int64_t nextn = gi("nextn_predict_layers", 0);
+        if (nextn < 0 || nextn > 1 || nextn >= m.n_layers) {
+            RAD_ERR("qwen35: nextn_predict_layers %lld of block_count %lld; one MTP block after a "
+                    "trunk is read", (long long)nextn, (long long)m.n_layers);
+            return RAD_E_FORMAT;
+        }
+        m.n_layers -= nextn;
+        const int64_t hk = gi("ssm.group_count", 0), hv = gi("ssm.time_step_rank", 0);
+        const int64_t dk = gi("ssm.state_size", 0), inner = gi("ssm.inner_size", 0);
+        if (hk <= 0 || hv <= 0 || hv > 4096 || hv % hk || dk <= 0 || inner != hv * dk) {
+            RAD_ERR("qwen35: ssm.group_count %lld, time_step_rank %lld, state_size %lld and "
+                    "inner_size %lld do not describe whole value heads over whole key groups",
+                    (long long)hk, (long long)hv, (long long)dk, (long long)inner);
+            return RAD_E_FORMAT;
+        }
+        /* The rotary is always interleaved M-RoPE; the sections' fourth entry is padding. */
+        if (std::vector<int64_t> sec; g.get_i64s("qwen35.rope.dimension_sections", &sec)) {
+            std::erase_if(sec, [](int64_t v) { return v <= 0; });
+            if (sec.size() != 3) {
+                RAD_ERR("qwen35: rope.dimension_sections names %zu sections, not 3", sec.size());
+                return RAD_E_FORMAT;
+            }
+            out->kv("rope_parameters.mrope_section",
+                    fmt("%lld %lld %lld", (long long)sec[0], (long long)sec[1], (long long)sec[2]));
+            out->kv("rope_parameters.mrope_interleaved", "1");
+        }
+    }
     if (a == "bailingmoe3") {
         /* Ling 3.0 (the arch alias above): the release GGUF spells the family's keys
          * bailingmoe3.*, and the plugin (arch/bailing_hybrid) reads them as the checkpoint's
@@ -1085,6 +1121,7 @@ int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(meta_from_gguf(gguf_, &meta_, parts));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
+    if (meta_.arch == "qwen35") RAD_TRY(qwen35_layouts());
     return RAD_OK;
 }
 
@@ -7210,7 +7247,10 @@ int Checkpoint::bailingmoe3_layouts() {
     return RAD_OK;
 }
 
-int Checkpoint::qwen4exp_layouts() {
+int Checkpoint::qwen4exp_layouts() { return delta_net_layouts("qwen4exp"); }
+
+int Checkpoint::delta_net_layouts(const std::string& arch) {
+    const char* an = arch.c_str();
     /* The delta net's value heads. llama.cpp's converter stores them in ggml's tiled order, so that
      * ggml_repeat pairs value head p with key head p % Hk: GGUF head r*Hk + k is the release's
      * head k*R + r (R = Hv / Hk). The kernels pair value head hv with key head hv / R, the
@@ -7223,17 +7263,17 @@ int Checkpoint::qwen4exp_layouts() {
      * rather than re-quantised. */
     {
         if (meta_.m.n_layers < 1 || meta_.m.n_layers > 4096) {
-            RAD_ERR("qwen4exp: block_count %lld is out of range (1..4096)",
+            RAD_ERR("%s: block_count %lld is out of range (1..4096)", an,
                     (long long)meta_.m.n_layers);
             return RAD_E_FORMAT;
         }
         int64_t hk = 0, hv = 0, inner = 0;
-        const bool have = gguf_.get_i64("qwen4exp.ssm.group_count", &hk) &&
-                          gguf_.get_i64("qwen4exp.ssm.time_step_rank", &hv) &&
-                          gguf_.get_i64("qwen4exp.ssm.inner_size", &inner);
+        const bool have = gguf_.get_i64(arch + ".ssm.group_count", &hk) &&
+                          gguf_.get_i64(arch + ".ssm.time_step_rank", &hv) &&
+                          gguf_.get_i64(arch + ".ssm.inner_size", &inner);
         if (have && (hk <= 0 || hv <= 0 || hv > 4096 || hv % hk || inner <= 0 || inner % hv)) {
-            RAD_ERR("qwen4exp: ssm.group_count %lld, time_step_rank %lld and inner_size %lld do "
-                    "not describe whole value heads over whole key groups", (long long)hk,
+            RAD_ERR("%s: ssm.group_count %lld, time_step_rank %lld and inner_size %lld do "
+                    "not describe whole value heads over whole key groups", an, (long long)hk,
                     (long long)hv, (long long)inner);
             return RAD_E_FORMAT;
         }
@@ -7372,15 +7412,15 @@ int Checkpoint::qwen4exp_layouts() {
         gguf_.get_i64("qwen4exp.hyper_connection.low_rank", &lowrank);
         gguf_.get_i64("qwen4exp.hyper_connection.count", &hc);
         int64_t hv = 0, inner = 0;
-        gguf_.get_i64("qwen4exp.ssm.time_step_rank", &hv);
-        gguf_.get_i64("qwen4exp.ssm.inner_size", &inner);
+        gguf_.get_i64(arch + ".ssm.time_step_rank", &hv);
+        gguf_.get_i64(arch + ".ssm.inner_size", &inner);
         /* `fused` into `first`, its first `first_rows` rows, and `second`, the rest. */
         auto split = [&](const std::string& fused, int64_t first_rows, const std::string& first,
                          const std::string& second) -> int {
             auto it = index_.find(fused);
             if (it == index_.end()) return RAD_OK;
             if (index_.count(first) || index_.count(second)) {
-                RAD_ERR("qwen4exp: %s is spelled beside %s or %s", fused.c_str(), first.c_str(),
+                RAD_ERR("%s: %s is spelled beside %s or %s", an, fused.c_str(), first.c_str(),
                         second.c_str());
                 return RAD_E_FORMAT;
             }
@@ -7504,6 +7544,104 @@ int Checkpoint::qwen4exp_layouts() {
             v = std::log(-v);
         }
         add_f32(fmt("blk.%lld.ssm_a_log", (long long)l), sa->shape, std::move(a));
+    }
+    return RAD_OK;
+}
+
+int Checkpoint::qwen35_layouts() {
+    /* The plugin builds the layers by full_attention_interval; a schedule that differs would run
+     * attention layers as delta nets. */
+    if (const GgufKV* rl = gguf_.find("qwen35.attention.recurrent_layers"); rl && rl->is_array) {
+        int64_t interval = 4;
+        gguf_.get_i64("qwen35.full_attention_interval", &interval);
+        bool fits = interval > 0 && (int64_t)rl->i.size() >= meta_.m.n_layers;
+        for (int64_t l = 0; fits && l < meta_.m.n_layers; ++l)
+            fits = (rl->i[(size_t)l] != 0) == ((l + 1) % interval != 0);
+        if (!fits) {
+            RAD_ERR("qwen35: attention.recurrent_layers is not every layer but each %lldth",
+                    (long long)interval);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    RAD_TRY(delta_net_layouts("qwen35"));
+
+    /* llama.cpp's names to the release's. Its converter adds 1 to every norm but the delta net's
+     * own (Qwen3NextModel.modify_tensors), and the plugin's norms add it themselves, so it is taken
+     * off again. ssm_a has become ssm_a_log. A tensor of no name here is refused. */
+    static const struct { const char* gguf; const char* rel; bool norm; } kTop[] = {
+        { "token_embd.weight",  "model.language_model.embed_tokens.weight", false },
+        { "output_norm.weight", "model.language_model.norm.weight",         true },
+        { "output.weight",      "lm_head.weight",                           false } },
+      kLayer[] = {
+        { "attn_norm.weight",           "input_layernorm.weight",          true },
+        { "attn_q.weight",              "self_attn.q_proj.weight",         false },
+        { "attn_k.weight",              "self_attn.k_proj.weight",         false },
+        { "attn_v.weight",              "self_attn.v_proj.weight",         false },
+        { "attn_output.weight",         "self_attn.o_proj.weight",         false },
+        { "attn_q_norm.weight",         "self_attn.q_norm.weight",         true },
+        { "attn_k_norm.weight",         "self_attn.k_norm.weight",         true },
+        { "attn_qkv.weight",            "linear_attn.in_proj_qkv.weight",  false },
+        { "attn_gate.weight",           "linear_attn.in_proj_z.weight",    false },
+        { "ssm_alpha.weight",           "linear_attn.in_proj_a.weight",    false },
+        { "ssm_beta.weight",            "linear_attn.in_proj_b.weight",    false },
+        { "ssm_conv1d.weight",          "linear_attn.conv1d.weight",       false },
+        { "ssm_a_log",                  "linear_attn.A_log",               false },
+        { "ssm_dt.bias",                "linear_attn.dt_bias",             false },
+        { "ssm_norm.weight",            "linear_attn.norm.weight",         false },
+        { "ssm_out.weight",             "linear_attn.out_proj.weight",     false },
+        { "post_attention_norm.weight", "post_attention_layernorm.weight", true },
+        { "ffn_gate.weight",            "mlp.gate_proj.weight",            false },
+        { "ffn_up.weight",              "mlp.up_proj.weight",              false },
+        { "ffn_down.weight",            "mlp.down_proj.weight",            false } },
+      kNextn[] = {
+        { "nextn.eh_proj.weight",          "mtp.fc.weight",                    false },
+        { "nextn.enorm.weight",            "mtp.pre_fc_norm_embedding.weight", true },
+        { "nextn.hnorm.weight",            "mtp.pre_fc_norm_hidden.weight",    true },
+        { "nextn.shared_head_norm.weight", "mtp.norm.weight",                  true } };
+    int64_t nextn = 0;
+    gguf_.get_i64("qwen35.nextn_predict_layers", &nextn);
+    std::erase_if(tensors_, [](const SrcTensor& t) { return t.name.ends_with(".ssm_a"); });
+    index_.clear();
+    for (size_t at = 0; at < tensors_.size(); ++at) {
+        SrcTensor& t = tensors_[at];
+        std::string to;
+        bool norm = false;
+        for (const auto& e : kTop)
+            if (t.name == e.gguf) { to = e.rel; norm = e.norm; }
+        long long l = -1;
+        int used = 0;
+        if (std::sscanf(t.name.c_str(), "blk.%lld.%n", &l, &used) == 1 && used > 0 && l >= 0 &&
+            l < meta_.m.n_layers + nextn) {
+            const bool mtp = l >= meta_.m.n_layers;
+            const std::string suffix = t.name.substr((size_t)used);
+            for (const auto& e : kLayer)
+                if (suffix == e.gguf) {
+                    to = (mtp ? std::string("mtp.layers.0.")
+                              : fmt("model.language_model.layers.%lld.", l)) + e.rel;
+                    norm = e.norm;
+                }
+            for (const auto& e : kNextn)
+                if (mtp && suffix == e.gguf) { to = e.rel; norm = e.norm; }
+        }
+        if (to.empty() || index_.count(to)) {
+            RAD_ERR("qwen35: '%s' is %s", t.name.c_str(), to.empty()
+                        ? "no tensor of llama.cpp's qwen35 layout this reader knows"
+                        : "a second spelling of one tensor");
+            return RAD_E_FORMAT;
+        }
+        if (norm) {
+            std::vector<float> v((size_t)t.numel());
+            RAD_TRY(piece_f32(t, 0, t.numel(), v.data()));
+            for (float& x : v) x -= 1.0f;
+            t.owned     = std::move(v);
+            t.data      = t.owned.data();
+            t.bytes     = (int64_t)(t.owned.size() * sizeof(float));
+            t.ggml      = 0;
+            t.rad_dtype = RAD_F32;
+            t.owned_raw.clear();
+        }
+        t.name = to;
+        index_.emplace(to, at);
     }
     return RAD_OK;
 }

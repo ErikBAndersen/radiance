@@ -415,6 +415,22 @@ TEST(the_q38_native_mtp_overlay_only_changes_draft_weights) {
                     "token_embd.weight", "blk.64.attn_norm.weight", "mtp.fc.weight" });
 }
 
+/* What a dense Qwen3.5 GGUF needs beside the release's recipe: named first, it decides the weights
+ * that recipe leaves to a bf16 release and no other. */
+TEST(the_qwen35_gguf_overlay_leaves_the_trunk_to_the_release_recipe) {
+    Recipe r;
+    REQUIRE(load_shipped("qwen35-gguf.recipe", &r));
+    CHECK_EQ(r.rules().size(), (size_t)4);
+    REQUIRE(load_shipped("q38-27b-iq8r-rtn.recipe", &r));
+    check_rules(r, { "token_embd.weight", "blk.0.ssm_ab.weight", "mtp.fc.weight" }, "cast",
+                { { "dtype", "bf16" } });
+    check_rule(r, "mtp.draft_head.weight", "rtn",
+               { { "codes", "u2" }, { "zero", "u8" }, { "group", "128" }, { "scale", "f16" } });
+    check_iq8r(r, { "blk.0.ssm_inz.weight", "blk.0.ssm_out.weight", "blk.3.attn_qg.weight",
+                    "blk.0.ffn_down.weight", "blk.64.attn_output.weight" }, true);
+    check_kept(r, { "blk.0.attn_norm.weight", "blk.0.ssm_conv1d.weight", "output_norm.weight" });
+}
+
 /* The calibrated native-MTP overlay keeps the int8 block at RTN and fits only the U2 draft head. */
 TEST(the_q38_native_mtp_gptq_overlay_uses_the_draft_head_gram) {
     Recipe r;

@@ -368,6 +368,11 @@ private:
      * multipliers, the per-head vocabulary sizes and their prefix-sum offsets. The plugin reads
      * them as int64 weights, so this adds the three small tensors under the names it declares. */
     int qwen4exp_layouts();
+    /* What a Gated DeltaNet GGUF of llama.cpp's stores otherwise than the release, for `arch`'s
+     * keys: the value heads regrouped, weights fused by input cut apart, A_log recovered. */
+    int delta_net_layouts(const std::string& arch);
+    /* A dense Qwen3.5 GGUF under the release's names and with its norms, for arch/qwen35_fp8. */
+    int qwen35_layouts();
     /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
      * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
      * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the

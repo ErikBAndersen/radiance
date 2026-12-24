@@ -1,0 +1,15 @@
+# qwen35-gguf.recipe -- what a dense Qwen3.5 / 3.6 / 3.8 GGUF needs beside a recipe written for the
+# release.
+#
+#   rad-convert Qwen3.8-27B-UD-Q5_K_XL.gguf --recipe data/recipes/qwen35-gguf.recipe \
+#       --recipe data/recipes/q38-27b-iq8r-rtn.recipe \
+#       --set quantization_config.quant_method=w8a8 --set quantization_config.fmt=fwht128 \
+#       -o q38-27b-iq8r.rad
+#
+# The other recipes leave some weights alone because the release holds them in bf16. llama.cpp stores
+# them in its block types, which the plugin does not read, so they are decoded here. A file with an
+# MTP block also gets the two-bit copy of the head that q38-27b-native-mtp-u2.recipe drafts from.
+token_embd.weight          cast dtype=bf16
+blk.*.ssm_ab.weight        cast dtype=bf16
+mtp.fc.weight              cast dtype=bf16
+mtp.draft_head.weight      rtn codes=u2 zero=u8 group=128 scale=f16 rule=search
