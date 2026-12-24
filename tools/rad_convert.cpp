@@ -1299,6 +1299,16 @@ int main(int argc, char** argv) {
                      "written: %s%s", unread.size(), ck.tensors().size(), list.c_str(),
                      unread.size() > 8 ? ", ..." : "");
         }
+        /* A family without a drafter, or a drafter of a form its plugin does not take, would
+         * otherwise give a container without the one that was asked for. */
+        if (!draft_dir.empty() &&
+            std::none_of(read.begin(), read.end(),
+                         [](const std::string& n) { return n.starts_with("draft."); })) {
+            RAD_ERR("the '%s' plugin declares nothing of the drafter %s (%s), so the container would "
+                    "not hold it; convert without --draft-model", meta.arch.c_str(),
+                    draft_dir.c_str(), rad_meta_gets(&meta.m, "draft.architectures", "?"));
+            return 1;
+        }
     }
 
     {

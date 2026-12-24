@@ -2082,4 +2082,22 @@ TEST(flux2_klein_diffusers_plan_resolves_bf16_and_iq8r_recipes) {
     }
 }
 
+/* --draft-model with a drafter the model's plugin declares nothing of stops, rather than writing the
+ * container without the drafter that was asked for. */
+TEST(a_drafter_the_plugin_does_not_take_stops_the_conversion) {
+    World& w = world();
+    REQUIRE(w.ok);
+    const std::string draft = w.dir / "no-such-drafter", out = w.dir / "no-such-drafter.rad";
+    REQUIRE_EQ(mkdir(draft.c_str(), 0755), 0);
+    tiny::Rng r(7);
+    REQUIRE(tiny::write_checkpoint(draft, { { "architectures", { "NoSuchDraftModel" } },
+                                            { "num_hidden_layers", 1 } },
+                                   { tiny::noise("fc.weight", { 16, 16 }, r, 0.25f) }));
+    std::string log;
+    CHECK(convert(w.ckpt, { "-o", out, "--recipe", w.recipe, "--draft-model", draft }, &log) != 0);
+    CHECK(log.find("declares nothing of the drafter " + draft + " (NoSuchDraftModel)") !=
+          std::string::npos);
+    CHECK(!exists(out));
+}
+
 RAD_TEST_MAIN()
