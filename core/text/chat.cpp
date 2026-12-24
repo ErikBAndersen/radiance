@@ -39,16 +39,18 @@ static std::string template_words(const char* what) {
 }
 
 /* Give each tool result the name of the call it answers, where the client sent only the call's
- * id. A result is left alone when no earlier call has its id, or when calls that share the id
- * (some clients count from zero every turn) name different tools: which one a template takes
- * then is the template's business. */
+ * id. A result is left alone when no earlier call has its id, when more than one call has it (some
+ * clients count from zero every turn), or when its call is not on an assistant's message. What a
+ * template prints then is its own business: Muse Glimmer's takes the last such call's name,
+ * Inkling's joins the names of them all. */
 static void name_tool_results(std::vector<common_chat_msg>* msgs) {
-    std::unordered_map<std::string, const std::string*> name_of;   /* null: calls disagree */
+    std::unordered_map<std::string, const std::string*> name_of;   /* null: leave it */
     for (const common_chat_msg& m : *msgs)
         for (const common_chat_tool_call& tc : m.tool_calls) {
             if (tc.id.empty()) continue;
-            const auto [it, fresh] = name_of.emplace(tc.id, &tc.name);
-            if (!fresh && it->second && *it->second != tc.name) it->second = nullptr;
+            const auto [it, fresh] =
+                name_of.emplace(tc.id, m.role == "assistant" ? &tc.name : nullptr);
+            if (!fresh) it->second = nullptr;
         }
     if (name_of.empty()) return;
     std::unordered_set<std::string> made;
@@ -196,10 +198,11 @@ int ChatTemplate::load(const std::string& jinja_source, const std::string& bos,
     }
     impl_->names_results =
         impl_->caps.tool_calls && finds_result_names(impl_->tmpls.get(), impl_->src);
-    RAD_INFO("chat: template loaded (%zu bytes)%s; tools=%d tool_calls=%d system=%d thinking=%d",
+    RAD_INFO("chat: template loaded (%zu bytes)%s; tools=%d tool_calls=%d system=%d thinking=%d "
+             "names_results=%d",
              src.size(), fallback ? " [ChatML fallback]" : "",
              (int)impl_->caps.tools, (int)impl_->caps.tool_calls,
-             (int)impl_->caps.system_role, (int)thinking);
+             (int)impl_->caps.system_role, (int)thinking, (int)impl_->names_results);
     return RAD_OK;
 }
 
