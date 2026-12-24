@@ -577,4 +577,74 @@ TEST(a_sparse_head_must_fit_the_vocabulary) {
     CHECK_EQ(k.record_into(t.path + "/b", V, "x", -1), RAD_E_INVAL);
 }
 
+/* Positions the reference is sure of (its top token at kKldSure or more) and the candidate
+ * overturns are counted, overall and per source, in the full and the sparse form. This is the
+ * number that catches a conversion whose mean KL looks ordinary while it breaks text with a fixed
+ * form: a candidate equal to the reference but for three sure positions and one unsure one reports
+ * three, not four, and the largest KL among the three. */
+TEST(sure_positions_the_candidate_overturns_are_counted) {
+    for (int top : { 0, 64 }) {
+        TmpDir t;
+        std::vector<float> ra = make_logits(40, 21), rb = make_logits(25, 22);
+        /* Every second position gets a token the reference is sure of. */
+        for (int64_t r = 0; r < 40; r += 2) ra[(size_t)(r * V + (r * 131 + 7) % V)] += 30.0f;
+        for (int64_t r = 0; r < 25; r += 2) rb[(size_t)(r * V + (r * 131 + 7) % V)] += 30.0f;
+        if (top) record_top(t.path + "/ref", ra, rb, top);
+        else     record(t.path + "/ref", ra, rb);
+        std::vector<float> ca = ra, cb = rb;
+        auto overturn = [](std::vector<float>& c, int64_t r) {
+            c[(size_t)(r * V + (argmax(c.data() + r * V) + 1) % V)] += 70.0f;
+        };
+        overturn(ca, 10); overturn(ca, 20); overturn(cb, 4);   /* sure positions */
+        overturn(ca, 11);                                       /* an unsure one */
+        Kld k;
+        CHECK_OK(k.score_against(t.path + "/ref", t.path + "/rep.json", V, "candidate"));
+        feed(k, 1, 40, ca);
+        feed(k, 2, 25, cb);
+        CHECK_OK(k.finish());
+        const std::vector<float> rows = read_rows(t.path + "/rep.json.rows");
+        REQUIRE_EQ(rows.size(), (size_t)(55 * 4));
+        std::ifstream in(t.path + "/rep.json");
+        const Json rep = Json::parse(in, nullptr, false);
+        REQUIRE(!rep.is_discarded());
+
+        /* A direct count over the scored positions: a from 8 to 38 (rows 0..30), b from 0 to 23. */
+        struct Want { int64_t sure = 0, off = 0; double kl_max = 0; };
+        auto count = [&](Want& w, const std::vector<float>& ref, const std::vector<float>& cand,
+                         int64_t p0, int64_t p1, size_t row0) {
+            for (int64_t p = p0; p <= p1; ++p) {
+                const float* l = ref.data() + p * V;
+                const int64_t a = argmax(l);
+                if (std::exp((double)l[a] - lse(l)) < kKldSure) continue;
+                ++w.sure;
+                if (argmax(cand.data() + p * V) == a) continue;
+                ++w.off;
+                w.kl_max = std::max(w.kl_max, (double)rows[(row0 + (size_t)(p - p0)) * 4]);
+            }
+        };
+        Want wa, wb, all;
+        count(wa, ra, ca, 8, 38, 0);
+        count(wb, rb, cb, 0, 23, 31);
+        count(all, ra, ca, 8, 38, 0);
+        count(all, rb, cb, 0, 23, 31);
+        CHECK_EQ(wa.off, (int64_t)2);
+        CHECK_EQ(wb.off, (int64_t)1);
+        CHECK(wa.sure >= 16 && wb.sure >= 12);
+        auto same = [&](const Json& j, const Want& w) {
+            CHECK_NEAR(j["sure"]["threshold"].get<double>(), kKldSure, 1e-12);
+            CHECK_EQ(j["sure"]["positions"].get<int64_t>(), w.sure);
+            CHECK_EQ(j["sure"]["top1_differs"].get<int64_t>(), w.off);
+            CHECK_NEAR(j["sure"]["share"].get<double>(), (double)w.off / (double)w.sure, 1e-12);
+            CHECK_NEAR(j["sure"]["kld_max"].get<double>(), w.kl_max, 1e-6);
+        };
+        same(rep["all"], all);
+        same(rep["by_source"]["a"], wa);
+        same(rep["by_source"]["b"], wb);
+        /* The unsure position that moved counts against top-1 agreement only. */
+        double t1 = 0;
+        for (size_t r = 0; r < 55; ++r) t1 += rows[r * 4 + 3];
+        CHECK_EQ((int64_t)t1, (int64_t)(55 - 4));
+    }
+}
+
 RAD_TEST_MAIN()

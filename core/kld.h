@@ -90,6 +90,18 @@ struct KldShard {
 
 /* The exact head kept beside every f16 row. */
 static constexpr int kKldTop = 16;
+/* A position is one the reference is sure of when its most likely token has this probability or
+ * more. A candidate whose own top token differs there has overturned a decision the reference did
+ * not hedge: the count of such positions is reported beside the KL statistics, because a mean can
+ * stay small while they exist, and text with a fixed form (a tool call, JSON, code syntax) breaks
+ * at about their rate. The report warns when at least kKldSureWarnMin of them are overturned and
+ * their share is above kKldSureWarn. (Set from three 4-bit conversions of one 30B model, each
+ * scored against the model its weights came from: the two that wrote sound tool calls overturned
+ * 0.07-0.19%, the one that garbled some overturned 0.43%, and 2.4% when scored against itself on
+ * its other kernel path, where the two sound ones stayed at 0.01-0.12%.) */
+static constexpr double kKldSure = 0.99;
+static constexpr double kKldSureWarn = 0.0025;
+static constexpr long long kKldSureWarnMin = 3;
 /* The largest --kld-top: a row of the sparse form is 8 bytes a token. */
 static constexpr int kKldTopMax = 8192;
 
@@ -193,6 +205,7 @@ private:
     std::atomic<int64_t> done_n_{0};
     std::vector<float>   kl_, nll_q_, nll_p_;
     std::vector<uint8_t> top1_;
+    std::vector<uint8_t> sure_;     /* the reference gives its top token kKldSure or more */
     std::atomic<int>     io_err_{0};
     float f16_lut_[65536];
 };

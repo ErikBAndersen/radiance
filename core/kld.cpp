@@ -105,6 +105,10 @@ struct Summary {
     int64_t n = 0;
     double mean = 0, median = 0, p90 = 0, p95 = 0, p99 = 0, p999 = 0, p9999 = 0, max = 0;
     double top1 = 0, ppl_q = 0, ppl_p = 0;
+    /* Positions the reference is sure of (kKldSure), those of them where the candidate's top
+     * token is another one, and the largest KL among the latter. */
+    int64_t sure = 0, sure_off = 0;
+    double sure_kl_max = 0;
 };
 
 Summary summarise(std::vector<float> kl, int64_t top1, double nll_q, double nll_p) {
@@ -138,6 +142,9 @@ json summary_json(const Summary& s) {
     j["kld"] = { {"mean", s.mean}, {"median", s.median}, {"p90", s.p90}, {"p95", s.p95},
                  {"p99", s.p99}, {"p99_9", s.p999}, {"p99_99", s.p9999}, {"max", s.max} };
     j["top1_agreement"] = s.top1;
+    j["sure"] = { {"threshold", kKldSure}, {"positions", s.sure}, {"top1_differs", s.sure_off},
+                  {"share", s.sure > 0 ? (double)s.sure_off / (double)s.sure : 0.0},
+                  {"kld_max", s.sure_kl_max} };
     j["ppl"] = { {"candidate", s.ppl_q}, {"reference", s.ppl_p},
                  {"ratio", s.ppl_p > 0 ? s.ppl_q / s.ppl_p : 0.0} };
     return j;
@@ -296,6 +303,7 @@ void Kld::size_rows() {
     nll_q_.assign((size_t)n_rows_, 0.0f);
     nll_p_.assign((size_t)n_rows_, 0.0f);
     top1_.assign((size_t)n_rows_, 0);
+    sure_.assign((size_t)n_rows_, 0);
 }
 
 int Kld::add_doc(const std::string& source, const std::vector<int32_t>& ids, int64_t score_from) {
@@ -838,6 +846,7 @@ void Kld::score_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) {
     }
     kl_[(size_t)r]    = (float)(A / S - std::log(S));
     top1_[(size_t)r]  = arg == (int64_t)top[0].id;
+    sure_[(size_t)r]  = std::exp((double)top[0].lp) >= kKldSure;
     nll_q_[(size_t)r] = (float)(lse - (double)logit_at(sh, j.at, j.next));
     nll_p_[(size_t)r] = rows[0];
 }
@@ -913,6 +922,7 @@ void Kld::score_row_top(const Job& j, const std::vector<KldShard>& sh, Scratch& 
     }
     kl_[(size_t)r]    = (float)(A / S - std::log(S));
     top1_[(size_t)r]  = arg == (int64_t)top[0].id;
+    sure_[(size_t)r]  = std::exp((double)top[0].lp) >= kKldSure;
     nll_q_[(size_t)r] = (float)(lse - (double)logit_at(sh, j.at, j.next));
     nll_p_[(size_t)r] = rows[0];
 }
@@ -964,8 +974,8 @@ int Kld::finish() {
 int Kld::report() {
     auto group = [&](const std::vector<size_t>& docs) {
         std::vector<float> kl;
-        int64_t t1 = 0;
-        double nq = 0, np = 0;
+        int64_t t1 = 0, sure = 0, off = 0;
+        double nq = 0, np = 0, off_max = 0;
         for (size_t di : docs) {
             const Doc& d = docs_[di];
             for (int64_t r = d.row0; r < d.row0 + d.rows(); ++r) {
@@ -973,9 +983,16 @@ int Kld::report() {
                 t1 += top1_[(size_t)r];
                 nq += nll_q_[(size_t)r];
                 np += nll_p_[(size_t)r];
+                if (!sure_[(size_t)r]) continue;
+                ++sure;
+                if (top1_[(size_t)r]) continue;
+                ++off;
+                off_max = std::max(off_max, (double)kl_[(size_t)r]);
             }
         }
-        return summarise(std::move(kl), t1, nq, np);
+        Summary g = summarise(std::move(kl), t1, nq, np);
+        g.sure = sure; g.sure_off = off; g.sure_kl_max = off_max;
+        return g;
     };
     std::vector<size_t> all(docs_.size());
     std::map<std::string, std::vector<size_t>> by_src;
@@ -988,6 +1005,17 @@ int Kld::report() {
              s.mean, s.median, s.p99, s.p999, s.p9999, s.max);
     RAD_INFO("kld: top-1 agreement %.3f%%   PPL %.4f vs reference %.4f (x%.4f)",
              100.0 * s.top1, s.ppl_q, s.ppl_p, s.ppl_p > 0 ? s.ppl_q / s.ppl_p : 0.0);
+    const double off_share = s.sure > 0 ? (double)s.sure_off / (double)s.sure : 0.0;
+    RAD_INFO("kld: sure positions (reference top token >= %.0f%%): %lld; the candidate's top token "
+             "differs at %lld (%.3f%%), largest KL there %.4f",
+             100.0 * kKldSure, (long long)s.sure, (long long)s.sure_off, 100.0 * off_share,
+             s.sure_kl_max);
+    if (s.sure_off >= kKldSureWarnMin && off_share > kKldSureWarn)
+        RAD_WARN("kld: the candidate overturns %lld of the %lld positions the reference is sure of "
+                 "(%.2f%%, the report warns above %.2f%%). The mean does not show this. Text with a "
+                 "fixed form (a tool call, JSON, code syntax) breaks at about that rate: this "
+                 "conversion is not a faithful copy of the reference, whatever its mean KL.",
+                 (long long)s.sure_off, (long long)s.sure, 100.0 * off_share, 100.0 * kKldSureWarn);
     json rep;
     rep["model"]     = model_;
     rep["reference"] = ref_model_;
@@ -1001,9 +1029,10 @@ int Kld::report() {
     json src = json::object();
     for (const auto& [name, docs] : by_src) {
         const Summary g = group(docs);
-        RAD_INFO("kld:   %-24s %6lld pos  mean %.5f  median %.6f  p99 %.4f  p99.9 %.4f  top-1 %.2f%%",
+        RAD_INFO("kld:   %-24s %6lld pos  mean %.5f  median %.6f  p99 %.4f  p99.9 %.4f  top-1 %.2f%%  "
+                 "sure %lld, differs %lld",
                  name.empty() ? "(no source)" : name.c_str(), (long long)g.n, g.mean, g.median,
-                 g.p99, g.p999, 100.0 * g.top1);
+                 g.p99, g.p999, 100.0 * g.top1, (long long)g.sure, (long long)g.sure_off);
         src[name] = summary_json(g);
         src[name]["docs"] = (int64_t)docs.size();
     }
