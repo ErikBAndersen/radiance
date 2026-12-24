@@ -2760,6 +2760,11 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     /* Why a layer never reaches the CPU tail's post, said once a process and reason when the tail is
      * switched on (RADIANCE_CPU_TAIL): the first term below that is false, with the values it read. A layer
      * that can post says so once. The chain after it is the decision. */
+    /* The int8 and trellis forms' CPU kernels, and the card's recompute of the int8 one, compute the
+     * plain silu(gate) * up between the projections. A clamped product (swiglu_limit), SiTU's or an
+     * ungated arm's is another function, so its layer stays on the card. `swiglu_step` names only
+     * the place of a clamp and changes nothing without one. */
+    const bool ct_plain = !std::strcmp(gact, "silu") && c.swiglu_limit == 0.0 && c.swiglu_alpha == 0.0;
     {
         const bool mx = ct_fmt == RAD_CPU_TAIL_FMT_MXFP4_RELU2;
         char why[320];
@@ -2777,7 +2782,8 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
         chk(!gu_trellis || ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED, "the gate_up is a trellis form of another pair%.0lld%.0lld");
         chk(n_reg > 0, "the layer has %lld quantised experts%.0lld", (long long)n_reg);
         chk(!op_gu_bias && !op_dn_bias, "the experts have biases (gate_up %lld, down %lld)", (long long)(op_gu_bias != 0), (long long)(op_dn_bias != 0));
-        chk(c.swiglu_alpha == 0.0, "the activation is a clamped swiglu (swiglu_alpha)%.0lld%.0lld");
+        if (!why[0] && !mx && !ct_plain)
+            std::snprintf(why, sizeof why, "the experts' product is '%s' with limit %g, and the CPU computes the plain silu(gate) * up only", gact, act_limit);
         chk(ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0, "class widths %lld and %lld are not multiples of the scale group", (long long)ct_wq[0], (long long)ct_wq[1]);
         if (mx) {
             chk(cohorts.size() == 1, "MXFP4: %lld expert cohorts, the tail serves one%.0lld", (long long)cohorts.size());
@@ -2806,7 +2812,7 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     }
     ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() &&
             (!gu_trellis || ct_fmt == RAD_CPU_TAIL_FMT_TRELLIS_GATED) && n_reg > 0 &&
-            !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
+            !op_gu_bias && !op_dn_bias && (ct_plain || ct_fmt == RAD_CPU_TAIL_FMT_MXFP4_RELU2) &&
             ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
     /* What the CPU's MXFP4 chain assumes of the layer (cputail_mxfp4.h): one cohort, ungated relu^2
      * with limit 16 and the bf16-rounded clamp, no rotation, a per-32 E4M3 activation under E8M0

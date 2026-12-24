@@ -13,7 +13,9 @@ the experts that live in VRAM.
 
 It serves MoeQ (`arch/common/rad_block_moe_q.h`) layers with two parity classes and no protected
 experts, in the forms listed under "Layer forms" below: int8 rotated experts read at `i8a8h` for
-both projections, and, with `RADIANCE_CPU_TAIL_RESCUE=1`, IQR-V4 trellis and MXFP4 experts. Every
+both projections, and, with `RADIANCE_CPU_TAIL_RESCUE=1`, IQR-V4 trellis and MXFP4 experts. The int8
+and trellis forms compute the plain `silu(gate) * up`, so a layer that clamps that product, as
+Ling-3.0-flash does in its last seven, stays on the card and a line says so. Every
 other layer and model is untouched. Recipes that produce the int8 form use
 `rtn codes=i8 group=128 scale=bf16 transform=fwht128` for the routed experts, as
 `data/recipes/q36-35b-a3b-iq8r.recipe` does.

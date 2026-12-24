@@ -690,6 +690,32 @@ TEST(flash_iq8r_clamps_its_gated_products_then_quantises_them_rotated) {
     }
 }
 
+/* The CPU tail computes the plain silu(gate) * up, so of Flash's int8 routed layers at two ranks
+ * only the unclamped ones, 2 to 34, reach its post; layers 35 to 41, whose routed product is
+ * clamped at 4, stay on the card. Every layer's Config sets swiglu_step, which without a limit is
+ * no clamp. With the clamp lists cut all 40 post. */
+TEST(flash_iq8r_posts_only_its_unclamped_layers_to_the_cpu_tail) {
+    for (int clamped : { 1, 0 }) {
+        MetaKV mk = flash_meta();
+        if (!clamped) mk.drop("expert_swiglu_limit_list").drop("share_expert_swiglu_limit_list");
+        RadBuilder b;
+        iq8r_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto dc = kit(b, { 1, 1 }, {});
+        g_fake_ct_posts.clear();
+        g_fake_ct_on = 1;
+        auto v = run_passes(b, bailing_hybrid::step, { dc.get() }, 0, 2);
+        g_fake_ct_on = 0;
+        CHECK_PASSES(b, v);
+        std::vector<int> got, want;
+        for (const RadCpuTail& d : g_fake_ct_posts) got.push_back(d.layer);
+        for (int l = 2; l < (clamped ? 35 : 42); ++l) want.push_back(l);
+        CHECK_EQ(got.size(), want.size());
+        CHECK(got == want);
+    }
+}
+
 /* The flash recipe's own container: the routed experts are the w4nl codebook at 64 of K, read
  * against the trunk's rotated int8 codes (moe_gemm_q or moe_gemm_q_mod4 at w4nl64a8i8h). The
  * clamped layers take the same clamp-then-quantise pairs as with int8 experts, at every rank of
