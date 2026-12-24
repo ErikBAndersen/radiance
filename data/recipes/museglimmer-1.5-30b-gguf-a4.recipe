@@ -1,0 +1,39 @@
+# museglimmer-1.5-30b-gguf-a4.recipe -- llama.cpp's Muse Glimmer 1.5 30B GGUF (Meta's INT4 Q4_K
+# release) on the asymmetric int4 grid the museglimmer plugin already serves: u4 codes with a u8
+# zero point and an f16 scale per [1 x 128], attention value at int8 with a bf16 scale. Same
+# reader as museglimmer-1.5-30b-gguf-w4a8.recipe and about 1% more bytes (the zero points); what
+# changes is the activation format the plugin pairs with the grid: prefill reads int8 activations
+# with a scale per (row, 128) (gemm_nt_q w4a8i8_asym), and steps of up to 64 rows read f16
+# activations (w4a16_asym), where the symmetric grid reads ONE int8 scale a row on both paths.
+# Text only: the GGUF carries no vision tower.
+#
+#   rad-convert Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+#       --recipe data/recipes/museglimmer-1.5-30b-gguf-a4.recipe \
+#       --set quantization_config.quant_method=compressed-tensors -o muse-glimmer-1.5-30b-gguf-a4.rad
+#
+# Measured on one R9700 (2.13.0 with the windowed decode rows of #1657) on containers with these
+# trunk rules plus an int8 head and the DFlash2 drafter, against the same file with its Q4_K
+# blocks kept and against the symmetric grid from the same GGUF:
+#
+#                                              this grid      symmetric (gguf-w4a8)
+#   KL / top-1, ordinary text                  0.035 / 93.3%  0.057 / 92.2%
+#   KL / top-1, 6 coding sessions (3K-18K)     0.261 / 79.8%  0.341 / 76.6%
+#   sure positions overturned, coding          15 of 8822     17 of 8822
+#   the same, container against itself         1 of 8563      10 of 8406     (16-row against 1024-row passes)
+#   prefill 2K / 16K / 64K, tok/s              2544/2356/2044 2826/2611/2230
+#   one decode step with the drafter, ms       39.6           35.6
+#
+# The weights are no closer to the source than on the symmetric grid (about 9% relative error a
+# tensor on both): the gain is the activation format, and it costs about 10% of prefill speed and
+# 11% of a decode step.
+
+token_embd.weight         cast dtype=bf16
+output.weight             cast dtype=bf16
+
+blk.*.attn_q.weight       rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.attn_k.weight       rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.attn_v.weight       rtn  codes=i8 group=128 scale=bf16
+blk.*.attn_gate.weight    rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.attn_output.weight  rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.ffn_gate_up.weight  rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
+blk.*.ffn_down.weight     rtn  codes=u4 zero=u8 group=128 scale=f16 rule=search
