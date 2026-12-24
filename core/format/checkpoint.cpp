@@ -947,6 +947,26 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
      * head width, an untied head or the embedding as the head. What the plugin would run
      * differently is refused here or, by tensor name, in llama_cpp_layouts. */
     const bool llama_cpp = gguf_llama_cpp_named(a, tensor);
+    if (llama_cpp) {
+        /* llama.cpp undoes a Hadamard folding of the weights in its matrix products
+         * (load_hparams_hadamard); the folded weights alone are another model. */
+        for (const GgufKV& kv : g.kv())
+            if (kv.key.starts_with("prism.hadamard.")) {
+                RAD_ERR("%s: the GGUF's weights are folded with a Walsh-Hadamard transform (%s), "
+                        "which llama.cpp undoes at run time and this reader does not", a.c_str(),
+                        kv.key.c_str());
+                return RAD_E_UNSUPPORTED;
+            }
+        if (int64_t causal = 1; g.get_i64(a + ".attention.causal", &causal) && !causal) {
+            RAD_ERR("%s: attention.causal is false; the plugin serves causal attention", a.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        if (m.n_layers < 1 || m.n_layers > 4096) {
+            RAD_ERR("%s: block_count %lld is out of range (1..4096)", a.c_str(),
+                    (long long)m.n_layers);
+            return RAD_E_FORMAT;
+        }
+    }
     if (llama_cpp && a == "llama") {
         const int64_t vl  = gi("attention.value_length", m.head_dim);
         const int64_t rot = gi("rope.dimension_count", m.head_dim);
@@ -960,14 +980,6 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         if (m.n_expert > 0) {
             RAD_ERR("llama: the GGUF states %lld routed experts; arch/llama_fp8 serves the dense "
                     "graph", (long long)m.n_expert);
-            return RAD_E_UNSUPPORTED;
-        }
-        /* llama.cpp undoes a Hadamard folding of the weights in its matrix products
-         * (load_hparams_hadamard); the folded weights alone are another model. */
-        if (g.find("prism.hadamard.version")) {
-            RAD_ERR("llama: the GGUF's weights are folded with a Walsh-Hadamard transform "
-                    "(prism.hadamard.*), which llama.cpp undoes at run time and this reader does "
-                    "not");
             return RAD_E_UNSUPPORTED;
         }
         /* conversion/llama.py writes a rope_scaling of rope_type llama3 as rope_freqs.weight, each
@@ -1097,8 +1109,14 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         }
         out->kv("sliding_window", fmt("%lld", (long long)win));
         std::vector<int64_t> pat;
+        const GgufKV* const pk = g.find(a + ".attention.sliding_window_pattern");
         const bool listed = g.get_i64s(a + ".attention.sliding_window_pattern", &pat) &&
-                            g.find(a + ".attention.sliding_window_pattern")->is_array;
+                            pk->is_array;
+        if (pk && pat.empty()) {
+            RAD_ERR("gemma3: attention.sliding_window_pattern (type %u) is neither one flag a "
+                    "layer nor a period", pk->type);
+            return RAD_E_FORMAT;
+        }
         const int64_t period = listed ? 0 : gi("attention.sliding_window_pattern", 6);
         if (listed && (int64_t)pat.size() != m.n_layers) {
             RAD_ERR("gemma3: attention.sliding_window_pattern names %zu layers and the GGUF has "
@@ -7734,7 +7752,8 @@ int Checkpoint::llama_cpp_layouts() {
     const int64_t hd = meta_.m.head_dim, n_layers = meta_.m.n_layers;
     auto unpermute = [&](SrcTensor& t, int64_t heads) -> int {
         const int64_t rows = t.shape.size() == 2 ? t.shape[0] : 0;
-        if (heads <= 0 || hd <= 0 || (hd & 1) || rows != heads * hd || t.bytes % rows) {
+        if (heads <= 0 || hd <= 0 || (hd & 1) || rows <= 0 || rows % hd || rows / hd != heads ||
+            t.bytes % rows) {
             RAD_ERR("llama: %s is not %lld heads of %lld rows", t.name.c_str(), (long long)heads,
                     (long long)hd);
             return RAD_E_SHAPE;

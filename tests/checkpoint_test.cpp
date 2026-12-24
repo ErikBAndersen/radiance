@@ -3572,7 +3572,38 @@ TEST(a_llama_gguf_the_plugin_would_serve_otherwise_is_refused) {
     k2 = kvs;
     k2.push_back({ "prism.hadamard.version", 4, 1, {} });
     CHECK_EQ(open_with(k2, llama_cpp_tensors(), &log), (int)RAD_E_UNSUPPORTED);
-    CHECK(log.find("prism.hadamard.*") != std::string::npos);
+    CHECK(log.find("llama: the GGUF's weights are folded with a Walsh-Hadamard transform "
+                   "(prism.hadamard.version)") != std::string::npos);
+
+    k2 = kvs;
+    k2.push_back({ "llama.attention.causal", 4, 0, {} });
+    CHECK_EQ(open_with(k2, llama_cpp_tensors(), &log), (int)RAD_E_UNSUPPORTED);
+    CHECK(log.find("llama: attention.causal is false") != std::string::npos);
+
+    k2 = kvs;
+    for (GKv& kv : k2)
+        if (kv.key == "llama.block_count") kv.num = 5000;
+    CHECK_EQ(open_with(k2, llama_cpp_tensors(), &log), (int)RAD_E_FORMAT);
+    CHECK(log.find("llama: block_count 5000 is out of range (1..4096)") != std::string::npos);
+
+    /* Head counts whose product with the head width leaves int64: to 0 beside a q that is no
+     * matrix, and back to its row count beside one that is. */
+    k2 = kvs;
+    for (GKv& kv : k2)
+        if (kv.key == "llama.attention.head_count") kv = { kv.key, 10, 4611686018427387904.0, {} };
+    ts = llama_cpp_tensors();
+    for (GTensor& t : ts)
+        if (t.name == "blk.0.attn_q.weight") { t = rows_tagged(t.name, 1, 32); t.ne = { 32 }; }
+    CHECK_EQ(open_with(k2, ts, &log), (int)RAD_E_SHAPE);
+    CHECK(log.find("llama: blk.0.attn_q.weight is not 4611686018427387904 heads of 8 rows") !=
+          std::string::npos);
+    k2 = llama_cpp_kvs(2, 32, 4, 2, 8, 15);
+    for (GKv& kv : k2)
+        if (kv.key == "llama.attention.head_count") kv = { kv.key, 10, 2305843009213694464.0, {} };
+    ts = llama_cpp_tensors();
+    for (GTensor& t : ts)
+        if (t.name == "blk.0.attn_q.weight") t = rows_tagged(t.name, 4096, 32);
+    CHECK_EQ(open_with(k2, ts, &log), (int)RAD_E_SHAPE);
 
     k2 = kvs;
     for (GKv& kv : k2)
@@ -3817,6 +3848,8 @@ TEST(a_gemma3_gguf_in_llama_cpp_names_reads_under_the_release_names) {
     kvs.push_back({ "gemma3.rope.freq_base_swa", 6, 20000.0, {} });
     kvs.push_back({ "gemma3.attention.sliding_window_pattern", 4, 3, {} });
     kvs.push_back({ "gemma3.final_logit_softcapping", 6, 30.0, {} });
+    kvs.push_back({ "gemma3.rope.scaling.type", 8, 0, { "linear" } });
+    kvs.push_back({ "gemma3.rope.scaling.factor", 6, 8.0, {} });
     const std::string p62 = fresh_dir() + "/g62.gguf";
     REQUIRE(write_gguf(p62, kvs, { q8_rows("token_embd.weight", 5),
                                    shifted_norm("output_norm.weight", 32) }));
@@ -3826,6 +3859,8 @@ TEST(a_gemma3_gguf_in_llama_cpp_names_reads_under_the_release_names) {
     CHECK_EQ(std::string(c62.meta().get("rope_local_base_freq")), std::string("20000"));
     CHECK_EQ(std::string(c62.meta().get("query_pre_attn_scalar")), std::string("8"));
     CHECK_EQ(std::string(c62.meta().get("final_logit_softcapping")), std::string("30"));
+    CHECK_EQ(std::string(c62.meta().get("rope_scaling.type")), std::string("linear"));
+    CHECK_EQ(std::string(c62.meta().get("rope_scaling.factor")), std::string("8"));
     const std::string lt = c62.meta().get("layer_types");
     CHECK(lt.starts_with("sliding_attention,sliding_attention,full_attention,sliding_attention,"));
     std::vector<GKv> arr = gemma3_cpp_kvs(3);
@@ -3870,6 +3905,30 @@ TEST(a_gemma3_gguf_the_plugin_would_serve_otherwise_is_refused) {
     CHECK_EQ(open_with(k2, gemma3_cpp_tensors(2), &log), (int)RAD_E_FORMAT);
     CHECK(log.find("attention.sliding_window_pattern names 3 layers and the GGUF has 2") !=
           std::string::npos);
+
+    k2 = kvs;
+    k2.push_back({ "gemma3.attention.sliding_window_pattern", 8, 0, { "2" } });
+    CHECK_EQ(open_with(k2, gemma3_cpp_tensors(2), &log), (int)RAD_E_FORMAT);
+    CHECK(log.find("attention.sliding_window_pattern (type 8) is neither one flag a layer nor a "
+                   "period") != std::string::npos);
+
+    k2 = kvs;
+    k2.push_back({ "prism.hadamard.version", 4, 1, {} });
+    CHECK_EQ(open_with(k2, gemma3_cpp_tensors(2), &log), (int)RAD_E_UNSUPPORTED);
+    CHECK(log.find("gemma3: the GGUF's weights are folded with a Walsh-Hadamard transform") !=
+          std::string::npos);
+
+    k2 = kvs;
+    k2.push_back({ "gemma3.attention.causal", 4, 0, {} });
+    CHECK_EQ(open_with(k2, gemma3_cpp_tensors(2), &log), (int)RAD_E_UNSUPPORTED);
+    CHECK(log.find("gemma3: attention.causal is false") != std::string::npos);
+
+    /* A layer count that would size the schedule by itself. */
+    k2 = kvs;
+    for (GKv& kv : k2)
+        if (kv.key == "gemma3.block_count") kv.num = 5000;
+    CHECK_EQ(open_with(k2, gemma3_cpp_tensors(2), &log), (int)RAD_E_FORMAT);
+    CHECK(log.find("gemma3: block_count 5000 is out of range (1..4096)") != std::string::npos);
 
     std::vector<GTensor> ts = gemma3_cpp_tensors(2);
     ts.push_back(rows_tagged("blk.1.attn_output.bias", 1, 32));
