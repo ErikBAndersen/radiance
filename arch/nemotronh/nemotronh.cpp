@@ -538,7 +538,7 @@ static int read_shape(const RadModelMeta* meta, Shape& s) {
             else {
                 fprintf(stderr, "radiance: nemotronh: block %d of hybrid_override_pattern is '%c'%s; "
                                 "this plugin serves M (Mamba-2), E (MoE) and * (attention)\n",
-                        (int)(p - pat), *p, *p == '-' ? ", a dense MLP block," : "");
+                        (int)(p - pat), *p, *p == '-' ? ", a dense MLP block" : "");
                 return RAD_E_UNSUPPORTED;
             }
         }
