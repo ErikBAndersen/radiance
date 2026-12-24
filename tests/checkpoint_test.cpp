@@ -2593,7 +2593,10 @@ TEST(a_qwen35_gguf_opens_as_its_release) {
         { { "qwen35.nextn_predict_layers", 4, 2, {} }, "nextn_predict_layers 2 of block_count 2" },
         { { "qwen35.ssm.state_size", 4, 48, {} }, "do not describe whole value heads" },
         { { "qwen35.rope.dimension_sections", 9, 0, {}, { 16, 16, 0, 0 } }, "names 2 sections" },
-        { { "qwen35.attention.recurrent_layers", 9, 0, {}, { 0, 0 } }, "is not every layer but each 4th" } };
+        { { "qwen35.attention.recurrent_layers", 9, 0, {}, { 0, 0 } }, "is not every layer but each 4th" },
+        { { "prism.hadamard.version", 4, 1, {} }, "folded with a Walsh-Hadamard transform (prism.hadamard.version)" },
+        { { "prism.hadamard.block_size", 4, 128, {} }, "folded with a Walsh-Hadamard transform" },
+        { { "qwen35.attention.causal", 4, 0, {} }, "attention.causal is false" } };
     for (const auto& r : refused) {
         const std::string path = dir + "/refused" + std::to_string(&r - refused) + ".gguf";
         REQUIRE(write_gguf(path, f.with(r.kv), f.ts));
@@ -2601,6 +2604,17 @@ TEST(a_qwen35_gguf_opens_as_its_release) {
         Checkpoint ck;
         CHECK(ck.open(path) < 0);
         CHECK(has(errs.text(), r.says));
+    }
+    /* A head width whose product with the head count leaves int64 and comes back as inner_size. */
+    const Qwen35File wide(2, 32, 1024);
+    REQUIRE(write_gguf(dir + "/wraps.gguf",
+                       wide.with({ "qwen35.ssm.state_size", 10, 4611686018427388928.0, {} }),
+                       wide.ts));
+    {
+        LogErrors errs;
+        Checkpoint ck;
+        CHECK(ck.open(dir + "/wraps.gguf") < 0);
+        CHECK(has(errs.text(), "do not describe whole value heads"));
     }
     f.f32("blk.0.surprise.weight", { 4 }, 1.0f);
     REQUIRE(write_gguf(dir + "/unknown.gguf", f.kvs, f.ts));

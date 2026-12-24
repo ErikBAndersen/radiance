@@ -877,6 +877,19 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
          * Qwen3_5TextModel), read for arch/qwen35_fp8 under the release's tensor names
          * (Checkpoint::qwen35_layouts). The plugin reads the geometry from the qwen35.* keys as they
          * are, except what follows. */
+        /* llama.cpp undoes a Hadamard folding of the weights in its matrix products
+         * (load_hparams_hadamard); the folded weights alone are another model. */
+        for (const GgufKV& kv : g.kv())
+            if (kv.key.starts_with("prism.hadamard.")) {
+                RAD_ERR("qwen35: the GGUF's weights are folded with a Walsh-Hadamard transform "
+                        "(%s), which llama.cpp undoes at run time and this reader does not",
+                        kv.key.c_str());
+                return RAD_E_UNSUPPORTED;
+            }
+        if (int64_t causal = 1; g.get_i64("qwen35.attention.causal", &causal) && !causal) {
+            RAD_ERR("qwen35: attention.causal is false; arch/qwen35_fp8 serves causal attention");
+            return RAD_E_UNSUPPORTED;
+        }
         /* The token table's rows, which pad the tokenizer's strings. */
         if (const GgufTensor* emb = tensor("token_embd.weight"); emb && emb->n_dims >= 2)
             m.n_vocab = emb->ne[1];
@@ -890,7 +903,8 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         m.n_layers -= nextn;
         const int64_t hk = gi("ssm.group_count", 0), hv = gi("ssm.time_step_rank", 0);
         const int64_t dk = gi("ssm.state_size", 0), inner = gi("ssm.inner_size", 0);
-        if (hk <= 0 || hv <= 0 || hv > 4096 || hv % hk || dk <= 0 || inner != hv * dk) {
+        if (hk <= 0 || hv <= 0 || hv > 4096 || hv % hk || dk <= 0 || dk > 65536 ||
+            inner != hv * dk) {
             RAD_ERR("qwen35: ssm.group_count %lld, time_step_rank %lld, state_size %lld and "
                     "inner_size %lld do not describe whole value heads over whole key groups",
                     (long long)hk, (long long)hv, (long long)dk, (long long)inner);
