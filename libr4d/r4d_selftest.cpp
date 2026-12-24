@@ -41883,6 +41883,7 @@ static void device_phase(const Plugin& pl) {
         i8a8h_rot(pl, "gemm_i8a8_tiled", 200, 256, 1024);
         i8a8_gated_case(pl, 1, 256, 2048, false);
         i8a8_gated_case(pl, 5, 256, 2048, true);
+        i8a8_gated_case(pl, 20, 256, 2048, true);
         i8a8_gated_case(pl, 37, 256, 2048, false);
         i8a8_gated_case(pl, 64, 256, 256, true);
         i8a8_gated_case(pl, 12, 1024, 512, false);

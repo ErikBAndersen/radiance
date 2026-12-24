@@ -1141,7 +1141,8 @@ AVX_KERNEL(gemm_nt_q_bias) { return gemm_ntq_impl(a, true); }
  *
  * Byte-identical to gemm_nt_q into a bf16 [M, N] tensor followed by gated_quant_fp8: same driver
  * and blocking, both halves narrowed to bf16 with the ABI's converter (as gemm_nt_q's bf16 store
- * does), then avx_had.h's gate and codes.
+ * does), then avx_had.h's gate and codes. At dtype i8a8h the epilogue is gated_had_quant_i8g's: a
+ * width-128 FWHT of the product before the int8 codes, what a rotated weight reads.
  *
  * The f32 plane between the two is materialised whole in a thread-kept buffer, since the driver
  * parallelises over columns and the epilogue over rows. `act` is required here (the quantiser
@@ -1163,6 +1164,9 @@ AVX_KERNEL(gemm_nt_q_gated) {
     if (act != 0 && act != 1) return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
+    const bool rot = std::strcmp(p_str(a, "dtype", ""), "i8a8h") == 0;
+    if (rot && q->dtype != RAD_I8) return RAD_E_DTYPE;
+    if (rot && ((g != 128 && g != 256) || n % g != 0)) return RAD_E_SHAPE;
     const int64_t ngrp = (n + g - 1) / g;
     const int64_t M = numel(q) / n;
     if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
@@ -1193,7 +1197,11 @@ AVX_KERNEL(gemm_nt_q_gated) {
         float* tmp = scratch_f32_c((size_t)n);
         for (int64_t j = 0; j < N; ++j) row[j] = rad_bf16_to_f32(rad_f32_to_bf16(P[m * N + j]));
         gate_bf16(row, row + n, out, n, act, tmp);
-        fp8_emit(out, tmp, n, g, q, s, ob, m);
+        if (rot) {   /* `out_bf16` is the product before the rotation */
+            if (ob) out_row(ob, rowoff(ob, m, n), n, out);
+            fwht_row(out, n, 128);
+        }
+        fp8_emit(out, tmp, n, g, q, s, rot ? nullptr : ob, m);
     }
     return RAD_OK;
 }

@@ -807,6 +807,9 @@ int ref_gdp_gate_norm_had_quant_i8g(const RadArgs* a, RadStream) {
  * `act` is required here, unlike on the quantiser (docs/OPS.md): an implementation may compile one
  * gate, and an optional parameter would let it resolve for the other.
  *
+ * At dtype i8a8h the output feeds a rotated weight, so the epilogue is gated_had_quant_i8g's: each
+ * group rotated by a width-128 FWHT, then its int8 codes at amax / 127 (had_i8g_row).
+ *
  * Byte-identical to gemm_nt_q followed by gated_quant_fp8 (ref_test checks it): the product comes
  * from `quant_dot` as gemm_nt_q's does, and both halves are narrowed to bf16 before the gate, as
  * the unfused pair writes and re-reads a bf16 [M, N] tensor.
@@ -834,6 +837,9 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
     if (act != 0 && act != 1) return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
+    const bool rot = std::strcmp(p_str(a, "dtype", ""), "i8a8h") == 0;
+    if (rot && q->dtype != RAD_I8) return RAD_E_DTYPE;
+    if (rot && ((g != 128 && g != 256) || n % g != 0)) return RAD_E_SHAPE;
     const int64_t ngrp = (n + g - 1) / g;
     const int64_t M = numel(q) / n;
     if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
@@ -860,7 +866,8 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
             if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
             v[(size_t)i] = bf16_to_f32(h);
         }
-        fp8_row(v.data(), n, g, q, s, m);
+        if (rot) had_i8g_row(v.data(), n, g, q, s, m);
+        else     fp8_row(v.data(), n, g, q, s, m);
     }
     return RAD_OK;
 }

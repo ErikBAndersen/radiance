@@ -511,7 +511,7 @@ std::vector<Case> build_cases() {
         add("gemm_nt_multi", { HI("M", M), HI("K", 128), HI("N0", 2048), HI("N1", 2048),
                                HS("dtype", "bf16"), HI("src0", 0), HI("src1", 1) }, 0,
             2.0 * M * (2048 + 2048) * 128);
-    /* The gated form, which libref describes at fp8a8 only. N is the weight's rows, so the output
+    /* The gated form. N is the weight's rows, so the output
      * is N/2 = 96 wide. */
     for (int M : { 1, 65 })
         for (const char* act : { "silu", "sigmoid" })
@@ -520,6 +520,10 @@ std::vector<Case> build_cases() {
                 2.0 * M * 192 * 256);
     add("gemm_nt_q_gated", { HI("M", 7), HI("N", 512), HI("K", 256), HI("group", 128),
                              HS("dtype", "fp8a8"), HS("act", "silu") }, 0, 2.0 * 7 * 512 * 256);
+    for (int M : { 1, 20 })
+        add("gemm_nt_q_gated", { HI("M", M), HI("N", 512), HI("K", 256), HI("group", 128),
+                                 HS("dtype", "i8a8h"), HS("act", "silu") }, 0,
+            2.0 * M * 512 * 256);
     for (int M : { 1, 7 })
         for (int ue : { 0, 1 })
             add("gemm_nt_q_quant_fp8", { HI("M", M), HI("N", 128), HI("K", 256), HI("group", 128),

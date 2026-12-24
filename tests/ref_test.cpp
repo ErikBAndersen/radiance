@@ -7192,6 +7192,53 @@ TEST(op_gemm_nt_q_quant_fp8_is_the_pair) {
     }
 }
 
+/* gemm_nt_q_gated at i8a8h feeds a rotated down projection: the chain is gemm_nt_q, the gated
+ * product and had_quant_act_i8g, not the unrotated int8 codes. */
+TEST(op_gemm_nt_q_gated_i8a8h_is_the_rotated_chain) {
+    const int64_t M = 3, K = 256, n = 256, N = 2 * n;
+    const int64_t kb = K / 128, ng = n / 128;
+
+    uint32_t rs = 0x17417411u;
+    auto rnd_i8 = [&]() -> int8_t {
+        rs = rs * 1664525u + 1013904223u;
+        return (int8_t)((int32_t)((rs >> 16) % 255u) - 127);
+    };
+
+    T a_(RAD_I8, {M, K});
+    for (int64_t i = 0; i < M * K; ++i) ((int8_t*)a_.t.data)[i] = rnd_i8();
+    T b_(RAD_I8, {N, K});
+    for (int64_t i = 0; i < N * K; ++i) ((int8_t*)b_.t.data)[i] = rnd_i8();
+    T as(RAD_F32, {M, kb});
+    for (int64_t i = 0; i < M * kb; ++i) st_dt(RAD_F32, as.t.data, i, 0.008f + 0.001f * (float)i);
+    T bs(RAD_BF16, {N, kb});
+    for (int64_t i = 0; i < N * kb; ++i)
+        st_dt(RAD_BF16, bs.t.data, i, 0.003f + 0.0005f * (float)(i % 13));
+
+    T q1(RAD_I8, {M, n}), s1(RAD_F32, {M, ng}), y1(RAD_BF16, {M, n});
+    CHECK_OK(run("gemm_nt_q_gated", A().t(a_).t(as).t(b_).t(bs).t(q1).t(s1).t(y1)
+          .i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", "i8a8h").s("act", "silu")));
+
+    T gu(RAD_BF16, {M, N});
+    CHECK_OK(run("gemm_nt_q", A().t(a_).t(as).t(b_).t(bs).t(gu)
+          .i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", "i8a8h")));
+    /* The unrotated quantiser: its product is the one wanted, its codes are not. */
+    T q3(RAD_I8, {M, n}), s3(RAD_F32, {M, ng}), y2(RAD_BF16, {M, n});
+    CHECK_OK(run("gated_quant_fp8", A().t(gu).t(q3).t(s3).t(y2)
+          .i("M", M).i("n", n).i("group", 128).s("dtype", "bf16").s("act", "silu")));
+    T q2(RAD_I8, {M, n}), s2(RAD_F32, {M, ng});
+    CHECK_OK(run("had_quant_act_i8g", A().t(y2).t(q2).t(s2)
+          .i("M", M).i("n", n).i("group", 128).s("dtype", "bf16")));
+
+    int64_t bad = 0, same_unrotated = 0;
+    for (int64_t i = 0; i < M * n; ++i) {
+        bad += q1.iat(i) != q2.iat(i) || y1.at(i) != y2.at(i);
+        same_unrotated += q1.iat(i) == q3.iat(i);
+    }
+    for (int64_t i = 0; i < M * ng; ++i) bad += s1.at(i) != s2.at(i);
+    CHECK_EQ(bad, (int64_t)0);
+    CHECK(same_unrotated < M * n / 8);
+}
+
 TEST(op_gemm_nt_q_relu2_had_i8g_is_the_pair) {
     const int64_t M = 3, K = 256, N = 256;
     const int64_t kb = K / 128, ng = N / 128;
