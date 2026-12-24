@@ -855,9 +855,11 @@ void ct_worker(CtState& x, int id) {
             if (x.stall_layer >= 0 && !x.stalled && x.rank == 0 && x.layer == x.stall_layer &&
                 x.n_layers >= x.stall_after) {
                 x.stalled = true;
+                const int ms = x.stall_ms > 0 ? x.stall_ms
+                                              : ct_late_ms(x, x.layers[(size_t)x.layer].format);
                 RAD_WARN("rank %d: cpu tail TEST STALL (RADIANCE_CPU_TAIL_TEST_STALL): the workers "
-                         "sleep %d ms at layer %d, mailbox %u", x.rank, x.stall_ms, x.layer, seq);
-                std::this_thread::sleep_for(std::chrono::milliseconds(x.stall_ms));
+                         "sleep %d ms at layer %d, mailbox %u", x.rank, ms, x.layer, seq);
+                std::this_thread::sleep_for(std::chrono::milliseconds(ms));
             }
             x.last_go_ns.store(rad_mono_ns(), std::memory_order_release);
             x.go.store(seq, std::memory_order_seq_cst);
@@ -1144,8 +1146,8 @@ void Ctx::ct_open(const uint64_t* lo, const uint64_t* hi, int n) {
                                   : "");
     if (xs->rescue)
         RAD_INFO("rank %d: cpu tail: RADIANCE_CPU_TAIL_RESCUE=1: formats with no on-card recompute "
-                 "yet are served; their merge waits up to %llu ms for the CPU and then recomputes "
-                 "nothing, so a stuck CPU stalls the request", rank_,
+                 "yet are served; their merge waits up to %llu ms for the CPU, and a CPU later than "
+                 "that fails the running requests", rank_,
                  xs->rescue_limit / xs->wall_khz);
     ct_ = std::move(x);
 #endif
@@ -1303,8 +1305,8 @@ bool Ctx::ct_bind(int layer, const RadCpuTail& d, int64_t* n_ok) {
     } else if (!cf->card_fallback && !x.rescue) {
         fmt_no = 6;
         fmt_why = fmt("format '%s' has no on-card recompute for a late CPU yet, so it is opt-in: "
-                      "RADIANCE_CPU_TAIL_RESCUE=1 serves it, the merge then waits for the CPU and a "
-                      "stuck CPU stalls the request", cf->name);
+                      "RADIANCE_CPU_TAIL_RESCUE=1 serves it, and a CPU later than "
+                      "RADIANCE_CPU_TAIL_RESCUE_MS then fails the running requests", cf->name);
     }
     for (int64_t e = 0; e < d.n_reg; ++e) {
         void** ent[4] = {};
@@ -1502,9 +1504,10 @@ int Ctx::ct_post(const RadCpuTail* d) {
     /* No expert of this layer can be served (ct_bind said why): the layer stays on the card as if
      * the tail were off, its routed GEMM in whichever form it would take. */
     if (!ct_layer_posts(L)) return 0;
-    /* A format with no on-card recompute (served only under the rescue switch): the merges of this
-     * engine are issued without the fallback's buffer, and wait up to the rescue limit. */
-    if (const CtFormat* cf = ct_find_format(L.format); cf && !cf->card_fallback) x.no_fb = 1;
+    /* A format with no on-card recompute (served only under the rescue switch): this layer's merge,
+     * the next one issued, goes without the fallback's buffer and waits up to the rescue limit. */
+    const CtFormat* cf = ct_find_format(L.format);
+    x.no_fb = cf && !cf->card_fallback;
     /* The card's entries as the mover has them now, not as the last pass left them (an expert
      * promoted out of the pool since may have its old slot refilled): a table is otherwise
      * refreshed only at its GEMM's issue, after this post. A host step on a tape (kTapeCtTable).
@@ -1570,7 +1573,7 @@ bool ct_poll_dead(CtState& x) {
         x.dead_told = true;
         const unsigned long long t = __atomic_load_n(&x.hst->timeouts, __ATOMIC_RELAXED);
         RAD_ERR("rank %d: cpu tail: %llu merge timeouts; the tail is off for this engine "
-                "(pure GPU path, requests unaffected)", x.rank, t);
+                "(pure GPU path from here on)", x.rank, t);
         if (gdead) gdead->store(1, std::memory_order_release);
         return false;
     }
@@ -1581,34 +1584,56 @@ bool ct_poll_dead(CtState& x) {
     return false;
 }
 
-/* After a step's collect: one WARN per merge that ran past the watchdog (the card recomputed its
- * jobs, the output is correct), one ERR when the tail switched itself off. */
-void Ctx::ct_poll() {
-    if (!ct_) return;
+int ct_late_ms(const CtState& x, int format) {
+    const CtFormat* cf = ct_find_format(format);
+    const unsigned long long lim = cf && !cf->card_fallback ? x.rescue_limit : x.limit;
+    return (int)(lim / x.wall_khz) + 500;
+}
+
+bool ct_poll_timeouts(CtState& x) {
+    const unsigned long long t = __atomic_load_n(&x.hst->timeouts, __ATOMIC_ACQUIRE);
+    if (t == x.told_timeouts) return false;
+    const uint32_t lost = __atomic_load_n(&x.hst->lost, __ATOMIC_RELAXED);
+    const bool rows_lost = lost != x.told_lost;
+    const std::string more = t - x.told_timeouts > 1
+        ? fmt("; %llu events since the last step", t - x.told_timeouts) : std::string();
+    const double waited = (double)x.hst->wait_ticks / (double)x.wall_khz;
+    const unsigned long long limit = x.hst->limit_ticks / x.wall_khz;
+    if (rows_lost)
+        RAD_ERR("rank %d: cpu tail: the merge at layer %d waited %.0f ms for the CPU workers (limit "
+                "%llu ms, RADIANCE_CPU_TAIL_RESCUE_MS) and the card has no recompute for this form: the rows of "
+                "its %u CPU experts are missing, so the running requests are failed (event %llu of "
+                "%d before the tail switches off%s)", x.rank, x.hst->err_layer, waited, limit,
+                x.hst->fallback_jobs, t, x.max_timeouts, more.c_str());
+    else
+        RAD_WARN("rank %d: cpu tail: the merge at layer %d waited %.0f ms for the CPU workers (limit "
+                 "%llu ms); the card %s its %u CPU experts, the step's output is unaffected (event "
+                 "%llu of %d before the tail switches off%s)", x.rank, x.hst->err_layer, waited,
+                 limit, x.check ? "computes all rows in check mode, so also those of" : "recomputed",
+                 x.hst->fallback_jobs, t, x.max_timeouts, more.c_str());
+    x.told_timeouts = t;
+    x.told_lost = lost;
+    return rows_lost;
+}
+
+/* After a step's collect: one line per merge that ran past its limit, one ERR when the tail switched
+ * itself off. True when rows were lost (ct_poll_timeouts). */
+bool Ctx::ct_poll() {
+    if (!ct_) return false;
     CtState& x = *ct_;
     /* A step was just collected, so the one issued behind it is starting on the card: keep the
      * mailbox watched (a kick at issue alone can be older than idle_ns when the step ahead of it
      * ran long, e.g. a prefill chunk). */
     ct_kick();
-    const unsigned long long t = __atomic_load_n(&x.hst->timeouts, __ATOMIC_ACQUIRE);
-    if (t != x.told_timeouts) {
-        RAD_WARN("rank %d: cpu tail: the merge at layer %d waited %.0f ms for the CPU workers (watchdog "
-                 "%llu ms); the card recomputed its %u CPU experts, the step's output is unaffected "
-                 "(event %llu of %d before the tail switches off%s)",
-                 rank_, x.hst->err_layer, (double)x.hst->wait_ticks / (double)x.wall_khz,
-                 x.limit / x.wall_khz,
-                 x.hst->fallback_jobs, t, x.max_timeouts,
-                 t - x.told_timeouts > 1 ? fmt("; %llu events since the last step",
-                                               t - x.told_timeouts).c_str() : "");
-        x.told_timeouts = t;
-    }
+    const bool rows_lost = ct_poll_timeouts(x);
     if (ct_poll_dead(x)) {
         if (rad_memset_async(&x.ctl->dead, 1, sizeof(uint32_t), stream_) < 0)
             RAD_ERR("rank %d: cpu tail: could not switch this rank off with the other (memset failed)", rank_);
         else
             RAD_ERR("rank %d: cpu tail: another rank switched its tail off; this rank is off too for "
-                    "this engine (pure GPU path, requests unaffected)", rank_);
+                    "this engine (pure GPU path from here on)", rank_);
     }
+    return rows_lost;
 }
 
 }  /* namespace rad */

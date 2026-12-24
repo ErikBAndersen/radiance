@@ -282,19 +282,10 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
             if (ok) {
                 __hip_atomic_store(&ctl->in_flight, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             } else {
-                /* Leave `ctl->in_flight = 1` so subsequent `ct_post_k` calls skip offloading until
+                /* `ctl->in_flight` stays 1, so subsequent `ct_post_k` calls skip offloading until
                  * late CPU workers finish this mailbox and publish `*done == want`. */
-                const unsigned long long t = ++ctl->st.timeouts;
-                __hip_atomic_store(&host_st->err_layer, ctl->layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-                __hip_atomic_store(&host_st->fallback_jobs, (uint32_t)box->n_jobs, __ATOMIC_RELAXED,
-                                   __HIP_MEMORY_SCOPE_SYSTEM);
-                __hip_atomic_store(&host_st->wait_ticks, (unsigned long long)(t1 - t0), __ATOMIC_RELAXED,
-                                   __HIP_MEMORY_SCOPE_SYSTEM);
-                __hip_atomic_store(&host_st->timeouts, t, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-                if (t >= (unsigned long long)max_timeouts) {
-                    __hip_atomic_store(&ctl->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                    __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-                }
+                rad::ct_ctl_timeout(ctl, host_st, (uint32_t)box->n_jobs, (unsigned long long)(t1 - t0),
+                                    limit, !check && !fb, max_timeouts);
             }
             __hip_atomic_store(&ctl->verdict_ok, (uint32_t)ok, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             __hip_atomic_store(&ctl->verdict_seq, want, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
@@ -310,7 +301,10 @@ __global__ __launch_bounds__(kMergeThreads) void ct_merge_k(rad::CtCtl* ctl, con
     const int w64 = n_embd / 4;
     if (!s_ok) {
         /* Late CPU: in check mode the card already computed these rows; otherwise compute them. */
-        if (check || !fb) return;     /* no fallback buffer: a format the card cannot recompute (rescue) */
+        if (check) return;
+        /* No fallback buffer: a form the card cannot recompute (rescue). The rows stay as the down
+         * GEMM left them, zero, and CtStats::lost has the step loop fail the requests. */
+        if (!fb) return;
         const int nj = box->n_jobs;
         for (int j = blockIdx.x; j < nj; j += gridDim.x) {
             const rad::CtJob jb = box->jobs[j];

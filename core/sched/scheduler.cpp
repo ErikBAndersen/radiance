@@ -1321,6 +1321,22 @@ int Scheduler::fail_request(uint64_t id, int status, const char* why) {
     return RAD_OK;
 }
 
+int Scheduler::fail_running(int status, const char* why) {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    const std::vector<int32_t> live(running_);   /* close_request erases from the queue */
+    for (int32_t slot : live) {
+        SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || s.req->state != ReqState::Running) continue;
+        const bool in_flight = in_step(s) || block_holds(s.req->id) || s.export_busy();
+        close_request(s, ReqState::Failed, "rows_lost", in_flight, /*publish=*/false, status, why);
+        ++n;
+    }
+    if (pc_ && cfg_.prefix_cache) (void)pc_->reset();
+    wake();
+    return n;
+}
+
 int Scheduler::cancel(uint64_t id) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = by_id_.find(id);

@@ -395,9 +395,11 @@ public:
     void ct_kick();
     /* From the step loop's idle branch: nothing is issued or in flight, the workers may sleep. */
     void ct_idle();
-    /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
-     * recomputed its experts) and an ERR when the tail switched itself off. */
-    void ct_poll();
+    /* After each step's collect and before its tokens are committed: logs a line per merge that ran
+     * past its limit and an ERR when the tail switched itself off. True when the rows of such a
+     * merge were computed by nobody (a form with no on-card recompute): the caller must not use
+     * what the running requests sampled. */
+    [[nodiscard]] bool ct_poll();
     int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
     int  xp_mark();
     int  xp_step(int layer);

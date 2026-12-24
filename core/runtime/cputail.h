@@ -29,11 +29,15 @@
  * RADIANCE_CPU_TAIL_CHECK=1: the card also computes the tail experts (nothing is permuted) and
  * ct_merge compares the CPU rows with the card's instead of copying them (by-value check).
  *
- * A late CPU never yields wrong rows, never corrupts a subsequent layer's mailbox, and never fails
- * a request: the merge waits for the CPU up to a watchdog (RADIANCE_CPU_TAIL_WATCHDOG_MS, default
- * 2000; the CPU normally needs ~0.35 ms), and past it the card recomputes the layer's CPU jobs itself
- * from the mailbox (one block a job, the same arithmetic as the CPU), so the step's output is
- * correct; the late CPU rows are never read. While that timed-out mailbox is still in flight on the
+ * A late CPU never corrupts a subsequent layer's mailbox and never gives a client a token computed
+ * without its rows. For the int8 form the merge waits for the CPU up to a watchdog
+ * (RADIANCE_CPU_TAIL_WATCHDOG_MS, default 2000; the CPU normally needs ~0.35 ms), and past it the
+ * card recomputes the layer's CPU jobs itself from the mailbox (one block a job, the same arithmetic
+ * as the CPU), so the step's output is correct and no request fails. The trellis and MXFP4 forms
+ * have no such recompute: their merge waits up to RADIANCE_CPU_TAIL_RESCUE_MS (default and ceiling
+ * 5000), and past it the rows are missing (CtStats::lost). Ctx::ct_poll tells the step loop, which
+ * fails every running request with that reason before the step's tokens are committed and drops the
+ * prefix cache; the engine keeps serving. The late CPU rows are never read. While a timed-out mailbox is still in flight on the
  * CPU workers (`ctl->in_flight == 1`), subsequent `ct_post` launches leave all experts on the card
  * without touching `CtBox` until `*done == ctl->ctr` is observed with acquire ordering. The wait is
  * bounded so a stuck worker cannot hold a kernel past the driver's lockup timeout. After
@@ -42,8 +46,8 @@
  * passes included; sibling TP ranks of the same engine follow via `ct_poll`, without poisoning
  * unrelated engines in the same process). The host logs a WARN per event and an ERR at the
  * switch-off (Ctx::ct_poll, from the step loop). RADIANCE_CPU_TAIL_TEST_STALL=<layer> makes rank 0's
- * workers sleep 2.5 s once on that layer (after RADIANCE_CPU_TAIL_TEST_STALL_AFTER layers, default
- * 20000) to prove the path.
+ * workers sleep once on that layer, half a second past the limit its merge has (after
+ * RADIANCE_CPU_TAIL_TEST_STALL_AFTER layers, default 20000), to prove the path.
  */
 #pragma once
 #include <cstdint>
@@ -89,8 +93,10 @@ struct CtStats {
     uint32_t dead;                  /* sticky: too many timeouts, the tail is off */
     int32_t  err_layer;             /* the layer the last timeout was at */
     uint32_t fallback_jobs;         /* the jobs the card recomputed at the last timeout */
-    uint32_t pad;
+    uint32_t lost;                  /* timeouts whose rows nothing computed: a form with no on-card
+                                       recompute, outside check mode; the step's output is wrong */
     unsigned long long wait_ticks;  /* how long the last timed-out merge waited (wall clock) */
+    unsigned long long limit_ticks; /* and the limit it had */
 };
 /* Device control words: the mailbox counter, the rows the merge copies, and the merge's counts. */
 struct CtCtl {
@@ -145,6 +151,41 @@ RAD_CT_HD inline bool ct_ctl_try_claim_box(CtCtl* ctl, const uint32_t* done) {
         __atomic_store_n(&ctl->in_flight, 0u, __ATOMIC_RELAXED);
     }
     return true;
+#endif
+}
+
+/* The merge gave up on mailbox `ctl->ctr` after `waited` ticks of `limit`: the counts Ctx::ct_poll
+ * reads, `timeouts` last (release), so a host that sees it sees the rest. `lost` says nothing will
+ * compute the rows. At `max_timeouts` the tail is switched off. `ctl->in_flight` stays 1, so ct_post
+ * leaves the mailbox alone until the late workers have published it. */
+RAD_CT_HD inline void ct_ctl_timeout(CtCtl* ctl, CtStats* host_st, uint32_t n_jobs,
+                                     unsigned long long waited, unsigned long long limit, bool lost,
+                                     int max_timeouts) {
+    const unsigned long long t = ++ctl->st.timeouts;
+    if (lost) ++ctl->st.lost;
+    const bool off = t >= (unsigned long long)max_timeouts;
+#if defined(__HIP_DEVICE_COMPILE__)
+    __hip_atomic_store(&host_st->err_layer, ctl->layer, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&host_st->fallback_jobs, n_jobs, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&host_st->wait_ticks, waited, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&host_st->limit_ticks, limit, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&host_st->lost, ctl->st.lost, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(&host_st->timeouts, t, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    if (off) {
+        __hip_atomic_store(&ctl->dead, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        __hip_atomic_store(&host_st->dead, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+#else
+    __atomic_store_n(&host_st->err_layer, ctl->layer, __ATOMIC_RELAXED);
+    __atomic_store_n(&host_st->fallback_jobs, n_jobs, __ATOMIC_RELAXED);
+    __atomic_store_n(&host_st->wait_ticks, waited, __ATOMIC_RELAXED);
+    __atomic_store_n(&host_st->limit_ticks, limit, __ATOMIC_RELAXED);
+    __atomic_store_n(&host_st->lost, ctl->st.lost, __ATOMIC_RELAXED);
+    __atomic_store_n(&host_st->timeouts, t, __ATOMIC_RELEASE);
+    if (off) {
+        __atomic_store_n(&ctl->dead, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&host_st->dead, 1u, __ATOMIC_RELEASE);
+    }
 #endif
 }
 

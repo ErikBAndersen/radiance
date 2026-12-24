@@ -125,6 +125,9 @@ int Engine::gen_loop() {
         }
         /* Always drain every rank's stream before stop() tears down request host buffers. */
         drain_ranks();
+        /* The CPU tail's late merges, logged; rows nobody computed end the driver's requests. */
+        for (auto& rk : ranks_)
+            if (rk->ctx.ct_poll() && st >= 0) st = RAD_E_DEVICE;
         if (st < 0) {
             RAD_ERR("generator pass %d: the device failed: %s", step, rad_strerror(st));
             return stop(st);

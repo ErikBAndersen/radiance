@@ -10559,6 +10559,51 @@ TEST(a_cancel_while_a_step_runs_ahead_keeps_the_request_until_that_step_commits)
     CHECK(!all.empty() && all[0] == a);
 }
 
+/* Rows of the step in flight were lost (the CPU tail's late merge with no on-card recompute), found
+ * between its readback and its commit: every running request fails with the reason and without the
+ * step's token, nothing of it is published, the prefix cache is dropped, and its blocks wait for
+ * the step issued ahead as after a cancel. A waiting request starts from its prompt, so it stays,
+ * and the scheduler goes on serving. */
+TEST(lost_rows_fail_the_running_requests_before_the_commit_and_keep_serving) {
+    server::Sink sa, sb, sc;
+    Fixture f;
+    f.cfg.max_seqs = 2;
+    CHECK_OK(f.start());
+    const int64_t before = f.kv.free_blocks(0);
+    const uint64_t a = f.submit_to(&sa, 40, 64), b = f.submit_to(&sb, 40, 64);
+    f.step_commit();
+    const size_t out = f.sch.find(a)->output.size();
+    const uint64_t c = f.submit_to(&sc, 24, 1);
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE_EQ(f.sch.plan().e.size(), (size_t)2);
+    const bool ahead = f.sch.step_next() != nullptr;
+    const size_t published = f.pc.published.size();
+    const int64_t resets = f.pc.reset_calls;
+
+    CHECK_EQ(f.sch.fail_running(RAD_E_DEVICE, "rows lost"), 2);
+    CHECK_EQ(f.pc.reset_calls, resets + 1);
+    f.commit_plain();
+    if (ahead) {
+        f.sch.promote_next();
+        f.commit_plain();
+    }
+    for (uint64_t id : { a, b }) {
+        CHECK_EQ((int)f.sch.find(id)->state, (int)ReqState::Failed);
+        CHECK_EQ(f.sch.find(id)->output.size(), out);
+        CHECK(!f.kv.has_sequence(id));
+    }
+    CHECK_EQ(sa.status(), RAD_E_DEVICE);
+    CHECK_EQ(sb.status(), RAD_E_DEVICE);
+    CHECK_EQ(f.pc.published.size(), published);
+    CHECK_EQ(f.kv.free_blocks(0), before);
+    CHECK_EQ(f.sch.fail_running(RAD_E_DEVICE, "rows lost"), 0);
+
+    f.step_commit();
+    CHECK_EQ((int)f.sch.find(c)->state, (int)ReqState::Finished);
+    CHECK_EQ(f.sch.find(c)->output.size(), (size_t)1);
+    CHECK(sc.status() >= 0);
+}
+
 /* A request that finishes at the commit of a step whose successor is already issued keeps its
  * blocks for that successor, which writes them, and returns them at its commit. The end is one
  * the scheduler could not see coming (an end-of-text it did not draft): a step known to end the

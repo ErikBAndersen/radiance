@@ -273,6 +273,11 @@ public:
     /* A draft batch could not be staged for one request (e.g. its state/KV ran out): fail just
      * that sequence with status/why, as a prefill build fault does, rather than the engine. */
     int      fail_request(uint64_t id, int status, const char* why);
+    /* Rows of a step in flight were lost (Ctx::ct_poll): fail every running request with `status` and
+     * `why` (a string literal; the sink keeps it), publishing nothing of theirs, and drop the
+     * prefix cache, which a request closed or preempted since may have been published to. Waiting and
+     * preempted requests start from their prompts and stay. Call before commit(). */
+    int      fail_running(int status, const char* why);
     Request* find(uint64_t id);
     /* Fail every request prefilling in the step just committed, with `why` for the client: a streamed
      * group's resolve latched overflow, so their selection tables no longer address the pool

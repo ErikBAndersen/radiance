@@ -71,11 +71,12 @@ struct CtState {
     int      cap = kCtMaxJobs;
     int      check = 0;
     /* RADIANCE_CPU_TAIL_RESCUE=1 (off by default): serve formats that have no on-card recompute
-     * yet (CtFormat::card_fallback false); it is opt-in because a late CPU then makes the merge
-     * wait instead of being covered by the card. The merge waits for the CPU up to
-     * `rescue_limit` ticks and, past it, copies nothing and recomputes nothing; the engine's stall
-     * watchdog fails the request. `no_fb` is set when such a layer posts: the merge is issued
-     * without the fallback's buffer. */
+     * yet (CtFormat::card_fallback false); it is opt-in because a late CPU then fails the running
+     * requests instead of being covered by the card. The merge waits for the CPU up to
+     * `rescue_limit` ticks and, past it, copies nothing and recomputes nothing: the rows are
+     * missing, CtStats::lost says so, and the step loop fails every running request (ct_poll).
+     * `no_fb` is whether the layer posted last is of such a form: its merge is issued without the
+     * fallback's buffer. */
     int      rescue = 0;
     int      no_fb = 0;
     unsigned long long rescue_limit = 0;
@@ -117,10 +118,11 @@ struct CtState {
     std::atomic<int>      sleepers{ 0 };
     std::atomic<uint64_t> last_go_ns{ 0 };
     uint64_t idle_ns = 50000000ull;
-    /* RADIANCE_CPU_TAIL_TEST_STALL: one stall of rank 0's workers on this layer (default 2500 ms). */
+    /* RADIANCE_CPU_TAIL_TEST_STALL: one stall of rank 0's workers on this layer, `stall_ms` long
+     * (0: 500 ms past the limit the layer's merge has, ct_late_ms). */
     int      stall_layer = -1;
     uint64_t stall_after = 20000;
-    int      stall_ms = 2500;
+    int      stall_ms = 0;
     bool     stalled = false;
     bool     dead_told = false;
     /* Shared per-engine dead flag across TP ranks of the same engine (keyed by Registry*), so one
@@ -133,6 +135,7 @@ struct CtState {
     unsigned long long limit = 200000000ull;
     int      max_timeouts = 3;
     unsigned long long told_timeouts = 0;
+    uint32_t told_lost = 0;             /* CtStats::lost at the last poll */
     /* Thread 0's futex sleeps, and those it left with a mailbox already waiting (a late wake). */
     uint64_t t0_sleeps = 0, t0_late = 0;
     alignas(64) std::atomic<uint64_t> bar{ 0 };
@@ -348,5 +351,13 @@ unsigned long long ct_watchdog_ticks(int watchdog_ms, int wall_khz,
 std::shared_ptr<std::atomic<int>> ct_group_dead_acquire(const void* key);
 void ct_group_dead_release(const void* key, std::shared_ptr<std::atomic<int>>& sp);
 bool ct_poll_dead(CtState& x);
+
+/* Logs the merges that timed out since the last call. True when the rows of one of them were computed
+ * by nobody (CtStats::lost): what the step sampled from them must not reach a client. */
+bool ct_poll_timeouts(CtState& x);
+
+/* The milliseconds that make the workers late for a layer of `format`: 500 past the limit its merge
+ * has, the watchdog's or, for a form the card cannot recompute, the rescue limit. */
+int ct_late_ms(const CtState& x, int format);
 
 }  /* namespace rad */

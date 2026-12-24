@@ -441,6 +441,62 @@ TEST(timeout_repost_preserves_box_pointers_and_accuracy) {
     p.stop();
 }
 
+/* The late path of both kinds of form, with the pool stalled by the test hook as on a card
+ * (RADIANCE_CPU_TAIL_TEST_STALL) and this thread in the merge kernel's place: it waits up to the
+ * limit the layer's merge has, then records the timeout through the kernel's own ct_ctl_timeout. An
+ * int8 layer's rows are recomputed by the card, so the poll reports no loss; an MXFP4 or trellis
+ * layer's are computed by nobody, and the poll says so, once, which is what makes the step loop fail
+ * the requests. In check mode the card computed them, whatever the form. */
+TEST(a_late_cpu_reports_lost_rows_only_where_the_card_cannot_recompute) {
+    struct Case { int format; int check; bool lost; };
+    const Case cases[] = { { RAD_CPU_TAIL_FMT_INT8_GATED, 0, false },
+                           { RAD_CPU_TAIL_FMT_MXFP4_RELU2, 0, true },
+                           { RAD_CPU_TAIL_FMT_TRELLIS_GATED, 0, true },
+                           { RAD_CPU_TAIL_FMT_MXFP4_RELU2, 1, false } };
+    for (const Case& c : cases) {
+        Pool p(2);
+        p.x.wall_khz = 1000;                    /* a tick a microsecond */
+        p.x.limit = 40000;                      /* 40 ms */
+        p.x.rescue_limit = 20000;
+        p.x.check = c.check;
+        p.x.stall_layer = 3;
+        p.x.stall_after = 0;
+        p.x.layers[3].format = c.format;
+        const CtFormat* cf = ct_find_format(c.format);
+        REQUIRE(cf != nullptr);
+        const unsigned long long limit = cf->card_fallback ? p.x.limit : p.x.rescue_limit;
+        CHECK_EQ(ct_late_ms(p.x, c.format), cf->card_fallback ? 540 : 520);
+        p.start();
+
+        CtCtl ctl{};
+        ctl.layer = 3;
+        ctl.ctr = 1;
+        ctl.in_flight = 1;
+        CtBox* b = p.box.get();
+        b->n_jobs = 0; b->rows = 0; b->top_k = 1; b->layer = 3;
+        b->n_embd = 128; b->a_group = 128; b->check = c.check;
+        CHECK(!ct_poll_timeouts(p.x));
+        __atomic_store_n(&b->seq, 1u, __ATOMIC_RELEASE);
+        REQUIRE(!p.wait_done(1u, (int)(limit / p.x.wall_khz)));      /* late */
+        ct_ctl_timeout(&ctl, &p.st, 5, limit + 1, limit, !c.check && !cf->card_fallback, 2);
+        CHECK_EQ(p.st.timeouts, 1ull);
+        CHECK_EQ(p.st.limit_ticks, limit);
+        CHECK_EQ(p.st.lost, c.lost ? 1u : 0u);
+        CHECK_EQ(p.st.dead, 0u);
+        CHECK(!ct_ctl_try_claim_box(&ctl, p.done));                  /* the workers still have it */
+        CHECK_EQ(ct_poll_timeouts(p.x), c.lost);
+        CHECK(!ct_poll_timeouts(p.x));                               /* said once */
+
+        REQUIRE(p.wait_done(1u, 5000));
+        CHECK(ct_ctl_try_claim_box(&ctl, p.done));
+        CHECK(!ct_poll_timeouts(p.x));
+        ct_ctl_timeout(&ctl, &p.st, 1, limit + 1, limit, false, 2);  /* the second: off */
+        CHECK_EQ(p.st.dead, 1u);
+        CHECK_EQ(ctl.dead, 1u);
+        CHECK(!ct_poll_timeouts(p.x));
+    }
+}
+
 TEST(dead_state_is_isolated_per_engine_group) {
     int eng_a = 0, eng_b = 0;
     CtStats st_a0{}, st_a1{}, st_b0{};

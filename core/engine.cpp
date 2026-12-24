@@ -2238,11 +2238,26 @@ int Engine::step_loop() {
             tp_lock.reset();
             gpu_work_pending = false;
         }
-        /* The CPU tail (core/runtime/cputail.h): merges that ran past the watchdog (the card
-         * recomputed them, the output is correct) and the switch-off, logged. */
-        for (auto& rk : ranks_) rk->ctx.ct_poll();
+        /* The CPU tail (core/runtime/cputail.h): merges that ran past their limit and the
+         * switch-off, logged. Where the card recomputed the rows the output is correct; where it
+         * cannot, nobody computed them. */
+        bool rows_lost = false;
+        for (auto& rk : ranks_) rows_lost = rk->ctx.ct_poll() || rows_lost;
         if (t_on) phase_mark(PH_COLLECT);
         if (st < 0) return fail_loop(st);
+        if (rows_lost) {
+            /* The step's tokens, or those of the step issued behind it, were computed without those
+             * rows, and so was K and V: every running request fails before the commit below could
+             * send or cache any of it. A run that scores or calibrates has no client to tell. */
+            if (cfg_.kld() || cfg_.calib() || cfg_.diagnose_mode() || cfg_.autodiagnose_mode())
+                return fail_loop(RAD_E_DEVICE);
+            const int n = sched_.fail_running(
+                RAD_E_DEVICE, "the CPU tail answered too late and the card cannot recompute this "
+                              "model's experts, so the answer would be wrong; send the request again "
+                              "(RADIANCE_CPU_TAIL_RESCUE_MS is the limit)");
+            RAD_ERR("step %d: %d running request(s) failed and the prefix cache dropped: the CPU "
+                    "tail lost rows; the engine keeps serving", b->step, n);
+        }
         /* The step's sampler chain, verify op included, has returned: one line at the first
          * coupled verify that actually completed. */
         couple_verify_evidence(b->step);

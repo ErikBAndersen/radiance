@@ -39,12 +39,20 @@ Per routed layer and rank (`core/runtime/cputail.h`):
 5. The merge kernel (after the down GEMM) waits for the done word and copies the rows into `edn`.
    The gather downstream reads the permuted `sorted` and `edn` consistently.
 
-A late CPU never gives wrong rows and never fails a request. The merge waits up to a watchdog
-(`RADIANCE_CPU_TAIL_WATCHDOG_MS`, 2000 by default; a layer normally takes about 0.35 ms) and past
-it the card recomputes the layer's CPU jobs from the mailbox with the same arithmetic. After
-`RADIANCE_CPU_TAIL_MAX_TIMEOUTS` such events (3) the tail switches itself off for the rest of the
-process, on every rank, and the engine keeps serving on the card alone. Each event is a WARN line
-and the switch-off an ERR line.
+A late CPU never gives a client wrong tokens. What it costs depends on the form:
+
+- int8: no request fails. The merge waits up to a watchdog (`RADIANCE_CPU_TAIL_WATCHDOG_MS`, 2000
+  by default; a layer normally takes about 0.35 ms) and past it the card recomputes the layer's CPU
+  jobs from the mailbox with the same arithmetic. Each event is a WARN line.
+- trellis and MXFP4 (`RADIANCE_CPU_TAIL_RESCUE=1`): the card has no recompute for them. Past
+  `RADIANCE_CPU_TAIL_RESCUE_MS` (5000 by default) the rows are missing, so every request running at
+  that moment fails with an error that says so, before a token of the step is sent, and the prefix
+  cache is dropped. The engine keeps serving; waiting requests are not touched. Each event is an
+  ERR line. A run that scores, calibrates or generates media stops instead.
+
+After `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` such events (3) the tail switches itself off for the rest of
+the process, on every rank, and the engine keeps serving on the card alone; an ERR line says so.
+Every line names the limit that applied.
 
 A pass recorded before a layer's tables exist (the first sighting of a decode pass, where the
 tables are made by the GEMMs' first issue later in the same pass) leaves that layer on the card,
@@ -64,9 +72,9 @@ from its recording") and stops the engine.
 | `RADIANCE_CPU_TAIL_WATCHDOG_MS` | 2000 | merge wait before the card recomputes |
 | `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` | 3 | events before the tail switches off |
 | `RADIANCE_CPU_TAIL_IDLE_MS` | 50 | idle time before the workers sleep |
-| `RADIANCE_CPU_TAIL_RESCUE` | off | serve forms that have no card recompute (trellis, MXFP4); a late merge waits for the CPU |
-| `RADIANCE_CPU_TAIL_RESCUE_MS` | 5000 | longest that wait (clamped to 5000) |
-| `RADIANCE_CPU_TAIL_TEST_STALL` / `_AFTER` | off | stalls rank 0's workers 2.5 s once at that layer, to prove the watchdog path |
+| `RADIANCE_CPU_TAIL_RESCUE` | off | serve forms that have no card recompute (trellis, MXFP4); a CPU later than the next limit fails the running requests |
+| `RADIANCE_CPU_TAIL_RESCUE_MS` | 5000 | how long the merge of such a form waits for the CPU (clamped to 5000) |
+| `RADIANCE_CPU_TAIL_TEST_STALL` / `_AFTER` | off | stalls rank 0's workers once at that layer, 500 ms past the limit its merge has, to prove the late path |
 
 Requirements: an x86 host with AVX-512 F, BW and VNNI, or else AVX2, FMA and AVX-VNNI (the
 256-bit VEX form: Intel Alder Lake and later client parts), or else plain AVX2 and FMA (Xeons
@@ -105,11 +113,10 @@ Each form has a format tag (`RadCpuTail::format`) and a table of kernels by ISA 
 The MXFP4 form reads the experts as stored (NemoChonk's routed layers: one cohort, ungated, no rotation, a per-32
 E4M3 activation under E8M0 scales); any other MXFP4 layer stays on the card and says why.
 The trellis form reads the card's own tile layout in place (the bytes the host pool holds), so no
-relayout runs. The card has no recompute kernel for either of these forms: the merge cannot rebuild a late CPU
-result. A layer of such a form is therefore posted only with `RADIANCE_CPU_TAIL_RESCUE=1`; then a
-merge that times out (`RADIANCE_CPU_TAIL_RESCUE_MS`, default and ceiling 5000) waits for the
-workers instead of recomputing. The trellis form has a scalar level as well
-(`RADIANCE_CPU_TAIL_ISA=scalar`), used by the tests and as a reference.
+relayout runs. The card has no recompute kernel for either of these forms: the merge cannot rebuild
+a late CPU result. A layer of such a form is therefore posted only with `RADIANCE_CPU_TAIL_RESCUE=1`,
+and a merge that times out fails the running requests (above). Both forms have a scalar level as
+well (`RADIANCE_CPU_TAIL_ISA=scalar`), used by the tests and as a reference.
 
 ## Placement
 
