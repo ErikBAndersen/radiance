@@ -1170,7 +1170,7 @@ int rad_expert_prefetch_step(RadCtx* c, int layer);
  * routed input's quantiser and before the grouped GEMMs; it returns 1 when it issued its kernel,
  * and then rad_cpu_tail_merge must follow the down GEMM. `parts` is [n_reg * 4] by place: gate_up
  * codes and scales, down codes and scales. `wq` are the two parity classes' widths on this rank,
- * `wmax` the widest. The arrays must outlive the call. Additive; RAD_ABI_VERSION does not move. */
+ * `wmax` the widest. The arrays must outlive the call. */
 typedef struct RadCpuTail {
     int32_t           layer;
     int32_t           pad;
@@ -1178,9 +1178,10 @@ typedef struct RadCpuTail {
     int64_t           wq[2], wmax;
     const rad_weight* parts;
     rad_buf           sorted, eoff, aq, as;
-    /* The expert format (RAD_CPU_TAIL_FMT_*). Additive: a caller that leaves it zero
-     * (RadCpuTail d{}) describes the int8 rotated, gated-silu form above, as before; every format
-     * passes the same four handles a place. The core serves a format only where it has a kernel
+    /* The expert format (RAD_CPU_TAIL_FMT_*). `format` and `inv` grew the struct: a plugin built
+     * without them has another layout fingerprint (rad_abi_layout.h) and is refused. A caller that
+     * leaves it zero (RadCpuTail d{}) describes the int8 rotated, gated-silu form above, as before;
+     * every format passes the same four handles a place. The core serves a format only where it has a kernel
      * for it (core/runtime/cputail.cpp); any other stays on the card, and says why once. */
     int32_t           format;
     /* The sort's inverse (moe_scatter_inv's `inverse`, inv[sorted[i]] = i), when the layer's gather

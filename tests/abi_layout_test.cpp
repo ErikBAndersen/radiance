@@ -319,6 +319,19 @@ TEST(kv_stream_covered_is_appended_past_the_abi50_end) {
     CHECK_EQ(sizeof(RadKVStream), (size_t)80);
 }
 
+/* The CPU tail's expert format and the sort's inverse sit past RadCpuTail's old 104-byte end. The
+ * struct is in rad_abi_layout_rows.h, so the fingerprint moved with them and a plugin that passes
+ * the shorter struct is refused instead of read past its end. */
+TEST(the_cpu_tails_format_fields_are_appended_and_in_the_fingerprint) {
+    CHECK_EQ(offsetof(RadCpuTail, as), (size_t)100);
+    CHECK_EQ(offsetof(RadCpuTail, format), (size_t)104);
+    CHECK_EQ(offsetof(RadCpuTail, inv), (size_t)108);
+    CHECK_EQ(sizeof(RadCpuTail), (size_t)112);
+    int listed = 0;
+    for (const Row& r : cpp_rows()) listed += r.type == "RadCpuTail" && !r.field.empty();
+    CHECK_EQ(listed, 17);
+}
+
 /* What sharding a model's replicated trunk trades, and what it answers with: the plugin's shard
  * fields take the probe's bytes past its old 128 (so a plugin built without them leaves the
  * engine's zeroed probe saying it declares no shard), the build context's flag for the engine's
