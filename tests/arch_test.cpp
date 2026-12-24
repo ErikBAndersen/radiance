@@ -6615,10 +6615,11 @@ TEST(the_gemma4_e4b_form_is_refused_where_it_cannot_run) {
 
 /* The 31B's linears on the asymmetric grids, u4 (a4) or u5 codes with a u8 zero point and an f16
  * scale per [1 x 128], at one and two ranks: each is two GEMMs over the codes and the joined
- * (scale, zero) view, up to 64 rows the input cast to f16 for w4a16_asym / w5a16, above that
- * quant_act_i8g's int8 codes for w4a8i8_asym / w5a8i8. q|k|v stay one GEMM; o_proj and down_proj
- * are cut along K, in whole scale groups. A decode step issues only the f16 band, a step of 200
- * rows only the int8 one. The residual junctions are fused (the next case covers them). */
+ * (scale, zero) view, up to 64 rows an f16 cast of the input for w4a16_asym / w5a16 (up to 16 rows
+ * the bf16 input itself for w4a16_asym, an op of its own), above that quant_act_i8g's int8 codes for
+ * w4a8i8_asym / w5a8i8. q|k|v stay one GEMM; o_proj and down_proj are cut along K, in whole scale
+ * groups. A decode step issues only the f16 band, a step of 200 rows only the int8 one. The
+ * residual junctions are fused (the next case covers them). */
 TEST(the_gemma4_31b_form_reads_asymmetric_int4_and_int5_linears) {
     static const int32_t tall_out[] = { 99, 199 };
     for (const uint32_t cdt : { (uint32_t)RAD_U4, (uint32_t)RAD_U5 }) {
@@ -6635,13 +6636,15 @@ TEST(the_gemma4_31b_form_reads_asymmetric_int4_and_int5_linears) {
                 RadBuildCtx  ctx  = build_ctx(rank, world);
                 CHECK_OK(gemma4_bf16::declare(&b, &meta, &ctx));
                 CHECK(gemma4_bf16::g_model[rank].fuse);
-                int n_dec = 0, n_pre = 0, other = 0;
+                int n_dec = 0, n_nar = 0, n_pre = 0, other = 0;
                 for (const RecOp& o : b.ops) {
                     if (o.op != "gemm_nt_q") continue;
                     const std::string dt = pstr(&o, "dtype");
                     const RecParam* m = param(&o, "M");
                     REQUIRE(m != nullptr);
-                    if (dt == dec) {
+                    if (dt == dec && m->ihi == 16) {
+                        ++n_nar;
+                    } else if (dt == dec) {
                         ++n_dec;
                         CHECK_EQ(m->ihi, 64LL);
                     } else if (dt == pre) {
@@ -6655,6 +6658,7 @@ TEST(the_gemma4_31b_form_reads_asymmetric_int4_and_int5_linears) {
                 }
                 /* twelve layers of q|k|v, o, gate_up and down */
                 CHECK_EQ(n_dec, 48);
+                CHECK_EQ(n_nar, five ? 0 : 48);
                 CHECK_EQ(n_pre, 48);
                 CHECK_EQ(other, 0);
                 CHECK_EQ(count_op(b, "quant_act_i8g"), 48);
@@ -6703,7 +6707,7 @@ TEST(the_gemma4_31b_form_reads_asymmetric_int4_and_int5_linears) {
                         if (o->op == "cast" && pstr(o, "to") == "f16") ++casts;
                     }
                     CHECK_EQ(gemms, 48);
-                    CHECK_EQ(casts, batch.n_tok <= 64 ? 48 : 0);
+                    CHECK_EQ(casts, five && batch.n_tok <= 64 ? 48 : 0);   /* a4 at 2 rows: none */
                 }
             }
         }
@@ -9890,18 +9894,18 @@ TEST(a_gemma4_31b_prefill_step_runs_as_two_slices_with_its_reductions_on_the_sec
  * all-reduce folded in (ar_rmsnorm_quant_i8g on all but the embedding's and the last
  * feed-forward's) and a prefill of 1024 rows or more in two slices. An a4 or w5 linear reads bf16
  * up to 64 rows: in such a step every junction also writes the norm output into `h`, the row each
- * linear's cast reads, and the feed-forward keeps gelu_mul and down's own cast; above that no
- * junction writes `h` and no linear casts. Either way the fused step runs the unfused step's GEMMs
- * and casts over the same rows. Without the twins (a CPU-only engine) the chains are declared and no
+ * linear's cast reads (a4 up to 16 rows: its GEMM, with no cast), and the feed-forward keeps gelu_mul
+ * and down's own input; above that no junction writes `h` and no linear casts. Either way the fused
+ * step runs the unfused step's GEMMs and casts over the same rows. Without the twins (a CPU-only engine) the chains are declared and no
  * undeclared op is asked for. */
 TEST(the_gemma4_31b_fuses_its_junctions_on_the_grouped_int8_grids) {
     RadEncoding u4 = rad_enc_affine(RAD_U4, RAD_F16, 1, 128);
     rad_enc_add_plane(&u4, "zero", RAD_U8, 1, 128);
     RadEncoding u5 = rad_enc_affine(RAD_U5, RAD_F16, 1, 128);
     rad_enc_add_plane(&u5, "zero", RAD_U8, 1, 128);
-    struct Fmt { const char* name; RadEncoding e; bool band; };
-    const Fmt fmts[] = { { "i8g", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128), false },
-                         { "a4", u4, true }, { "w5", u5, true } };
+    struct Fmt { const char* name; RadEncoding e; bool band; int64_t cast_from; };   /* rows */
+    const Fmt fmts[] = { { "i8g", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128), false, 0 },
+                         { "a4", u4, true, 17 }, { "w5", u5, true, 1 } };
     const int64_t L = 12;
     const char* const twins[] = { "rmsnorm_quant_i8g", "gelu_mul_quant_i8g", "ar_rmsnorm_quant_i8g" };
     for (const Fmt& f : fmts)
@@ -9961,8 +9965,8 @@ TEST(the_gemma4_31b_fuses_its_junctions_on_the_grouped_int8_grids) {
                 }
                 return w;
             };
-            for (const int64_t T : { (int64_t)1, (int64_t)16, (int64_t)64, (int64_t)65, (int64_t)200,
-                                     (int64_t)4096 }) {
+            for (const int64_t T : { (int64_t)1, (int64_t)16, (int64_t)17, (int64_t)64, (int64_t)65,
+                                     (int64_t)200, (int64_t)4096 }) {
                 const int32_t out[1] = { (int32_t)(T - 1) };
                 const bool band = f.band && T <= 64;
                 const bool sliced = world == 2 && T >= 1024;
@@ -10017,7 +10021,7 @@ TEST(the_gemma4_31b_fuses_its_junctions_on_the_grouped_int8_grids) {
                 CHECK_EQ(lane1, sliced ? 4 * (int)L : 0);
                 const std::map<std::string, int64_t> fused_lin = linears(b, c, T);
                 const int64_t casts = fused_lin.count("cast f16") ? fused_lin.at("cast f16") : 0;
-                CHECK_EQ(casts, band ? 4 * L * T : 0);
+                CHECK_EQ(casts, band && T >= f.cast_from ? 4 * L * T : 0);
 
                 /* the same GEMMs and casts over the same rows as the unfused step */
                 RadBuilder u;

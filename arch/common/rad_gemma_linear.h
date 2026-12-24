@@ -28,13 +28,31 @@ struct G4Linear {
     /* the pair's scales a row: one, or one per 128 columns */
     int64_t    scale_w() const { return grouped() ? K / RAD_SCALE_GROUP : 1; }
     rad_buf    in = 0;            /* the bf16 input row `a` given at declare */
-    /* a4 at decode heights, as LinearQ's w4 (rad_linear.h): up to kA4Split rows the bf16 input is
-     * cast to f16 (`a16`) for w4a16_asym's skinny kernel; w4a8i8_asym has only a prefill kernel,
-     * which at one row does 16 times the matrix work and reads its weight a quarter as fast. */
-    static constexpr int64_t kA4Split = 64;
-    int64_t    a4_split = 0;      /* rows up to which op_dec serves; 0: no decode band */
-    rad_buf    a16 = 0;
-    rad_op     op_a16 = 0, op_dec = 0;
+    /* a4 at decode heights, as LinearQ's w4 (rad_linear.h): up to kA4Split rows w4a16_asym's
+     * skinny kernel, over f16 rows; w4a8i8_asym has only a prefill kernel, which at one row does
+     * 16 times the matrix work and reads its weight a quarter as fast.
+     *
+     * Up to kA4Narrow rows (one row tile, a verify pass of one sequence) the GEMM reads the bf16
+     * input itself and narrows it on load, with the cast's rounding: one launch a linear, and the
+     * weight stream hides the conversion. Every wave of the GEMM converts the rows it multiplies,
+     * so the work grows with the row tiles and with N, and from the second tile on it costs more
+     * than the launch it saves (R9700, 39936 x 6656 at 32 rows: 486 us over f16 rows, 578 over
+     * bf16 ones). There `cast` writes an f16 copy (`a16`) once, and gate, k and v read q's. */
+    static constexpr int64_t kA4Split = 64, kA4Narrow = 16;
+    int64_t    a4_split = 0;      /* rows up to which the f16 kernel serves; 0: no decode band */
+    int64_t    a4_narrow = 0;     /* ...and up to which op_nar reads the bf16 row; 0: never */
+    rad_buf    a16 = 0;           /* the f16 copy, this linear's or `in_from`'s */
+    rad_op     op_a16 = 0, op_dec = 0, op_nar = 0;   /* op_a16 0: the copy is another's */
+    /* The decode band over `n` rows `x` of the input; operands as LinearQ's w4. */
+    void dec_issue(RadCtx* c, RadOperand x, RadOperand yo, int64_t n) const {
+        const bool narrow = n <= a4_narrow;
+        if (!narrow) {
+            if (op_a16) RAD_ISSUE_N(c, op_a16, n, x, brows(a16, n));
+            x = brows(a16, n);
+        }
+        RAD_ISSUE_N(c, narrow ? op_nar : op_dec, n, x, RAD_NONE, RAD_W(w), RAD_W(ws), yo,
+                    RAD_NONE, RAD_NONE);
+    }
     /* Reads another linear's int8 pair. q, k and v quantise the same norm output on the same
      * per-row grid, so with `in_from` set at declare this linear reads that linear's pair and
      * declares no quantiser of its own: one dispatch instead of three. */
@@ -146,12 +164,26 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
         if (!op) return RAD_E_INVAL;
         if (a4) {
             a4_split = std::min<int64_t>(kA4Split, g.max_tok);
-            a16 = decl_b(b, nm.f("%s.a16", base), RAD_F16, { a4_split, K });
-            if (!a16) return RAD_E_INVAL;
-            op_a16 = cast_op(b, a4_split, K, g.dtype, "f16", a, a16);
-            op_dec = decl_gemm_q(b, a4_split, N, K, RAD_SCALE_GROUP, w5 ? "w5a16" : "w4a16_asym", w,
-                                 ws, { a16 }, y);
-            if (!op_a16 || !op_dec) return RAD_E_INVAL;
+            const char* dt = w5 ? "w5a16" : "w4a16_asym";
+            if (!w5 && !std::strcmp(g.dtype, "bf16")) {   /* w5a16 takes f16 rows only */
+                a4_narrow = std::min<int64_t>(kA4Narrow, a4_split);
+                op_nar = decl_gemm_q(b, a4_narrow, N, K, RAD_SCALE_GROUP, dt, w, ws, { a }, y);
+                if (!op_nar) return RAD_E_INVAL;
+            }
+            if (a4_split > a4_narrow) {
+                /* the copy q made of the same rows, where q makes one at every height this reads it */
+                if (in_from && in_from->a16 && in_from->in == a && in_from->K == K &&
+                    in_from->a4_narrow <= a4_narrow) {
+                    a16 = in_from->a16;
+                } else {
+                    a16 = decl_b(b, nm.f("%s.a16", base), RAD_F16, { a4_split, K });
+                    if (!a16) return RAD_E_INVAL;
+                    op_a16 = cast_op(b, a4_split, K, g.dtype, "f16", a, a16);
+                    if (!op_a16) return RAD_E_INVAL;
+                }
+                op_dec = decl_gemm_q(b, a4_split, N, K, RAD_SCALE_GROUP, dt, w, ws, { a16 }, y);
+                if (!op_dec) return RAD_E_INVAL;
+            }
         }
         return RAD_OK;
     }
@@ -209,10 +241,7 @@ inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const {
             RAD_ISSUE_N(c, op_q, T, brows(a, T), brows(q8, T), brows(s8, T), RAD_NONE);
         gemm(c, y, T);
     } else if (a4 && T <= a4_split) {
-        /* the decode band: f16 copy of the input, the skinny kernel; operands as LinearQ's w4 */
-        RAD_ISSUE_N(c, op_a16, T, brows(a, T), brows(a16, T));
-        RAD_ISSUE_N(c, op_dec, T, brows(a16, T), RAD_NONE, RAD_W(w), RAD_W(ws), brows(y, T),
-                    RAD_NONE, RAD_NONE);
+        dec_issue(c, brows(a, T), brows(y, T), T);
     } else if (grouped()) {
         /* quant_act_i8g takes x, q, scale: no optional `asum`. */
         if (!shared_in)
@@ -225,9 +254,7 @@ inline void G4Linear::step(RadCtx* c, rad_buf a, rad_buf y, int64_t T) const {
 inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T) const {
     if (a4 && T <= a4_split) {
         /* the decode band reads no pair: the junction wrote the norm output into `in` instead */
-        RAD_ISSUE_N(c, op_a16, T, brows(in, T), brows(a16, T));
-        RAD_ISSUE_N(c, op_dec, T, brows(a16, T), RAD_NONE, RAD_W(w), RAD_W(ws), brows(y, T),
-                    RAD_NONE, RAD_NONE);
+        dec_issue(c, brows(in, T), brows(y, T), T);
         return;
     }
     RAD_ISSUE_N(c, op, T, brows(q8, T), brows(s8, T), RAD_W(w), RAD_W(ws),
@@ -236,9 +263,7 @@ inline void G4Linear::gemm(RadCtx* c, rad_buf y, int64_t T) const {
 
 inline void G4Linear::step_rows(RadCtx* c, rad_buf a, rad_buf y, int64_t r0, int64_t n) const {
     if (a4 && n <= a4_split) {
-        RAD_ISSUE_N(c, op_a16, n, brow_slice(a, r0, n, K), brows(a16, n));
-        RAD_ISSUE_N(c, op_dec, n, brows(a16, n), RAD_NONE, RAD_W(w), RAD_W(ws),
-                    brow_slice(y, r0, n, N), RAD_NONE, RAD_NONE);
+        dec_issue(c, brow_slice(a, r0, n, K), brow_slice(y, r0, n, N), n);
         return;
     }
     if (!quant && !grouped()) {

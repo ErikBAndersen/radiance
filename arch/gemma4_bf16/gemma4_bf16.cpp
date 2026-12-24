@@ -50,9 +50,10 @@ using namespace rad::arch;
  *
  * The linears on quant_act_i8g's grid (i8a8, a4 and its five-bit form) take the `_i8g` twins of the
  * three: the same junctions with a scale per (row, 128) instead of per row. An a4 linear reads no
- * int8 pair up to its decode band (G4Linear::kA4Split rows) but an f16 copy of the bf16 norm output
- * (`cast`, then w4a16_asym or w5a16), so there its junction also writes that norm output where the
- * unfused norm would, into the linear's input row, and the cast and the skinny GEMM run as before. */
+ * int8 pair up to its decode band (G4Linear::kA4Split rows) but the bf16 norm output (w4a16_asym
+ * over it or over an f16 `cast` of it, w5a16 over the cast), so there its junction also writes that
+ * norm output where the unfused norm would, into the linear's input row, and the skinny GEMM runs
+ * as before. */
 
 
 /* A linear's weight is its checkpoint's `X.weight`. Google's CT-INT4 (QAT) release ships

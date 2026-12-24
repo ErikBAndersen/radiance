@@ -1014,11 +1014,38 @@ void check_asym_step(RadBuilder& b, const Kit* pk, int rank, int world,
     CHECK_EQ(quants, want_quants);
 }
 
+/* Every GEMM of the f16 kernels over f16 rows reads a buffer a cast of the same step wrote before
+ * it, over the step's rows: the copy gate, k and v share is q's, made at this height. Returns how
+ * many read f16 rows; the others read bf16 ones. */
+int check_f16_rows_are_cast(RadBuilder& b, const Kit* pk, int rank, int world, int64_t rows) {
+    auto v = step_checked(b, pk, rank, world);
+    std::set<rad_buf> written;
+    int n_f16 = 0;
+    for (const auto& i : v[0]->issues) {
+        const RecOp* o = b.op_of(i.op);
+        if (!o) continue;
+        if (o->op == "cast" && pstr(o, "to") == "f16" && i.opd.size() > 1)
+            written.insert((rad_buf)i.opd[1].handle);
+        if (o->op != "gemm_nt_q" || i.opd.empty()) continue;
+        const std::string dt = pstr(o, "dtype");
+        if (dt != "w4a16_asym" && dt != "w5a16") continue;
+        const rad_buf x = (rad_buf)i.opd[0].handle;
+        const uint32_t xdt = b.bufs[(size_t)x - 1].d.dtype;
+        CHECK_EQ(i.opd[0].rows, rows);
+        CHECK_EQ(o->reads[0], x);
+        CHECK_EQ(written.count(x), (size_t)(xdt == RAD_F16 ? 1 : 0));
+        if (xdt == RAD_F16) ++n_f16;
+        else CHECK_EQ(dt, std::string("w4a16_asym"));   /* w5a16 takes f16 rows only */
+    }
+    return n_f16;
+}
+
 }  /* namespace */
 
 /* Per layer seven linears, each on the asymmetric u4 grid: quant_act_i8g over the norm output,
- * gemm_nt_q at w4a8i8_asym for prefill and the a16 split (an f16 cast, gemm_nt_q at
- * w4a16_asym under 64 rows) for decode; the views' planes and shapes; gate, k and v keeping
+ * gemm_nt_q at w4a8i8_asym for prefill and w4a16_asym up to 64 rows for decode, over the bf16 input
+ * row itself up to 16 rows and over an f16 cast of it above, gate, k and v reading q's; the views'
+ * planes and shapes; gate, k and v keeping
  * their own quantisers (an a4 q writes no pair below its decode band); the fused gate/up concat
  * quantised in the checkpoint's row order; a decode step issuing only the f16 band and a 200-row
  * prefill only the int8 one. */
@@ -1031,10 +1058,12 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
 
         /* Per linear: the codes view, the joined scale+zero view, the quantiser, the int8 GEMM,
-         * the f16 cast and the decode GEMM. */
+         * the decode GEMM over the bf16 row, the f16 cast (q's, o's, gate_up's and down's) and the
+         * decode GEMM over it. */
         CHECK_EQ(count_op(b, "quant_act_i8g"), 56);        /* 7 linears x 8 layers */
-        CHECK_EQ(count_op(b, "cast"), 56);
-        int a8 = 0, a16 = 0;
+        CHECK_EQ(count_op(b, "cast"), 32);
+        const auto a_dtype = [&b](rad_buf h) { return b.bufs[(size_t)h - 1].d.dtype; };
+        int a8 = 0, a16 = 0, nar = 0;
         for (const RecOp& o : b.ops) {
             if (o.op != "gemm_nt_q") continue;
             const std::string dt = pstr(&o, "dtype");
@@ -1042,15 +1071,19 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
                 ++a8;
                 CHECK_EQ(pint(&o, "group"), (int)rad::arch::RAD_SCALE_GROUP);
             } else if (dt == "w4a16_asym") {
-                ++a16;
                 const RecParam* m = param(&o, "M");
                 REQUIRE(m != nullptr);
-                CHECK_EQ(m->ihi, 64LL);
+                REQUIRE_EQ(o.reads.size(), (size_t)1);
+                const bool narrow = a_dtype(o.reads[0]) == RAD_BF16;
+                if (!narrow) CHECK_EQ(a_dtype(o.reads[0]), (uint32_t)RAD_F16);
+                CHECK_EQ(m->ihi, narrow ? 16LL : 64LL);
+                ++(narrow ? nar : a16);
             }
             CHECK(param(&o, "pb1") == nullptr);
         }
         CHECK_EQ(a8, 56);
         CHECK_EQ(a16, 56);
+        CHECK_EQ(nar, 56);
 
         /* The views: codes u4, the joined scale+zero f16 over the same row. Row-sharded weights
          * cut N; o_proj and down are cut along K in whole scale groups. */
@@ -1074,10 +1107,15 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         CHECK_EQ(find_w(b, "blk.0.attn_norm.weight")->d.dtype, (uint32_t)RAD_F32);
         CHECK(find_w(b, "v.patch.weight") == nullptr);
 
-        /* The steps: a decode batch inside the a16 band issues only cast + w4a16_asym per linear;
-         * a 200-row prefill issues only quant_act_i8g + w4a8i8_asym. */
-        auto dec = kit(b, { 1, 1, 1, 1 }, {});
-        check_asym_step(b, dec.get(), world - 1, world, 56, 0, "w4a16_asym");
+        /* The steps: up to 16 rows a decode batch issues only w4a16_asym per linear, over the bf16
+         * row; from there to 64 also the four casts a layer; a 200-row prefill issues only
+         * quant_act_i8g + w4a8i8_asym. */
+        for (const int rows : { 1, 4, 16, 17, 32, 64 }) {
+            auto dec = kit(b, {}, { rows });
+            check_asym_step(b, dec.get(), world - 1, world, rows <= 16 ? 0 : 32, 0, "w4a16_asym");
+            CHECK_EQ(check_f16_rows_are_cast(b, dec.get(), world - 1, world, rows),
+                     rows <= 16 ? 0 : 56);
+        }
         auto pf = kit(b, {}, { 200 });
         check_asym_step(b, pf.get(), world - 1, world, 0, 56, "w4a8i8_asym");
     }
@@ -1162,6 +1200,27 @@ TEST(museglimmer_ct_serves_a_bf16_container_as_the_bf16_plugin_does) {
         CHECK_PASSES(b, v);
         CHECK_LINT(b, v[0].get());
         CHECK_EQ(join(issued_ops(b, *v[0])), join(trunk_step(8, world)));
+    }
+}
+
+/* A u4 q makes no f16 copy up to 16 rows, so a five-bit gate, k or v beside it, which reads f16
+ * rows at every height, keeps a cast of its own; beside a five-bit q a u4 one reads q's copy. */
+TEST(museglimmer_ct_shares_the_f16_copy_only_where_q_makes_one) {
+    const RadEncoding u4 = muse_a4_enc(RAD_U4), u5 = muse_a4_enc(RAD_U5);
+    for (const bool q5 : { false, true }) {
+        RadBuilder b;
+        b.encs = { { "attn_q.", q5 ? u5 : u4 },      { "attn_gate.", q5 ? u4 : u5 },
+                   { "attn_k.", q5 ? u4 : u5 },      { "attn_v.", q5 ? u4 : u5 },
+                   { "attn_output.", u4 },           { "ffn_gate_up.", u4 },
+                   { "ffn_down.", u4 } };
+        RadBuildCtx ctx = muse_ctx(0, 1);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
+        for (const int rows : { 4, 40 }) {
+            auto dec = kit(b, {}, { rows });
+            /* f16 rows a layer: the five-bit ones at 4 rows, all seven at 40 */
+            CHECK_EQ(check_f16_rows_are_cast(b, dec.get(), 0, 1, rows),
+                     8 * (rows > 16 ? 7 : q5 ? 1 : 3));
+        }
     }
 }
 
