@@ -287,7 +287,8 @@ public:
     HttpTransport(const HttpTransport&) = delete;
     HttpTransport& operator=(const HttpTransport&) = delete;
 
-    /* Blocks until stop(). Returns RAD_OK, or negative if the bind failed. */
+    /* Blocks until stop(). Returns RAD_OK, or negative if the bind failed. A port held only by
+     * connections an earlier server left on it is waited for, for about a minute. */
     int  serve(const Router& r, const TransportOptions& o);
     void stop();
 

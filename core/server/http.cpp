@@ -7,15 +7,20 @@
 #include "cpp-httplib/httplib.h"
 
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <sys/socket.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <list>
 #include <mutex>
 #include <system_error>
@@ -504,14 +509,19 @@ private:
 /* ------------------------------------------------------------------ the httplib binding */
 
 struct HttpTransport::Impl {
-    httplib::Server  svr;
-    std::atomic<int> port{0};
+    httplib::Server   svr;
+    std::atomic<int>  port{0};
+    std::atomic<bool> stopped{false};   /* stop() was called; ends serve()'s wait for the port */
 };
 
 HttpTransport::HttpTransport() : impl_(new Impl) {}
 HttpTransport::~HttpTransport() { stop(); }
 
-void HttpTransport::stop() { if (impl_) impl_->svr.stop(); }
+void HttpTransport::stop() {
+    if (!impl_) return;
+    impl_->stopped.store(true);
+    impl_->svr.stop();
+}
 
 /* 0 until the accept loop runs: before that httplib's stop() is a no-op, and a caller that
  * stopped a server it believed up would wait forever. */
@@ -705,6 +715,75 @@ static bool is_socket_upgrade(const httplib::Request& q) {
     return q.get_header_value("Sec-WebSocket-Version") == "13";
 }
 
+/* Whether binding `a` conflicts with a listener on `b`, both in IPv6 form (IPv4 as
+ * ::ffff:a.b.c.d). A listener on :: is taken to accept IPv4 too: the kernel's table does not say
+ * when one is IPv6 only. */
+static bool addresses_overlap(const in6_addr& a, const in6_addr& b) {
+    if (IN6_IS_ADDR_UNSPECIFIED(&a) || IN6_IS_ADDR_UNSPECIFIED(&b)) return true;
+    if (IN6_IS_ADDR_V4MAPPED(&a) && IN6_IS_ADDR_V4MAPPED(&b)) {
+        static const uint8_t any[4] = {};
+        if (!memcmp(a.s6_addr + 12, any, 4) || !memcmp(b.s6_addr + 12, any, 4)) return true;
+    }
+    return IN6_ARE_ADDR_EQUAL(&a, &b);
+}
+
+/* For a port whose bind failed with EADDRINUSE: true when no socket listens on it at an address
+ * of `host`, so what holds it are connections of a server that has ended. Reads Linux's socket
+ * tables, which list every user's sockets in this network namespace. False where they cannot be
+ * read. A connect() would not do: it reaches one address of a wildcard, and takes a connection
+ * of the server it finds. */
+static bool only_leftovers_hold(const std::string& host, int port) {
+    std::vector<in6_addr> ours;
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* found = nullptr;
+    if (getaddrinfo(host.empty() ? nullptr : host.c_str(), "0", &hints, &found) != 0) return false;
+    auto mapped = [](const void* v4) {
+        in6_addr a{};
+        a.s6_addr[10] = a.s6_addr[11] = 0xff;
+        memcpy(a.s6_addr + 12, v4, 4);
+        return a;
+    };
+    for (const addrinfo* i = found; i; i = i->ai_next) {
+        if (i->ai_family == AF_INET)
+            ours.push_back(mapped(&((const sockaddr_in*)i->ai_addr)->sin_addr));
+        else if (i->ai_family == AF_INET6)
+            ours.push_back(((const sockaddr_in6*)i->ai_addr)->sin6_addr);
+    }
+    freeaddrinfo(found);
+
+    for (const char* table : {"/proc/net/tcp", "/proc/net/tcp6"}) {
+        std::ifstream f(table);
+        std::string line;
+        if (!std::getline(f, line)) {   /* the column titles */
+            if (!strcmp(table, "/proc/net/tcp6")) continue;   /* a kernel without IPv6 */
+            return false;
+        }
+        while (std::getline(f, line)) {
+            /* "sl: local:port remote:port state ...": hex, an address as words in host order. */
+            char addr[33];
+            unsigned p = 0, state = 0;
+            if (sscanf(line.c_str(), " %*[0-9]: %32[0-9A-Fa-f]:%x %*[0-9A-Fa-f]:%*x %x", addr, &p,
+                       &state) != 3)
+                return false;
+            if (state != 0x0A /* TCP_LISTEN */ || (int)p != port) continue;
+            unsigned w[4] = {};
+            const int words = sscanf(addr, "%8x%8x%8x%8x", &w[0], &w[1], &w[2], &w[3]);
+            in6_addr theirs{};
+            if (words == 4) memcpy(theirs.s6_addr, w, sizeof w);
+            else if (words == 1) theirs = mapped(w);
+            else return false;
+            for (const in6_addr& a : ours)
+                if (addresses_overlap(a, theirs)) return false;
+        }
+    }
+    return true;
+}
+
+/* How long serve() waits for the connections a server left on its port: Linux holds one in
+ * TIME_WAIT for 60 s, plus up to about 4 s of timer rounding. */
+static constexpr std::chrono::seconds kLeftoverWait{70};
+
 int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     auto& svr = impl_->svr;
 
@@ -721,10 +800,12 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     svr.set_tcp_nodelay(true);
     /* httplib's default socket option is SO_REUSEPORT where the platform has it. With it, a
      * second server of the same user binds the port this one listens on without an error, and
-     * the kernel splits the connections between the two; and the TIME_WAIT connections this
-     * server leaves on its port refuse a program that binds with SO_REUSEADDR alone until they
-     * expire. SO_REUSEADDR alone still lets a restart bind over the last run's TIME_WAIT
-     * connections, and refuses the bind of a port with a live listener. */
+     * the kernel splits the connections between the two. SO_REUSEADDR alone refuses the bind of
+     * a port with a live listener, and lets a restart bind over the last run's TIME_WAIT
+     * connections if that run set SO_REUSEADDR as well. A server that set SO_REUSEPORT alone
+     * (Radiance up to 2.12.1) leaves connections that refuse the bind until they expire; the bind
+     * below waits for them. Setting both options would bind over them at once, but would also
+     * let a later server that sets SO_REUSEPORT share the port. */
     svr.set_socket_options([](socket_t sock) {
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
     });
@@ -1142,11 +1223,39 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
     /* Bind once: binding a named port and then any port would leave the first socket bound and
      * unused. */
-    const int port = o.port == 0 ? svr.bind_to_any_port(o.host.c_str())
-                     : svr.bind_to_port(o.host.c_str(), o.port) ? o.port : -1;
-    if (port <= 0) {
-        RAD_ERR("server: cannot bind %s:%d", o.host.c_str(), o.port);
-        return RAD_E_IO;
+    int port = -1;
+    bool waited = false;
+    const auto give_up = std::chrono::steady_clock::now() + kLeftoverWait;
+    for (;;) {
+        /* httplib reports only that it failed; errno is still that of its bind() or listen(). */
+        errno = 0;
+        port = o.port == 0 ? svr.bind_to_any_port(o.host.c_str())
+               : svr.bind_to_port(o.host.c_str(), o.port) ? o.port : -1;
+        /* A stop() from here on closes the socket and listen_after_bind() returns; one that came
+         * before the bind found no socket to close. */
+        if (impl_->stopped.load()) { svr.stop(); return RAD_OK; }
+        if (port > 0) break;
+        if (errno != EADDRINUSE) {
+            RAD_ERR("server: cannot bind %s:%d", o.host.c_str(), o.port);
+            return RAD_E_IO;
+        }
+        if (!only_leftovers_hold(o.host, o.port)) {
+            RAD_ERR("server: cannot bind %s:%d: the port is in use", o.host.c_str(), o.port);
+            return RAD_E_IO;
+        }
+        if (std::chrono::steady_clock::now() >= give_up) {
+            RAD_ERR("server: cannot bind %s:%d: nothing listens on the port, but connections an "
+                    "earlier server left on it still hold it", o.host.c_str(), o.port);
+            return RAD_E_IO;
+        }
+        if (!waited)
+            RAD_WARN("server: nothing listens on %s:%d, but connections an earlier server left on "
+                     "it still hold it; waiting up to %d s for them to expire", o.host.c_str(),
+                     o.port, (int)kLeftoverWait.count());
+        waited = true;
+        /* A failed bind marks httplib's server as ended, and only its stop() lifts that. */
+        svr.stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
     impl_->port.store(port);
     RAD_INFO("server: listening on http://%s:%d (%d threads, up to %zu)", o.host.c_str(), port,

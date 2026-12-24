@@ -15,10 +15,20 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-/* A loopback connection that gives up on a read after `timeout_s`, or -1. */
-static int dial(int port, int timeout_s) {
+/* A loopback connection that gives up on a read after `timeout_s`, or -1. From the client port
+ * `from`, or any for 0. */
+static int dial(int port, int timeout_s, int from = 0) {
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+    if (from) {
+        const int one = 1;
+        ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        sockaddr_in me{};
+        me.sin_family = AF_INET;
+        me.sin_port = htons((uint16_t)from);
+        me.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (::bind(fd, (const sockaddr*)&me, sizeof me) < 0) { ::close(fd); return -1; }
+    }
     timeval tv{};
     tv.tv_sec = timeout_s;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
@@ -1022,8 +1032,8 @@ TEST(api_key_gate_sets_authenticated_on_exempt_routes_only_with_valid_key) {
     th.join();
 }
 
-/* A port another server listens on is refused at the bind, and the TIME_WAIT connections a
- * stopped server leaves on its port do not hold the port. httplib's default socket option,
+/* A port another server listens on is refused at the bind, and the TIME_WAIT connections this
+ * server leaves on its port when it stops do not hold the port. httplib's default socket option,
  * SO_REUSEPORT, has both the other way round: a second server binds the port and the kernel
  * splits the connections between the two, and a program that binds with SO_REUSEADDR alone (as
  * llama.cpp's server and Python's http.server do) is refused until the TIME_WAIT expires. */
@@ -1091,6 +1101,136 @@ TEST(a_port_in_use_is_refused_and_a_stopped_servers_time_wait_is_not) {
     CHECK_EQ(again.port(), opt.port);
     again.stop();
     t.join();
+}
+
+/* A listener as Radiance up to 2.12.1 opened it, with SO_REUSEPORT alone, on `addr` and any port,
+ * or -1. */
+static int old_listener(in_addr_t addr, int* port) {
+    const int s = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    const int one = 1;
+    ::setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(addr);
+    socklen_t n = sizeof a;
+    if (::bind(s, (const sockaddr*)&a, sizeof a) < 0 || ::listen(s, 8) < 0 ||
+        ::getsockname(s, (sockaddr*)&a, &n) < 0) { ::close(s); return -1; }
+    *port = ntohs(a.sin_port);
+    return s;
+}
+
+/* Closes one connection of listener `s` from the server's end, which leaves it in TIME_WAIT, and
+ * then the listener. Returns the client's port, or 0. */
+static int leave_time_wait(int s, int port) {
+    const int c = dial(port, 2);
+    const int a = c < 0 ? -1 : ::accept(s, nullptr, nullptr);
+    sockaddr_in me{};
+    socklen_t n = sizeof me;
+    const bool ok = a >= 0 && ::getsockname(c, (sockaddr*)&me, &n) == 0;
+    if (a >= 0) ::close(a);
+    char b;
+    const bool closed = ok && ::recv(c, &b, 1, 0) == 0;
+    if (c >= 0) ::close(c);
+    ::close(s);
+    return closed ? ntohs(me.sin_port) : 0;
+}
+
+/* serve() on a thread, for the binds that wait. */
+struct Serving {
+    HttpTransport     tr;
+    std::atomic<bool> done{false};
+    int               rc = 1;
+    std::thread       th;
+
+    Serving(const Router& router, const std::string& host, int port) {
+        TransportOptions o;
+        o.host = host;
+        o.port = port;
+        o.n_threads = 2;
+        th = std::thread([this, &router, o] { rc = tr.serve(router, o); done.store(true); });
+    }
+    ~Serving() {
+        while (!done.load()) {
+            tr.stop();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        th.join();
+    }
+    /* Until serve() listens or returns, for at most `ms`. */
+    void settle(int ms) {
+        for (int i = 0; i < ms / 5 && !done.load() && tr.port() == 0; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    bool waits() const { return !done.load() && tr.port() == 0; }
+};
+
+/* TIME_WAIT connections of a listener that set SO_REUSEPORT alone refuse a bind with
+ * SO_REUSEADDR for 60 s, with nothing listening on the port. The server waits for them, and
+ * listens once they are gone. A connection attempt from the client's old port ends one early:
+ * the kernel answers it out of TIME_WAIT, and the client resets what it does not know. A
+ * listener on another address of the port changes nothing. */
+TEST(the_time_wait_of_an_old_server_is_waited_for) {
+    Router router;
+    int port = 0;
+    const int s = old_listener(INADDR_LOOPBACK, &port);
+    REQUIRE(s >= 0);
+    const int client = leave_time_wait(s, port);
+    REQUIRE(client > 0);
+
+    const int other = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
+    REQUIRE(::bind(other, (const sockaddr*)&a, sizeof a) == 0 && ::listen(other, 8) == 0);
+
+    Serving next(router, "127.0.0.1", port);
+    next.settle(600);
+    CHECK(next.waits());
+    const int fd = dial(port, 2, client);
+    if (fd >= 0) ::close(fd);
+    next.settle(70000);
+    CHECK_EQ(next.tr.port(), port);
+    ::close(other);
+}
+
+/* stop() ends that wait: no socket is open yet that it could close. */
+TEST(stop_ends_the_wait_for_an_old_servers_time_wait) {
+    Router router;
+    int port = 0;
+    const int s = old_listener(INADDR_LOOPBACK, &port);
+    REQUIRE(s >= 0);
+    REQUIRE(leave_time_wait(s, port) > 0);
+    Serving next(router, "127.0.0.1", port);
+    next.settle(300);
+    CHECK(next.waits());
+    next.tr.stop();
+    next.settle(2000);
+    CHECK(next.done.load());
+    CHECK_EQ(next.rc, RAD_OK);
+}
+
+/* A listener that is still there is refused at once, not waited for and not shared with, whether
+ * or not old connections are on the port too, and on every address that overlaps the server's. */
+TEST(a_live_listener_of_an_old_server_is_refused_at_once) {
+    Router router;
+    const struct { in_addr_t old; const char* host; } cases[] = {
+        {INADDR_LOOPBACK, "127.0.0.1"},
+        {INADDR_ANY, "127.0.0.1"},
+        {INADDR_LOOPBACK + 1, "0.0.0.0"},
+    };
+    for (const auto& c : cases) {
+        int port = 0;
+        const int s = old_listener(c.old, &port);
+        REQUIRE(s >= 0);
+        if (c.old != INADDR_LOOPBACK + 1) CHECK(leave_time_wait(::dup(s), port) > 0);
+        Serving next(router, c.host, port);
+        next.settle(2000);
+        CHECK(next.done.load());
+        CHECK(next.rc < 0);
+        ::close(s);
+    }
 }
 
 RAD_TEST_MAIN()
