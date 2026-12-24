@@ -12,10 +12,12 @@ verify and draft passes). The CPU reads the same bytes from its own DRAM while t
 the experts that live in VRAM.
 
 It serves one layer form: MoeQ (`arch/common/rad_block_moe_q.h`) with int8 rotated experts read at
-`i8a8h` for both projections, two parity classes, no protected experts, no trellis gate_up and a
-gather that does not read the scatter's inverse. Every other layer and model is untouched. Recipes
-that produce the form use `rtn codes=i8 group=128 scale=bf16 transform=fwht128` for the routed
-experts, as `data/recipes/q36-35b-a3b-iq8r.recipe` does.
+`i8a8h` for both projections, two parity classes, no protected experts, no trellis gate_up, the
+plain `silu(gate) * up` between the projections (a layer that clamps that product, as Ling-3.0-flash
+does in its last seven, stays on the card and a line says so) and a gather that does not read the
+scatter's inverse. Every other layer and model is untouched. Recipes that produce the form use
+`rtn codes=i8 group=128 scale=bf16 transform=fwht128` for the routed experts, as
+`data/recipes/q36-35b-a3b-iq8r.recipe` does.
 
 Per routed layer and rank (`core/runtime/cputail.h`):
 

@@ -69,6 +69,7 @@
 #include "rad_block_glm_router.h"
 #include "rad_device.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2747,6 +2748,19 @@ inline int MoeQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l,
     ct_ok = ct_ok && ncls == 2 && prot.empty() && !act_bf16() && !gu_trellis && n_reg > 0 &&
             !gather_inv && !op_gu_bias && !op_dn_bias && c.swiglu_alpha == 0.0 &&
             ct_wq[0] % RAD_SCALE_GROUP == 0 && ct_wq[1] % RAD_SCALE_GROUP == 0;
+    /* The CPU computes the plain silu(gate) * up between the projections, and so does the card's
+     * recompute of a late answer. A clamped product (swiglu_limit), SiTU's or an ungated arm's is
+     * another function, so its layer stays on the card. `swiglu_step` names only the place of a
+     * clamp and changes nothing without one. */
+    if (ct_ok && (std::strcmp(gact, "silu") != 0 || c.swiglu_limit != 0.0)) {
+        ct_ok = false;
+        static std::atomic<bool> told{ false };
+        const char* env = std::getenv("RADIANCE_CPU_TAIL");
+        if (env && std::atoi(env) > 0 && !told.exchange(true))
+            fprintf(stderr, "radiance: cpu tail: layer %d stays on the card: its experts' product is "
+                            "'%s' with limit %g, and the CPU computes the plain silu(gate) * up only "
+                            "(said once a process)\n", l, gact, act_limit);
+    }
     if (ct_ok) {
         ct_parts.assign((size_t)(n_reg * 4), 0);
         for (int64_t s = 0; s < n_reg; ++s) {
