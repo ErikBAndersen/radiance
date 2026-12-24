@@ -20439,6 +20439,17 @@ TEST(qwen4exp_finds_its_dflash2_drafter_and_leaves_a_malformed_one_out) {
         CHECK(qwen4exp_fp8::g_model[0].have_df);
         CHECK_EQ(qwen4exp_fp8::g_model[0].n_taps, 3);
     }
+    /* The draft head is a copy of the target's head, under the name the target's format gives it. */
+    for (const char* gguf : { "0", "1" }) {
+        MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+        mk.set("gguf_source", gguf);
+        RadBuilder b;
+        RadBuildCtx ctx = qwen4exp_ctx(0, 1, 64, 4, 7, 200000);
+        REQUIRE_EQ(stderr_of_rc([&] { return qwen4exp_fp8::declare(&b, mk.meta(), &ctx); }), RAD_OK);
+        const RecMap* head = find_map(b, "dflash.draft_head.weight");
+        REQUIRE(head != nullptr && head->src.size() == 1);
+        CHECK_EQ(head->src[0], std::string(gguf[0] == '1' ? "output.weight" : "lm_head.weight"));
+    }
     {   /* absent: the fixture's MTP head is the default, and without it nothing */
         MetaKV mk(qwen4exp_meta());
         RadArchProbe p{};
