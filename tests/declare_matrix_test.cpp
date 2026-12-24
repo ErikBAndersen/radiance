@@ -385,6 +385,47 @@ MetaKV qwen35_27b_meta(bool with_df2, const char* quant = "fp8_e4m3") {
     return kv;
 }
 
+/* prism-ml's Ternary Bonsai: the 2B (tied head, Hv = Hk, 512-wide basis) and 2.5 27B (the 27B's
+ * geometry, 1024-wide, an MTP block). */
+MetaKV bonsai_meta(bool big) {
+    MetaKV kv = qwen35_27b_meta(false, "w2a8_hadamard");
+    kv.set("quantization_config.quant_method", "w2a8")
+      .set("quantization_config.fmt", "hadamard")
+      .set("quantization_config.hadamard_block", big ? "1024" : "512");
+    if (big) {
+        kv.set("qwen35.nextn_predict_layers", "1");
+        return kv;
+    }
+    kv.m.name      = "matrix-bonsai-2b";
+    kv.m.n_embd    = 2048;
+    kv.m.n_head    = 8;
+    kv.m.n_head_kv = 2;
+    kv.m.n_ff      = 6144;
+    kv.set("qwen35.ssm.time_step_rank", "16").set("qwen35.ssm.inner_size", "2048");
+    return kv;
+}
+
+/* The Q2_0 import's encoding, and the shipped recipe's MTP block, here after four layers. */
+const char* kBonsaiRecipe =
+    "blk.4.attn_qg.weight       rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "blk.4.attn_k.weight        rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "blk.4.attn_v.weight        rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "blk.4.attn_output.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "blk.4.ffn_gate_up.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "blk.4.ffn_down.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "mtp.fc.weight              rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "mtp.draft_head.weight      rtn codes=u2 zero=u8 group=128 scale=f16\n"
+    "blk.*.attn_qg.weight       rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.attn_k.weight        rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.attn_v.weight        rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.attn_output.weight   rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.ssm_inz.weight       rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.ssm_out.weight       rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.ffn_gate_up.weight   rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.ffn_down.weight      rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "token_embd.weight          rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "output.weight              rtn table=-1;0;1;2 group=128 scale=bf16\n";
+
 MetaKV qwen35_35b_moe_meta(const char* quant = "fp8_e4m3") {
     RadModelMeta m{};
     m.arch_id       = "qwen35moe";
@@ -693,6 +734,31 @@ TEST(declare_matrix_qwen35_dense_and_moe) {
                                qwen35_35b_moe_meta("w8a8_fwht128"), iq8r, kv, 1);
         }
     }
+}
+
+/* A trunk in a Hadamard basis wider than fwht128's, one card (the plugin refuses more). */
+TEST(declare_matrix_qwen35_ternary_in_a_hadamard_basis) {
+    std::string kdir;
+    const auto libs = discover_gpu_libs(&kdir);
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d") continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        std::string why;
+        CompiledRecipe r;
+        REQUIRE(r.load_text(kBonsaiRecipe, "inline:bonsai", env.reg, &why));
+        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+            check_declare_case(env, "bonsai-2b", "qwen35_fp8", bonsai_meta(false), r, kv, 1);
+            check_declare_case(env, "bonsai-27b", "qwen35_fp8", bonsai_meta(true), r, kv, 1);
+            check_declare_case(env, "bonsai-27b-mtp", "qwen35_fp8", bonsai_meta(true), r, kv, 1,
+                               /*max_spec=*/3);
+        }
+    }
+    if (tested == 0) SKIP("the two-bit table form's device kernels are libr4d's");
 }
 
 TEST(declare_matrix_gemma4) {

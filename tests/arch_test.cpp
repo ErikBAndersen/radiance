@@ -12710,6 +12710,134 @@ TEST(qwen35_w8a8_steps_lint_clean_with_its_mtp_head_and_a_dflash2_drafter) {
 
 namespace {
 
+/* prism-ml's Ternary Bonsai as its Q2_0 GGUFs import: the trunk, the token table and the head are
+ * u2 codes over {-1, 0, 1, 2} in a Hadamard basis 1024 columns wide, an MTP block (blk.8 after the
+ * fixture's eight layers) rotated int8 as the recipe makes it. */
+MetaKV q35_hadamard_meta() {
+    MetaKV k = q35w8a8_meta();
+    k.m.quant = "w2a8_hadamard";
+    k.set("quantization_config.quant_method", "w2a8").set("quantization_config.fmt", "hadamard")
+     .set("quantization_config.hadamard_block", "1024");
+    return k;
+}
+
+RadEncoding ternary_enc() {
+    RadEncoding e = rad_enc_affine(RAD_U2, RAD_BF16, 1, 128);
+    rad_enc_add_table(&e, "table", RAD_I8, 1, 4);
+    return e;
+}
+
+int q35_hadamard_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
+    RadEncoding i8 = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8.transform, "fwht128");
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    b->encs = { { "mtp.draft_head", u2 }, { "mtp.fc", i8 }, { "blk.8.", i8 } };
+    for (const char* t : { "attn_qg.weight", "attn_k.weight", "attn_v.weight",
+                           "attn_output.weight", "ssm_inz.weight", "ssm_out.weight",
+                           "ffn_gate_up.weight", "ffn_down.weight", "token_embd.weight",
+                           "output.weight" })
+        b->encs.push_back({ t, ternary_enc() });
+    return qwen35_w8a8::declare(b, meta, ctx);
+}
+
+}  /* namespace */
+
+/* Every trunk linear reads unrotated int8 codes of a row that had_rotate put into the weights'
+ * basis: one rotation and one quantiser for q, k and v, and one for every other linear (per layer
+ * four), a rotation back behind the token table and one ahead of the head. The MTP block's own
+ * linears stay on fwht128 and are fed by the fused producers. */
+TEST(qwen35_hadamard_trunk_rotates_each_linears_input_once) {
+    MetaKV mk = q35_hadamard_meta();
+    RadBuilder b;
+    RadBuildCtx ctx = spec_ctx(0, 1, 3);
+    REQUIRE_EQ(q35_hadamard_declare(&b, mk.meta(), &ctx), RAD_OK);
+    for (const char* n : { "hadamard.signs.5120", "hadamard.signs.6144", "hadamard.signs.17408" })
+        CHECK(find_w(b, n) != nullptr);
+    CHECK(find_b(b, "h.q") == nullptr);
+
+    auto count = [&](const RadCtx& c, const char* op, const char* dtype) {
+        int n = 0;
+        for (const RecIssue& i : c.issues) {
+            const RecOp* o = b.op_of(i.op);
+            n += o && o->op == op && (!dtype || pstr(o, "dtype") == dtype);
+        }
+        return n;
+    };
+    const auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    const auto v = run_passes(b, qwen35_w8a8::step, { dec.get() });
+    CHECK_PASSES(b, v);
+    const int layers = 8;
+    CHECK_EQ(count(*v[0], "had_rotate", nullptr), 4 * layers + 2);
+    CHECK_EQ(count(*v[0], "quant_act_i8g", nullptr), 4 * layers);
+    CHECK_EQ(count(*v[0], "gemm_nt_q", "i8a8"), 2 * 4 + 6 * 2 + 8 * 2);
+    CHECK_EQ(count(*v[0], "gemm_nt_q", "i8a8h"), 0);
+
+    const auto ver  = kit(b, { 4, 4, 4, 4 }, {});
+    const auto hist = history_pass(b, *ver);
+    const auto next = round_pass(b, 4, 2);
+    const auto m = run_passes(b, qwen35_w8a8::step, { ver.get(), hist.get(), next.get() });
+    CHECK_PASSES(b, m);
+    for (int p : { 1, 2 }) {
+        CHECK_EQ(count(*m[p], "gemm_nt_q", "i8a8"), 0);
+        CHECK(count(*m[p], "gemm_nt_q", "i8a8h") > 0);
+        CHECK_EQ(count(*m[p], "had_rotate", nullptr), 2);   /* the table's rows, the head's row */
+    }
+}
+
+/* Every engine step lints clean on one card, prefill and mixed steps included. */
+TEST(qwen35_hadamard_steps_lint_clean_with_its_mtp_head) {
+    MetaKV mk = q35_hadamard_meta();
+    RadBuilder b;
+    RadBuildCtx ctx = spec_ctx(0, 1, 3);
+    REQUIRE_EQ(q35_hadamard_declare(&b, mk.meta(), &ctx), RAD_OK);
+    const auto pre = kit(b, {}, { 32, 32 });
+    const auto mix = kit(b, { 1, 4 }, { 6 });
+    for (const Kit* k : { pre.get(), mix.get() }) {
+        const auto v = run_passes(b, qwen35_w8a8::step, { k });
+        CHECK_PASSES(b, v);
+    }
+}
+
+TEST(qwen35_hadamard_trunk_refuses_what_would_read_the_wrong_basis) {
+    MetaKV mk = q35_hadamard_meta();
+    {   /* two ranks: a slice of a rotated row has no meaning */
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx(0, 2);
+        CHECK_EQ(stderr_of_rc([&] { return q35_hadamard_declare(&b, mk.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {   /* a DFlash2 drafter reads the trunk's table and head as they are */
+        MetaKV df = with_dflash2(q35_hadamard_meta());
+        RadBuilder b;
+        RadBuildCtx ctx = spec_ctx(0, 1, 7);
+        CHECK_EQ(stderr_of_rc([&] { return q35_hadamard_declare(&b, df.meta(), &ctx); }),
+                 RAD_E_UNSUPPORTED);
+    }
+    {   /* a weight rotated again, by fwht128 */
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        RadEncoding e = ternary_enc();
+        rad_enc_copy_str(e.transform, "fwht128");
+        const auto declare = [&] {
+            w8a8_encs(&b, false);
+            b.encs.insert(b.encs.begin(), { "ffn_down.weight", e });
+            return qwen35_w8a8::declare(&b, mk.meta(), &ctx);
+        };
+        CHECK_EQ(stderr_of_rc(declare), RAD_E_DTYPE);
+    }
+    {   /* a basis that does not divide a width */
+        MetaKV odd = q35_hadamard_meta();
+        odd.set("quantization_config.hadamard_block", "4096");
+        RadBuilder b;
+        RadBuildCtx ctx = build_ctx();
+        CHECK_EQ(stderr_of_rc([&] { return q35_hadamard_declare(&b, odd.meta(), &ctx); }),
+                 RAD_E_SHAPE);
+    }
+}
+
+namespace {
+
 /* Split target as prepared by vhead.py; each class covers complete tiles on both TP ranks. */
 void q35_split_head(RadBuilder& b, bool draft, int draft_group = 128) {
     w8a8_encs(&b);

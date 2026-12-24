@@ -172,6 +172,9 @@ inline int MlpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, cons
     const char* down_base = nm.f("blk.%d.ffn_down", l);
     RAD_ARCH_TRY(down.probe(b, nm, g, down_base, { src.down }));
     gq_ffn.fuse_clamped = swiglu_quant && !situ;
+    /* With no code pair to write, the down projection quantises the product itself (LinearQ::op_q),
+     * behind its rotation in a Hadamard basis (ActQ::had). */
+    gq_ffn.silu_only = !g.w_bf16 && !w.ffn.cq();
     if (situ) {
         gq_ffn.silu_only = true;
         if (situ_gate_cap > 0) gq_ffn.situ_beta = situ_gate_cap;

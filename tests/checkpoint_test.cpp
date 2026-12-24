@@ -2770,6 +2770,87 @@ TEST(a_qwen35_gguf_opens_as_its_release) {
     CHECK(has(errs.text(), "'blk.0.surprise.weight' is no tensor"));
 }
 
+/* The same with prism.hadamard.*, as Prism's Ternary Bonsai files carry it: the folded ssm_out keeps
+ * its grouped order, the signs become tensors and the descriptor names the basis; metadata that says
+ * anything else is refused. */
+TEST(a_hadamard_folded_qwen35_gguf_names_its_basis) {
+    const std::string dir = fresh_dir();
+    const Qwen35File f(42, 64, 32);
+    const int64_t H = f.H, ffn = f.ffn;
+    std::vector<int64_t> values((size_t)(H + ffn), 1);
+    for (size_t i = 0; i < values.size(); i += 3) values[i] = -1;
+    const std::vector<std::string> folded = {
+        "blk.0.attn_qkv.weight", "blk.0.attn_gate.weight", "blk.0.ssm_out.weight",
+        "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight" };
+    const std::vector<GKv> had = {
+        { "prism.hadamard.version", 4, 2, {} },
+        { "prism.hadamard.tied_output", 4, 1, {} },
+        { "prism.hadamard.block_size", 4, 128, {} },
+        { "prism.hadamard.transform", 8, 0, { "normalized-sylvester-walsh-hadamard" } },
+        { "prism.hadamard.axis", 8, 0, { "input-last-dimension" } },
+        { "prism.hadamard.sign_mode", 8, 0, { "explicit" } },
+        { "prism.hadamard.gdn_v_grouped", 4, 1, {} },
+        { "prism.hadamard.weight_names", 9, 0, folded },
+        { "prism.hadamard.inverse_weight_names", 9, 0, { "token_embd.weight" } },
+        { "prism.hadamard.sign_widths", 9, 0, {}, { H, ffn } },
+        { "prism.hadamard.sign_values", 9, 0, {}, values },
+    };
+    auto with = [&](const std::string& key, const GKv* repl) {
+        std::vector<GKv> out = f.kvs;
+        for (const GKv& k : had)
+            if (k.key != key) out.push_back(k);
+            else if (repl) out.push_back(*repl);
+        return out;
+    };
+    {
+        REQUIRE(write_gguf(dir + "/folded.gguf", with("", nullptr), f.ts));
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir + "/folded.gguf"), RAD_OK);
+        CHECK_EQ(ck.meta().quant, std::string("w2a8_hadamard"));
+        CHECK_EQ(std::string(ck.meta().get("quantization_config.hadamard_block")), std::string("128"));
+        const SrcTensor* o = ck.find("model.language_model.layers.0.linear_attn.out_proj.weight");
+        REQUIRE(o != nullptr);
+        const std::vector<uint8_t>& was = f.src("blk.0.ssm_out.weight").bytes;
+        REQUIRE_EQ(o->bytes, (int64_t)was.size());
+        CHECK_EQ(std::memcmp(o->data, was.data(), was.size()), 0);
+        size_t off = 0;
+        for (const int64_t w : { H, ffn }) {
+            const SrcTensor* s = ck.find("hadamard.signs." + std::to_string(w));
+            REQUIRE(s != nullptr);
+            REQUIRE_EQ(s->bytes, w);
+            CHECK_EQ(s->rad_dtype, (uint32_t)RAD_I8);
+            int bad = 0;
+            for (int64_t i = 0; i < w; ++i) bad += ((const int8_t*)s->data)[i] != values[off + (size_t)i];
+            CHECK_EQ(bad, 0);
+            off += (size_t)w;
+        }
+    }
+    const std::vector<std::string> fewer(folded.begin(), folded.end() - 1);
+    const GKv no_out{ "prism.hadamard.weight_names", 9, 0, fewer };
+    const GKv other{ "prism.hadamard.transform", 8, 0, { "dct" } };
+    const GKv narrow{ "prism.hadamard.sign_widths", 9, 0, {}, { H } };
+    const GKv v3{ "prism.hadamard.version", 4, 3, {} };
+    const GKv big{ "prism.hadamard.block_size", 4, 256, {} };
+    const struct { const char* key; const GKv* kv; const char* says; } bad[] = {
+        { "prism.hadamard.weight_names", &no_out, "'blk.0.ffn_down.weight' differs" },
+        { "prism.hadamard.transform", &other, "transform 'dct'" },
+        { "prism.hadamard.sign_widths", &narrow, "sign_values is longer" },
+        { "prism.hadamard.version", &v3, "version 3" },
+        { "prism.hadamard.block_size", &big, "not whole blocks" },
+        { "prism.hadamard.inverse_weight_names", nullptr, "inverse_weight_names" },
+        { "prism.hadamard.gdn_v_grouped", nullptr, "gdn_v_grouped does not say" },
+    };
+    for (const auto& b : bad) {
+        const std::string path = dir + "/bad" + std::to_string(&b - bad) + ".gguf";
+        REQUIRE(write_gguf(path, with(b.key, b.kv), f.ts));
+        LogErrors errs;
+        Checkpoint ck;
+        CHECK(ck.open(path) < 0);
+        CHECK(has(errs.text(), b.says));
+        if (!has(errs.text(), b.says)) std::fprintf(stderr, "    %s: %s\n", b.key, errs.text().c_str());
+    }
+}
+
 TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
     const std::string dir = fresh_dir();
     const std::string path = dir + "/m.gguf";

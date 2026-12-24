@@ -142,6 +142,12 @@ struct MtpBlockQ {
         rad_buf didx = 0;   /* [max_seqs, proposal_pitch] i32, proposal in column zero */
         rad_buf dval = 0;   /* [max_seqs, proposal_pitch] f32, shortlist logits */
         bool coupled = false;
+        /* The trunk's token table and head are stored in a Hadamard basis (ActQ::had): a looked-up
+         * row is rotated back, and the row a projection reads is rotated into `hr`
+         * [max_logit_rows, n_embd], since `hout` is the next round's input. 0: neither is. */
+        int64_t    had = 0;
+        rad_weight had_sg = 0;
+        rad_buf    hr = 0;
         /* A targeted calib-corpus run may select the virtual MTP layer (n_main) and record the
          * draft head's actual input. The trunk's CalibFull is intentionally not involved. */
         const char* calib_dir = nullptr;
@@ -175,6 +181,7 @@ struct MtpBlockQ {
     bool       q2 = false;             /* is the draft round reading it? */
     AttnGatedQ attn{};
     Ffn          mlp{};
+    rad_op     op_embed_had = 0, op_head_had = 0;
     rad_op     op_gather = 0, op_embed = 0, op_embed_ar = 0, op_pre_h = 0, op_pre_e = 0, op_fc = 0;
     /* Media rows over the head's embedding: the history pass embeds the prompt too (one position
      * on), and an image token's embedding comes from the encoder. Set `media` before declare when
@@ -270,6 +277,10 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
                                 RAD_INT("vocab_offset", g.vocab_off)),
                      RAD_WEIGHTS(w_tok)),
                  {}, {w.e});
+    if (w.had) {
+        op_embed_had = decl_had_rotate(b, rows, g.n_embd, w.had, true, g.dtype, w.had_sg, w.e, w.e);
+        if (!op_embed_had || !w.hr || g.world > 1) return RAD_E_INVAL;
+    }
     if (media) RAD_ARCH_TRY(mrows.declare(b, rows, g.n_embd, w.e));
     /* The trunk's table is vocab-sharded, so the lookup is partial and needs an exact
      * all-reduce. */
@@ -337,6 +348,14 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
         return g.rank == 0 ? draft_head_calib.declare(b, nm, rows, nm.f("mtp.draft_head"),
                                                      w.hout, g.n_embd) : RAD_OK;
 
+    /* The row a projection reads: the head's output, in the head's own basis. */
+    const rad_buf hin = w.had ? w.hr : w.hout;
+    if (w.had) {
+        op_head_had = decl_had_rotate(b, g.max_logit_rows, g.n_embd, w.had, false, g.dtype,
+                                      w.had_sg, w.hout, w.hr);
+        if (!op_head_had) return RAD_E_INVAL;
+    }
+
     /* Only the fallback projects through the target's single lm_head. In particular do not
      * declare an unused logits_gemm with a null weight when the target uses width classes. */
     if (!q2) {
@@ -345,7 +364,7 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
                                       RAD_INT("n_vocab", g.n_vocab),
                                       RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
                            RAD_WEIGHTS(w_lm)),
-                       {w.hout}, {w.logits});
+                       {hin}, {w.logits});
         if (!op_logits) return RAD_E_INVAL;
     }
 
@@ -378,7 +397,7 @@ inline int MtpBlockQ<Ffn>::declare(RadBuilder* b, Names& nm, const Geom& geom, i
                                            g.n_vocab_all, g.n_embd, RAD_SHARD_NONE, grp_layer(l),
                                            false, true));
         RAD_ARCH_TRY(dhead.declare_gemm(b, g, g.max_seqs, g.n_vocab_all,
-                                        w.hout, w.dq, w.ds, w.dsum, w.dlog));
+                                        hin, w.dq, w.ds, w.dsum, w.dlog));
         RAD_ARCH_TRY(dhead.topk.declare_merge(b, g, g.max_seqs, g.n_vocab_all,
                                               proposal_pitch(w.coupled), g.dtype, g.dtype, false,
                                               w.dlog, w.didx, w.dval, 0, 0));
@@ -441,6 +460,9 @@ inline void MtpBlockQ<Ffn>::step(RadCtx* c, const RadBatch* batch) const {
                     brows(w.hout, batch->n_out));
 
     RAD_ISSUE(c, op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(w_tok), brows(w.e, T));
+    if (op_embed_had)
+        RAD_ISSUE(c, op_embed_had, brows(w.e, T), w.had_sg ? RAD_W(w.had_sg) : RAD_NONE,
+                  brows(w.e, T));
     mrows.step(c, batch, w.e, T);
     if (op_embed_ar)
         RAD_ISSUE_N(c, op_embed_ar, (int64_t)T * g.n_embd, brows(w.e, T), RAD_NONE);
@@ -495,8 +517,12 @@ inline void MtpBlockQ<Ffn>::step(RadCtx* c, const RadBatch* batch) const {
         }
         return;  /* calib-corpus needs the head input, not a speculative proposal */
     }
+    const rad_buf hin = op_head_had ? w.hr : w.hout;
+    if (op_head_had)
+        RAD_ISSUE_N(c, op_head_had, L, brows(w.hout, L), w.had_sg ? RAD_W(w.had_sg) : RAD_NONE,
+                    brows(w.hr, L));
     if (q2) {
-        dhead.step_logits(c, L, w.hout, w.dq, w.ds, w.dsum, w.dlog);
+        dhead.step_logits(c, L, hin, w.dq, w.ds, w.dsum, w.dlog);
         dhead.topk.step_topk(c, L, w.dlog, w.didx, w.dval, 0);
         if (w.coupled) {
             const int rd = r < 0 ? 1 : r;   /* history already supplied round one's rows */
@@ -505,7 +531,7 @@ inline void MtpBlockQ<Ffn>::step(RadCtx* c, const RadBatch* batch) const {
                         RAD_B(couple_state));
         }
     } else {
-        RAD_ISSUE_N(c, op_logits, L, brows(w.hout, L), RAD_W(w_lm), brows(w.logits, L));
+        RAD_ISSUE_N(c, op_logits, L, brows(hin, L), RAD_W(w_lm), brows(w.logits, L));
     }
 }
 

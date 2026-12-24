@@ -373,6 +373,8 @@ private:
     int delta_net_layouts(const std::string& arch);
     /* A dense Qwen3.5 GGUF under the release's names and with its norms, for arch/qwen35_fp8. */
     int qwen35_layouts();
+    /* prism-ml's Hadamard-folded qwen35 files: the metadata checked, the signs made tensors. */
+    int qwen35_hadamard();
     /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
      * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
      * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the

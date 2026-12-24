@@ -1,0 +1,25 @@
+# bonsai-ternary.recipe -- prism-ml's Ternary Bonsai 2 and 2.5 from their Q2_0 GGUFs, as stored.
+#
+#   rad-convert Ternary-Bonsai-2-2B-Q2_0.gguf --recipe data/recipes/bonsai-ternary.recipe \
+#       -o bonsai-2-2b.rad
+#
+# The trunk, the token table and the head need no rule: a Q2_0 weight is imported as its own two-bit
+# codes over the table {-1, 0, 1, 2} with a bf16 scale per 128 columns, in the Hadamard basis the
+# file stores it in, and the container's descriptor (w2a8_hadamard) selects qwen35_fp8's int8 path.
+# The scales are rounded from half to bf16; the codes are the file's.
+#
+# What is left are the tensors the plugin reads at bf16 and, in a file with an MTP block after a
+# 64-layer trunk (2.5 27B), that block, which the file stores as q4_0 in the plain basis: int8 on the
+# rotated grid of 128, as q38-27b-native-mtp-u2.recipe stores it, and a two-bit copy of the head to
+# draft from.
+blk.*.ssm_ab.weight        cast dtype=bf16
+blk.*.ssm_conv1d.weight    cast dtype=bf16
+
+mtp.fc.weight              rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.64.attn_qg.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.64.attn_k.weight       rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.64.attn_v.weight       rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.64.attn_output.weight  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.64.ffn_gate_up.weight  rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+blk.64.ffn_down.weight     rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym rule=search
+mtp.draft_head.weight      rtn codes=u2 zero=u8 group=128 scale=f16 rule=search

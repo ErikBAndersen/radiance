@@ -74,6 +74,14 @@ struct ActQ {
      * producer), so only a weight stored rotated (LinearQ at i8a8h) reads them, and it declares
      * no quantiser of its own. Set by the model with q8_fed. */
     bool    q8_rot = false;
+    /* The weights that read this activation are stored in a Walsh-Hadamard basis over `had` columns
+     * (0: none): W_f = W . D . H, D the +-1 signs of the width (`had_sg`, 0 for all +1), H the
+     * orthonormal Hadamard, prism-ml's Ternary Bonsai. The basis is the model's, whatever a weight
+     * is stored as, and is wider than any fused quantiser's 128, so each linear rotates its own
+     * input (had_rotate, `x` to `r`) and quantises `r` to plain int8. Set by declare_had. */
+    int64_t    had = 0;
+    rad_weight had_sg = 0;
+    rad_buf    r = 0;   /* [max_tok, n] bf16 */
 
     /* The code pair the producer writes: int8 when the model fed it, E4M3 otherwise. */
     rad_buf cq() const { return q8_fed ? q8 : q; }
@@ -107,6 +115,22 @@ struct ActQ {
             if (!q8 || !s8) return RAD_E_INVAL;
         }
         return (fp8_pair || i8) ? RAD_OK : RAD_E_INVAL;
+    }
+
+    /* The int8 pair and the rotated row of an activation read by weights in the `block`-wide
+     * Hadamard basis (`had` above). The producer writes `x` alone: there is no pair to feed. */
+    int declare_had(RadBuilder* b, Names& nm, const Geom& g, const char* name, int64_t n,
+                    int64_t block, rad_weight signs) {
+        if (block <= 0 || n % block) {
+            fprintf(stderr, "radiance: a %lld-wide Hadamard basis does not divide the %lld columns "
+                            "of '%s'\n", (long long)block, (long long)n, name);
+            return RAD_E_SHAPE;
+        }
+        had = block;
+        had_sg = signs;
+        r = decl_b(b, nm.f("%s.r", name), g.act_dtype, { g.max_tok, n });
+        if (!r) return RAD_E_INVAL;
+        return declare_qs(b, nm, g, name, n, 0, true, false);
     }
 
     /* The code pair of a model that learned from a probe whether its linears are rotated int8
@@ -178,6 +202,17 @@ inline rad_op decl_quant_act_ex(RadBuilder* b, const char* op, int64_t rows, int
     return rw(b, rad_decl_op(b, op, ps, ue8m0 ? 5 : 4, RAD_NOWEIGHTS), { x }, { q, s });
 }
 
+/* Rows of an activation into (or, `inverse`, out of) the Hadamard basis its reader's weight is
+ * stored in (ActQ::had): y = H (D x), or D (H x). `y` may be `x`. */
+inline rad_op decl_had_rotate(RadBuilder* b, int64_t rows, int64_t n, int64_t block, bool inverse,
+                              const char* dtype, rad_weight signs, rad_buf x, rad_buf y) {
+    const RadParam ps[] = { RAD_RANGE("M", 1, rows), RAD_INT("n", n), RAD_INT("block", block),
+                            RAD_INT("inverse", inverse ? 1 : 0), RAD_STR("dtype", dtype) };
+    return rw(b, rad_decl_op(b, "had_rotate", ps, (int)(sizeof ps / sizeof ps[0]),
+                             signs ? &signs : nullptr, signs ? 1 : 0),
+              { x }, { y });
+}
+
 /* ERNIE-5.5 standalone trunk quantiser over `a.x` (rotated int8 or ue8m0 E4M3). */
 inline rad_op decl_trunk_quant(RadBuilder* b, int64_t rows, int64_t n, const ActQ& a) {
     return a.q8_fed
@@ -224,8 +259,9 @@ struct QuantAct {
 inline int QuantAct::declare(RadBuilder* b, const Geom& g, const ActQ& act, int64_t width) {
     a = act;
     n = width;
-    /* Nothing to quantise for a bf16 model: no op, and step() issues nothing. */
-    if (g.w_bf16) { op = 0; return a.x ? RAD_OK : RAD_E_INVAL; }
+    /* Nothing to quantise for a bf16 model, or for an activation whose readers rotate and quantise
+     * it themselves (ActQ::had): no op, and step() issues nothing. */
+    if (g.w_bf16 || a.had) { op = 0; return a.x ? RAD_OK : RAD_E_INVAL; }
     if (!a.x || !a.cq() || !a.cs() || n <= 0) return RAD_E_INVAL;
     if (a.ue8m0 && a.q8_fed) return RAD_E_UNSUPPORTED;
     /* `dtype` is the input's (bf16); the op name gives the output format. An input fed at int8
@@ -1160,6 +1196,8 @@ struct LinearQ {
      * writes E4M3. Read from the weight's encoding. */
     bool       i8 = false;
     rad_op     op_q = 0;
+    /* The input is rotated into the weight's Hadamard basis before op_q (ActQ::had). */
+    rad_op     op_had = 0;
     /* An int8 weight stored rotated (i8a8h, or a rotated four- or five-bit one): its activation
      * codes are in the 128-wide Hadamard domain, whoever wrote them (had_quant_act_i8g or a
      * rotating producer). */
@@ -1368,11 +1406,11 @@ inline bool linear_is_iq8r(const RadEncoding& e) {
 inline int64_t linear_w8h_group(const RadEncoding& e) {
     return linear_is_iq8r(e) ? (int64_t)RAD_I8_GROUP_WIDE : (int64_t)RAD_SCALE_GROUP;
 }
-inline W8hForm linear_w8h_form(const RadEncoding& e) {
-    if (linear_is_iq8r(e)) return W8hForm::I8;
+inline W8hForm linear_w8h_form(const RadEncoding& e, const char* xform = "fwht128") {
+    if (linear_is_iq8r(e)) return xform[0] ? W8hForm::I8 : W8hForm::None;
     const bool trellis = rad_enc_is(&e, "trellis");
     if ((!rad_enc_is(&e, "affine") && !trellis) ||
-        std::strncmp(e.transform, "fwht128", RAD_ENC_STR) != 0)
+        std::strncmp(e.transform, xform, RAD_ENC_STR) != 0)
         return W8hForm::None;
     const RadEncPlane* sc = rad_enc_plane(&e, "scale");
     const bool two = linear_w8h_scale2(e), rowf = linear_w8h_rowf(e);
@@ -1416,6 +1454,10 @@ inline W8hForm linear_w8h_form(const RadEncoding& e) {
     return W8hForm::None;
 }
 inline bool linear_is_w8h(const RadEncoding& e) { return linear_w8h_form(e) != W8hForm::None; }
+/* The same table form with no transform, read at i8a8 against plain int8 codes: unsigned codes of
+ * one to eight bits indexing an i8 table, a bf16 scale per [1 x 128] (a ternary weight's u2 codes
+ * over {-1, 0, 1, 2}). */
+inline bool linear_is_w8t(const RadEncoding& e) { return linear_w8h_form(e, "") == W8hForm::Table; }
 
 /* A rotated plain-int8 weight: affine, fwht128, i8 codes [x 1] with a bf16 scale per [1 x 128],
  * two planes and nothing else (not IQ8R's u8 per 256 under a bf16 second level, nor narrower IQR
@@ -1561,7 +1603,8 @@ inline int LinearQ::probe(RadBuilder* b, Names& nm, const Geom& g, const char* b
     const bool known = weight_enc(b, wn, &enc);
     const bool plain = known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
                        enc.plane[0].dtype == RAD_BF16;
-    probed_i8 = known && (linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_wnh(enc));
+    probed_i8 = known && (linear_is_w8(enc) || linear_is_w8t(enc) || linear_is_w8h(enc) ||
+                          linear_is_wnh(enc));
     probed_g8 = known ? linear_w8h_group(enc) : (int64_t)RAD_SCALE_GROUP;
     /* llama.cpp's blocks are read against the bf16 plane, as a bf16 weight is. */
     const bool blocks = known && ggml_type_of(enc);
@@ -1585,7 +1628,7 @@ inline int decl_w8h_views(RadBuilder* b, const char* wn, const char* sn, const R
                           int64_t N, int64_t K, int64_t wg, bool asym, int access, int shard,
                           RadWeightGroup grp, const RowParts& rp, rad_weight* w_out,
                           rad_weight* ws_out, bool* two_out = nullptr, int64_t* w_rb_out = nullptr) {
-    const W8hForm form = linear_w8h_form(enc);
+    const W8hForm form = linear_is_w8t(enc) ? W8hForm::Table : linear_w8h_form(enc);
     const RadEncPlane* tpl = rad_enc_plane(&enc, "trellis");
     if (w_rb_out) *w_rb_out = (form == W8hForm::Trellis && tpl && tpl->block[1] > 1) ? tpl->block[1] : 0;
     const char* cv = form == W8hForm::Zero    ? "codes,zero"
@@ -1655,7 +1698,31 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
                        enc.plane[0].dtype == RAD_BF16;
     /* A quantised linear inside a model that also holds bf16 linears (DeepSeek's mixed trunk)
      * takes its own form; only an unquantised weight is read at bf16. */
-    const bool quant = known && (linear_is_w8(enc) || linear_is_w8h(enc) || linear_is_wnh(enc));
+    const bool quant = known && (linear_is_w8(enc) || linear_is_w8t(enc) || linear_is_w8h(enc) ||
+                                 linear_is_wnh(enc));
+
+    /* An input in the weight's own Hadamard basis (ActQ::had) reaches it as plain int8 codes of
+     * the rotated row, so the weight is one of the unrotated int8 forms; any other would read the
+     * unrotated row and answer with fluent noise. An adapter's delta would meet the rotated row. */
+    if (a.had) {
+        if (!known || !(linear_is_w8(enc) || linear_is_w8t(enc)) || stored || a_full_k > K ||
+            (shard == RAD_SHARD_COL && g.world > 1)) {
+            char en[256] = "of no known encoding";
+            if (known) rad_enc_format(&enc, en, sizeof en);
+            fprintf(stderr, "radiance: '%s' is %s, and a linear in this model's %lld-wide Hadamard "
+                            "basis reads a whole row at int8 codes: i8*bf16[1x128], or u<n> codes "
+                            "over an i8 table with a bf16[1x128] scale, neither rotated again\n",
+                    wn, en, (long long)a.had);
+            return RAD_E_DTYPE;
+        }
+        for (const char* s : src)
+            if (s && rad_lora_source_targeted(b, s)) {
+                fprintf(stderr, "radiance: a runtime LoRA adapter targets '%s', which is stored in "
+                                "a %lld-wide Hadamard basis its delta is not in\n", s,
+                        (long long)a.had);
+                return RAD_E_UNSUPPORTED;
+            }
+    }
 
     /* ---- A GGUF weight, imported as its type's planes: `gemm_nt_ggml` over `a.x`, the planes
      * relayouted into llama.cpp's native blocks at load (docs/OPS.md). Ahead of the bf16 branch,
@@ -1783,7 +1850,7 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
      * as `b_scale` at the logical extents. */
     const bool asym = known && linear_is_wnh(enc);
     const bool rot8 = known && (linear_is_w8h(enc) || asym);
-    i8 = known && (linear_is_w8(enc) || rot8);
+    i8 = known && (linear_is_w8(enc) || linear_is_w8t(enc) || rot8);
     i8_rot = i8 && rot8;
     if (i8) {
         if (stored) {
@@ -1861,9 +1928,13 @@ inline int LinearQ::declare(RadBuilder* b, Names& nm, const Geom& g, const char*
         }
         const int64_t hi = max_rows > 0 ? max_rows : g.max_tok;
         if (a_full_k > K && !a.q8_fed) return RAD_E_INVAL;
+        if (a.had) {
+            op_had = decl_had_rotate(b, hi, K, a.had, false, g.dtype, a.had_sg, a.x, a.r);
+            if (!op_had) return RAD_E_INVAL;
+        }
         if (!a.q8_fed)
-            op_q = decl_quant_act(b, rot8 ? "had_quant_act_i8g" : "quant_act_i8g", hi, K, wg, a.x,
-                                  a.q8, a.s8);
+            op_q = decl_quant_act(b, rot8 ? "had_quant_act_i8g" : "quant_act_i8g", hi, K, wg,
+                                  a.had ? a.r : a.x, a.q8, a.s8);
         const char* qdt = asym ? (enc.plane[0].dtype == RAD_U5 ? "w5a8i8" : "w4a8i8_asym")
                                : rot8 ? "i8a8h" : "i8a8";
         std::snprintf(qdt_name, sizeof qdt_name, "%s", qdt);
@@ -2100,9 +2171,12 @@ inline void LinearQ::step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_
         return;
     }
     if (i8) {
+        if (op_had && !codes_ready)
+            RAD_ISSUE_N(c, op_had, rows, brow_slice(a.x, r0, rows, K),
+                        a.had_sg ? RAD_W(a.had_sg) : RAD_NONE, brow_slice(a.r, r0, rows, K));
         if (op_q && !codes_ready)
-            RAD_ISSUE_N(c, op_q, rows, brow_slice(a.x, r0, rows, K), brow_slice(a.q8, r0, rows, K),
-                        brow_slice(a.s8, r0, rows, K / a.g8));
+            RAD_ISSUE_N(c, op_q, rows, brow_slice(op_had ? a.r : a.x, r0, rows, K),
+                        brow_slice(a.q8, r0, rows, K), brow_slice(a.s8, r0, rows, K / a.g8));
         RAD_ISSUE_N(c, op, rows, in_slice(a.q8, 1), in_slice(a.s8, a.g8),
                     RAD_W(w), RAD_W(ws), brow_slice(y, yr, rows, N), RAD_NONE, RAD_NONE);
         return;

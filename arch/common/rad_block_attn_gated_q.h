@@ -730,6 +730,11 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     };
     if (g.w_bf16) {
         RAD_ARCH_TRY(gate_pair(w.gate));
+    } else if (!w.attn.cq()) {
+        /* No code pair to write: the out projection quantises the gated product itself
+         * (LinearQ::op_q), behind its rotation in a Hadamard basis (ActQ::had). */
+        RAD_ARCH_TRY(gate_pair(decl_b(b, nm.f("blk.%d.attn_gate", l), g.act_dtype,
+                                      {g.max_tok, q_dim})));
     } else {
         /* Rotated int8 codes (ActQ::q8_rot): gate_had_quant_i8g, had_quant_act_i8g's codes. */
         const char* gq = w.attn.q8_rot ? "gate_had_quant_i8g" : "gate_quant_fp8";
@@ -893,7 +898,7 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
     kp.step(c, w.h, w.k, T);
-    vp.step(c, w.h, w.v, T);
+    vp.step(c, w.h, w.v, T, 0, 0, -1, w.h.had > 0);
     if (op_k_norm)
         RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
     RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
@@ -1006,6 +1011,8 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * go first: behind the wide q|gate projection their launches wait until its blocks are all
      * on the card, and the prologue then waits for them. Qwen3.8-Flash-Next at tp 2, chain 3
      * with coupling (twelve trunk layers and the head's): -0.66% a step. */
+    /* In a Hadamard basis (ActQ::had) the first projection's rotation and codes serve all three. */
+    const bool ready = w.h.had > 0;
     if (bf16_pack) {
         RAD_ISSUE(c, qg.op, brows(w.h.x, T), RAD_W(qg.w), brows(w.qg, T));
         RAD_ISSUE(c, kp.op, brows(w.h.x, T), RAD_W(kp.w), brows(w.k,  T));
@@ -1022,12 +1029,12 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     RAD_NONE, RAD_NONE);
     } else if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
         kp.step(c, w.h, w.k,  T);
-        vp.step(c, w.h, w.v,  T);
-        qg.step(c, w.h, w.qg, T);
+        vp.step(c, w.h, w.v,  T, 0, 0, -1, ready);
+        qg.step(c, w.h, w.qg, T, 0, 0, -1, ready);
     } else {
         qg.step(c, w.h, w.qg, T);
-        kp.step(c, w.h, w.k,  T);
-        vp.step(c, w.h, w.v,  T);
+        kp.step(c, w.h, w.k,  T, 0, 0, -1, ready);
+        vp.step(c, w.h, w.v,  T, 0, 0, -1, ready);
     }
     /* The out projection's weight, read beside the prologue and the attention (op_pf_o). */
     prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, o.w, T);

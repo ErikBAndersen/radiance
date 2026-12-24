@@ -907,6 +907,17 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
                     fmt("%lld %lld %lld", (long long)sec[0], (long long)sec[1], (long long)sec[2]));
             out->kv("rope_parameters.mrope_interleaved", "1");
         }
+        /* prism-ml's Ternary Bonsai 2 and 2.5 store every linear, the token table and the head as
+         * W diag(s) H, H the normalised Hadamard matrix on blocks of block_size columns and s a
+         * +-1 a column. The weights stay as stored and the container says so: this descriptor and
+         * the hadamard.signs.<width> tensors (Checkpoint::qwen35_hadamard, which checks both). */
+        if (g.find("prism.hadamard.version")) {
+            out->kv("quantization_config.quant_method", "w2a8");
+            out->kv("quantization_config.fmt", "hadamard");
+            int64_t block = 0;
+            g.get_i64("prism.hadamard.block_size", &block);
+            out->kv("quantization_config.hadamard_block", fmt("%lld", (long long)block));
+        }
     }
     if (a == "bailingmoe3") {
         /* Ling 3.0 (the arch alias above): the release GGUF spells the family's keys
@@ -993,7 +1004,8 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
      * quantisation, which no plugin serves directly. */
     int64_t ftype = 0;
     const bool typed = g.get_i64("general.file_type", &ftype);
-    out->quant = !typed || ftype == 0 || ftype == 1 || ftype == 32
+    out->quant = out->has("quantization_config.quant_method") ? quant_descriptor(*out)
+                 : !typed || ftype == 0 || ftype == 1 || ftype == 32
                      ? std::string() : fmt("gguf_ftype_%lld", (long long)ftype);
     out->finish();
     return RAD_OK;
@@ -7360,6 +7372,18 @@ int Checkpoint::delta_net_layouts(const std::string& arch) {
                     RAD_TRY(rows_at(*ba, 0, hv));
                     RAD_TRY(rows_at(*ba, hv, hv));
                 }
+                /* A Hadamard-folded ssm_out mixes its columns within each block, so none can move.
+                 * The converter leaves it in the grouped order (prism.hadamard.gdn_v_grouped),
+                 * which is the one wanted here. */
+                if (meta_.has("quantization_config.hadamard_block")) {
+                    int64_t grouped = 0;
+                    gguf_.get_i64("prism.hadamard.gdn_v_grouped", &grouped);
+                    if (grouped) continue;
+                    RAD_ERR("%s: %s is Hadamard-folded and prism.hadamard.gdn_v_grouped does not say "
+                            "its value heads are grouped; a folded weight's columns cannot be "
+                            "regrouped", an, out->name.c_str());
+                    return RAD_E_UNSUPPORTED;
+                }
                 /* ssm_out [n_embd, inner]: each row's head h is its columns [h*dv, (h+1)*dv). */
                 const GgufDtype* gd = out->rad_dtype != RAD_DT_INVALID ? nullptr
                                                                         : gguf_dtype(out->ggml);
@@ -7557,6 +7581,92 @@ int Checkpoint::delta_net_layouts(const std::string& arch) {
     return RAD_OK;
 }
 
+/* prism.hadamard.* (llama.cpp a9d27ac69, load_hparams_hadamard), held to the one form
+ * arch/qwen35_fp8 serves: every trunk linear, the head and the token table folded on one block size,
+ * with one +-1 vector a width. The vectors become the tensors hadamard.signs.<width>. */
+int Checkpoint::qwen35_hadamard() {
+    auto refuse = [&](const std::string& m) {
+        RAD_ERR("qwen35: prism.hadamard: %s", m.c_str());
+        return (int)RAD_E_UNSUPPORTED;
+    };
+    const std::string P = "prism.hadamard.";
+    int64_t version = 0, tied = 0, block = 0;
+    gguf_.get_i64(P + "version", &version);
+    gguf_.get_i64(P + "tied_output", &tied);
+    gguf_.get_i64(P + "block_size", &block);
+    if (version != 1 && version != 2) return refuse("version " + std::to_string(version));
+    if ((version == 2) != (tied != 0) || (tied != 0) != !find("output.weight"))
+        return refuse("version " + std::to_string(version) + ", tied_output and output.weight "
+                      "contradict one another (2 ties the head, 1 stores it)");
+    if (block < 128 || block > 1024 || (block & (block - 1)))
+        return refuse("block_size " + std::to_string(block) + " is not 128, 256, 512 or 1024");
+    std::string transform, axis, mode;
+    gguf_.get_str(P + "transform", &transform);
+    gguf_.get_str(P + "axis", &axis);
+    gguf_.get_str(P + "sign_mode", &mode);
+    if (transform != "normalized-sylvester-walsh-hadamard" || axis != "input-last-dimension" ||
+        (mode != "identity" && mode != "explicit"))
+        return refuse("transform '" + transform + "', axis '" + axis + "', sign_mode '" + mode + "'");
+
+    std::vector<std::string> names, inverse;
+    gguf_.get_strs(P + "weight_names", &names);
+    gguf_.get_strs(P + "inverse_weight_names", &inverse);
+    if (inverse != std::vector<std::string>{ "token_embd.weight" })
+        return refuse("inverse_weight_names is not token_embd.weight alone");
+    std::set<std::string> want;
+    if (!tied) want.insert("output.weight");
+    for (int64_t l = 0; l < meta_.m.n_layers; ++l)
+        for (const char* n : { "attn_qkv", "attn_gate", "ssm_out", "attn_q", "attn_k", "attn_v",
+                               "attn_output", "ffn_gate", "ffn_up", "ffn_down" })
+            if (const std::string t = fmt("blk.%lld.%s.weight", (long long)l, n); find(t))
+                want.insert(t);
+    const std::set<std::string> got(names.begin(), names.end());
+    std::vector<std::string> odd;
+    std::set_symmetric_difference(got.begin(), got.end(), want.begin(), want.end(),
+                                  std::back_inserter(odd));
+    if (!odd.empty())
+        return refuse("weight_names is not the trunk's linears" +
+                      std::string(tied ? "" : " and the head") + ": '" + odd[0] + "' differs");
+
+    std::map<int64_t, std::vector<int8_t>> signs;
+    std::vector<int64_t> widths, values;
+    gguf_.get_i64s(P + "sign_widths", &widths);
+    gguf_.get_i64s(P + "sign_values", &values);
+    size_t off = 0;
+    for (const int64_t w : widths) {
+        if (w <= 0 || off + (size_t)w > values.size() || signs.count(w))
+            return refuse("sign width " + std::to_string(w) + " repeats or overruns sign_values");
+        std::vector<int8_t>& v = signs[w];
+        for (size_t i = off; i < off + (size_t)w; ++i) {
+            if (values[i] != 1 && values[i] != -1) return refuse("a sign is not 1 or -1");
+            v.push_back((int8_t)values[i]);
+        }
+        off += (size_t)w;
+    }
+    if (off != values.size()) return refuse("sign_values is longer than sign_widths");
+    want.insert("token_embd.weight");
+    for (const std::string& n : want) {
+        const SrcTensor* t = find(n);
+        const int64_t w = t->shape.empty() ? 1 : t->shape.back();
+        if (w % block) return refuse(n + " is " + std::to_string(w) + " wide, not whole blocks");
+        if (signs.count(w)) continue;
+        if (mode == "explicit") return refuse("no signs for " + n + ", " + std::to_string(w) + " wide");
+        signs[w].assign((size_t)w, 1);
+    }
+    for (auto& [w, v] : signs) {
+        SrcTensor s;
+        s.name      = fmt("hadamard.signs.%lld", (long long)w);
+        s.rad_dtype = RAD_I8;
+        s.shape     = { 1, w };
+        s.owned_raw.assign((const uint8_t*)v.data(), (const uint8_t*)v.data() + v.size());
+        s.data      = s.owned_raw.data();
+        s.bytes     = w;
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    }
+    return RAD_OK;
+}
+
 int Checkpoint::qwen35_layouts() {
     /* The plugin builds the layers by full_attention_interval; a schedule that differs would run
      * attention layers as delta nets. */
@@ -7573,6 +7683,7 @@ int Checkpoint::qwen35_layouts() {
         }
     }
     RAD_TRY(delta_net_layouts("qwen35"));
+    if (meta_.has("quantization_config.hadamard_block")) RAD_TRY(qwen35_hadamard());
 
     /* llama.cpp's names to the release's. Its converter adds 1 to every norm but the delta net's
      * own (Qwen3NextModel.modify_tensors), and the plugin's norms add it themselves, so it is taken
@@ -7613,7 +7724,7 @@ int Checkpoint::qwen35_layouts() {
     index_.clear();
     for (size_t at = 0; at < tensors_.size(); ++at) {
         SrcTensor& t = tensors_[at];
-        std::string to;
+        std::string to = t.name.starts_with("hadamard.signs.") ? t.name : std::string();
         bool norm = false;
         for (const auto& e : kTop)
             if (t.name == e.gguf) { to = e.rel; norm = e.norm; }

@@ -256,13 +256,13 @@ TEST(every_shipped_family_has_at_most_one_plugin_for_an_imported_checkpoint) {
     CHECK_EQ(takers["qwen35"][0], std::string("qwen35_fp8"));
     const Plugin* q35 = r.plugin("qwen35_fp8");
     REQUIRE(q35 != nullptr);
-    bool saw_w8 = false;
+    int saw_int8 = 0;
     for (const Plugin::ArchClaim& c : q35->arch_claims)
-        if (c.arch_id == "qwen35" && c.quant == "w8a8_fwht128") {
-            saw_w8 = true;
+        if (c.arch_id == "qwen35" && (c.quant == "w8a8_fwht128" || c.quant == "w2a8_hadamard")) {
+            ++saw_int8;
             CHECK(!c.serves_imports);
         }
-    CHECK(saw_w8);
+    CHECK_EQ(saw_int8, 2);
 }
 
 /* drama-3's input as fish-speech's server writes it (chunking.py, generate.py): each speaker's turn
