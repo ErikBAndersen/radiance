@@ -17,7 +17,7 @@
 #
 #                                              this grid      symmetric (gguf-w4a8)
 #   KL / top-1, ordinary text                  0.035 / 93.3%  0.057 / 92.2%
-#   KL / top-1, 6 coding sessions (3K-18K)     0.261 / 79.8%  0.341 / 76.6%
+#   KL / top-1, 6 coding sessions (3K-18K)     0.261 / 79.8%  0.341 / 76.7%
 #   sure positions overturned, coding          15 of 8822     17 of 8822
 #   the same, container against itself         1 of 8563      10 of 8406     (16-row against 1024-row passes)
 #   prefill 2K / 16K / 64K, tok/s              2544/2356/2044 2826/2611/2230
