@@ -401,6 +401,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     o.src_buf      = m.b_dfsrc;
     o.tok_embd     = m.w_tok;
     o.head_w       = m.w_lm_head;
+    /* The draft head is a copy of the target's head, which llama.cpp's GGUF spells output.weight
+     * (the release's lm_head.weight). */
+    o.ck_head      = m.gguf ? "output.weight" : "lm_head.weight";
     o.kv_repl_ok   = true;
     o.allow_couple = true;
     {

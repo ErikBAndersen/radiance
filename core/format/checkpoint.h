@@ -169,7 +169,8 @@ public:
     int open(const std::string& path);
     /* Merge a second checkpoint under `prefix`: a drafter shipped as its own repository (DFlash2)
      * borrows the target's embedding and head, so it goes into the target's container with its
-     * tensors and config.json keys under `draft.`. */
+     * tensors and config.json keys under `draft.`. The target is a safetensors checkpoint or a
+     * GGUF; the drafter is safetensors either way. */
     int add_draft(const std::string& dir, const std::string& prefix);
     /* Merge one more safetensors or torch.save file (.pt, .pth), its tensor names kept: a release
      * that ships its networks as separate single files (ComfyUI's split_files: a diffusion model,

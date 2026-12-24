@@ -2528,8 +2528,6 @@ TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
     CHECK_EQ(m.rms_eps, 1.0f / 1024);
     CHECK_EQ(m.rope_theta, 500000.0f);
     CHECK_EQ(m.n_vocab, (int64_t)5);
-    /* A drafter merges into a safetensors target's namespace only. */
-    CHECK_EQ(ck.add_draft(dir, "draft."), (int)RAD_E_UNSUPPORTED);
     /* A quantised file type names its quantisation; the float ones and none select bf16. */
     CHECK_EQ(ck.meta().quant, std::string("gguf_ftype_7"));
     for (const int64_t ft : { (int64_t)0, (int64_t)1, (int64_t)32, (int64_t)-1 }) {
@@ -2539,6 +2537,87 @@ TEST(a_gguf_tensor_is_row_major_and_its_legacy_blocks_decode_by_definition) {
         REQUIRE_EQ(c2.open(p2), RAD_OK);
         CHECK_EQ(c2.meta().quant, std::string());
     }
+}
+
+/* A drafter shipped as its own safetensors repository (DFlash2, --draft-model) merges beside a GGUF
+ * target as beside a safetensors one: its tensors under `draft.`, each read by its own dtype, and
+ * its config.json under `draft.` beside the GGUF's metadata, which still sizes the trunk. The
+ * GGUF's tensors read as before, a name the drafter shares with them included. */
+TEST(a_drafter_merges_beside_a_gguf_targets_tensors) {
+    const std::string dir = fresh_dir();
+    const std::string path = dir + "/m.gguf";
+    std::vector<float> w8;
+    REQUIRE(write_gguf(path, llama_kvs(7), { legacy_blocks("t.q8_0", 8, &w8) }));
+    const std::string draft = dir + "/draft";
+    ::mkdir(draft.c_str(), 0755);
+    write_file(draft + "/config.json",
+               R"({"architectures":["DFlash2DraftModel"],"hidden_size":999,"num_hidden_layers":1,
+                   "dflash_config":{"block_size":8}})");
+    write_shard(draft + "/model.safetensors",
+                { bf16("fc.weight", { 2, 64 }, 5.0f), bf16("t.q8_0", { 1, 64 }, 9.0f) });
+    Checkpoint ck;
+    REQUIRE_EQ(ck.open(path), RAD_OK);
+    const size_t n_gguf = ck.tensors().size();
+    REQUIRE_EQ(ck.add_draft(draft, "draft."), RAD_OK);
+    CHECK(ck.is_gguf());
+    CHECK_EQ(ck.tensors().size(), n_gguf + 2);
+
+    /* The drafter's tensors: under the prefix, at their own dtype. */
+    const SrcTensor* fc = ck.find("draft.fc.weight");
+    REQUIRE(fc != nullptr);
+    CHECK_EQ(fc->rad_dtype, (uint32_t)RAD_BF16);
+    CHECK(ck.find("fc.weight") == nullptr);
+    const SrcTensor* dq = ck.find("draft.t.q8_0");
+    REQUIRE(dq != nullptr);
+    CHECK_EQ(dq->rad_dtype, (uint32_t)RAD_BF16);
+    CHECK_EQ(rad_load_f32(dq->data, RAD_BF16, 0), 9.0f);
+    const SrcTensor* gq = ck.find("t.q8_0");
+    REQUIRE(gq != nullptr);
+    CHECK_EQ(gq->rad_dtype, (uint32_t)RAD_DT_INVALID);
+
+    /* The metadata: the GGUF's geometry, the drafter's keys under the prefix. */
+    const MetaOwn& m = ck.meta();
+    CHECK_EQ(m.arch, std::string("llama"));
+    CHECK_EQ(m.m.n_embd, (int64_t)64);
+    CHECK_EQ(m.m.n_layers, (int64_t)3);
+    CHECK(m.get("draft.hidden_size") && std::string(m.get("draft.hidden_size")) == "999");
+    CHECK(m.get("draft.architectures") &&
+          std::string(m.get("draft.architectures")) == "DFlash2DraftModel");
+    CHECK(m.get("draft.dflash_config.block_size") &&
+          std::string(m.get("draft.dflash_config.block_size")) == "8");
+    CHECK_EQ(m.m.n_kv, (int)m.keys.size());                /* republished after the merge */
+
+    /* Both resolve through a name map: the drafter's plainly as bf16, the GGUF's as its blocks. */
+    Program prog;
+    prog.name_map.push_back(map("dflash.fc.weight", RAD_MAP_COPY, { "draft.fc.weight" }));
+    prog.name_map.push_back(map("t.q8_0", RAD_MAP_COPY, { "t.q8_0" }));
+    std::string why;
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "dflash.fc.weight", false, &w, &why), RAD_OK);
+        CHECK(w.trivial);
+        CHECK(!w.ggml_blocks);
+        CHECK_EQ(w.shape[0], (int64_t)2);
+        CHECK_EQ(w.shape[1], (int64_t)64);
+        std::vector<float> f(64);
+        REQUIRE_EQ(ckpt_rows_f32(w, 1, 1, f.data(), &why), RAD_OK);   /* element 64 + 3 */
+        CHECK_EQ(f[3], 8.0f);
+    }
+    {
+        CkptWeight w;
+        REQUIRE_EQ(ckpt_resolve(ck, prog, "t.q8_0", false, &w, &why), RAD_OK);
+        CHECK(w.ggml_blocks);
+        std::vector<float> f(4 * 64);
+        REQUIRE_EQ(ckpt_rows_f32(w, 0, 4, f.data(), &why), RAD_OK);
+        int bad = 0;
+        for (size_t i = 0; i < f.size(); ++i) bad += f[i] != w8[i];
+        CHECK_EQ(bad, 0);
+    }
+    /* A drafter without its config.json is refused here too. */
+    std::remove((draft + "/config.json").c_str());
+    Checkpoint c2;
+    REQUIRE_EQ(c2.open(path), RAD_OK);
+    CHECK_EQ(c2.add_draft(draft, "draft."), (int)RAD_E_NOTFOUND);
 }
 
 namespace {
