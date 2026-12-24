@@ -3231,6 +3231,47 @@ TEST(a_nemotron_h_moe_gguf_refuses_what_it_cannot_place) {
         g.set("nemotron_h_moe.expert_feed_forward_length", 4, 64);
         refused(g, RAD_E_UNSUPPORTED, "Puzzle widths");
     }
+    /* Header counts no model has. 1024 heads of 2^54 + 4 wrap to the 4096 rows attn_q has here, so
+     * a check of the product alone would let the reordering write far past the tensor. */
+    {
+        NemoGguf g = nemo_gguf();
+        g.set("nemotron_h_moe.attention.head_count", 4, 1024);
+        g.set("nemotron_h_moe.attention.key_length", 10, 18014398509481988.0);
+        g.set("nemotron_h_moe.attention.value_length", 10, 18014398509481988.0);
+        for (GTensor& t : g.ts)                      /* in its place, ahead of attn_k */
+            if (t.name == "blk.2.attn_q.weight") t = random_blocks("blk.2.attn_q.weight", 7, { 64, 4096 }, 8);
+        refused(g, RAD_E_FORMAT, "key_length that wraps");
+    }
+    const std::vector<std::vector<std::pair<const char*, double>>> sizes = {
+        { { "attention.key_length", 8192 }, { "attention.value_length", 8192 } },
+        { { "attention.head_count", 1152921504606846976.0 } },
+        { { "expert_count", 1152921504606846976.0 } },
+        { { "expert_count", 1099511627776.0 } },
+        { { "expert_count", -4 } },
+    };
+    for (const auto& ks : sizes) {
+        NemoGguf g = nemo_gguf();
+        for (const auto& [key, v] : ks)
+            g.set("nemotron_h_moe." + std::string(key), v < 0 ? 5 : 10, v);
+        refused(g, RAD_E_FORMAT, ks[0].first);
+    }
+    /* expert_used_count as a list: one entry a layer, of which only the MoE layer's counts. */
+    for (const std::vector<int64_t>& used : std::vector<std::vector<int64_t>>{ { 2, 1, 2 }, { 0, 1, 0 } }) {
+        NemoGguf g = nemo_gguf();
+        for (GKv& k : g.kvs)
+            if (k.key == "nemotron_h_moe.expert_used_count") k = { k.key, 9, 0, {}, used };
+        const std::string path = dir + "/used" + std::to_string(i++) + ".gguf";
+        write_gguf(path, g.kvs, g.ts);
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(path), RAD_OK);
+        CHECK_EQ(std::string(ck.meta().get("num_experts_per_tok")), "1");
+    }
+    for (const std::vector<int64_t>& used : std::vector<std::vector<int64_t>>{ { 2, 0, 2 }, { 2, 2 } }) {
+        NemoGguf g = nemo_gguf();
+        for (GKv& k : g.kvs)
+            if (k.key == "nemotron_h_moe.expert_used_count") k = { k.key, 9, 0, {}, used };
+        refused(g, RAD_E_UNSUPPORTED, "expert_used_count list");
+    }
     /* And the cut itself opens: each refusal above is its change alone. */
     refused(nemo_gguf(), RAD_OK, "the cut");
 }

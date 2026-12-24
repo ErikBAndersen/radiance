@@ -945,6 +945,17 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
             RAD_ERR("nemotron_h_moe: block_count %lld is not a layer count", (long long)n_layer);
             return RAD_E_FORMAT;
         }
+        if (m.n_expert < 0 || m.n_expert > 4096) {
+            RAD_ERR("nemotron_h_moe: expert_count %lld is out of range (0..4096)",
+                    (long long)m.n_expert);
+            return RAD_E_FORMAT;
+        }
+        /* nemotronh_layouts sizes and moves the q and k rows by these. */
+        if (m.head_dim < 1 || m.head_dim > 4096 || m.n_head < 0 || m.n_head > 4096) {
+            RAD_ERR("nemotron_h_moe: attention.head_count %lld of key_length %lld are not attention "
+                    "heads (up to 4096 of 1..4096)", (long long)m.n_head, (long long)m.head_dim);
+            return RAD_E_FORMAT;
+        }
         int64_t mtp = 0;
         if (g.get_i64(a + ".nextn_predict_layers", &mtp) && mtp != 0) {
             RAD_ERR("nemotron_h_moe: the GGUF carries %lld MTP layer(s) (nextn_predict_layers); "
@@ -992,6 +1003,24 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
                         (long long)l, (long long)ff[(size_t)l], (long long)expert_ff);
                 return RAD_E_UNSUPPORTED;
             }
+        /* llama.cpp reads expert_used_count as one number or as one a layer; the plugin serves one,
+         * so a list has to give every MoE layer the same. */
+        std::vector<int64_t> used;
+        if (g.get_i64s(a + ".expert_used_count", &used) && used.size() > 1) {
+            int64_t one = 0;
+            for (int64_t l = 0; l < n_layer; ++l) {
+                if (pattern[(size_t)l] != 'E') continue;
+                const int64_t u = (int64_t)used.size() == n_layer ? used[(size_t)l] : 0;
+                if (u < 1 || (one && u != one)) {
+                    RAD_ERR("nemotron_h_moe: expert_used_count is a list of %zu that does not give "
+                            "every MoE layer one same count; arch/nemotronh serves one",
+                            used.size());
+                    return RAD_E_UNSUPPORTED;
+                }
+                one = u;
+            }
+            if (one) m.n_expert_used = one;
+        }
         m.n_head_kv = kv;
         m.n_ff = expert_ff;
         const int64_t d_inner = gi("ssm.inner_size", 0), ssm_heads = gi("ssm.time_step_rank", 0);
@@ -7372,7 +7401,7 @@ int Checkpoint::nemotronh_layouts() {
 
     std::vector<SrcTensor> out;
     std::vector<std::string> refused;
-    out.reserve(tensors_.size() + (size_t)(2 * n_expert * n_layer));
+    out.reserve(tensors_.size());
     /* `t` under `name`, the same bytes; `shape` re-reads them in the release's shape (a vector
      * llama.cpp stores [n, 1], the norm's groups it stores [groups, width]). */
     /* A GGUF may state unit dimensions above a tensor's own (llama-quantize writes the expert
