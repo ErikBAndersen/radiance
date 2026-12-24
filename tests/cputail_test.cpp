@@ -900,6 +900,29 @@ TEST(a_layer_the_tail_cannot_serve_names_the_limit_and_the_values) {
     CHECK(ct_post_refusal(layer(4096, 640, 640, 640), &why) == 12);
 }
 
+/* The merge serves every width the post accepts: of a form the card recomputes up to the fallback's
+ * tile, of another up to the form's own widest. */
+TEST(the_merge_takes_every_width_the_post_accepts) {
+    const rad_weight parts[4] = { 1, 2, 3, 4 };
+    for (int f : { RAD_CPU_TAIL_FMT_INT8_GATED, RAD_CPU_TAIL_FMT_TRELLIS_GATED,
+                   RAD_CPU_TAIL_FMT_MXFP4_RELU2 }) {
+        const CtFormat* cf = ct_find_format(f);
+        REQUIRE(cf != nullptr);
+        int widest = 0;
+        for (int e = 256; e <= 2 * kCtMaxEmbd; e += 256) {
+            RadCpuTail d{};
+            d.layer = 3; d.rows = 1; d.top_k = 8; d.n_reg = 256; d.format = f;
+            d.a_group = cf->a_group > 0 ? cf->a_group : 128;
+            d.n_embd = e; d.wq[0] = d.wq[1] = d.wmax = 256;
+            d.parts = parts;
+            if (ct_post_refusal(d, nullptr) == 0) widest = e;
+        }
+        CHECK(widest >= kCtFbEmbd);
+        CHECK(widest <= ct_merge_max_embd(cf->card_fallback));
+        if (f == RAD_CPU_TAIL_FMT_TRELLIS_GATED) CHECK(widest > kCtFbEmbd);
+    }
+}
+
 /* A layer whose map serves no expert is bound for good but never posted, so it keeps the routed
  * GEMM it has with the tail off (2.10.1's fused gate_up op, whose table holds every expert's
  * gate_up weights a second time). A table not made yet leaves it unbound, to bind later. */

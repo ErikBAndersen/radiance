@@ -396,7 +396,7 @@ extern "C" int rad_ct_merge_launch(rad::CtCtl* ctl, const uint32_t* done, const 
                                    uint16_t* edn, int n_embd, int check, rad::CtStats* host_st,
                                    const rad::CtBox* box, float* fb, unsigned long long limit,
                                    int max_timeouts, void* stream) {
-    if (n_embd % 4 || n_embd > rad::kCtFbEmbd) return -1;
+    if (n_embd % 4 || n_embd > rad::ct_merge_max_embd(fb != nullptr)) return -1;
     hipLaunchKernelGGL(ct_merge_k, dim3(check ? 1 : kMergeBlocks), dim3(kMergeThreads), 0,
                        (hipStream_t)stream, ctl, done, plane, edn, n_embd, check, host_st, box, fb,
                        limit, max_timeouts);

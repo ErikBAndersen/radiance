@@ -601,6 +601,28 @@ TEST(mistrallarge5_moe_posts_to_the_cpu_tail_with_the_sort_inverse) {
     CHECK_EQ(d.inv, r.w.moe.inv);
 }
 
+/* A merge that cannot be issued fails the step: its post already took the CPU's rows out of the
+ * grouped GEMMs. */
+TEST(mistrallarge5_moe_fails_the_step_whose_cpu_tail_merge_is_refused) {
+    RadBuilder b;
+    nc_encs(b);
+    b.encs.push_back({ "glm_router.weight", rad_enc_plain(RAD_BF16) });
+    MoeRig r;
+    REQUIRE_EQ(r.declare(&b, nc_geom()), RAD_OK);
+    g_moe = &r;
+    auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    for (int rc : { RAD_OK, RAD_E_DEVICE }) {
+        g_fake_ct_posts.clear();
+        g_fake_ct_on = g_fake_ct_takes = 1;
+        g_fake_ct_merge = rc;
+        auto v = run_passes(b, moe_step, { dec.get() });
+        g_fake_ct_on = g_fake_ct_takes = 0;
+        g_fake_ct_merge = RAD_OK;
+        REQUIRE(!g_fake_ct_posts.empty());
+        CHECK_EQ(v[0]->step_fail.empty(), rc == RAD_OK);
+    }
+}
+
 TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
     RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
     rad_enc_copy_str(i8h.transform, "fwht128");

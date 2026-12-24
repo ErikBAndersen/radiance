@@ -3143,7 +3143,9 @@ inline void MoeQ::pass(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, bool own
          * zeroes what no cohort routed. */
         issue_cohorts(1, w_dn, w_dns, brows(gq_exp.a.cq(), rows * k),
                       brows(gq_exp.a.cs(), rows * k), brows(w.edn, rows * k));
-    if (ct_posted) (void)rad_cpu_tail_merge(c_, w.edn, g.n_embd);
+    /* The post took the CPU's rows out of the GEMMs above: without the merge they are missing. */
+    if (ct_posted && rad_cpu_tail_merge(c_, w.edn, g.n_embd) < 0)
+        rad_step_fail(c_, "the CPU tail's merge could not be issued behind its post");
     if (op_dn_bias)
         RAD_ISSUE_N(c_, op_dn_bias, rows, brows(w.edn, rows * k), RAD_W(w_dn_bias),
                     brows(w.eoff, ne + 1));

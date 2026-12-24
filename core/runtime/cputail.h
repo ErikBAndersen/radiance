@@ -68,6 +68,9 @@ constexpr int kCtMaxLayers = 128;
  * layers within it, so a timeout always has the fallback. */
 constexpr int kCtFbEmbd = 2560;
 constexpr int kCtFbFf   = 512;
+/* The widest n_embd the merge serves: the fallback's tile bounds only a merge issued with its
+ * buffer, a layer of a form without one is bounded as its post is. */
+constexpr int ct_merge_max_embd(bool fallback) { return fallback ? kCtFbEmbd : kCtMaxEmbd; }
 
 struct CtJob {
     uint64_t gu, gus, dn, dns;      /* host addresses: codes [N, K] int8, scales [N, K/128] bf16 */
