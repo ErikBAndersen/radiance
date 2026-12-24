@@ -1,0 +1,43 @@
+# qwen4-35b-a3b-gguf.recipe -- a llama.cpp GGUF of Qwen4-35B-A3B, re-quantised to the encodings
+# this tree serves. The rules are qwen4exp-gguf-ud-q4kxl.recipe's, which is Qwen3.8-Flash-Next's,
+# with this model's group for the hyper-connections' up matrix and scale for the n-gram table, and
+# rules for the QSA indexer and an MTP head, which some files of this model have.
+#
+#   rad-convert Qwen4-35B-A3B-Q4_K_M.gguf --draft-model <RadixArk/Qwen4-35B-A3B-Dflash2> \
+#       --recipe data/recipes/qwen4-35b-a3b-df2.recipe \
+#       --recipe data/recipes/qwen4-35b-a3b-gguf.recipe --max-ctx 262144 -o qwen4-35b-a3b-gguf-df2.rad
+#
+# Without the drafter, leave out --draft-model and the first recipe.
+
+# The routed experts become the int4 grid the grouped GEMM reads.
+blk.*.ffn_gate_up_exps.*.weight      rtn  codes=i4 group=128 scale=bf16
+blk.*.ffn_down_exps.*.weight         rtn  codes=i4 group=128 scale=bf16
+
+# The n-gram table: the E4M3 table the host gather reads, under the one fixed scale of
+# qwen4-35b-a3b-iq8r.recipe. It reaches 3.91; Flash-Next's reaches 0.09 and would clip this table.
+blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=8.72802734375e-3
+
+# The hyper-connection mixing matrices are read as E4M3 rows, not int8. Their columns are
+# `hc * n_embd` for the down matrix and `lowrank` (256, so 64-wide groups) for the up matrix. The
+# MTP head's projections, in a file that has one, are E4M3 rows too.
+*_hc_down.weight                     rtn  codes=fp8_e4m3 group=128 scale=f32
+*_hc_up.weight                       rtn  codes=fp8_e4m3 group=64 scale=f32
+*_hc_inject.weight                   cast dtype=bf16
+mtp.fc_hidden.weight                 rtn  codes=fp8_e4m3 group=128 scale=f32
+mtp.fc_embedding.weight              rtn  codes=fp8_e4m3 group=128 scale=f32
+
+# Tensors the graph reads as bf16 by design: the delta net's a|b projection and convolution, the
+# router logits, the QSA indexer and the PLE convolution.
+blk.*.ssm_ab.weight                  cast dtype=bf16
+blk.*.ssm_conv1d.weight              cast dtype=bf16
+blk.*.ffn_gate_inp.weight            cast dtype=bf16
+blk.*.ple_conv.weight                cast dtype=bf16
+blk.*.qsa_qk.weight                  cast dtype=bf16
+
+# Everything else in the trunk: Q8_0 and the dense F32/BF16 tensors to int8 or leave as stored.
+# `rtn` declines rank-1 tensors, so the norm gains keep their checkpoint encoding.
+blk.*.weight                         rtn  codes=i8 group=128 scale=bf16 clamp=sym
+
+# The vocabulary edges and the final head.
+token_embd.weight                    cast dtype=bf16
+output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym

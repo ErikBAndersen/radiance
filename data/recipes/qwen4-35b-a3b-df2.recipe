@@ -1,4 +1,5 @@
-# Companion to the Qwen4-35B-A3B target recipes (qwen4-35b-a3b-iq8r.recipe or a one-card IQR one):
+# Companion to the Qwen4-35B-A3B target recipes (qwen4-35b-a3b-iq8r.recipe or a one-card IQR one, or
+# qwen4-35b-a3b-gguf.recipe when the target is a GGUF):
 # RadixArk/Qwen4-35B-A3B-Dflash2 under `draft.`, given first so its rules decide the drafter's
 # weights and the target recipe decides everything else.
 #
