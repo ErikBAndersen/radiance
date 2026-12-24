@@ -1328,6 +1328,90 @@ TEST(template_budgets_refuse_as_values_never_as_crashes) {
     CHECK(ok.find("A1B10C") != std::string::npos);
 }
 
+/* Clients send a tool result with the id of its call and no name: the OpenAI API has no name there,
+ * and the Anthropic one only tool_use_id. A template that prints the name then looks for it, and
+ * Muse Glimmer's walks the whole conversation for every result. Agents reach hundreds of calls; at
+ * about 400 that walk spent the step budget above and the request was refused. */
+static const char* const kFindsNames =
+    "{%- for message in messages -%}"
+    "{%- if message.role == 'tool' -%}"
+    "{%- set tname = message.get('name') -%}"
+    "{%- if not tname -%}"
+    "{%- set tcid = message.get('tool_call_id') -%}"
+    "{%- set tns = namespace(name=tcid if tcid else '') -%}"
+    "{%- for m in messages -%}{%- if m.get('tool_calls') -%}{%- for tc in m['tool_calls'] -%}"
+    "{%- if tc.id is defined and tc.id == tcid -%}{%- set tns.name = tc.function.name -%}{%- endif -%}"
+    "{%- endfor -%}{%- endif -%}{%- endfor -%}"
+    "{%- set tname = tns.name -%}"
+    "{%- endif -%}"
+    "<tool {{ tname }}>{{ message.content }}</tool>"
+    "{%- else -%}"
+    "<{{ message.role }}>{{ message.content }}"
+    "{%- for tc in message.get('tool_calls') or [] -%}<call {{ tc.function.name }}>{%- endfor -%}"
+    "{%- endif -%}"
+    "{%- endfor -%}";
+
+static void tool_turn(json* msgs, const std::string& id, const std::string& name) {
+    json call = { { "id", id }, { "type", "function" },
+                  { "function", { { "name", name }, { "arguments", "{}" } } } };
+    json calls = json::array();
+    calls.push_back(call);
+    msgs->push_back({ { "role", "assistant" }, { "content", "" }, { "tool_calls", calls } });
+    msgs->push_back({ { "role", "tool" }, { "tool_call_id", id }, { "content", "out" } });
+}
+
+static std::string rendered(const std::string& tmpl, const json& msgs) {
+    ChatTemplate t;
+    CHECK_OK(t.load(tmpl, "", ""));
+    ChatOptions opt;
+    opt.add_generation_prompt = false;
+    ChatPrompt p;
+    CHECK_OK(t.apply(msgs, json(), opt, &p));
+    return p.prompt;
+}
+
+TEST(a_long_agent_conversation_renders_when_the_template_looks_up_each_tool_name) {
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    std::string want = "<user>go";
+    for (int i = 0; i < 1500; ++i) {
+        const std::string name = i % 2 ? "read" : "bash";
+        tool_turn(&msgs, "call_" + std::to_string(i), name);
+        want += "<assistant><call " + name + "><tool " + name + ">out</tool>";
+    }
+    CHECK(rendered(kFindsNames, msgs) == want);
+}
+
+/* Only a name the template would have found itself is filled in. */
+TEST(a_tool_name_the_template_must_settle_is_left_to_it) {
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    /* One id, two tools: this template takes the last, for both results. */
+    tool_turn(&msgs, "call_0", "bash");
+    tool_turn(&msgs, "call_0", "read");
+    /* A result whose call is gone from the history: this template prints the id. */
+    msgs.push_back({ { "role", "tool" }, { "tool_call_id", "lost" }, { "content", "out" } });
+    /* A name the client did send stays, whatever the call was. */
+    tool_turn(&msgs, "call_9", "bash");
+    msgs[msgs.size() - 1]["name"] = "mine";
+    CHECK_EQ(rendered(kFindsNames, msgs),
+             std::string("<user>go<assistant><call bash><tool read>out</tool>"
+                         "<assistant><call read><tool read>out</tool><tool lost>out</tool>"
+                         "<assistant><call bash><tool mine>out</tool>"));
+}
+
+TEST(a_template_that_prints_a_name_only_when_sent_one_is_given_none) {
+    const std::string tmpl =
+        "{%- for m in messages -%}<{{ m.role }}{% if m.get('name') %} name={{ m['name'] }}{% endif %}"
+        "{% if m.get('tool_call_id') %} id={{ m['tool_call_id'] }}{% endif %}>{{ m.content }}"
+        "{%- for tc in m.get('tool_calls') or [] -%}<call {{ tc.function.name }}>{%- endfor -%}"
+        "{%- endfor -%}";
+    json msgs = json::array();
+    msgs.push_back({ { "role", "user" }, { "content", "go" } });
+    tool_turn(&msgs, "call_0", "bash");
+    CHECK_EQ(rendered(tmpl, msgs), std::string("<user>go<assistant><call bash><tool id=call_0>out"));
+}
+
 TEST(an_empty_template_is_the_chatml_fallback_and_says_which_one_it_is) {
     ChatTemplate t;
     CHECK_OK(t.load("", "", ""));
