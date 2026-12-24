@@ -7,7 +7,6 @@
 #include "lq_ggml_dequant.h"
 #include "lq_ggml_port.h"
 
-#include <cmath>
 #include <cstring>
 
 namespace lq::ggml {
@@ -48,7 +47,7 @@ inline void scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
 
 /* The types lq_ggml_port.h has no block for (it quantises only the others): ggml-common.h's layouts,
  * ggml.h's type numbers, and ggml-impl.h's scale decoders. */
-constexpr uint32_t TYPE_TQ1_0 = 34, TYPE_TQ2_0 = 35, TYPE_MXFP4 = 39, TYPE_NVFP4 = 40, TYPE_Q1_0 = 41;
+constexpr uint32_t TYPE_TQ1_0 = 34, TYPE_TQ2_0 = 35, TYPE_MXFP4 = 39, TYPE_Q1_0 = 41;
 
 constexpr int QK1_0 = 128;
 struct block_q1_0 {
@@ -63,14 +62,6 @@ struct block_mxfp4 {
     uint8_t qs[QK_MXFP4 / 2];
 };
 static_assert(sizeof(block_mxfp4) == sizeof(uint8_t) + QK_MXFP4 / 2, "wrong mxfp4 block size/padding");
-
-constexpr int QK_NVFP4 = 64;
-constexpr int QK_NVFP4_SUB = 16;
-struct block_nvfp4 {
-    uint8_t d[QK_NVFP4 / QK_NVFP4_SUB];   // UE4M3 scales, one per 16 values
-    uint8_t qs[QK_NVFP4 / 2];
-};
-static_assert(sizeof(block_nvfp4) == QK_NVFP4 / QK_NVFP4_SUB + QK_NVFP4 / 2, "wrong nvfp4 block size/padding");
 
 struct block_tq1_0 {
     uint8_t qs[(QK_K - 4 * QK_K / 64) / 5];   // 5 values per byte
@@ -93,14 +84,6 @@ inline float e8m0_to_fp32_half(uint8_t x) {
     float f;
     std::memcpy(&f, &bits, 4);
     return f;
-}
-
-/* UE4M3 scaled by 0.5 for the same reason; 0 and 0x7F (NaN) decode to 0. */
-inline float ue4m3_to_fp32(uint8_t x) {
-    if (x == 0 || x == 0x7F) return 0.0f;
-    const int exp = (x >> 3) & 0xF, man = x & 0x7;
-    const float raw = exp == 0 ? ldexpf((float)man, -9) : ldexpf(1.0f + (float)man / 8.0f, exp - 7);
-    return raw * 0.5f;
 }
 
 void dq_q4_0(const void* v, float* y, int64_t k) {
@@ -192,23 +175,6 @@ void dq_mxfp4(const void* v, float* y, int64_t k) {
             const int8_t x1 = kvalues_mxfp4[x[i].qs[j] >> 4];
             y[i * QK_MXFP4 + j + 0]              = x0 * d;
             y[i * QK_MXFP4 + j + QK_MXFP4 / 2]   = x1 * d;
-        }
-    }
-}
-
-void dq_nvfp4(const void* v, float* y, int64_t k) {
-    const block_nvfp4* x = (const block_nvfp4*)v;
-    const int64_t nb = k / QK_NVFP4;
-    for (int64_t i = 0; i < nb; i++) {
-        for (int s = 0; s < QK_NVFP4 / QK_NVFP4_SUB; s++) {
-            const float d = ue4m3_to_fp32(x[i].d[s]);
-            float* yb = y + i * QK_NVFP4 + s * QK_NVFP4_SUB;
-            for (int j = 0; j < QK_NVFP4_SUB / 2; ++j) {
-                const int8_t v0 = kvalues_mxfp4[x[i].qs[s * (QK_NVFP4_SUB / 2) + j] & 0x0F];
-                const int8_t v1 = kvalues_mxfp4[x[i].qs[s * (QK_NVFP4_SUB / 2) + j] >> 4];
-                yb[j + 0]                  = v0 * d;
-                yb[j + QK_NVFP4_SUB / 2]   = v1 * d;
-            }
         }
     }
 }
@@ -654,7 +620,6 @@ const Entry kDequant[] = {
     { TYPE_TQ1_0,        dq_tq1_0 },
     { TYPE_TQ2_0,        dq_tq2_0 },
     { TYPE_MXFP4,        dq_mxfp4 },
-    { TYPE_NVFP4,        dq_nvfp4 },
 };
 
 }  /* namespace */

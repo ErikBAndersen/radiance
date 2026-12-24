@@ -3,7 +3,7 @@
  * Every type dequant_of serves decodes the same deterministic blocks (random bytes, the f16 / e8m0
  * scale fields forced to finite, moderate values) to a pinned FNV-1a of the f32 bytes. Each pin was
  * confirmed equal to llama.cpp's own ggml_get_type_traits(type)->to_float on the same bytes, built
- * at 3a4d30417 (the tq1_0, tq2_0, mxfp4, nvfp4 and q1_0 rows at b9fcf77a4), so a pin that moves is
+ * at 3a4d30417 (the tq1_0, tq2_0, mxfp4 and q1_0 rows at b9fcf77a4), so a pin that moves is
  * a value that is no longer llama.cpp's. Each row spans several blocks, so a block's state leaking
  * into the next shows too.
  */
@@ -17,7 +17,7 @@
 
 namespace {
 
-enum Fix { F16, F16_F16, E8M0, IQ1M, NONE };
+enum Fix { F16, F16_F16, E8M0, IQ1M };
 
 struct Type {
     const char* name;
@@ -54,7 +54,6 @@ const Type kTypes[] = {
     { "tq1_0",   34, 256, 54, F16,     52,  0, 0x8930b03c2c8b7e2full },
     { "tq2_0",   35, 256, 66, F16,     64,  0, 0x0ea6cb533d7edaebull },
     { "mxfp4",   39, 32, 17,  E8M0,    0,   0, 0x46ab1afef50c59acull },
-    { "nvfp4",   40, 64, 36,  NONE,    0,   0, 0x6c6546ab95fe7ceaull },
     { "q1_0",    41, 128, 18, F16,     0,   0, 0xcbc0181dfee83e25ull },
 };
 
@@ -88,8 +87,6 @@ std::vector<uint8_t> blocks_of(const Type& t) {
                 uint8_t* s = p + 48 + 2 * j + 1;     /* high byte of scales[j] */
                 *s = (uint8_t)((*s & 0x0F) | (((h >> (4 * j)) & 0xF) << 4));
             }
-            break;
-        case NONE:
             break;
         }
     }
@@ -128,6 +125,7 @@ TEST(a_type_without_a_dequantiser_is_null) {
     CHECK(lq::ggml::dequant_of(0) == nullptr);     /* f32 */
     CHECK(lq::ggml::dequant_of(1) == nullptr);     /* f16 */
     CHECK(lq::ggml::dequant_of(30) == nullptr);    /* bf16 */
+    CHECK(lq::ggml::dequant_of(40) == nullptr);    /* nvfp4: its <name>.scale tensor is not read */
 }
 
 RAD_TEST_MAIN()
