@@ -4634,6 +4634,108 @@ TEST(a_prefix_hit_whose_window_snapshot_carries_the_drafters_window_drafts_at_on
     }
 }
 
+namespace {
+struct ColdRun {
+    std::vector<int64_t> committed;   /* checkpoints a later hit can resume from */
+    int64_t stale = 0;                /* planned, then dropped for want of a context pass */
+    int chunks = 0, passes = 0;       /* prefill steps, and drafter context passes behind them */
+};
+/* A cold prompt alone on the server, prefilled in 512-token chunks (or, under --prefix-resume
+ * exact, in chunks of `exact_chunk`) beside a block drafter with a 512-token window. The scheduler
+ * is driven in the engine's order, the context pass ahead of the commit; no engine runs, so the
+ * loop applies Engine::issue_block_drafter's rule itself: a checkpoint with no pass behind it is
+ * reported stale. `linear`: a trunk with linear state, whose slots do not carry the drafter's
+ * window; otherwise a trunk with a sliding window, whose slots do. */
+ColdRun cold_prefill(int n_prompt, int64_t interval, bool linear, const char* policy = nullptr,
+                     int64_t checkpoint_at = 0, int64_t exact_chunk = 0) {
+    Fixture f(/*blocks=*/4096, /*states=*/64, /*max_tok=*/exact_chunk ? exact_chunk : 512,
+              /*max_ctx=*/8192, /*windowed=*/!linear, linear);
+    f.cfg.prefix_exact = exact_chunk > 0;
+    f.cfg.n_spec = 7;
+    f.cfg.checkpoint_interval = interval;
+    if (policy) f.cfg.checkpoint_policy = policy;
+    f.prog.drafter.kind = RAD_DRAFT_BLOCK;
+    f.prog.drafter.depth = 7;
+    f.prog.drafter.window = 512;
+    f.add_draft_window("draft", 512, /*drafter_flag=*/true);
+    if (!linear) f.kv.snap = { 1, 2 };            /* the trunk's window and the drafter's */
+    CHECK_OK(f.start());
+    ColdRun r;
+    auto rq = f.request(n_prompt, 64);
+    rq->checkpoint_at = checkpoint_at;
+    const uint64_t a = f.add(std::move(rq));
+    Scheduler::BlockRow rows[4];
+    for (int st = 0; st < 40 && f.sch.find(a)->output.empty(); ++st) {
+        CHECK(f.sch.step() != nullptr);
+        (void)f.sch.block_begin(8, 7, 512, 99, rows, 4, /*on_card=*/true);
+        const bool pass = f.sch.block_context(st) != nullptr;
+        ++r.chunks;
+        r.passes += pass;
+        for (const StepEntry& e : f.sch.plan().e)
+            if (!linear && !pass && e.ckpt_slot >= 0 && e.ckpt_tok >= 0)
+                f.sch.skip_ckpt_commit(e.seq, (int64_t)e.ctx_len + e.ckpt_tok + 1);
+        f.commit_plain(11);
+        f.sch.block_end();
+    }
+    r.committed = f.pc.committed;
+    r.stale = f.sch.metrics().draft_window_stale_ckpts;
+    return r;
+}
+}  /* namespace */
+
+/* Where the drafter's window rides in the snapshot, a long cold prompt keeps every checkpoint it
+ * plans: the context pass runs behind the chunks a checkpoint's window covers, not only behind the
+ * prompt's last ones. A request that shares part of the prompt resumes from them. */
+TEST(a_cold_prefill_commits_every_checkpoint_that_carries_the_drafters_window) {
+    const ColdRun r = cold_prefill(4000, 512, /*linear=*/false);
+    const std::vector<int64_t> want = { 512, 1024, 1536, 2048, 2560, 3072, 3584, 3984 };
+    CHECK(r.committed == want);
+    CHECK_EQ(r.stale, (int64_t)0);
+    CHECK_EQ(r.chunks, 8);
+    CHECK_EQ(r.passes, 8);
+}
+
+/* Chunks no checkpoint's window reaches still skip the pass: with an interval of four chunks, those
+ * ending 512 and 1024 tokens into each interval (the margin is a window and 64 tokens), and
+ * under tip-only all but the prompt's last ones and those behind a requested checkpoint. */
+TEST(a_cold_prefill_skips_the_drafters_context_pass_where_no_checkpoint_reads_it) {
+    const ColdRun r = cold_prefill(6100, 2048, /*linear=*/false);
+    const std::vector<int64_t> want = { 2048, 4096, 6080 };
+    CHECK(r.committed == want);
+    CHECK_EQ(r.stale, (int64_t)0);
+    CHECK_EQ(r.chunks, 12);
+    CHECK_EQ(r.passes, 6);
+
+    const ColdRun t = cold_prefill(6100, 512, /*linear=*/false, "tip-only");
+    CHECK(t.committed == std::vector<int64_t>{ 6080 });
+    CHECK_EQ(t.stale, (int64_t)0);
+    CHECK_EQ(t.passes, 2);
+
+    const ColdRun k = cold_prefill(6100, 512, /*linear=*/false, "tip-only", /*checkpoint_at=*/2048);
+    const std::vector<int64_t> kept = { 2048, 6080 };
+    CHECK(k.committed == kept);
+    CHECK_EQ(k.stale, (int64_t)0);
+    CHECK_EQ(k.passes, 4);
+
+    /* --prefix-resume exact takes the tail where the last chunk starts, which with a chunk past the
+     * drafter's window is more than a window before the prompt's end. */
+    const ColdRun x = cold_prefill(7000, 512, /*linear=*/false, "tip-only", 0, /*exact_chunk=*/2048);
+    CHECK(x.committed == std::vector<int64_t>{ 6144 });
+    CHECK_EQ(x.stale, (int64_t)0);
+    CHECK_EQ(x.chunks, 4);
+    CHECK_EQ(x.passes, 2);
+}
+
+/* A model with linear state keeps the drafter's window out of its slots (no
+ * --checkpoint-draft-window): its checkpoints need no context pass, and only the chunks the
+ * drafter will read run one. */
+TEST(a_cold_prefill_of_a_linear_state_model_runs_the_context_pass_for_the_last_window_only) {
+    const ColdRun r = cold_prefill(4000, 512, /*linear=*/true);
+    CHECK_EQ((int)r.committed.size(), 8);
+    CHECK_EQ(r.stale, (int64_t)0);
+    CHECK_EQ(r.passes, 3);
+}
+
 /* Linear state, a windowed trunk group, and a split drafter (RadDrafterDecl::window 0)
  * whose own window group is not prefix-cached. With the drafter's window in the checkpoint slot
  * (--checkpoint-draft-window: KVManager::window_snapshot of the drafter's group) a hit resumes at

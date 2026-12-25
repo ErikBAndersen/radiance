@@ -778,6 +778,11 @@ private:
      * IKVManager::window_snapshot() so prefix.cpp's and the KV manager's rules live in one
      * place. */
     bool          hit_holes_draft_ = true;
+    /* A block drafter's own window rides in the checkpoint slots of a trunk with a sliding window
+     * and no linear state, flag or no flag: the drafter's context pass must then run behind the
+     * chunks a checkpoint's window covers (block_context). Read off the KV manager, which is told
+     * by Engine::drafter_window_snap; the two must agree. */
+    bool          ckpt_draft_win_ = false;
     /* --draft-max-lanes: whether the last block_begin found the load above the gate (for the log). */
     bool          draft_gate_off_ = false;
     /* --draft-max-lanes, the true zero-draft step: the last block_begin found the load above the

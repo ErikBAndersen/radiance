@@ -249,6 +249,7 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
          * `paged` flag, which is also true for an empty placeholder group and would pin this
          * predicate true. */
         size_t n_paged = 0, n_snap = 0;
+        ckpt_draft_win_ = false;
         for (size_t i = 0; i < kvgeom_.g.size(); ++i) {
             if (kv->block_tokens((int32_t)i) <= 0) continue;
             ++n_paged;
@@ -256,8 +257,10 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
             /* Snapshots are taken only on a checkpoint grid (ChunkGeometry::checkpoints()), the
              * window's alone or beside linear state; without one no window rides in a slot. */
             if (cfg.prefix_cache && geo_.checkpoints() && kv->window_snapshot((int32_t)i) &&
-                std::find(cg.begin(), cg.end(), (int32_t)i) == cg.end())
+                std::find(cg.begin(), cg.end(), (int32_t)i) == cg.end()) {
                 ++n_snap;
+                if (geo_.window_ckpt && prog.kv_groups[i].drafter) ckpt_draft_win_ = true;
+            }
         }
         hit_holes_draft_ = pc->cached_groups().size() + n_snap < n_paged;
         RAD_INFO("draft floor: %zu paged group(s), %zu prefix-cached, %zu in the window snapshot "
@@ -5440,9 +5443,12 @@ const RadBatch* Scheduler::block_context(int step, BatchBuilder::BuildFault* fau
     if (fault) *fault = BatchBuilder::BuildFault{};
     if (block_.empty() || block_skip_) return nullptr;
 
-    /* On long multi-chunk prefills without --checkpoint-draft-window, any mid-prompt chunk whose
-     * end lies more than (window + 64) tokens before the prompt's end will have 100% of its
-     * drafter KV pages recycled by trim_window before the sequence ever drafts. */
+    /* On long multi-chunk prefills without --checkpoint-draft-window, a mid-prompt chunk whose end
+     * lies more than (window + 64) tokens before the next position the drafter's window is read at
+     * will have 100% of its drafter KV pages recycled by trim_window before anything reads them.
+     * That position is the prompt's end or, where the drafter's window rides in the checkpoint
+     * slots anyway (ckpt_draft_win_), the next checkpoint: its snapshot copies the window behind
+     * it, and one saved with no context pass is not committed. */
     if (!cfg_.checkpoint_draft_window && block_win_ > 0) {
         bool all_evicted = true;
         for (const BlockSeq& d : block_) {
@@ -5450,8 +5456,17 @@ const RadBatch* Scheduler::block_context(int step, BatchBuilder::BuildFault* fau
             const Request* rq = block_req(d);
             if (!rq || d.can_draft) { all_evicted = false; break; }
             const int64_t end_pos = (int64_t)d.ctx_len + d.n_tokens;
-            const int64_t rem = (int64_t)rq->prompt.size() - end_pos;
-            if (rem < (int64_t)block_win_ + 64) { all_evicted = false; break; }
+            int64_t read_at = (int64_t)rq->prompt.size();
+            if (ckpt_draft_win_) {
+                /* The next interval boundary, where every chunk stops, the prompt's tail and the
+                 * request's own checkpoint (plan_chunk). One inside this chunk counts too. */
+                if (geo_.window_periodic)
+                    read_at = std::min(read_at, align_up(end_pos, geo_.checkpoint_interval));
+                for (const int64_t at : { tail_checkpoint((int64_t)rq->prompt.size()),
+                                          rq->checkpoint_at / geo_.quantum * geo_.quantum })
+                    if (at > d.ctx_len) read_at = std::min(read_at, at);
+            }
+            if (read_at - end_pos < (int64_t)block_win_ + 64) { all_evicted = false; break; }
         }
         if (all_evicted) return nullptr;
     }
