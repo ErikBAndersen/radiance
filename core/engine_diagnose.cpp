@@ -861,15 +861,22 @@ int Engine::run_autodiagnose() {
                 tot.checked += st.checked;
                 tot.differed += st.differed;
                 tot.skipped_nohost += st.skipped_nohost;
+                tot.unchecked += st.unchecked;
+                tot.refused += st.refused;
+                tot.mostly_off += st.mostly_off;
             }
             return RAD_OK;
         });
-        const bool ok = arm_rc == RAD_OK && run_rc == RAD_OK && tot.differed == 0;
+        const bool ok = arm_rc == RAD_OK && run_rc == RAD_OK && tot.agrees();
         const std::string detail = arm_rc != RAD_OK || run_rc != RAD_OK
             ? std::string("forward failed: ") + rad_strerror(arm_rc != RAD_OK ? arm_rc : run_rc)
             : std::to_string(tot.checked) + " op(s) checked vs libref, " +
               std::to_string(tot.differed) + " mismatched, " +
-              std::to_string(tot.skipped_nohost) + " without reference";
+              std::to_string(tot.mostly_off) + " agree with most of an operand off, " +
+              std::to_string(tot.refused) + " refused by the reference, " +
+              std::to_string(tot.unchecked) + " not checked, " +
+              std::to_string(tot.skipped_nohost) + " without reference" +
+              (tot.checked == 0 ? "; nothing was compared" : "");
         record("op_oracle", ok, detail);
     }
 

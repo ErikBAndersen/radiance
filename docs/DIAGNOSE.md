@@ -98,4 +98,8 @@ It runs four automated correctness checks against the loaded model:
 1. **Greedy determinism:** repeats greedy decoding and checks that emitted tokens match bit-for-bit.
 2. **Op repeat:** runs the engine's `op-repeat` check to detect non-deterministic kernels.
 3. **Op oracle:** compares device op outputs against `libref` to catch silent numerical divergence.
+   An output differs when its largest error passes 2% of its largest value, or when an Inf or NaN
+   stands on one side only. The line also counts the ops that agree although over half of an output
+   is off relative to itself, the ops `libref` refused and the ops that could not be checked; a run
+   that compared nothing fails.
 4. **Prefix-cache consistency:** verifies that a prefix-cache hit produces the same output as a cold prefill.

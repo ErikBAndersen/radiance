@@ -281,10 +281,14 @@ public:
     /* Programmatic op-oracle / op-repeat control (used by --autodiagnose). Must be called while
      * no step is in flight; disables tape playback while active and restores it on stop. */
     struct OracleStats {
-        int64_t checked        = 0;
+        int64_t checked        = 0;   /* compared with the reference, or run twice */
         int64_t differed       = 0;
         int64_t skipped_nohost = 0;
-        int64_t unchecked      = 0;
+        int64_t unchecked      = 0;   /* no comparison could be made: a gap in coverage */
+        int64_t refused        = 0;   /* the reference refused operands of a form it serves */
+        int64_t mostly_off     = 0;   /* agree, with over half an operand off relative to itself */
+        /* The oracle's verdict: nothing compared is not a pass. */
+        bool agrees() const { return checked > 0 && differed == 0; }
     };
     void        oracle_configure(const char* spec, bool repeat, int64_t budget, double tol = 2e-2);
     OracleStats oracle_stop();
@@ -818,7 +822,8 @@ private:
     void  oracle_size(rad_op h, int n_opd);
     int64_t oracle_opd_bytes(int i) const;
     void  oracle_snap(int n_opd, bool post);
-    void  oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd);
+    /* False when the reference refused the issue, so nothing was compared. */
+    bool  oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd);
     /* Converts a re-laid weight back, through the device row's inverse, into the logical form the
      * host row reads. False (a named skip) when no valid comparison is possible. */
     bool  oracle_unrelayout(rad_op h, const IssuePlan& hip, const IssuePlan& dip, int64_t seq,

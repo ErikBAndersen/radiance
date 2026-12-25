@@ -3041,23 +3041,45 @@ int k_add_counter(const RadArgs* a, RadStream s) {
     return record("add_counter", a, s);
 }
 
+/* Right, with one Inf in the output. */
+int k_add_inf(const RadArgs* a, RadStream s) {
+    const int rc = k_add_f32<0>(a, s);
+    ((float*)a->t[2].data)[5] = INFINITY;
+    return rc;
+}
+/* A reference that does not implement the form asked for, or refuses the operands' shapes. */
+template <int Rc>
+int k_refuse(const RadArgs*, RadStream) { return Rc; }
+/* One fp8 code everywhere in the output. */
+template <int Code>
+int k_fp8_code(const RadArgs* a, RadStream s) {
+    std::memset(a->t[2].data, Code, (size_t)a->t[2].shape[0] * 8);
+    return record("fp8_code", a, s);
+}
+
 struct OracleRun {
     std::string log;
     int status = RAD_OK;
 };
+struct OracleOpts {
+    bool     host_is_reference = false;   /* the host row stands in for the reference library */
+    float    outlier = 7.0f;              /* a[7], which is 7 otherwise */
+    uint32_t y_dtype = RAD_F32;
+};
 
 /* One issue of `add` over f32 [4, 8] with the oracle (or repeat mode) armed through `env`, the
  * device row `dev` (null for none) and a host row `host` from a library that is not the
- * reference. `lane` issues it on that lane. */
+ * reference unless `opts` says so. `lane` issues it on that lane. */
 OracleRun oracle_run(rad::Registry* reg, const char* env, RadLaunchFn dev, RadLaunchFn host,
-                     int lane = 0, const char* name = "add", bool cvec_slots = false) {
+                     int lane = 0, const char* name = "add", bool cvec_slots = false,
+                     const OracleOpts& opts = {}) {
     OracleRun out;
     Fixture f;
     f.registry = reg;
     f.P.cvec_slots = cvec_slots;
     rad_buf a = f.add_buffer("a", RAD_F32, 4, 8, 0);
     rad_buf b = f.add_buffer("b", RAD_F32, 4, 8, 256);
-    rad_buf y = f.add_buffer("y", RAD_F32, 4, 8, 512);
+    rad_buf y = f.add_buffer("y", opts.y_dtype, 4, 8, 512);
     f.P.arena_bytes = 1024;
     rad_op op = f.add_op(name, "M", { 8192 }, { dev }, { "add_device" }, nullptr, {});
     rad::OpInfo& oi = f.P.ops[op];
@@ -3078,7 +3100,8 @@ OracleRun oracle_run(rad::Registry* reg, const char* env, RadLaunchFn dev, RadLa
         f.rows.push_back(rad::KernelRow{});
         rad::KernelRow& kr = f.rows.back();
         kr.info = &ki;
-        kr.plugin = "hostlib";                          /* not a reference library */
+        kr.plugin = "hostlib";
+        kr.reference = opts.host_is_reference;
         rad::Resolved& r = oi.bands[0].dom[RAD_DOMAIN_HOST];
         r.row = &kr;
         r.geom = oi.base;
@@ -3098,6 +3121,7 @@ OracleRun oracle_run(rad::Registry* reg, const char* env, RadLaunchFn dev, RadLa
          * holds exactly that) make repeat mode see an output that never changed. */
         float* py = (float*)f.ctx.buf_ptr(y);
         for (int i = 0; i < 32; ++i) { pa[i] = (float)i; pb[i] = 0.5f * (float)i; py[i] = -1.0f; }
+        pa[7] = opts.outlier;
         out.status = f.step(4, 0, [&](Ctx& c) {
             CHECK_OK(c.set_lane(lane));
             const RadOperand o[3] = { RAD_B(a), RAD_B(b), RAD_B(y) };
@@ -3159,6 +3183,97 @@ TEST(the_op_oracle_tells_a_right_device_kernel_from_a_wrong_one) {
     /* Not armed for this op: nothing is checked. */
     const OracleRun off = oracle_run(&ref.reg, "RADIANCE_OP_ORACLE=mul", k_add_f32<1>, nullptr);
     CHECK(!has(off.log, "oracle #"));
+}
+
+/* An Inf the reference does not have is a mismatch, and one both sides have does not become the
+ * scale the other elements are judged by. Dividing by it made the first NaN and the second 0,
+ * neither of which is above the tolerance. */
+TEST(the_op_oracle_is_not_silenced_by_an_infinity) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    const char* kEnv = "RADIANCE_OP_ORACLE=add";
+    OracleOpts o;
+    o.host_is_reference = true;
+    const OracleRun one = oracle_run(nullptr, kEnv, k_add_inf, k_add_f32<0>, 0, "add", false, o);
+    CHECK_OK(one.status);
+    CHECK(has(one.log, "op 'add' MISMATCH"));
+    CHECK(has(one.log, "worst at [5]"));
+    o.outlier = INFINITY;
+    const OracleRun wrong = oracle_run(nullptr, kEnv, k_add_f32<1>, k_add_f32<0>, 0, "add", false, o);
+    CHECK_OK(wrong.status);
+    CHECK(has(wrong.log, "op 'add' MISMATCH"));
+    const OracleRun right = oracle_run(nullptr, kEnv, k_add_f32<0>, k_add_f32<0>, 0, "add", false, o);
+    CHECK_OK(right.status);
+    CHECK(has(right.log, "op 'add' agrees"));
+}
+
+/* Adjacent fp8 codes are one rounding apart and agree, but E4M3's largest value (0x7E) and its
+ * NaN (0x7F) are adjacent codes too. */
+TEST(the_op_oracle_does_not_take_an_fp8_nan_for_a_rounding_step) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    const char* kEnv = "RADIANCE_OP_ORACLE=add";
+    OracleOpts o;
+    o.host_is_reference = true;
+    o.y_dtype = RAD_F8E4M3;
+    const OracleRun nan = oracle_run(nullptr, kEnv, k_fp8_code<0x7F>, k_fp8_code<0x7E>, 0, "add",
+                                     false, o);
+    CHECK_OK(nan.status);
+    CHECK(has(nan.log, "op 'add' MISMATCH"));
+    const OracleRun step = oracle_run(nullptr, kEnv, k_fp8_code<0x7D>, k_fp8_code<0x7E>, 0, "add",
+                                      false, o);
+    CHECK_OK(step.status);
+    CHECK(has(step.log, "op 'add' agrees"));
+}
+
+/* One large element puts every other element's error under the tolerance. The op still agrees,
+ * since a right kernel can be far off on elements near zero, but the report and the summary say
+ * how much was off. */
+TEST(the_op_oracle_reports_what_a_large_element_hides) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    const char* kEnv = "RADIANCE_OP_ORACLE=add";
+    OracleOpts o;
+    o.host_is_reference = true;
+    o.outlier = 1e4f;
+    const OracleRun r = oracle_run(nullptr, kEnv, k_add_f32<1>, k_add_f32<0>, 0, "add", false, o);
+    CHECK_OK(r.status);
+    CHECK(has(r.log, "op 'add' agrees"));
+    CHECK(has(r.log, "31 off by more than 0.02 of their own value"));
+    CHECK(has(r.log, "1 op(s) checked, 0 mismatched, 1 agree with most of an operand off"));
+    const OracleRun right = oracle_run(nullptr, kEnv, k_add_f32<0>, k_add_f32<0>, 0, "add", false, o);
+    CHECK(!has(right.log, "off by more than"));
+    CHECK(has(right.log, "1 op(s) checked, 0 mismatched, 0 agree with most of an operand off"));
+}
+
+/* An op the reference kernel would not run was not compared, so it is not counted as checked. A
+ * form the reference lacks is a gap in coverage; refused operands are counted apart. */
+TEST(the_op_oracle_does_not_count_an_op_the_reference_refused_as_checked) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    const char* kEnv = "RADIANCE_OP_ORACLE=add";
+    OracleOpts o;
+    o.host_is_reference = true;
+    const OracleRun gap = oracle_run(nullptr, kEnv, k_add_f32<1>, k_refuse<RAD_E_UNSUPPORTED>, 0,
+                                     "add", false, o);
+    CHECK_OK(gap.status);
+    CHECK(has(gap.log, "NOT CHECKED. the host kernel"));
+    CHECK(has(gap.log, "op oracle: 0 op(s) checked"));
+    CHECK(has(gap.log, "0 refused by the reference kernel, 1 not checked"));
+    const OracleRun refused = oracle_run(nullptr, kEnv, k_add_f32<1>, k_refuse<RAD_E_SHAPE>, 0,
+                                         "add", false, o);
+    CHECK_OK(refused.status);
+    CHECK(has(refused.log, "refused the engine's own operands"));
+    CHECK(has(refused.log, "op oracle: 0 op(s) checked"));
+    CHECK(has(refused.log, "1 refused by the reference kernel, 0 not checked"));
+}
+
+/* The verdict autodiagnose prints: a run that compared nothing does not pass. */
+TEST(an_op_oracle_run_that_compared_nothing_does_not_pass) {
+    Ctx::OracleStats st;
+    st.refused = 3;
+    st.unchecked = 5;
+    CHECK(!st.agrees());
+    st.checked = 1;
+    CHECK(st.agrees());
+    st.differed = 1;
+    CHECK(!st.agrees());
 }
 
 /* A kernel issued on the second lane is read back after it has run: the snapshot drains that
