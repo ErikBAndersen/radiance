@@ -41531,7 +41531,7 @@ static void device_phase(const Plugin& pl) {
                     T(nullptr, RAD_BF16, { T_, Hg, K }), T(nullptr, RAD_F32, { T_, H }),
                     T(nullptr, RAD_F32, { T_, H }),      TI32({ N + 1 }, cu_even(N, T_)),
                     T(nullptr, RAD_BF16, { T_, H, chunk }),
-                }, { PI("M", T_), PI("head_k", K), PI("chunk", chunk) });
+                }, { PI("M", T_), PI("head_k", K), PI("chunk", chunk), PI("head_ratio", H / Hg) });
         smoke_row(pl, "gdn_chunk_scan_k128_v128_c64_bf16", {
                     T(nullptr, RAD_BF16, { T_, Hg, K }), T(nullptr, RAD_BF16, { T_, Hg, K }),
                     T(nullptr, RAD_BF16, { T_, H, V }),  T(nullptr, RAD_BF16, { T_, H, chunk }),

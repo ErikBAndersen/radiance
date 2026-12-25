@@ -1223,6 +1223,7 @@ TEST(gdn_shapes_and_both_paths) {
 
     /* chunk is RAD_DERIVED (kernel-chosen) on the two ops that tile on it. */
     CHECK(param(find_op(b, "gdn_kkt_solve"), "chunk") == nullptr);
+    CHECK_EQ(pint(find_op(b, "gdn_kkt_solve"), "head_ratio"), 3);   /* 48 value, 16 key heads */
     CHECK(param(find_op(b, "gdn_chunk_scan"), "chunk") == nullptr);
 
     /* The recurrent path is ranged on q_len, since a speculative verify carries n_spec+1 rows per

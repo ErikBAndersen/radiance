@@ -347,6 +347,11 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                         "the checkpoint's conv1d is 8192 wide\n", (long long)cdim);
         return RAD_E_UNSUPPORTED;
     }
+    if (nh_k < 1 || nh_v < 1 || nh_v % nh_k != 0) {
+        fprintf(stderr, "radiance: mossimage: %lld value heads is not a multiple of %lld key heads\n",
+                (long long)nh_v, (long long)nh_k);
+        return RAD_E_UNSUPPORTED;
+    }
     m.nh_k = nh_k; m.nh_v = nh_v; m.hk = hk; m.hv = hv; m.cw = cw;
 
     RAD_ARCH_TRY(map_copy(b, nm.f("te.tok.weight"),
@@ -500,7 +505,8 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                      RAD_WEIGHTS(L.w_conv, L.w_a_log, L.w_dt_bias)),
                            { m.b_tin }, { m.b_tgq, m.b_tgk, m.b_tgv, m.b_tg, m.b_tbeta });
             L.op_kkt = rw(b, RAD_OP(b, "gdn_kkt_solve",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_k", hk)),
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_k", hk),
+                                               RAD_INT("head_ratio", nh_v / nh_k)),
                                     RAD_NOWEIGHTS),
                           { m.b_tgk, m.b_tbeta, m.b_tg }, { m.b_tkkt });
             L.op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",

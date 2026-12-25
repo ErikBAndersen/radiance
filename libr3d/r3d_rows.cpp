@@ -1004,7 +1004,8 @@ static const RadConstraint cGemmM64W5A16[] = { C_GE("M", 1), C_LE("M", 64), C_DI
                                                C_DIV("N", 16), C_IN("dtype", "w5a16") };
 
 /* The gated-delta-net preamble: the chunk width and the key head size are compiled in. */
-static const RadConstraint cGdnKktC64[] = { C_GE("M", 1), C_EQ("head_k", 128), C_EQ("chunk", 64) };
+static const RadConstraint cGdnKktC64[] = { C_GE("M", 1), C_EQ("head_k", 128), C_EQ("chunk", 64),
+                                           C_IN("head_ratio", "1 2 3 4 6 8") };
 
 /* The chunked scan: the tile is compiled in for both head sizes and the chunk width. */
 static const RadConstraint cGdnChunkScanC64[] = { C_GE("M", 1), C_EQ("head_k", 128),
@@ -3369,7 +3370,7 @@ ROW_DEV("gemm_nt_q_w5a16_m64", "gemm_nt_q", "gemm",
  */
 ROW_DEV_NOTUNE("gdn_kkt_solve_c64", "gdn_kkt_solve", "gdn",
     "A = (I + strict_lower(diag(beta) K K^T e^{g_i - g_j}))^-1 per 64-chunk of a gated delta net",
-    "head_k 128, chunk 64, varlen; one gram per k head, applied to every v head of the group, the inverse blocked 16 -> 32 -> 64 on the wave matrix (libhalo's kernel, r3dh_gdn_kkt_solve.hip)",
+    "head_k 128, chunk 64, 1, 2, 3, 4, 6 or 8 v heads a k head, varlen; one gram per k head, applied to every v head of the group, the inverse blocked 16 -> 32 -> 64 on the wave matrix (libhalo's kernel, r3dh_gdn_kkt_solve.hip)",
     "bf16 k and A, f32 beta, g, gram and inverse, i32 cu",
     R3D_PRIO_ONLY, cGdnKktC64, halo_rad_gdn_kkt_solve, nullptr, nullptr, nullptr, nullptr, nullptr),
 

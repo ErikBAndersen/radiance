@@ -202,10 +202,12 @@ struct ShapeInfo {
     int64_t shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
 };
 
-/* Run real Builder + arch_declare with authentic recipe encodings and check zero device misses. */
+/* Run real Builder + arch_declare with authentic recipe encodings and check zero device misses,
+ * or with `want_miss`, that there are some and each one's line holds that text. */
 void check_declare_case(BackendEnv& env, const std::string& case_name,
                         const std::string& arch_stem, MetaKV mk, const CompiledRecipe& cr,
-                        uint32_t kv_dtype, int tp, int max_spec = 0, int64_t max_tok = 2048) {
+                        uint32_t kv_dtype, int tp, int max_spec = 0, int64_t max_tok = 2048,
+                        const char* want_miss = nullptr) {
     const Plugin* ap = env.arch_plugin(arch_stem);
     if (!ap || !ap->arch_declare) {
         ::radtest::fail(__FILE__, __LINE__,
@@ -239,6 +241,18 @@ void check_declare_case(BackendEnv& env, const std::string& case_name,
     const int rc = ap->arch_declare(&b2, meta, &c2);
     const int frc = rc == RAD_OK ? b2.finish() : rc;
     const auto misses = b2.program().device_holes(/*host_backend=*/false);
+
+    if (want_miss) {
+        bool named = !misses.empty();
+        for (const auto* m : misses) named = named && m->line().find(want_miss) != std::string::npos;
+        if (!named)
+            ::radtest::fail(__FILE__, __LINE__,
+                            "[" + env.lib_stem + "] " + case_name + ": " +
+                                std::to_string(misses.size()) + " device miss(es), first '" +
+                                (misses.empty() ? std::string() : misses.front()->line()) +
+                                "', want '" + want_miss + "'");
+        return;
+    }
 
     if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
         std::ostringstream os;
@@ -336,7 +350,7 @@ MetaKV qwen4_35b_a3b_meta(bool with_df2) {
     return kv;
 }
 
-MetaKV qwen35_27b_meta(bool with_df2, const char* quant = "fp8_e4m3") {
+MetaKV qwen35_27b_meta(bool with_df2, const char* quant = "fp8_e4m3", int value_heads = 48) {
     RadModelMeta m{};
     m.arch_id     = "qwen35";
     m.name        = "matrix-qwen35-27b";
@@ -357,8 +371,8 @@ MetaKV qwen35_27b_meta(bool with_df2, const char* quant = "fp8_e4m3") {
       .set("qwen35.rope.dimension_count", "64")
       .set("qwen35.ssm.state_size", "128")
       .set("qwen35.ssm.group_count", "16")
-      .set("qwen35.ssm.time_step_rank", "48")
-      .set("qwen35.ssm.inner_size", "6144")
+      .set("qwen35.ssm.time_step_rank", std::to_string(value_heads).c_str())
+      .set("qwen35.ssm.inner_size", std::to_string(value_heads * 128).c_str())
       .set("qwen35.ssm.conv_kernel", "4");
     if (std::strcmp(quant, "w8a8_fwht128") == 0) {
         kv.set("quantization_config.quant_method", "w8a8")
@@ -692,6 +706,26 @@ TEST(declare_matrix_qwen35_dense_and_moe) {
             check_declare_case(env, "qwen35-35b-moe-iq8r", "qwen35_fp8",
                                qwen35_35b_moe_meta("w8a8_fwht128"), iq8r, kv, 1);
         }
+    }
+}
+
+/* The delta net's chunk solve is compiled per number of value heads a key head. A model with another
+ * ratio is refused here, by that name, and not by the launch of its first prefill. */
+TEST(declare_matrix_names_a_delta_net_head_ratio_without_a_kernel) {
+    std::string kdir;
+    const auto libs = discover_gpu_libs(&kdir);
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    for (const std::string& lib : libs) {
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        std::string why;
+        CompiledRecipe iq8r;
+        REQUIRE(iq8r.load_text(kQwen35Iq8rRecipe, "inline:q35-iq8r", env.reg, &why));
+        for (int ratio : { 1, 2, 3, 4, 5, 6, 7, 8 })
+            check_declare_case(env, "head ratio " + std::to_string(ratio), "qwen35_fp8",
+                               qwen35_27b_meta(false, "w8a8_fwht128", 16 * ratio), iq8r, RAD_I8, 1,
+                               0, 2048, ratio == 5 || ratio == 7 ? "head_ratio in {" : nullptr);
     }
 }
 

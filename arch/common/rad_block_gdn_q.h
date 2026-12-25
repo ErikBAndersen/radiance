@@ -285,7 +285,8 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                               RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias)),
                           {w.in.x}, {w.q, w.k, w.v, w.gdec, w.beta});
         op_kkt  = rw(b, RAD_OP(b, "gdn_kkt_solve",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                    RAD_INT("head_ratio", cfg.n_head_v / cfg.n_head_k)),
                          RAD_NOWEIGHTS), {w.k, w.beta, w.gdec}, {w.kkt});
         op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
@@ -420,7 +421,8 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                           RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias)),
                       {w.in.x, w.ab}, {w.q, w.k, w.v, w.gdec, w.beta});
     op_kkt  = rw(b, RAD_OP(b, "gdn_kkt_solve",
-                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
+                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                RAD_INT("head_ratio", cfg.n_head_v / cfg.n_head_k)),
                      RAD_NOWEIGHTS),
                  {w.k, w.beta, w.gdec}, {w.kkt});
     op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",

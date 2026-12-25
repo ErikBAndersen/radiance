@@ -2030,7 +2030,8 @@ static int build_gdn_kkt(Case& c, const RadOpSchema* s) {
     if (s->n_operands != 5) { fail("gdn_kkt: the schema has %d operands, not 5", s->n_operands);
                               return 1; }
     c.n_p = 0;
-    const RadParam pp[] = { GK_PI("M", M), GK_PI("head_k", K), GK_PI("chunk", C) };
+    const RadParam pp[] = { GK_PI("M", M), GK_PI("head_k", K), GK_PI("chunk", C),
+                            GK_PI("head_ratio", H / Hg) };
     for (const RadParam& q : pp) c.p[c.n_p++] = q;
 
     uint32_t st = 0x5A11CE57u;

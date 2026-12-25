@@ -1346,6 +1346,7 @@ static const RadConstraint cGdnChunkScan[] = {
 };
 static const RadConstraint cGdnKktSolve[] = {
     C_EQ("head_k", 128), C_EQ("chunk", 64),
+    C_IN("head_ratio", "1 2 3 4 6 8"),      /* the instances the launch has (KK_LAUNCH) */
 };
 static const RadConstraint cGdnRecurrentUpdate[] = {
     C_EQ("head_k", 128), C_EQ("head_v", 128),
@@ -4829,7 +4830,7 @@ ROW_DEV_NOTUNE("gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
 
 ROW_DEV_NOTUNE("gdn_kkt_solve_k128_c64_bf16", "gdn_kkt_solve", "gdn",
     "gdn chunk preamble: A = (I + strict_lower(diag(beta) K K^T e^dg))^-1, gram never in HBM",
-    "head_k 128, chunk 64, varlen; one gram per k head, applied to every v head of the group",
+    "head_k 128, chunk 64, 1, 2, 3, 4, 6 or 8 v heads a k head, varlen; one gram per k head, applied to every v head of the group",
     "bf16 k and A out, fp32 beta / gate / gram / inverse",
     R4D_PRIO_ONLY, cGdnKktSolve, r4d_rad_gdn_kkt_solve),
 
