@@ -208,12 +208,18 @@ static inline RAD_BLK_HD void rad_mtp_block_plan(const RadMtpCoupleState* st,
     o->h[g] = o->p[g];
 }
 
+/* The uniform of the test at i. The index is mixed into the key, as a draft round's is
+ * (rad_spechub_mix), so neighbouring seeds share none. */
+static inline RAD_BLK_HD double rad_mtp_block_stop_uniform(uint64_t seed, uint64_t pos0, int i) {
+    return rad_spechub_uniform(seed, pos0, RAD_MTP_BLOCK_KEY_STOP ^ rad_spechub_mix((uint64_t)i));
+}
+
 /* tau: the first i, counting down from g, whose uniform falls below h_i. The uniforms are keyed by
  * the block's first output position, so no row's own draws are reused. */
 static inline RAD_BLK_HD int rad_mtp_block_tau(const RadBlockPlan& pl, uint64_t seed,
                                                uint64_t pos0) {
     for (int i = pl.g; i > 0; --i)
-        if (rad_spechub_uniform(seed, pos0, RAD_MTP_BLOCK_KEY_STOP + (uint64_t)i) < pl.h[i])
+        if (rad_mtp_block_stop_uniform(seed, pos0, i) < pl.h[i])
             return i;
     return 0;
 }

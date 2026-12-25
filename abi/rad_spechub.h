@@ -57,8 +57,9 @@ typedef struct RadMtpCoupleState {
 #define RAD_MTP_COUPLE_DRAW_WORDS  (sizeof(RadMtpCoupleDraw) / 4)
 #define RAD_MTP_COUPLE_STATE_WORDS (sizeof(RadMtpCoupleState) / 4)
 #define RAD_MTP_COUPLE_MAX_ROUNDS 15
-/* Draft stream of round r: seed ^ (KEY_DRAFT + r) at coordinate `base`. Acceptance and the
- * residual draw use RAD_SAMPLE_KEY_ACCEPT / RAD_SAMPLE_KEY_RESID at the verify position. */
+/* Draft stream of round r: rad_mtp_couple_draft_uniform, seed ^ KEY_DRAFT ^ mix(r) at coordinate
+ * `base`. Acceptance and the residual draw use RAD_SAMPLE_KEY_ACCEPT / RAD_SAMPLE_KEY_RESID at the
+ * verify position. */
 #define RAD_MTP_COUPLE_KEY_DRAFT 0x4d5450434f55504cull
 #ifdef __cplusplus
 static_assert(sizeof(RadMtpCoupleDraw) == 32, "MTP coupling draw wire");
@@ -108,6 +109,22 @@ static inline RAD_SPECHUB_HD double rad_spechub_uniform(uint64_t seed, uint64_t 
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
     z ^= z >> 31;
     return (double)(z >> 11) * 0x1p-53;
+}
+
+/* The splitmix64 step, for a small index that goes into a key. A key that only adds the index lets
+ * neighbouring seeds share streams: seed ^ (KEY + 2) is (seed ^ 1) ^ (KEY + 3) for an even KEY. */
+static inline RAD_SPECHUB_HD uint64_t rad_spechub_mix(uint64_t z) {
+    z += 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    return z ^ (z >> 31);
+}
+
+/* The uniform that draws x ~ Q in round `round` (1-based) of the draft stream (seed, base). */
+static inline RAD_SPECHUB_HD double rad_mtp_couple_draft_uniform(uint64_t seed, uint64_t base,
+                                                                 int round) {
+    return rad_spechub_uniform(seed, base,
+                               RAD_MTP_COUPLE_KEY_DRAFT ^ rad_spechub_mix((uint64_t)round));
 }
 
 /* Is `s` a state the coupling's propose kernel could have written for a sampled row? The verifier
@@ -311,7 +328,7 @@ static inline RAD_SPECHUB_HD bool rad_mtp_couple_decide(const RadMtpCoupleState&
  *
  *     Q_l = the FP64 softmax of score[l, c] / q_temp over the eight best-scoring candidates whose
  *           ids are in the vocabulary (rad_mtp_couple_build_q), x_l ~ Q_l at the draw's
- *           (seed, base, KEY_DRAFT + l + 1), and pid = x_l for position l + 1.
+ *           (seed, base) and round l + 1, and pid = x_l for position l + 1.
  *
  * Q_l depends on the committed text (through the drafter's pass and the anchor) and on
  * x_0..x_{l-1}, never on the target's verification, and it is stored exactly in the state row the
@@ -392,8 +409,7 @@ static inline RAD_SPECHUB_HD int32_t rad_dflash_couple_step(
         }
         for (int i = n; i < 8; ++i) { kid[i] = -1; kv[i] = -INFINITY; }
         if (n > 0 && rad_mtp_couple_build_q(kid, kv, vocab, s)) {
-            const double u = rad_spechub_uniform(d.seed, d.base,
-                                                 RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)round);
+            const double u = rad_mtp_couple_draft_uniform(d.seed, d.base, round);
             s->x = s->ids[rad_mtp_couple_pick(*s, u)];
             s->status = 1;
             return s->x;

@@ -151,7 +151,7 @@ RadMtpCoupleState bound_state(const std::vector<int32_t>& ids, int qcount, uint6
     }
     CHECK(rad_mtp_couple_build_q(qidx, qv, (int64_t)ids.size() + 1024, &s));
     s.x = s.ids[rad_mtp_couple_pick(
-        s, rad_spechub_uniform(seed, pos, RAD_MTP_COUPLE_KEY_DRAFT + 1))];
+        s, rad_mtp_couple_draft_uniform(seed, pos, 1))];
     return s;
 }
 
@@ -220,7 +220,7 @@ TEST(the_cooperative_decision_agrees_on_hostile_candidate_planes) {
         s.pos = pos;
         CHECK(rad_mtp_couple_build_q(qidx, qv, 16, &s));
         s.x = s.ids[rad_mtp_couple_pick(
-            s, rad_spechub_uniform(77, pos, RAD_MTP_COUPLE_KEY_DRAFT + 1))];
+            s, rad_mtp_couple_draft_uniform(77, pos, 1))];
         const double ua = rad_spechub_uniform(77, pos, RAD_SAMPLE_KEY_ACCEPT);
         const double ur = rad_spechub_uniform(77, pos, RAD_SAMPLE_KEY_RESID);
         int32_t serial = -7, coop = -7;

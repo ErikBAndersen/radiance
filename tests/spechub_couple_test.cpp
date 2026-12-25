@@ -28,6 +28,7 @@
 
 #include "rad_sample.h"
 #include "rad_spechub.h"
+#include "../plugin/spechub/rad_mtp_block.h"
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +36,7 @@
 #include <cstring>
 #include <map>
 #include <random>
+#include <set>
 #include <vector>
 
 namespace {
@@ -54,7 +56,7 @@ RadMtpCoupleState make_state(const std::vector<int32_t>& ids, const std::vector<
     std::vector<float>   v8(8, -INFINITY);
     for (size_t i = 0; i < ids.size() && i < 8; ++i) { id8[i] = ids[i]; v8[i] = scores[i]; }
     CHECK(rad_mtp_couple_build_q(id8.data(), v8.data(), vocab, &s));
-    const double u = rad_spechub_uniform(seed, base, RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)round);
+    const double u = rad_mtp_couple_draft_uniform(seed, base, round);
     s.x = s.ids[rad_mtp_couple_pick(s, u)];
     return s;
 }
@@ -103,7 +105,7 @@ TEST(the_coupled_token_is_distributed_as_the_target) {
         s.status = 1;
         CHECK(rad_mtp_couple_build_q(qids, qval, 8, &s));
         const double u_draft =
-            rad_spechub_uniform(seed, trial, RAD_MTP_COUPLE_KEY_DRAFT + 1);
+            rad_mtp_couple_draft_uniform(seed, trial, 1);
         s.x = s.ids[rad_mtp_couple_pick(s, u_draft)];
 
         int32_t out = -1;
@@ -265,6 +267,23 @@ TEST(the_coupling_uniform_is_the_specified_53_bit_draw) {
           rad_spechub_uniform(1, 0, RAD_SAMPLE_KEY_RESID));
 }
 
+/* NEIGHBOURING SEEDS DRAW INDEPENDENT STREAMS. The choices of one n > 1 request run at seed, seed + 1,
+ * ..., and a seed sweep does the same, so a round of one stream must not repeat a round of another:
+ * drafts at the same output position would then be picked by one and the same uniform. */
+TEST(neighbouring_seeds_share_no_draft_or_block_uniform) {
+    int draft = 0, stop = 0;
+    for (uint64_t s0 : {(uint64_t)0, (uint64_t)42, (uint64_t)1000}) {
+        std::set<double> d, b;
+        for (uint64_t k = 0; k < 16; ++k)
+            for (int r = 1; r <= RAD_MTP_COUPLE_MAX_ROUNDS; ++r) {
+                draft += !d.insert(rad_mtp_couple_draft_uniform(s0 + k, 0, r)).second;
+                stop += !b.insert(rad_mtp_block_stop_uniform(s0 + k, 0, r)).second;
+            }
+    }
+    CHECK_EQ(draft, 0);
+    CHECK_EQ(stop, 0);
+}
+
 /* THE WIRE ROWS ARE THE SIZE THE PLANES ARE ADDRESSED AT. A field inserted into either struct would
  * shift every later operand of a plane the host writes and the device reads. */
 TEST(the_coupling_wire_rows_keep_their_layout) {
@@ -399,7 +418,7 @@ TEST(the_coupled_token_follows_the_target_for_random_target_and_head_pairs) {
             RadMtpCoupleState s = base;
             s.draw.base = (uint64_t)t;
             s.x = s.ids[rad_mtp_couple_pick(
-                s, rad_spechub_uniform(seed, s.draw.base, RAD_MTP_COUPLE_KEY_DRAFT + 1))];
+                s, rad_mtp_couple_draft_uniform(seed, s.draw.base, 1))];
             int32_t out = -1;
             CHECK(rad_mtp_couple_decide(s, ids.data(), val.data(), n, vocab,
                                         rad_spechub_uniform(seed, (uint64_t)t, RAD_SAMPLE_KEY_ACCEPT),
@@ -452,7 +471,7 @@ TEST(the_emitted_sequence_follows_the_target_over_coupled_steps) {
                 s.round = r;
                 CHECK(rad_mtp_couple_build_q(id8, v8, kV, &s));
                 s.x = s.ids[rad_mtp_couple_pick(
-                    s, rad_spechub_uniform(seed, n_out, RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)r))];
+                    s, rad_mtp_couple_draft_uniform(seed, n_out, r))];
                 s.pos = rad_mtp_couple_verify_pos(n_out, r);
                 st[r - 1] = s;
                 ctx.push_back(s.x);

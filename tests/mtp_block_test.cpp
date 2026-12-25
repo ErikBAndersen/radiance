@@ -56,7 +56,7 @@ struct Chain {
 };
 
 /* The chain drafted by the real propose row, round by round, over the head's law at the chain's own
- * prefix (x ~ Q at the draw's (seed, base, KEY_DRAFT + round)). */
+ * prefix (x ~ Q at the draw's (seed, base) and its round). */
 void draft_chain(Chain* t, uint64_t seed, uint64_t base, int g, double noise, uint64_t h0 = 1) {
     uint64_t h = h0;
     t->g = g;

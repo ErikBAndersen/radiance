@@ -131,8 +131,7 @@ static inline RAD_SPECHUB_HD void rad_mtp_couple_propose_row(const RadMtpCoupleP
         }
         if (s.draw.card == c.card[row] &&
             rad_mtp_couple_build_q(idx, val, c.vocab, &s)) {
-            const double u = rad_spechub_uniform(s.draw.seed, s.draw.base,
-                                                 RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)c.round);
+            const double u = rad_mtp_couple_draft_uniform(s.draw.seed, s.draw.base, c.round);
             s.x = s.ids[rad_mtp_couple_pick(s, u)];
             s.status = 1;
             idx[0] = s.x;

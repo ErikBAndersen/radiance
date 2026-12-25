@@ -156,8 +156,7 @@ __global__ __launch_bounds__(32) void propose(
                             const double qj = propose_shfl_f64(packed_q, j);
                             if (j < cnt) total = total + qj;
                         }
-                        const double u = rad_spechub_uniform(
-                            seed, base, RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)round);
+                        const double u = rad_mtp_couple_draft_uniform(seed, base, round);
                         double rem = u * total;
                         int pick = cnt - 1;
                         bool picked = false;
@@ -735,8 +734,7 @@ __device__ void dflash_couple_body(
             for (int i = 0; i < sn; ++i)
                 if (wq[i] > 0) { s.ids[s.count] = lid[i]; s.q[s.count++] = wq[i]; }
             if (s.count > 0) {
-                const double u = rad_spechub_uniform(d.seed, d.base,
-                                                     RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)(l + 1));
+                const double u = rad_mtp_couple_draft_uniform(d.seed, d.base, (int)l + 1);
                 s.x = s.ids[rad_mtp_couple_pick(s, u)];
                 s.status = 1;
             } else {

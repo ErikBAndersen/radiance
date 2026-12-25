@@ -104,8 +104,7 @@ void run_case(const char* name, const std::vector<int32_t>& ids, const std::vect
     for (int t = 0; t < draws; ++t) {
         RadMtpCoupleState s = base;
         s.draw.base = (uint64_t)t;
-        s.x = s.ids[rad_mtp_couple_pick(s, rad_spechub_uniform(seed, s.draw.base,
-                                                                RAD_MTP_COUPLE_KEY_DRAFT + 1))];
+        s.x = s.ids[rad_mtp_couple_pick(s, rad_mtp_couple_draft_uniform(seed, s.draw.base, 1))];
         int32_t out = -1;
         REQUIRE(rad_mtp_couple_decide(s, ids.data(), v.data(), (int64_t)ids.size(), vocab,
                                       rad_spechub_uniform(seed, (uint64_t)t, RAD_SAMPLE_KEY_ACCEPT),

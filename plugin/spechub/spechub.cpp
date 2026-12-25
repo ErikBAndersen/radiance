@@ -84,7 +84,7 @@ const RadOpSchema kSchemas[] = {
     { "dflash_couple_propose", kDflashParams, 8, kDflashOperands, 10,
       "DFlash2's candidate walk, sampled: at each step Q = FP64 softmax of (unary + low-rank edge "
       "from the previous token) / q_temp over the best eight in-vocabulary candidates, x~Q at the "
-      "draw's (seed, base, KEY_DRAFT + step + 1), x the next step's predecessor; tokens and "
+      "draw's (seed, base) and round step + 1, x the next step's predecessor; tokens and "
       "state[step][row] written. mode0 rows keep tokens (status 0); a Q that cannot be built or "
       "seq_ids != draw.card takes the walk's argmax (status -1)." },
     { "mtp_trav_verify", kVerifyParams, 3, kTravOperands, 6,
