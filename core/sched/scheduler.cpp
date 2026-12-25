@@ -4426,6 +4426,8 @@ int Scheduler::commit(StepResult& res) {
                 const int32_t d = path ? path[j] - 1 : j;
                 emit(d >= 0 && d < e.n_spec ? s.draft[d] : s.draft[j], j);
             }
+            /* An end token past the budget never reached the client: that reply was cut. */
+            if (room <= 0) eos = false;
             if (res.token) emit(res.token[i], a);
             /* When max_tokens / ctx_limit_ truncates a speculative verify step (a > room), clamp
              * n_computed to the actually stored tokens so close_request()->publish_prefix() does
@@ -4584,6 +4586,9 @@ int Scheduler::commit(StepResult& res) {
                     }
                 }
             }
+        } else if (eos) {
+            /* Before the limits: a reply whose end token is the last one they allow is complete. */
+            close_request(s, ReqState::Finished, "stop", carried);
         } else if (r.max_tokens > 0 && (int64_t)r.output.size() >= r.max_tokens) {
             r.output.resize((size_t)r.max_tokens);
             close_request(s, ReqState::Finished, "length", carried);
@@ -4591,8 +4596,6 @@ int Scheduler::commit(StepResult& res) {
             /* The context is full: the same finish as max_tokens, since the generation ran out
              * of room. */
             close_request(s, ReqState::Finished, "length", carried);
-        } else if (eos) {
-            close_request(s, ReqState::Finished, "stop", carried);
         }
         /* -v: a request ended with a step issued ahead behind it, which ends_every_request did not
          * predict. */

@@ -10275,6 +10275,48 @@ TEST(a_verify_step_at_the_max_tokens_edge_streams_exactly_max_tokens) {
     CHECK_EQ(r->finish_reason, std::string("length"));
 }
 
+/* A reply whose end-of-generation token is the last one max_tokens or the context allows is
+ * complete, and says so: the server claims a tool call only from a stop. A verify step the limit
+ * cut before its end token was emitted, and a reply with no end token, are cut. */
+TEST(a_reply_that_ends_on_its_last_allowed_token_is_a_stop) {
+    struct Case { int n_prompt, max_tokens, n_accept; uint8_t eos; bool ignore; int n_out; bool stop; };
+    for (const Case& c : {
+             Case{40, 1, 0, 1, false, 1, true},     /* the prefill's own token is the end */
+             Case{40, 1, 0, 0, false, 1, false},
+             Case{40, 1, 0, 1, true, 1, false},     /* ignore_eos: a token like any other */
+             Case{40, 4, 2, 1, false, 4, true},     /* 5, two drafts, the end as the 4th */
+             Case{40, 4, 2, 0, false, 4, false},
+             Case{40, 4, 2, 1, true, 4, false},
+             Case{40, 3, 2, 1, false, 3, false},    /* the end token is one past the limit */
+             Case{40, 4, 4, 1, false, 4, false},    /* the drafts alone pass it */
+             Case{166, 0, 2, 1, false, 4, true},    /* the same three on the context's edge, 170 */
+             Case{166, 0, 2, 0, false, 4, false},
+             Case{167, 0, 2, 1, false, 3, false} }) {
+        server::Sink sink;
+        Fixture f;
+        f.cfg.max_ctx = 170;
+        f.start_spec(4);
+        auto r = f.request(c.n_prompt, c.max_tokens);
+        r->sink = &sink;
+        r->ignore_eos = c.ignore;
+        const uint64_t id = f.add(std::move(r));
+        REQUIRE(id != 0);
+        if (c.max_tokens == 1) {
+            f.step_commit(9, c.eos);
+        } else {
+            f.step_commit(5);
+            CHECK_OK(f.set_draft(id, { 21, 22, 23, 24 }));
+            /* The planner cuts the window to the room left, so the accept count is held to it. */
+            f.step_commit(9, c.eos, [&](const StepEntry& e) { return std::min(c.n_accept, e.n_spec); });
+        }
+        REQUIRE(sink.done());
+        CHECK_EQ(sink.n_produced(), (int64_t)c.n_out);
+        CHECK_EQ(f.sch.find(id)->finish_reason, std::string(c.stop ? "stop" : "length"));
+        CHECK_EQ((int)sink.finish_reason(),
+                 (int)(c.stop ? server::Finish::Stop : server::Finish::Length));
+    }
+}
+
 /* The context bounds the stream the same way, with no max_tokens at all. */
 TEST(a_verify_step_at_the_context_edge_streams_exactly_the_room_left) {
     server::Sink sink;
