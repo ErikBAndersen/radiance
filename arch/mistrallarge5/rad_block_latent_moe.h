@@ -956,6 +956,15 @@ struct NemoChonkMoe {
         moe.step_experts(c, batch);
         step_after_routed(c, batch->n_tok, shared_first);
     }
+    /* The two halves of step_rows() (the MTP head's, around its attention). */
+    void step_route_rows(RadCtx* c, int64_t T) const {
+        step_latent_in(c, T);
+        moe.step_route_rows(c, T);
+    }
+    void step_experts_rows(RadCtx* c, int64_t T) const {
+        moe.step_experts_rows(c, T);
+        step_after_routed(c, T);
+    }
 
     /* Composable phases for dual-lane overlap on shortcut blocks (can_overlap() == true):
      *   1. step_routed_compute: reads w.shortcut, writes w.lat & w.moe.* (0 collectives)

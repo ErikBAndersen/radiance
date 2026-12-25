@@ -807,6 +807,10 @@ struct MoeQ {
      * from it. One pass over the whole step: a step taller than `c.rows` fails. */
     void step_route(RadCtx* c, const RadBatch* batch) const;
     void step_experts(RadCtx* c, const RadBatch* batch) const;
+    /* The same two halves over the first `T` rows, for a caller without a batch of its own (as
+     * step_rows is to step()). */
+    void step_route_rows(RadCtx* c, int64_t T) const;
+    void step_experts_rows(RadCtx* c, int64_t T) const;
     /* pass()'s two halves; pass_route returns whether the CPU tail took this pass's experts. Both
      * read the pass's form off its height. */
     struct PassForm {
@@ -3499,20 +3503,26 @@ inline void MoeQ::step(RadCtx* c_, const RadBatch* batch, const Beside& beside) 
 inline void MoeQ::step_route(RadCtx* c_, const RadBatch* batch) const {
     vl_mask_ = batch->vl_mask;
     const int64_t T = batch->n_tok, ck = batch->ckpt_cut;
+    split_tok = ck > 0 && ck < T && batch->ckpt_cu ? batch->ckpt_cu + 1 : nullptr;
+    step_route_rows(c_, T);
+}
+inline void MoeQ::step_route_rows(RadCtx* c_, int64_t T) const {
     split_posted_ = false;
     if (T > c.rows) {
         char why[160];
         std::snprintf(why, sizeof why, "moe layer %d: a split step of %lld rows is wider than "
                       "the block's pass of %lld", layer, (long long)T, (long long)c.rows);
         rad_step_fail(c_, why);
+        split_tok = nullptr;
         return;
     }
-    split_tok = ck > 0 && ck < T && batch->ckpt_cu ? batch->ckpt_cu + 1 : nullptr;
     split_posted_ = pass_route(c_, T, 0, T, false);
 }
 
 inline void MoeQ::step_experts(RadCtx* c_, const RadBatch* batch) const {
-    const int64_t T = batch->n_tok;
+    step_experts_rows(c_, batch->n_tok);
+}
+inline void MoeQ::step_experts_rows(RadCtx* c_, int64_t T) const {
     if (T > c.rows) return;   /* step_route failed the step */
     pass_experts(c_, T, 0, T, true, nullptr, split_posted_);
     split_tok = nullptr;

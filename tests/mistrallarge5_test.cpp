@@ -616,6 +616,86 @@ TEST(mistrallarge5_a_lone_shortcut_block_issues_in_declaration_order) {
     }
 }
 
+/* The MTP head's MoE around its attention: at one rank its router and the CPU tail's post go in
+ * ahead of the head's attention and its routed GEMMs behind it, in every form of a draft pass (one
+ * sequence's last row, several sequences pruned, some of them drafting, one row a sequence, a
+ * later round), lint-clean. A pass issues the ops it issues with the attention first, in another
+ * order. At two ranks nothing moves and nothing is posted. */
+TEST(mistrallarge5_posts_the_mtp_heads_cpu_tail_before_its_attention) {
+    Chonk f;
+    RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
+    rad_enc_copy_str(i8h.transform, "fwht128");
+    const RadEncoding exps = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
+    for (int i8 : { 0, 1 })
+    for (int world : { 1, 2 }) {
+        std::vector<std::vector<std::string>> ops[2];
+        for (int on : { 0, 1 }) {
+            RadBuilder b;
+            if (i8)
+                b.encs = { { "ffn_gate_up_exps", exps }, { "ffn_down_exps", exps },
+                           { "eh_proj.weight", i8h }, { "gdp_in.weight", i8h },
+                           { "gdp_out.weight", i8h }, { "attn_qkv.weight", i8h },
+                           { "attn_output.weight", i8h }, { "attn_idx_wq_b.weight", i8h },
+                           { "ffn_up.weight", i8h }, { "ffn_down.weight", i8h },
+                           { "ffn_latent_in.weight", i8h }, { "ffn_latent_out.weight", i8h },
+                           { "ffn_up_shexp.weight", i8h }, { "ffn_down_shexp.weight", i8h },
+                           { "", rad_enc_plain(RAD_BF16) } };
+            else
+                native_encs(b);
+            RadBuildCtx ctx = build_ctx(0, world);
+            ctx.max_spec = 3;
+            ctx.max_ctx = 4096;
+            ctx.max_seqs = 8;
+            REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+            auto& m = *mistrallarge5::models[0];
+            REQUIRE(m.have_mtp && !m.own_mtp_moe_wire);
+            CHECK_EQ(m.mtp.headstart, world == 1);
+            if (!on) m.mtp.headstart = false;       /* the attention first, for its list of ops */
+
+            auto one = kit(b, { 3 }, {});                       /* a verify window: the last row */
+            auto many = kit(b, std::vector<int>(4, 4), {});
+            auto flat = kit(b, std::vector<int>(3, 1), {});     /* every row proposes */
+            auto h_one = history_pass(b, *one), h_many = history_pass(b, *many);
+            auto h_some = history_pass(b, *many), h_flat = history_pass(b, *flat);
+            h_some->b.n_draft_out = 2;
+            auto r2 = round_pass(b, 1, 2), r3 = round_pass(b, 4, 3);
+            for (const auto& run : std::vector<std::vector<const Kit*>>{
+                     { one.get(), h_one.get(), r2.get() },
+                     { many.get(), h_many.get(), r3.get() },
+                     { many.get(), h_some.get() }, { flat.get(), h_flat.get() } }) {
+                g_fake_ct_posts.clear();
+                g_fake_ct_post_at.clear();
+                g_fake_ct_on = 1;
+                auto v = run_passes(b, mistrallarge5::step, run, 0, world);
+                g_fake_ct_on = 0;
+                if (on) CHECK_PASSES(b, v);
+                for (size_t p = 1; p < v.size(); ++p) {
+                    auto is = issued_ops(b, *v[p]);
+                    size_t route = is.size(), attn = is.size(), gemm = is.size();
+                    for (size_t x = is.size(); x-- > 0;) {
+                        if (is[x] == "router_sigmoid_gemm_topk_scatter") route = x;
+                        if (is[x] == "mqa_attn_sparse") attn = x;
+                        if (is[x].rfind("moe_gemm", 0) == 0) gemm = x;
+                    }
+                    REQUIRE(route < is.size() && attn < is.size() && gemm < is.size());
+                    CHECK_EQ(route < attn, on && world == 1);
+                    CHECK(attn < gemm && route < gemm);
+                    /* The head's post stands right behind its router; two ranks post nothing. */
+                    int posts = 0;
+                    for (size_t q = 0; q < g_fake_ct_posts.size(); ++q)
+                        posts += g_fake_ct_posts[q].layer == 9 && g_fake_ct_post_at[q] == route + 1;
+                    CHECK_EQ(posts > 0, world == 1);
+                    if (world == 2) CHECK(g_fake_ct_posts.empty());
+                    std::sort(is.begin(), is.end());
+                    ops[on].push_back(is);
+                }
+            }
+        }
+        REQUIRE_EQ(ops[0].size(), ops[1].size());
+        for (size_t i = 0; i < ops[0].size(); ++i) CHECK(ops[0][i] == ops[1][i]);
+    }
+}
+
 /* Every op the skeleton (with the placeholders) declares is in libref's vocabulary, so a CPU-only
  * engine could start it: the two wide-residual ops included. */
 TEST(mistrallarge5_declares_on_librefs_vocabulary) {
@@ -1420,6 +1500,7 @@ TEST(mistrallarge5_mtp_resolves_canonical_and_legacy_v210_linear_names) {
         CHECK(m.mtp_moe_cfg.sff_i8);
         CHECK_EQ(m.mtp_moe_cfg.sff_g8, (int64_t)256);
         CHECK(m.own_mtp_moe_wire);
+        CHECK(!m.mtp.headstart);   /* its own wires do not outlive its attention */
         CHECK(find_w(b, pre + "attn_qkv.weight") != nullptr);
         CHECK(find_w(b, pre + "attn_output.weight") != nullptr);
         CHECK(find_w(b, pre + "attn_idx_wq_b.weight") != nullptr);

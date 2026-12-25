@@ -1009,6 +1009,13 @@ static int declare_mtp(RadBuilder* b, Model& m, const RadModelMeta* meta, const 
         !m.mtp_calib && w.shortcut_moe && Ml5Mtp::can_fuse_sdsa_ar(b, g, w.act);
     m.mtp_sdsa_cfg.reduce_out = !fuse_sdsa_ar;
     m.mtp_sdsa_cfg.prune_history = !m.mtp_calib && w.shortcut_moe && g.max_seqs > 1;
+    /* The head's routed arm reads x0 only, so one rank issues its first half, through the CPU
+     * tail's post, ahead of the head's attention, as the trunk's shortcut blocks do around their
+     * mixer (Model::headstart). The MoE stays declared behind the attention: its wires are the
+     * trunk's, live from the trunk's first shortcut block to here, so none shares bytes with the
+     * attention's. A head with wires of its own has no such span and keeps the declared order. */
+    if (g.world == 1 && w.shortcut_moe && !m.mtp_calib && !m.own_mtp_moe_wire && m.s.n_moe > 0)
+        RAD_ARCH_TRY(m.mtp.declare_route(b));
     RAD_ARCH_TRY(m.mtp_sdsa.declare(b, m.mtp.nm, g, l, m.sdsa_wire,
                                     m.mtp.nm.ckpt("%s.attention", Ml5Mtp::kPre), hc,
                                     m.mtp_sdsa_cfg));
@@ -1442,6 +1449,12 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         m.mtp_sdsa.step_kv_only(c, batch);
         return;
     }
+    const int64_t L = Ml5Mtp::head_rows(batch, m.mtp.w.calib);
+    const bool headstart = m.mtp.headstart;
+    if (headstart) {
+        m.mtp.step_route(c, batch);
+        m.mtp_moe.step_route_rows(c, L);
+    }
     if (!m.mtp.w.calib && batch->draft_pass < 0 && batch->n_draft_out == 1 &&
         batch->n_seq == 1 && batch->n_tok > 1) {
         m.mtp_sdsa.step_history_tail1(c, batch);
@@ -1453,7 +1466,8 @@ static void draft_pass(RadCtx* c, Model& m, const RadBatch* batch) {
         m.mtp_sdsa.step(c, batch);
         m.mtp.step_join(c, batch);
     }
-    m.mtp_moe.step_rows(c, Ml5Mtp::head_rows(batch, m.mtp.w.calib));
+    if (headstart) m.mtp_moe.step_experts_rows(c, L);
+    else           m.mtp_moe.step_rows(c, L);
     m.mtp.step_head(c, batch);
 }
 

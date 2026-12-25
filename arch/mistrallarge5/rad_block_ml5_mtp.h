@@ -26,7 +26,10 @@
  * Declared in three parts around the plugin's Sdsa and NemoChonkMoe, in issue order: `inputs`
  * (gather, embedding, the two input norms, mtp_linear, attention_norm), then the plugin's Sdsa,
  * `join` (the residual add, the proposal-row selection, ffn_norm and shortcut_moe_pre_norm), the
- * plugin's NemoChonkMoe (combine on: routed + shared into its `out`), then `head`.
+ * plugin's NemoChonkMoe (combine on: routed + shared into its `out`), then `head`. With `headstart`
+ * the routed arm's input (the proposal rows of x0 and shortcut_moe_pre_norm: it reads nothing of
+ * the attention) is `route`, declared and issued ahead of the Sdsa, so the plugin can post the CPU
+ * tail's experts there and the CPU computes them while the card runs the attention.
  *
  * Rounding (recorded for a parity hunt): every rmsnorm rounds once after the gain where the
  * reference rounds the normalised value before it (the trunk's choice too); the fused add+norm's
@@ -81,6 +84,8 @@ struct Ml5Mtp {
     int     layer = 72;
     int64_t E = 3072;
     bool    q2 = false, fuse_sdsa_ar = false, fuse_sdsa_ar_q = false;
+    /* The routed arm's input is written ahead of the attention (declare_route / step_route). */
+    bool    headstart = false;
     rad_buf hidden = 0, embedding = 0, eh_part = 0, x0 = 0, r1 = 0, tmp = 0, out = 0, branch2 = 0;
     ActQ    concat{};
     rad_weight en = 0, hn = 0, an = 0, fn = 0, sn = 0, norm = 0;
@@ -293,6 +298,18 @@ struct Ml5Mtp {
         return attn_nq.declare(b, g, an, x0, w.act, E);
     }
 
+    /* The routed arm's input ahead of the attention: x0's proposal rows on a history pass, and
+     * shortcut_moe_pre_norm over them (or over x0 itself). declare_join then leaves both out. One
+     * rank only: the fused join reduces x0 in place. */
+    int declare_route(RadBuilder* b) {
+        if (w.calib || !w.shortcut_moe || g.world > 1) return RAD_E_INVAL;
+        headstart = true;
+        op_sel_x = select(b, x0, tmp);
+        if (!op_sel_x) return RAD_E_INVAL;
+        RAD_ARCH_TRY(route_nq.declare(b, g, sn, x0, w.route, E));
+        return rad_op_reads(b, route_nq.op_norm, RAD_BUFS(tmp));
+    }
+
     /* Between the attention (which wrote `w.branch`) and the MoE: r1 = x0 + attention; on a
      * history pass the proposal rows of x0 and the branch gathered before the MoE inputs. When
      * `fuse_ar` is true (TP2 exact wire), `w.branch` arrives unreduced from SDSA and the
@@ -301,7 +318,9 @@ struct Ml5Mtp {
         const int64_t T = g.max_tok;
         fuse_sdsa_ar = fuse_ar;
         fuse_sdsa_ar_q = false;
-        op_resid = op_sel_x = op_sel_b = op_sel_r = op_back_r = op_ar_ffn = 0;
+        op_resid = op_sel_b = op_sel_r = op_back_r = op_ar_ffn = 0;
+        if (!headstart) op_sel_x = 0;
+        if (headstart && fuse_ar) return RAD_E_INVAL;
         if (fuse_sdsa_ar) {
             op_sel_x = select(b, x0, r1);
             op_sel_b = select(b, w.branch, tmp);
@@ -334,7 +353,7 @@ struct Ml5Mtp {
             return op_ar_ffn ? RAD_OK : RAD_E_INVAL;
         }
         if (!w.calib && w.shortcut_moe) {
-            op_sel_x = select(b, x0, tmp);
+            if (!headstart) op_sel_x = select(b, x0, tmp);
             op_sel_b = select(b, w.branch, out);
         }
         op_resid = rw(b, RAD_OP(b, "add",
@@ -351,7 +370,7 @@ struct Ml5Mtp {
         if ((!w.calib && w.shortcut_moe && (!op_sel_x || !op_sel_b)) || !op_resid)
             return RAD_E_INVAL;
         RAD_ARCH_TRY(ffn_nq.declare(b, g, fn, r1, w.act, E));
-        if (!w.shortcut_moe) return RAD_OK;
+        if (!w.shortcut_moe || headstart) return RAD_OK;
         RAD_ARCH_TRY(route_nq.declare(b, g, sn, x0, w.route, E));
         if (w.calib) return RAD_OK;
         return rad_op_reads(b, route_nq.op_norm, RAD_BUFS(tmp));
@@ -566,6 +585,17 @@ struct Ml5Mtp {
         }
         attn_nq.step(c, T, an, x0, w.act);
     }
+    /* declare_route's part of a pass that runs the head (one that has proposal rows). */
+    void step_route(RadCtx* c, const RadBatch* batch) const {
+        const int64_t T = batch->n_tok, L = head_rows(batch);
+        if (batch->draft_pass > 1 || L == T) {
+            route_nq.step(c, L, sn, x0, w.route);
+            return;
+        }
+        RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), praw(batch->draft_out_ids, RAD_I32, L),
+                    brows(tmp, L));
+        route_nq.step(c, L, sn, tmp, w.route);
+    }
     void step_join(RadCtx* c, const RadBatch* batch) const {
         const int64_t T = batch->n_tok, L = head_rows(batch, w.calib);
         if (fuse_sdsa_ar) {
@@ -584,7 +614,7 @@ struct Ml5Mtp {
         if (batch->draft_pass > 1 || L == T) {
             RAD_ISSUE_N(c, op_resid, L, brows(x0, L), brows(w.branch, L), brows(r1, L));
             ffn_nq.step(c, L, fn, r1, w.act);
-            if (w.shortcut_moe) route_nq.step(c, L, sn, x0, w.route);
+            if (w.shortcut_moe && !headstart) route_nq.step(c, L, sn, x0, w.route);
             return;
         }
         const RadOperand ids = praw(batch->draft_out_ids, RAD_I32, L);
@@ -595,11 +625,11 @@ struct Ml5Mtp {
             ffn_nq.step(c, L, fn, r1, w.act);
             return;
         }
-        RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(tmp, L));
+        if (!headstart) RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(tmp, L));
         RAD_ISSUE_N(c, op_sel_b, L, brows(w.branch, T), ids, brows(out, L));
         RAD_ISSUE_N(c, op_resid, L, brows(tmp, L), brows(out, L), brows(r1, L));
         ffn_nq.step(c, L, fn, r1, w.act);
-        if (w.shortcut_moe) route_nq.step(c, L, sn, tmp, w.route);
+        if (!headstart) route_nq.step(c, L, sn, tmp, w.route);
     }
     /* Pruned history join when step_history_tail1 (L == 1) or step_history_pruned (L == S > 1)
      * wrote the L proposal rows' attention outputs directly into w.branch[0..L-1]: gathers only
@@ -613,10 +643,10 @@ struct Ml5Mtp {
             issue_ar_ffn(c, L, w.branch, r1);
             return;
         }
-        RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(tmp, L));
+        if (!headstart) RAD_ISSUE_N(c, op_sel_x, L, brows(x0, T), ids, brows(tmp, L));
         RAD_ISSUE_N(c, op_resid, L, brows(tmp, L), brows(w.branch, L), brows(r1, L));
         ffn_nq.step(c, L, fn, r1, w.act);
-        if (w.shortcut_moe) route_nq.step(c, L, sn, tmp, w.route);
+        if (w.shortcut_moe && !headstart) route_nq.step(c, L, sn, tmp, w.route);
     }
     void step_head(RadCtx* c, const RadBatch* batch) const {
         if (w.calib) return;
