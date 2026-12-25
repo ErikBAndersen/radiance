@@ -15290,31 +15290,31 @@ struct ArchCases {
         };
         add("qwen35_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return qwen35_bf16::declare(b, &q35b, &c); },
-            qwen35_bf16::step, 0, {}, 0x6bb398549149ef0aull);
+            qwen35_bf16::step, 0, {}, 0x7aa050b3294ac3a0ull);
         add("qwen35_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
-            qwen35_fp8::step, 3, {}, 0x958b83102809266bull);
+            qwen35_fp8::step, 3, {}, 0x2f42d1fcd6276187ull);
         add("qwen35_fp8 + MTP, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 3); return qwen35_fp8::declare(b, q35.meta(), &c); },
-            nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x91408682a38a1754ull);
+            nullptr, 3, { "ar_rmsnorm_quant_fp8" }, 0x88dd82f6926a0f00ull);
         add("qwen35_fp8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return qwen35_fp8::declare(b, q35df.meta(), &c); },
-            qwen35_fp8::step, 7, {}, 0x82d39f5d719881aeull);
+            qwen35_fp8::step, 7, {}, 0x67658b43dc96dc52ull);
         add("qwen35_w8a8 + DFlash2", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            qwen35_w8a8::step, 7, {}, 0x7186e626bf336bfdull);
+            qwen35_w8a8::step, 7, {}, 0xa945b3477e1679c1ull);
         add("qwen35_w8a8 + DFlash2, two ranks", [this, sc](RadBuilder* b) {
                 auto c = sc(2, 7); return w8a8_declare(b, q35w8df.meta(), &c); },
-            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0xb2c30e733a7fb30full);
+            nullptr, 7, { "ar_rmsnorm_quant_fp8" }, 0x822eb9d181cbca83ull);
         add("qwen35moe_fp8 + MTP", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 3); return qwen35moe_fp8::declare(b, q35moe.meta(), &c); },
-            qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
+            qwen35moe_fp8::step, 3, {}, 0xace0c4a509bb1b14ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0xcfe5f702e43d4da3ull);
+            qwen4exp_fp8::step, 3, {}, 0xa0751f15dba765dfull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
-            nullptr, 3, {}, 0xc1f25108eef0f2a8ull);
+            nullptr, 3, {}, 0x47085386a931f2d4ull);
         /* The cache dtype stated rather than left to the plugin's default. The streamed store and
          * the prologue that folds it are declared only where the vocabulary has them, and both are
          * written at the KV group's dtype -- bf16 being the copy-only one, and it is what
@@ -15326,7 +15326,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0xcfe5f702e43d4da3ull);
+            qwen4exp_fp8::step, 3, {}, 0xa0751f15dba765dfull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -17074,7 +17074,8 @@ RAD_TEST_MAIN()
 
 /* Without --prefill-span a 4096 budget declares and steps the pinned graph and launches: for
  * Flash-Next and the other plugins built on the same fp8 blocks, at one, two and four ranks, taken
- * from the plugins as they were before the span. */
+ * from the plugins as they were before the span. The values also cover gdn_kkt_solve's
+ * head_ratio parameter; without it in the hash they are the ones from before the span. */
 TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
     MetaKV q4s = q4_small(), q35 = q35fp8_meta(), q35moe = q35moe_meta();
     struct Case {
@@ -17093,15 +17094,15 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x1dc2617972b972feull, 0xc515480735e8a524ull },
-        { "qwen4exp_fp8", 2, 0, 0x223cb587b99c132eull, 0x25470164d045bfcfull },
-        { "qwen4exp_fp8", 2, 1, 0x735a6486c34d7a49ull, 0xec89a1346ef851ddull },
-        { "qwen4exp_fp8", 4, 0, 0x43004452ad3c96f8ull, 0x379c83c44a62e6fdull },
-        { "qwen4exp_fp8", 4, 3, 0x8bdbfe05967c20deull, 0x8df7000d41d64dc5ull },
-        { "qwen35_fp8", 1, 0, 0x0f08ba5027cba71aull, 0xa7ec3cf6252cd441ull },
-        { "qwen35_fp8", 2, 1, 0xe7780f241685a18bull, 0xdd5d65ef158c4136ull },
-        { "qwen35moe_fp8", 1, 0, 0xb1e6173bd121dc2aull, 0x2b5989b2a6dbc7dfull },
-        { "qwen35moe_fp8", 2, 0, 0x46d061a0de9a8933ull, 0x4a597c66b5868eeeull },
+        { "qwen4exp_fp8", 1, 0, 0xe695a7b3303fd0eaull, 0xfed2aa73550445e4ull },
+        { "qwen4exp_fp8", 2, 0, 0x02fcf0869d742baaull, 0xc0d7c72fa3dce6e3ull },
+        { "qwen4exp_fp8", 2, 1, 0x0258b85e9b64b985ull, 0x2fe1aafda37ffc79ull },
+        { "qwen4exp_fp8", 4, 0, 0xe3332e49bd5c3b00ull, 0x351ec23431f8e8f5ull },
+        { "qwen4exp_fp8", 4, 3, 0x011bbaa9d7f5baeeull, 0xd015873783acfe35ull },
+        { "qwen35_fp8", 1, 0, 0xb51e6232c937b892ull, 0x9e20a0ba7e6e0ee5ull },
+        { "qwen35_fp8", 2, 1, 0xa0e130c9b7b2c03full, 0x6efe3dacd015fbbeull },
+        { "qwen35moe_fp8", 1, 0, 0x91f1a0c00e625162ull, 0xf76ca528ebaa7707ull },
+        { "qwen35moe_fp8", 2, 0, 0x3dc3f59d077a6377ull, 0x82f0914812f34232ull },
     };
     for (const Case& cs : cases) {
         RadBuilder b;
