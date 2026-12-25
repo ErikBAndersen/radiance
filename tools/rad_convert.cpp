@@ -2264,6 +2264,7 @@ int main(int argc, char** argv) {
          * worker pulls a whole weight, the journal keeps the finished ones across a kill. */
         std::atomic<size_t> next{0};
         std::atomic<bool> paused{false};
+        bool sync_lost = false;   /* under the journal's lock below */
         auto worker = [&] {
             for (size_t i; failed.load() == RAD_OK && !paused.load() &&
                           (i = next.fetch_add(1)) < large.size();) {
@@ -2276,13 +2277,25 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 ++done_large;
-                if (!in_place && !jpath.empty() &&
-                    (w.sync() < 0 || !journal_write(jpath, "DONE " + j.L->src.name + "\n"))) {
+                if (!in_place && !jpath.empty()) {
+                    /* One at a time: the system reports a lost write to one sync only, so one that
+                     * succeeds after a failed one, finish()'s among them, proves nothing. */
                     static std::mutex mw;
                     std::lock_guard<std::mutex> lm(mw);
-                    std::fprintf(stderr, "rad-convert: the journal at %s cannot be written; a kill "
-                                         "will restart from the beginning\n", jpath.c_str());
-                    std::fflush(stderr);
+                    if (sync_lost) continue;
+                    if (w.sync() < 0) {
+                        RAD_ERR("%s: sync: %s", out.c_str(), std::strerror(errno));
+                        sync_lost = true;
+                        int ok = RAD_OK;
+                        failed.compare_exchange_strong(ok, RAD_E_IO);
+                        continue;
+                    }
+                    if (!journal_write(jpath, "DONE " + j.L->src.name + "\n")) {
+                        std::fprintf(stderr, "rad-convert: the journal at %s cannot be written; a "
+                                             "kill will restart from the beginning\n",
+                                     jpath.c_str());
+                        std::fflush(stderr);
+                    }
                 }
                 if (checkpoint_at >= 0 && done_large.load() >= checkpoint_at) paused.store(true);
             }
