@@ -39024,15 +39024,21 @@ static void dsa_token_select_nemo_case(const Plugin& pl) {
         int64_t M, topk, bs, seqs, cols;
         bool use_scratch, dense_ties;
         std::vector<int32_t> cu, pos;
+        bool chain = false;     /* launched as a decode step launches it */
     };
     const std::vector<Case> cases = {
         { "batched_8k",     3, 2048, 16, 1, 8192,  false, false, { 0, 3 },    { 8000, 2047, 5000 }   },
         { "split_24k",      4, 2048, 16, 2, 24576, true,  false, { 0, 2, 4 }, { 24000, 1200, 19500, 24500 } },
         { "split_24k_ties", 3, 2048, 16, 1, 24576, true,  true,  { 0, 3 },    { 24100, 16384, 2049 } },
+        { "chain_8k",      3, 2048, 16, 1, 8192,  false, false, { 0, 3 },    { 8000, 2047, 5000 },    true },
+        { "chain_24k",     3, 2048, 16, 1, 24576, false, false, { 0, 3 },    { 24000, 24001, 24002 }, true },
+        { "chain_24k_ties", 3, 2048, 16, 1, 24576, false, true, { 0, 3 },    { 24100, 16384, 2049 },  true },
     };
+    const void *fn_short = nullptr, *fn_long = nullptr;
     for (const auto& c : cases) {
         const int64_t blocks = (c.cols + c.bs - 1) / c.bs;
-        const int64_t sc_rs = c.cols + 7, bt_rs = blocks + 2, sl_rs = c.topk + 9;
+        /* The one-pass kernel reads four scores at a time: its rows start 16 bytes apart. */
+        const int64_t sc_rs = c.cols + (c.chain ? 8 : 7), bt_rs = blocks + 2, sl_rs = c.topk + 9;
         std::vector<uint8_t> hsc((size_t)(c.M * sc_rs * 4) + 256, 0xa5);
         std::vector<uint8_t> hbt((size_t)(c.seqs * bt_rs) * 4 + 256, 0xa5);
         std::vector<uint8_t> hp((size_t)(c.M * 2) * 4 + 256, 0xa5);
@@ -39065,6 +39071,7 @@ static void dsa_token_select_nemo_case(const Plugin& pl) {
 
         std::vector<RadParam> ps = { PI("M", c.M), PI("topk", c.topk), PI("window", 0),
             PI("block_size", c.bs), PI("seqs", c.seqs) };
+        if (c.chain) ps.push_back(PI("chain", 1));
         std::vector<RadTensor> ha = { tsc, tbt, tp, tcu, tsl, tl }, da = ha;
         RadArgs sa{ nullptr, 0, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
         const int64_t sb = (c.use_scratch && r->scratch) ? r->scratch(&sa) : 0;
@@ -39083,7 +39090,9 @@ static void dsa_token_select_nemo_case(const Plugin& pl) {
         RadArgs oa{ ha.data(), 6, ps.data(), (int)ps.size(), nullptr, 0, nullptr };
         RadArgs ga{ da.data(), 6, ps.data(), (int)ps.size(), dws, sb, nullptr };
         const int orc = oracle->launch(&oa, nullptr);
-        const int drc = r->launch(&ga, nullptr);
+        int drc = RAD_OK;
+        const void* fn = last_dispatch(pl, r, ga, &drc);
+        if (c.chain) (c.cols < 12288 ? fn_short : fn_long) = fn;
         const int sy  = st_stream_sync(nullptr);
 
         std::vector<uint8_t> gsl(hsl.size()), gl(hl.size());
@@ -39110,6 +39119,10 @@ static void dsa_token_select_nemo_case(const Plugin& pl) {
                orc, drc, sy, (long long)sb, (long long)diffs, (int)guards));
         dfree_all();
     }
+    /* A long table takes the one-pass kernel in a decode step's chain too, not the batched one. */
+    ok("dsa_token_select_nemo_i32 chain_24k takes the one-pass kernel",
+       fn_short && fn_long && fn_short != fn_long,
+       fmt("8192 columns ran %p, 24576 ran %p", fn_short, fn_long));
 }
 
 static void router_scored_topk_case(const Plugin& pl) {
