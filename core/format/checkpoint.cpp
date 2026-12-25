@@ -3394,8 +3394,9 @@ int Checkpoint::open_safetensors(const std::string& path) {
     if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
     /* Qwen4-35B-A3B ships its tokenizer as tiktoken plus a Python encoder; the tokenizer.json,
      * special tokens and Jinja template the engine reads are in tokenizer-compat/ (from zihaomu's
-     * import in Radiance PR #802). A tokenizer.json beside the weights still wins. */
-    if (const char* type = meta_.get("model_type"); type && std::strcmp(type, "qwen4_moe") == 0) {
+     * import in Radiance PR #802). Any model laid out that way is read the same; a tokenizer.json
+     * beside the weights still wins. */
+    if (meta_.get("model_type")) {
         const std::string compat = tok_dir() + "/tokenizer-compat";
         if (!path_exists(tok_dir() + "/tokenizer.json") && path_exists(compat + "/tokenizer.json"))
             tok_dir_ = compat;

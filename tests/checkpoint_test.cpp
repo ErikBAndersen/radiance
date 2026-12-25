@@ -202,20 +202,22 @@ TEST(a_deepseek_v41_checkpoint_is_the_deepseek41_architecture) {
 
 /* The release's tokenizer-compat/ directory is the tokenizer when nothing sits beside the weights,
  * and a tokenizer.json beside them still wins (the case from Radiance PR #802). */
-TEST(a_qwen4_moe_checkpoint_reads_the_releases_compat_tokenizer) {
-    const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
-        "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"hidden_size\":2048,"
-        "\"num_hidden_layers\":40}}");
-    const std::string compat = dir + "/tokenizer-compat";
-    REQUIRE(std::filesystem::create_directory(compat));
-    write_file(compat + "/tokenizer.json", "{}");
-    Checkpoint ck;
-    REQUIRE_EQ(ck.open(dir), RAD_OK);
-    CHECK_EQ(ck.tok_dir(), compat);
-    write_file(dir + "/tokenizer.json", "{}");
-    Checkpoint root;
-    REQUIRE_EQ(root.open(dir), RAD_OK);
-    CHECK_EQ(root.tok_dir(), dir);
+TEST(a_checkpoint_reads_the_releases_compat_tokenizer) {
+    for (const char* type : { "qwen4_moe", "qwen4_exp", "qwen4" }) {
+        const std::string dir = write_checkpoint({ bf16("x", { 2, 2 }, 0) },
+            std::string("{\"model_type\":\"") + type + "\",\"text_config\":"
+            "{\"hidden_size\":2048,\"num_hidden_layers\":40}}");
+        const std::string compat = dir + "/tokenizer-compat";
+        REQUIRE(std::filesystem::create_directory(compat));
+        write_file(compat + "/tokenizer.json", "{}");
+        Checkpoint ck;
+        REQUIRE_EQ(ck.open(dir), RAD_OK);
+        CHECK_EQ(ck.tok_dir(), compat);
+        write_file(dir + "/tokenizer.json", "{}");
+        Checkpoint root;
+        REQUIRE_EQ(root.open(dir), RAD_OK);
+        CHECK_EQ(root.tok_dir(), dir);
+    }
 }
 
 /* The index is checkpoint-supplied data like the tensors, and its weight_map values are paths:
