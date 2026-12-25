@@ -35,6 +35,10 @@ struct ChunkGeometry {
      * (Config::prefill_span); 1 without an interval grid. plan_chunk is where it acts. */
     int64_t span = 1;
 
+    /* --prefill-tail-64 can act on this deployment: the flag is on and everything it needs beyond
+     * the request is met (chunk_geometry_resolve, which names what is not). */
+    bool tail_64 = false;
+
     /* The budget of every step a span does not take (prefill_shared_tok). A span is for a prefill
      * alone in its step (Scheduler::step); a step carrying anything else is planned at this
      * budget as a deployment without a span plans it, so the span's extra rows never lengthen a

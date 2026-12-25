@@ -947,6 +947,53 @@ TEST(linear_tail_margin_is_opt_in_and_respects_the_resume_policy) {
     CHECK_EQ(ck, 4096);
 }
 
+/* A deployment on which --prefill-tail-64 can never act says so at startup, naming every setting
+ * that stands in the way and what it would have to be; one where it acts, or that did not ask for
+ * it, says nothing. The warning and plan_chunk read the same ChunkGeometry::tail_64. */
+TEST(prefill_tail_64_says_at_startup_when_it_cannot_act) {
+    auto start = [](const std::function<void(TailFixture&)>& set, int64_t* ck) {
+        TailFixture f;
+        set(f);
+        const Log level = log_level();      /* a case before this one may have lowered it */
+        log_set_level(Log::Info);
+        const std::string log = stderr_of([&] { CHECK_EQ(f.start(), RAD_OK); });
+        log_set_level(level);
+        auto r = f.request(8000, 1);
+        f.sch.plan_chunk(0, 8000, 8192, ck, 0, r.get());
+        return log;
+    };
+    auto has = [](const std::string& s, const char* w) { return s.find(w) != std::string::npos; };
+    const char* warned = "--prefill-tail-64 does nothing here";
+    auto interval = [](TailFixture& f, int64_t n) { f.cfg.checkpoint_interval = f.pc.interval = n; };
+    int64_t ck = -1;
+
+    CHECK(!has(start([&](TailFixture& f) { interval(f, 8192); }, &ck), warned));
+    CHECK_EQ(ck, 7936);
+    CHECK(!has(start([&](TailFixture& f) { interval(f, 2048); f.cfg.prefill_tail_64 = false; },
+                     &ck), warned));
+
+    /* The interval alone: its default is below what the flag needs. */
+    std::string log = start([&](TailFixture& f) { interval(f, Config{}.checkpoint_interval); }, &ck);
+    CHECK(has(log, warned));
+    CHECK(has(log, "at least 8192 tokens (--checkpoint-interval resolves to 2048)"));
+    CHECK(!has(log, "--prefix-resume"));
+    CHECK(ck != 7936);
+
+    /* Both defaults a deployment starts from. */
+    log = start([&](TailFixture& f) {
+        interval(f, Config{}.checkpoint_interval);
+        f.cfg.prefix_exact = Config{}.prefix_exact;
+    }, &ck);
+    CHECK(has(log, "(--checkpoint-interval resolves to 2048)"));
+    CHECK(has(log, "--prefix-resume nearest (it is exact)"));
+
+    CHECK(has(start([](TailFixture& f) { f.cfg.prefix_cache = false; }, &ck), "--no-prefix-cache"));
+    CHECK(has(start([](TailFixture& f) { f.cfg.prefill_tail_snapshot = false; }, &ck),
+              "--prefill-tail-snapshot on"));
+    CHECK(has(start([](TailFixture& f) { f.cfg.prefill_span = 2; }, &ck), "--prefill-span 1 (it is 2)"));
+    CHECK(has(start([&](TailFixture& f) { interval(f, 0); }, &ck), "--checkpoint-interval is 0"));
+}
+
 /* Where a chat prompt's history ends (Request::history_end), on the quantum below it: the point
  * the next turn parts from this prompt. It takes the tail snapshot's place, which lies past it in
  * the generation prompt, and stands beside a request's own checkpoint rather than in its place. */

@@ -1807,10 +1807,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * this also handles a suffix that straddles the last two chunks. */
         int64_t editable = -1;
         const int64_t edit_end = chat ? r->history_end : n_target;
-        if (cfg_.prefill_tail_64 && cfg_.prefix_cache && cfg_.prefill_tail_snapshot &&
-            !geo_.window_ckpt && geo_.quantum == 16 && I >= 8192 && geo_.span == 1 &&
-            cfg_.prefill_span == 1 && keep_at <= 0 && r && !r->media &&
-            !r->score && !r->embed && r->output.empty() && edit_end <= n_target &&
+        if (geo_.tail_64 && keep_at <= 0 && r && !r->media && !r->score && !r->embed &&
+            r->output.empty() && edit_end <= n_target &&
             n_target == (int64_t)r->prompt.size() && edit_end >= 2112) {
             // Keep the original minimum prompt size. On shorter intervals a
             // fixed 2048-token gap would suppress one in four 8K tails.

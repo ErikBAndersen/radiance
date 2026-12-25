@@ -1100,7 +1100,9 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_flag("--prefill-tail-64",
                  "leave 64 to 79 trailing tokens after a linear checkpoint\n"
                  "                                    on 16-token nearest-resume grids. May add one prefill\n"
-                 "                                    step. Off by default", &Config::prefill_tail_64),
+                 "                                    step. Needs --prefix-resume nearest and a\n"
+                 "                                    --checkpoint-interval of at least 8192. Off by default",
+                 &Config::prefill_tail_64),
         opt_bool("--prefill-span-first", "MODE",
                 "on (default) | off -- whether a lone prefill may span from\n"
                 "                                    its first token; on: the first interval rides the span (its\n"
