@@ -1171,6 +1171,33 @@ TEST(a_bias_beside_a_read_weight_is_named) {
     CHECK(log.find(want) != std::string::npos);
 }
 
+/* A quantised weight with a NaN in it has no error figure, so the run names it instead of leaving
+ * it out of the report. */
+TEST(a_quantised_weight_with_a_nan_is_named) {
+    World& w = world();
+    REQUIRE(w.ok);
+    CHECK(w.log.find("NaN or infinite") == std::string::npos);
+    tiny::TempDir d("convert_nan");
+    const std::string ck = d / "llama";
+    REQUIRE(mkdir(ck.c_str(), 0755) == 0);
+    for (const char* f : { "config.json", "tokenizer.json" })
+        REQUIRE(copy_file(w.ckpt + "/" + f, ck + "/" + f));
+    std::vector<tiny::Tensor> ts = tiny::read_safetensors(w.ckpt + "/model.safetensors");
+    for (tiny::Tensor& t : ts)
+        if (t.name == "model.layers.0.mlp.down_proj.weight") {
+            REQUIRE_EQ(t.dtype, std::string("BF16"));
+            t.bytes[0] = 0xc0;   /* bf16 0x7fc0, a quiet NaN */
+            t.bytes[1] = 0x7f;
+        }
+    REQUIRE(tiny::write_safetensors(ck + "/model.safetensors", ts));
+    std::string log;
+    REQUIRE_EQ(convert(ck, { "-o", d / "n.rad", "--recipe", w.recipe }, &log), 0);
+    const std::string want = "1 weight(s) hold values that are NaN or infinite and have no "
+                             "quantisation error below: blk.0.ffn_down.weight (1 in the checkpoint, ";
+    if (log.find(want) == std::string::npos) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    CHECK(log.find(want) != std::string::npos);
+}
+
 /* ================================================================== --in-place */
 
 /* Extending a container with nothing new keeps every weight at its offset, and the .pre-append

@@ -183,6 +183,7 @@ struct Logical {
     std::string first_decl;
     /* the report */
     double  err = -1, err_imp = -1;
+    int64_t bad_src = 0, bad_out = 0;   /* values not finite: the checkpoint's, the decoded */
 };
 
 /* The `cast` quantiser: it changes a weight's dtype and none of its values. */
@@ -2164,6 +2165,7 @@ int main(int argc, char** argv) {
         const bool own_scheme = !rad_enc_is(&L.enc, "plain") && !rad_enc_is(&L.enc, "affine");
         std::vector<float> dec;
         double num = 0, den = 0, num_i = 0, den_i = 0;
+        int64_t bad_src = 0, bad_out = 0;
         QuantIo io;
         io.read = [&](int64_t r0, int64_t n, float* out, std::string* why) {
             return rows_f32(L.src, r0, n, out, why);
@@ -2190,10 +2192,13 @@ int main(int argc, char** argv) {
             }
             const float* pi = imp.empty() ? nullptr : imp.data();
             const int64_t cnt = n * C;
-#pragma omp parallel for reduction(+ : num, den, num_i, den_i) schedule(static)
+#pragma omp parallel for reduction(+ : num, den, num_i, den_i, bad_src, bad_out) \
+    schedule(static)
             for (int64_t i = 0; i < cnt; ++i) {
                 const double d = (double)ref[(size_t)i] - dec[(size_t)i];
                 const double x = ref[(size_t)i];
+                bad_src += !std::isfinite(ref[(size_t)i]);
+                bad_out += !std::isfinite(dec[(size_t)i]);
                 num += d * d;
                 den += x * x;
                 if (pi) {
@@ -2212,8 +2217,11 @@ int main(int argc, char** argv) {
                 return st;
             }
         }
-        if (core_decodes && den > 0) L.err = std::sqrt(num / den);
-        if (core_decodes && den_i > 0) L.err_imp = std::sqrt(num_i / den_i);
+        L.bad_src = bad_src;
+        L.bad_out = bad_out;
+        const bool finite = !bad_src && !bad_out;   /* else the sums are not: no error figure */
+        if (core_decodes && finite && den > 0) L.err = std::sqrt(num / den);
+        if (core_decodes && finite && den_i > 0) L.err_imp = std::sqrt(num_i / den_i);
         written += j.bytes;
         if (verbose)
             RAD_DEBUG("  %-52s %-30s %10s %s rel %.3e", name.c_str(), enc_name(L.enc).c_str(),
@@ -2339,6 +2347,8 @@ int main(int argc, char** argv) {
     for (auto& [sharer, of] : sharers) {
         sharer->err = of->err;
         sharer->err_imp = of->err_imp;
+        sharer->bad_src = of->bad_src;
+        sharer->bad_out = of->bad_out;
     }
 
     /* What the calibratable fits could not calibrate: those weights rounded to nearest, one line
@@ -2421,6 +2431,20 @@ int main(int argc, char** argv) {
     if (n_deferred)
         RAD_WARN("--defer: %lld weight(s) left out. The container does not load until --in-place "
                  "runs have added them", (long long)n_deferred);
+
+    {
+        size_t n = 0;
+        std::string list;
+        for (const Logical* L : plan) {
+            if (!L->bad_src && !L->bad_out) continue;
+            if (++n <= 8)
+                list += fmt("%s%s (%lld in the checkpoint, %lld as written)", n > 1 ? ", " : "",
+                            L->src.name.c_str(), (long long)L->bad_src, (long long)L->bad_out);
+        }
+        if (n)
+            RAD_WARN("%zu weight(s) hold values that are NaN or infinite and have no quantisation "
+                     "error below: %s%s", n, list.c_str(), n > 8 ? ", ..." : "");
+    }
 
     std::vector<const Logical*> measured;
     for (const Logical* L : plan) if (L->err >= 0) measured.push_back(L);
