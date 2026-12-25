@@ -57,6 +57,12 @@ bool object_byte(unsigned char c) {
     return c == 0 || std::isalnum(c) || is_ws(c) || std::strchr("-+._'\"{}[],:", (int)c) != nullptr;
 }
 
+/* A call that is itself a JSON object, `{"name": "NAME", "arguments": {...}}`: its own brace ends
+ * it, and is looked for only once the argument object has closed. */
+bool outer_brace_ends_call(const ChatFormat& f) {
+    return f.name_prefix[0] == '{' && trim_ws(f.call_end) == "}";
+}
+
 /* Checks an argument object against how chatparse.cpp reads it. Where a key or value may begin,
  * the parser tells three literals apart by their first bytes: the dialect's string opener, and
  * the call's close and end (a reply that leaves its object unclosed writes them there). None may
@@ -81,6 +87,7 @@ int object_check(const ChatFormat& f, std::string* why) {
     const std::string cc = trim_ws(f.call_close), ce = trim_ws(f.call_end);
     for (const std::string* s : { &cc, &ce }) {
         if (s->empty()) continue;
+        if (s == &ce && outer_brace_ends_call(f)) continue;
         for (char c : *s)
             if (std::strchr(",:{}[]\"", c))
                 return refuse(why, "the call's close " + show(*s) + " holds " +
@@ -159,16 +166,15 @@ int content_close_check(const ChatFormat& f, std::string* why) {
     return RAD_OK;
 }
 
-/* Does the template write an argument's value on lines of its own? Then one newline at each end
- * is the tags' (ChatFormat::value_newlines). A template that writes it flush against its tags
- * (`<arg_value>VALUE</arg_value>`) leaves those newlines to the value; reading them as the tags'
- * would drop a written file's last line break. A render that fails counts as own lines. */
-bool value_on_own_lines(const common_chat_template& tmpl, const ChatFormat& c) {
-    static const char* const kValue = "RADIANCE_VALUE_PROBE";
+constexpr const char* kProbeValue = "RADIANCE_VALUE_PROBE";
+
+/* A conversation that ends in `n` calls, each probe(arg=kProbeValue), as the template writes it. */
+std::string render_probe_calls(const common_chat_template& tmpl, int n) {
     ojson call = { { "id", "call_0" }, { "type", "function" } };
-    call["function"] = { { "name", "probe" }, { "arguments", { { "arg", kValue } } } };
+    call["function"] = { { "name", "probe" }, { "arguments", { { "arg", kProbeValue } } } };
     ojson reply = { { "role", "assistant" }, { "content", "" } };
-    reply["tool_calls"] = ojson::array({ call });
+    reply["tool_calls"] = ojson::array();
+    for (int i = 0; i < n; ++i) reply["tool_calls"].push_back(call);
     ojson params = { { "type", "object" } };
     params["properties"]["arg"]["type"] = "string";
     ojson tool = { { "type", "function" } };
@@ -177,9 +183,77 @@ bool value_on_own_lines(const common_chat_template& tmpl, const ChatFormat& c) {
     template_params tp;
     tp.messages = ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } }, reply });
     tp.tools = ojson::array({ tool });
-    const std::string r = autoparser::apply_template(tmpl, tp);
-    const std::string flush = c.arg_name_suffix + c.arg_value_prefix + kValue + c.arg_value_suffix;
+    return autoparser::apply_template(tmpl, tp);
+}
+
+/* Does the template write an argument's value on lines of its own? Then one newline at each end
+ * is the tags' (ChatFormat::value_newlines). A template that writes it flush against its tags
+ * (`<arg_value>VALUE</arg_value>`) leaves those newlines to the value; reading them as the tags'
+ * would drop a written file's last line break. A render that fails counts as own lines. */
+bool value_on_own_lines(const common_chat_template& tmpl, const ChatFormat& c) {
+    const std::string r = render_probe_calls(tmpl, 1);
+    const std::string flush = c.arg_name_suffix + c.arg_value_prefix + kProbeValue +
+                              c.arg_value_suffix;
     return r.find(flush) == std::string::npos;
+}
+
+std::string without_ws(std::string s) {
+    s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return is_ws((unsigned char)c); }),
+            s.end());
+    return s;
+}
+
+/* A call written as one JSON object, `{"name": "NAME", "arguments": {...}}` (Hermes and Qwen3
+ * inside `<tool_call>` tags, Llama 3 with none), is a call of the object family: the text around
+ * the name up to the arguments is its name tag, and the outer object's brace closes it. The
+ * analysis finds the fields but not how they are spelled, and the grammar writes them as the
+ * template does, so they are read from a rendered call. `c` has call_open and call_close; sets
+ * the rest. Returns why not, or empty. */
+std::string json_object_call(const common_chat_template& tmpl, ChatFormat* c) {
+    static const std::string kName = "probe", kValue = kProbeValue;
+    std::string r = render_probe_calls(tmpl, 1);
+    const std::string shape = "the template writes each call as a JSON object other than "
+                              "{\"name\": NAME, KEY: {arguments}}";
+    const size_t v = r.rfind(kValue);
+    const size_t n = v == std::string::npos ? v : r.rfind(kName, v);
+    const size_t o = n == std::string::npos ? n : r.rfind('{', n);
+    if (o == std::string::npos) return shape;
+    const size_t a = r.find('{', n);
+    if (a >= v) return shape;
+    c->name_prefix = r.substr(o, n - o);
+    c->name_suffix = r.substr(n + kName.size(), a - n - kName.size());
+    const std::string key = without_ws(c->name_suffix);   /* `","KEY":` */
+    if (without_ws(c->name_prefix) != "{\"name\":\"" || key.size() < 6 ||
+        key.compare(0, 3, "\",\"") != 0 || key.compare(key.size() - 2, 2, "\":") != 0 ||
+        key.substr(3, key.size() - 5).find_first_of("\"\\,:") != std::string::npos ||
+        without_ws(r.substr(a, v - a)) != "{\"arg\":\"")
+        return shape;
+    size_t at = v + kValue.size();
+    auto next = [&] {
+        while (at < r.size() && is_ws((unsigned char)r[at])) ++at;
+        return at < r.size() ? r[at++] : '\0';
+    };
+    if (next() != '"' || next() != '}' || next() != '}') return shape;
+    c->call_end = "}";
+    const size_t end = at;
+    if (!c->call_open.empty()) {
+        next();
+        c->call_close = trim_ws(c->call_close);
+        if (!trim_ws(r.substr(0, o)).ends_with(trim_ws(c->call_open)) ||
+            r.compare(at - 1, c->call_close.size(), c->call_close) != 0)
+            return "the template writes more than " + show(c->call_open) + " and " +
+                   show(c->call_close) + " around a call";
+        return {};
+    }
+    /* Without tags, calls must follow each other with nothing between them. A template that
+     * takes one call at a time refuses two, or renders the first. */
+    r = render_probe_calls(tmpl, 2);
+    const size_t second = r.rfind(kValue);
+    if (second == std::string::npos || second <= v) return {};
+    const std::string between = r.substr(end, r.rfind('{', r.rfind(kName, second)) - end);
+    if (!trim_ws(between).empty())
+        return "the template writes " + show(between) + " between two calls";
+    return {};
 }
 
 }  /* namespace */
@@ -489,9 +563,15 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
         const bool calls = t.format.mode != autoparser::tool_format::NONE &&
                            a.jinja_caps.supports_tool_calls;
         std::string refuse;
+        const bool json_calls = calls && t.format.mode == autoparser::tool_format::JSON_NATIVE;
         if (calls) {
-            if (t.format.mode == autoparser::tool_format::JSON_NATIVE)
-                refuse = "the template writes each call as a JSON object";
+            if (json_calls && t.format.tools_array_wrapped)
+                refuse = "the template writes its calls as a JSON array";
+            else if (json_calls && !t.format.section_start.empty())
+                refuse = "the template writes its calls, each a JSON object, in one section " +
+                         show(t.format.section_start);
+            else if (json_calls && !t.format.id_field.empty())
+                refuse = "the template writes a call id";
             else if (t.format.mode == autoparser::tool_format::TAG_WITH_JSON)
                 refuse = "the template writes a call's arguments as one JSON object inside a tag";
             else if (t.call_id.pos != autoparser::call_id_position::NONE)
@@ -515,6 +595,10 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
             c.arg_name_suffix  = t.arguments.name_suffix;
             c.arg_value_prefix = t.arguments.value_prefix;
             c.arg_value_suffix = t.arguments.value_suffix;
+            if (json_calls) {
+                c.args_form = ChatArgs::Object;
+                refuse = json_object_call(tmpl, &c);
+            }
             /* A name the per-call opener itself opens, with no tag of its own around it
              * (GLM's `<tool_call>NAME<arg_key>`): the opener is the name's prefix and the
              * per-call close the call's own, so the name ends at the first argument or close. */
@@ -526,7 +610,7 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
             }
             c.string_value     = ChatValue::Cdata;
             c.other_value      = ChatValue::Json;
-            c.value_newlines   = value_on_own_lines(tmpl, c);
+            c.value_newlines   = !json_calls && value_on_own_lines(tmpl, c);
             /* The section or per-call opener both triggers the lazy grammar and ends an
              * unclosed reasoning block. A format with neither gets no grammar and no break,
              * since its calls open with the name prefix, which a model also writes in prose. */
@@ -536,9 +620,11 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
                 c.triggers.push_back(marker);
                 if (c.has_reasoning()) c.reasoning_breaks.push_back(marker);
             }
-            std::string bad;
-            if (chat_format_check(c, &bad) == RAD_OK) f = std::move(c);
-            else refuse = bad;
+            if (refuse.empty()) {
+                std::string bad;
+                if (chat_format_check(c, &bad) == RAD_OK) f = std::move(c);
+                else refuse = bad;
+            }
         }
         if (!refuse.empty()) *tools_refused = refuse;
     } catch (const std::exception& e) {

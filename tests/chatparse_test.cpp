@@ -2219,38 +2219,209 @@ TEST(glm53_serves_tools_from_its_template) {
     CHECK_EQ(pm.tool_calls[0].arguments, std::string("{\"path\":\"/a\",\"limit\":3}"));
 }
 
-/* A template writing each call as a JSON object is not a describable format: the model still
- * chats with reasoning split, and a request with tools is refused with the reason. */
-TEST(a_template_whose_calls_cannot_be_described_refuses_tools_and_still_chats) {
-    const std::string tmpl =
-        "{%- if tools -%}<|im_start|>system\n# Tools\n{%- for t in tools %}\n{{ t | tojson }}"
-        "{%- endfor %}\nCall a tool as <tool_call>\n{\"name\": ..., \"arguments\": ...}\n"
-        "</tool_call><|im_end|>\n{%- endif -%}"
-        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n"
-        "{%- if m.role == 'assistant' and m.reasoning_content -%}<think>\n{{ m.reasoning_content }}"
-        "\n</think>\n\n{%- endif -%}{{ m.content or '' }}"
-        "{%- if m.tool_calls -%}{%- for tc in m.tool_calls -%}\n<tool_call>\n"
-        "{\"name\": \"{{ tc.function.name }}\", \"arguments\": {{ tc.function.arguments | tojson }}}"
-        "\n</tool_call>{%- endfor -%}{%- endif -%}<|im_end|>\n{%- endfor -%}"
-        "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>\n{%- endif -%}";
+/* A template that writes calls as `calls`, a Jinja fragment over `m.tool_calls`. */
+static std::string call_template(const std::string& calls, bool think = true) {
+    return "{%- if tools -%}<|im_start|>system\n# Tools\n{%- for t in tools %}\n{{ t | tojson }}"
+           "{%- endfor %}<|im_end|>\n{%- endif -%}"
+           "{%- for m in messages -%}<|im_start|>{{ m.role }}\n" +
+           std::string(think ? "{%- if m.role == 'assistant' and m.reasoning_content -%}<think>\n"
+                               "{{ m.reasoning_content }}\n</think>\n\n{%- endif -%}" : "") +
+           "{{ m.content or '' }}{%- if m.tool_calls -%}" + calls +
+           "{%- endif -%}<|im_end|>\n{%- endfor -%}"
+           "{%- if add_generation_prompt -%}{{ '<|im_start|>assistant\n" +
+           (think ? "<think>\n" : "") + "' }}{%- endif -%}";
+}
+
+/* Hermes's and Qwen3's call: an object with the name inside it, between tags of its own. */
+static const char* const kHermesCalls =
+    "{%- for tc in m.tool_calls -%}\n<tool_call>\n"
+    "{\"name\": \"{{ tc.function.name }}\", \"arguments\": {{ tc.function.arguments | tojson }}}"
+    "\n</tool_call>{%- endfor -%}";
+/* Llama 3's: the same with no tag, one call a turn. */
+static const char* const kLlamaCalls =
+    "{%- if m.tool_calls | length != 1 -%}{{ raise_exception('one call at a time') }}{%- endif -%}"
+    "{%- set tc = m.tool_calls[0].function -%}"
+    "{\"name\": \"{{ tc.name }}\", \"parameters\": {{ tc.arguments | tojson }}}";
+
+struct JsonCallCase {
+    std::string reply, content;
+    std::vector<std::pair<std::string, std::string>> calls;   /* name, arguments */
+    bool strict = true;
+};
+
+static void check_json_calls(const ReplyParser& rp, const std::vector<JsonCallCase>& cases) {
+    for (const JsonCallCase& c : cases) {
+        bool strict = !c.strict;
+        const ReplyMessage m = reply_parse(rp, c.reply, &strict);
+        bool same = m.content == c.content && m.calls.size() == c.calls.size() &&
+                    strict == c.strict;
+        for (size_t i = 0; same && i < c.calls.size(); ++i)
+            same = m.calls[i].name == c.calls[i].first && m.calls[i].arguments == c.calls[i].second;
+        if (!same) {
+            std::string got;
+            for (const ReplyCall& k : m.calls) got += " " + k.name + quote(k.arguments);
+            ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + " read as content " +
+                            quote(m.content) + ", calls" + got + (strict ? ", strict" : ", loose"));
+        }
+        const std::string e = stream_all(rp, c.reply);
+        if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + ": " + e);
+        ++::radtest::checks();
+    }
+}
+
+/* The parser and grammar of `tmpl`'s own format, for the agent's tools. */
+static std::shared_ptr<const ReplyParser> template_parser(const std::string& tmpl, ChatFormat* f) {
+    static const json tools = agent_tools();
+    std::string refused, why;
+    CHECK_OK(chat_format_from_template(tmpl, "", "", f, &refused, &why));
+    CHECK_EQ(refused, std::string());
+    CHECK(f->object_args());
+    ReplyOptions ro;
+    ro.tools = &tools;
+    return parser_of(*f, ro);
+}
+
+/* A call written as one JSON object between tags: read as it streams, one or several, and
+ * constrained from the opening tag on. */
+TEST(a_template_whose_calls_are_json_objects_in_tags_serves_tools) {
+    const std::string tmpl = call_template(kHermesCalls);
+    ChatFormat f;
+    const auto rp = template_parser(tmpl, &f);
+    REQUIRE(rp);
+    const std::string read = "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"/a\", "
+                             "\"limit\": 3}}\n</tool_call>";
+    const std::string bash = "<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": "
+                             "\"echo \\\"</tool_call>\\\" }}\\n\\u00e9\"}}\n</tool_call>";
+    const std::pair<std::string, std::string> read_c{ "read", "{\"path\":\"/a\",\"limit\":3}" };
+    const std::pair<std::string, std::string> bash_c{
+        "bash", "{\"command\":\"echo \\\"</tool_call>\\\" }}\\n\\u00e9\"}" };
+    check_json_calls(*rp, {
+        { read, "", { read_c } },
+        { "Look.\n" + read, "Look.", { read_c } },
+        { read + "\n" + bash, "", { read_c, bash_c } },
+        { bash + bash + "\n", "", { bash_c, bash_c } },
+        { "<tool_call>\n{\"name\": \"read\", \"arguments\": {}}\n</tool_call>", "",
+          { { "read", "{}" } } },
+        { "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"o\": {\"k\": [1, null, {}]}}}\n"
+          "</tool_call>", "", { { "read", "{\"o\":{\"k\":[1,null,{}]}}" } } },
+        /* the tags' whitespace left out, and the tags themselves */
+        { "<tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"/a\", \"limit\": 3}}"
+          "</tool_call>", "", { read_c }, false },
+        { "{\"name\": \"read\", \"arguments\": {\"path\": \"/a\", \"limit\": 3}}", "", { read_c },
+          false },
+        /* no call */
+        { "Plain text, {\"name\": \"Ada\"} and <tool_calls>.",
+          "Plain text, {\"name\": \"Ada\"} and <tool_calls>.", {} },
+    });
+
+    /* The grammar a request carries takes what the template writes and nothing looser. */
+    const ChatGrammar g = make_grammar(f, agent_tools());
+    CHECK(g.lazy);
+    REQUIRE_EQ(g.trigger_words.size(), (size_t)1);
+    CHECK(g.trigger_words[0].find("<tool_call>") == 0);
+    CHECK_EQ(gbnf_admits(g.text, read), 1);
+    CHECK_EQ(gbnf_admits(g.text, read + "\n" + read), 1);
+    for (const char* bad : {
+             "<tool_call>\n{\"name\": \"nope\", \"arguments\": {}}\n</tool_call>",
+             "<tool_call>\n{\"arguments\": {}, \"name\": \"read\"}\n</tool_call>",
+             "<tool_call>\n{\"name\": \"read\", \"arguments\": \"{}\"}\n</tool_call>",
+             "<tool_call>\n{\"name\": \"read\", \"arguments\": {}\n</tool_call>" })
+        CHECK_EQ(gbnf_admits(g.text, bad), 0);
+    CHECK_EQ(gbnf_admits(make_grammar(f, agent_tools(), {}, false).text, read + "\n" + read), 0);
+
+    /* The same through the server's bridge, reasoning first. */
     std::shared_ptr<Vocab> v = vocab_with(tmpl);
     REQUIRE(v != nullptr);
     server::ChatTemplateBridge br;
     CHECK_OK(br.init(*v));
-    if (!br.supports_tools()) return;   /* no tool support probed, nothing to refuse */
-    CHECK(!br.tool_refusal().empty());
-    const server::ChatRender r = bridge_render(br, json::array());
+    CHECK(br.supports_tools());
+    CHECK_EQ(br.tool_refusal(), std::string());
+    const server::ChatRender r = bridge_render(br, agent_tools());
     REQUIRE(r.parser != nullptr);
-    std::unique_ptr<server::IReplyReader> rd = r.parser->open();
-    rd->feed("Hello.\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>", nullptr);
-    rd->finish(nullptr);
-    CHECK(rd->message().tool_calls.empty());
-    CHECK(rd->message().content.find("Hello.") == 0);
-    /* A render with tools is refused too, should one pass admission. */
-    std::string why;
-    const server::ChatRender t = bridge_render(br, agent_tools(), &why);
-    CHECK(t.prompt.empty());
-    CHECK(!why.empty());
+    CHECK(!r.grammar.empty());
+    for (const char* t : { "<think>", "</think>", "<tool_call>", "</tool_call>" })
+        CHECK(std::find(r.preserved_tokens.begin(), r.preserved_tokens.end(), t) !=
+              r.preserved_tokens.end());
+    for (const char* close : { "</think>\n\n", "" }) {   /* closed, or run into the call */
+        const server::ParsedMessage pm = bridge_parse(r, std::string("Read it.\n") + close + read);
+        CHECK_EQ(pm.reasoning.substr(0, 8), std::string("Read it."));
+        CHECK_EQ(pm.content, std::string());
+        REQUIRE_EQ(pm.tool_calls.size(), (size_t)1);
+        CHECK_EQ(pm.tool_calls[0].name, read_c.first);
+        CHECK_EQ(pm.tool_calls[0].arguments, read_c.second);
+    }
+}
+
+/* The same object with no tags. An answer in JSON begins alike, so a declared tool's name is what
+ * makes it a call, and there is no trigger to constrain it from. */
+TEST(a_template_whose_calls_are_bare_json_objects_serves_tools) {
+    ChatFormat f;
+    const auto rp = template_parser(call_template(kLlamaCalls, false), &f);
+    REQUIRE(rp);
+    const std::string read = "{\"name\": \"read\", \"parameters\": {\"path\": \"/a\"}}";
+    const std::pair<std::string, std::string> read_c{ "read", "{\"path\":\"/a\"}" };
+    check_json_calls(*rp, {
+        { read, "", { read_c } },
+        { read + "\n" + read, "", { read_c, read_c } },
+        { "I will read it.\n" + read, "I will read it.", { read_c } },
+        { "{\"name\": \"Ada\", \"parameters\": {\"path\": \"/a\"}}",
+          "{\"name\": \"Ada\", \"parameters\": {\"path\": \"/a\"}}", {} },
+        { "{\"name\": \"read\", \"age\": 3}", "{\"name\": \"read\", \"age\": 3}", {} },
+        { "{\"name\": \"rea", "{\"name\": \"rea", {} },
+        { "{\"name\": \"read\"", "{\"name\": \"read\"", {} },
+    });
+    /* An answer in JSON is not held back for a name that is no tool's. */
+    auto s = rp->open();
+    s->feed("{\"name\": \"Ada\", \"born\": ", nullptr);
+    CHECK(s->message().content.find("Ada") != std::string::npos);
+
+    CHECK(make_grammar(f, agent_tools()).text.empty());
+    const ChatGrammar g = make_grammar(f, agent_tools(), {}, true, true);
+    CHECK_EQ(gbnf_admits(g.text, read), 1);
+    CHECK_EQ(gbnf_admits(g.text, "Hello."), 0);
+}
+
+/* A JSON call of another shape is not read: the model still chats with reasoning split, and a
+ * request with tools is refused with the reason. */
+TEST(a_template_whose_calls_cannot_be_described_refuses_tools_and_still_chats) {
+    const std::string fn = "{\"name\": \"{{ tc.function.name }}\", \"arguments\": "
+                           "{{ tc.function.arguments | tojson }}";
+    const std::pair<std::string, std::string> shapes[] = {
+        /* Mistral 7B: one array, each call with its id */
+        { "[TOOL_CALLS] [{%- for tc in m.tool_calls -%}" + fn + ", \"id\": \"{{ tc.id }}\"}"
+          "{%- if not loop.last -%}, {% endif -%}{%- endfor -%}]", "array" },
+        { "{%- for tc in m.tool_calls -%}\n<tool_call>\n" + fn + ", \"id\": \"{{ tc.id }}\"}"
+          "\n</tool_call>{%- endfor -%}", "id" },
+        { "{%- for tc in m.tool_calls -%}\n<tool_call>\n{\"arguments\": "
+          "{{ tc.function.arguments | tojson }}, \"name\": \"{{ tc.function.name }}\"}"
+          "\n</tool_call>{%- endfor -%}", "JSON object other than" },
+        { "<calls>{%- for tc in m.tool_calls -%}\n" + fn + "}{%- endfor -%}\n</calls>",
+          "one section" },
+        { "{%- for tc in m.tool_calls -%}" + fn + "}{%- if not loop.last -%}; {% endif -%}"
+          "{%- endfor -%}", "between two calls" },
+    };
+    for (const auto& [calls, reason] : shapes) {
+        std::shared_ptr<Vocab> v = vocab_with(call_template(calls));
+        REQUIRE(v != nullptr);
+        server::ChatTemplateBridge br;
+        CHECK_OK(br.init(*v));
+        CHECK(br.supports_tools());
+        if (br.tool_refusal().find(reason) == std::string::npos)
+            ::radtest::fail(__FILE__, __LINE__, calls + " refused as " + quote(br.tool_refusal()));
+        const server::ChatRender r = bridge_render(br, json::array());
+        REQUIRE(r.parser != nullptr);
+        const server::ParsedMessage pm = bridge_parse(
+            r, "Greet.</think>Hello.\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n"
+               "</tool_call>");
+        CHECK(pm.tool_calls.empty());
+        CHECK_EQ(pm.reasoning, std::string("Greet."));
+        CHECK(pm.content.find("Hello.") == 0);
+        /* A render with tools is refused too, should one pass admission. */
+        std::string why;
+        const server::ChatRender t = bridge_render(br, agent_tools(), &why);
+        CHECK(t.prompt.empty());
+        CHECK(!why.empty());
+    }
 }
 
 /* ================================================================== the object family

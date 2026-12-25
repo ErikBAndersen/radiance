@@ -781,6 +781,10 @@ struct ReplyFormat::Impl {
     /* Object family. `object`: a call's arguments are one object. `ns_object`: the object's own
      * `{` ends the name (name_suffix empty), and ns_core is "{". */
     bool object = false, ns_object = false;
+    /* A call is a bare JSON object with its name inside (Llama 3's `{"name": "NAME",
+     * "parameters": {...}}`), which an answer in JSON also begins like. Only a declared tool's
+     * name makes it a call; any other object is content, and within the format. */
+    bool bare_json = false;
     /* Tagged family, no core in name_suffix (empty, or whitespace alone): a call's name ends
      * where arg_prefix or end_core begins, and that tag is the first of the call's body. */
     bool name_open = false;
@@ -857,6 +861,7 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
     /* A suffix with no core of its own ends the name at whitespace, and the name then runs to
      * the first argument tag or the call's end, as it does without a suffix (Ling 3.0). */
     m.name_open = f.has_tools() && !m.object && m.ns_core.empty();
+    m.bare_json = m.object && f.call_open.empty() && f.name_prefix[0] == '{';
     if (m.object && f.name_suffix.empty()) {
         m.ns_object = true;
         m.ns_core = "{";
@@ -905,7 +910,9 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
             m.bare_cc = (int)bare.size(); bare.push_back(m.cc_core);
             m.key_cc = (int)key.size(); key.push_back(m.cc_core);
         }
-        if (!m.end_core.empty() && m.end_core != m.cc_core) {
+        /* A call that is itself a JSON object ends with that object's brace, which inside the
+         * arguments is their own (chat_format_check). */
+        if (!m.end_core.empty() && m.end_core != m.cc_core && m.end_core != "}") {
             m.obj_lits.push_back(m.end_core);
             m.obj_lit_kind.push_back(Impl::LitEnd);
             m.bare_ce = (int)bare.size(); bare.push_back(m.end_core);
@@ -2002,7 +2009,7 @@ struct ReplyStream::Impl {
     void fail_attempt() {
         /* The grammar committed to a call at its own opener, so a call that does not follow
          * leaves it; a loose opener that turns out to be text is text, within it. */
-        if (!loose) lenient();
+        if (!loose && !F.bare_json) lenient();
         loose = false;
         st = origin;
         ds = 0;
@@ -2943,7 +2950,7 @@ struct ReplyStream::Impl {
                 return p + 1;
             }
             if (name.size() > kMaxLooseName || (c == '<' && !declared_prefix(name)) ||
-                (loose && F.object && !declared_prefix(name))) {
+                ((loose || F.bare_json) && F.object && !declared_prefix(name))) {
                 fail_attempt();
                 return p + 1;
             }
@@ -4037,7 +4044,7 @@ struct ReplyStream::Impl {
         switch (st) {
         case St::OpenWs: case St::OpenPrefix: case St::OpenName: case St::OpenPeek:
         case St::OpenPeekArg:
-            return loose;
+            return loose || F.bare_json;
         default:
             return false;
         }
