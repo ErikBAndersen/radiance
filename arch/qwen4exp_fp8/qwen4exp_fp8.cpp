@@ -83,6 +83,7 @@
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -549,11 +550,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.hccfg.reduce = 1;
     const int64_t HN = m.hccfg.hc * g.n_embd;
 
-    /* ---- partial rotary: 0.25 of head_dim 256 is 64; the other 192 dims pass through. */
+    /* ---- partial rotary: 0.25 of head_dim 256 is 64; the other 192 dims pass through. A config
+     * without the key means 1.0, the whole head (the reference reads
+     * `rope_parameters.get("partial_rotary_factor", 1.0)`). Every release so far states 0.25, so
+     * the load says when it is absent. */
     {
-        const double pr = rad_meta_getf(meta, "text_config.rope_parameters.partial_rotary_factor",
-                          rad_meta_getf(meta, "rope_parameters.partial_rotary_factor",
-                          rad_meta_getf(meta, "partial_rotary_factor", 1.0)));
+        double pr = rad_meta_getf(meta, "text_config.rope_parameters.partial_rotary_factor",
+                    rad_meta_getf(meta, "rope_parameters.partial_rotary_factor",
+                    rad_meta_getf(meta, "partial_rotary_factor", NAN)));
+        if (std::isnan(pr)) {
+            pr = 1.0;
+            if (!ctx->shape_probe && ctx->rank == 0)
+                fprintf(stderr, "radiance: WARNING: qwen4exp: the config has no "
+                                "partial_rotary_factor. 1.0 is used, the reference's default: "
+                                "all %lld dims of a head are rotated.\n", (long long)g.head_dim);
+        }
         m.n_rot = (int64_t)((double)g.head_dim * pr);
         if (m.n_rot <= 0 || m.n_rot > g.head_dim || (m.n_rot % 2)) {
             fprintf(stderr, "radiance: qwen4exp: partial_rotary_factor %.6g of head_dim %lld is "
@@ -966,6 +977,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "ratio of %lld is served.\n",
                     (long long)ratio, (long long)kKvPage, (long long)kKvPage);
             return RAD_E_UNSUPPORTED;
+        }
+        /* The indexer rotates its keys as the attention does; the reference refuses this too. */
+        if (m.qsacfg.heads > 0 && m.qsacfg.head_dim > 0 && m.n_rot > m.qsacfg.head_dim) {
+            fprintf(stderr, "radiance: qwen4exp: the attention rotates %lld dims of a head "
+                            "(partial_rotary_factor of head_dim %lld), which do not fit "
+                            "indexer_head_dim %lld\n",
+                    (long long)m.n_rot, (long long)g.head_dim, (long long)m.qsacfg.head_dim);
+            return RAD_E_SHAPE;
         }
         m.qsacfg.rot        = m.n_rot;
         m.qsacfg.topk       = (ratio > 0) ? budget / ratio : 0;

@@ -2048,6 +2048,33 @@ TEST(qwen4exp_refuses_a_qsa_block_that_is_not_the_attention_page) {
                         { "indexer_head_dim", nullptr } }).declare(b, &said), RAD_OK);
 }
 
+/* An absent partial_rotary_factor is 1.0, the reference's default, and the load says so. Where the
+ * whole head is wider than the indexer's, the reference has no such model: refused by name. */
+TEST(qwen4exp_says_when_partial_rotary_factor_is_absent) {
+    const char* const line = "no partial_rotary_factor";
+    std::string said;
+    {
+        RadBuilder b;
+        CHECK_EQ(Q4Config({}).declare(b, &said), RAD_OK);
+        CHECK(said.find(line) == std::string::npos);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].n_rot, (int64_t)64);
+    }
+    {
+        RadBuilder b;
+        CHECK_EQ(Q4Config({ { "partial_rotary_factor", nullptr },
+                            { "rope_parameters.partial_rotary_factor", nullptr },
+                            { "indexer_head_dim", "256" } }).declare(b, &said), RAD_OK);
+        CHECK(said.find(line) != std::string::npos);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].n_rot, (int64_t)256);
+    }
+    RadBuilder b;
+    CHECK_EQ(Q4Config({ { "partial_rotary_factor", nullptr },
+                        { "rope_parameters.partial_rotary_factor", nullptr } }).declare(b, &said),
+             RAD_E_SHAPE);
+    CHECK(said.find(line) != std::string::npos);
+    CHECK(said.find("indexer_head_dim 128") != std::string::npos);
+}
+
 /* On a draft head's pass the n-gram block hashes each sequence's newest token (`ngram_hint`, the
  * history form on the history pass, the round form after it) and gathers those rows, so a table on
  * a drive delivers them while the card drafts. A history pass that drafts nothing and a trunk step
