@@ -31,7 +31,8 @@
  * `--case <name>`; a child killed by a signal is a FAIL naming the signal, and the run continues.
  * posix_spawn rather than fork, because the parent already has the HIP runtime's threads up and
  * only exec resets them. The row list is the plugin's own table, so a row without a smoke case
- * reports `no smoke case`.
+ * reports `no smoke case`. Those rows are also counted and named before the first child starts,
+ * and `--rows` stops there, on a host without a card.
  *
  * `--case <name>` is also the reproducer: it runs one row, alone, in the foreground.
  */
@@ -79,6 +80,7 @@
 #include <memory>
 #include <map>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -102,7 +104,12 @@ static const char* g_plugin = nullptr;
 /* Whether any case block claimed g_case; a row no case mentions is reported as a coverage hole. */
 static bool g_matched = false;
 
+/* Set while names_with_case() walks the case blocks: every name a block asks for is noted and
+ * refused, so nothing runs. */
+static std::set<std::string>* g_asked = nullptr;
+
 static bool sel(const char* name) {
+    if (g_asked) { g_asked->insert(name); return false; }
     if (!g_case) return true;
     if (std::strcmp(g_case, name) != 0) return false;
     g_matched = true;
@@ -40314,6 +40321,8 @@ static void dense_prefill_bench(const Plugin& pl, int iters) {
     }
 }
 
+static void device_cases(const Plugin& pl, const std::vector<int>& devs);
+
 static void device_phase(const Plugin& pl) {
     int n = 0;
     if (hipGetDeviceCount(&n) != hipSuccess || n < 1) {
@@ -40332,6 +40341,24 @@ static void device_phase(const Plugin& pl) {
     }
     if (devs.empty()) { skip("device phase", "no matching target GPU device"); return; }
     st_set_device(devs[0]);
+    device_cases(pl, devs);
+}
+
+/* Every name a case block asks for. The names are built as the blocks run, so the blocks are
+ * walked, as in a child started for a row none of them names: each asks sel() first and returns.
+ * No device is touched and none is needed. */
+static std::set<std::string> names_with_case(const Plugin& pl) {
+    std::set<std::string> asked;
+    const char* const was = g_case;
+    g_case = "";                /* no headings */
+    g_asked = &asked;
+    device_cases(pl, { 0 });
+    g_asked = nullptr;
+    g_case = was;
+    return asked;
+}
+
+static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
     run_sel_table(pl, {
         { "flow_unipc_step", flow_unipc_cases }, { "timestep_embed_f64", timestep_f64_case },
         { "wan_rotary", wan_rotary_cases }, { "wan_modulation", wan_modulation_cases },
@@ -43886,16 +43913,46 @@ static void run_isolated(const Plugin& pl, const char* exe, const char* plugin, 
 
 #else   /* !RAD_HAVE_HIP */
 static void device_phase(const Plugin&) { skip("device phase", "built without HIP"); }
+static std::set<std::string> names_with_case(const Plugin&) { return {}; }
 static void run_isolated(const Plugin&, const char*, const char*, int, int) {
     skip("device phase", "built without HIP");
 }
 #endif
 
+/* The plugin's rows without a case, counted and listed but not failed: there are many. And
+ * libgeneric's rows with a case here: a run starts one child per row of the plugin under test, so
+ * only --case reaches those. Returns the first count. */
+static size_t report_coverage(const Plugin& pl) {
+    const std::set<std::string> asked = names_with_case(pl);
+    if (asked.empty()) { skip("rows without a smoke case", "built without HIP"); return 0; }
+    std::set<std::string> own;
+    std::vector<std::string> none, gen;
+    for (int k = 0; k < pl.kernel_count(); ++k) {
+        own.insert(pl.kernel_at(k)->name);
+        if (!asked.count(pl.kernel_at(k)->name)) none.push_back(pl.kernel_at(k)->name);
+    }
+    for (int k = 0; pl.gen_kernel_count && pl.gen_kernel_at && k < pl.gen_kernel_count(); ++k) {
+        const char* n = pl.gen_kernel_at(k)->name;
+        if (asked.count(n) && !own.count(n)) gen.push_back(n);
+    }
+    std::printf("\nWARNING: %zu of %d row(s) have no smoke case of their own\n", none.size(), pl.kernel_count());
+    for (const std::string& n : none) std::printf("  no case  %s\n", n.c_str());
+    if (!gen.empty()) {
+        std::printf("\nWARNING: %zu row(s) of libgeneric have a case here that this run does not start; "
+                    "for those:\n  --case ", gen.size());
+        for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%s", i ? "," : "", gen[i].c_str());
+        std::printf("\n");
+    }
+    return none.size();
+}
+
 /* ------------------------------------------------------------------ main */
 
 static void usage(void) {
-    std::printf("usage: r4d_selftest <plugin.so> [--case <row>] [--jobs N]\n"
+    std::printf("usage: r4d_selftest <plugin.so> [--rows] [--case <row>] [--jobs N]\n"
                 "  no --case: the catalogue, the static checks, then one child process per row\n"
+                "  --rows:    the catalogue, the static checks and the rows without a smoke case, and\n"
+                "             stop: no card is needed or touched\n"
                 "  --case:    that row's smoke test alone, in this process -- the reproducer\n"
                 "  --jobs N:  rows run N at a time on each card, each on its card alone, and a row\n"
                 "             that does not pass there runs again alone with every card (default 6;\n"
@@ -44132,6 +44189,7 @@ int main(int argc, char** argv) {
      * SDMA queue to allocate") and a run is barely shorter. */
     int jobs = 6;
     int batch_size = 16;
+    bool rows_only = false;
     const char* x12_file = nullptr;
     long long x12_woff = 0, x12_n = 0, x12_k = 0, x12_m = 0;
     int x12_it = 100;
@@ -44412,6 +44470,8 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { usage(); return 2; }
             batch_size = std::atoi(argv[++i]);
             if (batch_size < 1) { usage(); return 2; }
+        } else if (!std::strcmp(argv[i], "--rows")) {
+            rows_only = true;
         } else if (!std::strcmp(argv[i], "--halo")) {
             g_halo = true;
         } else if (!std::strcmp(argv[i], "--case")) {
@@ -44561,6 +44621,11 @@ int main(int argc, char** argv) {
     }
     dump(pl);
     cross_check(pl);
+    const size_t no_case = report_coverage(pl);
+    if (rows_only) {
+        std::printf("\n%d failure(s), %d skipped, %zu row(s) without a smoke case\n", g_fail, g_skip, no_case);
+        return g_fail ? 1 : 0;
+    }
 
     /* /proc/self/exe rather than argv[0], which the caller may set to anything. */
     char self[4096];
@@ -44573,6 +44638,6 @@ int main(int argc, char** argv) {
     self[n] = '\0';
     run_isolated(pl, self, path, jobs, batch_size);
 
-    std::printf("\n%d failure(s), %d skipped\n", g_fail, g_skip);
-    return g_fail;
+    std::printf("\n%d failure(s), %d skipped, %zu row(s) without a smoke case\n", g_fail, g_skip, no_case);
+    return g_fail ? 1 : 0;      /* not the count: 77 of them would be ctest's "skipped", 256 a pass */
 }
