@@ -1488,7 +1488,9 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     const bool want_mtp = opt.lm_head && nextn > 0 && (g.max_spec > 0 || calib_mtp_layer) &&
                           !m.n_taps;
     const bool draft_q2 = want_mtp &&
-        mtp_draft_head_q2(b, nm.f("mtp.draft_head.weight"), nm.ckpt("lm_head.weight"));
+        mtp_draft_head_q2(b, nm.f("mtp.draft_head.weight"), nm.ckpt("lm_head.weight"),
+                          head_is_tied(meta)
+                              ? nm.ckpt("model.language_model.embed_tokens.weight") : nullptr);
     if (calib_mtp_layer && !draft_q2) {
         fprintf(stderr, "radiance: qwen35: MTP draft-head calibration requires a U2 "
                         "mtp.draft_head.weight\n");

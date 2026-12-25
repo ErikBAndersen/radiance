@@ -101,15 +101,23 @@ namespace arch {
 /* Declares the name map of the 2-bit draft head `head` (the checkpoint lm_head `lm` under its own
  * name, quantised by a recipe to u2 codes with an f16 scale and u8 zero per group of 128) and
  * returns whether the model holds it at two bits. If not (no such recipe), draft rounds read the
- * bf16 head.
+ * bf16 head. `tied` is the embedding of a model whose config ties the head to it, which ships no
+ * `lm`; null otherwise.
  *
  * Called once by the plugin, before it declares the head's buffers; the block infers the answer
  * from whether those buffers exist. */
-inline bool mtp_draft_head_q2(RadBuilder* b, const char* head, const char* lm) {
+inline bool mtp_draft_head_q2(RadBuilder* b, const char* head, const char* lm,
+                              const char* tied = nullptr) {
     if (!head || !lm) return false;
-    if (map_copy(b, head, lm) < 0) return false;
+    if ((tied ? map_copy_alt(b, head, lm, tied) : map_copy(b, head, lm)) < 0) return false;
     RadEncoding e{};
     return weight_enc(b, head, &e) && e.n_planes > 0 && e.plane[0].dtype == RAD_U2;
+}
+
+/* Whether the config ties the lm_head to the embedding, at either level of a multimodal config. */
+inline bool head_is_tied(const RadModelMeta* meta) {
+    return rad_meta_geti(meta, "tie_word_embeddings", 0) != 0 ||
+           meta_text_getb(meta, "tie_word_embeddings", false);
 }
 
 /* Templated on the feed-forward, since the head mirrors a trunk layer, which is dense or routed

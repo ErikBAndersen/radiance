@@ -12857,6 +12857,37 @@ void q35_split_head(RadBuilder& b, bool draft, int draft_group = 128) {
 
 }  /* namespace */
 
+/* A tied model has no lm_head.weight, so its 2-bit draft head comes from the embedding, as its
+ * full head does. An untied model's map is the lm_head alone. */
+TEST(a_tied_model_takes_its_2bit_draft_head_from_the_embedding) {
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    const std::string lm = "lm_head.weight", emb = "model.language_model.embed_tokens.weight";
+    auto sources = [](const RadBuilder& b) {
+        for (const RecMap& mp : b.maps)
+            if (mp.declared.find("mtp.draft_head.weight") != std::string::npos) return mp.src;
+        return std::vector<std::string>{};
+    };
+    for (const bool tied : { false, true }) {
+        const std::vector<std::string> want = tied ? std::vector<std::string>{ lm, emb }
+                                                   : std::vector<std::string>{ lm };
+        for (const char* key : { "tie_word_embeddings", "text_config.tie_word_embeddings" }) {
+            RadBuilder b;
+            b.encs = { { "draft_head", u2 } };
+            REQUIRE_EQ(Q4Keys({ { key, tied ? "1" : "0" } }).declare(b), RAD_OK);
+            CHECK(sources(b) == want);
+        }
+        MetaKV mk = q35w8a8_meta();
+        mk.set("tie_word_embeddings", tied ? "1" : "0");
+        RadBuilder b;
+        w8a8_encs(&b);
+        b.encs.emplace_back("mtp.draft_head.weight", u2);
+        RadBuildCtx ctx = spec_ctx(0, 1, 3);
+        REQUIRE_EQ(qwen35_w8a8::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK(sources(b) == want);
+    }
+}
+
 TEST(qwen35_split_target_verifies_independent_u2_mtp_proposals) {
     MetaKV mk = q35w8a8_meta();
     for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
