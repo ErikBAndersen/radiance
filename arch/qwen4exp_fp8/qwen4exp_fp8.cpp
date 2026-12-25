@@ -951,14 +951,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           rad_meta_gets(meta, "ple_layer_ids", nullptr));
         if (ple && *ple) {
             /* One-indexed: `ple_layer_ids: [2]` is layer_idx 1 (the reference uses
-             * `config.ple_layer_ids.index(layer_idx + 1)` and validates [1, num_hidden_layers]). */
-            m.ple_layer = (int64_t)std::strtoll(ple, nullptr, 10) - 1;
-            if (m.ple_layer < 0 || m.ple_layer >= g.n_layer) {
-                /* Outside the declared layers: the n-gram embedding is not in this build, and the
-                 * note says so rather than dropping it silently. */
-                rad_note(b, "ple_layer_ids = %s is outside the %lld layers declared, so the n-gram "
-                            "embedding is not in this build.", ple, (long long)g.n_layer);
-                m.ple_layer = -1;
+             * `config.ple_layer_ids.index(layer_idx + 1)` and validates [1, num_hidden_layers]).
+             * The ids are separated by spaces from a config.json, by commas from a GGUF. */
+            for (const char* p = ple; *p;) {
+                char* end = nullptr;
+                const int64_t id = (int64_t)std::strtoll(p, &end, 10);
+                if (end == p) { ++p; continue; }
+                p = end;
+                if (id < 1 || id > g.n_layer) {
+                    /* Outside the declared layers: that n-gram embedding is not in this build, and
+                     * the note says so rather than dropping it silently. */
+                    rad_note(b, "ple_layer_ids = %s: %lld is outside the %lld layers declared, so "
+                                "its n-gram embedding is not in this build.", ple, (long long)id,
+                             (long long)g.n_layer);
+                } else if (m.ple_layer >= 0 && m.ple_layer != id - 1) {
+                    fprintf(stderr, "radiance: qwen4exp: ple_layer_ids is '%s'. The n-gram "
+                                    "embedding is served on one layer, and this model has it on "
+                                    "more.\n", ple);
+                    return RAD_E_UNSUPPORTED;
+                } else {
+                    m.ple_layer = id - 1;
+                }
             }
         }
     }

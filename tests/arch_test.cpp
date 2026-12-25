@@ -2075,6 +2075,30 @@ TEST(qwen4exp_says_when_partial_rotary_factor_is_absent) {
     CHECK(said.find("indexer_head_dim 128") != std::string::npos);
 }
 
+/* The n-gram embedding is built for one layer. A second id is refused by name in both spellings
+ * of the list (config.json's and the GGUF reader's); a repeated id is one layer, as in the
+ * reference, and an id past the declared layers is noted. */
+TEST(qwen4exp_refuses_an_n_gram_embedding_on_two_layers) {
+    std::string said;
+    for (const char* ids : { "2 6", "2,6", "6 2" }) {
+        RadBuilder b;
+        CHECK_EQ(Q4Config({ { "ple_layer_ids", ids } }).declare(b, &said), RAD_E_UNSUPPORTED);
+        CHECK(said.find(std::string("ple_layer_ids is '") + ids + "'") != std::string::npos);
+    }
+    for (const char* ids : { "2", "2 2", "2 40", "40,2" }) {
+        RadBuilder b;
+        CHECK_EQ(Q4Config({ { "ple_layer_ids", ids } }).declare(b, &said), RAD_OK);
+        CHECK_EQ(qwen4exp_fp8::g_model[0].ple_layer, (int64_t)1);
+        bool noted = false;
+        for (const auto& n : b.notes)
+            if (n.find("outside the 8 layers") != std::string::npos) noted = true;
+        CHECK_EQ(noted, std::strstr(ids, "40") != nullptr);
+    }
+    RadBuilder b;
+    CHECK_EQ(Q4Config({ { "ple_layer_ids", "40" } }).declare(b, &said), RAD_OK);
+    CHECK_EQ(qwen4exp_fp8::g_model[0].ple_layer, (int64_t)-1);
+}
+
 /* On a draft head's pass the n-gram block hashes each sequence's newest token (`ngram_hint`, the
  * history form on the history pass, the round form after it) and gathers those rows, so a table on
  * a drive delivers them while the card drafts. A history pass that drafts nothing and a trunk step
