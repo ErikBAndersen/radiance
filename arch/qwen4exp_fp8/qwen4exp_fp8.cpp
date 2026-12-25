@@ -490,6 +490,27 @@ static bool dflash2_meta_problem(const RadModelMeta* meta, char* why, size_t n) 
     return false;
 }
 
+/* The layers of the config's MTP head: `num_mtp_layers` in the reference's config class, which
+ * takes `mtp_num_hidden_layers`, the released checkpoints' key, where it is absent. */
+static int64_t mtp_layer_count(const RadModelMeta* meta) {
+    return meta_text_geti(meta, "num_mtp_layers",
+                          meta_int2(meta, "qwen4exp.mtp_num_hidden_layers",
+                                    "mtp_num_hidden_layers", 0));
+}
+
+/* Whether the head's first layer is one MtpHcBlock builds, an attention layer. A config that does
+ * not name the kinds means attention. */
+static bool mtp_layer_is_attention(const RadModelMeta* meta) {
+    bool linear = false;
+    for_each_token(meta_text_gets(meta, "mtp_layer_types",
+                                  meta_text_gets(meta, "mtp.layer_types", nullptr)),
+                   [&](const char* t, size_t n) {
+                       linear = token_is(t, n, "linear_attention");
+                       return false;
+                   });
+    return !linear;
+}
+
 /* Whether --calib-layers LO:HI (HI exclusive; 0:0 every layer) records layer `l`. */
 static bool calib_ctx_layer(const RadBuildCtx* ctx, int64_t l) {
     return !ctx->calib_layer_hi || (l >= ctx->calib_layer_lo && l < ctx->calib_layer_hi);
@@ -1893,8 +1914,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * Declared only when the checkpoint carries a head and the deployment speculates; at
      * max_spec 0 the weights stay off the card (the container still carries them, since
      * rad-convert declares at a non-zero max_spec). */
-    const int64_t nextn = meta_int2(meta, "qwen4exp.mtp_num_hidden_layers",
-                                    "mtp_num_hidden_layers", 0);
+    int64_t nextn = mtp_layer_count(meta);
+    if (nextn > 0 && m.n_taps == 0 && !ctx->shape_probe && g.rank == 0) {
+        if (!mtp_layer_is_attention(meta))
+            fprintf(stderr, "radiance: WARNING: qwen4exp: the MTP head's layer is "
+                            "linear_attention, and only an attention layer is supported there. "
+                            "The head is not loaded and does not draft.\n");
+        else if (nextn > 1)
+            fprintf(stderr, "radiance: WARNING: qwen4exp: the model has %lld MTP layers. The "
+                            "first one makes every draft; the others are not loaded.\n",
+                    (long long)nextn);
+    }
+    if (!mtp_layer_is_attention(meta)) nextn = 0;
     /* Not with a DFlash2 drafter (`n_taps` > 0): a deployment drafts with one of the two. */
     if (nextn > 0 && rad_ctx_draft_head(ctx) && m.n_taps == 0) {
         const char* mpre = "mtp";
@@ -2663,8 +2694,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
                                 "speculative decoding stays off for it.\n", why);
         }
     }
-    if (out->draft_depth == 0 &&
-        meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0)
+    if (out->draft_depth == 0 && mtp_layer_count(meta) > 0 && mtp_layer_is_attention(meta))
         out->draft_depth = 3;
     /* The vision tower's merged block, so a pass size the core picks itself is whole output rows. */
     if (VisionTower::present(meta)) {

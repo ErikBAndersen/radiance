@@ -2155,6 +2155,39 @@ TEST(qwen4exp_reads_norm_topk_prob) {
     }
 }
 
+/* The MTP head is found under the reference's `num_mtp_layers` as under the released checkpoints'
+ * `mtp_num_hidden_layers`. Layers past the first and a head this plugin cannot build are named. */
+TEST(qwen4exp_finds_its_mtp_head_under_either_key) {
+    const char* const old_key = "mtp_num_hidden_layers";
+    struct Case {
+        std::vector<std::pair<const char*, const char*>> kv;
+        bool        head;
+        const char* says;
+    };
+    const Case cases[] = {
+        { {}, true, nullptr },
+        { { { old_key, nullptr }, { "num_mtp_layers", "1" } }, true, nullptr },
+        { { { old_key, nullptr }, { "num_mtp_layers", "1" },
+            { "mtp_layer_types", "indexed_attention" } }, true, nullptr },
+        { { { old_key, nullptr }, { "num_mtp_layers", "2" } }, true, "2 MTP layers" },
+        { { { old_key, "2" } }, true, "2 MTP layers" },
+        { { { "mtp_layer_types", "linear_attention" } }, false, "linear_attention" },
+        { { { old_key, nullptr } }, false, nullptr },
+    };
+    for (const Case& k : cases) {
+        const Q4Keys q(k.kv);
+        RadBuilder b;
+        std::string said;
+        REQUIRE_EQ(q.declare(b, &said), RAD_OK);
+        CHECK_EQ(find_b(b, "mtp_hin") != nullptr, k.head);
+        if (k.says) CHECK(said.find(k.says) != std::string::npos);
+        else        CHECK(said.find("MTP") == std::string::npos);
+        RadArchProbe p{};
+        REQUIRE_EQ(qwen4exp_fp8::probe(&q.meta, &p), RAD_OK);
+        CHECK_EQ(p.draft_depth, k.head ? 3 : 0);
+    }
+}
+
 TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     RadModelMeta meta = qwen4exp_meta();
     RadBuildCtx build = qwen4exp_ctx(0, 1, 64, 2, 0, 65536);
