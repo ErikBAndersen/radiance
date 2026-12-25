@@ -2230,6 +2230,23 @@ TEST(qwen4exp_takes_the_layer_schedule_from_layer_types) {
     CHECK(said.find("neither layer_types nor") != std::string::npos);
 }
 
+/* A config without one of the base sizes is refused by that size's name. */
+TEST(a_config_without_a_base_size_is_refused_by_name) {
+    Q4Keys q({});
+    auto says = [&](const char* what) {
+        RadBuilder b;
+        std::string said;
+        CHECK_EQ(q.declare(b, &said), RAD_E_INVAL);
+        CHECK(said.find(what) != std::string::npos);
+        q.meta = [&] { RadModelMeta m = qwen4exp_meta(); m.n_kv = q.meta.n_kv;
+                       m.kv_key = q.meta.kv_key; m.kv_val = q.meta.kv_val; return m; }();
+    };
+    q.meta.n_layers = 0; says("layer count");
+    q.meta.n_embd   = 0; says("hidden width");
+    q.meta.n_ff     = 0; says("feed-forward width");
+    q.meta.n_vocab  = 0; says("vocabulary size");
+}
+
 TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     RadModelMeta meta = qwen4exp_meta();
     RadBuildCtx build = qwen4exp_ctx(0, 1, 64, 2, 0, 65536);

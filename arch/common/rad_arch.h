@@ -1502,9 +1502,17 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
         }
     }
 
-    if (g.n_layer <= 0 || g.n_embd <= 0 || g.head_dim <= 0 || g.n_head_all <= 0 ||
-        g.n_head_kv_all <= 0 || g.n_ff_all <= 0 || g.n_vocab_all <= 0 || g.max_tok <= 0)
-        return RAD_E_INVAL;
+    for (const auto& [what, v] : { std::pair<const char*, int64_t>
+             { "layer count", g.n_layer }, { "hidden width", g.n_embd },
+             { "head width", g.head_dim }, { "attention head count", g.n_head_all },
+             { "KV head count", g.n_head_kv_all }, { "feed-forward width", g.n_ff_all },
+             { "vocabulary size", g.n_vocab_all } })
+        if (v <= 0) {
+            fprintf(stderr, "radiance: the model's %s is %lld; its config does not state it, or "
+                            "not under a key this version reads\n", what, (long long)v);
+            return RAD_E_INVAL;
+        }
+    if (g.max_tok <= 0) return RAD_E_INVAL;
     /* eps and theta are required, not defaulted: a wrong default yields fluent wrong text. */
     if (!(g.eps > 0.0f) || !(g.theta > 0.0f)) {
         fprintf(stderr, "radiance: container gives rms_eps=%g rope_theta=%g; both are required\n",
