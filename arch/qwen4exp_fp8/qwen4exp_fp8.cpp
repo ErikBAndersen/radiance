@@ -720,7 +720,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* A piece of a spanned step; `mc.rows` itself grows to the step under
          * --prefill-span-pass step (below, once the span is known). */
         m.piece_rows   = mc.rows;
-        if (mc.n_expert <= 0 || mc.top_k <= 0 || mc.top_k > mc.n_expert) {
+        if (mc.n_expert <= 0) {
+            fprintf(stderr, "radiance: qwen4exp: the container describes no experts (num_experts "
+                            "is absent or 0), so its feed-forward is dense. This architecture "
+                            "serves the mixture-of-experts models of the family; a dense one is "
+                            "not supported.\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (mc.top_k <= 0 || mc.top_k > mc.n_expert) {
             fprintf(stderr, "radiance: qwen4exp: the container describes %lld expert(s) with "
                             "top_k %lld\n", (long long)mc.n_expert, (long long)mc.top_k);
             return RAD_E_INVAL;

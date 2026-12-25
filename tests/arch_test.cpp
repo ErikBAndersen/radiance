@@ -2099,6 +2099,24 @@ TEST(qwen4exp_refuses_an_n_gram_embedding_on_two_layers) {
     CHECK_EQ(qwen4exp_fp8::g_model[0].ple_layer, (int64_t)-1);
 }
 
+/* A dense member of the family (no experts, `intermediate_size` instead) is told that dense is
+ * what is not served; a routed config with a bad top-k still gets its two numbers. */
+TEST(qwen4exp_says_that_a_dense_model_is_not_served) {
+    std::string said;
+    Q4Config dense({ { "num_experts", nullptr }, { "num_experts_per_tok", nullptr },
+                     { "moe_intermediate_size", nullptr },
+                     { "shared_expert_intermediate_size", nullptr } });
+    dense.meta.n_ff = 12288;
+    RadBuilder b;
+    CHECK_EQ(dense.declare(b, &said), RAD_E_UNSUPPORTED);
+    CHECK(said.find("dense") != std::string::npos);
+    CHECK(said.find("num_experts") != std::string::npos);
+
+    RadBuilder b2;
+    CHECK_EQ(Q4Config({ { "num_experts_per_tok", "0" } }).declare(b2, &said), RAD_E_INVAL);
+    CHECK(said.find("512 expert(s) with top_k 0") != std::string::npos);
+}
+
 /* On a draft head's pass the n-gram block hashes each sequence's newest token (`ngram_hint`, the
  * history form on the history pass, the round form after it) and gathers those rows, so a table on
  * a drive delivers them while the card drafts. A history pass that drafts nothing and a trunk step
