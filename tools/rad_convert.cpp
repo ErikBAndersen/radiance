@@ -393,6 +393,28 @@ int for_row_pieces(int64_t n, bool parallel, std::string* why, F fn) {
     return rc;
 }
 
+/* Whether `name` is one of the tensors a quantised checkpoint keeps beside `X.weight`, or a batch
+ * norm's step counter: they belong to that weight and are not weights of their own. Any other
+ * sibling (`X.bias`) is. The names are those the reader (format/checkpoint.cpp) looks for; one it
+ * learns and this list lacks is named in the warning, never dropped unseen. */
+bool beside_a_weight(const std::string& name, const Checkpoint& ck) {
+    static const char* const kWeight[] = {   /* after the weight's own name */
+        "_scale", "_scale_2", "_scale_inv", "_global_scale", "_zero_point", "_packed", "_shape",
+        "_g_idx", "_meta", "_amax", "_outer_scale_denominator" };
+    static const char* const kLeaf[] = {
+        "qweight", "qweight_hi", "qzeros", "qzeros_hi", "scales", "g_idx", "qscale_weight",
+        "channel_scales", "comfy_quant", "pairs", "theta", "input_scale", "input_zero_point",
+        "input_global_scale", "output_scale", "output_zero_point", "output_global_scale",
+        "num_batches_tracked",
+        "ssm_a" };   /* a GGUF's, which the reader turns into the delta net's A_log */
+    const size_t dot = name.rfind('.');
+    const std::string leaf = dot == std::string::npos ? name : name.substr(dot + 1);
+    for (const char* s : kLeaf) if (leaf == s) return true;
+    for (const char* s : kWeight) if (leaf.ends_with(std::string("weight") + s)) return true;
+    /* ParoQuant's rotation, `X.pairs`, `X.theta` and `X.scale`; elsewhere a `scale` is a weight. */
+    return leaf == "scale" && dot != std::string::npos && ck.find(name.substr(0, dot) + ".theta");
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -1277,8 +1299,8 @@ int main(int argc, char** argv) {
     std::sort(plan.begin(), plan.end(), plan_less);
 
     /* The checkpoint tensors no planned weight reads. Only declared weights are written, so a
-     * tower or head the plugin does not recognise is left out without an error; this says so. A
-     * tensor beside a read one (`X.weight_scale` beside `X.weight`) counts as read. */
+     * tower or head the plugin does not recognise is left out without an error; this says so. The
+     * quantisation tensors beside a read one (`X.weight_scale` beside `X.weight`) count as read. */
     {
         auto stem = [](const std::string& n) { return n.substr(0, n.rfind('.')); };
         std::unordered_set<std::string> read, stems;
@@ -1291,7 +1313,8 @@ int main(int argc, char** argv) {
         }
         std::vector<std::string> unread;
         for (const SrcTensor& t : ck.tensors())
-            if (!read.count(t.name) && !stems.count(stem(t.name))) unread.push_back(t.name);
+            if (!read.count(t.name) && !(stems.count(stem(t.name)) && beside_a_weight(t.name, ck)))
+                unread.push_back(t.name);
         if (!unread.empty()) {
             std::string list;
             for (size_t i = 0; i < unread.size() && i < 8; ++i) list += (i ? ", " : "") + unread[i];

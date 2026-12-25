@@ -1147,6 +1147,30 @@ TEST(a_checkpoint_tensor_no_weight_reads_is_named) {
     CHECK(log.find("down_proj.weight_scale") == std::string::npos);
 }
 
+/* A bias beside a weight the plugin reads is a weight of its own: it is named like any other tensor
+ * left out, and the quantisation tensors beside the same weight are not. */
+TEST(a_bias_beside_a_read_weight_is_named) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_b");
+    const std::string ck = d / "llama";
+    REQUIRE(mkdir(ck.c_str(), 0755) == 0);
+    for (const char* f : { "config.json", "tokenizer.json" })
+        REQUIRE(copy_file(w.ckpt + "/" + f, ck + "/" + f));
+    std::vector<tiny::Tensor> ts = tiny::read_safetensors(w.ckpt + "/model.safetensors");
+    const std::string p = "model.layers.0.mlp.down_proj.";
+    for (const char* leaf : { "bias", "scale", "weight_scale", "weight_zero_point", "weight_shape",
+                              "input_scale", "output_scale", "qzeros", "g_idx" })
+        ts.push_back({ p + leaf, "BF16", { 1 }, std::vector<uint8_t>(2, 0) });
+    REQUIRE(tiny::write_safetensors(ck + "/model.safetensors", ts));
+    std::string log;
+    REQUIRE_EQ(convert(ck, { "-o", d / "b.rad", "--recipe", w.recipe }, &log), 0);
+    const std::string want = "2 of " + std::to_string(ts.size()) + " checkpoint tensors are read by "
+                             "no declared weight and are not written: " + p + "bias, " + p + "scale\n";
+    if (log.find(want) == std::string::npos) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    CHECK(log.find(want) != std::string::npos);
+}
+
 /* ================================================================== --in-place */
 
 /* Extending a container with nothing new keeps every weight at its offset, and the .pre-append
@@ -1608,6 +1632,8 @@ TEST(an_int4_release_imports_exactly_through_the_import_rule) {
         if (st != 0) fprintf(stderr, "%s\n", log.c_str());
         REQUIRE_EQ(st, 0);
         CHECK(has(log, "every shipped value exact"));
+        /* The scales, zero points and shapes beside the codes are read with them. */
+        CHECK(!has(log, "read by no declared weight"));
         RadFile f;
         REQUIRE_EQ(f.open(out.c_str()), RAD_OK);
         const struct { const char* weight; std::vector<std::string> parts; } kJoins[] = {
