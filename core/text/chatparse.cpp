@@ -4510,12 +4510,17 @@ struct ReplyStream::Impl {
      * Subsequent channel transitions begin with `<|eom|>[<|start|>assistant][ws]to=<NAME><|message|>`
      * or `<|start|>assistant[ws]to=<NAME><|message|>` (the documented defect where `<|eom|>` is
      * omitted). Channel boundaries are ignored inside an active ATEM section so tool parameters
-     * may quote channel headers verbatim. Replies that do not start with a channel header fall
-     * back to plain content via the inner parser. */
+     * may quote channel headers verbatim. Text on a tool's channel outside a section is content,
+     * and leaves the format, as does a tool's channel that ends without a section; its framing
+     * tokens are never content. Replies that do not start with a channel header fall back to
+     * plain content via the inner parser. */
     enum class MSt : uint8_t { Start, Body };
     enum class MCh : uint8_t { Self, Content, Tool, Plain };
     bool        muse_on = false;
     bool        muse_sec_ws = false;
+    bool        muse_sec_seen = false;   /* MCh::Tool: the channel has opened a section */
+    bool        muse_text = false;       /* MCh::Tool: in text; else before it, where whitespace,
+                                          * a repeated header and a terminator are framing */
     MSt         mst = MSt::Start;
     MCh         mch = MCh::Plain;
     size_t      muse_pos = 0;
@@ -4622,7 +4627,14 @@ struct ReplyStream::Impl {
         return 1;
     }
 
+    /* A tool's channel that ends without a section made no call. */
+    void muse_end_channel() {
+        if (mch == MCh::Tool && !muse_sec_seen) lenient();
+    }
+
     void muse_set_channel(std::string_view recip) {
+        muse_end_channel();
+        muse_sec_seen = muse_text = false;
         if (recip == "self") mch = MCh::Self;
         else if (recip == "user" || recip == "commentary") mch = MCh::Content;
         else mch = MCh::Tool;
@@ -4699,6 +4711,39 @@ struct ReplyStream::Impl {
         stack.clear();
         owned.clear();
         return consumed;
+    }
+
+    /* Framing at the start of `sv`, on a tool's channel before any text: whitespace, a repeated
+     * bare header (`to=NAME<|message|>`, whose channel is entered), or the turn's terminator with
+     * nothing after it. Returns the bytes to skip, 0 when text or a section begins here; *wait
+     * when `sv` may yet be one of these. */
+    size_t muse_tool_lead(std::string_view sv, bool final_feed, bool* wait) {
+        size_t k = 0;
+        while (k < sv.size() && is_ws((unsigned char)sv[k])) ++k;
+        if (k) return k;
+        size_t end = 0;
+        std::string_view recip;
+        const int r = match_muse_header(sv, 0, /*with_prefix=*/false, P.calls, &end, &recip);
+        if (r == 1) { muse_set_channel(recip); return end; }
+        if (r == 0) *wait = !final_feed;
+        for (const std::string& t : P.terminators) {
+            const size_t n = std::min(t.size(), sv.size());
+            if (sv.compare(0, n, t, 0, n) != 0) continue;
+            if (n == t.size()) {
+                while (k < sv.size() - n && is_ws((unsigned char)sv[n + k])) ++k;
+                if (n + k < sv.size()) continue;
+                if (final_feed) return sv.size();
+            }
+            if (!final_feed) *wait = true;
+        }
+        return 0;
+    }
+
+    void muse_tool_text(const char* p, size_t n) {
+        if (n == 0) return;
+        lenient();
+        muse_text = true;
+        muse_emit_content(p, n, muse_pos);
     }
 
     size_t muse_section_open_partial(std::string_view s) const {
@@ -4801,6 +4846,12 @@ struct ReplyStream::Impl {
                 mhold.clear();
                 return;
             }
+            if (!muse_text) {
+                bool wait = false;
+                const size_t skip = muse_tool_lead(sv, final_feed, &wait);
+                if (wait) { finish_drain(); return; }
+                if (skip) { muse_pos += skip; off += skip; continue; }
+            }
             size_t so = std::string::npos;
             if (!F.section_open_core.empty()) {
                 if (!have_so || (cached_so != std::string::npos && cached_so < off)) {
@@ -4812,6 +4863,7 @@ struct ReplyStream::Impl {
             size_t ch = std::string::npos, ch_end = 0;
             std::string_view ch_recip;
             size_t partial_ch = sv.size();
+            size_t mark = std::string::npos, mark_n = 0;   /* framing that opens no header */
             for (size_t q = sv.find('<'); q != std::string::npos; q = sv.find('<', q + 1)) {
                 if (so != std::string::npos && q >= so) break;
                 size_t end = 0;
@@ -4819,9 +4871,28 @@ struct ReplyStream::Impl {
                 const int r = match_muse_header(sv, q, /*with_prefix=*/true, P.calls,
                                                 &end, &recip);
                 if (r == 1) { ch = q; ch_end = end; ch_recip = recip; break; }
-                if (r == 0 && partial_ch == sv.size()) partial_ch = q;
+                if (r == 0 && !final_feed) { partial_ch = q; break; }
+                for (std::string_view w : { std::string_view("<|eom|>"),
+                                            std::string_view("<|start|>assistant") })
+                    if (sv.compare(q, w.size(), w) == 0) mark_n = w.size();
+                if (mark_n) {
+                    mark = q;
+                    /* cut off inside a header: what there is of it is framing too */
+                    if (r == 0) mark_n = sv.size() - q;
+                    break;
+                }
+            }
+            if (mark != std::string::npos) {
+                muse_tool_text(sv.data(), mark);
+                muse_text = false;
+                muse_pos += mark + mark_n;
+                off += mark + mark_n;
+                continue;
             }
             if (so != std::string::npos && (ch == std::string::npos || so < ch)) {
+                muse_tool_text(sv.data(), so);
+                muse_sec_seen = true;
+                muse_text = false;
                 const size_t skip = so + F.section_open_core.size();
                 muse_pos += skip;
                 off += skip;
@@ -4833,17 +4904,15 @@ struct ReplyStream::Impl {
                 continue;
             }
             if (ch != std::string::npos) {
+                muse_tool_text(sv.data(), ch);
                 muse_set_channel(ch_recip);
                 muse_pos += ch_end;
                 off += ch_end;
                 continue;
             }
-            if (final_feed) {
-                muse_pos += sv.size();
-                mhold.clear();
-                return;
-            }
-            const size_t keep_from = std::min(partial_ch, muse_section_open_partial(sv));
+            const size_t keep_from =
+                final_feed ? sv.size() : std::min(partial_ch, muse_section_open_partial(sv));
+            muse_tool_text(sv.data(), keep_from);
             muse_pos += keep_from;
             off += keep_from;
             finish_drain();
@@ -4873,6 +4942,7 @@ struct ReplyStream::Impl {
 
     void muse_finish() {
         muse_drain(/*final_feed=*/true);
+        muse_end_channel();
         if (section_active || mch == MCh::Plain || P.opt.response_format) {
             finish_all();
             return;

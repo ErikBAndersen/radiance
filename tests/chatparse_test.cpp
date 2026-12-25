@@ -3737,6 +3737,88 @@ TEST(muse_15_parallel_calls_direct_calls_and_commentary_strip_channel_headers) {
     }
 }
 
+/* A tool's channel carries calls. Text the model writes there outside a section is content, as
+ * prose around a call is in every format, and the reply is marked as having left the format;
+ * the channel's own framing is neither. */
+TEST(muse_text_on_a_tool_channel_is_content_and_marks_the_reply) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string call =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string plan = " to=self<|message|>Plan.<|eom|><|start|>assistant to=read<|message|>";
+    const std::string next = "<|eom|><|start|>assistant to=";
+    struct Case { std::string reply, content, reasoning; size_t calls; bool strict; };
+    const std::vector<Case> cases = {
+        /* arguments, or prose, with no section around them */
+        { plan + "{\"path\": \"a.txt\"}<|eot|>", "{\"path\": \"a.txt\"}", "Plan.", 0, false },
+        { plan + "\n{\"path\": \"a.txt\"}\n", "{\"path\": \"a.txt\"}", "Plan.", 0, false },
+        { " to=read<|message|>I can not read it.<|eom|>", "I can not read it.", "", 0, false },
+        /* an invoke with no section opener is not a call, and is not lost either */
+        { " to=read<|message|><atem:invoke name=\"read\"></atem:invoke>",
+          "<atem:invoke name=\"read\"></atem:invoke>", "", 0, false },
+        /* a recipient that is no tool */
+        { " to=final<|message|>The answer.<|eot|>", "The answer.", "", 0, false },
+        { " to=self<|message|>r" + next + "final<|message|>The answer.<|eot|>", "The answer.", "r",
+          0, false },
+        /* text, then another channel */
+        { plan + "One. " + next + "user<|message|>Two.<|eot|>", "One. Two.", "Plan.", 0, false },
+        { plan + "One." + next + "self<|message|> More." + next + "read<|message|>" + call,
+          "One.", "Plan. More.", 1, false },
+        /* text before and after a section: the call is still the call */
+        { plan + "Reading:\n" + call, "Reading:", "Plan.", 1, false },
+        { plan + call + "\nDone.<|eot|>", "Done.", "Plan.", 1, false },
+        /* a '<' that begins nothing, and a section opener that is never finished */
+        { plan + "a < b, a <| b", "a < b, a <| b", "Plan.", 0, false },
+        { plan + "<atem:function", "<atem:function", "Plan.", 0, false },
+        /* a channel left without a call is outside the format even when it holds nothing */
+        { plan + "<|eot|>", "", "Plan.", 0, false },
+        { plan + " " + next + "user<|message|>Hi<|eot|>", "Hi", "Plan.", 0, false },
+        /* framing with no header after it is dropped, never content */
+        { plan + "One.<|eom|><|eot|>", "One.", "Plan.", 0, false },
+        { plan + "One.<|eom|><|start|>assistant", "One.", "Plan.", 0, false },
+        { plan + "One.<|eom|><|start|>assistant to=re", "One.", "Plan.", 0, false },
+        { plan + "One.<|eom|> Two.", "One.Two.", "Plan.", 0, false },
+        { " to=read<|message|>to=user<|message|>Hi", "Hi", "", 0, false },
+        /* A well-formed call, with each way a turn ends, reads as it did and stays strict. */
+        { plan + call, "", "Plan.", 1, true },
+        { plan + "\n" + call + "\n", "", "Plan.", 1, true },
+        { plan + call + "<|eot|>", "", "Plan.", 1, true },
+        { plan + call + "\n<|eot|>\n", "", "Plan.", 1, true },
+        { plan + call + "<|eom|>", "", "Plan.", 1, true },
+        { plan + call + "<|eom|><|eot|>", "", "Plan.", 1, true },
+        { plan + call + "<|eom|><|start|>assistant", "", "Plan.", 1, true },
+        { plan + call + "<|eom|><|start|>assistant to=re", "", "Plan.", 1, true },
+        { plan + call + "\n" + next + "read<|message|>\n" + call + "<|eot|>", "", "Plan.", 2, true },
+        { " to=commentary<|message|>Reading. " + next + "read<|message|>" + call + next +
+              "user<|message|>Done.<|eot|>", "Reading. Done.", "", 1, true },
+    };
+    for (const Case& c : cases) {
+        bool strict = !c.strict;
+        const ReplyMessage m = reply_parse(*rp, c.reply, &strict);
+        if (m.content != c.content || m.reasoning != c.reasoning || m.calls.size() != c.calls ||
+            strict != c.strict)
+            ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + " read as content " +
+                            quote(m.content) + ", reasoning " + quote(m.reasoning) + ", " +
+                            std::to_string(m.calls.size()) + " calls, " +
+                            (strict ? "strict" : "not strict"));
+        for (const ReplyCall& k : m.calls) {
+            CHECK_EQ(k.name, std::string("read"));
+            CHECK_EQ(k.arguments, std::string("{\"path\":\"a.txt\"}"));
+            CHECK(k.closed);
+        }
+        const std::string e = stream_all(*rp, c.reply);
+        if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + ": " + e);
+        ++::radtest::checks();
+    }
+    /* The text is streamed as it comes, not held to the end of the channel. */
+    auto s = rp->open();
+    std::vector<ReplyEvent> ev;
+    s->feed(plan + "The file is large", &ev);
+    CHECK_EQ(s->message().content, std::string("The file is large"));
+}
+
 /* Regression tests for issue #1473: ATEM blocks (whole or bare openers) quoted inside `to=self`
  * must stay in reasoning and never become tool_calls or leak private reasoning / channel headers
  * into content, whether `to=self` transitions to `to=commentary`, directly to `to=<tool>`, or to
