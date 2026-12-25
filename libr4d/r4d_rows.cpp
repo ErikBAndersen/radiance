@@ -6790,6 +6790,9 @@ extern "C" int rad_kernel_chain(int i) {
     }
     static const char* const kChained[] = {
         "gemm_w4a8_nt_m64", "qkv_norm_rope_bf16",
+        /* the four-bit asymmetric weight's decode GEMM (a Glimmer or Gemma a4 trunk, HYV3's w4),
+         * as one launch of up to 32 rows */
+        "gemm_w4a16_asym_nt_m64",
         "qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store_bf16",
         /* the split-KV decode and its merge (r4d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */

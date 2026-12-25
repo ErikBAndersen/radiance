@@ -1163,6 +1163,27 @@ TEST(libr4d_keeps_ragged_relative_attention_in_short_bands) {
     }
 }
 
+/* The decode GEMM of an asymmetric int4 linear chains (rad_kernel_chain): its launches are most of
+ * such a trunk's verify pass, and off that list every one of them keeps its barrier. */
+TEST(libr4d_chains_the_asymmetric_int4_decode_gemm) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    Geometry g;
+    g.set_i("N", 4096);
+    g.set_i("K", 6656);
+    g.set_i("group", 128);
+    g.set_s("dtype", "w4a16_asym");
+    const auto bands = r.build_bands("gemm_nt_q", "M", 1, 64, g);
+    CHECK(!bands.empty());
+    for (const Band& b : bands) {   /* one or more: the row's tuned points cut it */
+        const Resolved& dev = b.dom[RAD_DOMAIN_DEVICE];
+        CHECK_EQ(picked(dev.row), "gemm_w4a16_asym_nt_m64");
+        CHECK(dev.row && dev.row->chain);
+    }
+}
+
 TEST(libr4d_declares_relative_attention_live_prefill_splits) {
     const std::string so = libr4d();
     if (so.empty()) return;

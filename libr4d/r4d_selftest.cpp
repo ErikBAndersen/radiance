@@ -7616,8 +7616,10 @@ static void mxfp4a8_m_invariant(const Plugin& pl, const char* row, int64_t N, in
 
 
 
-/* The decode graph no longer casts before this GEMM. A bf16 activation, narrowed on load, must
- * match cast_bf16_f16 followed by the f16 kernel, including the one-row epilogue. */
+/* The decode graph casts before this GEMM only above one row tile. A bf16 activation, narrowed on
+ * load, must match cast_bf16_f16 followed by the f16 kernel at every tile count, including the
+ * one-row epilogue, and the chained form must write the plain one's bytes for both (a launch from
+ * here carries no chain record, so this checks its arithmetic, not its wait). */
 static void w4_bf16_activation_matches_cast(const Plugin& pl, int64_t N = 48, int64_t K = 256,
                                              bool edge_bits = false) {
     const char* what = "gemm_w4a16_asym bf16 activation matches the cast then the f16 GEMM";
@@ -7631,35 +7633,34 @@ static void w4_bf16_activation_matches_cast(const Plugin& pl, int64_t N = 48, in
         stored(gemm, lp, 3, p, { "scale", "zero" }, &ws) != RAD_OK) {
         ok(what, false, "relayout failed"); return;
     }
-    std::vector<uint16_t> hb((size_t)(17 * K));
+    constexpr int64_t kM = 64;
+    std::vector<uint16_t> hb((size_t)(kM * K));
     for (size_t i = 0; i < hb.size(); ++i) {
         const uint32_t h = st_mix32((uint32_t)i);
         hb[i] = edge_bits ? (uint16_t)h : h_to_bf16((float)((int)(h % 65537) - 32768) / 4096.f);
     }
     void* d_b = dput(hb), *d_f = dalloc(hb.size() * 2);
     void* d_w = dput(wq), *d_s = dput(ws);
-    void* d_y0 = dalloc((size_t)(17 * N * 2)), *d_y1 = dalloc((size_t)(17 * N * 2));
+    void* d_y0 = dalloc((size_t)(kM * N * 2)), *d_y1 = dalloc((size_t)(kM * N * 2));
     if (!d_b || !d_f || !d_w || !d_s || !d_y0 || !d_y1) { ok(what, false, "hipMalloc failed"); return; }
-    for (const int64_t M : { (int64_t)1, (int64_t)17 }) {
+    for (const int64_t M : { (int64_t)1, (int64_t)16, (int64_t)17, (int64_t)32, kM }) {
         std::vector<RadTensor> ct = { T(d_b, RAD_BF16, { M, K }), T(d_f, RAD_F16, { M, K }) };
         std::vector<RadParam> cp = { PI("M", M), PI("n", K), PS("from", "bf16"), PS("to", "f16") };
         RadArgs ca{};
         ca.t = ct.data(); ca.n_t = 2; ca.p = cp.data(); ca.n_p = 4; ca.world_size = 1;
-        auto gemm_launch = [&](void* a, uint32_t dt, void* y) {
+        auto gemm_launch = [&](void* a, uint32_t dt, void* y, int chain) {
             std::vector<RadTensor> ts = { T(a, dt, { M, K }), T(nullptr, RAD_F32, { 1 }),
                 T(d_w, RAD_U8, { (int64_t)wq.size() }), T(d_s, RAD_U8, { (int64_t)ws.size() }),
                 T(y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }),
                 T(nullptr, RAD_F32, { 1 }) }; absent(ts[1]); absent(ts[5]); absent(ts[6]); std::vector<RadParam> ps = { PI("M", M),
                 PI("N", N), PI("K", K), PI("group", 128),
-                PS("dtype", "w4a16_asym") }; RadArgs ga = make_args(ts,
+                PS("dtype", "w4a16_asym") }; if (chain) ps.push_back(PI("chain", 1)); RadArgs ga = make_args(ts,
                 ps); return gemm->launch(&ga,
                 nullptr) == RAD_OK && st_stream_sync(nullptr) == hipSuccess; };
         const bool ran = cast->launch(&ca, nullptr) == RAD_OK && st_stream_sync(nullptr) == hipSuccess &&
-                         gemm_launch(d_f, RAD_F16, d_y0) && gemm_launch(d_b, RAD_BF16, d_y1);
+                         gemm_launch(d_f, RAD_F16, d_y0, 0);
         std::vector<uint16_t> y0((size_t)(M * N)), y1(y0.size());
-        if (ran) {
-            dget_into(d_y0, y0); dget_into(d_y1, y1);
-        }
+        if (ran) dget_into(d_y0, y0);
         // Random raw BF16 bits often make every output NaN. The finite dataset must exercise
         // actual arithmetic as well, so an all-NaN (or all-zero) comparison cannot pass it.
         const bool finite = std::all_of(y0.begin(), y0.end(),
@@ -7668,11 +7669,19 @@ static void w4_bf16_activation_matches_cast(const Plugin& pl, int64_t N = 48, in
                                          [](uint16_t v) { return (v & 0x7fff) != 0; });
         const std::string at = " M=" + std::to_string(M) + " N=" + std::to_string(N) +
                                " K=" + std::to_string(K) + (edge_bits ? " raw bits" : " finite");
-        ok((std::string(what) + at).c_str(),
-           ran && y0 == y1 && (edge_bits || (finite && nonzero)),
-           !ran ? "launch failed" : !edge_bits && (!finite || !nonzero)
-                  ? "finite oracle was nonfinite or all zero" : "output bytes differ");
-        if (!ran) return;
+        if (!ran || (!edge_bits && (!finite || !nonzero))) {
+            ok((std::string(what) + at).c_str(), false,
+               !ran ? "launch failed" : "finite oracle was nonfinite or all zero");
+            return;
+        }
+        struct Form { void* a; uint32_t dt; int chain; const char* name; };
+        for (const Form& f : { Form{ d_b, RAD_BF16, 0, "" }, Form{ d_f, RAD_F16, 1, " f16 chained" },
+                               Form{ d_b, RAD_BF16, 1, " chained" } }) {
+            const bool went = gemm_launch(f.a, f.dt, d_y1, f.chain);
+            if (went) dget_into(d_y1, y1);
+            ok((std::string(what) + at + f.name).c_str(), went && y0 == y1,
+               went ? "output bytes differ" : "launch failed");
+        }
     }
 }
 
