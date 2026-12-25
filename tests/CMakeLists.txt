@@ -1093,6 +1093,17 @@ if(RAD_HIP_FOUND AND TARGET r4d_selftest)
     ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
 endif()
 
+# The same binary's host half: the catalogue, the static checks, and the count and names of the rows
+# no smoke case launches. No card, milliseconds.
+if(RAD_HIP_FOUND AND TARGET r4d_selftest)
+  add_test(NAME r4d_selftest_rows
+           COMMAND r4d_selftest ${RAD_PLUGIN_OUT}/kernels/libr4d.so --rows)
+  set_tests_properties(r4d_selftest_rows PROPERTIES
+    LABELS "fast;unit"
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
+endif()
+
 if(RAD_HIP_FOUND AND TARGET halo_selftest AND TARGET libhalo)
   add_test(NAME halo_selftest
            COMMAND ${CMAKE_BINARY_DIR}/bin/halo_selftest ${RAD_PLUGIN_OUT}/kernels/libhalo.so)
