@@ -36,6 +36,7 @@
 struct RadModelMeta;
 
 namespace rad {
+struct Config;
 namespace mm {
 
 enum class Kind { Image, Video, Audio };
@@ -208,6 +209,12 @@ struct VisionConfig {
      * names the first violation in `why`. from_meta runs it on the container's values, and the
      * engine again after command-line overrides. */
     int check(std::string* why) const;
+
+    /* Applies the size flags (--image-min/max-pixels, --image-tokens, --video-min/max-pixels,
+     * --video-min-frames, --video-max-frame-tokens) for MuseGlimmer, Pixtral and the pixel-band
+     * families; the engine handles the rest itself. RAD_E_INVAL names in `why` the flags this
+     * family's processor would not read, and the one that does the job. */
+    int apply_size_flags(const Config& flags, std::string* why);
 
     int64_t patch_dim() const {
         /* Radio's row is a tubelet's frames and then the picture's patch (Family::Radio). */

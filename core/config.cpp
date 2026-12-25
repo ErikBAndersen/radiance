@@ -1606,8 +1606,8 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::video_max_frame_tokens, 0, INT32_MAX, "the container's"),
         opt_opt_i("--image-tokens", "N",
                 "a token-budget processor's image budget (Gemma 4: 70, 140, 280, 560, 1120,\n"
-                "                                    which a request's `image_tokens` overrides; GLM-5.3: the most tokens an\n"
-                "                                    image becomes, at most --mm-max-patches / 4; default the container's)",
+                "                                    which a request's `image_tokens` overrides; GLM-5.3 and Muse Glimmer: the\n"
+                "                                    most tokens an image becomes, at most --mm-max-patches / 4; default the container's)",
                 &Config::image_tokens, 1, INT32_MAX, "the container's"),
         opt_opt_i("--max-source-pixels", "N",
                 "the largest image or video frame the decoder accepts, before any resize\n"

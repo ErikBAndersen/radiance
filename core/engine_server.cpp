@@ -804,7 +804,7 @@ int Engine::run_server() {
          * 4's) sizes by soft tokens (--image-tokens, --video-max-frame-tokens), not pixel
          * bands. */
         if ((vc.family == mm::Family::Lfm2 || vc.family == mm::Family::Glm5Next ||
-             vc.family == mm::Family::Inkling2) &&
+             vc.family == mm::Family::Inkling2 || vc.family == mm::Family::Pixtral) &&
             (cfg_.video_min_pixels || cfg_.video_max_pixels || cfg_.video_min_frames ||
              cfg_.video_max_frames || cfg_.video_fps || cfg_.video_max_frame_tokens)) {
             RAD_ERR("media: this model's processor takes pictures, not video, so the --video-* "
@@ -879,18 +879,9 @@ int Engine::run_server() {
                 return RAD_E_INVAL;
             }
             if (cfg_.video_min_frames) vc.min_frames = *cfg_.video_min_frames;
-        } else {
-            if (cfg_.image_tokens) {
-                RAD_ERR("media: --image-tokens is a token budget, and this model's processor "
-                        "sizes images by pixels (--image-min-pixels, --image-max-pixels)");
-                return RAD_E_INVAL;
-            }
-            if (cfg_.image_min_pixels)       vc.image_min_pixels  = *cfg_.image_min_pixels;
-            if (cfg_.image_max_pixels)       vc.image_max_pixels  = *cfg_.image_max_pixels;
-            if (cfg_.video_min_pixels)       vc.video_min_pixels  = *cfg_.video_min_pixels;
-            if (cfg_.video_max_pixels)       vc.video_max_pixels  = *cfg_.video_max_pixels;
-            if (cfg_.video_min_frames)       vc.min_frames        = *cfg_.video_min_frames;
-            if (cfg_.video_max_frame_tokens) vc.max_frame_rows    = *cfg_.video_max_frame_tokens;
+        } else if (vc.apply_size_flags(cfg_, &why) < 0) {
+            RAD_ERR("media: %s", why.c_str());
+            return RAD_E_INVAL;
         }
         if (cfg_.video_fps)              vc.fps               = *cfg_.video_fps;
         if (cfg_.video_max_frames)       vc.max_frames        = *cfg_.video_max_frames;
@@ -916,7 +907,8 @@ int Engine::run_server() {
         }
         /* An explicit budget past one pass is refused; the container's is lowered to fit
          * (Processor::init), as a pixel band is. */
-        if (vc.family == mm::Family::Glm5Next && cfg_.image_tokens &&
+        if ((vc.family == mm::Family::Glm5Next || vc.family == mm::Family::MuseGlimmer) &&
+            cfg_.image_tokens &&
             (int64_t)*cfg_.image_tokens * vc.merge * vc.merge > encd.max_patches) {
             RAD_ERR("media: --image-tokens %d is more patches than one encoder pass holds "
                     "(--mm-max-patches %lld, %lld tokens)", *cfg_.image_tokens,

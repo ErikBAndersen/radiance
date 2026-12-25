@@ -4,6 +4,7 @@
 #include "util/simd.h"
 #include "mm/imaging.h"
 
+#include "rad_core.h"
 #include "rad_internal.h"
 #include "rad_plugin.h"
 
@@ -649,6 +650,44 @@ int VisionConfig::check(std::string* why) const {
             return no("the video frame soft-token budget " + std::to_string(video_soft_tokens) +
                       " is not one of 70, 140, 280, 560, 1120");
     }
+    return RAD_OK;
+}
+
+int VisionConfig::apply_size_flags(const Config& flags, std::string* why) {
+    auto no = [why](const std::string& w) {
+        if (why) *why = w;
+        return RAD_E_INVAL;
+    };
+    const bool image_band = flags.image_min_pixels || flags.image_max_pixels;
+    if (family == Family::MuseGlimmer) {
+        if (image_band || flags.video_min_pixels || flags.video_max_pixels || flags.video_min_frames)
+            return no("this model's processor sizes images and video frames by a token cap, so "
+                      "--image-min/max-pixels, --video-min/max-pixels and --video-min-frames do "
+                      "nothing; use --image-tokens and --video-max-frame-tokens");
+        if (flags.image_tokens) {
+            max_image_tokens = *flags.image_tokens;
+            image_max_pixels = (int64_t)max_image_tokens * factor() * factor();
+        }
+        if (flags.video_max_frame_tokens) max_frame_rows = *flags.video_max_frame_tokens;
+        return RAD_OK;
+    }
+    if (family == Family::Pixtral) {
+        if (image_band || flags.image_tokens)
+            return no("this model's processor fits a picture's longer side to " +
+                      std::to_string(pixtral_longest_edge) + " pixels, so --image-min/max-pixels "
+                      "and --image-tokens do nothing; --mm-max-patches bounds the patches a "
+                      "picture becomes");
+        return RAD_OK;
+    }
+    if (flags.image_tokens)
+        return no("--image-tokens is a token budget, and this model's processor sizes images by "
+                  "pixels (--image-min-pixels, --image-max-pixels)");
+    if (flags.image_min_pixels)       image_min_pixels = *flags.image_min_pixels;
+    if (flags.image_max_pixels)       image_max_pixels = *flags.image_max_pixels;
+    if (flags.video_min_pixels)       video_min_pixels = *flags.video_min_pixels;
+    if (flags.video_max_pixels)       video_max_pixels = *flags.video_max_pixels;
+    if (flags.video_min_frames)       min_frames       = *flags.video_min_frames;
+    if (flags.video_max_frame_tokens) max_frame_rows   = *flags.video_max_frame_tokens;
     return RAD_OK;
 }
 
@@ -1813,6 +1852,9 @@ int Processor::init(const VisionConfig& cfg,
         if (cfg_.tok_image < 0 || cfg_.tok_image != cfg.tok_image || cfg_.tok_break < 0 ||
             cfg_.tok_end < 0)
             return RAD_E_NOTFOUND;
+        /* A picture past one pass is resized to fit it (pixtral_grid), so no picture is larger. */
+        cfg_.image_max_pixels = std::min(cfg_.image_max_pixels,
+                                         cfg.max_patches * cfg.patch * cfg.patch);
         encode_text_ = std::move(encode_text);
         return cfg_.check(nullptr);
     }
@@ -1907,6 +1949,8 @@ int Processor::init(const VisionConfig& cfg,
             (int64_t)cfg_.max_frame_rows * v_per_row > cfg.max_patches)
             return RAD_E_INVAL;
         if (cfg_.max_image_tokens > pass_tok) cfg_.max_image_tokens = (int32_t)pass_tok;
+        cfg_.image_max_pixels = std::min(cfg_.image_max_pixels, (int64_t)cfg_.max_image_tokens *
+                                                                    cfg.factor() * cfg.factor());
         if (cfg_.max_video_patches <= 0)
             cfg_.max_video_patches =
                 (int64_t)((cfg.max_frames + cfg.temporal - 1) / cfg.temporal) *
@@ -2486,6 +2530,24 @@ int Processor::image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::s
     return RAD_OK;
 }
 
+/* A Pixtral picture's sides in pixels: `shrink(edge)` sets *h and *w to the picture under the
+ * reference's rule at that longest edge, and both are then ceiled to patch * merge. The edge is the
+ * reference's own, stepped down only for a picture whose patches would not fit one encoder pass. */
+template <class Shrink>
+static int pixtral_grid(const VisionConfig& c, int64_t* h, int64_t* w, std::string* why,
+                        Shrink shrink) {
+    const int64_t factor = c.factor();
+    for (int64_t edge = c.pixtral_longest_edge; edge >= factor; edge -= factor) {
+        shrink(edge);
+        *h = ((*h + factor - 1) / factor) * factor;
+        *w = ((*w + factor - 1) / factor) * factor;
+        if (*h <= 0 || *w <= 0) break;
+        if ((*h / c.patch) * (*w / c.patch) <= c.max_patches) return RAD_OK;
+    }
+    if (why) *why = "Pixtral image is empty after resize or exceeds one encoder pass";
+    return RAD_E_INVAL;
+}
+
 /* The official PIL processor: cap the longest edge without enlarging, floor the aspect-ratio
  * resize, then ceil both sides to patch * merge. Patch rows are raster order, (channel, y, x).
  * The merger needs that order; merge-block ordering here would silently rotate the wrong grid. */
@@ -2493,20 +2555,16 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
     const VisionConfig& c = cfg_;
     RAD_TRY(check_rgb_frame(c, f, out, "Pixtral", why));
     if (c.pixtral_mistral_common) return image_pixtral_mistral(f, out, why);
-    const double ratio =
-        std::max((double)f.h / c.pixtral_longest_edge, (double)f.w / c.pixtral_longest_edge);
-    int64_t h = f.h, w = f.w;
-    if (ratio > 1) {
-        h = (int64_t)std::floor(h / ratio);
-        w = (int64_t)std::floor(w / ratio);
-    }
-    const int64_t factor = c.factor();
-    h = ((h + factor - 1) / factor) * factor;
-    w = ((w + factor - 1) / factor) * factor;
-    if (h <= 0 || w <= 0 || (h / c.patch) * (w / c.patch) > c.max_patches) {
-        if (why) *why = "Pixtral image is empty after resize or exceeds one encoder pass";
-        return RAD_E_INVAL;
-    }
+    int64_t h = 0, w = 0;
+    RAD_TRY(pixtral_grid(c, &h, &w, why, [&](int64_t edge) {
+        h = f.h;
+        w = f.w;
+        const double ratio = std::max((double)h / edge, (double)w / edge);
+        if (ratio > 1) {
+            h = (int64_t)std::floor(h / ratio);
+            w = (int64_t)std::floor(w / ratio);
+        }
+    }));
     Frame resized;
     resize_bicubic(f, (int32_t)w, (int32_t)h, &resized);
     auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch),
@@ -2648,20 +2706,16 @@ void resize_area_cv(const Frame& src, int32_t dw, int32_t dh, std::vector<float>
 int Processor::image_pixtral_mistral(const Frame& f, std::shared_ptr<Item>* out,
                                      std::string* why) const {
     const VisionConfig& c = cfg_;
-    int64_t w = f.w, h = f.h;
-    const double ratio = std::max((double)h / c.pixtral_longest_edge,
-                                  (double)w / c.pixtral_longest_edge);
-    if (ratio > 1) {
-        w = std::max<int64_t>((int64_t)std::nearbyint((double)w / ratio), 1);
-        h = std::max<int64_t>((int64_t)std::nearbyint((double)h / ratio), 1);
-    }
-    const int64_t factor = c.factor();
-    w = ((w - 1) / factor + 1) * factor;
-    h = ((h - 1) / factor + 1) * factor;
-    if (h <= 0 || w <= 0 || (h / c.patch) * (w / c.patch) > c.max_patches) {
-        if (why) *why = "Pixtral image is empty after resize or exceeds one encoder pass";
-        return RAD_E_INVAL;
-    }
+    int64_t h = 0, w = 0;
+    RAD_TRY(pixtral_grid(c, &h, &w, why, [&](int64_t edge) {
+        h = f.h;
+        w = f.w;
+        const double ratio = std::max((double)h / edge, (double)w / edge);
+        if (ratio > 1) {
+            h = std::max<int64_t>((int64_t)std::nearbyint((double)h / ratio), 1);
+            w = std::max<int64_t>((int64_t)std::nearbyint((double)w / ratio), 1);
+        }
+    }));
     std::vector<float> px;
     resize_area_cv(f, (int32_t)w, (int32_t)h, &px);
     auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch),

@@ -36,6 +36,7 @@
 #include "mm/resample.h"
 #include "mm_golden.h"
 #include "rad_builder.h"
+#include "rad_core.h"
 #include "rad_plugin.h"
 #include "uocr_golden.h"
 #include "uocr_resample_golden.h"
@@ -1437,6 +1438,83 @@ TEST(muse_reads_its_processor_from_the_container) {
     Processor q;
     CHECK_EQ(q.init(big, one_tok),
              RAD_E_INVAL);
+}
+
+/* Muse Glimmer's processor reads no pixel band, so those flags are refused by name rather than
+ * accepted without effect, and --image-tokens is what bounds a picture. */
+TEST(muse_takes_a_token_cap_and_refuses_the_pixel_flags) {
+    std::string why;
+    for (int k = 0; k < 5; ++k) {
+        Config f;
+        if (k == 0) f.image_min_pixels = 1000;
+        if (k == 1) f.image_max_pixels = 1000000;
+        if (k == 2) f.video_min_pixels = 1000;
+        if (k == 3) f.video_max_pixels = 1000000;
+        if (k == 4) f.video_min_frames = 8;
+        VisionConfig c = muse_cfg();
+        why.clear();
+        CHECK_EQ(c.apply_size_flags(f, &why), RAD_E_INVAL);
+        CHECK(why.find("--image-tokens") != std::string::npos);
+    }
+    const auto rows = [&](const VisionConfig& c, int64_t* max_px) {
+        Processor p;
+        std::shared_ptr<Item> it;
+        if (p.init(c, one_tok) < 0 || p.image_from(frame(0, 2048, 2048), &it, &why) < 0) return -1;
+        *max_px = p.config().image_max_pixels;
+        return (int)it->n_rows();
+    };
+    int64_t max_px = 0;
+    CHECK_EQ(rows(muse_cfg(), &max_px), 4096);
+    Config f;
+    f.image_tokens = 1024;
+    f.video_max_frame_tokens = 64;
+    VisionConfig c = muse_cfg();
+    REQUIRE_EQ(c.apply_size_flags(f, &why), RAD_OK);
+    CHECK_OK(c.check(&why));
+    CHECK_EQ(c.max_frame_rows, 64);
+    CHECK_EQ(rows(c, &max_px), 1024);
+    CHECK_EQ(max_px, (int64_t)1024 * 28 * 28);
+    /* What start-up reports follows a cap one encoder pass lowers. */
+    VisionConfig small = muse_cfg();
+    small.max_patches = 2048;
+    CHECK_EQ(rows(small, &max_px), 22 * 22);     /* the largest square of at most 512 */
+    CHECK_EQ(max_px, (int64_t)512 * 28 * 28);
+}
+
+/* Pixtral sizes a picture by its longest edge; the pixel-band families take the flags as given. */
+TEST(the_size_flags_are_refused_or_applied_by_family) {
+    std::string why;
+    for (int k = 0; k < 3; ++k) {
+        Config f;
+        if (k == 0) f.image_min_pixels = 1000;
+        if (k == 1) f.image_max_pixels = 1000000;
+        if (k == 2) f.image_tokens = 256;
+        VisionConfig c;
+        c.family = Family::Pixtral;
+        c.pixtral_longest_edge = 1540;
+        why.clear();
+        CHECK_EQ(c.apply_size_flags(f, &why), RAD_E_INVAL);
+        CHECK(why.find("1540") != std::string::npos);
+        CHECK(why.find("--mm-max-patches") != std::string::npos);
+    }
+    Config f;
+    f.image_min_pixels = 1000;
+    f.image_max_pixels = 1000000;
+    f.video_min_pixels = 2000;
+    f.video_max_pixels = 2000000;
+    f.video_min_frames = 8;
+    f.video_max_frame_tokens = 64;
+    VisionConfig c;
+    REQUIRE_EQ(c.apply_size_flags(f, &why), RAD_OK);
+    CHECK_EQ(c.image_min_pixels, (int64_t)1000);
+    CHECK_EQ(c.image_max_pixels, (int64_t)1000000);
+    CHECK_EQ(c.video_min_pixels, (int64_t)2000);
+    CHECK_EQ(c.video_max_pixels, (int64_t)2000000);
+    CHECK_EQ(c.min_frames, 8);
+    CHECK_EQ(c.max_frame_rows, 64);
+    f.image_tokens = 256;
+    CHECK_EQ(c.apply_size_flags(f, &why), RAD_E_INVAL);
+    CHECK(why.find("--image-tokens") != std::string::npos);
 }
 
 TEST(muse_frames_are_sampled_as_the_reference_does) {
