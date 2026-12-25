@@ -7795,6 +7795,69 @@ static void w5a16_numeric(const Plugin& pl, int64_t M, int64_t N, int64_t K, int
 }
 
 
+/* gemm_w4a16_asym_nt_m64 at 17 to 32 rows picks its block shape by the shape of the launch
+ * (r4d_gemm_w4asym_split.h). The k split is the law's own in every form, so the bytes have to be those
+ * of the block that covers both row tiles with one N tile, for f16 and bf16 rows. */
+static void w4asym_split_keeps_bytes(const Plugin& pl, int64_t N, int64_t K, int64_t pb1 = 0, int64_t pb2 = 0) {
+    const RadKernelInfo* r = find(pl, "gemm_w4a16_asym_nt_m64");
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "gemm_w4a16_asym_nt_m64 split at 17 to 32 rows N=%lld K=%lld pb1=%lld pb2=%lld",
+                  (long long)N, (long long)K, (long long)pb1, (long long)pb2);
+    if (!r || !r->layout || !r->relayout) { ok(nm, false, "row or hooks absent"); return; }
+    const int64_t PK = PartCut(N, pb1, pb2).parts * K;
+    const Planes p = asym_planes(4, N, K, RAD_U8);
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "w4a16_asym") };
+    std::vector<uint8_t> wq, ws;
+    if (stored(r, lp, 2, p, { "codes" }, &wq) != RAD_OK || stored(r, lp, 3, p, { "scale", "zero" }, &ws) != RAD_OK) {
+        ok(nm, false, "relayout failed");
+        return;
+    }
+    std::vector<uint16_t> hf((size_t)(32 * PK)), hb(hf.size());
+    for (size_t i = 0; i < hf.size(); ++i) {
+        const float v = (float)((int)(st_mix32((uint32_t)i ^ 0x3cu) % 401) - 200) * 0.01f;
+        rad_store_f32(hf.data(), RAD_F16, (int64_t)i, v);
+        rad_store_f32(hb.data(), RAD_BF16, (int64_t)i, v);
+    }
+    void* d_f = dput(hf), *d_b = dput(hb), *d_w = dput(wq), *d_s = dput(ws);
+    std::vector<uint16_t> want((size_t)(32 * N) + 16), got(want.size());
+    void* d_y = dalloc(want.size() * 2);
+    if (!d_f || !d_b || !d_w || !d_s || !d_y) { ok(nm, false, "hipMalloc failed"); return; }
+    int checked = 0;
+    for (const int64_t M : { 17, 20, 24, 28, 32 })
+        for (const uint32_t dt : { (uint32_t)RAD_F16, (uint32_t)RAD_BF16 }) {
+            std::vector<RadTensor> ts = { T(dt == RAD_F16 ? d_f : d_b, dt, { M, PK }), T(nullptr, RAD_F32, { 1 }),
+                T(d_w, RAD_U8, { (int64_t)wq.size() }), T(d_s, RAD_U8, { (int64_t)ws.size() }),
+                T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_F32, { 1 }) };
+            absent(ts[1]); absent(ts[5]); absent(ts[6]);
+            std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                                         PS("dtype", "w4a16_asym") };
+            if (pb1) ps.push_back(PI("pb1", pb1));
+            if (pb2) ps.push_back(PI("pb2", pb2));
+            std::vector<RadParam> one = ps;
+            one.push_back(PI("mb", 2));
+            bool ran = true;
+            for (int pass = 0; pass < 2 && ran; ++pass) {
+                auto& out = pass ? got : want;
+                ran = st_memset(d_y, 0xa5, out.size() * 2) == hipSuccess &&
+                      launch_sync(r, ts, pass ? ps : one) == RAD_OK;
+                if (ran) dget_into(d_y, out);
+            }
+            const bool guard = std::all_of(got.begin() + (size_t)(M * N), got.end(),
+                                           [](uint16_t v) { return v == 0xa5a5; });
+            const bool wrote = std::any_of(want.begin(), want.begin() + (size_t)(M * N),
+                                           [](uint16_t v) { return v != 0xa5a5 && (v & 0x7fff); });
+            if (!ran || !guard || !wrote || got != want) {
+                ok(nm, false, fmt("M=%lld %s: %s", (long long)M, rad_dtype_name(dt),
+                                  !ran ? "launch failed" : !guard ? "output guard overwritten" :
+                                  !wrote ? "no output" : "bytes differ"));
+                return;
+            }
+            ++checked;
+        }
+    ok(nm, checked == 10, std::to_string(checked) + " launches");
+}
+
+
 /* Timing of the 5/4-bit GEMM over the row's tuned axes (`--case w5a16_perf` or --perfw4).
  * A measurement, not a correctness check. The weight is replicated past the last-level cache
  * and walked in turn, as in perf_row, so the printed GB/s is the weight stream's. */
@@ -43289,6 +43352,11 @@ static void device_phase(const Plugin& pl) {
         w4_bf16_activation_matches_cast(pl, 48, 256, true);
         w4_bf16_activation_matches_cast(pl, 4096, 2048);
         w4_bf16_activation_matches_cast(pl, 2048, 4096);
+        /* the narrow, the wide and the one-tile form, then parts of unlike widths */
+        for (const auto& nk : { std::pair<int64_t, int64_t>{ 128, 2560 }, { 16384, 2560 }, { 6656, 4096 },
+                                { 1024, 5120 }, { 4096, 6656 } })
+            w4asym_split_keeps_bytes(pl, nk.first, nk.second);
+        w4asym_split_keeps_bytes(pl, 8320, 4096, 128);
         for (int64_t m : { 1, 8 }) {
             w5a16_numeric(pl, m, 4096, 2048, 0, 0, 4, RAD_U8, false, 4);
             w5a16_numeric(pl, m, 2048, 4096, 0, 0, 4, RAD_U8, false, 8);

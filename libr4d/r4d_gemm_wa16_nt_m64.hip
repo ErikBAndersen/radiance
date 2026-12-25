@@ -5,6 +5,7 @@
 // preserving identical ISA, __launch_bounds__(1024), and split-K reduction order.
 #include "r4d.h"
 #include "r4d_gemm_args.h"
+#include "r4d_gemm_w4asym_split.h"
 #include "r4d_gdn_wmma.h"
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -417,8 +418,15 @@ static int w5_dispatch(const RadArgs* a, RadStream s, bool hi5) {
     if (tuned.mb <= 0) c.mb = std::min<long long>(4, (mc + 15) / 16);
     const long long Ntot = g.N, K = g.K, lda = mp.lda ? mp.lda : g.K;
     const long long nsz = K / R4D_GEMM_W4_GROUP;
+    /* An untuned four-bit weight at 17 to 32 rows: each part is a launch and takes its own block. */
+    const bool two_tiles = !hi5 && tuned.mb <= 0 && tuned.npw <= 1 && c.wv == 1 && g.M > 16 && g.M <= 32;
     for (int p = 0; p < mp.n; ++p) {
         const long long n0 = mp.n0[p], np = mp.n1[p] - mp.n0[p];
+        if (two_tiles) {
+            const R4dW4AsymSplit sp = r4d_w4asym_split(g.M, np / 16, K, c.sk, bf);
+            c.mb = sp.mb;
+            c.npw = sp.npw;
+        }
         for (long long m0 = 0; m0 < g.M; m0 += mc) {
             const long long mm = std::min<long long>(mc, g.M - m0);
             R4D_TRY("gemm_w5a16_nt_m64",
