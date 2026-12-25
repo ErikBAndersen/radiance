@@ -136,6 +136,9 @@ constexpr int64_t kPrefetchBlocksVerify = 32;
  * indexer's projection moved nothing, and of the mixer's first projection cost 1.0 %: a read there
  * takes the memory from the connection's own. */
 constexpr int64_t kRouterPrefetchBytes = (int64_t)4 << 20;
+/* Tokens in a page of the attention's KV group, which is one compress block of the QSA indexer:
+ * a selected block is read as a page (docs/QSA.md). declare() refuses another ratio. */
+constexpr int64_t kKvPage = 4;
 
 struct Layer {
     int          full = 0;
@@ -956,6 +959,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.qsacfg.ratio    = ratio;
         m.qsacfg.heads    = meta_int2(meta, "qwen4exp.indexer_n_heads", "indexer_n_heads", 0);
         m.qsacfg.head_dim = meta_int2(meta, "qwen4exp.indexer_head_dim", "indexer_head_dim", 0);
+        if (m.qsacfg.heads > 0 && m.qsacfg.head_dim > 0 && ratio != kKvPage) {
+            fprintf(stderr, "radiance: qwen4exp: indexer_compress_ratio is %lld. The sparse "
+                            "attention reads each selected block of tokens as one page of the "
+                            "attention cache, and those pages are %lld tokens here, so only a "
+                            "ratio of %lld is served.\n",
+                    (long long)ratio, (long long)kKvPage, (long long)kKvPage);
+            return RAD_E_UNSUPPORTED;
+        }
         m.qsacfg.rot        = m.n_rot;
         m.qsacfg.topk       = (ratio > 0) ? budget / ratio : 0;
         m.qsacfg.max_blocks = (ratio > 0) ? (g.max_ctx + ratio - 1) / ratio : 0;
@@ -1589,7 +1600,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * table rather than a new attention kernel (docs/QSA.md); the attention rows must
              * declare the same 4 or nothing resolves. Page size only affects the block-table walk:
              * pages of 4 and 16 cost the same at long context and give identical text. */
-            lay.attn.kv_block = 4;
+            lay.attn.kv_block = kKvPage;
             /* The selection must be set before the attention is declared: `attn_paged` declares
              * `sel` and `seqused` as reads, and a read declared after the op does not count
              * (rad_block_attn_gated_q.h). The indexer itself is declared after the attention
@@ -2044,7 +2055,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         /* Set before declare(), as for the trunk: `attn_paged` declares `sel` and `seqused` as
          * reads, which must precede the op. */
-        m.mtp.attn.kv_block = 4;
+        m.mtp.attn.kv_block = kKvPage;
         /* The head's layer takes the trunk's issue order at decode heights (declare, above). */
         m.mtp.attn.kv_first_rows = kPrefetchRows;
         m.mtp.mlp.sh_down_first_lo = kVerifyRows;
@@ -2597,7 +2608,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     bool has_full_attention = false;
     for (const Layer& layer : m.layers) {
         if (!layer.full) continue;
-        if (layer.attn.kv_block != 4) return 0;
+        if (layer.attn.kv_block != kKvPage) return 0;
         has_full_attention = true;
     }
     if (!has_full_attention) return 1 | sel;

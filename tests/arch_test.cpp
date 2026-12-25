@@ -2000,6 +2000,54 @@ RadCtx step_qwen4exp(RadBuilder& b, const RadBatch* batch, int rank = 0, int wor
 }
 }  /* namespace */
 
+namespace {
+/* Qwen3.8-Flash-Next's metadata with some keys given another value, or left out (nullptr). */
+struct Q4Config {
+    std::vector<const char*> keys, vals;
+    RadModelMeta meta = qwen4exp_meta();
+    explicit Q4Config(std::initializer_list<std::pair<const char*, const char*>> edits) {
+        for (int i = 0; i < meta.n_kv; ++i) {
+            const char* val = q4_vals[i];
+            for (const auto& [k, v] : edits) if (!std::strcmp(k, q4_keys[i])) val = v;
+            if (!val) continue;
+            keys.push_back(q4_keys[i]);
+            vals.push_back(val);
+        }
+        meta.n_kv   = (int)keys.size();
+        meta.kv_key = keys.data();
+        meta.kv_val = vals.data();
+    }
+    Q4Config(const Q4Config&) = delete;
+    /* The declare's result; its stderr goes to `said`. */
+    int declare(RadBuilder& b, std::string* said) const {
+        RadBuildCtx c = qwen4exp_ctx();
+        int rc = RAD_OK;
+        *said = stderr_of([&] { rc = qwen4exp_fp8::declare(&b, &meta, &c); });
+        return rc;
+    }
+};
+}  /* namespace */
+
+/* The attention pages are 4 tokens and a selected QSA block is read as one page, so a container
+ * with another block size is refused by its key and value, never served from the wrong pages. */
+TEST(qwen4exp_refuses_a_qsa_block_that_is_not_the_attention_page) {
+    std::string said;
+    {
+        RadBuilder b;
+        CHECK_EQ(Q4Config({}).declare(b, &said), RAD_OK);
+    }
+    for (const char* ratio : { "2", "8", "16" }) {
+        RadBuilder b;
+        CHECK_EQ(Q4Config({ { "indexer_compress_ratio", ratio } }).declare(b, &said),
+                 RAD_E_UNSUPPORTED);
+        CHECK(said.find(std::string("indexer_compress_ratio is ") + ratio) != std::string::npos);
+    }
+    /* Without an indexer there is no selection, and the ratio decides nothing. */
+    RadBuilder b;
+    CHECK_EQ(Q4Config({ { "indexer_compress_ratio", "8" }, { "indexer_n_heads", nullptr },
+                        { "indexer_head_dim", nullptr } }).declare(b, &said), RAD_OK);
+}
+
 /* On a draft head's pass the n-gram block hashes each sequence's newest token (`ngram_hint`, the
  * history form on the history pass, the round form after it) and gathers those rows, so a table on
  * a drive delivers them while the card drafts. A history pass that drafts nothing and a trunk step

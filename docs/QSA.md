@@ -138,6 +138,7 @@ their rows declare `C_EQ("block_size", 4)`. `RadKVGroupDecl` carries no block si
 it from the resolved attention kernel, and the plugin asks for 4 through the attention op's
 `block_size` parameter. **The rows and the `#define` must agree**: a row claiming 16 against a
 kernel compiled at 4 resolves at declare and fails at issue.
+A checkpoint whose `indexer_compress_ratio` is not 4 is refused at load, by that key and its value.
 
 `attn_paged` takes the block table and `seqused_k` as ordinary operands
 (`arch/common/rad_block_attn_gated_q.h`), so the sparse attention is issued with `sel` in place
