@@ -235,6 +235,10 @@ public:
     int  mark_weight_done(int64_t idx);
     /* Keep the target and its spill: a deliberate checkpoint, for a resume test or a pause. */
     void abort_keep();
+    /* From here on abort(), and a finish() that fails, leave the target in place as in resume mode:
+     * a journal names weights it holds. Sealed writers only (an unsealed one's planes are in the
+     * spill, which no journal covers). */
+    void keep_for_resume() { if (sealed_) resume_ = true; }
     void abort();                       /* discard, unlink both the target and the spill -- or, in
                                          * append mode, cut the file back to its old length, or in
                                          * resume mode leave both for the next attempt */
@@ -324,6 +328,7 @@ public:
     int64_t data_bytes() const { return blob_bytes_; }
     int64_t weight_count() const { return (int64_t)dir_.size(); }
     uint64_t data_offset() const { return sealed_ ? hdr_.data_off : 0; }
+    uint64_t file_bytes() const { return sealed_ ? hdr_.file_bytes : 0; }   /* when finished */
 
 private:
     rad_stroff intern(std::string_view s);
@@ -346,7 +351,7 @@ private:
     int  finish_append();
     int  check_complete() const;
     bool        append_ = false;
-    bool        resume_ = false;    /* begin_resume: abort keeps the file and its spill */
+    bool        resume_ = false;    /* begin_resume, keep_for_resume: abort keeps the file */
     int64_t  old_size_ = 0, append_base_ = 0;
     uint64_t old_data_off_ = 0;
     RadFileHeader old_hdr_{};

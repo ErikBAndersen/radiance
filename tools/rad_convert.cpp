@@ -33,6 +33,7 @@
 #include "util/json.h"
 
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -364,7 +365,7 @@ void usage() {
         "      --no-error       skip the error report: no quantised weight is decoded back to\n"
         "                       measure it (the container's bytes are unchanged; an importing\n"
         "                       quantiser, which encodes nothing, spends most of its run there)\n"
-        "      --resume         continue a killed write from its journal "
+        "      --resume         continue a killed or failed write from its journal "
         "(<out>.journal): finished\n"
         "                       large weights are kept, unfinished ones re-quantised. "
         "Default: resume\n"
@@ -1993,9 +1994,21 @@ int main(int argc, char** argv) {
      * it here and set its value below. */
     if (!in_place) w.meta_i("radiance.rtn-without-calib", 0);
     if (!in_place && w.seal() < 0) { w.abort(); return 1; }
-    auto abort_write = [&] {
+    /* A run the machine stopped (a full disk, no memory, a card that failed) keeps the output and
+     * its journal once the journal names a finished weight, as a killed run does. Any other failure
+     * is the plan's: a corrected plan does not match the journal, so a fresh output is removed. */
+    bool jrec = resuming;                          /* the journal can take records */
+    std::atomic<bool> journaled{false};            /* this run added one */
+    auto abort_write = [&](int st) {
+        const bool keep = !in_place && (resuming || (journaled.load() &&
+                          (st == RAD_E_IO || st == RAD_E_NOMEM || st == RAD_E_DEVICE)));
+        if (keep) w.keep_for_resume();
         w.abort();
-        if (!in_place && !resuming && !jpath.empty()) ::unlink(jpath.c_str());
+        if (keep)
+            RAD_ERR("%s and %s are kept: once the cause is gone, the same command continues after "
+                    "the large weights already written (--no-resume starts over)", out.c_str(),
+                    jpath.c_str());
+        else if (!in_place) ::unlink(jpath.c_str());
     };
     if (!in_place) {
         std::vector<std::string> jnames, jencs;
@@ -2026,9 +2039,26 @@ int main(int argc, char** argv) {
             RAD_INFO("resume   %zu large weight(s) kept from the journal, the rest written",
                      jdone.size());
         } else {
-            if (!journal_reset(jpath, "RADJOURNAL 1 " + jfp + " " + out + "\n"))
+            jrec = journal_reset(jpath, "RADJOURNAL 1 " + jfp + " " + out + "\n");
+            if (!jrec)
                 RAD_WARN("resume   cannot write %s; a kill will restart from the beginning",
                          jpath.c_str());
+        }
+        /* The layout is fixed, so the size is exact, and a disk that cannot hold it is known here
+         * and not hours into the quantisers. Only a warning: a file system that compresses, or one
+         * over a network, may hold more than it reports. A resumed file's own blocks count as
+         * free. */
+        struct statvfs fs{};
+        struct stat st{};
+        if (::statvfs(out.c_str(), &fs) == 0 && fs.f_blocks > 0 &&
+            ::stat(out.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            const uint64_t have = (uint64_t)fs.f_bavail * (uint64_t)fs.f_frsize +
+                                  (uint64_t)st.st_blocks * 512u;
+            if (w.file_bytes() > have)
+                RAD_WARN("%s takes %s and its file system reports %s free for it: %s are missing",
+                         out.c_str(), humanb((int64_t)w.file_bytes()).c_str(),
+                         humanb((int64_t)have).c_str(),
+                         humanb((int64_t)(w.file_bytes() - have)).c_str());
         }
     }
 
@@ -2276,13 +2306,17 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 ++done_large;
-                if (!in_place && !jpath.empty() &&
-                    (w.sync() < 0 || !journal_write(jpath, "DONE " + j.L->src.name + "\n"))) {
-                    static std::mutex mw;
-                    std::lock_guard<std::mutex> lm(mw);
-                    std::fprintf(stderr, "rad-convert: the journal at %s cannot be written; a kill "
-                                         "will restart from the beginning\n", jpath.c_str());
-                    std::fflush(stderr);
+                if (!in_place && jrec) {
+                    if (w.sync() == RAD_OK && journal_write(jpath, "DONE " + j.L->src.name + "\n")) {
+                        journaled.store(true);
+                    } else {
+                        static std::mutex mw;
+                        std::lock_guard<std::mutex> lm(mw);
+                        std::fprintf(stderr, "rad-convert: the journal at %s cannot be written; a "
+                                             "resumed run writes '%s' again\n", jpath.c_str(),
+                                     j.L->src.name.c_str());
+                        std::fflush(stderr);
+                    }
                 }
                 if (checkpoint_at >= 0 && done_large.load() >= checkpoint_at) paused.store(true);
             }
@@ -2308,7 +2342,7 @@ int main(int argc, char** argv) {
     }
     beat_stop.store(true);
     beat.join();
-    if (failed.load() != RAD_OK) { abort_write(); return 1; }
+    if (failed.load() != RAD_OK) { abort_write(failed.load()); return 1; }
     RAD_INFO("weights  %zu written in %.0f s: %zu a thread each, %zu across every thread",
              jobs.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
                               .count(), small.size(), large.size());
@@ -2346,10 +2380,8 @@ int main(int argc, char** argv) {
     }
 
     const auto tf = std::chrono::steady_clock::now();
-    if (w.finish() < 0) {
-        if (!in_place && !resuming && !jpath.empty()) ::unlink(jpath.c_str());
-        return 1;
-    }
+    if (journaled.load()) w.keep_for_resume();   /* finish() aborts the write itself when it fails */
+    if (const int st = w.finish(); st < 0) { abort_write(st); return 1; }
     if (!in_place && !jpath.empty()) ::unlink(jpath.c_str());   /* sealed: no resume is needed */
     RAD_INFO("finish   %.0f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - tf)
                                     .count());

@@ -1287,7 +1287,8 @@ int RadWriter::write_plane(int64_t idx, int k, int64_t off, const void* data, in
         const ssize_t w = ::pwrite(fd_spill_, q, (size_t)n, (off_t)at);
         if (w < 0) {
             if (errno == EINTR) continue;
-            RAD_ERR("%s: %s", append_ ? path_.c_str() : spill_path_.c_str(), std::strerror(errno));
+            RAD_ERR("%s: %s", append_ || sealed_ ? path_.c_str() : spill_path_.c_str(),
+                    std::strerror(errno));
             return RAD_E_IO;
         }
         q += w; n -= w; at += w;

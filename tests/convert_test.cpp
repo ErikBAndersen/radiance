@@ -1772,6 +1772,55 @@ TEST(a_checkpointed_write_resumes_and_keeps_its_finished_weights) {
     if (!diff.empty()) fprintf(stderr, "    resumed differs at %s\n", diff[0].c_str());
 }
 
+/* rad-convert under a file size limit of `bytes`, whose writes past it fail as those to a full disk
+ * do (EFBIG for ENOSPC). */
+int convert_limited(const std::string& ckpt, int64_t bytes, const std::vector<std::string>& args,
+                    std::string* log) {
+    std::string cmd = "trap '' XFSZ; ulimit -f " + std::to_string(bytes / 512) + "; exec \"$@\"";
+    std::vector<std::string> a = { "/bin/sh", "-c", cmd, "sh", RAD_E2E_CONVERT, ckpt };
+    a.insert(a.end(), args.begin(), args.end());
+    return tiny::run(a, convert_env(), log);
+}
+
+/* A write that fails part way keeps the output and its journal once the journal names a finished
+ * weight, names the file, and the same command then finishes the container an unlimited run writes.
+ * One that fails before the first finished weight leaves nothing behind. */
+TEST(a_write_that_runs_out_of_room_is_kept_and_resumes) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_full");
+    /* A rule for every weight and --large-f32-bytes 1: all are journaled, in directory order. */
+    const std::string recipe = d / "all.recipe", whole = d / "whole.rad", part = d / "part.rad";
+    REQUIRE(tiny::write_text(recipe, "* cast dtype=bf16\n"));
+    const std::vector<std::string> opt = { "--recipe", recipe, "--large-f32-bytes", "1" };
+    auto to = [&](const std::string& out) {
+        std::vector<std::string> a = { "-o", out };
+        a.insert(a.end(), opt.begin(), opt.end());
+        return a;
+    };
+    std::string log;
+    REQUIRE_EQ(convert(w.ckpt, to(whole), &log), 0);
+    RadFile a;
+    REQUIRE_EQ(a.open(whole.c_str()), RAD_OK);
+    REQUIRE(a.entry_count() > 6);
+
+    REQUIRE_EQ(convert_limited(w.ckpt, 4096, to(part), &log), 1);
+    CHECK(!exists(part));
+    CHECK(!exists(part + ".journal"));
+
+    REQUIRE_EQ(convert_limited(w.ckpt, (int64_t)a.entry(5).offset, to(part), &log), 1);
+    if (!has(log, part + ": File too large")) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    CHECK(has(log, part + ": File too large"));
+    CHECK(has(log, "are kept"));
+    CHECK(exists(part));
+    CHECK(exists(part + ".journal"));
+
+    REQUIRE_EQ(convert(w.ckpt, to(part), &log), 0);
+    CHECK(has(log, "5 large weight(s) kept from the journal"));
+    CHECK(!exists(part + ".journal"));
+    CHECK(tiny::read_text(part) == tiny::read_text(whole));
+}
+
 /* RAD_MAP_PAD weights resolve as trivial+padded and write cleanly through RadFileWriter via
  * ckpt_plane_rows (un-ruled as-is) and ckpt_rows_f32 (cast dtype=bf16), preserving source values
  * and zeroing the padded tail. */
