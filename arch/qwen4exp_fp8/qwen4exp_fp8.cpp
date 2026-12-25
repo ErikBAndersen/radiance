@@ -683,7 +683,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (long long)mc.shared_lo, (long long)mc.shared_hi,
                      (long long)(mc.n_ff_shared / RAD_SCALE_GROUP), (long long)nb);
         }
-        mc.norm_topk   = 1;
+        /* `norm_topk_prob`, true where the config does not say (the reference's default). */
+        mc.norm_topk   = meta_text_getb(
+            meta, "norm_topk_prob", rad_meta_geti(meta, "qwen4exp.expert_weights_norm", 1) != 0);
         /* GPTQ calibration run, enabled by the same setting that names the output directory (a
          * calibration with nowhere to write would be a 1.34 GB allocation and two launches per
          * layer for nothing). A separate run from serving; see MoeQ::Config::calib. */

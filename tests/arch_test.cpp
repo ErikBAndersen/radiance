@@ -2110,6 +2110,51 @@ TEST(the_ple_projections_take_their_containers_encoding) {
     }
 }
 
+/* qwen4exp_meta() with some keys set or added, or left out (nullptr), for configs of the family
+ * that are not a released one. */
+struct Q4Keys {
+    std::vector<const char*> keys, vals;
+    RadModelMeta meta = qwen4exp_meta();
+    explicit Q4Keys(std::vector<std::pair<const char*, const char*>> edits) {
+        for (int i = 0; i < meta.n_kv; ++i) {
+            const char* val = q4_vals[i];
+            for (auto& [k, v] : edits)
+                if (k && !std::strcmp(k, q4_keys[i])) { val = v; k = nullptr; }
+            if (!val) continue;
+            keys.push_back(q4_keys[i]);
+            vals.push_back(val);
+        }
+        for (const auto& [k, v] : edits)
+            if (k && v) { keys.push_back(k); vals.push_back(v); }
+        meta.n_kv   = (int)keys.size();
+        meta.kv_key = keys.data();
+        meta.kv_val = vals.data();
+    }
+    Q4Keys(const Q4Keys&) = delete;
+    int declare(RadBuilder& b, std::string* said = nullptr) const {
+        RadBuildCtx c = qwen4exp_ctx();
+        int rc = RAD_OK;
+        const std::string err = stderr_of([&] { rc = qwen4exp_fp8::declare(&b, &meta, &c); });
+        if (said) *said = err;
+        return rc;
+    }
+};
+
+/* `norm_topk_prob` reaches every router op, and is on where the config does not state it. */
+TEST(qwen4exp_reads_norm_topk_prob) {
+    for (const char* v : { (const char*)nullptr, "1", "0" }) {
+        RadBuilder b;
+        REQUIRE_EQ(Q4Keys({ { "norm_topk_prob", v } }).declare(b), RAD_OK);
+        int routers = 0;
+        for (const RecOp& o : b.ops) {
+            if (o.op.find("router") == std::string::npos) continue;
+            for (const RecParam& p : o.p)
+                if (p.key == "norm") { ++routers; CHECK_EQ(p.ival, v && *v == '0' ? 0LL : 1LL); }
+        }
+        CHECK(routers > 0);
+    }
+}
+
 TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     RadModelMeta meta = qwen4exp_meta();
     RadBuildCtx build = qwen4exp_ctx(0, 1, 64, 2, 0, 65536);
