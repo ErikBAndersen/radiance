@@ -586,19 +586,46 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * than the model. */
 
     /* ---- the layer schedule. */
-    const int64_t interval = meta_int2(meta, "qwen4exp.full_attention_interval",
-                                       "full_attention_interval", 0);
+    /* The names of a QSA layer: the released config files say "full_attention", which the
+     * reference's config class rewrites to "indexed_attention" (once "qwen_sparse_attention"). */
+    const std::initializer_list<const char*> full_names = {
+        "full_attention", "indexed_attention", "qwen_sparse_attention" };
+    const char* const layer_types = meta_text_gets(meta, "layer_types", nullptr);
+    bool have_interval = false;
+    int64_t interval = meta_int2(meta, "qwen4exp.full_attention_interval",
+                                 "full_attention_interval", 0, &have_interval);
+    /* The reference stores only `layer_types`. The layers are built by an interval, so take it
+     * from the first full layer and refuse a list that does not keep to it. */
+    if (!have_interval && layer_types && *layer_types) {
+        std::vector<int> kind;
+        RAD_ARCH_TRY(parse_layer_kinds("qwen4exp", layer_types, full_names, "linear_attention",
+                                       &kind));
+        for (size_t l = 0; l < kind.size() && !interval; ++l)
+            if (kind[l]) interval = (int64_t)l + 1;
+        int64_t at = interval > 1 ? 0 : -1;
+        while (at >= 0 && at < g.n_layer && at < (int64_t)kind.size() &&
+               (kind[(size_t)at] != 0) == is_full_attention(at, interval)) ++at;
+        if (at < 0 || (at < g.n_layer && at < (int64_t)kind.size())) {
+            fprintf(stderr, "radiance: qwen4exp: layer_types must repeat some linear_attention "
+                            "layers and one full-attention layer; ");
+            if (at < 0) fprintf(stderr, "it %s\n", interval ? "starts with a full one"
+                                                           : "names no full one");
+            else        fprintf(stderr, "layer %lld breaks that\n", (long long)at);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    if (!have_interval && !interval) {
+        fprintf(stderr, "radiance: qwen4exp: the config states neither layer_types nor "
+                        "full_attention_interval, which decide which layers are linear\n");
+        return RAD_E_INVAL;
+    }
     if (interval <= 1) {
         fprintf(stderr, "radiance: qwen4exp: full_attention_interval is %lld; this is a hybrid "
                         "architecture and the interval decides which layers are linear\n",
                 (long long)interval);
         return RAD_E_INVAL;
     }
-    /* The config file says "full_attention" for the QSA layers (HuggingFace's post_init rewrites
-     * them to "qwen_sparse_attention" in memory), so both spellings mean a full layer. */
-    RAD_ARCH_TRY(check_layer_schedule("qwen4exp", meta_text_gets(meta, "layer_types", nullptr),
-                                      g.n_layer, interval,
-                                      {"full_attention", "qwen_sparse_attention"}));
+    RAD_ARCH_TRY(check_layer_schedule("qwen4exp", layer_types, g.n_layer, interval, full_names));
     /* The trunk's full layers bind the streamed group (an MTP layer may add one more, which only
      * makes this an undercount: Geom::kv_stream_layers). */
     g.kv_stream_layers = 0;

@@ -2188,6 +2188,48 @@ TEST(qwen4exp_finds_its_mtp_head_under_either_key) {
     }
 }
 
+/* A config with `layer_types` and no `full_attention_interval`, as the reference's config class
+ * stores it, builds the same graph; one that is not regular, or states neither, is refused. */
+TEST(qwen4exp_takes_the_layer_schedule_from_layer_types) {
+    const char* const ivl = "full_attention_interval";
+    RadBuilder want;
+    REQUIRE_EQ(Q4Keys({}).declare(want), RAD_OK);
+    const char* const L = "linear_attention ";
+    auto kinds = [&](std::vector<int> v, const char* full) {
+        std::string s;
+        for (const int f : v) s += f ? std::string(full) + " " : std::string(L);
+        return s;
+    };
+    for (const char* full : { "full_attention", "indexed_attention", "qwen_sparse_attention" }) {
+        const std::string s = kinds({ 0, 0, 0, 1, 0, 0, 0, 1 }, full);
+        for (const char* stated : { (const char*)nullptr, "4" }) {
+            RadBuilder b;
+            REQUIRE_EQ(Q4Keys({ { ivl, stated }, { "layer_types", s.c_str() } }).declare(b),
+                       RAD_OK);
+            CHECK_EQ(b.ops.size(), want.ops.size());
+            for (size_t i = 0; i < std::min(b.ops.size(), want.ops.size()); ++i)
+                CHECK_EQ(b.ops[i].op, want.ops[i].op);
+            CHECK(b.binds == want.binds);
+        }
+    }
+    struct Bad { std::vector<int> v; const char* says; };
+    for (const Bad& bad : { Bad{ { 0, 0, 0, 1, 0, 1, 0, 1 }, "layer 5 breaks" },
+                            Bad{ { 0, 0, 0, 0, 0, 0, 0, 0 }, "names no full one" },
+                            Bad{ { 1, 1, 1, 1, 1, 1, 1, 1 }, "starts with a full one" } }) {
+        const std::string s = kinds(bad.v, "full_attention");
+        RadBuilder b;
+        std::string said;
+        CHECK_EQ(Q4Keys({ { ivl, nullptr }, { "layer_types", s.c_str() } }).declare(b, &said),
+                 RAD_E_UNSUPPORTED);
+        CHECK(said.find(bad.says) != std::string::npos);
+    }
+    RadBuilder b;
+    std::string said;
+    CHECK_EQ(Q4Keys({ { ivl, nullptr }, { "layer_types", nullptr } }).declare(b, &said),
+             RAD_E_INVAL);
+    CHECK(said.find("neither layer_types nor") != std::string::npos);
+}
+
 TEST(qwen4exp_pass_key_reuses_only_proven_uniform_prefill_grids) {
     RadModelMeta meta = qwen4exp_meta();
     RadBuildCtx build = qwen4exp_ctx(0, 1, 64, 2, 0, 65536);
