@@ -1475,6 +1475,36 @@ TEST(an_inkling2_nvfp4_expert_checkpoint_converts_to_the_bf16_calibration_form) 
     CHECK(exists(d / "bf.rad"));
 }
 
+/* A trellis run (tcq_rows) that leaves a short last one is read by the host kernels and by no
+ * card's, so the plan says so before anything is quantised, with a run that fits; one that divides
+ * the rows is not named. */
+TEST(a_trellis_run_no_card_reads_is_named_at_planning) {
+    if (!exists(std::string(RAD_E2E_HOME) + "/kernels/libr4d.so"))
+        SKIP("no card kernel library in %s/kernels", RAD_E2E_HOME);
+    tiny::TempDir d("convert_run");
+    const std::string ck = d / "llama", recipe = d / "t.recipe";
+    tiny::Llama s;
+    s.hidden = 256;
+    s.ffn = 384;   /* gate and up in one weight: 768 rows */
+    REQUIRE(mkdir(ck.c_str(), 0755) == 0);
+    REQUIRE(tiny::write_llama(ck, s));
+    auto plan = [&](const char* rows) {
+        std::string r = tiny::kLlamaI8Recipe, log;
+        const std::string rule = std::string("blk.*.ffn_gate_up.weight gptq codes=u4 tcq=16 "
+            "tcq_code=mad tcq_rows=") + rows + " block=1x* scale=f32 transform=fwht128\n";
+        CHECK(tiny::write_text(recipe, rule + r));   /* the first match wins */
+        CHECK_EQ(convert(ck, { "-o", d / "t.rad", "--recipe", recipe, "--plan-only" }, &log), 0);
+        return log;
+    };
+    const std::string log = plan("512");
+    const std::string want = "reads 2 weight(s) as this recipe stores them, only the host's do: "
+                             "'blk.0.ffn_gate_up.weight': its 768 rows are not whole trellis runs of "
+                             "512 (tcq_rows); 256 fits";
+    if (!has(log, want)) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    CHECK(has(log, want));
+    CHECK(!has(plan("256"), "trellis runs"));
+}
+
 /* A recipe or flag that cannot be honoured stops the run with status 2 before any file exists:
  * an unknown quantiser, option, or non-integer value, a recipe that cannot be read, an unset
  * $VARIABLE, a --set without `=`, and a KV dtype that is not bf16 or fp8. */

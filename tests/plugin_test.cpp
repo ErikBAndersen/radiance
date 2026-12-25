@@ -1701,4 +1701,38 @@ TEST(registry_share_preserves_multi_device_code_filter) {
     CHECK(base.plugin_runs_on_device(0));
 }
 
+/* A layout hook that answers RAD_E_SHAPE for a trellis whose runs do not divide the rows is
+ * reported with the rows, the run and one that fits, not as a bare shape error. */
+TEST(a_refused_trellis_run_is_named) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1024, 1);
+    e.plane[t].block[0] = 256;
+    e.plane[t].block[1] = 1;
+    RadKernelInfo ki{};
+    ki.domain = RAD_DOMAIN_DEVICE;
+    ki.layout = [](const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int,
+                   RadLayout*) -> int { return RAD_E_SHAPE; };
+    const int sel[2] = { 0, t };
+    auto why = [&](int64_t rows, long long parts) {
+        RadTensor pl[2] = {};
+        pl[0].dtype = RAD_U4;
+        pl[0].rank = 2;
+        pl[0].shape[0] = rows;
+        pl[0].shape[1] = 256;
+        Geometry g;
+        if (parts > 1) g.set_i("parts", parts);
+        return weight_refusal(&ki, g, 1, e, sel, pl, 2, "w");
+    };
+    CHECK(has(why(640, 1), "its 640 rows are not whole trellis runs of 256 (tcq_rows); 128 fits"));
+    CHECK(has(why(768, 2), "each of its 2 parts of 384 rows is not whole trellis runs of 256 "
+                           "(tcq_rows); 128 fits"));
+    CHECK(has(why(264, 1), "none fits"));
+    CHECK(has(why(512, 1), rad_strerror(RAD_E_SHAPE)));   /* the runs divide: another refusal */
+    CHECK(trellis_run_refusal(rad_enc_plain(RAD_BF16), 640, 1).empty());
+}
+
 RAD_TEST_MAIN()

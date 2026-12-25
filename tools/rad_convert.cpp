@@ -1229,6 +1229,39 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    /* A trellis whose last run is short: the host kernels read it, so every op resolved, and no
+     * card's do. The run is the recipe's choice (tcq_rows), and the quantisers take hours. */
+    {
+        std::map<std::string, std::string> cut;   /* the weight, why */
+        for (const Program::Miss& m : prog.misses) {
+            if (m.domain != RAD_DOMAIN_DEVICE || m.index <= 0 ||
+                (size_t)m.index >= prog.ops.size()) continue;
+            const OpInfo& op = prog.ops[(size_t)m.index];
+            if (op.lora_declined || op.optional_declined) continue;
+            long long parts = 1;
+            (void)op.base.get_i("parts", &parts);
+            for (const rad_weight h : op.weights) {
+                if (h == 0 || h >= prog.weights.size() || !prog.weights[h].enc_known) continue;
+                const WeightInfo& w = prog.weights[h];
+                const auto it = logical.find(w.source);
+                if (it == logical.end()) continue;
+                const std::string why =
+                    trellis_run_refusal(w.enc, it->second.src.rows, parts);
+                /* Only where it is what a device row answered (weight_refusal). */
+                if (!why.empty() && m.why.find(why) != std::string::npos) cut.emplace(w.source, why);
+            }
+        }
+        if (!cut.empty()) {
+            std::string list;
+            size_t n = 0;
+            for (const auto& [name, why] : cut)
+                if (n++ < 4) list += fmt("%s'%s': %s", n > 1 ? "; " : "", name.c_str(), why.c_str());
+            RAD_WARN("no card kernel loaded here reads %zu weight(s) as this recipe stores them, "
+                     "only the host's do: %s%s. Set tcq_rows= in their rules if a card is to serve "
+                     "the container", cut.size(), list.c_str(), cut.size() > 4 ? "; ..." : "");
+        }
+    }
+
     /* ---------------------------------------------------------------- the plan */
     /* Every logical weight a declaration takes, once, with the group the declarations give it. */
     int bad = 0;
