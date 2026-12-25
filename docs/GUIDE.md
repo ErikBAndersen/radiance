@@ -11,8 +11,8 @@ This guide covers installing, configuring, tuning, querying and operating Radian
 ```sh
 docker pull stilldeadcode/radiance
 git clone https://codeberg.org/StillDeadcode/radiance.git
-cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
-cp .env.example .env
+cp -r radiance/deploy ~/radiance-deploy && cd ~/radiance-deploy/compose
+cp .env.example .env                 # then fill it in: the API key, models directory and device groups are required
 docker compose -f tp2.yaml up -d
 ```
 
@@ -20,7 +20,7 @@ See [`docs/DOCKER.md`](DOCKER.md) for standalone `docker run` flags, seccomp pro
 
 ### From Source
 
-Requires Linux, git, CMake 3.21+, Ninja, C++20 (tested with ROCm 10.1's `clang`), and ROCm 10.1 or 7.2 for GPU kernels.
+Requires Linux, git, CMake 3.21+ (3.25+ for `ctest --preset`), Ninja, C++20 (tested with ROCm 10.1's `clang`), and ROCm 10.1 or 7.2 for GPU kernels.
 
 ```sh
 ./build.sh                                                # attached GPUs + fast tests
@@ -41,7 +41,7 @@ When running directly from a build directory, point `RADIANCE_HOME` at the plugi
 export RADIANCE_HOME=$PWD/build/radiance_home
 ```
 
-> **ROCm 10.1 note:** LLVM 24's VOPD pairing is disabled by default for build determinism; the Docker image patches LLVM and enables `-DRAD_HIP_VOPD_REPEATABLE=ON`.
+> **ROCm 10.1 note:** stock LLVM 24 does not pair VOPD instructions the same way on every compile, so a source build turns the pairing off, which costs 1.4 to 3.5% on the fp8 prefill tiles. The Docker image patches LLVM (`docker/llvm-vopd-pairing.patch`) and enables `-DRAD_HIP_VOPD_REPEATABLE=ON`, so kernel timings from a source build do not compare directly with the image's. Passing that option with an unpatched LLVM 24 turns pairing back on, but two builds of the same source may then hold different device code and run at different speeds.
 
 ---
 
@@ -50,7 +50,7 @@ export RADIANCE_HOME=$PWD/build/radiance_home
 Radiance takes a single YAML file:
 
 ```sh
-radiance --config radiance.yaml --check   # validate and print resolved config
+radiance --config radiance.yaml --check   # validate the file and list its models (opens no model file)
 radiance --config radiance.yaml           # serve
 ```
 
@@ -75,6 +75,8 @@ models:
     max-model-len: 200000
     kv-cache-dtype: i8
 ```
+
+`api-key-env` names an environment variable: export `RADIANCE_API_KEY` first, since `--check` and the server both refuse the file while it is unset or empty.
 
 `model` accepts a local `.rad` container, an unquantised Hugging Face checkpoint directory, or a Hugging Face repo ID (fetched via `scripts/hfget.sh` into `server.download-dir`, defaulting to `~/.cache/radiance/hf`).
 
@@ -282,6 +284,8 @@ option reads no plugin.
 *Decision models answer by the container's `decision.type` (d1, clef, laya, mica, readout, decider); the readout models (GLiDE, Meteor, Adjudex, pplx-decider, d3) are converted with `--arch readout --set decision.type=readout`, see [ARCHITECTURES.md](ARCHITECTURES.md#decision-readout-templates); roudone Decider-4B with `--arch decider --set decision.type=decider` ([ARCHITECTURES.md](ARCHITECTURES.md#decider-jev-pointer-head)).*
 
 ### Quick Examples
+
+The examples assume a server without a key. With `api-key` or `api-key-env` set, add `-H "Authorization: Bearer $RADIANCE_API_KEY"` to each.
 
 **Chat with thinking toggle and tool calls:**
 ```sh
