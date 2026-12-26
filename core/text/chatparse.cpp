@@ -781,9 +781,11 @@ struct ReplyFormat::Impl {
     /* Object family. `object`: a call's arguments are one object. `ns_object`: the object's own
      * `{` ends the name (name_suffix empty), and ns_core is "{". */
     bool object = false, ns_object = false;
-    /* A call is a bare JSON object with its name inside (Llama 3's `{"name": "NAME",
-     * "parameters": {...}}`), which an answer in JSON also begins like. Only a declared tool's
-     * name makes it a call; any other object is content, and within the format. */
+    /* A call is one JSON object with its name inside (Hermes, Llama 3). */
+    bool json_call = false;
+    /* The same with no tags (Llama 3's `{"name": "NAME", "parameters": {...}}`), which an answer
+     * in JSON also begins like. Only a declared tool's name makes it a call; any other object is
+     * content, and within the format. */
     bool bare_json = false;
     /* Tagged family, no core in name_suffix (empty, or whitespace alone): a call's name ends
      * where arg_prefix or end_core begins, and that tag is the first of the call's body. */
@@ -861,7 +863,8 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
     /* A suffix with no core of its own ends the name at whitespace, and the name then runs to
      * the first argument tag or the call's end, as it does without a suffix (Ling 3.0). */
     m.name_open = f.has_tools() && !m.object && m.ns_core.empty();
-    m.bare_json = m.object && f.call_open.empty() && f.name_prefix[0] == '{';
+    m.json_call = m.object && f.name_prefix[0] == '{';
+    m.bare_json = m.json_call && f.call_open.empty();
     if (m.object && f.name_suffix.empty()) {
         m.ns_object = true;
         m.ns_core = "{";
@@ -2766,6 +2769,15 @@ struct ReplyStream::Impl {
             const std::string& arg_open = F.f.arg_prefix;
             const std::string& arg_close = F.value_core;
             for (;;) {
+                const int json = held_in_call ? held_json_call(win) : 2;
+                if (json == 0) break;
+                if (json == 1) {
+                    const size_t at = find_unquoted(win, end, &held_from, &held_in_arg);
+                    if (at == std::string::npos) break;
+                    held_in_call = false;
+                    held_from = held_done = at + end.size();
+                    continue;
+                }
                 if (held_in_call) {
                     if (held_in_arg) {
                         const size_t ac = win.find(arg_close, held_from);
@@ -4055,6 +4067,44 @@ struct ReplyStream::Impl {
      * before, so a long real call (a file's content) is not withheld from a stream to its end. */
     static constexpr size_t kHeldMax = 32 << 10;
 
+    /* Whether the held opener last seen begins a call that is a JSON object: 1 yes, 0 not yet
+     * known, 2 no. The tags in such a call's strings are text, as they are in a tagged argument. */
+    int held_json_call(std::string_view win) const {
+        if (!F.json_call) return 2;
+        size_t i = std::min(held_open, win.size());
+        while (i < win.size() && i - held_open <= kCloseWs && is_ws((unsigned char)win[i])) ++i;
+        return lit_at(win.substr(i), F.f.name_prefix);
+    }
+
+    /* The first `what` in `s` from *at on that is not inside a JSON string; *in_string says whether
+     * *at is. If there is none, both say where to go on once more has arrived. No JSON string holds
+     * a raw newline, so one ends the string: a stray quote hides nothing past its line. */
+    static size_t find_unquoted(std::string_view s, const std::string& what, size_t* at,
+                                bool* in_string) {
+        for (;;) {
+            if (*in_string) {
+                const size_t q = s.find_first_of("\"\\\n", *at);
+                const bool esc = q != std::string_view::npos && s[q] == '\\';
+                if (q == std::string_view::npos || (esc && q + 1 == s.size())) {
+                    *at = std::min(q, s.size());
+                    return std::string::npos;
+                }
+                *in_string = esc;
+                *at = q + (esc ? 2 : 1);
+                continue;
+            }
+            const size_t q = s.find('"', *at);
+            const size_t w = s.substr(0, q).find(what, *at);
+            if (w != std::string_view::npos) return w;
+            if (q == std::string_view::npos) {
+                if (s.size() >= what.size()) *at = std::max(*at, s.size() - what.size() + 1);
+                return std::string::npos;
+            }
+            *in_string = true;
+            *at = q + 1;
+        }
+    }
+
     /* The held bytes are a call after all: read them again from the opener, which now starts one. */
     void release_held() {
         /* A later opener with no close of its own (a bare tag mentioned after a quoted call) keeps
@@ -4067,6 +4117,11 @@ struct ReplyStream::Impl {
             const bool tagged_args = !F.object && !F.f.arg_prefix.empty() && !F.value_core.empty();
             size_t pos = std::max(held_done, held_open);
             size_t c = std::string::npos;
+            if (held_json_call(win) == 1) {
+                bool in_string = false;
+                c = find_unquoted(win, F.close_core, &pos, &in_string);
+                pos = win.size();
+            }
             while (pos < win.size()) {
                 const size_t fc = win.find(F.close_core, pos);
                 if (fc == std::string::npos) break;

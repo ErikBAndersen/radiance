@@ -560,6 +560,10 @@ copied unchanged from tencent/Hy-Memory-30B-A3B on Hugging Face.
 Copyright (C) 2026 Tencent. All rights reserved. Licensed under Apache-2.0 (LICENSE).
 Its source and content checksum are recorded in tests/data/chat/hyv3/README.md.
 
+tests/data/chat/qwen3/chat_template.jinja is the chat template of Alibaba Cloud's Qwen3-0.6B
+(Qwen/Qwen3-0.6B on Hugging Face), unchanged. Licensed under Apache-2.0 (LICENSE). Its source and
+content checksum are recorded in tests/data/chat/qwen3/README.md.
+
 core/server/adapters/systemone.cpp carries text from Liquid AI's d1 (prompt.py and api.py in the
 LiquidAI/d1-3B repository): the prompt it renders, its question blocks, the option codes and their
 fallback codebook and the answer spellings, unchanged, in code rewritten in C++. That text is Liquid

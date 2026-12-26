@@ -2381,6 +2381,161 @@ TEST(a_template_whose_calls_are_bare_json_objects_serves_tools) {
     CHECK_EQ(gbnf_admits(g.text, "Hello."), 0);
 }
 
+/* Qwen3's own template, from the template to the client: the calls it renders are read back, and
+ * the reply opens its reasoning block itself. */
+TEST(qwen3s_template_reads_back_the_calls_it_writes) {
+    std::shared_ptr<Vocab> v = vocab_with(fixture("qwen3"));
+    REQUIRE(v != nullptr);
+    server::ChatTemplateBridge br;
+    CHECK_OK(br.init(*v));
+    CHECK(br.supports_tools());
+    CHECK_EQ(br.tool_refusal(), std::string());
+
+    const json path = { { "path", "/a \"q\" </tool_call>\n\\ \xc3\xa9" }, { "limit", 3 } };
+    const json ls = { { "command", "ls" } };
+    auto call = [](const char* name, const json& args) {
+        return json{ { "id", "c" }, { "type", "function" },
+                     { "function", { { "name", name }, { "arguments", args.dump() } } } };
+    };
+    const json msgs = json::array({
+        { { "role", "user" }, { "content", "Go." } },
+        { { "role", "assistant" }, { "content", "Two calls." }, { "reasoning_content", "Plan it." },
+          { "tool_calls", json::array({ call("read", path), call("bash", ls) }) } } });
+    server::ChatRenderOptions opt;
+    server::ChatRender whole;
+    std::string why;
+    CHECK_OK(br.apply(msgs, agent_tools(), opt, &whole, &why));
+    const size_t at = whole.prompt.rfind("<think>");
+    REQUIRE(at != std::string::npos);
+    const std::string reply = whole.prompt.substr(at, whole.prompt.find("<|im_end|>", at) - at);
+
+    const server::ParsedMessage pm = bridge_parse(bridge_render(br, agent_tools()), reply);
+    CHECK_EQ(pm.reasoning.substr(0, 8), std::string("Plan it."));
+    CHECK_EQ(pm.content, std::string("Two calls."));
+    REQUIRE_EQ(pm.tool_calls.size(), (size_t)2);
+    CHECK_EQ(pm.tool_calls[0].name, std::string("read"));
+    CHECK(json::parse(pm.tool_calls[0].arguments) == path);
+    CHECK_EQ(pm.tool_calls[1].name, std::string("bash"));
+    CHECK(json::parse(pm.tool_calls[1].arguments) == ls);
+
+    ChatFormat f;
+    const auto rp = template_parser(fixture("qwen3"), &f);
+    REQUIRE(rp);
+    check_stream_ok(*rp, reply);
+}
+
+/* JSON calls around a reasoning block, whether the prompt opens the block or the reply does, whole
+ * and at every cut. The tagged family is the measure: Qwen3.6's calls in the same places give the
+ * same reasoning, content and number of calls. */
+TEST(json_calls_read_around_a_reasoning_block_as_tagged_ones_do) {
+    const std::string gp = "<|im_start|>assistant\n<think>\n";
+    ChatFormat fj, ft, fb;
+    template_parser(fixture("qwen3"), &fj);
+    std::string why;
+    CHECK_OK(chat_format_from_template(fixture("qwen3.6"), "", "", &ft, nullptr, &why));
+    template_parser(call_template(kLlamaCalls, false), &fb);
+    fb.reasoning_open = fj.reasoning_open;
+    fb.reasoning_close = fj.reasoning_close;
+    const std::string read = "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"/a\"}}\n"
+                             "</tool_call>";
+    const std::string tagged = "<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n"
+                               "</function>\n</tool_call>";
+    const std::string bare = "{\"name\": \"read\", \"parameters\": {\"path\": \"/a\"}}";
+    /* $ is a call. The last column is the calls read where they have no tags: with no opener to
+     * end a block, only a call after its close is one. */
+    struct { const char *reply, *reasoning, *content; size_t calls, bare_calls; } const cases[] = {
+        { "Plan.\n</think>\n\n$", "Plan.\n", "", 1, 1 },
+        { "Plan.</think>$", "Plan.", "", 1, 1 },
+        { "</think>$", "", "", 1, 1 },
+        { "Plan.\n</think>\n\nNow.\n$\n$", "Plan.\n", "Now.", 2, 2 },
+        /* quoted in the block, which then closes */
+        { "Like $ here.\n</think>\n\n$", "Like $ here.\n", "", 1, 1 },
+        { "Like $</think>Done.", "Like $", "Done.", 0, 0 },
+        { "$</think>$", "$", "", 1, 1 },
+        /* the block never closes: a call ends it */
+        { "Plan.\n$", "Plan.\n", "", 1, 0 },
+        { "Plan.$", "Plan.", "", 1, 0 },
+        { "$", "", "", 1, 0 },
+        /* the block opens again after the answer or a call: text, as in every format that does not
+         * declare reasoning_anywhere */
+        { "Plan.\n</think>\n\nSo.\n<think>\nMore.\n</think>\n\n$", "Plan.\n",
+          "So.\n<think>\nMore.\n</think>", 1, 1 },
+        { "Plan.\n</think>\n\n$\n<think>\nMore.\n</think>\n\n$", "Plan.\n",
+          "<think>\nMore.\n</think>", 2, 2 },
+    };
+    auto fill = [](std::string s, const std::string& call) {
+        for (size_t at = 0; (at = s.find('$', at)) != std::string::npos; at += call.size())
+            s.replace(at, 1, call);
+        return s;
+    };
+    for (const bool in_prompt : { true, false }) {
+        ReplyOptions ro;
+        ro.tools = &agent_tools();
+        ro.generation_prompt = in_prompt ? gp : "<|im_start|>assistant\n";
+        struct { const ChatFormat& f; const std::string& call; } const formats[] = {
+            { fj, read }, { ft, tagged }, { fb, bare } };
+        for (const auto& [f, call] : formats) {
+            const auto rp = parser_of(f, ro);
+            REQUIRE(rp);
+            CHECK_EQ(rp->reasoning().starts_open, in_prompt);
+            for (const auto& c : cases) {
+                const bool no_tags = &call == &bare;
+                const std::string reply = (in_prompt ? "" : "<think>\n") + fill(c.reply, call);
+                const ReplyMessage m = reply_parse(*rp, reply);
+                const bool unread = no_tags && c.calls != c.bare_calls;
+                const std::string reasoning = fill(unread ? c.reply : c.reasoning, call);
+                bool same = m.calls.size() == (no_tags ? c.bare_calls : c.calls) &&
+                            m.reasoning == reasoning && m.content == fill(c.content, call);
+                for (const ReplyCall& k : m.calls)
+                    same &= k.closed && k.name == "read" && k.arguments == "{\"path\":\"/a\"}";
+                if (!same)
+                    ::radtest::fail(__FILE__, __LINE__, f.name + " " + quote(reply) + " read as " +
+                                    quote(m.reasoning) + ", " + quote(m.content) + ", " +
+                                    std::to_string(m.calls.size()) + " calls");
+                check_stream_ok(*rp, reply);
+            }
+        }
+        /* The tags in a call's own argument are its text, in a block that never closes too; a stray
+         * quote in a call quoted while thinking hides the block's close no further than its line. */
+        {
+            const auto rp = parser_of(fj, ro);
+            REQUIRE(rp);
+            const std::string start = in_prompt ? "Plan.\n" : "<think>\nPlan.\n";
+            const std::string tags = "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": "
+                                     "\"a \\\"</tool_call> b </think> c\"}}\n</tool_call>";
+            const std::string args = "{\"path\":\"a \\\"</tool_call> b </think> c\"}";
+            for (const std::string& t : { tags, read + "\n" + tags, read + "\n" +
+                                         tags.substr(0, tags.find(" c\"")) }) {
+                const ReplyMessage m = reply_parse(*rp, start + t);
+                CHECK_EQ(m.reasoning, std::string("Plan.\n"));
+                CHECK_EQ(m.content, std::string());
+                REQUIRE_EQ(m.calls.size(), t == tags ? (size_t)1 : (size_t)2);
+                CHECK_EQ(m.calls.back().name, std::string("write"));
+                CHECK(m.calls.back().arguments.find("</think>") != std::string::npos);
+                if (m.calls.back().closed) CHECK_EQ(m.calls.back().arguments, args);
+                check_stream_ok(*rp, start + t);
+            }
+            const std::string stray = "<tool_call>\n{\"name\": \"read, \"arguments\": {}}\n</tool_call>";
+            const ReplyMessage m = reply_parse(*rp, start + stray + "\n</think>\n\nDone.");
+            CHECK_EQ(m.reasoning, "Plan.\n" + stray + "\n");
+            CHECK_EQ(m.content, std::string("Done."));
+            CHECK_EQ(m.calls.size(), (size_t)0);
+            check_stream_ok(*rp, start + stray + "\n</think>\n\nDone.");
+        }
+        /* A reply that skips the block it may open begins with its call. */
+        if (!in_prompt) {
+            const auto rp = parser_of(fj, ro);
+            REQUIRE(rp);
+            bool strict = false;
+            const ReplyMessage m = reply_parse(*rp, read, &strict);
+            CHECK(strict);
+            CHECK_EQ(m.reasoning + m.content, std::string());
+            CHECK_EQ(m.calls.size(), (size_t)1);
+            check_stream_ok(*rp, read);
+        }
+    }
+}
+
 /* A JSON call of another shape is not read: the model still chats with reasoning split, and a
  * request with tools is refused with the reason. */
 TEST(a_template_whose_calls_cannot_be_described_refuses_tools_and_still_chats) {
