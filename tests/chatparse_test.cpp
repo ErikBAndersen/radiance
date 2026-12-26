@@ -2536,6 +2536,115 @@ TEST(json_calls_read_around_a_reasoning_block_as_tagged_ones_do) {
     }
 }
 
+/* No object is buffered whole, whatever its shape: at each piece the client has all but a constant
+ * number of the bytes fed. `held` is what the parser says it holds; `behind`, the bytes fed less
+ * those sent, also sees a buffer it does not count. */
+TEST(a_json_call_of_any_length_or_shape_holds_a_constant_number_of_bytes) {
+    const std::string big(200 << 10, 'x');
+    const std::string head = "{\"name\": \"write\", \"arguments\": ";
+    const std::string rev = "{\"arguments\": {\"path\": \"/a\", \"content\": \"" + big +
+                            "\"}, \"name\": \"write\"}";
+    std::string items;
+    for (int i = 0; i < 20000; ++i) items += "{\"k\": " + std::to_string(i) + "}, ";
+    struct Case { std::string object; bool call, closed; };
+    const Case cases[] = {
+        { head + "{\"path\": \"/a\", \"content\": \"" + big + "\"}}", true, true },
+        /* never closed: in a string, a number, a key, between members, and at the outer brace */
+        { head + "{\"path\": \"/a\", \"content\": \"" + big, true, false },
+        { head + "{\"path\": " + std::string(200 << 10, '7'), true, false },
+        { head + "{\"" + big, true, false },
+        { head + "{" + big, true, false },
+        { head + "{\"path\": [" + items, true, false },
+        { head + "{\"path\": \"/a\"} " + big, true, true },
+        /* an unquoted key that does end */
+        { head + "{" + big + ": 1, " + big + "}}", true, true },
+        { head + "{\"path\": \"/a\", " + big + ", k: \"v\"}}", true, true },
+        /* no calls: the keys reversed, a name that is no tool's, JSON of other shapes */
+        { rev, false, false },
+        { rev.substr(0, rev.size() / 2), false, false },
+        { "{\"name\": \"write\", \"text\": \"" + big + "\"}", false, false },
+        { "{\"name\": \"" + big + "\"}", false, false },
+        { "{\"items\": [" + items + "{}]}", false, false },
+    };
+    ChatFormat tags, bare;
+    const auto in_tags = template_parser(call_template(kHermesCalls, false), &tags);
+    std::string bare_calls = kLlamaCalls;
+    bare_calls.replace(bare_calls.find("parameters"), 10, "arguments");
+    const auto no_tags = template_parser(call_template(bare_calls, false), &bare);
+    REQUIRE(in_tags);
+    REQUIRE(no_tags);
+    for (const auto& rp : { in_tags, no_tags }) {
+        for (size_t n = 0; n < std::size(cases); ++n) {
+            const Case& c = cases[n];
+            std::string text = c.object;
+            if (rp == in_tags) text = "<tool_call>\n" + text + (c.closed ? "\n</tool_call>" : "");
+            const ReplyMessage whole = reply_parse(*rp, text);
+            const std::string at = std::string(rp == in_tags ? "tags" : "bare") + ", case " +
+                                   std::to_string(n);
+            if (whole.calls.size() != (c.call ? 1u : 0u) ||
+                (c.call && (whole.calls[0].name != "write" || whole.calls[0].closed != c.closed ||
+                            (c.closed && !json::accept(whole.calls[0].arguments)))) ||
+                (!c.call && whole.content != text))
+                ::radtest::fail(__FILE__, __LINE__, at + ": " + std::to_string(whole.calls.size()) +
+                                " calls, content " + quote(whole.content.substr(0, 80)));
+            for (const size_t piece : { (size_t)1, (size_t)5 }) {
+                std::unique_ptr<ReplyStream> s = rp->open();
+                std::vector<ReplyEvent> ev;
+                size_t held = 0, behind = 0, sent = 0;
+                for (size_t p = 0; p < text.size(); p += piece) {
+                    s->feed(std::string_view(text).substr(p, piece), &ev);
+                    for (const ReplyEvent& e : ev) sent += e.text.size();
+                    ev.clear();
+                    const ReplyHeld h = s->held();
+                    held = std::max(held, h.delimiter + h.space + h.structure);
+                    const size_t fed = std::min(text.size(), p + piece);
+                    if (fed > sent) behind = std::max(behind, fed - sent);
+                }
+                s->finish(nullptr);
+                CHECK(same(s->message(), whole));
+                /* `items` loses its spaces, a sixth of it, on the way to JSON */
+                const size_t dropped = c.call && c.object.find(items) != std::string::npos
+                                           ? 2 * 20000 : 0;
+                /* A name or an unquoted key is held up to 1024 bytes, and a name counts twice, in
+                 * the opener's text as well. */
+                if (held > 2200 || behind > 1300 + dropped)
+                    ::radtest::fail(__FILE__, __LINE__, at + ", pieces of " + std::to_string(piece) +
+                                    ": held " + std::to_string(held) + " bytes, " +
+                                    std::to_string(behind) + " behind");
+            }
+        }
+    }
+    /* The call's close inside such a key: the arguments are JSON all the same. */
+    const std::string cut = "<tool_call>\n" + head + "{" + big + "</tool_call>";
+    const ReplyMessage m = reply_parse(*in_tags, cut);
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK(m.calls[0].closed);
+    CHECK(json::accept(m.calls[0].arguments));
+    CHECK(check_stream(*in_tags, cut, every(cut.size(), 5), m).empty());
+    /* In a reasoning block still open, what follows an opener waits for the block's close, up to
+     * hold_bound(), as in the tagged family. */
+    ChatFormat think;
+    template_parser(fixture("qwen3"), &think);
+    ReplyOptions ro;
+    ro.tools = &agent_tools();
+    const auto rp = parser_of(think, ro);
+    REQUIRE(rp);
+    for (const std::string& object : { cases[0].object, rev }) {
+        const std::string text = "<think>\nPlan.\n<tool_call>\n" + object + "\n</tool_call>";
+        std::unique_ptr<ReplyStream> s = rp->open();
+        size_t held = 0;
+        for (size_t p = 0; p < text.size(); ++p) {
+            s->feed(std::string_view(text).substr(p, 1), nullptr);
+            const ReplyHeld h = s->held();
+            held = std::max(held, h.delimiter + h.space + h.structure);
+        }
+        CHECK(held <= rp->hold_bound());
+        s->finish(nullptr);
+        CHECK(same(s->message(), reply_parse(*rp, text)));
+        CHECK_EQ(s->message().calls.size(), object == rev ? (size_t)0 : (size_t)1);
+    }
+}
+
 /* A JSON call of another shape is not read: the model still chats with reasoning split, and a
  * request with tools is refused with the reason. */
 TEST(a_template_whose_calls_cannot_be_described_refuses_tools_and_still_chats) {

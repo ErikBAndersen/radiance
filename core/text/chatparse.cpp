@@ -1549,6 +1549,7 @@ struct ReplyStream::Impl {
      * just opened; and whether a key's `:` went out with no value yet. */
     std::vector<char> ostack;
     bool        okey = false, ocomma = false, ofirst = false, vpending = false;
+    bool        key_long = false;      /* an unquoted key too long to hold: its text is out */
     /* A bare value's first bytes, to tell at its end whether it was a JSON number or literal
      * (which the grammar admits) or a word read as a string (which it does not). */
     std::string bare_txt;
@@ -2128,6 +2129,7 @@ struct ReplyStream::Impl {
         if (okey) {
             if (!F.f.object_bare_keys) lenient();
             name.clear();
+            key_long = false;
             st = St::ObjKeyBare;
             return;
         }
@@ -2137,6 +2139,27 @@ struct ReplyStream::Impl {
         val.begin(ValueOut::Raw, /*cdata=*/false, /*lead=*/false, /*trail=*/false, scratch);
         obj_flush();
         st = St::ObjBare;
+    }
+
+    /* An unquoted key's bytes, held until its `:` shows it is one. Past kMaxLooseName it is no
+     * key a tool declares, most likely prose where the object should be: it goes out from there
+     * on as it arrives, still as the key, so the client gets the text and nothing is held. */
+    void key_text(const char* q, size_t n) {
+        if (!key_long) {
+            const size_t k = std::min(n, kMaxLooseName + 1 - name.size());
+            name.append(q, k);
+            if (name.size() <= kMaxLooseName) return;
+            q += k;
+            n -= k;
+            key_long = true;
+            obj_sep();
+            obj_out("\"");
+            json_escape_into(msg.calls.back().arguments, name.data(), name.size());
+            name.clear();
+        }
+        if (n == 0) return;
+        touch(2);
+        json_escape_into(msg.calls.back().arguments, q, n);
     }
 
     static constexpr size_t kBareKeep = 64;   /* longer than any number a model writes */
@@ -3280,13 +3303,16 @@ struct ReplyStream::Impl {
         }
 
         case St::ObjKeyBare:
-            p = scan(F.obj_key, p, e, &hit, [this](const char* q, size_t n) { name.append(q, n); });
+            p = scan(F.obj_key, p, e, &hit, [this](const char* q, size_t n) { key_text(q, n); });
             if (hit < 0) return p;
             if (hit <= 2) {
-                const std::string_view k = trim_trailing_ws(name);
-                if (k.empty()) lenient();
-                obj_sep();
-                std::string out = json_quote(k);
+                std::string out = "\"";   /* a long key's text is out already */
+                if (!key_long) {
+                    const std::string_view k = trim_trailing_ws(name);
+                    if (k.empty()) lenient();
+                    obj_sep();
+                    out = json_quote(k);
+                }
                 name.clear();
                 if (hit == 0) {
                     obj_out(out + ":");
@@ -3301,7 +3327,9 @@ struct ReplyStream::Impl {
                 obj_struct(hit == 1 ? ',' : '}');
                 return p;
             }
-            /* The call's close or end inside a key: the key had no value, and goes. */
+            /* The call's close or end inside a key: the key had no value, and goes, unless it
+             * is out already. */
+            if (key_long) obj_out("\":null");
             name.clear();
             lenient();
             ocomma = false;
