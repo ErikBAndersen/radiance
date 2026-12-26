@@ -2846,6 +2846,115 @@ TEST(a_prompt_resumed_from_a_window_snapshot_returns_what_a_cold_run_does) {
     }
 }
 
+/* --reply-snapshot on the tiny 31B, whose sliding layers and DFlash2 drafter each have a window: the
+ * next turn (the prompt, the reply word for word, new tokens) resumes at the reply's last block
+ * boundary, and what follows -- tokens, probabilities, and draft by draft what the drafter proposes --
+ * is a cold run's, with no drafts and with draft trees. A turn that drops the reply after a few
+ * tokens resumes at the prompt's own snapshot, as every turn does with the switch off. Two
+ * conversations run at once. */
+TEST(the_next_turn_resumes_at_the_end_of_the_reply_and_returns_what_a_cold_run_does) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> p[2] = { prompt_ids(61, 600), prompt_ids(62, 700) };
+    constexpr int kReply[2] = { 40, 75 };
+    const std::string* const model = &world().g31_df2;
+    for (const char* mode : { "no", "tree" }) {
+        const bool drafts = std::strcmp(mode, "no") != 0;
+        const char* spec = drafts ? "7" : "0";
+        std::vector<int32_t> follow[2], dropped[2];
+        json warm[2][4];                                   /* off, on: two follow, two dropped */
+        std::vector<std::vector<std::string>> warm_p;
+        /* Off once: it is what the case above covers. */
+        const int from = drafts ? 1 : 0;
+        for (int on = from; on < 2; ++on) {
+            Server s;
+            REQUIRE(s.start(*model, { "--num-speculative-tokens", spec, "--max-num-seqs", "2",
+                                      "--checkpoint-slots", "24",
+                                      "--prefix-resume", "nearest", "--reply-snapshot",
+                                      on ? "on" : "off", "-v" }));
+            Call calls[2];
+            for (int i = 0; i < 2; ++i)
+                REQUIRE(calls[i].send(s.port, "POST", "/completion",
+                                      completion(p[i], kReply[i]).dump()));
+            for (int i = 0; i < 2; ++i) {
+                std::string body;
+                CHECK_EQ(calls[i].read(&body), 200);
+                const std::vector<int32_t> said =
+                    tokens_of(json::parse(body, nullptr, false));
+                REQUIRE_EQ(said.size(), (size_t)kReply[i]);
+                follow[i] = dropped[i] = p[i];
+                follow[i].insert(follow[i].end(), said.begin(), said.end());
+                dropped[i].insert(dropped[i].end(), said.begin(), said.begin() + 5);
+                for (int32_t t : prompt_ids(63 + (uint64_t)i, 21)) {
+                    follow[i].push_back(t);
+                    dropped[i].push_back(t);
+                }
+            }
+            for (int i = 0; i < 2; ++i) {
+                warm[on][i] = post(s.port, "/completion", completion(follow[i], 16, 0.0, 0, 3));
+                warm[on][2 + i] =
+                    post(s.port, "/completion", completion(dropped[i], 16, 0.0, 0, 3));
+            }
+            CHECK_EQ(s.stop(), 0);
+            CHECK_EQ(s.output().find("reply snapshot: on") != std::string::npos, on == 1);
+            CHECK_EQ(s.output().find("where its reply ends") != std::string::npos, on == 1);
+            if (on) warm_p = proposals(s.output(), 6);
+        }
+        json cold[4];
+        std::vector<std::vector<std::string>> cold_p;
+        {
+            Server s;
+            REQUIRE(s.start(*model, { "--num-speculative-tokens", spec, "--max-num-seqs", "2",
+                                      "--no-prefix-cache", "-v" }));
+            for (int i = 0; i < 2; ++i) {
+                cold[i] = post(s.port, "/completion", completion(follow[i], 16, 0.0, 0, 3));
+                cold[2 + i] = post(s.port, "/completion", completion(dropped[i], 16, 0.0, 0, 3));
+            }
+            CHECK_EQ(s.stop(), 0);
+            cold_p = proposals(s.output(), 4);
+        }
+        for (int i = 0; i < 2; ++i) {
+            const int64_t n = (int64_t)p[i].size();
+            const int64_t end = (n + kReply[i] - 1) / 16 * 16, own = (n - 16) / 16 * 16;
+            for (int on = from; on < 2; ++on) {
+                const int64_t at = timing(warm[on][i], "cache_n");
+                const int64_t cut = timing(warm[on][2 + i], "cache_n");
+                fprintf(stderr, "    %s drafts, prompt %lld + %d, %s: resumes at %lld, with the "
+                        "reply dropped at %lld\n", mode, (long long)n, kReply[i],
+                        on ? "on" : "off", (long long)at, (long long)cut);
+                CHECK_EQ(at, on ? end : own);
+                CHECK_EQ(cut, own);
+            }
+            for (int k : { i, 2 + i }) {
+                REQUIRE(cold[k].contains("completion_probabilities"));
+                CHECK_EQ(tokens_of(cold[k]).size(), (size_t)16);
+                for (int on = from; on < 2; ++on) {
+                    CHECK(tokens_of(warm[on][k]) == tokens_of(cold[k]));
+                    CHECK(warm[on][k]["completion_probabilities"] ==
+                          cold[k]["completion_probabilities"]);
+                }
+            }
+            if (drafts) {
+                CHECK(!cold_p[(size_t)(2 * i)].empty());
+                CHECK(warm_p[(size_t)(2 + 2 * i)] == cold_p[(size_t)(2 * i)]);
+                CHECK(warm_p[(size_t)(3 + 2 * i)] == cold_p[(size_t)(2 * i + 1)]);
+            }
+        }
+    }
+    /* Where it cannot work it says why, and the server runs. */
+    const struct { const std::string* model; std::vector<std::string> args; const char* why; } no[] = {
+        { &world().qwen35, { "--prefix-resume", "nearest" }, "recurrent or convolution state" } };
+    for (const auto& c : no) {
+        std::vector<std::string> args = { "--num-speculative-tokens", "0", "--reply-snapshot", "on" };
+        args.insert(args.end(), c.args.begin(), c.args.end());
+        Server s;
+        REQUIRE(s.start(*c.model, args));
+        CHECK_EQ(tokens_of(post(s.port, "/completion", completion(p[0], 4))).size(), (size_t)4);
+        CHECK_EQ(s.stop(), 0);
+        CHECK(s.output().find("--reply-snapshot on does nothing here") != std::string::npos);
+        CHECK(s.output().find(c.why) != std::string::npos);
+    }
+}
+
 /* LFM3 resumes three kinds of state at once: the full-attention layers from the cached blocks, the
  * sliding layers from a window snapshot, and the convolutions' last inputs from the same checkpoint
  * slot. The convolutions make it a linear-state model to the scheduler, so checkpoints follow the

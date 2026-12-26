@@ -1891,6 +1891,9 @@ int Engine::step_loop() {
         /* Read before the step looks for work, so a request added after it found none still wakes
          * the idle wait below. */
         const uint64_t woke = issued ? 0 : sched_.wake_seq();
+        /* The replies that ended in the last step or were cancelled since, before a new step or an
+         * admission wants their pages. */
+        if (const int rs = save_replies(&gpu_work_pending); rs < 0) return fail_loop(rs);
         int step_st = RAD_OK;
         if (issued) sched_.promote_next();
         else        b = sched_.step(&step_st);
@@ -2675,6 +2678,7 @@ int Engine::collect_pooled(const RadBatch* b, StepOut& so) {
 /* After the KV carve, the snapshot store and Scheduler::init. Every rank carved a stage or none
  * did (KVManager::plan_groups decides on the same config and plans). */
 int Engine::ckpt_stage_open() {
+    if (cfg_.reply_snapshot && !ranks_.empty()) reply_snapshot_open();
     bool staged = !ranks_.empty() && ck_store_.enabled();
     for (auto& rk : ranks_) staged = staged && rk->kv.ckpt_stage() != nullptr;
     if (!staged) return RAD_OK;
@@ -2714,6 +2718,71 @@ int Engine::ckpt_stage_arm(const RadBatch* b) {
         ranks_[ri]->ctx.set_ckpt_snap(ranks_[ri]->kv.ckpt_stage(), ckpt_slots_,
                                       ck_stage_off_[ri], ck_stage_lb_[ri]);
     return RAD_OK;
+}
+
+/* --reply-snapshot, or why it does nothing here. */
+void Engine::reply_snapshot_open() {
+    const KVManager& kv = ranks_[0]->kv;
+    const RadDrafterDecl& d = ranks_[0]->program.drafter;
+    bool linear = false;
+    for (const KVGroupPlan& p : kv.plans()) linear = linear || p.stateful();
+    const char* why = nullptr;
+    if (!cfg_.prefix_cache)
+        why = "the prefix cache is off";
+    else if (cfg_.prefix_exact)
+        why = "it needs --prefix-resume nearest (exact resumes only on the prompt's grid)";
+    else if (linear)
+        why = "the model keeps recurrent or convolution state, which has moved past the reply's last "
+              "block boundary when the reply ends";
+    else if (!kv.has_window_snapshot())
+        why = "the model has no sliding window: the prefix cache already resumes inside a reply";
+    else if (!ck_store_.enabled())
+        why = "there are no snapshot slots (--checkpoint-slots, --checkpoint-interval)";
+    else if (cfg_.n_spec > 0 && d.kind != RAD_DRAFT_NONE && d.depth > 0 && !drafter_snap_)
+        why = "the drafter's own cache is not in the snapshot (a block drafter's window is)";
+    else if (ranks_.size() > 1)
+        why = "it runs on one GPU";
+    if (why) {
+        RAD_WARN("--reply-snapshot on does nothing here: %s", why);
+        return;
+    }
+    sched_.set_reply_snapshot(true);
+    RAD_INFO("reply snapshot: on -- the sliding window is also kept where a reply ends, at its last "
+             "%lld-token boundary, one %s copy a reply", (long long)geo_.quantum,
+             humanb(kv.checkpoint_bytes()).c_str());
+}
+
+/* The window behind the end of each reply that is due one (Scheduler::close_request keeps its pages
+ * until the copy is issued). Everything that wrote those pages is ahead of the copy on the rank's
+ * stream -- the steps, and the drafter's context pass of the last one -- and whatever takes the
+ * pages next comes behind it on the same stream, so nothing waits here. A step issued ahead for a
+ * finished request writes past the reply's end only. */
+int Engine::save_replies(bool* issued) {
+    if (!sched_.replies_due()) return RAD_OK;
+    return sched_.locked([&]() -> int {
+        KVManager& kv = ranks_[0]->kv;
+        for (const Scheduler::ReplyDue& d : sched_.take_replies_locked()) {
+            int32_t slot = -1;
+            if (!state_slots_of(d.id, &ckpt_slots_) || !kv.window_rows(d.id, d.pos, &ckpt_win_)) {
+                RAD_WARN("reply snapshot: sequence %llu's at %lld is skipped, the window behind it "
+                         "is not held", (unsigned long long)d.id, (long long)d.pos);
+            } else if ((slot = sched_.reserve_reply_locked(d)) >= 0) {
+                int rc = fence_p2p_snap_locked(slot);
+                if (rc >= 0)
+                    rc = kv.checkpoint_save(ckpt_slots_.data(), (int)ckpt_slots_.size(), slot,
+                                            ranks_[0]->ctx.stream(), &ckpt_win_);
+                if (rc < 0) {
+                    RAD_ERR("could not snapshot sequence %llu at the end of its reply (%lld) into "
+                            "checkpoint slot %d: %s", (unsigned long long)d.id, (long long)d.pos,
+                            (int)slot, rad_strerror(rc));
+                    return rc;
+                }
+                *issued = true;
+            }
+            sched_.finish_reply_locked(d, slot);
+        }
+        return RAD_OK;
+    });
 }
 
 /* Snapshot after the step that produced the state. Linear state is what the chunk's last token

@@ -1251,6 +1251,9 @@ private:
     bool ckpt_inside_ = false;
     std::vector<std::vector<int64_t>> ck_stage_off_, ck_stage_lb_;
     int  ckpt_stage_open();
+    /* --reply-snapshot: switch it on where it can work, and issue the copies that are due. */
+    void reply_snapshot_open();
+    int  save_replies(bool* issued);
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
     int  ckpt_stage_arm(const RadBatch* b);

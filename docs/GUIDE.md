@@ -141,6 +141,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `vision-tower-placement` | `auto` | Set `ram` to keep vision/audio encoders in host RAM and free VRAM for KV |
 | `num-speculative-tokens` | `auto` | Draft depth (`0` disables drafter; `auto` uses container's drafter) |
 | `draft-window` | `fixed` | `fixed` (deterministic) or `adaptive` speculative window (nondeterministic even at temperature 0 because verify width varies across steps) |
+| `reply-snapshot` | `off` | On a model with sliding-window attention, also snapshot the window where a reply ends, so the next turn does not compute the reply again. Needs `prefix-resume: nearest` and one GPU |
 | `checkpoint-draft-window` | `false` | Include a block drafter's sliding-window KV in linear-state checkpoints so prefix hits restore it instead of re-prefilling it |
 | `draft-coupling` | off / implied | Maximal-coupling verification; `draft-depth: adaptive` and `draft-verify: traversal|block` switch it on automatically |
 | `draft-verify` | token | `token`, `block`, or `traversal`; `draft-depth: adaptive` defaults to traversal unless token/block is explicit |

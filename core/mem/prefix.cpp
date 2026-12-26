@@ -1625,6 +1625,30 @@ int PrefixCache::reserve_checkpoint(uint64_t session, int64_t pos, const BlockHa
     return RAD_OK;
 }
 
+int PrefixCache::reserve_reply_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
+                                          int32_t* slot_out) {
+    /* The deepest snapshot below the reply's is the prompt's own. It counts as resumed from: ahead
+     * of the reservation, which may evict the least recently used one, and again behind it, so that
+     * retention, which now places its ladder from the reply's, keeps it until a newer tip. */
+    auto use_own = [&] {
+        const auto it = ck_by_session_.find(session);
+        if (it == ck_by_session_.end()) return;
+        Ckpt* own = nullptr;
+        for (const BlockHash& h : it->second) {
+            const auto e = ck_by_prefix_.find(h);
+            if (e == ck_by_prefix_.end() || e->second.pos >= pos) continue;
+            if (!own || e->second.pos > own->pos) own = &e->second;
+        }
+        if (!own) return;
+        own->used = own->resumed = ++clock_;
+        own->used_ns = rad_mono_ns();
+    };
+    use_own();
+    const int rc = reserve_checkpoint(session, pos, prefix, slot_out);
+    if (rc >= 0) use_own();
+    return rc;
+}
+
 void PrefixCache::commit_checkpoint(const BlockHash& prefix) {
     /* The save has landed: the slot is a snapshot like any other from here. */
     reserved_.erase(std::remove(reserved_.begin(), reserved_.end(), prefix), reserved_.end());

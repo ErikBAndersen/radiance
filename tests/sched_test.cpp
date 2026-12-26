@@ -4634,6 +4634,247 @@ TEST(a_prefix_hit_whose_window_snapshot_carries_the_drafters_window_drafts_at_on
     }
 }
 
+namespace {
+/* A sliding-window trunk with --reply-snapshot, and the engine's part of it: take what is due,
+ * reserve, copy, hand the pages back. */
+struct ReplyRig : Fixture {
+    explicit ReplyRig(bool on = true, int64_t draft_max_lanes = 0, bool drafter = false)
+        : Fixture(/*blocks=*/4096, /*states=*/64, /*max_tok=*/1024, /*max_ctx=*/8192,
+                  /*windowed=*/true, /*linear=*/false) {
+        kv.snap = { 1 };
+        pc.groups = { 0 };
+        if (drafter) {
+            cfg.n_spec = 7;
+            cfg.draft_max_lanes = draft_max_lanes;
+            prog.drafter.kind = RAD_DRAFT_BLOCK;
+            prog.drafter.depth = 7;
+            prog.drafter.window = 64;
+            add_draft_window("draft", 64, /*drafter_flag=*/true);
+            kv.snap = { 1, 2 };
+        }
+        CHECK_OK(start());
+        sch.set_reply_snapshot(on);
+    }
+    std::vector<Scheduler::ReplyDue> save() {
+        std::vector<Scheduler::ReplyDue> due;
+        sch.locked([&] {
+            due = sch.take_replies_locked();
+            for (const Scheduler::ReplyDue& d : due) {
+                CHECK(kv.has_sequence(d.id));      /* its pages are still there to copy */
+                sch.finish_reply_locked(d, sch.reserve_reply_locked(d));
+            }
+            return 0;
+        });
+        CHECK(!sch.replies_due());
+        return due;
+    }
+    /* Prefills `id` and decodes until it has `n` tokens of output. */
+    void decode_to(uint64_t id, size_t n) {
+        for (int st = 0; st < 2000 && sch.find(id)->output.size() < n; ++st) step_commit(11);
+    }
+    bool committed(int64_t pos) const {
+        return std::find(pc.committed.begin(), pc.committed.end(), pos) != pc.committed.end();
+    }
+};
+}  /* namespace */
+
+/* A reply that ends, by its stop token or by max_tokens, is due one snapshot at the last block
+ * boundary it computed. Its pages wait for the copy and go back right behind it; nothing is due
+ * while it decodes. The last token of a reply is never computed: 600 + 101 tokens end at 700. */
+TEST(a_reply_that_ends_is_due_one_window_snapshot_at_its_end) {
+    for (const bool by_length : { false, true }) {
+        ReplyRig f;
+        const uint64_t a = f.submit(600, by_length ? 101 : 0);
+        f.decode_to(a, 100);
+        CHECK(!f.sch.replies_due());
+        CHECK(f.pc.replies.empty());
+        f.step_commit(11, by_length ? 0 : 1);
+        CHECK(f.sch.find(a)->state == ReqState::Finished);
+        CHECK(f.sch.replies_due());
+        CHECK(f.kv.has_sequence(a));
+        const auto due = f.save();
+        REQUIRE_EQ(due.size(), (size_t)1);
+        CHECK_EQ(due[0].id, a);
+        CHECK_EQ(due[0].pos, (int64_t)688);
+        CHECK(f.committed(688));
+        CHECK(!f.kv.has_sequence(a));
+        CHECK(!f.sch.has_deferred());
+        CHECK(f.save().empty());
+        REQUIRE(!f.pc.published.empty());
+        CHECK_EQ(f.pc.published.back().n_tokens, (int64_t)700);
+        CHECK_OK(f.sch.reap(a));
+    }
+}
+
+/* Off, a request closes as it did: nothing due, nothing asked of the cache, the blocks back at the
+ * commit. */
+TEST(without_reply_snapshot_a_finished_request_gives_its_blocks_back_at_once) {
+    ReplyRig f(/*on=*/false);
+    const uint64_t a = f.submit(600, 101), b = f.submit(600, 200);
+    f.decode_to(b, 101);
+    CHECK(f.sch.find(a)->state == ReqState::Finished);
+    CHECK(!f.sch.replies_due());
+    CHECK(!f.sch.has_deferred());
+    CHECK(!f.kv.has_sequence(a));
+    CHECK_OK(f.sch.cancel(b));
+    CHECK(!f.sch.replies_due());
+    CHECK(!f.kv.has_sequence(b));
+    CHECK(f.pc.replies.empty());
+}
+
+/* A cancelled reply is kept too: between steps, and while a step and the one issued ahead of it
+ * still name the request, whose pages then go back only behind those steps. A request reaped before
+ * the copy keeps its tokens until it. */
+TEST(a_cancelled_reply_is_kept_and_its_pages_wait_for_the_copy_and_the_steps) {
+    {
+        ReplyRig f;
+        const uint64_t a = f.submit(600, 400);
+        f.decode_to(a, 101);
+        CHECK_OK(f.sch.cancel(a));
+        CHECK(f.sch.replies_due());
+        CHECK_OK(f.sch.reap(a));
+        CHECK(f.sch.find(a) != nullptr);
+        const auto due = f.save();
+        REQUIRE_EQ(due.size(), (size_t)1);
+        CHECK_EQ(due[0].pos, (int64_t)688);
+        CHECK(f.sch.find(a) == nullptr);
+        CHECK(!f.kv.has_sequence(a));
+        CHECK(!f.sch.has_deferred());
+    }
+    {
+        ReplyRig f;
+        const uint64_t a = f.submit(600, 400);
+        f.decode_to(a, 101);
+        f.sch.find(a)->speculation_fixed = true;
+        REQUIRE(f.sch.step() != nullptr);
+        REQUIRE(f.sch.step_next() != nullptr);
+        CHECK_OK(f.sch.cancel(a));
+        const auto due = f.save();                 /* what is committed: the step in flight is not */
+        REQUIRE_EQ(due.size(), (size_t)1);
+        CHECK_EQ(due[0].pos, (int64_t)688);
+        CHECK(f.kv.has_sequence(a));
+        f.commit_plain(11);
+        CHECK(f.kv.has_sequence(a));               /* the step issued ahead writes them */
+        f.sch.promote_next();
+        f.commit_plain(11);
+        CHECK(!f.kv.has_sequence(a));
+        CHECK(!f.sch.has_deferred());
+    }
+}
+
+/* Two replies: one ends with a step issued ahead behind it, the other goes on, ends, and gets its
+ * own. */
+TEST(two_sequences_each_get_the_snapshot_of_their_own_reply) {
+    ReplyRig f;
+    const uint64_t a = f.submit(600, 400), b = f.submit(900, 400);
+    f.decode_to(b, 60);
+    f.decode_to(a, 60);
+    f.sch.find(a)->speculation_fixed = f.sch.find(b)->speculation_fixed = true;
+    REQUIRE(f.sch.step() != nullptr);
+    REQUIRE(f.sch.step_next() != nullptr);
+    const int64_t end_a = f.sch.find(a)->n_computed + 1;
+    const StepPlan& p = f.sch.plan();
+    std::vector<int32_t> acc(p.e.size(), 0), tok(p.e.size(), 11);
+    std::vector<uint8_t> eos(p.e.size(), 0);
+    for (size_t i = 0; i < p.e.size(); ++i) eos[i] = p.e[i].seq == a;
+    Scheduler::StepResult r;
+    r.n_seq = (int)p.e.size();
+    r.n_accepted = acc.data();
+    r.token = tok.data();
+    r.eos = eos.data();
+    CHECK_OK(f.sch.commit(r));
+    auto due = f.save();
+    REQUIRE_EQ(due.size(), (size_t)1);
+    CHECK_EQ(due[0].id, a);
+    CHECK_EQ(due[0].pos, end_a / 16 * 16);
+    CHECK(f.kv.has_sequence(a));
+    f.sch.promote_next();
+    f.commit_plain(11);
+    CHECK(!f.kv.has_sequence(a));
+    CHECK(f.sch.find(b)->state == ReqState::Running);
+    const int64_t end_b = f.sch.find(b)->n_computed + 1;
+    f.step_commit(11, /*eos=*/1);
+    due = f.save();
+    REQUIRE_EQ(due.size(), (size_t)1);
+    CHECK_EQ(due[0].id, b);
+    CHECK_EQ(due[0].pos, end_b / 16 * 16);
+    CHECK(!f.kv.has_sequence(b));
+}
+
+/* Nothing is due where a snapshot could not be read or would save nothing: a reply that crosses no
+ * block boundary, a failed request, a prompt still prefilling. A store with nothing to give up and
+ * an engine that stops give the pages back without one. */
+TEST(a_reply_without_a_snapshot_still_gives_its_pages_back) {
+    {
+        ReplyRig f;
+        const uint64_t a = f.submit(601, 5);
+        f.decode_to(a, 5);
+        CHECK(!f.sch.replies_due());
+        CHECK(!f.kv.has_sequence(a));
+        const uint64_t b = f.submit(600, 400);
+        f.decode_to(b, 101);
+        CHECK_OK(f.sch.fail_request(b, RAD_E_STATE, "a test"));
+        CHECK(!f.sch.replies_due());
+        const uint64_t c = f.submit(3000, 400);
+        f.step_commit(11);
+        CHECK(f.sch.find(c)->output.empty());
+        CHECK_OK(f.sch.cancel(c));
+        CHECK(!f.sch.replies_due());
+        CHECK(!f.sch.has_deferred());
+    }
+    {
+        ReplyRig f;
+        const uint64_t a = f.submit(600, 101);
+        f.pc.refuse = { 688 };
+        f.decode_to(a, 101);
+        REQUIRE_EQ(f.save().size(), (size_t)1);
+        CHECK(!f.committed(688));
+        CHECK(!f.kv.has_sequence(a));
+    }
+    {
+        ReplyRig f;
+        const uint64_t a = f.submit(600, 101);
+        f.decode_to(a, 101);
+        CHECK(f.sch.replies_due());
+        f.sch.shutdown("stopping");
+        CHECK(!f.sch.replies_due());
+        CHECK(!f.kv.has_sequence(a));
+    }
+}
+
+/* The drafter's window behind the reply's end is whole while its context pass runs behind every
+ * step. Where --draft-max-lanes skipped passes, no snapshot until the window has slid past them. */
+TEST(a_reply_whose_drafter_window_has_a_hole_takes_no_snapshot) {
+    for (const int after : { -1, 0, 20, 90 }) {     /* steps behind the gated ones; -1: never gated */
+        ReplyRig f(/*on=*/true, /*draft_max_lanes=*/1, /*drafter=*/true);
+        const uint64_t a = f.submit(600, 0, 0, /*ignore_eos=*/false);
+        Scheduler::BlockRow rows[4];
+        auto step = [&](uint8_t eos) {
+            REQUIRE(f.sch.step() != nullptr);
+            (void)f.sch.block_begin(8, 7, 64, 99, rows, 4, /*on_card=*/true);
+            (void)f.sch.block_context(0);
+            CHECK_OK(f.commit(11, eos));
+            f.sch.block_end();
+        };
+        while (f.sch.find(a)->output.size() < 40) step(0);
+        if (after >= 0) {
+            const uint64_t b = f.submit(100, 0);
+            while (f.sch.find(b)->output.size() < 6) step(0);
+            CHECK(f.sch.metrics().draft_gated_steps > 0);
+            if (after > 0) {
+                CHECK_OK(f.sch.cancel(b));
+                for (int i = 1; i < after; ++i) step(0);
+            }
+        }
+        step(1);
+        CHECK(f.sch.find(a)->state == ReqState::Finished);
+        bool due_a = false;
+        for (const auto& d : f.save()) due_a = due_a || d.id == a;
+        CHECK_EQ(due_a, after < 0 || after == 90);
+        CHECK(!f.kv.has_sequence(a));
+    }
+}
+
 /* Linear state, a windowed trunk group, and a split drafter (RadDrafterDecl::window 0)
  * whose own window group is not prefix-cached. With the drafter's window in the checkpoint slot
  * (--checkpoint-draft-window: KVManager::window_snapshot of the drafter's group) a hit resumes at

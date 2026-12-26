@@ -3728,6 +3728,109 @@ TEST(a_snapshot_a_lookup_resumed_from_outlives_retention_until_a_newer_tip) {
     CHECK_EQ(held.back(), 576ll);
 }
 
+/* --reply-snapshot. A conversation in a store with no slot to spare, the prompt's own snapshot in
+ * the same interval as a checkpoint below it: on a ladder placed from the reply's snapshot the
+ * prompt's own would be the one to go. The next turn resumes at the reply's end, a turn that drops
+ * or rewrites the reply at the prompt's, and so again once the next turn has taken both over. */
+TEST(a_replys_snapshot_never_costs_the_prompt_its_own) {
+    for (const bool crowd : { false, true }) {        /* other sessions fill the store as well */
+        Fixture f(/*with_linear=*/true, /*ckpt_slots=*/4);
+        const auto a = tok_run(4242, 16 * 14);
+        publish(f, 1, a, 16 * 14);
+        const std::vector<BlockHash> hs = chain_of(a);
+        const int64_t prompt = 144, end = 208;
+        for (const int64_t p : { (int64_t)64, (int64_t)128, prompt }) ckpt_at(f, 1, hs, p);
+        if (crowd) {
+            BlockHash h = hs[7];
+            h.lo ^= 0x55ull;
+            int32_t s = -1;
+            CHECK_OK(f.pc.reserve_checkpoint(7, 128, h, &s));
+            f.pc.commit_checkpoint(h);
+        }
+        f.pc.begin_step();
+        int32_t s = -1;
+        CHECK_OK(f.pc.reserve_reply_checkpoint(1, end, hs[end / 16 - 1], &s));
+        f.pc.commit_checkpoint(hs[end / 16 - 1]);
+        for (int i = 0; i < 2; ++i) {
+            const auto held = f.pc.checkpoints(1);
+            CHECK(std::find(held.begin(), held.end(), prompt) != held.end());
+            CHECK_EQ(held.back(), end);
+            (void)f.pc.retain(1);
+        }
+        auto turn = [&](int keep) {       /* the first `keep` tokens, then others */
+            std::vector<int32_t> t(a.begin(), a.begin() + keep);
+            for (int i = 0; i < 40; ++i) t.push_back(700000 + keep + i);
+            return t;
+        };
+        f.pc.begin_step();
+        CHECK_EQ(f.pc.lookup(turn(150), {}, nullptr, nullptr, 3).n_linear_tokens, (int32_t)prompt);
+        f.pc.begin_step();
+        CHECK_EQ(f.pc.lookup(turn(215), {}, nullptr, nullptr, 4).n_linear_tokens, (int32_t)end);
+        f.pc.begin_step();
+        CHECK_EQ(f.pc.lookup(turn(150), {}, nullptr, nullptr, 5).n_linear_tokens, (int32_t)prompt);
+        f.kv.free_sequence(1);
+    }
+}
+
+/* What --reply-snapshot rests on, over the real tables: after every commit of a decode with verify
+ * rows, any acceptance, and a step issued ahead or not, the window behind the last block boundary is
+ * held in the trunk's group and in the drafter's, in the pages those positions were written to. The
+ * pool is tight, so what one sequence gives up the other takes. */
+TEST(the_window_behind_a_replys_end_is_held_after_every_commit) {
+    std::vector<KVGroupInfo> g = { null_group() };
+    g.push_back(paged_group("swa", RAD_KV_WINDOW, 2, 16, { 0 }, 64));
+    g.push_back(paged_group("draft", RAD_KV_WINDOW, 2, 16, { 1 }, 64));
+    g[2].drafter = true;
+    Config cfg = small_config();
+    cfg.max_seqs = 2;
+    Pools p;
+    CHECK_OK(configure_pools(p, cfg));
+    KVManager kv;
+    kv.set_drafter_window_snapshot(true);
+    CHECK_OK(kv.configure(g, cfg, p.kv()));
+    REQUIRE(kv.drafter_window_snapshot());
+    constexpr int SPEC = 15;
+    struct Row { uint64_t id; int64_t at; bool ahead; std::map<int64_t, int32_t> page[3]; };
+    Row rows[2] = { { 1, 300, false, {} }, { 2, 333, false, {} } };
+    for (Row& r : rows) {
+        CHECK_OK(kv.add_sequence(r.id));
+        CHECK_OK(kv.ensure(r.id, r.at));
+    }
+    uint32_t rnd = 7;
+    int64_t checked = 0, gone = 0;
+    std::vector<int32_t> win;
+    for (int st = 0; st < 600; ++st) {
+        for (Row& r : rows) {
+            rnd = rnd * 1103515245u + 12345u;
+            const int acc = (int)((rnd >> 16) % (SPEC + 1));
+            const bool next = (rnd >> 24) & 1;
+            CHECK_OK(kv.ensure(r.id, r.at + 1 + SPEC, r.at));
+            CHECK_OK(kv.ensure(r.id, r.at + 1 + SPEC + 16, r.at));             /* the drafter's block */
+            if (next) CHECK_OK(kv.ensure(r.id, r.at + 2 * (1 + SPEC) + 16, r.at));
+            /* The pages this step writes its committed rows to. */
+            for (int32_t gi = 1; gi <= 2; ++gi)
+                for (int64_t b = r.at / 16; b <= (r.at + acc) / 16; ++b)
+                    r.page[gi][b] =
+                        kv.block_table(r.id, gi)[(size_t)(b - kv.first_block_pos(r.id, gi) / 16)];
+            r.at += 1 + acc;
+            if (!next) CHECK_OK(kv.rollback(r.id, r.at));
+            const int64_t pos = r.at / 16 * 16;
+            REQUIRE(kv.window_rows(r.id, pos, &win));
+            const int64_t wb = kv.plan(1)->window_blocks, lo = pos / 16 - (wb - 1);
+            REQUIRE_EQ((int64_t)win.size(), 2 * wb);
+            for (int32_t gi = 1; gi <= 2; ++gi)
+                for (int64_t b = lo; b < pos / 16; ++b)
+                    if (const auto it = r.page[gi].find(b); it != r.page[gi].end()) {
+                        CHECK_EQ(win[(size_t)((gi - 1) * wb + b - lo)], it->second);
+                        ++checked;
+                    }
+            gone += !kv.window_rows(r.id, pos - 48, &win);
+        }
+    }
+    CHECK(checked > 5000);
+    CHECK(gone > 500);        /* the test can see a window that has moved on */
+}
+
 /* The store full of tips and one snapshot every turn resumes from: the tips go first, oldest
  * first, since a hand-out is a use and a tip has no other protection. */
 TEST(a_full_store_evicts_the_least_recently_used_snapshot_tip_or_not) {

@@ -1345,6 +1345,11 @@ struct Config {
      *   at its last quantum boundary. Up to a chunk less is re-prefilled a turn, and a hit can
      *   differ from a cold run in the last bits (a near-tie in greedy text). */
     bool    prefix_exact = true;
+    /* --reply-snapshot: also snapshot the sliding window where a reply ends (Scheduler::
+     * close_request), so that a next turn that carries the reply resumes there rather than at the
+     * end of the prompt before it. Needs --prefix-resume nearest and a model whose slots hold a
+     * window and no linear state (Engine::reply_snapshot_open). */
+    bool    reply_snapshot = false;
     /* --checkpoint-draft-window: a block drafter's window KV group (a windowed DFlash/DSpark block,
      * such as Inkling 2's DFlash2) also rides in the checkpoint slots of a model WITH
      * linear state, so a prefix hit restores it instead of capping the hit for draft refill. Costs one

@@ -797,6 +797,7 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.entry_next = -1;
     s.pending_free = false;
     s.reap_pending = false;
+    s.reply_copy = false;
     s.ckpt_src = -1;
     s.hit_attn = 0;
     s.hit_owed = false;
@@ -1133,7 +1134,15 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * owned. insert() takes its own KV references, so the blocks survive the free below. Cancelled
      * and failed requests are published too; their prompts were computed, and a client that hangs
      * up mid-answer is likely to ask for that prefix again. */
-    if (publish) (void)publish_prefix(s);
+    const bool published = publish && publish_prefix(s);
+    if (published && (st == ReqState::Finished || st == ReqState::Cancelled)) {
+        if (const int64_t pos = reply_end(s); pos > 0) {
+            replies_.push_back({ s.req->id, pos });
+            reply_due_.store(true, std::memory_order_release);
+            s.reply_copy = true;
+            defer_free = true;
+        }
+    }
 
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
     /* The control-vector slot may be written again once no request can reach a step: this one is
@@ -1225,6 +1234,55 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
         recent_done_.push_back(ds);
     }
     completed_.push_back(s.req->id);
+}
+
+/* --reply-snapshot: where a closing request's window can be snapshotted, 0 for nowhere. A window is
+ * recycled only below what the last step's first row reads, and a step begins at or before the end
+ * it commits, so the window behind the last quantum boundary is whole when a reply ends; nothing has
+ * to be copied while it is decoded. A drafter's window is whole too (its context pass ran behind the
+ * same steps) unless --draft-max-lanes skipped passes inside it. */
+int64_t Scheduler::reply_end(const SchedReq& s) const {
+    const Request& r = *s.req;
+    /* Decoding, and not prefilling its own reply again behind a preemption. */
+    if (!reply_snap_ || r.output.empty() || r.n_computed + 1 < s.seq_len()) return 0;
+    const int64_t pos = r.n_computed / geo_.quantum * geo_.quantum;
+    if (pos <= (int64_t)r.prompt.size() ||
+        pos < std::min<int64_t>(geo_.checkpoint_interval, kWindowSnapshotMin))
+        return 0;
+    if (block_skip_) return 0;
+    if (const int64_t lo = draft_floor(s, r.n_computed); lo > 0) {
+        const int64_t w = std::max<int64_t>(block_win_, draft_local_window_);
+        if (w <= 0 || pos - w + 1 < lo) return 0;
+    }
+    return pos;
+}
+
+std::vector<Scheduler::ReplyDue> Scheduler::take_replies_locked() {
+    reply_due_.store(false, std::memory_order_release);
+    return std::exchange(replies_, {});
+}
+
+int32_t Scheduler::reserve_reply_locked(const ReplyDue& d) {
+    const auto it = by_id_.find(d.id);
+    int32_t cs = -1;
+    if (it == by_id_.end() ||
+        pc_->reserve_reply_checkpoint(*reqs_[(size_t)it->second]->req, d.pos, &cs) < 0)
+        return -1;
+    ++m_.checkpoints_written;
+    return cs;
+}
+
+void Scheduler::finish_reply_locked(const ReplyDue& d, int32_t slot) {
+    const auto it = by_id_.find(d.id);
+    if (it == by_id_.end()) return;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    if (slot >= 0) {
+        pc_->commit_checkpoint(*s.req, d.pos);
+        RAD_DEBUG("request %llu: a snapshot at %lld, where its reply ends (prompt %zu)",
+                  (unsigned long long)d.id, (long long)d.pos, s.req->prompt.size());
+    }
+    s.reply_copy = false;
+    sweep_deferred();
 }
 
 /* Reserve a checkpoint slot for the state at `pos`, written after the entry's row `tok`. A
@@ -1547,7 +1605,9 @@ void Scheduler::shutdown(const char* reason, int status) {
     /* Nothing will commit again, so no entry of the last step still owns its slot. */
     step_open_ = false;
     next_open_ = false;
-    for (auto& up : reqs_) if (up) { up->entry = -1; up->entry_next = -1; up->export_copy = false; up->export_snap_copy = false; }
+    for (auto& up : reqs_) if (up) { up->entry = -1; up->entry_next = -1; up->export_copy = false; up->export_snap_copy = false; up->reply_copy = false; }
+    replies_.clear();
+    reply_due_.store(false, std::memory_order_release);
     block_.clear();
     serial_.clear();
     for (auto& ip : enc_want_)
