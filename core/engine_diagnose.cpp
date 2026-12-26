@@ -168,6 +168,8 @@ int Engine::run_diagnose() {
      * prompt chat traffic gets. */
     const std::vector<std::string> off_efforts =
         use_chat ? server::probe_off_efforts(chat) : std::vector<std::string>();
+    const server::OffSwitch off_switch =
+        use_chat ? server::probe_off_switch(chat) : server::OffSwitch();
     auto render = [&](const json& messages, std::vector<int32_t>* out) -> int {
         char tag[64];
         std::snprintf(tag, sizeof tag, "diagnose request %llu", (unsigned long long)++salt_n);
@@ -176,7 +178,7 @@ int Engine::run_diagnose() {
             server::ChatRenderOptions o;
             const std::string& def = cfg_.reasoning_effort;
             if (server::is_off_effort(def))
-                server::apply_off_effort(off_efforts, def, /*replace=*/false, &o);
+                server::apply_off_effort(off_efforts, off_switch, def, /*replace=*/false, &o);
             else if (!def.empty()) o.template_kwargs.emplace("reasoning_effort", json(def).dump());
             server::ChatRender r;
             std::string why;

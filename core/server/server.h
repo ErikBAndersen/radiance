@@ -375,6 +375,8 @@ public:
     const std::vector<std::string>& template_off_efforts() const {
         return lim_.template_off_efforts;
     }
+    /* And what enable_thinking = false does on it (OaiLimits::off_switch). */
+    const OffSwitch& off_switch() const { return lim_.off_switch; }
     /* Renders each --reasoning-effort-map target as a request's effort. Empty when the template
      * takes all of them; otherwise the first refusal, naming the target. */
     std::string check_reasoning_effort_map() const;

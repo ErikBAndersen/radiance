@@ -199,6 +199,19 @@ struct OaiRequest {
  * it is admitted. Clef's own limit is the same number (RAD_CLEF_MAX_QUESTIONS). */
 constexpr size_t kMaxDecisionQuestions = 64;
 
+/* What a chat template does with enable_thinking = false, found by rendering it at startup
+ * (probe_off_switch). The default is a template that turns thinking off. */
+struct OffSwitch {
+    /* False when the switch changes nothing: the template does not read it. */
+    bool        read = true;
+    /* Read: the effort level the switch renders as, "" when it is not one of the levels
+     * (NemoChonk's template writes its "low"). Not read: the lowest level the template takes,
+     * which a request to turn thinking off is sent as (Muse Glimmer's "low"; left alone it would
+     * get the template's default, "xhigh"). "" when the template takes any word, so that no level
+     * can be told from a word it ignores, or when its default is a word not known here. */
+    std::string level;
+};
+
 /* What the server needs to know about itself to validate a request. */
 struct OaiLimits {
     std::string model_id = "radiance";
@@ -245,6 +258,10 @@ struct OaiLimits {
      * template as the effort and leaves enable_thinking alone. Empty for every template that
      * reads enable_thinking, which renders as it always has. */
     std::vector<std::string> template_off_efforts;
+
+    /* What the template makes of enable_thinking = false, where a word not listed above goes
+     * (probe_off_switch). */
+    OffSwitch   off_switch;
 
     /* --reasoning-effort-map: a request's effort word replaced by the deployment's before the
      * template sees it, e.g. OpenAI's "high" to a template's "xhigh". */
@@ -301,10 +318,9 @@ RequestThinking request_thinking(const json& b);
 void apply_template_defaults(const json& b, const OaiLimits& lim, ChatRenderOptions* opt);
 
 /* --reasoning-effort-map, applied to the effort chat_template_kwargs put in `opt`: a mapped word
- * replaces it, and one mapped to "none" or "minimal" turns thinking off instead, unless the
- * template takes that word itself (OaiLimits::template_off_efforts). The chat endpoint maps the
- * top-level `reasoning_effort` itself; this handles the kwargs spelling for it and for
- * /tokenize. */
+ * replaces it, and one mapped to "none" or "minimal" is applied as that word (apply_off_effort).
+ * The chat endpoint maps the top-level `reasoning_effort` itself; this handles the kwargs spelling
+ * for it and for /tokenize. */
 void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt);
 
 /* Which of "none" and "minimal" this template wants as `reasoning_effort` rather than as
@@ -316,6 +332,10 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt);
  * answers. */
 std::vector<std::string> probe_off_efforts(const IChatTemplate& chat);
 
+/* What enable_thinking = false does on this template (OffSwitch), by the same one-message renders.
+ * The levels are looked for only on a template that refuses a word it does not know. */
+OffSwitch probe_off_switch(const IChatTemplate& chat);
+
 /* True for the effort words that mean "no thinking": "none", "minimal", and the client alias
  * "off" (sent by llama.cpp and OpenAI-compatible harnesses as an alias of "none"). */
 inline bool is_off_effort(const std::string& word) {
@@ -323,15 +343,17 @@ inline bool is_off_effort(const std::string& word) {
 }
 
 /* An off word ("none", "minimal", or "off") onto a render: the template's own level when it takes
- * the word ("off" follows "none"), enable_thinking = false otherwise. A `reasoning_effort` already
- * in the kwargs is kept unless `replace`. Shared with `radiance diagnose`, which renders the
- * deployment's default without a server. */
-void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
-                      bool replace, ChatRenderOptions* opt);
+ * the word ("off" follows "none"), its lowest level when it does not read enable_thinking and has
+ * levels, enable_thinking = false otherwise. A `reasoning_effort` already in the kwargs is kept
+ * unless `replace`. Shared with `radiance diagnose`, which renders the deployment's default
+ * without a server. */
+void apply_off_effort(const std::vector<std::string>& template_off, const OffSwitch& sw,
+                      const std::string& word, bool replace, ChatRenderOptions* opt);
 
 /* What "none" and "minimal" do on this deployment, as a clause for the startup log and for the
- * 400 that lists the levels: they turn thinking off, or are the template's own levels. */
-std::string off_efforts_note(const std::vector<std::string>& template_off);
+ * 400 that lists the levels: they turn thinking off, are the template's own levels, or get
+ * another level because the template cannot turn thinking off. */
+std::string off_efforts_note(const std::vector<std::string>& template_off, const OffSwitch& sw);
 
 /* The 400 for a template that refused a render. An effort outside OaiLimits::reasoning_efforts is
  * reported against `reasoning_effort` with the set in `supported`, as OpenAI reports an

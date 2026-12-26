@@ -1070,7 +1070,8 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
  *
  * "Off" is enable_thinking = false for a template that reads it. One that does not, and has the
  * two words on its own effort ladder, gets the word as its `reasoning_effort` instead
- * (probe_off_efforts, apply_off_effort).
+ * (probe_off_efforts, apply_off_effort). One that has neither gets its lowest level, in every
+ * spelling of "off" (probe_off_switch): it cannot stop thinking, and its default may be the most.
  *
  * The kwarg alone is not enough: the vendored llama.cpp chat layer copies chat_template_kwargs
  * into the template context and then overwrites `enable_thinking` with its own boolean field
@@ -1133,48 +1134,80 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
         /* By value: the entry is erased or rewritten under it. */
         const std::string word = m->second;
         opt->template_kwargs.erase(it);
-        apply_off_effort(lim.template_off_efforts, word, /*replace=*/true, opt);
+        apply_off_effort(lim.template_off_efforts, lim.off_switch, word, /*replace=*/true, opt);
     } else {
         it->second = json(m->second).dump();
     }
 }
 
+/* One startup probe: a one-message chat, with the switch and an effort word or none. */
+static bool probe_render(const IChatTemplate& chat, bool think, const char* effort,
+                         ChatRender* out) {
+    ChatRenderOptions opt;
+    opt.quiet = true;
+    opt.enable_thinking = think;
+    if (effort) opt.template_kwargs["reasoning_effort"] = json(effort).dump();
+    std::string why;
+    return chat.apply(json::array({ json{ { "role", "user" }, { "content", "Hello" } } }),
+                      json::array(), opt, out, &why) >= 0;
+}
+
+/* The prompt, and the reasoning block the reply is read with: the chat layer may act on the
+ * switch there for a template whose text never names it, and that template reads it too. */
+static bool same_render(const ChatRender& a, const ChatRender& b) {
+    return a.prompt == b.prompt && a.think_starts_open == b.think_starts_open &&
+           a.think_open == b.think_open && a.think_close == b.think_close;
+}
+
 std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
-    const json messages = json::array({ json{ { "role", "user" }, { "content", "Hello" } } });
-    auto render = [&](bool think, const char* effort, ChatRender* out) {
-        ChatRenderOptions opt;
-        opt.quiet = true;
-        opt.enable_thinking = think;
-        if (effort) opt.template_kwargs["reasoning_effort"] = json(effort).dump();
-        std::string why;
-        return chat.apply(messages, json::array(), opt, out, &why) >= 0;
-    };
-    /* The prompt, and the reasoning block the reply is read with: the chat layer may act on the
-     * switch there for a template whose text never names it, and that template reads it too. */
-    auto same = [](const ChatRender& a, const ChatRender& b) {
-        return a.prompt == b.prompt && a.think_starts_open == b.think_starts_open &&
-               a.think_open == b.think_open && a.think_close == b.think_close;
-    };
     ChatRender plain, off;
-    if (!render(true, nullptr, &plain) || !render(false, nullptr, &off) || !same(plain, off))
+    if (!probe_render(chat, true, nullptr, &plain) || !probe_render(chat, false, nullptr, &off) ||
+        !same_render(plain, off))
         return {};
     std::vector<std::string> out;
     for (const char* w : { "none", "minimal" }) {
         ChatRender r;
         /* A word that renders as no word does is not shown to mean anything to the template. */
-        if (render(true, w, &r) && r.prompt != plain.prompt) out.push_back(w);
+        if (probe_render(chat, true, w, &r) && r.prompt != plain.prompt) out.push_back(w);
     }
     return out;
 }
 
-void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
-                      bool replace, ChatRenderOptions* opt) {
+OffSwitch probe_off_switch(const IChatTemplate& chat) {
+    OffSwitch sw;
+    ChatRender plain, off, r;
+    if (!probe_render(chat, true, nullptr, &plain) || !probe_render(chat, false, nullptr, &off))
+        return sw;
+    sw.read = !same_render(plain, off);
+    if (probe_render(chat, true, "radiance-probe-not-a-level", &r)) return sw;
+    /* Lowest first. A switch that renders as "none" or "minimal" does what it says. A default that
+     * is none of these words may be an "off" under another name, which no level may replace. */
+    std::string lowest;
+    bool default_known = false;
+    for (const char* w : { "none", "minimal", "low", "medium", "high", "xhigh", "max" }) {
+        if (!probe_render(chat, true, w, &r)) continue;
+        if (sw.read && !is_off_effort(w) && r.prompt == off.prompt) {
+            sw.level = w;
+            return sw;
+        }
+        if (lowest.empty()) lowest = w;
+        default_known |= r.prompt == plain.prompt;
+    }
+    if (!sw.read && default_known) sw.level = lowest;
+    return sw;
+}
+
+void apply_off_effort(const std::vector<std::string>& template_off, const OffSwitch& sw,
+                      const std::string& word, bool replace, ChatRenderOptions* opt) {
     /* "off" is a client alias of "none", so it follows "none" on templates whose own ladder names
      * "none" rather than reading enable_thinking. */
-    const std::string eff = word == "off" ? std::string("none") : word;
+    std::string eff = word == "off" ? std::string("none") : word;
     if (std::find(template_off.begin(), template_off.end(), eff) == template_off.end()) {
-        opt->enable_thinking = false;
-        return;
+        if (sw.read || sw.level.empty()) {
+            opt->enable_thinking = false;
+            return;
+        }
+        eff = sw.level;
     }
     /* enable_thinking is left alone: the template does not read it, and a level such as
      * "minimal" may still reason, which the reply parser must go on expecting. */
@@ -1182,20 +1215,37 @@ void apply_off_effort(const std::vector<std::string>& template_off, const std::s
     else opt->template_kwargs.emplace("reasoning_effort", json(eff).dump());
 }
 
-std::string off_efforts_note(const std::vector<std::string>& template_off) {
+std::string off_efforts_note(const std::vector<std::string>& template_off, const OffSwitch& sw) {
     auto has = [&](const char* w) {
         return std::find(template_off.begin(), template_off.end(), w) != template_off.end();
     };
     const bool none = has("none"), minimal = has("minimal");
     if (none && minimal) return "'none' and 'minimal' are passed to it as levels of its own";
-    if (!none && !minimal) return "'none' and 'minimal' turn thinking off";
-    /* One word on the template's ladder and one not: the other can only set enable_thinking,
-     * which this template was probed not to read. Say so instead of promising it turns thinking
-     * off. */
+    if (!none && !minimal) {
+        if (sw.read)
+            return sw.level.empty()
+                       ? "'none' and 'minimal' turn thinking off"
+                       : "'none' and 'minimal' do not turn thinking off: this template renders "
+                         "enable_thinking false as '" + sw.level + "'";
+        if (sw.level.empty())
+            return "'none' and 'minimal' change nothing: this template does not read "
+                   "enable_thinking";
+        /* The level a silent request gets too, or it would be in `template_off`. */
+        if (is_off_effort(sw.level))
+            return "'none' and 'minimal' are sent as '" + sw.level + "', its default";
+        return "'none' and 'minimal' do not turn thinking off: this template does not read "
+               "enable_thinking, so they are sent as '" + sw.level + "', the lowest of these";
+    }
+    /* One word on the template's ladder and one not: the other goes as the lowest level, or can
+     * only set enable_thinking, which this template was probed not to read. Say so instead of
+     * promising it turns thinking off. */
     const char* in = none ? "none" : "minimal";
     const char* outw = none ? "minimal" : "none";
     return std::string("'") + in + "' is passed to it as a level of its own; '" + outw +
-           "' sets enable_thinking false, which this template does not read";
+           (sw.level.empty()
+                ? "' sets enable_thinking false, which this template does not read"
+                : "' is sent as '" + sw.level +
+                      "', since this template does not read enable_thinking");
 }
 
 ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, int rs,
@@ -1219,7 +1269,7 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
             ApiError e = err_bad("reasoning_effort",
                                  "'" + v.get<std::string>() + "' is not a level this model's chat "
                                  "template takes. It takes " + list + "; " +
-                                 off_efforts_note(lim.template_off_efforts));
+                                 off_efforts_note(lim.template_off_efforts, lim.off_switch));
             e.code = "unsupported_value";
             e.supported = { "none", "minimal" };
             e.supported.insert(e.supported.end(), set.begin(), set.end());
@@ -1331,11 +1381,11 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
      * raises on anything else.
      *
      * The server owns one mapping: "none" and "minimal" mean enable_thinking = false, except on
-     * a template probed to take the word as a level of its own and to ignore enable_thinking
-     * (OaiLimits::template_off_efforts), which gets the word. Every other word is passed as
-     * template context; a template that refuses it says so through ChatPrompt::error
-     * (core/text/chat.h). An explicit chat_template_kwargs entry wins, since emplace does not
-     * overwrite. */
+     * a template probed to ignore enable_thinking, which gets the word where it is a level of its
+     * own (OaiLimits::template_off_efforts) and its lowest level where it is not
+     * (OaiLimits::off_switch). Every other word is passed as template context; a template that
+     * refuses it says so through ChatPrompt::error (core/text/chat.h). An explicit
+     * chat_template_kwargs entry wins, since emplace does not overwrite. */
     std::string effort;
     if (!opt_str(b, "reasoning_effort", &effort, err)) return RAD_E_INVAL;
     if (effort.empty()) effort = grouped_effort;
@@ -1343,6 +1393,12 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     if (auto m = lim.reasoning_effort_map.find(effort);
         !effort.empty() && m != lim.reasoning_effort_map.end())
         effort = m->second;
+    /* enable_thinking = false with no effort beside it, on a template that does not read it: the
+     * same as "none". Before the deployment's default, which the switch overrules wherever it is
+     * read. */
+    if (!opt->enable_thinking && !says.effort && !lim.off_switch.read &&
+        !lim.off_switch.level.empty())
+        apply_off_effort(lim.template_off_efforts, lim.off_switch, "none", /*replace=*/true, opt);
     /* The deployment's default, where the request is silent. "none" and "minimal" act as an
      * enable_thinking default, dropped by any word about thinking; a level is an effort default,
      * dropped by an effort. The two words keep that rule on a template that takes them as
@@ -1355,7 +1411,8 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     }
     if (!effort.empty()) {
         if (is_off_effort(effort))
-            apply_off_effort(lim.template_off_efforts, effort, /*replace=*/false, opt);
+            apply_off_effort(lim.template_off_efforts, lim.off_switch, effort, /*replace=*/false,
+                             opt);
         else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
     }
     effective_effort->clear();

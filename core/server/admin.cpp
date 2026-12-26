@@ -528,8 +528,9 @@ json Server::capabilities() const {
         caps["upscale_clip_size_multiple"] = info.latent_scale;
     }
     /* The efforts a chat request may send, probed from the template at startup; null when it
-     * takes any word. "none" and "minimal" are always served: as enable_thinking = false, or as
-     * the template's own levels where it has them (OaiLimits::template_off_efforts). */
+     * takes any word. "none" and "minimal" are always served: as enable_thinking = false, as the
+     * template's own levels where it has them (OaiLimits::template_off_efforts), or as its lowest
+     * where it cannot turn thinking off (OaiLimits::off_switch). */
     if (lim_.reasoning_efforts.empty()) {
         caps["reasoning_efforts"] = nullptr;
     } else {

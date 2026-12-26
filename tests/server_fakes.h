@@ -147,10 +147,12 @@ struct FakeChatTemplate : IChatTemplate {
         }
         std::string s;
         if (!tools.empty()) s += "[tools:" + std::to_string(tools.size()) + "]";
-        if (reads_enable_thinking && !opt.enable_thinking) s += "[nothink]";
+        if (reads_enable_thinking && !opt.enable_thinking && nothink_effort.empty())
+            s += "[nothink]";
         for (const auto& kv : opt.template_kwargs) s += "[" + kv.first + "=" + kv.second + "]";
         if (!default_effort.empty() && !opt.template_kwargs.count("reasoning_effort"))
-            s += "[reasoning_effort=" + default_effort + "]";
+            s += "[reasoning_effort=" + (opt.enable_thinking || nothink_effort.empty()
+                                             ? default_effort : nothink_effort) + "]";
         size_t n_msg = 0;
         int tool_msgs = 0;
         for (const auto& m : messages) {
@@ -220,6 +222,9 @@ struct FakeChatTemplate : IChatTemplate {
     /* False for a template whose text never names enable_thinking, as Inkling 2's: thinking is
      * a level on its effort ladder, "none" included, and the switch changes nothing. */
     bool        reads_enable_thinking = true;
+    /* The level the switch is written as, for a template with no off state, as NemoChonk's
+     * writes low; "" for one that turns thinking off. */
+    std::string nothink_effort;
     /* The reasoning block a render reports. FakeTokenizer makes a one-byte marker one token. */
     std::string think_open, think_close;
     bool        think_starts_open = false;

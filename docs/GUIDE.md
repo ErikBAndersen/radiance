@@ -293,6 +293,8 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
 }'
 ```
 
+Some models cannot turn thinking off. If the chat template ignores `enable_thinking` and has no level for "off" (Muse Glimmer), every request to turn it off is sent as the template's lowest `reasoning_effort`. The startup log line `chat: the template takes reasoning_effort ...` says what `none` and `minimal` do on the loaded model.
+
 **Reasoning effort bounds:**
 ```yaml
 models:

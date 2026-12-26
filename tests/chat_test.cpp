@@ -839,7 +839,9 @@ TEST(a_ladder_template_is_probed_to_take_none_as_a_level) {
     /* What the server then sends: the word as the effort, the switch untouched. */
     auto render = [&](const char* word) {
         server::ChatRenderOptions opt;
-        if (word) server::apply_off_effort(off, word, /*replace=*/false, &opt);
+        if (word)
+            server::apply_off_effort(off, server::probe_off_switch(pt), word, /*replace=*/false,
+                                     &opt);
         CHECK(opt.enable_thinking);
         server::ChatRender r;
         std::string why;
@@ -850,6 +852,44 @@ TEST(a_ladder_template_is_probed_to_take_none_as_a_level) {
     CHECK(render(nullptr).find("Thinking effort level: 0.9") != std::string::npos);
     CHECK(render("none").find("Thinking effort level: 0<") != std::string::npos);
     CHECK(render("minimal").find("Thinking effort level: 0.1") != std::string::npos);
+}
+
+/* The levels of Muse Glimmer's template, as it writes them: no word for "off", and
+ * enable_thinking is not read. RAD_TEST_GLIMMER_JINJA names the checkpoint's own to run instead. */
+static const char* kGlimmerLevelsJinja =
+    "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}"
+    "{%- set levels = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}"
+    "{%- if reasoning_effort not in levels -%}"
+    "{{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort) -}}{%- endif -%}"
+    "{{- '<|start|>system<|message|>Reasoning strength: ' ~ levels[reasoning_effort] ~ '.' -}}"
+    "{%- for m in messages -%}{{- '<|start|>' ~ m.role ~ '<|message|>' ~ m.content -}}{%- endfor -%}"
+    "{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}";
+
+TEST(none_is_the_lowest_level_of_a_template_without_an_off_word) {
+    const char* path = std::getenv("RAD_TEST_GLIMMER_JINJA");
+    const std::string src = path ? read_file(path) : std::string(kGlimmerLevelsJinja);
+    if (src.empty()) {
+        ::radtest::skip("no chat template at %s (named by RAD_TEST_GLIMMER_JINJA)", path);
+        return;
+    }
+    ChatTemplate t;
+    REQUIRE(t.load(src, "", "") >= 0);
+    const ProbedTemplate pt(&t);
+    const std::vector<std::string> off = server::probe_off_efforts(pt);
+    CHECK(off.empty());
+    const server::OffSwitch sw = server::probe_off_switch(pt);
+    CHECK(!sw.read);
+    CHECK_EQ(sw.level, std::string("low"));
+    for (const char* word : { "", "none", "minimal", "off" }) {
+        server::ChatRenderOptions opt;
+        if (*word) server::apply_off_effort(off, sw, word, /*replace=*/false, &opt);
+        server::ChatRender r;
+        std::string why;
+        CHECK_OK(pt.apply(json::array({ { { "role", "user" }, { "content", "Hello" } } }),
+                          json::array(), opt, &r, &why));
+        CHECK(r.prompt.find(*word ? "Reasoning strength: 8." : "Reasoning strength: 512.") !=
+              std::string::npos);
+    }
 }
 
 TEST(no_shipped_template_takes_none_as_a_level) {

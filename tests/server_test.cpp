@@ -1225,6 +1225,11 @@ TEST(none_reaches_a_template_that_has_it_as_a_level) {
     chat_with(f, lim, "");
     CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
 
+    /* The switch, which this template does not read, asks for the same thing as "none". */
+    lim.off_switch = f.srv->off_switch();
+    chat_with(f, lim, R"("enable_thinking":false)");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"none\""));
+
     /* An explicit chat_template_kwargs entry wins over the top-level word. */
     chat_with(f, lim, R"("reasoning_effort":"none","chat_template_kwargs":{"reasoning_effort":"low"})");
     CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"low\""));
@@ -1344,7 +1349,8 @@ TEST(none_stays_the_thinking_switch_where_the_template_reads_it) {
     one.srv->probe_reasoning_efforts();
     REQUIRE_EQ(one.srv->template_off_efforts().size(), 1u);
     CHECK_EQ(one.srv->template_off_efforts()[0], std::string("none"));
-    CHECK(has(off_efforts_note(one.srv->template_off_efforts()), "does not read"));
+    CHECK(has(off_efforts_note(one.srv->template_off_efforts(), one.srv->off_switch()),
+              "does not read"));
 
     /* No switch, and "none" is the level a silent request already gets: nothing to pass. */
     Fixture dflt;
@@ -1353,6 +1359,89 @@ TEST(none_stays_the_thinking_switch_where_the_template_reads_it) {
     dflt.tmpl.reads_enable_thinking = false;
     dflt.srv->probe_reasoning_efforts();
     CHECK(dflt.srv->template_off_efforts().empty());
+}
+
+/* Muse Glimmer's template: low to xhigh, xhigh for a silent request, any other word refused, and
+ * enable_thinking never read. "none" set the switch, so it rendered xhigh, the most thinking, while
+ * the 400 and the startup log said that it turns thinking off. Asked through the HTTP route, so
+ * the server's own probe results are the ones used. */
+static std::string prompt_of(Fixture& f, const std::string& extra) {
+    const HttpResponse r = f.post("/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1)" +
+        (extra.empty() ? "" : "," + extra) + "}");
+    CHECK_EQ(r.status, 200);
+    std::lock_guard<std::mutex> lk(f.tmpl.spy_mu);
+    return f.tmpl.last_prompt;
+}
+
+static std::string refused_effort(Fixture& f) {
+    const HttpResponse r = f.post("/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"ultra"})");
+    CHECK_EQ(r.status, 400);
+    return json::parse(r.body)["error"].value("message", std::string());
+}
+
+static const char* const kOffSpellings[] = {
+    R"("reasoning_effort":"none")", R"("reasoning_effort":"minimal")", R"("reasoning_effort":"off")",
+    R"("reasoning":{"effort":"none"})", R"("reasoning":{"enabled":false})",
+    R"("enable_thinking":false)", R"("chat_template_kwargs":{"enable_thinking":false})",
+    R"("thinking":{"type":"disabled"})" };
+
+TEST(off_is_the_lowest_level_where_the_template_cannot_turn_thinking_off) {
+    for (const char* dflt : { "", "high" }) {
+        Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps&) {
+            o.default_reasoning_effort = dflt;
+        } });
+        f.tmpl.efforts = { "\"low\"", "\"medium\"", "\"high\"", "\"xhigh\"" };
+        f.tmpl.default_effort = "\"xhigh\"";
+        f.tmpl.reads_enable_thinking = false;
+        f.srv->probe_reasoning_efforts();
+        for (const char* off : kOffSpellings)
+            CHECK(has(prompt_of(f, off), "[reasoning_effort=\"low\"]"));
+        /* A level beside the switch is the caller's word on how much, and a silent request keeps
+         * the deployment's default, or the template's. */
+        CHECK(has(prompt_of(f, R"("enable_thinking":false,"reasoning_effort":"medium")"),
+                  "[reasoning_effort=\"medium\"]"));
+        CHECK(has(prompt_of(f, ""), *dflt ? "[reasoning_effort=\"high\"]"
+                                          : "[reasoning_effort=\"xhigh\"]"));
+        const std::string note = refused_effort(f);
+        CHECK(has(note, "do not turn thinking off"));
+        CHECK(has(note, "sent as 'low'"));
+    }
+}
+
+/* A default outside the known words may be the template's own "off": no level takes its place. */
+TEST(off_leaves_a_default_of_an_unknown_level_alone) {
+    Fixture f;
+    f.tmpl.efforts = { "\"no_think\"", "\"low\"", "\"high\"" };
+    f.tmpl.default_effort = "\"no_think\"";
+    f.tmpl.reads_enable_thinking = false;
+    f.srv->probe_reasoning_efforts();
+    for (const char* off : kOffSpellings)
+        CHECK(has(prompt_of(f, off), "[reasoning_effort=\"no_think\"]"));
+    CHECK(has(refused_effort(f), "'none' and 'minimal' change nothing"));
+}
+
+/* A template that reads the switch but writes its lowest level for it (NemoChonk's): the prompt
+ * was right and only the sentence was wrong. */
+TEST(a_switch_that_renders_as_a_level_is_not_said_to_turn_thinking_off) {
+    Fixture f;
+    f.tmpl.efforts = { "\"low\"", "\"high\"", "\"max\"" };
+    f.tmpl.default_effort = "\"high\"";
+    f.tmpl.nothink_effort = "\"low\"";
+    f.srv->probe_reasoning_efforts();
+    for (const char* off : kOffSpellings) {
+        CHECK(has(prompt_of(f, off), "[reasoning_effort=\"low\"]"));
+        CHECK(!f.tmpl.last_opt.enable_thinking);
+    }
+    const std::string note = refused_effort(f);
+    CHECK(has(note, "do not turn thinking off"));
+    CHECK(has(note, "as 'low'"));
+
+    /* And one that does turn it off is still said to. */
+    f.tmpl.nothink_effort.clear();
+    f.srv->probe_reasoning_efforts();
+    CHECK(has(refused_effort(f), "'none' and 'minimal' turn thinking off"));
 }
 
 /* --reasoning-effort-map: the deployment's word replaces the request's before the template sees
