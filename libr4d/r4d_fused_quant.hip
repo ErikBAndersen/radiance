@@ -845,7 +845,7 @@ __device__ __forceinline__ void gated_quant_fp8_body(R4D_GQ_PARAMS) {
     const bool multi_row = (nkb <= 2u && nwaves > nkb);
     const uint32_t rpb_w = multi_row ? (nwaves / nkb) : 1u;
     const uint32_t row = multi_row ? (blockIdx.x * rpb_w + wave / nkb) : blockIdx.x;
-    if (multi_row && row >= M) return;
+    if (row >= M) return;   // the last packed block's spare rows, or one past the full-card cliff
     const uint16_t* __restrict__ gr = gu + (size_t)row * gu_ld;
     uint16_t* __restrict__ yr = y ? y + (size_t)row * y_ld : nullptr;
     uint8_t*  __restrict__ qr = q + (size_t)row * q_ld;
@@ -5033,6 +5033,9 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
             const int rpb = 4;
             thr = rpb * 2 * (int)kWave;
             gx  = (uint32_t)((M + rpb - 1) / rpb);
+        } else if (i8 && !rot) {
+            /* Unrotated int8 codes: a prompt chunk of 256, 512 or 2048 rows is a full card. */
+            gx  = r4d_cliff_rows(gx, 1u, (uint32_t)(thr / (int)kWave));
         }
     }
     const bool ch = chain && (rot || g32) && M <= (wide ? 64 : 64 * 16);

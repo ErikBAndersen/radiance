@@ -1079,7 +1079,39 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         auto dec = kit(b, { 1, 1, 1, 1 }, {});
         check_asym_step(b, dec.get(), world - 1, world, 56, 0, "w4a16_asym");
         auto pf = kit(b, {}, { 200 });
-        check_asym_step(b, pf.get(), world - 1, world, 0, 56, "w4a8i8_asym");
+        /* the gated product writes down's */
+        check_asym_step(b, pf.get(), world - 1, world, 0, 48, "w4a8i8_asym");
+    }
+}
+
+/* Above the decode band the feed-forward's gated product writes down_proj's int8 pair itself
+ * (gated_quant_fp8 at int8 codes); a decode step, or a build without the op, keeps silu_mul and the
+ * quantiser. */
+TEST(museglimmer_ct_fuses_the_gated_product_of_a_prompt_chunk) {
+    for (const bool have : { true, false }) {
+        RadBuilder b;
+        b.encs = muse_linears(muse_a4_enc(RAD_U4));
+        if (!have) b.undeclared.insert("gated_quant_fp8");
+        RadBuildCtx ctx = muse_ctx(0, 1);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
+        CHECK_EQ(count_op(b, "gated_quant_fp8"), have ? 8 : 0);
+        for (const int rows : { 64, 200 }) {
+            auto k = kit(b, {}, { rows });
+            auto v = step_checked(b, k.get(), 0, 1);
+            const auto ops = issued_ops(b, *v[0]);
+            const bool fused = have && rows > 64;
+            CHECK_EQ(count_issued(ops, "gated_quant_fp8"), fused ? 8 : 0);
+            CHECK_EQ(count_issued(ops, "silu_mul"), fused ? 0 : 8);
+        }
+        if (!have) continue;
+        const RecOp* o = find_op(b, "gated_quant_fp8", 0);
+        const RecOp* g = q_gemm_of(b, "blk.0.ffn_down");
+        REQUIRE(o && g);
+        CHECK_EQ(pstr(o, "act"), std::string("silu"));
+        CHECK_EQ(pint(o, "group"), (int)rad::arch::RAD_SCALE_GROUP);
+        REQUIRE_EQ(o->writes.size(), (size_t)2);
+        CHECK_EQ(o->writes[0], g->reads[0]);
+        CHECK_EQ(o->writes[1], g->reads[1]);
     }
 }
 

@@ -161,6 +161,7 @@ struct Layer {
     rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
+    rad_op op_act_q = 0;   /* silu_mul with an asymmetric down_proj's int8 pair, in a prompt chunk */
 
     /* The layer's calibration inputs (rad_calib_full.h): -1 where the run does not record it. */
     int cs_in = -1, cs_o = -1, cs_mlp = -1, cs_down = -1;
@@ -857,6 +858,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(plain_linear(lay, 6, lay.ldown, nm.f("blk.%d.ffn_down", l), {src_down},
                                       g.n_embd, g.n_ff, RAD_SHARD_COL, l, m.b_ffn, m.b_h));
             if (ff_hi > 0) RAD_ARCH_TRY(rad_weight_shard_span(b, lay.ldown.w, ff_lo, ff_hi));
+            /* The gated product and down_proj's quantiser in one launch, above its decode band:
+             * gated_quant_fp8 writes quant_act_i8g's codes and scales into an int8 `q`. An
+             * asymmetric down_proj only: a backend that serves its prompt GEMM takes int8 codes
+             * there, where others serve E4M3 alone. */
+            if (lay.ldown.a4 && lay.ldown.a4_split < g.max_tok && !m.calib.records(l) &&
+                rad_op_declared(b, "gated_quant_fp8"))
+                lay.op_act_q = rw(b, RAD_OP_OPT(b, "gated_quant_fp8",
+                                      RAD_PARAMS(RAD_RANGE("M", lay.ldown.a4_split + 1, g.max_tok),
+                                                 RAD_INT("n", g.n_ff),
+                                                 RAD_INT("group", RAD_SCALE_GROUP),
+                                                 RAD_STR("dtype", g.dtype), RAD_STR("act", "silu")),
+                                      RAD_NOWEIGHTS),
+                                  {m.b_gu}, {lay.ldown.q8, lay.ldown.s8});
         }
         if (g.world > 1)
             lay.op_far = decl_all_reduce(b, g, m.b_h);
@@ -1195,9 +1209,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.cs_mlp >= 0) m.calib.tap(c, (size_t)l.cs_mlp, T);
         if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
         else                l.lgu.step(c, m.b_h, m.b_gu, T);
+        const bool act_q = l.op_act_q && T > l.ldown.a4_split;
         if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
+        else if (act_q)
+            RAD_ISSUE_N(c, l.op_act_q, T, brows(m.b_gu, T), brows(l.ldown.q8, T),
+                        brows(l.ldown.s8, T), RAD_NONE);
         else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
         if (l.rot & kRotDown) l.rdown.step(c, m.a_ffn, m.b_h, T);
+        else if (act_q)       l.ldown.gemm(c, m.b_h, T);
         else                  l.ldown.step(c, m.b_ffn, m.b_h, T);
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
         if (m.fuse_junc && l.j_ma.fits(T)) {

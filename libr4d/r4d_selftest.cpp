@@ -17761,6 +17761,57 @@ static void gelu_mul_quant_i8_numeric(const Plugin& pl, bool grp = false) {
     }
 }
 
+/* gated_quant_fp8 at int8 codes against silu_mul + quant_act_i8g at a prompt chunk's heights, over
+ * Muse Glimmer's feed-forward (19968 wide), with and without the bf16 product. 256 and 2048 rows
+ * are whole cards, where the launch adds an idle row (r4d_cliff_rows). */
+static void gated_quant_i8_chunk_numeric(const Plugin& pl) {
+    const RadKernelInfo* sm = find(pl, "silu_mul_bf16");
+    const RadKernelInfo* qz = find(pl, "quant_act_i8g");
+    const RadKernelInfo* fz = find(pl, "gated_quant_fp8");
+    if (!sm || !qz || !fz) { ok("gated_quant_fp8 int8 at chunk heights", false, "rows absent"); return; }
+    for (const int64_t M : { (int64_t)65, (int64_t)200, (int64_t)256, (int64_t)2048 }) {
+        const int64_t n = 19968, sn = n / 128;
+        std::vector<uint16_t> hgu((size_t)(M * 2 * n));
+        for (size_t i = 0; i < hgu.size(); ++i)
+            hgu[i] = h_to_bf16(std::ldexp(1.0f, (int)((i / 512) % 5) - 2) * (0.029f * (float)((i * 41 + i / 977) % 103) - 1.5f));
+        void* dgu = dput(hgu);
+        void* dy[2] = { dalloc((size_t)(M * n) * 2), dalloc((size_t)(M * n) * 2) };
+        void* dq[3] = { dalloc((size_t)(M * n)), dalloc((size_t)(M * n)), dalloc((size_t)(M * n)) };
+        void* ds[3] = { dalloc((size_t)(M * sn) * 4), dalloc((size_t)(M * sn) * 4), dalloc((size_t)(M * sn) * 4) };
+        if (!dgu || !dy[0] || !dy[1] || !dq[0] || !dq[1] || !dq[2] || !ds[0] || !ds[1] || !ds[2]) {
+            ok("gated_quant_fp8 int8 alloc", false, "hipMalloc failed");
+            return;
+        }
+        const std::vector<RadParam> pg = { PI("M", M), PI("n", n), PI("group", 128), PS("dtype", "bf16"), PS("act", "silu") };
+        int rc = launch_row(sm, { T(dgu, RAD_BF16, { M, 2 * n }), T(dy[0], RAD_BF16, { M, n }) },
+                            { PI("M", M), PI("n", n), PS("dtype", "bf16") });
+        if (rc == RAD_OK)
+            rc = launch_row(qz, { T(dy[0], RAD_BF16, { M, n }), T(dq[0], RAD_I8, { M, n }), T(ds[0], RAD_F32, { M, sn }) },
+                            { PI("M", M), PI("n", n), PI("group", 128), PS("dtype", "bf16") });
+        for (int out = 1; out <= 2 && rc == RAD_OK; ++out)
+            rc = launch_row(fz, { T(dgu, RAD_BF16, { M, 2 * n }), T(dq[out], RAD_I8, { M, n }), T(ds[out], RAD_F32, { M, sn }),
+                                  out == 1 ? T(dy[1], RAD_BF16, { M, n }) : T(nullptr, RAD_BF16, {}) }, pg);
+        const std::string what = "gated_quant_fp8 at int8 codes, M=" + std::to_string(M) + " n=19968";
+        if (rc != RAD_OK) { ok((what + " vs silu_mul + quant_act_i8g").c_str(), false, "rc=" + std::to_string(rc)); continue; }
+        std::vector<uint16_t> y0((size_t)(M * n)), y1((size_t)(M * n));
+        std::vector<uint8_t>  q0((size_t)(M * n)), q1((size_t)(M * n));
+        std::vector<float>    s0((size_t)(M * sn)), s1((size_t)(M * sn));
+        dget_into(dy[0], y0); dget_into(dy[1], y1);
+        dget_into(dq[0], q0); dget_into(ds[0], s0);
+        for (int out = 1; out <= 2; ++out) {
+            dget_into(dq[out], q1); dget_into(ds[out], s1);
+            size_t ny = 0, nq = 0, ns = 0, nz = 0;
+            if (out == 1) for (size_t i = 0; i < y0.size(); ++i) ny += y0[i] != y1[i];
+            for (size_t i = 0; i < q0.size(); ++i) { nq += q0[i] != q1[i]; nz += q1[i] != 0; }
+            for (size_t i = 0; i < s0.size(); ++i) ns += std::memcmp(&s0[i], &s1[i], 4) != 0;
+            ok((what + (out == 1 ? "" : ", no bf16 out") + " is byte-identical to silu_mul + quant_act_i8g").c_str(),
+               ny == 0 && nq == 0 && ns == 0 && nz > q1.size() / 2,
+               fmt("bf16 differs %zu, codes %zu, scales %zu, nonzero codes %zu", ny, nq, ns, nz));
+        }
+        dfree_all();
+    }
+}
+
 /* ---- qkv_norm_rope, against the five ops it replaces ------------------------------------------
  *
  * rmsnorm_p (v, or the raw k under v_from_k), rmsnorm over the q heads and the k heads, then rope
@@ -43432,6 +43483,7 @@ static void device_phase(const Plugin& pl) {
         if (!g_case) std::printf("\nthe fp8 fusions, against the pair each one replaces\n");
         fused_quant_fp8_numeric(pl);
     }
+    if (sel("gated_quant_fp8")) gated_quant_i8_chunk_numeric(pl);
     if (sel("gelu_mul_quant_i8")) {
         if (!g_case) std::printf("\ngelu_mul_quant_i8, against the pair it replaces\n");
         gelu_mul_quant_i8_numeric(pl);
