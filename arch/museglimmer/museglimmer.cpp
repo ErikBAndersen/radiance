@@ -130,6 +130,37 @@ struct MuseJunction {
     }
 };
 
+/* The same junction in front of an asymmetric linear, in a prompt chunk:
+ *   rmsnorm(w_post, post_eps, wadd=1) -> res += pv -> rmsnorm(w, eps, wadd=1) -> int8 pair
+ * Only above the linear's decode band, which reads the bf16 norm output and no pair; the pair
+ * alone is written, so every reader of the norm output must read it. The all-reduce stays apart. */
+struct MuseChunkJunction {
+    rad_op     op = 0;
+    int64_t    lo = 0;       /* the decode band's most rows: the chain serves up to here */
+    rad_buf    x = 0, res = 0, q8 = 0, s8 = 0;
+    rad_weight w = 0, wp = 0;
+
+    int declare(RadBuilder* b, const Geom& g, double post_eps, rad_buf x_, rad_buf res_,
+                rad_weight w_, rad_weight wp_, const MlLinear& into) {
+        x = x_; res = res_; w = w_; wp = wp_; q8 = into.q8; s8 = into.s8; lo = into.a4_split;
+        if (!into.a4 || into.shared_in || !q8 || !s8 || lo >= g.max_tok ||
+            !rad_op_declared(b, "rmsnorm_quant_i8g"))
+            return RAD_OK;
+        op = RAD_OP_OPT(b, "rmsnorm_quant_i8g",
+                        RAD_PARAMS(RAD_RANGE("M", lo + 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                   RAD_F64("eps", g.eps), RAD_F64("post_eps", post_eps),
+                                   RAD_F64("wadd", 1.0), RAD_STR("dtype", g.dtype)),
+                        RAD_WEIGHTS(w, wp));
+        if (op) rw(b, op, {x, res}, {res, q8, s8});
+        return RAD_OK;
+    }
+    bool fits(int64_t T) const { return op && T > lo; }
+    void step(RadCtx* c, int64_t T) const {
+        RAD_ISSUE_N(c, op, T, brows(x, T), brows(res, T), RAD_W(w), brows(q8, T), brows(s8, T),
+                    RAD_NONE, RAD_W(wp));
+    }
+};
+
 /* One trunk layer. The rope ops exist only where layer_rope_theta says so; the branch is fixed
  * per layer by the model. */
 struct Layer {
@@ -148,6 +179,7 @@ struct Layer {
     NormQuant nq_attn, nq_ffn;
     GateQuant gq_ffn;
     MuseJunction j_am, j_ma;
+    MuseChunkJunction c_am, c_ma;   /* attention -> feed-forward, and -> the next layer */
     /* Which of the seven are rotated (kRot*): all in a whole rotated trunk, none in a plain one. A
      * rotated trunk may keep any linear plain bf16 (a recipe's measured promotions); that linear
      * rides gemm_nt over the bf16 plane its producer writes beside the codes. */
@@ -696,6 +728,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(lay.lk.span_parts(b, &kv_lo, &kv_hi, &kv_all, 1));
                 RAD_ARCH_TRY(lay.lv.span_parts(b, &kv_lo, &kv_hi, &kv_all, 1));
             }
+            /* The junction behind the previous layer's feed-forward, where gate, k and v all read
+             * q's pair. Declared here, beside the pair, so that the pair's buffer lives no longer
+             * than this layer's prologue. */
+            if (l > 0 && !m.calib.on && lay.lgate.shared_in && lay.lk.shared_in &&
+                lay.lv.shared_in) {
+                Layer& prev = m.layers[(size_t)l - 1];
+                RAD_ARCH_TRY(prev.c_ma.declare(b, g, m.post_eps, m.b_h, m.b_x, lay.w_norm,
+                                               prev.w_fpost, lay.lq));
+            }
         }
         /* Fuse weightless Q/K RMSNorm, optional sliding NeoX RoPE (with YaRN), and paged KV store
          * into one chained launch when supported (head_dim 128/256/512, bf16); otherwise declare
@@ -840,6 +881,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               tot2[2] = { g.n_ff_all, g.n_ff_all };
                 RAD_ARCH_TRY(lay.lgu.span_parts(b, lo2, hi2, tot2, 2));
             }
+            if (!m.calib.on)
+                RAD_ARCH_TRY(lay.c_am.declare(b, g, m.post_eps, m.b_h, m.b_x, lay.w_fnorm,
+                                              lay.w_post, lay.lgu));
         }
         if ((lay.rot & kRotDown) && m.a_ffn.q8_fed)
             RAD_ARCH_TRY(lay.gq_ffn.declare(b, g, m.b_gu, m.a_ffn, g.n_ff, "silu", 0,
@@ -1128,6 +1172,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
     const int64_t T = batch->n_tok;
     bool skip_attn_norm = false;
+    bool q_fed = false;   /* the junction before this layer wrote q's int8 pair */
     for (size_t li = 0; li < m.layers.size(); ++li) {
         const Layer& l = m.layers[li];
         const rad_kvgroup kg = l.full ? m.kv_full : m.kv_win;
@@ -1144,7 +1189,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         skip_attn_norm = false;
         if (l.cs_in >= 0) m.calib.tap(c, (size_t)l.cs_in, T);
-        if (l.rot & kRotQ) l.rq.step(c, m.a_h, m.b_q, T);          else l.lq.step(c, m.b_h, m.b_q, T);
+        if (l.rot & kRotQ) l.rq.step(c, m.a_h, m.b_q, T);
+        else if (q_fed)    l.lq.gemm(c, m.b_q, T);
+        else               l.lq.step(c, m.b_h, m.b_q, T);
+        q_fed = false;
         if (l.rot & kRotGate) l.rgate.step(c, m.a_h, m.b_gate, T); else l.lgate.step(c, m.b_h, m.b_gate, T);
         if (l.rot & kRotK) l.rk.step(c, m.a_h, m.b_k, T);          else l.lk.step(c, m.b_h, m.b_k, T);
         if (l.rot & kRotV) l.rv.step(c, m.a_h, m.b_v, T);          else l.lv.step(c, m.b_h, m.b_v, T);
@@ -1182,8 +1230,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         if (l.rot & kRotO) l.ro.step(c, m.a_attn, m.b_h, T);
         else               l.lo.step(c, m.b_attn, m.b_h, T);
+        const bool chunk_am = l.c_am.fits(T);
         if (m.fuse_junc && l.j_am.fits(T)) {
             l.j_am.step(c, T);
+        } else if (chunk_am) {
+            if (l.op_ar) RAD_ISSUE_N(c, l.op_ar, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
+            l.c_am.step(c, T);
         } else {
             if (l.op_ar) RAD_ISSUE_N(c, l.op_ar, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
             RAD_ISSUE(c, l.op_post, brows(m.b_h, T), RAD_W(l.w_post), brows(m.b_h, T));
@@ -1195,6 +1247,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         if (l.cs_mlp >= 0) m.calib.tap(c, (size_t)l.cs_mlp, T);
         if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
+        else if (chunk_am)  l.lgu.gemm(c, m.b_gu, T);
         else                l.lgu.step(c, m.b_h, m.b_gu, T);
         if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
         else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
@@ -1204,6 +1257,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (m.fuse_junc && l.j_ma.fits(T)) {
             l.j_ma.step(c, T);
             skip_attn_norm = true;
+        } else if (l.c_ma.fits(T)) {
+            if (l.op_far) RAD_ISSUE_N(c, l.op_far, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
+            l.c_ma.step(c, T);
+            skip_attn_norm = q_fed = true;
         } else {
             if (l.op_far) RAD_ISSUE_N(c, l.op_far, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
             RAD_ISSUE(c, l.op_fpost, brows(m.b_h, T), RAD_W(l.w_fpost), brows(m.b_h, T));

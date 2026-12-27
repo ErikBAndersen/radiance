@@ -18404,32 +18404,47 @@ static void rmsnorm_quant_i8_numeric(const Plugin& pl, bool grp = false) {
     if (!nrm || !ad || !scl || !qz || !rq) { ok((std::string(rqn) + " vs its chain").c_str(), false, "rows absent"); return; }
     /* The row's reg axis at 1024 threads: 1 (the default) holds a thread's columns in registers,
      * 0 re-reads the row each pass; both must leave the chain's bytes. */
-    struct RqCase { int64_t M; int reg; };
+    /* `muse`: Muse Glimmer's junction: 6656 wide, f32 gains stored around zero (wadd 1), the branch
+     * normed at 1e-8 and the stream at 1e-5, some rows of the branch so small that the first of the
+     * two decides their norm. */
+    struct RqCase { int64_t M; int reg; bool muse = false; };
     /* 40 and 64 rows: the 512-thread width, its register form and its re-read form */
     /* ...and at quant_act_i8g's grid two prefill heights besides (the 256-thread width); 256 rows
      * are a full card, where the launch adds an idle row (gen_cliff_rows) */
     for (const RqCase rqc : { RqCase{ 1, 1 }, RqCase{ 8, 1 }, RqCase{ 8, 0 }, RqCase{ 40, 1 },
-                              RqCase{ 40, 0 }, RqCase{ 64, 1 }, RqCase{ 200, 1 }, RqCase{ 256, 1 } }) {
+                              RqCase{ 40, 0 }, RqCase{ 64, 1 }, RqCase{ 200, 1 }, RqCase{ 256, 1 },
+                              RqCase{ 8, 1, true }, RqCase{ 40, 1, true }, RqCase{ 40, 0, true },
+                              RqCase{ 65, 1, true }, RqCase{ 200, 1, true }, RqCase{ 2048, 1, true } }) {
         if (rqc.M >= 200 && !grp) continue;
         const int64_t M = rqc.M;
-        const std::string form = rqc.reg ? "" : " (re-read form)";
-        const int64_t K = 5376;   /* Gemma 4 31B's hidden width: 336 sixteen-byte k steps */
+        const bool muse = rqc.muse;
+        const std::string form = std::string(rqc.reg ? "" : " (re-read form)") +
+                                 (muse ? ", two epsilons, f32 gains" : "");
+        /* Gemma 4 31B's hidden width: 336 sixteen-byte k steps */
+        const int64_t K = muse ? 6656 : 5376;
         const int64_t SK = grp ? K / 128 : 1;   /* scales a row */
         std::vector<uint16_t> hx((size_t)M * K), hr((size_t)M * K), hw((size_t)K), hp((size_t)K);
         for (int64_t r = 0; r < M; ++r)
             for (int64_t c = 0; c < K; ++c) {
                 const float m = std::ldexp(1.0f, (int)((c / 384) % 6) - 3);
                 const float v = m * (0.037f * (float)((r * 29 + c * 13) % 71) - 1.3f);
-                hx[(size_t)r * K + c] = h_to_bf16(c == (r * 37) % K ? v * 19.0f : v);
+                const float sm = muse && r % 3 == 1 ? 1.0e-4f : 1.0f;
+                hx[(size_t)r * K + c] = h_to_bf16(sm * (c == (r * 37) % K ? v * 19.0f : v));
                 hr[(size_t)r * K + c] = h_to_bf16(0.019f * (float)((r * 13 + c * 29) % 67) - 0.6f);
             }
         for (int64_t c = 0; c < K; ++c) {
             hw[(size_t)c] = h_to_bf16(0.004f * (float)((c * 19) % 51) - 0.1f);
             hp[(size_t)c] = h_to_bf16(0.9f + 0.003f * (float)((c * 7) % 41));
         }
+        std::vector<float> hwf((size_t)K), hpf((size_t)K);
+        for (int64_t c = 0; c < K; ++c) {
+            hwf[(size_t)c] = 0.0041f * (float)((c * 19) % 51) - 0.1f;
+            hpf[(size_t)c] = 0.0031f * (float)((c * 7) % 41) - 0.05f;
+        }
+        const uint32_t WD = muse ? RAD_F32 : RAD_BF16;
         const uint16_t hs = h_to_bf16(0.373f);
-        void* d_x = dalloc((size_t)M * K * 2), *d_w = dalloc((size_t)K * 2);
-        void* d_p = dalloc((size_t)K * 2), *d_sc = dalloc(4);
+        void* d_x = dalloc((size_t)M * K * 2), *d_w = dalloc((size_t)K * 4);
+        void* d_p = dalloc((size_t)K * 4), *d_sc = dalloc(4);
         void* d_t = dalloc((size_t)M * K * 2);
         void* d_r[2] = { dalloc((size_t)M * K * 2), dalloc((size_t)M * K * 2) };
         void* d_y[2] = { dalloc((size_t)M * K * 2), dalloc((size_t)M * K * 2) };
@@ -18439,11 +18454,14 @@ static void rmsnorm_quant_i8_numeric(const Plugin& pl, bool grp = false) {
             ok((std::string(rqn) + " alloc").c_str(), false, "hipMalloc failed");
             return;
         }
-        dput_into(d_x, hx); dput_into(d_w, hw);
-        dput_into(d_p, hp);
+        dput_into(d_x, hx);
+        if (muse) { dput_into(d_w, hwf); dput_into(d_p, hpf); }
+        else      { dput_into(d_w, hw);  dput_into(d_p, hp); }
         st_memcpy(d_sc, &hs, 2, hipMemcpyHostToDevice);
-        const double eps = 1e-6, wadd = 0.0;
+        const double eps = muse ? 1e-5 : 1e-6, post_eps = muse ? 1e-8 : eps, wadd = muse ? 1.0 : 0.0;
         const std::vector<RadParam> pn = { PI("M", M), PI("n", K), PF("eps", eps), PS("dtype", "bf16"), PF("wadd", wadd) };
+        std::vector<RadParam> pp = pn;   /* the branch's norm, where it has an epsilon of its own */
+        for (RadParam& q : pp) if (!std::strcmp(q.key, "eps")) q = PF("eps", post_eps);
         const std::vector<RadParam> pe = { PI("M", M), PI("n", K), PS("dtype", "bf16") };
         const std::vector<RadParam> pq = { PI("M", M), PI("n", K), PI("group", grp ? 128 : K), PS("dtype", "bf16") };
         const RadTensor ts0 = grp ? T(d_s[0], RAD_F32, { M, SK }) : T(d_s[0], RAD_F32, { M });
@@ -18451,6 +18469,7 @@ static void rmsnorm_quant_i8_numeric(const Plugin& pl, bool grp = false) {
         const std::string chain_q = std::string(" + ") + qzn;
         std::vector<RadParam> prq = pn;
         prq.push_back(PI("reg", rqc.reg));
+        if (muse) prq.push_back(PF("post_eps", post_eps));
 
         auto compare = [&](const std::string& what, bool res) {
             std::vector<uint16_t> y0((size_t)M * K), y1((size_t)M * K), r0((size_t)M * K), r1((size_t)M * K);
@@ -18471,7 +18490,7 @@ static void rmsnorm_quant_i8_numeric(const Plugin& pl, bool grp = false) {
                std::to_string(ns) + ", residual " + std::to_string(nr) + ", nonzero codes " + std::to_string(nz));
         };
         auto norm_quant = [&](void* src) {   /* rmsnorm(src; w) -> the quantiser, into slot 0 */
-            int rc = launch_row(nrm, { T(src, RAD_BF16, { M, K }), T(d_w, RAD_BF16, { K }), T(d_y[0], RAD_BF16, { M, K }) }, pn);
+            int rc = launch_row(nrm, { T(src, RAD_BF16, { M, K }), T(d_w, WD, { K }), T(d_y[0], RAD_BF16, { M, K }) }, pn);
             if (rc == RAD_OK && grp)
                 rc = launch_row(qz, { T(d_y[0], RAD_BF16, { M, K }), T(d_q[0], RAD_I8, { M, K }), ts0 }, pq);
             else if (rc == RAD_OK)
@@ -18483,7 +18502,7 @@ static void rmsnorm_quant_i8_numeric(const Plugin& pl, bool grp = false) {
         /* --- the plain form --- */
         int rc = norm_quant(d_x);
         if (rc == RAD_OK)
-            rc = launch_row(rq, { T(d_x, RAD_BF16, { M, K }), T(nullptr, RAD_BF16, {}), T(d_w, RAD_BF16, { K }),
+            rc = launch_row(rq, { T(d_x, RAD_BF16, { M, K }), T(nullptr, RAD_BF16, {}), T(d_w, WD, { K }),
                                   T(d_q[1], RAD_I8, { M, K }), ts1, T(d_y[1], RAD_BF16, { M, K }),
                                   T(nullptr, RAD_BF16, {}), T(nullptr, RAD_BF16, {}) }, prq);
         if (rc != RAD_OK) ok((rqn + std::string(" vs rmsnorm") + chain_q + form).c_str(), false, "rc=" + std::to_string(rc));
@@ -18498,21 +18517,33 @@ static void rmsnorm_quant_i8_numeric(const Plugin& pl, bool grp = false) {
             dput_into(d_r[0], hr); dput_into(d_r[1], hr);
             if (alias) dput_into(d_y[1], hx);
             void* const fx = alias ? d_y[1] : d_x;
-            rc = launch_row(nrm, { T(d_x, RAD_BF16, { M, K }), T(d_p, RAD_BF16, { K }), T(d_t, RAD_BF16, { M, K }) }, pn);
+            rc = launch_row(nrm, { T(d_x, RAD_BF16, { M, K }), T(d_p, WD, { K }), T(d_t, RAD_BF16, { M, K }) }, pp);
             if (rc == RAD_OK)
                 rc = launch_row(ad, { T(d_r[0], RAD_BF16, { M, K }), T(d_t, RAD_BF16, { M, K }), T(d_r[0], RAD_BF16, { M, K }) }, pe);
             if (rc == RAD_OK && with_sc)
                 rc = launch_row(scl, { T(d_r[0], RAD_BF16, { M, K }), T(d_sc, RAD_BF16, { 1 }), T(d_r[0], RAD_BF16, { M, K }) }, pe);
             if (rc == RAD_OK) rc = norm_quant(d_r[0]);
             if (rc == RAD_OK)
-                rc = launch_row(rq, { T(fx, RAD_BF16, { M, K }), T(d_r[1], RAD_BF16, { M, K }), T(d_w, RAD_BF16, { K }),
+                rc = launch_row(rq, { T(fx, RAD_BF16, { M, K }), T(d_r[1], RAD_BF16, { M, K }), T(d_w, WD, { K }),
                                       T(d_q[1], RAD_I8, { M, K }), ts1, T(d_y[1], RAD_BF16, { M, K }),
-                                      T(d_p, RAD_BF16, { K }),
+                                      T(d_p, WD, { K }),
                                       with_sc ? T(d_sc, RAD_BF16, { 1 }) : T(nullptr, RAD_BF16, {}) }, prq);
             const std::string what = rqn + std::string(with_sc ? " junction with scalar" : " junction") +
                                      (alias ? ", out_bf16 over x" : "") + form;
             if (rc != RAD_OK) ok((what + " vs rmsnorm + add + scale + rmsnorm" + chain_q).c_str(), false, "rc=" + std::to_string(rc));
             else compare(what + " is byte-identical to its chain", true);
+            if (rc != RAD_OK || !muse || jf != 0) continue;
+            /* ...and without post_eps the branch is normed at `eps`, which these rows show */
+            std::vector<RadParam> p1 = prq;
+            p1.pop_back();
+            std::vector<uint8_t> q0((size_t)M * K), q1((size_t)M * K);
+            dput_into(d_r[1], hr);
+            rc = launch_row(rq, { T(d_x, RAD_BF16, { M, K }), T(d_r[1], RAD_BF16, { M, K }), T(d_w, WD, { K }),
+                                  T(d_q[1], RAD_I8, { M, K }), ts1, T(nullptr, RAD_BF16, {}),
+                                  T(d_p, WD, { K }), T(nullptr, RAD_BF16, {}) }, p1);
+            dget_into(d_q[0], q0); dget_into(d_q[1], q1);
+            ok((what + " takes `eps` for both norms without post_eps, M=" + std::to_string(M)).c_str(),
+               rc == RAD_OK && q0 != q1, "rc=" + std::to_string(rc));
         }
     }
 }

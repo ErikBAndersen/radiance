@@ -1085,7 +1085,62 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         auto dec = kit(b, { 1, 1, 1, 1 }, {});
         check_asym_step(b, dec.get(), world - 1, world, 56, 0, "w4a16_asym");
         auto pf = kit(b, {}, { 200 });
-        check_asym_step(b, pf.get(), world - 1, world, 0, 32, "w4a8i8_asym");
+        /* o and down in every layer, q in the first: a junction writes the others' pairs */
+        check_asym_step(b, pf.get(), world - 1, world, 0, 17, "w4a8i8_asym");
+    }
+}
+
+/* Above the decode band the post-norm, the residual add, the next pre-norm and its quantiser are
+ * one rmsnorm_quant_i8g, at the branch's own epsilon: 15 of them in eight layers, attention ->
+ * feed-forward in each and feed-forward -> the next layer in all but the last, whose reader is the
+ * final norm. Decode steps keep the chain, as does every step where no library has the op. */
+TEST(museglimmer_ct_fuses_the_junctions_of_a_prompt_chunk) {
+    for (int world : { 1, 2 }) {
+        for (const bool have : { true, false }) {
+            RadBuilder b;
+            b.encs = muse_linears(muse_a4_enc(RAD_U4));
+            if (!have) b.undeclared.insert("rmsnorm_quant_i8g");
+            RadBuildCtx ctx = muse_ctx(world - 1, world);
+            REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
+            CHECK_EQ(count_op(b, "rmsnorm_quant_i8g"), have ? 15 : 0);
+            const auto issued = [&](int rows) {
+                auto k = kit(b, {}, { rows });
+                auto v = step_checked(b, k.get(), world - 1, world);
+                return issued_ops(b, *v[0]);
+            };
+            const auto dec = issued(64), pf = issued(200);
+            CHECK_EQ(count_issued(dec, "rmsnorm_quant_i8g"), 0);
+            CHECK_EQ(count_issued(dec, "add"), 16);
+            CHECK_EQ(count_issued(pf, "rmsnorm_quant_i8g"), have ? 15 : 0);
+            CHECK_EQ(count_issued(pf, "add"), have ? 1 : 16);
+            CHECK_EQ(count_issued(pf, "quant_act_i8g"), have ? 17 : 32);
+            CHECK_EQ(count_issued(dec, "rmsnorm") - count_issued(pf, "rmsnorm"), have ? 30 : 0);
+            CHECK_EQ(count_issued(dec, "all_reduce"), count_issued(pf, "all_reduce"));
+            if (!have) continue;
+
+            /* layer 0's two: the operands' pairs and the two epsilons */
+            const RecOp* am = find_op(b, "rmsnorm_quant_i8g", 0);
+            const RecOp* ma = find_op(b, "rmsnorm_quant_i8g", 1);
+            REQUIRE(am && ma);
+            const rad_buf x = b_h(b, "x");
+            for (const RecOp* o : { am, ma }) {
+                CHECK(near(pflt(o, "eps"), 1e-5, 1e-12));
+                CHECK(near(pflt(o, "post_eps"), 1e-8, 1e-15));
+                CHECK(near(pflt(o, "wadd"), 1.0, 1e-12));
+                CHECK_EQ(param(o, "M")->ival, 65LL);
+                REQUIRE_EQ(o->reads.size(), (size_t)2);
+                CHECK_EQ(o->reads[1], x);
+                REQUIRE_EQ(o->writes.size(), (size_t)3);
+                CHECK_EQ(o->writes[0], x);
+                REQUIRE_EQ(o->w.size(), (size_t)2);
+            }
+            CHECK_EQ(am->writes[1], b_h(b, "blk.0.ffn_gate_up.q8"));
+            CHECK_EQ(am->w[0], w_h(b, "blk.0.ffn_norm.weight"));
+            CHECK_EQ(am->w[1], w_h(b, "blk.0.attn_post.weight"));
+            CHECK_EQ(ma->writes[1], b_h(b, "blk.1.attn_q.q8"));
+            CHECK_EQ(ma->w[0], w_h(b, "blk.1.attn_norm.weight"));
+            CHECK_EQ(ma->w[1], w_h(b, "blk.0.ffn_post.weight"));
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 /* gen_rmsnorm_quant_i8.hip -- hardware-neutral RMS norm + per-row / per-128 int8 quantiser,
  * optionally with the sandwich-norm residual junction in front of it:
  *   rmsnorm(branch; w_post) -> add(residual) -> [scale] -> rmsnorm(residual; w) -> quant
+ * The branch's norm takes `post_eps`, which is `eps` where the op does not give it.
  *
  * Byte-identical to the unfused chain: every intermediate the chain stores in bf16 is rounded to
  * bf16 here, and both sums of squares fold in kGenSumLanes's 256-lane partition regardless of
@@ -102,8 +103,8 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_i8_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
     const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
     signed char* __restrict__ q, float* __restrict__ S, uint16_t* __restrict__ yo,
-    uint32_t n, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld,
-    uint32_t M) {
+    uint32_t n, float eps, float post_eps, float wadd, uint32_t x_ld, uint32_t r_ld,
+    uint32_t y_ld, uint32_t M) {
     extern __shared__ uint16_t ybuf[];
     __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
     const uint32_t row = blockIdx.x;
@@ -118,7 +119,7 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_i8_kernel(
         else
             ss = lanes_sumsq(xr, n);
         ss = block_sum<THR / kWave>(ss, l1);
-        s1 = rsqrtf(ss / (float)n + eps);
+        s1 = rsqrtf(ss / (float)n + post_eps);
     }
     junction_row<WF32, RES, POST, SCL, THR, GRP>(
         xr, RES ? res + (size_t)row * r_ld : nullptr, w, wp, SCL ? scalar_of(sc, sc_f32) : 1.0f,
@@ -131,7 +132,7 @@ __device__ __forceinline__ void junction_reg_row(
     const uint16_t* __restrict__ xr, uint16_t* __restrict__ rr, const void* __restrict__ w,
     const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
     signed char* __restrict__ qr, float* __restrict__ Sr, uint16_t* __restrict__ yr, uint32_t n,
-    float eps, float wadd, uint16_t* ybuf, float* l1, float* l2, float* lm) {
+    float eps, float post_eps, float wadd, uint16_t* ybuf, float* l1, float* l2, float* lm) {
     const uint32_t tid = threadIdx.x;
     uint16_t xv[EPT], rv[EPT];
     float gp[EPT], gw[EPT];
@@ -158,7 +159,7 @@ __device__ __forceinline__ void junction_reg_row(
                 else ybuf[tid + e * THR] = xv[e];
             }
         if constexpr (THR != kGenSumLanes) { __syncthreads(); ss = lanes_sumsq(ybuf, n); }
-        s1 = rsqrtf(block_sum<THR / kWave>(ss, l1) / (float)n + eps);
+        s1 = rsqrtf(block_sum<THR / kWave>(ss, l1) / (float)n + post_eps);
     }
 
     float ss2 = 0.0f;
@@ -220,14 +221,15 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_i8_reg_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
     const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
     signed char* __restrict__ q, float* __restrict__ S, uint16_t* __restrict__ yo,
-    uint32_t n, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) {
+    uint32_t n, float eps, float post_eps, float wadd, uint32_t x_ld, uint32_t r_ld,
+    uint32_t y_ld) {
     extern __shared__ uint16_t ybuf[];
     __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
     const uint32_t row = blockIdx.x;
     junction_reg_row<WF32, RES, POST, SCL, THR, EPT, GRP>(
         x + (size_t)row * x_ld, RES ? res + (size_t)row * r_ld : nullptr, w, wp, sc, sc_f32,
         q + (size_t)row * n, S + (size_t)row * scales_a_row<GRP>(n),
-        yo ? yo + (size_t)row * y_ld : nullptr, n, eps, wadd, ybuf, l1, l2, lm);
+        yo ? yo + (size_t)row * y_ld : nullptr, n, eps, post_eps, wadd, ybuf, l1, l2, lm);
 }
 
 enum { RQ_X = 0, RQ_RES, RQ_W, RQ_Q, RQ_S, RQ_Y, RQ_WP, RQ_SC };
@@ -269,6 +271,7 @@ static int rad_rmsnorm_quant_i8(const RadArgs* a, RadStream stream, bool grp) {
 
     const int thr = gen_act_threads((int)M, (int)n);
     const float eps  = (float)gen_getf(a, "eps", 1e-6);
+    const float post_eps = (float)gen_getf(a, "post_eps", (double)eps);
     const float wadd = (float)gen_getf(a, "wadd", 0.0);
     const uint32_t scf = sc ? (sc->dtype == RAD_F32) : 0u;
     const int use_reg = (int)gen_geti_or(a, "reg", 1);
@@ -281,13 +284,13 @@ static int rad_rmsnorm_quant_i8(const RadArgs* a, RadStream stream, bool grp) {
     (rmsnorm_quant_i8_kernel<WF, RS, PO, SC, T, G>),                                             \
     dim3(gen_cliff_rows((uint32_t)M, 1u, T / kWave)), dim3(T), lds,                              \
     (const uint16_t*)gen_p(x), (uint16_t*)gen_wp(rs), gen_p(w), gen_p(wp), gen_p(sc), scf,       \
-    (signed char*)gen_wp(q), (float*)gen_wp(s), (uint16_t*)gen_wp(y), (uint32_t)n, eps, wadd,    \
-    (uint32_t)xp, (uint32_t)rp, (uint32_t)yp, (uint32_t)M)
+    (signed char*)gen_wp(q), (float*)gen_wp(s), (uint16_t*)gen_wp(y), (uint32_t)n, eps,          \
+    post_eps, wadd, (uint32_t)xp, (uint32_t)rp, (uint32_t)yp, (uint32_t)M)
 #define GEN_RQI8_R(WF, RS, PO, SC, T, E, G) emit_rc = GEN_EMIT(stream,                           \
     (rmsnorm_quant_i8_reg_kernel<WF, RS, PO, SC, T, E, G>), dim3((uint32_t)M), dim3(T), lds,     \
     (const uint16_t*)gen_p(x), (uint16_t*)gen_wp(rs), gen_p(w), gen_p(wp), gen_p(sc), scf,       \
-    (signed char*)gen_wp(q), (float*)gen_wp(s), (uint16_t*)gen_wp(y), (uint32_t)n, eps, wadd,    \
-    (uint32_t)xp, (uint32_t)rp, (uint32_t)yp)
+    (signed char*)gen_wp(q), (float*)gen_wp(s), (uint16_t*)gen_wp(y), (uint32_t)n, eps,          \
+    post_eps, wadd, (uint32_t)xp, (uint32_t)rp, (uint32_t)yp)
 #define GEN_RQI8(WF, RS, PO, SC, G)                                                              \
     do { if (thr == 1024 && ept == 4)      GEN_RQI8_R(WF, RS, PO, SC, 1024, 4, G);               \
          else if (thr == 1024 && ept == 6) GEN_RQI8_R(WF, RS, PO, SC, 1024, 6, G);               \
