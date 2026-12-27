@@ -1033,15 +1033,16 @@ __global__ __launch_bounds__(1024) void r4dchain_gated_quant_g32(R4D_GQ_PARAMS) 
 // are had_quant_act_i8g's over `y`.
 // SUB 2 (rotated int8 only) is IQ8R's 256-wide group, as in norm_quant_row; a row (one head) is
 // then whole 256s.
-// The body of gate_quant_fp8_kernel and of its chained form r4dchain_gate_quant; no block returns
-// early.
+// The body of gate_quant_fp8_kernel and of its chained form r4dchain_gate_quant, whose launch adds
+// no row, so that no block of it returns early.
 #define R4D_GTQ_PARAMS const uint16_t* __restrict__ g, const uint16_t* __restrict__ x,           \
     uint16_t* __restrict__ y, uint8_t* __restrict__ q, float* __restrict__ s, uint32_t n,         \
     uint32_t nkb, uint32_t g_ld, uint32_t x_ld, uint32_t y_ld, uint32_t q_ld, uint32_t s_ld,    \
-    uint32_t x_grp_cols, size_t x_grp_stride
+    uint32_t x_grp_cols, size_t x_grp_stride, uint32_t M
 template <int ACT, bool I8 = false, bool ROT = false, uint32_t SUB = 1>
 __device__ __forceinline__ void gate_quant_fp8_body(R4D_GTQ_PARAMS) {
     const uint32_t row = blockIdx.x;
+    if (row >= M) return;   // a row the launch added past the full-card cliff (plain form only)
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
     const uint16_t* __restrict__ gr = g + (size_t)row * g_ld;
     const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
@@ -1112,13 +1113,13 @@ __device__ __forceinline__ void gate_quant_fp8_body(R4D_GTQ_PARAMS) {
 template <int ACT, bool I8 = false, bool ROT = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(1024) void gate_quant_fp8_kernel(R4D_GTQ_PARAMS) {
     gate_quant_fp8_body<ACT, I8, ROT, SUB>(g, x, y, q, s, n, nkb, g_ld, x_ld, y_ld, q_ld, s_ld,
-                                           x_grp_cols, x_grp_stride);
+                                           x_grp_cols, x_grp_stride, M);
 }
 template <int ACT, bool I8 = false, bool ROT = false, uint32_t SUB = 1>
 __global__ __launch_bounds__(1024) void r4dchain_gate_quant(R4D_GTQ_PARAMS) {
     r4d_chain_wait_vec();
     gate_quant_fp8_body<ACT, I8, ROT, SUB>(g, x, y, q, s, n, nkb, g_ld, x_ld, y_ld, q_ld, s_ld,
-                                           x_grp_cols, x_grp_stride);
+                                           x_grp_cols, x_grp_stride, M);
     r4d_chain_done();
 }
 #undef R4D_GTQ_PARAMS
@@ -5106,11 +5107,15 @@ static int gate_quant_fp8_emit(long g, long x, long y, long q, long s, int M, in
     const int thr = std::min(nkb, r4d_act_threads(M, n) / (int)kWave) * (int)kWave;
     /* A row is a (token, head) pair: decode heights are 64 tokens of up to 32 heads. */
     const bool ch = chain && rot && M <= 64 * 32;
+    /* Unrotated int8 codes: a prompt chunk of 256, 512 or 2048 rows is a full card. */
+    const uint32_t gx = i8 && !rot ? r4d_cliff_rows((uint32_t)M, 1u, (uint32_t)(thr / (int)kWave))
+                                   : (uint32_t)M;
 #define R4D_GTQ_K(K_)                                                                           \
-    R4D_EMIT(stream, K_, dim3((uint32_t)M), dim3(thr), 0, (const uint16_t*)g,                    \
+    R4D_EMIT(stream, K_, dim3(gx), dim3(thr), 0, (const uint16_t*)g,                             \
              (const uint16_t*)x, (uint16_t*)y, (uint8_t*)q, (float*)s, (uint32_t)n,             \
              (uint32_t)nkb, (uint32_t)g_ld, (uint32_t)x_ld, (uint32_t)y_ld, (uint32_t)q_ld,     \
-             (uint32_t)s_ld, (uint32_t)(x_grp_stride ? x_grp_cols : n), x_grp_stride)
+             (uint32_t)s_ld, (uint32_t)(x_grp_stride ? x_grp_cols : n), x_grp_stride,           \
+             (uint32_t)M)
 /* The rotated int8 forms (128, or IQ8R's 256), plain or chained; else the E4M3 or plain int8 one. */
 #define R4D_GTQ_I(a, I)                                                                         \
     emit_rc = wide ? (ch ? R4D_GTQ_K((r4dchain_gate_quant<a, true, true, 2u>))                  \

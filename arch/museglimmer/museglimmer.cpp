@@ -161,6 +161,7 @@ struct Layer {
     rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
+    rad_op op_gate_q = 0;  /* op_gate_mul with an asymmetric o_proj's int8 pair, in a prompt chunk */
     rad_op op_act_q = 0;   /* silu_mul with an asymmetric down_proj's int8 pair, in a prompt chunk */
 
     /* The layer's calibration inputs (rad_calib_full.h): -1 where the run does not record it. */
@@ -793,6 +794,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         else
             RAD_ARCH_TRY(plain_linear(lay, 4, lay.lo, nm.f("blk.%d.attn_output", l), {src_o},
                                       g.n_embd, q_dim, RAD_SHARD_COL, l, m.b_attn, m.b_h));
+        /* As the feed-forward's gated product below: with o_proj's quantiser in one launch. */
+        if (lay.op_gate_mul && lay.lo.a4 && lay.lo.a4_split < g.max_tok && !m.calib.records(l) &&
+            rad_op_declared(b, "gate_quant_fp8"))
+            lay.op_gate_q = rw(b, RAD_OP_OPT(b, "gate_quant_fp8",
+                                   RAD_PARAMS(RAD_RANGE("M", lay.lo.a4_split + 1, g.max_tok),
+                                              RAD_INT("n", q_dim),
+                                              RAD_INT("group", RAD_SCALE_GROUP),
+                                              RAD_STR("dtype", g.dtype), RAD_STR("act", "sigmoid")),
+                                   RAD_NOWEIGHTS),
+                               {m.b_gate, m.b_attn}, {lay.lo.q8, lay.lo.s8});
 
         if (g.world > 1)
             lay.op_ar = decl_all_reduce(b, g, m.b_h);
@@ -1186,7 +1197,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(m.b_attn, T));
-        if (l.op_gate_mul) {
+        const bool gate_q = l.op_gate_q && T > l.lo.a4_split;
+        if (gate_q) {
+            RAD_ISSUE_N(c, l.op_gate_q, T, brows(m.b_gate, T), brows(m.b_attn, T),
+                        brows(l.lo.q8, T), brows(l.lo.s8, T), RAD_NONE);
+        } else if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {
             RAD_ISSUE_N(c, l.op_sig, T * m.g.n_head, brows(m.b_gate, T), brows(m.b_gate, T));
@@ -1194,6 +1209,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         }
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         if (l.rot & kRotO) l.ro.step(c, m.a_attn, m.b_h, T);
+        else if (gate_q)   l.lo.gemm(c, m.b_h, T);
         else               l.lo.step(c, m.b_attn, m.b_h, T);
         if (m.fuse_junc && l.j_am.fits(T)) {
             l.j_am.step(c, T);
