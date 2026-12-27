@@ -747,6 +747,11 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/rad_perf_tests.cmake "${RAD_PERF_SCRIPT}"
 set_property(DIRECTORY APPEND PROPERTY TEST_INCLUDE_FILES
              ${CMAKE_CURRENT_BINARY_DIR}/rad_perf_tests.cmake)
 
+# Two fake devices, for the case that swaps experts on a second card.
+if(TEST place_test)
+  set_property(TEST place_test APPEND PROPERTY ENVIRONMENT "RADIANCE_HOST_DEVICES=2")
+endif()
+
 if(TARGET libr3d)
   add_executable(r3d_iqr_device_test r3d_iqr_device_test.cpp)
   target_link_libraries(r3d_iqr_device_test PRIVATE ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})

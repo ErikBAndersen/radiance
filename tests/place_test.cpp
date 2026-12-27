@@ -1953,7 +1953,8 @@ TEST(a_read_ahead_never_takes_a_pooled_unit_of_the_layer_about_to_run) {
     CHECK_EQ(r.fs.waits(), waits + 1);
 }
 
-TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
+/* Promotions and demotions on card `device`, down to the bytes that arrive. */
+static void swap_through_the_shadow_slots(int device) {
     HeatFixture hf;
     HeatEngine h;
     HeatParams hp;
@@ -1965,7 +1966,7 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
 
     RadStream compute = nullptr;
     CHECK_OK(rad_stream_create(&compute, 0));
-    CHECK_OK(m.bind_compute_stream(compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute, device));
 
     const int32_t hot = hf.unit_of_expert(4);
     const rad_weight hw = hf.plan.units[(size_t)hot].weights.front();
@@ -1975,7 +1976,7 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
      * the promoted slot through the card, where a DMA copy that bypasses the L2 would leave the
      * slot's previous bytes visible without its system-scope acquire. */
     REQUIRE(h.tier(hot) == Tier::HostPinned);
-    if (!rad::device_is_host() && rad_xp_supported(0)) CHECK(m.dma_active());
+    if (!rad::device_is_host() && rad_xp_supported(device)) CHECK(m.dma_active());
     constexpr int64_t kCheck = 64 << 10;
     std::vector<uint8_t> want((size_t)kCheck);
     for (int64_t i = 0; i < kCheck; ++i) want[(size_t)i] = (uint8_t)(i * 31 + 7);
@@ -2038,6 +2039,20 @@ TEST(mover_promotes_and_demotes_through_the_shadow_slots) {
 
     (void)m.detach_compute();
     rad_stream_destroy(compute);
+}
+
+TEST(mover_promotes_and_demotes_through_the_shadow_slots) { swap_through_the_shadow_slots(0); }
+
+/* As a tensor-parallel rank has it: on the second card, and with an engine's slab, which is elastic
+ * memory where the device has any. */
+TEST(mover_swaps_on_a_second_card_from_an_engines_slab) {
+    if (rad_dev_count() < 2) SKIP("one device");
+    CHECK_OK(rad_dev_set(1));
+    {
+        EngineScope es(1, "place_test");
+        swap_through_the_shadow_slots(1);
+    }
+    CHECK_OK(rad_dev_set(0));
 }
 
 /* Teardown with copies still in flight: the mover is detached right after it issues a dispatch's
