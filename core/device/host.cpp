@@ -486,7 +486,9 @@ void* h_host_ptr(void* p) {
     AllocRec r;
     return alloc_find(p, &r) ? p : nullptr;
 }
-void* h_device_ptr(void* p) { return h_host_ptr(p); }
+bool vmem_reserved(const void* addr);
+/* An elastic reservation is its own device address too, as on a card. */
+void* h_device_ptr(void* p) { return p && vmem_reserved(p) ? p : h_host_ptr(p); }
 
 int h_stream_create(RadStream* out, int high_priority) {
     if (!out) return RAD_E_INVAL;
@@ -853,6 +855,12 @@ int vmem_device_of(const void* addr) {
     if (it == g_vres.begin()) return t_device;
     --it;
     return (const char*)addr < it->second.end ? it->second.device : t_device;
+}
+
+bool vmem_reserved(const void* addr) {
+    std::lock_guard<std::mutex> lk(g_vres_mu);
+    auto it = g_vres.upper_bound((const char*)addr);
+    return it != g_vres.begin() && (const char*)addr < std::prev(it)->second.end;
 }
 
 void* h_vmem_reserve(int64_t bytes, int64_t align) {

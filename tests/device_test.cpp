@@ -1430,6 +1430,27 @@ TEST(a_committed_range_is_backed_and_keeps_its_address) {
     CHECK_EQ(std::memcmp(v.base(), expect, sizeof expect), 0);
 }
 
+/* The mover sends copies to a card's DMA queue only when its slab, which lies in elastic memory, has
+ * a device address. The second card's must have one as the first card's does. */
+TEST(elastic_memory_is_its_own_device_address_on_every_card) {
+    if (!need_vmem()) return;
+    int seen = 0;
+    for (int d = 0; d < rad_dev_count(); ++d) {
+        CHECK_OK(rad_dev_set(d));
+        const int64_t g = rad::VMem::granularity();
+        if (g <= 0) continue;           /* this card runs without it */
+        rad::VMem v;
+        CHECK_OK(v.reserve(2 * g));
+        CHECK_OK(v.commit(0, 2 * g));
+        char* const base = (char*)v.base();
+        CHECK_EQ(rad_dev_device_ptr(base), (void*)base);
+        CHECK_EQ(rad_dev_device_ptr(base + g + 256), (void*)(base + g + 256));
+        ++seen;
+    }
+    CHECK_OK(rad_dev_set(0));
+    CHECK(seen > 0);
+}
+
 TEST(commit_rounds_outward_and_decommit_rounds_inward) {
     if (!need_vmem()) return;
     const int64_t g = rad::VMem::granularity();

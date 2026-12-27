@@ -5956,7 +5956,12 @@ void a_free(void* p, int kind) {
 void* (*g_hip_host_ptr)(void*) = nullptr;
 void* (*g_hip_device_ptr)(void*) = nullptr;
 void* a_host_ptr(void* p) { return pinned_range(p, nullptr, nullptr) ? p : g_hip_host_ptr(p); }
-void* a_device_ptr(void* p) { return pinned_range(p, nullptr, nullptr) ? p : g_hip_device_ptr(p); }
+/* The same holds for the engine's own reservations (a_vmem_reserve), and HIP must not be asked about
+ * them: they are HSA's, HIP has no object for one, and its substitute answers on device 0 but
+ * returns nothing for a range on any other card. */
+void* a_device_ptr(void* p) {
+    return pinned_range(p, nullptr, nullptr) || vres_ord(p) >= 0 ? p : g_hip_device_ptr(p);
+}
 
 /* ------------------------------------------------------------------ plugin device code */
 
