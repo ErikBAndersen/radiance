@@ -2960,8 +2960,9 @@ namespace {
 /* A three-block cut of llama.cpp's nemotron_h_moe GGUF (convert_hf_to_gguf.py's NemotronHModel,
  * then llama-quantize): a Mamba-2 block, an MoE block and an attention block, each tensor at a
  * type Cascade-3's Q5_K_M holds it in (Q5_1 and Q8_0 linears, F32 vectors), the expert stacks
- * one of them at the four dimensions llama-quantize writes. Small widths: 2 Mamba heads of 4 in
- * 2 groups of state 2, 4 experts of 32, 2 query heads over 1 KV head of 4. */
+ * one of them, the vectors and the convolution at the four dimensions llama-quantize writes.
+ * Small widths: 2 Mamba heads of 4 in 2 groups of state 2, 4 experts of 32, 2 query heads over
+ * 1 KV head of 4. */
 struct NemoGguf {
     std::vector<GKv> kvs;
     std::vector<GTensor> ts;
@@ -3015,20 +3016,20 @@ NemoGguf nemo_gguf() {
     g.kvs.push_back({ "tokenizer.ggml.tokens", 9, 0, { "a", "b", "c", "<s>", "</s>", "x", "y", "z" } });
     g.ts = {
         random_blocks("token_embd.weight", 8, { 64, 8 }, 1),
-        f32_tensor("output_norm.weight", { 64 }),
+        f32_tensor("output_norm.weight", { 64, 1, 1, 1 }),
         random_blocks("output.weight", 8, { 64, 8 }, 2),
-        f32_tensor("blk.0.attn_norm.weight", { 64 }),
+        f32_tensor("blk.0.attn_norm.weight", { 64, 1, 1, 1 }),
         random_blocks("blk.0.ssm_in.weight", 7, { 64, 26 }, 3),     /* z 8 | xBC 16 | dt 2 */
-        f32_tensor("blk.0.ssm_conv1d.weight", { 4, 16 }),
-        f32_tensor("blk.0.ssm_conv1d.bias", { 16 }),
-        f32_tensor("blk.0.ssm_dt.bias", { 2 }),
+        f32_tensor("blk.0.ssm_conv1d.weight", { 4, 16, 1, 1 }),
+        f32_tensor("blk.0.ssm_conv1d.bias", { 16, 1, 1, 1 }),
+        f32_tensor("blk.0.ssm_dt.bias", { 2, 1, 1, 1 }),
         f32_tensor("blk.0.ssm_a", { 1, 2 }, { -1.5f, -0.25f }),
         f32_tensor("blk.0.ssm_d", { 1, 2 }),
         f32_tensor("blk.0.ssm_norm.weight", { 4, 2 }),
         f32_tensor("blk.0.ssm_out.weight", { 8, 64 }),
-        f32_tensor("blk.1.attn_norm.weight", { 64 }),
+        f32_tensor("blk.1.attn_norm.weight", { 64, 1, 1, 1 }),
         f32_tensor("blk.1.ffn_gate_inp.weight", { 64, 4 }),
-        f32_tensor("blk.1.exp_probs_b.bias", { 4 }),
+        f32_tensor("blk.1.exp_probs_b.bias", { 4, 1, 1, 1 }),
         random_blocks("blk.1.ffn_up_exps.weight", 7, { 64, 32, 4 }, 4),
         random_blocks("blk.1.ffn_down_exps.weight", 8, { 32, 64, 4, 1 }, 5),
         random_blocks("blk.1.ffn_up_shexp.weight", 7, { 64, 64 }, 6),

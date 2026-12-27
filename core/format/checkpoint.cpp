@@ -7420,10 +7420,14 @@ int Checkpoint::nemotronh_layouts() {
         s.bytes = t.bytes;
         out.push_back(std::move(s));
     };
+    /* A vector under `name`, [n] as in the release: a rank takes its share of it by element. */
+    auto put_vec = [&](const SrcTensor& t, std::string name) {
+        put(t, std::move(name), squeezed(t.shape, 1));
+    };
     for (const SrcTensor& t : tensors_) {
         const std::string& n = t.name;
         if (n == "token_embd.weight") { put(t, "backbone.embeddings.weight"); continue; }
-        if (n == "output_norm.weight") { put(t, "backbone.norm_f.weight"); continue; }
+        if (n == "output_norm.weight") { put_vec(t, "backbone.norm_f.weight"); continue; }
         if (n == "output.weight") { put(t, "lm_head.weight"); continue; }
         long long l = -1;
         int used = 0;
@@ -7435,12 +7439,12 @@ int Checkpoint::nemotronh_layouts() {
         const std::string rest = n.substr((size_t)used);
         const char kind = pattern[(size_t)l];
         const std::string pre = fmt("backbone.layers.%lld.", l), mx = pre + "mixer.";
-        if (rest == "attn_norm.weight") { put(t, pre + "norm.weight"); continue; }
+        if (rest == "attn_norm.weight") { put_vec(t, pre + "norm.weight"); continue; }
         if (kind == 'M') {
             if (rest == "ssm_in.weight") { put(t, mx + "in_proj.weight"); continue; }
             if (rest == "ssm_conv1d.weight") { put(t, mx + "conv1d.weight"); continue; }
-            if (rest == "ssm_conv1d.bias") { put(t, mx + "conv1d.bias"); continue; }
-            if (rest == "ssm_dt.bias") { put(t, mx + "dt_bias"); continue; }
+            if (rest == "ssm_conv1d.bias") { put_vec(t, mx + "conv1d.bias"); continue; }
+            if (rest == "ssm_dt.bias") { put_vec(t, mx + "dt_bias"); continue; }
             if (rest == "ssm_d") { put(t, mx + "D", { t.numel() }); continue; }
             if (rest == "ssm_norm.weight") { put(t, mx + "norm.weight", { t.numel() }); continue; }
             if (rest == "ssm_out.weight") { put(t, mx + "out_proj.weight"); continue; }
@@ -7475,7 +7479,7 @@ int Checkpoint::nemotronh_layouts() {
         } else if (kind == 'E') {
             if (rest == "ffn_gate_inp.weight") { put(t, mx + "gate.weight"); continue; }
             if (rest == "exp_probs_b.bias") {
-                put(t, mx + "gate.e_score_correction_bias");
+                put_vec(t, mx + "gate.e_score_correction_bias");
                 continue;
             }
             if (rest == "ffn_up_shexp.weight") { put(t, mx + "shared_experts.up_proj.weight"); continue; }
