@@ -102,10 +102,12 @@ __global__ __launch_bounds__(THR) void rmsnorm_quant_i8_kernel(
     const uint16_t* __restrict__ x, uint16_t* __restrict__ res, const void* __restrict__ w,
     const void* __restrict__ wp, const void* __restrict__ sc, uint32_t sc_f32,
     signed char* __restrict__ q, float* __restrict__ S, uint16_t* __restrict__ yo,
-    uint32_t n, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) {
+    uint32_t n, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld,
+    uint32_t M) {
     extern __shared__ uint16_t ybuf[];
     __shared__ float l1[THR / kWave], l2[THR / kWave], lm[THR / kWave];
     const uint32_t row = blockIdx.x;
+    if (row >= M) return;   // a row the launch added past the full-card cliff (gen_cliff_rows)
     const uint16_t* __restrict__ xr = x + (size_t)row * x_ld;
 
     float s1 = 0.0f;
@@ -276,10 +278,11 @@ static int rad_rmsnorm_quant_i8(const RadArgs* a, RadStream stream, bool grp) {
                   : 0;
 
 #define GEN_RQI8_T(WF, RS, PO, SC, T, G) emit_rc = GEN_EMIT(stream,                              \
-    (rmsnorm_quant_i8_kernel<WF, RS, PO, SC, T, G>), dim3((uint32_t)M), dim3(T), lds,            \
+    (rmsnorm_quant_i8_kernel<WF, RS, PO, SC, T, G>),                                             \
+    dim3(gen_cliff_rows((uint32_t)M, 1u, T / kWave)), dim3(T), lds,                              \
     (const uint16_t*)gen_p(x), (uint16_t*)gen_wp(rs), gen_p(w), gen_p(wp), gen_p(sc), scf,       \
     (signed char*)gen_wp(q), (float*)gen_wp(s), (uint16_t*)gen_wp(y), (uint32_t)n, eps, wadd,    \
-    (uint32_t)xp, (uint32_t)rp, (uint32_t)yp)
+    (uint32_t)xp, (uint32_t)rp, (uint32_t)yp, (uint32_t)M)
 #define GEN_RQI8_R(WF, RS, PO, SC, T, E, G) emit_rc = GEN_EMIT(stream,                           \
     (rmsnorm_quant_i8_reg_kernel<WF, RS, PO, SC, T, E, G>), dim3((uint32_t)M), dim3(T), lds,     \
     (const uint16_t*)gen_p(x), (uint16_t*)gen_wp(rs), gen_p(w), gen_p(wp), gen_p(sc), scf,       \

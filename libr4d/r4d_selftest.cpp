@@ -18406,10 +18406,11 @@ static void rmsnorm_quant_i8_numeric(const Plugin& pl, bool grp = false) {
      * 0 re-reads the row each pass; both must leave the chain's bytes. */
     struct RqCase { int64_t M; int reg; };
     /* 40 and 64 rows: the 512-thread width, its register form and its re-read form */
-    /* ...and at quant_act_i8g's grid a prefill height besides (the 256-thread width) */
+    /* ...and at quant_act_i8g's grid two prefill heights besides (the 256-thread width); 256 rows
+     * are a full card, where the launch adds an idle row (gen_cliff_rows) */
     for (const RqCase rqc : { RqCase{ 1, 1 }, RqCase{ 8, 1 }, RqCase{ 8, 0 }, RqCase{ 40, 1 },
-                              RqCase{ 40, 0 }, RqCase{ 64, 1 }, RqCase{ 200, 1 } }) {
-        if (rqc.M == 200 && !grp) continue;
+                              RqCase{ 40, 0 }, RqCase{ 64, 1 }, RqCase{ 200, 1 }, RqCase{ 256, 1 } }) {
+        if (rqc.M >= 200 && !grp) continue;
         const int64_t M = rqc.M;
         const std::string form = rqc.reg ? "" : " (re-read form)";
         const int64_t K = 5376;   /* Gemma 4 31B's hidden width: 336 sixteen-byte k steps */
