@@ -2657,7 +2657,7 @@ static const RadTunable tGemmPrefill[] = {
 };
 
 /* The int4 / int5 x int8 tiled GEMM's one axis (r4d_gemm_wpa8i8_tiled.hip): its tile arm. Arm 0 is
- * the 256x64 prefill tile as it always ran. */
+ * the 256x64 prefill tile. */
 static const int64_t kWpaArm[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
 static const RadTunable tGemmWpa8i8[] = {
   { "arm", kWpaArm, NELEM(kWpaArm), 0,
@@ -5278,13 +5278,13 @@ ROW_DEV("gemm_w4a8i8_tiled", "gemm_nt_q", "gemm",
     "the 4-bit ASYMMETRIC weight x int8 activation GEMM for prefill row counts (z-lab's ParoQuant int4): int8 WMMA over (code - zero), the weight and activation scales folded per 128 of K",
     "N a multiple of 16; K a multiple of 128; the activation scale per (row, 128 of K); weight in the f16 kernel's fragment order; a partitioned weight (pb1/pb2) one launch a part",
     "I8 A (parts side by side) with an f32 scale per (row, part, 128), 4-bit W with an f16 scale and integer zero per 128 K, bf16 C, int32 accumulate per 128 of K",
-    R4D_PRIO_GEMM_SKINNY, cGemmNtW4A8I8, ROW(tGemmWpa8i8), nullptr, nullptr, nullptr, r4d_rad_gemm_w4a8i8_tiled, r4d_rad_gemm_mxfp4a8_tiled_scratch, r4d_rad_layout_w4, r4d_rad_relayout_w4, nullptr, r4d_rad_unrelayout_w4),
+    R4D_PRIO_GEMM_SKINNY, cGemmNtW4A8I8, ROW(tGemmWpa8i8), nullptr, nullptr, nullptr, r4d_rad_gemm_w4a8i8_tiled, r4d_rad_gemm_wpa8i8_tiled_scratch, r4d_rad_layout_w4, r4d_rad_relayout_w4, nullptr, r4d_rad_unrelayout_w4),
 
 ROW_DEV("gemm_w5a8i8_tiled", "gemm_nt_q", "gemm",
     "the 5-bit ASYMMETRIC weight x int8 activation GEMM for prefill row counts (ParoQuant int5): int8 WMMA over (code - zero), the weight and activation scales folded per 128 of K",
     "N a multiple of 16; K a multiple of 128; the activation scale per (row, 128 of K); weight in the int5 kernel's two planes (nibbles, then fifth bits); a partitioned weight (pb1/pb2) one launch a part",
     "I8 A (parts side by side) with an f32 scale per (row, part, 128), 5-bit W with an f16 scale and integer zero per 128 K, bf16 C, int32 accumulate per 128 of K",
-    R4D_PRIO_GEMM_SKINNY, cGemmNtW5A8I8, ROW(tGemmWpa8i8), nullptr, nullptr, nullptr, r4d_rad_gemm_w5a8i8_tiled, r4d_rad_gemm_mxfp4a8_tiled_scratch, r4d_rad_layout_w5, r4d_rad_relayout_w5, nullptr, r4d_rad_unrelayout_w5),
+    R4D_PRIO_GEMM_SKINNY, cGemmNtW5A8I8, ROW(tGemmWpa8i8), nullptr, nullptr, nullptr, r4d_rad_gemm_w5a8i8_tiled, r4d_rad_gemm_wpa8i8_tiled_scratch, r4d_rad_layout_w5, r4d_rad_relayout_w5, nullptr, r4d_rad_unrelayout_w5),
 
 ROW_DEV("gemm_w8a16_nt_m64", "gemm_nt_q", "gemm",
     "skinny GEMM with an 8-bit weight, 16x16x16 WMMA, split-K reduced in LDS",

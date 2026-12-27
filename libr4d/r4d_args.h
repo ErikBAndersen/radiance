@@ -387,7 +387,7 @@ struct R4dTileCfg { int variant; int bm; int bn; };
 struct R4dMxTileCfg { int tn; };
 
 /* The int4/int5 x int8 tiled GEMM's tile arm (r4d_gemm_wpa8i8_tiled.hip, WPT_ARMS). Arm 0 is the
- * prefill tile as it always ran; the others serve the decode band above the skinny kernel's 64 rows. */
+ * prefill tile; the others serve the decode band above the skinny kernel's 64 rows. */
 struct R4dWpaCfg { int arm; };
 
 /* The MXFP4 decode GEMM's split-K width, K slab and weight-load hint. 0 on each is the rule in

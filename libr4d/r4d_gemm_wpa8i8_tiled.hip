@@ -25,9 +25,9 @@
 // The weight words a thread stages (the nibbles, the fifth bits, the zero word) are loaded a slab ahead,
 // into registers, right after the staging barrier, so their DRAM round trip runs under the slab's WMMAs
 // instead of in front of the next unpack (as r4d_gemm_mxfp4a8_tiled.hip does). The slab's weight scales
-// are loaded after the WMMAs, just before the fold: held from the top of the slab next to the words they
-// need 240+ VGPRs (spills, and 5 waves a SIMD instead of 6); loaded late the kernel is 224 (4-bit) / 227
-// (5-bit) VGPRs, no spills. Same fold, same WMMA order: bit for bit.
+// are loaded after the WMMAs, just before the fold: held from the top of the slab next to the words, a
+// 256 x 64 tile needs 240+ VGPRs (spills, and 5 waves a SIMD instead of 6); loaded late it stays at 6
+// waves without spills. Same fold, same WMMA order: bit for bit.
 //
 // Staging: for a code byte c (0..31) and zero z (0..31), (c | 0x80) - z = 128 + (c - z) never drops
 // below 97 or borrows across bytes, and XOR 0x80 gives the two's complement byte of (c - z). Three ALU
@@ -49,15 +49,16 @@
 
 #define R4D_WPT_PAD   8         // LDS row pad: 16 lanes reading rows 136 B apart
 #define R4D_WPT_LBK   128       // one scale group a slab
+#define R4D_WPT_GSM   4         // arm 0: row blocks walked together per column block
 
 // Tile arms (the row's `arm` axis): TM x TN fragments a wave, WM x WN waves a block. Arm 0 is the
-// prefill tile (256 x 64, eight waves). A prefill chunk fills it; a decode step of 32..256 rows does
-// not: its time is the weight's trip through the block, flat in M, and a 256-row block over 128 rows
-// computes half padding. The smaller arms cut BM to the batch and BN with it, multiplying the blocks a
-// narrow N gets (N / 64 = 80 at N = 5120 is a third of the card). Each arm needs 2 * TN % WM == 0
-// (the weight slab splits evenly over the block's threads).
+// prefill tile (256 x 64, eight waves), a kernel of its own (r4d_gemm_wpa8i8_prompt_kernel). A prefill
+// chunk fills it; a decode step of 32..256 rows does not: its time is the weight's trip through the
+// block, flat in M, and a 256-row block over 128 rows computes half padding. The smaller arms cut BM to
+// the batch and BN with it, multiplying the blocks a narrow N gets (N / 64 = 80 at N = 5120 is a third
+// of the card). Each arm needs 2 * TN % WM == 0 (the weight slab splits evenly over the block's threads).
 #define WPT_ARMS(X) \
-  X(0, 4, 2, 4, 2) X(1, 4, 2, 2, 4) X(2, 4, 2, 2, 2) X(3, 4, 1, 2, 2) \
+  X(1, 4, 2, 2, 4) X(2, 4, 2, 2, 2) X(3, 4, 1, 2, 2) \
   X(4, 2, 2, 2, 4) X(5, 2, 2, 2, 2) X(6, 2, 1, 2, 2) X(7, 2, 2, 1, 4) X(8, 2, 1, 1, 2)
 
 typedef int      wpt_v2i  __attribute__((ext_vector_type(2)));
@@ -276,6 +277,256 @@ static void wpa8i8_launch(long at, long ascale, long wq, long whi, long wsz, lon
 #undef X
 }
 
+// ---- the prompt tile ----------------------------------------------------------------------------
+// Arm 0, 256 x 64: the kernel above at (4, 2, 4, 2) in WMMA order and fold, so the same bits, with less
+// around the matrix work. Its int4 K loop issues 160 VALU instructions to 64 WMMAs; the kernel above
+// issues 205 there (both with VOPD pairing on), most of them the fold: v_cvt_f32_i32 and
+// v_fma_mix_f32 have no dual-issue form on gfx1201.
+//
+//   * The int32 accumulator starts a slab at 0x4B400000, the float 3 * 2^22, so its bits read as a
+//     float are 12582912 + sum while |sum| < 2^22 (here at most 128 * 31 * 128), and subtracting
+//     the bias gives (float)sum exactly. The weight scale is widened to f32 once a slab. The fold is
+//     then v_sub, v_mul, v_fmac, each of which pairs (v_dual_*).
+//   * The activation scales come from the re-tile, 16 rows' values of one group side by side
+//     (64 bytes a fragment). Read from the row-major grid, every lane of a wave touches its own
+//     cache line for 4 bytes: as many lines as the activation itself.
+//   * A global address is a wave-uniform base plus a 32-bit lane offset, not a 64-bit pointer a lane.
+//   * The grid is walked R4D_WPT_GSM row blocks at a time per column block, so the blocks that share
+//     weight run together and the weight is read from memory once a group instead of once a row block.
+
+// The re-tile of the activation (r4d_mxfp4a8_tile_a's layout) and, behind it, of its scales:
+// [M/16][K/128][16] floats, rows past M repeating the last one.
+__global__ __launch_bounds__(256) void r4d_wpa8i8_retile_kernel(
+    const unsigned char* __restrict__ A, const float* __restrict__ As, unsigned char* __restrict__ AT,
+    float* __restrict__ AsT, int M, int K, int lda, int as_rs, unsigned a_blocks) {
+  const int ks = K / 16, nsz = K / R4D_WPT_LBK, Mt = (M + 15) >> 4;
+  if (blockIdx.x < a_blocks) {
+    const long long o = (long long)blockIdx.x * 256 + threadIdx.x;
+    if (o >= (long long)Mt * ks * 32) return;
+    const int lane = (int)(o & 31);
+    const long long f = o >> 5;
+    const int r = (int)(f / ks) * 16 + (lane & 15), k = (int)(f % ks) * 16 + (lane >> 4) * 8;
+    wpt_v2i v = { 0, 0 };
+    if (r < M) v = *(const wpt_v2i*)(A + (size_t)r * lda + k);
+    *(wpt_v2i*)(AT + o * 8) = v;
+    return;
+  }
+  const long long o = (long long)(blockIdx.x - a_blocks) * 256 + threadIdx.x;
+  if (o >= (long long)Mt * nsz * 16) return;
+  const long long f = o >> 4;
+  const int r = (int)(f / nsz) * 16 + (int)(o & 15), g = (int)(f % nsz);
+  AsT[o] = As[(size_t)(r < M ? r : M - 1) * as_rs + g];
+}
+
+static long long wpa8i8_a_bytes(long long M, long long K) { return (M + 15) / 16 * 16 * K; }
+static long long wpa8i8_as_bytes(long long M, long long K) { return (M + 15) / 16 * 16 * (K / R4D_WPT_LBK) * 4; }
+
+// A load at a wave-uniform base plus a 32-bit byte offset, the form a global load addresses directly.
+// The slab's part of the offset is added in 32 bits too: as a 64-bit sum the compiler carries a pointer
+// a lane round the K loop, two adds and a wait on the carry for every load.
+template <class T>
+static __device__ __forceinline__ const T* wpt_at(const unsigned char* base, unsigned off) {
+  return (const T*)(base + (size_t)off);
+}
+
+template <int BITS>
+__global__ __launch_bounds__(256) void r4d_gemm_wpa8i8_prompt_kernel(
+    const unsigned char* __restrict__ AT, const float* __restrict__ AsT,
+    const unsigned* __restrict__ Wq, const unsigned* __restrict__ Whi, const unsigned* __restrict__ Wsz,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int ldc) {
+  constexpr int TM = 4, TN = 2, WM = 4, WN = 2, GSM = R4D_WPT_GSM;
+  constexpr int NTHR = WM * WN * 32, BMF = WM * TM * 16;
+  constexpr int LBK = R4D_WPT_LBK, NS = LBK / 16, STR = LBK + R4D_WPT_PAD, BNF = WN * TN * 16;
+  constexpr int NTILES_T = BNF / 16, TOT_SLOTS = NTILES_T * NS * 32;
+  constexpr int NW = TOT_SLOTS / 4 / NTHR;
+  static_assert(NW * NTHR * 4 == TOT_SLOTS, "the W tile must split evenly over the block");
+  constexpr int kBias = 0x4B400000;
+  constexpr float kBiasF = 12582912.0f;
+  __shared__ unsigned char sW[BNF * STR];
+
+  const unsigned tid = threadIdx.x, lane = tid & 31;
+  const int wave = __builtin_amdgcn_readfirstlane((int)(tid >> 5));
+  const int wm = wave / WN, wn = wave % WN;
+  const unsigned col = lane & 15, half = lane >> 4;
+  const int kb8 = (int)half * 8;
+  const int nb_ = gridDim.x, lin = blockIdx.y * nb_ + blockIdx.x;
+  const int first = lin / (GSM * nb_) * GSM, r = lin - first * nb_;
+  const int gm = min((int)gridDim.y - first, GSM);
+  const int by = __builtin_amdgcn_readfirstlane(first + r % gm);
+  const int bx = __builtin_amdgcn_readfirstlane(r / gm);
+  const int m0 = by * BMF, n0 = bx * BNF;
+  const int ksteps = K / 16, kpb = K / 64, Mt = (M + 15) >> 4, nsz = K / LBK;
+  const int nt0 = n0 >> 4, ntile_last = N / 16 - 1;
+
+  const unsigned char* abase[TM];
+  const unsigned char* sbase[TM];
+#pragma unroll
+  for (int i = 0; i < TM; ++i) {
+    int mt = (m0 >> 4) + wm * TM + i;
+    mt = mt < Mt - 1 ? mt : Mt - 1;
+    abase[i] = AT + (size_t)mt * (size_t)ksteps * 256;
+    sbase[i] = (const unsigned char*)AsT + (size_t)mt * (size_t)nsz * 64;
+  }
+
+  // This lane's weight reads, as byte offsets from the block's first n-tile.
+  const unsigned char* const wq0 = (const unsigned char*)Wq + (size_t)nt0 * kpb * 512;
+  const unsigned char* const wh0 = (const unsigned char*)Whi + (size_t)nt0 * kpb * 128;
+  const unsigned char* const wz0 = (const unsigned char*)Wsz + (size_t)nt0 * nsz * 64;
+  unsigned oq[NW], oh[NW], oz[NW], od[NW];
+#pragma unroll
+  for (int it = 0; it < NW; ++it) {
+    const unsigned idx = it * NTHR + tid, wl = idx & 31, wkb = (idx >> 5) & 1, ntl = idx >> 6;
+    const unsigned t = min((int)ntl, ntile_last - nt0);
+    oq[it] = (t * (unsigned)kpb + wkb) * 512 + wl * 16;
+    oh[it] = (t * (unsigned)kpb + wkb) * 128 + wl * 4;
+    oz[it] = t * (unsigned)nsz * 64 + (wl & 15) * 4;
+    od[it] = (ntl * 16 + (wl & 15)) * STR + wkb * 64 + (wl >> 4) * 4;
+  }
+  // and of its fold's weight scales: eight columns of each of the wave's n-tiles
+  unsigned os[TN];
+#pragma unroll
+  for (int j = 0; j < TN; ++j)
+    os[j] = (unsigned)min(wn * TN + j, ntile_last - nt0) * (unsigned)nsz * 64 + half * 32;
+
+  float tot[TM][TN][8];
+#pragma unroll
+  for (int i = 0; i < TM; ++i)
+#pragma unroll
+    for (int j = 0; j < TN; ++j)
+#pragma unroll
+      for (int e = 0; e < 8; ++e) tot[i][j][e] = 0.f;
+
+  wpt_u4 wvn[NW];
+  unsigned hbn[NW], szn[NW];
+  // A slab past the last re-reads the last: an unconditional load needs no path merge, where the
+  // compiler would have to wait for every load in flight.
+  auto wload = [&](int g_) {
+    const int g = g_ < nsz ? g_ : nsz - 1;
+#pragma unroll
+    for (int it = 0; it < NW; ++it) {
+      wvn[it] = *wpt_at<wpt_u4>(wq0, (unsigned)g * 1024 + oq[it]);
+      if constexpr (BITS == 5) hbn[it] = *wpt_at<unsigned>(wh0, (unsigned)g * 256 + oh[it]);
+      szn[it] = *wpt_at<unsigned>(wz0, (unsigned)g * 64 + oz[it]);
+    }
+  };
+  auto stage = [&]() {
+#pragma unroll
+    for (int it = 0; it < NW; ++it) {
+      const wpt_u4 wv = wvn[it];
+      const unsigned hb4 = BITS == 5 ? hbn[it] : 0u;
+      const unsigned zz = ((szn[it] >> 16) & 0x1Fu) * 0x01010101u;
+      unsigned char* const d0 = &sW[od[it]];
+#pragma unroll
+      for (int s_ = 0; s_ < 4; ++s_) {
+        const unsigned w = wv[s_];
+        unsigned cl = w & 0x0F0F0F0Fu, ch = (w >> 4) & 0x0F0F0F0Fu;
+        if constexpr (BITS == 5) {
+          const unsigned hb = (hb4 >> (8 * s_)) & 0xFFu;
+          cl |= wpt_spread16(hb & 15u);
+          ch |= wpt_spread16(hb >> 4);
+        }
+        *(unsigned*)(d0 + s_ * 16) = wpt_sub_zero(cl, zz);
+        *(unsigned*)(d0 + s_ * 16 + 8) = wpt_sub_zero(ch, zz);
+      }
+    }
+  };
+  wload(0);
+
+  for (int g = 0; g < nsz; ++g) {
+    wpt_v2i af[TM][NS];
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+      for (int st = 0; st < NS; ++st)
+        af[i][st] = *(const wpt_v2i*)(abase[i] + (size_t)g * 2048 + (size_t)(lane * 8) + st * 256);
+    float sa[TM];
+#pragma unroll
+    for (int i = 0; i < TM; ++i) sa[i] = *wpt_at<float>(sbase[i], (unsigned)g * 64 + col * 4);
+    stage();
+    lds_barrier();
+    wload(g + 1);
+
+    wpt_v8i gacc[TM][TN];
+#pragma unroll
+    for (int step = 0; step < NS; ++step) {
+      wpt_v2i wf[TN];
+#pragma unroll
+      for (int j = 0; j < TN; ++j) {
+        const unsigned char* p = &sW[(wn * TN * 16 + j * 16 + col) * STR + step * 16 + kb8];
+        wf[j][0] = *(const int*)p; wf[j][1] = *(const int*)(p + 4);
+      }
+      __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+      for (int i = 0; i < TM; ++i)
+#pragma unroll
+        for (int j = 0; j < TN; ++j)
+          gacc[i][j] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+              true, wf[j], true, af[i][step], step == 0 ? (wpt_v8i)(kBias) : gacc[i][j], false);
+    }
+    float ws[TN][8];
+#pragma unroll
+    for (int j = 0; j < TN; ++j) {
+      const wpt_u4* p = wpt_at<wpt_u4>(wz0, (unsigned)g * 64 + os[j]);
+      const wpt_u4 v0 = p[0], v1 = p[1];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        ws[j][e] = __half2float(__ushort_as_half((unsigned short)((e < 4 ? v0[e] : v1[e - 4]) & 0xFFFFu)));
+        asm("" : "+v"(ws[j][e]));   // else the widening contracts into v_fma_mix_f32, which never pairs
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < TM; ++i)
+#pragma unroll
+      for (int j = 0; j < TN; ++j) {
+        float f[8], p[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) f[e] = __int_as_float(gacc[i][j][e]) - kBiasF;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) p[e] = sa[i] * ws[j][e];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) tot[i][j][e] = __builtin_fmaf(f[e], p[e], tot[i][j][e]);
+      }
+    lds_barrier();
+  }
+
+#pragma unroll
+  for (int j = 0; j < TN; ++j) {
+    const int nb = n0 + wn * TN * 16 + j * 16 + kb8;
+    if (nb >= N) continue;
+#pragma unroll
+    for (int i = 0; i < TM; ++i) {
+      const int m = m0 + wm * TM * 16 + i * 16 + (int)col;
+      if (m >= M) continue;
+      union { __hip_bfloat16 h[8]; wpt_u4 v; } o;
+#pragma unroll
+      for (int e = 0; e < 8; ++e) o.h[e] = (__hip_bfloat16)tot[i][j][e];
+      *(wpt_u4*)(C + (size_t)m * ldc + nb) = o.v;
+    }
+  }
+}
+
+template <int BITS>
+static void wpa8i8_prompt_launch(long a, long ascale, long at, long wq, long whi, long wsz, long c, int M,
+                                 int K, int N, int lda, int as_rs, long stream, int ldc) {
+  if (M < 1 || N < 16 || N % 16 || K % R4D_WPT_LBK)
+    throw std::runtime_error("r4d gemm_wpa8i8_tiled: M >= 1, N a multiple of 16, K a multiple of 128");
+  hipStream_t st = (hipStream_t)stream;
+  const long ast = at + (long)wpa8i8_a_bytes(M, K);
+  const unsigned ab = (unsigned)((wpa8i8_a_bytes(M, K) / 8 + 255) / 256);
+  const unsigned sb = (unsigned)((wpa8i8_as_bytes(M, K) / 4 + 255) / 256);
+  hipLaunchKernelGGL(r4d_wpa8i8_retile_kernel, dim3(ab + sb), dim3(256), 0, st, (const unsigned char*)a,
+                     (const float*)ascale, (unsigned char*)at, (float*)ast, M, K, lda, as_rs, ab);
+  hipLaunchKernelGGL((r4d_gemm_wpa8i8_prompt_kernel<BITS>), dim3((N + 63) / 64, (M + 255) / 256), dim3(256), 0,
+                     st, (const unsigned char*)at, (const float*)ast, (const unsigned*)wq, (const unsigned*)whi,
+                     (const unsigned*)wsz, (__hip_bfloat16*)c, M, K, N, ldc);
+}
+
+// The op's scratch: the re-tiled activation and its scales, one part at a time.
+extern "C" int64_t r4d_rad_gemm_wpa8i8_tiled_scratch(const RadArgs* a) {
+    const long long M = r4d_geti_or(a, "M", 0), K = r4d_geti_or(a, "K", 0);
+    return (int64_t)(wpa8i8_a_bytes(M, K) + wpa8i8_as_bytes(M, K));
+}
+
 // ============================================================== the plugin ABI entry points
 // The row-major int8 activation is re-tiled into the op's scratch (one part at a time) and the GEMM
 // reads it there, as in mxfp4a8_tiled, including one launch per part of a partitioned weight.
@@ -296,13 +547,25 @@ static int wpa8i8_dispatch(const RadArgs* a, RadStream s) {
     if (as_group != 128) return R4D_NO(RAD_E_SHAPE);       // one scale a (row, 128): the slab
     R4dWpaCfg cfg;
     r4d_cfg_wpa8i8(a, &cfg);
-    if (!wpa8i8_arm_ok(cfg.arm)) return R4D_NO(RAD_E_INVAL);
-    const long long slab = r4d_mxfp4a8_tile_a_bytes((int)g.M, (int)g.K);
+    const bool prompt = cfg.arm == 0;
+    if (!prompt && !wpa8i8_arm_ok(cfg.arm)) return R4D_NO(RAD_E_INVAL);
+    const long long slab = prompt ? wpa8i8_a_bytes(g.M, g.K) + wpa8i8_as_bytes(g.M, g.K)
+                                  : r4d_mxfp4a8_tile_a_bytes((int)g.M, (int)g.K);
     if (!a->scratch || a->scratch_bytes < slab) return R4D_NO(RAD_E_INVAL);
     const long long kb = g.K / 128;
     const long at = (long)(uintptr_t)a->scratch;
     for (int p = 0; p < mp.n; ++p) {
         const long long n0 = mp.n0[p], np = mp.n1[p] - mp.n0[p];
+        if (prompt) {
+            R4D_TRY("gemm_wpa8i8_tiled",
+                wpa8i8_prompt_launch<BITS>(r4d_addr(g.a) + p * g.K, r4d_addr(g.ascale) + p * kb * 4, at,
+                                    r4d_addr(g.b) + n0 * g.K / 2,
+                                    BITS == 5 ? r4d_addr(g.b) + g.N * g.K / 2 + n0 * g.K / 8 : 0L,
+                                    r4d_addr(g.bscale) + (n0 / 16) * kb * 16 * 4,
+                                    r4d_addr(g.y) + n0 * 2, (int)g.M, (int)g.K, (int)np,
+                                    (int)(mp.lda ? mp.lda : g.K), as_rs, (long)(uintptr_t)s, (int)g.N));
+            continue;
+        }
         R4D_TRY("gemm_wpa8i8_tiled",
             r4d_mxfp4a8_tile_a(r4d_addr(g.a) + p * g.K, at, (int)g.M, (int)g.K, (long)(uintptr_t)s,
                                (int)(mp.lda ? mp.lda : g.K));

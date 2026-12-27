@@ -655,6 +655,7 @@ int r4d_rad_gemm_w2a8       (const RadArgs*, RadStream);
 int r4d_rad_gemm_mxfp4a8_m64(const RadArgs*, RadStream);
 int r4d_rad_gemm_mxfp4a8_tiled(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_mxfp4a8_tiled_scratch(const RadArgs*);
+int64_t r4d_rad_gemm_wpa8i8_tiled_scratch(const RadArgs*);
 int r4d_rad_gemm_mxfp4a8_decode(const RadArgs*, RadStream);
 int64_t r4d_rad_gemm_mxfp4a8_decode_scratch(const RadArgs*);
 int r4d_rad_gemm_mxfp4a8_gemv(const RadArgs*, RadStream);
