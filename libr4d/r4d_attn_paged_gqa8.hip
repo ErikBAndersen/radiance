@@ -30,6 +30,7 @@ using std::max;
 #include "r4d_attn_prefill_h256_gqa6.hip"
 #include "r4d_attn_decode_h256_gqa6.hip"
 #include "r4d_attn_prefill_split.h"
+#include "r4d_attn_prefill_h128_i8.h"
 #include "rad_kv_i4r.h"   /* the rotated int4 cache's ablation switch (rad_kv_i4r_rot_mask) */
 
 #define CHK8() do { hipError_t e_ = hipGetLastError(); if (e_ != hipSuccess) return -100 - (int)e_; } while (0)
@@ -710,6 +711,24 @@ extern "C" int GQ_SYM(r4d_rad_attn_prefill_h128_gqa, _i8)(const RadArgs* a, RadS
     const int rc = fill_paged_row(a, &r, 128, 2 * 128 + 4);
     if (rc != RAD_OK) return rc;
     r.splits = r4d_prefill_splits(a, &r, G8_P_BQ, G8_P_TILE);
+#if R4D_ATTN_GQA == 16
+    // The same bits from the forms that read each cache fragment for more rows
+    // (r4d_attn_prefill_h128_i8.hip), where the launch does not split its keys.
+    if (r.splits <= 1 && r.q_heads == r.kv_heads * G8_GQA && r.block_size == G8_BLOCK_SIZE) {
+        R4dI8PrefillArgs p{};
+        p.q = (const uint16_t*)r.q;        p.q_rs = (long long)r.q_heads * 128;  p.q_hs = 128;
+        p.kv = (const unsigned char*)r.kv; p.kv_sh = r.kv_head_stride;
+        p.bt = r.block_table;              p.bt_rs = r.max_blocks;
+        p.seqused = r.seqused_k;           p.cu = r.cu_q;
+        p.kdes = r.k_descale;              p.vdes = r.v_descale;
+        p.out = (uint16_t*)r.out;          p.o_rs = p.q_rs;  p.o_hs = 128;
+        p.scale = r.scale;                 p.n_seq = r.num_seqs;  p.q_len = r.q_len;
+        p.max_blocks = r.max_blocks;       p.kv_heads = r.kv_heads;  p.gqa_sh = 4;  p.causal = r.causal;
+        const int e = r4d_attn_prefill_h128_i8_launch(p, r4d_q_total(r), r.kv_block_stride,
+                                                      rad_arg_in(a, AP_KV)->shape[0], r4d_prefill_wgps(a), (hipStream_t)s);
+        if (e <= 0) { g_prefill_last_splits = 1; return e; }
+    }
+#endif
     return g8_prefill_launch<128, G8_P_OPT_128 | O_KVI8, 0>(&r, (hipStream_t)s);
 }
 extern "C" int64_t GQ_SYM(r4d_rad_attn_decode_h128_gqa, _i8_scratch)(const RadArgs* a) {

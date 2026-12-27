@@ -88,6 +88,9 @@ set(R4D_UNITS
   "r4d_attn_paged_h128_gqa2|"
   # Sixteen queries per KV head at head_dim 128 (Nemotron-H's 32 over 2 at one or two ranks).
   "r4d_attn_paged_h128_gqa16|"
+  # Prompt-sized launches at head_dim 128 over the int8 cache, a full layer's and a window's: the
+  # bits of the gqa16 prefill and of the windowed kernel, in fewer cycles a key.
+  "r4d_attn_prefill_h128_i8|"
   # Seven queries per KV head at head_dim 128: Nanbeige4.3-33B (56 over 8). Seven divides neither
   # 384 nor 64, so the unit runs 21 warps and caps a decode workgroup at 63 rows; see its header.
   "r4d_attn_paged_h128_gqa7|"

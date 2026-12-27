@@ -56,6 +56,7 @@
 #include <cstdlib>
 #include <type_traits>
 
+#include "r4d_attn_prefill_h128_i8.h"
 #include "r4d_plugin.h"
 #include "r4d_launch.h"
 #include "r4d_chain.h"
@@ -1362,6 +1363,25 @@ static int launch_attn(const RadArgs* a, RadStream stream, bool sink = false) {
             W.ahead = FWD ? 1 : 0;
             W.sinks = sk ? (const float*)sk->data : nullptr;
             W.n_split = 1;
+            /* The same bits from the forms that stage four blocks at a time and read each cache
+             * fragment for more rows (r4d_attn_prefill_h128_i8.hip). */
+            if constexpr (HD == 128 && GQA == 16 && KV8 == 2 && !FWD) {
+                if (causal && window > 0 && !sk) {
+                    R4dI8PrefillArgs p{};
+                    p.q = W.q;         p.q_rs = q_rs;  p.q_hs = q_hs;
+                    p.kv = W.kv;       p.kv_sh = W.kv_sh;
+                    p.bt = W.bt;       p.bt_rs = bt_rs;
+                    p.seqused = W.seqused;  p.cu = W.cu;
+                    p.kdes = W.kdes;   p.vdes = W.vdes;
+                    p.out = W.out;     p.o_rs = o_rs;  p.o_hs = o_hs;
+                    p.scale = W.qscale;  p.n_seq = W.n_seq;  p.q_len = (int)qmax_w;
+                    p.max_blocks = W.max_blocks;  p.kv_heads = W.kv_heads;  p.gqa_sh = 4;
+                    p.causal = 1;      p.window = W.window;
+                    const int e = r4d_attn_prefill_h128_i8_launch(p, rows, W.kv_sb, kv->shape[0],
+                                                                  a->wgp_count, (hipStream_t)stream);
+                    if (e <= 0) return e == 0 ? RAD_OK : RAD_E_DEVICE;
+                }
+            }
             R4D_KLAUNCH(R4D_KNAME(attn_wmma_kernel<HD, GQA, KV8>), dim3((unsigned)ntw, (unsigned)kvh, 1u),
                        dim3(kWThreads), (hipStream_t)stream, W);
             return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
