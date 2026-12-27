@@ -432,6 +432,20 @@ __global__ __launch_bounds__(256) void r4d_gemm_wpa8i8_prompt_kernel(
   };
   wload(0);
 
+  // The last row block is seldom full: a prompt ends anywhere, and a step of several sequences brings
+  // 65 to 255 rows. A wave whose rows all lie past M has nothing to store, so it does not multiply. It
+  // still stages its share of the weight slab for the others and takes every barrier they take. The
+  // test is the same for the whole wave (wm comes from the wave's number).
+  if (m0 + wm * TM * 16 >= M) {
+    for (int g = 0; g < nsz; ++g) {
+      stage();
+      lds_barrier();
+      wload(g + 1);
+      lds_barrier();
+    }
+    return;
+  }
+
   for (int g = 0; g < nsz; ++g) {
     wpt_v2i af[TM][NS];
 #pragma unroll
