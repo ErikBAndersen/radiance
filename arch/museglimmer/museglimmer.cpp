@@ -682,6 +682,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * int8 pair (MlLinear::in_from). o and down are cut along K, in whole scale groups. */
             RAD_ARCH_TRY(plain_linear(lay, 0, lay.lq, nm.f("blk.%d.attn_q", (int)l), {src_q},
                                       q_dim, g.n_embd, RAD_SHARD_ROW, (int)l, m.b_h, m.b_q));
+            lay.lq.lends_a4 = true;
             RAD_ARCH_TRY(plain_linear(lay, 1, lay.lgate, nm.f("blk.%d.attn_gate", (int)l),
                                       {src_gate}, q_dim, g.n_embd, RAD_SHARD_ROW, (int)l, m.b_h,
                                       m.b_gate, {}, &lay.lq));

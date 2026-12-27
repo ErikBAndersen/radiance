@@ -1018,8 +1018,8 @@ void check_asym_step(RadBuilder& b, const Kit* pk, int rank, int world,
 
 /* Per layer seven linears, each on the asymmetric u4 grid: quant_act_i8g over the norm output,
  * gemm_nt_q at w4a8i8_asym for prefill and the a16 split (an f16 cast, gemm_nt_q at
- * w4a16_asym under 64 rows) for decode; the views' planes and shapes; gate, k and v keeping
- * their own quantisers (an a4 q writes no pair below its decode band); the fused gate/up concat
+ * w4a16_asym under 64 rows) for decode; the views' planes and shapes; gate, k and v reading q's
+ * int8 pair, which is written and read above the decode band alone; the fused gate/up concat
  * quantised in the checkpoint's row order; a decode step issuing only the f16 band and a 200-row
  * prefill only the int8 one. */
 TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
@@ -1032,7 +1032,13 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
 
         /* Per linear: the codes view, the joined scale+zero view, the quantiser, the int8 GEMM,
          * the f16 cast and the decode GEMM. */
-        CHECK_EQ(count_op(b, "quant_act_i8g"), 56);        /* 7 linears x 8 layers */
+        CHECK_EQ(count_op(b, "quant_act_i8g"), 32);        /* q, o, gate_up, down x 8 layers */
+        {
+            const RecOp* q = q_gemm_of(b, "blk.0.attn_q");
+            REQUIRE(q != nullptr);
+            CHECK_EQ(q->reads[0], b_h(b, "blk.0.attn_q.q8"));
+            check_q_shared_pair(b, q);
+        }
         CHECK_EQ(count_op(b, "cast"), 56);
         int a8 = 0, a16 = 0;
         for (const RecOp& o : b.ops) {
@@ -1079,7 +1085,7 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         auto dec = kit(b, { 1, 1, 1, 1 }, {});
         check_asym_step(b, dec.get(), world - 1, world, 56, 0, "w4a16_asym");
         auto pf = kit(b, {}, { 200 });
-        check_asym_step(b, pf.get(), world - 1, world, 0, 56, "w4a8i8_asym");
+        check_asym_step(b, pf.get(), world - 1, world, 0, 32, "w4a8i8_asym");
     }
 }
 

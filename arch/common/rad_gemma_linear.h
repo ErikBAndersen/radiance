@@ -39,6 +39,10 @@ struct G4Linear {
      * per-row grid, so with `in_from` set at declare this linear reads that linear's pair and
      * declares no quantiser of its own: one dispatch instead of three. */
     bool       shared_in = false;
+    /* Set before the readers are declared: this linear's pair serves them where both are a4 too.
+     * Neither side touches the pair up to a4_split, the same height for both. Off by default: a
+     * trunk that fuses its norms by `shared_in` would take another path. */
+    bool       lends_a4 = false;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& g, const char* base,
                  std::initializer_list<const char*> src,
@@ -129,8 +133,10 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
                            RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
         }
         if (!w || !ws) return RAD_E_INVAL;
-        /* not an a4 linear's pair: below its decode band it writes none */
-        if (in_from && in_from->grouped() && !in_from->a4 && in_from->q8 && in_from->K == K) {
+        /* an a4 linear's pair only for another a4 one, where it lends it: in its decode band it
+         * writes none, and there an a4 reader reads none */
+        const bool lent = in_from && (!in_from->a4 || (in_from->lends_a4 && a4 && in_from->in == a));
+        if (lent && in_from->grouped() && in_from->q8 && in_from->K == K) {
             q8 = in_from->q8;
             s8 = in_from->s8;
             shared_in = true;
