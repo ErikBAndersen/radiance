@@ -63,6 +63,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cerrno>
@@ -2070,6 +2071,103 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
     }
     ok((tag + ": all three runs against the oracle").c_str(), obad == 0,
        fmt("max_err=%.5g bad=%d/%d", max_err, obad, nchk));
+    dfree_all();
+}
+
+/* A windowed row's prompt launches against the oracle (32 query heads over 2, head_dim 128 at gqa 16).
+ * attn_numeric_case checks every row of one short sequence; here the launches have the size of a prompt
+ * chunk, 64 rows and more, where the row takes its matrix-core path (kWmmaMinQ, r4d_attn_paged_window.hip).
+ * `seqs` are {q_len, ctx}, ragged as the engine issues them when there are two or more. `hole`: the block
+ * of each sequence that is not in the pool (-1: none). Every element must be written and finite; the
+ * oracle takes every head of the rows at the workgroup edges, the middle and the last, and of the two rows
+ * where the window's lower edge leaves key 0. Control: against the same rows without a window the
+ * comparison must fail, where a sampled row has keys behind the window. */
+static void attn_window_prompt_case(const Plugin& pl, const char* name, int64_t head_dim, int64_t gqa,
+                                    const char* kv_dtype, int window, const std::vector<SplitSeq>& seqs,
+                                    int64_t hole = -1) {
+    if (!sel(name)) return;
+    FIND_ROW_OR_RETURN(r, pl, name);
+    const int64_t ns = (int64_t)seqs.size(), kv_heads = 2, bs = 16, q_heads = kv_heads * gqa;
+    const int kvq = kvq_of(kv_dtype);
+    if (kvq != 3) { ok(name, false, "the case fills an i8 cache"); return; }
+    const int64_t rowe = kvq_row_bytes(head_dim, kvq);
+    const float scale = 1.0f / std::sqrt((float)head_dim);
+    std::string tag = std::string(name) + " prompt";
+    int64_t mb = 0, qmax = 0;
+    std::vector<int32_t> cu{ 0 }, used;
+    for (const SplitSeq& s : seqs) {
+        tag += fmt(" %lld/%lld", (long long)s.q, (long long)s.ctx);
+        cu.push_back(cu.back() + (int32_t)s.q);
+        used.push_back((int32_t)s.ctx);
+        mb = std::max(mb, (s.ctx + bs - 1) / bs);
+        qmax = std::max(qmax, s.q);
+    }
+    const int64_t total_q = cu.back();
+    std::vector<int32_t> bt = iota_i32(ns * mb);
+    if (hole >= 0) {
+        tag += fmt(" without block %lld", (long long)hole);
+        for (int64_t s = 0; s < ns; ++s) bt[(size_t)(s * mb + hole)] = -1;
+    }
+    std::vector<uint16_t> qh((size_t)(total_q * q_heads * head_dim));
+    for (size_t i = 0; i < qh.size(); ++i) qh[i] = st_rand_bf16((uint32_t)i);
+    const int64_t nelem = ns * mb * kv_heads * bs * rowe;
+    std::vector<uint8_t> kv((size_t)nelem);
+    kvq_fill_rows(kv, nelem, rowe, head_dim, kvq);
+
+    void* d_q = dput(qh), *d_kv = dput(kv), *d_out = dalloc(qh.size() * 2);
+    if (!d_q || !d_kv || !d_out) { ok(tag.c_str(), false, "hipMalloc failed"); dfree_all(); return; }
+    st_memset(d_out, 0xff, qh.size() * 2);       /* NaN: a row nobody writes shows */
+    std::vector<RadTensor> ts = { T(d_q, RAD_BF16, { total_q, q_heads, head_dim }),
+        T(d_kv, RAD_I8, { ns * mb, kv_heads, bs, rowe }), TI32({ ns, mb }, bt), TI32({ ns }, used),
+        TF32({ ns, kv_heads }, 1.0f), TF32({ ns, kv_heads }, 1.0f),
+        ns > 1 ? TI32({ ns + 1 }, cu) : T(nullptr, RAD_I32, { ns + 1 }),
+        T(d_out, RAD_BF16, { total_q, q_heads, head_dim }) };
+    if (ns == 1) absent(ts[6]);
+    std::vector<RadParam> ps = { PI("q_len", ns > 1 ? 2048 : qmax), PI("head_dim", head_dim), PI("gqa", gqa),
+        PI("block_size", bs), PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"),
+        PS("kv_dtype", kv_dtype) };
+    run_case(r, ts, ps);
+    const auto oh = dget<uint16_t>(d_out, qh.size());
+
+    int64_t nfin = 0;
+    for (uint16_t x : oh) nfin += (x & 0x7f80u) != 0x7f80u;
+    ok((tag + ": every element written").c_str(), nfin == (int64_t)oh.size(),
+       fmt("%lld of %lld finite", (long long)nfin, (long long)oh.size()));
+
+    struct Row { int64_t s, i; };
+    std::vector<Row> rows;
+    bool behind = false;                         /* a sampled row with keys behind the window */
+    for (int64_t s = 0; s < ns; ++s) {
+        const int64_t q = seqs[(size_t)s].q, first = seqs[(size_t)s].ctx - q;
+        std::vector<int64_t> at = { 0, 15, 16, 31, 32, q / 2, q - 1, window - 1 - first, window - first };
+        std::sort(at.begin(), at.end());
+        at.erase(std::unique(at.begin(), at.end()), at.end());
+        for (const int64_t i : at)
+            if (i >= 0 && i < q) { rows.push_back({ s, i }); behind |= first + i >= window; }
+    }
+    std::atomic<int> nbad{ 0 }, nbadc{ 0 };
+    std::vector<float> err(rows.size() * (size_t)q_heads, 0.0f);
+    st_par_for((int64_t)err.size(), [&](int64_t w) {
+        const Row& at = rows[(size_t)(w / q_heads)];
+        const int64_t h = w % q_heads, idx = ((cu[(size_t)at.s] + at.i) * q_heads + h) * head_dim;
+        const SplitSeq& sq = seqs[(size_t)at.s];
+        std::vector<float> ref((size_t)head_dim);
+        for (int c = 0; c < (behind ? 2 : 1); ++c) {
+            attn_oracle_one(&qh[(size_t)idx], kv.data(), 1, head_dim, kv_heads, bs, h / gqa,
+                            &bt[(size_t)(at.s * mb)], mb, (int)sq.ctx, 1.0f, 1.0f, 1, c ? 0 : window, scale,
+                            sq.q, at.i, ref.data(), kvq);
+            for (int64_t d = 0; d < head_dim; ++d) {
+                const float diff = std::fabs(h_bf16(oh[(size_t)(idx + d)]) - ref[(size_t)d]);
+                if (!(diff <= 1e-3f + 2e-2f * std::fabs(ref[(size_t)d]))) ++(c ? nbadc : nbad);
+                if (!c && !(diff <= err[(size_t)w])) err[(size_t)w] = diff;
+            }
+        }
+    });
+    const int64_t n = (int64_t)err.size() * head_dim;
+    ok((tag + ": against the oracle").c_str(), nbad == 0,
+       fmt("max_err=%.5g bad=%d/%lld", *std::max_element(err.begin(), err.end()), nbad.load(), (long long)n));
+    if (behind)
+        ok((tag + ": differs from no window").c_str(), nbadc > 0, fmt("%d/%lld", nbadc.load(), (long long)n));
     dfree_all();
 }
 
@@ -40555,6 +40653,14 @@ static void device_phase(const Plugin& pl) {
             { "attn_decode_h128_gqa16_bf16kv", 128, 16, 16, "bf16", 0, 256 },
         };
         for (const auto& c : kNum) attn_numeric_case(pl, c.nm, c.hd, c.gqa, c.q, c.kv, c.win, c.ctx, c.bs, c.qex, c.causal);
+        /* Muse Glimmer's window layers at prompt chunks: the smallest launch the matrix path takes, inside
+         * the first window; a chunk that crosses the window's edge; a whole chunk behind it; three
+         * sequences in one launch, a block of each missing. */
+        const char* gw = "attn_window_h128_gqa16_i8kv";
+        attn_window_prompt_case(pl, gw, 128, 16, "i8", 2048, { { 64, 700 } });
+        attn_window_prompt_case(pl, gw, 128, 16, "i8", 2048, { { 300, 2200 } });
+        attn_window_prompt_case(pl, gw, 128, 16, "i8", 2048, { { 2048, 6144 } });
+        attn_window_prompt_case(pl, gw, 128, 16, "i8", 2048, { { 640, 2700 }, { 70, 900 }, { 33, 90 } }, 2);
         /* Rotated int4 and int6 caches at gqa 12 and gqa 6 (4-token pages). */
         for (const char* dt : { "i4r", "i6r" }) {
             const std::string p12 = fmt("attn_prefill_h256_gqa12_%s", dt);
