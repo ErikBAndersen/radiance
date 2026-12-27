@@ -327,6 +327,53 @@ TEST(a_stacked_vector_may_have_parts_of_different_widths) {
     CHECK_EQ(s[0].dense_bytes(), (int64_t)(12 * 2));
 }
 
+/* A vector stored with unit dimensions above its own, as a container converted from a GGUF that
+ * states them holds one ([1, 24], [1, 1, 1, 24]), is cut as the [24] it is declared as: the same
+ * slices of the same bytes. */
+TEST(a_sharded_vector_may_be_stored_as_one_row) {
+    const RadEncoding e = rad_enc_plain(RAD_BF16);
+    WeightInfo w;
+    w.enc = e;
+    w.enc_known = true;
+    w.decl.shard = RAD_SHARD_ROW;
+    w.decl.rank = 1;
+    w.decl.shape[0] = 12;
+    w.n_sel = 1;
+    w.sel[0] = 0;
+    w.sel_rows[0] = 1;
+    w.sel_cols[0] = 12;
+    const int64_t shape[4] = { 1, 1, 1, 24 };
+    for (int parts : { 1, 3 }) {
+        if (parts == 3) {
+            w.decl.n_row_parts = 3;
+            w.decl.row_parts[0] = 8;
+            w.decl.row_parts[1] = 2;
+            w.decl.row_parts[2] = 2;
+        }
+        for (int index : { 0, 1 }) {
+            PlaneShare want[RAD_ENC_MAX_PLANES];
+            REQUIRE_EQ(weight_share(w, e, 1, shape + 3, 2, index, want, nullptr), RAD_OK);
+            REQUIRE_EQ(want[0].rects.size(), (size_t)parts);
+            for (uint32_t rank : { 2u, 4u }) {
+                PlaneShare s[RAD_ENC_MAX_PLANES];
+                std::string why;
+                const int rc = weight_share(w, e, rank, shape + 4 - rank, 2, index, s, &why);
+                if (rc != RAD_OK) fprintf(stderr, "    rank %u: %s\n", rank, why.c_str());
+                REQUIRE_EQ(rc, RAD_OK);
+                REQUIRE_EQ(s[0].rects.size(), want[0].rects.size());
+                for (size_t i = 0; i < s[0].rects.size(); ++i) {
+                    CHECK_EQ(s[0].rects[i].row0, want[0].rects[i].row0);
+                    CHECK_EQ(s[0].rects[i].rows, want[0].rects[i].rows);
+                    CHECK_EQ(s[0].rects[i].byte0, want[0].rects[i].byte0);
+                    CHECK_EQ(s[0].rects[i].bytes, want[0].rects[i].bytes);
+                }
+                CHECK_EQ(s[0].row_bytes, want[0].row_bytes);
+                CHECK_EQ(s[0].dense_bytes(), (int64_t)(12 * 2));
+            }
+        }
+    }
+}
+
 /* A reshape: a conv kernel [O, C, T, H, W] declared as the [O, C*T*H*W] matrix it is. The bytes
  * do not move, so the share is the whole plane in the declared view; a shard of a reshape would
  * be a different cut, so it is refused. */
