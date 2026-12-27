@@ -741,16 +741,29 @@ int Mover::bind_compute_stream(RadStream s, int device) {
      * engine (dma_copy). A dedicated compute queue parked on an unmet barrier adds latency to
      * every dispatch of a busy queue sharing the same CP pipe, causing reload-dependent speed
      * drops; DMA copies preserve overlap without a second compute queue. */
-    bool dma_addrs_ok = true;
-    for (const ByteArena* ar : arenas())
-        if (ar->base && !rad_dev_device_ptr(ar->base)) dma_addrs_ok = false;
-    for (const HostArena* har : host_arenas())
-        if (har->base && !rad_dev_device_ptr(har->base)) dma_addrs_ok = false;
+    /* The first range the engine could not be given an address in, for the line below. */
+    const char* no_addr = nullptr;
+    void* no_addr_base = nullptr;
+    auto need_addr = [&](void* base, const char* what) {
+        if (no_addr || !base || rad_dev_device_ptr(base)) return;
+        no_addr = what;
+        no_addr_base = base;
+    };
+    for (const ByteArena* ar : arenas()) need_addr(ar->base, "device arena");
+    for (const HostArena* har : host_arenas()) need_addr(har->base, "pinned arena");
     for (const ClassPools& cp : pools_) {
-        if (cp.slab_base && !rad_dev_device_ptr(cp.slab_base)) dma_addrs_ok = false;
-        if (cp.pool_base && !rad_dev_device_ptr(cp.pool_base)) dma_addrs_ok = false;
+        need_addr(cp.slab_base, "slab");
+        need_addr(cp.pool_base, "pinned pool");
     }
-    if (device >= 0 && rad_xp_supported(device) != 0 && dma_addrs_ok) {
+    const bool dma_queue = device >= 0 && rad_xp_supported(device) != 0;
+    if (dma_queue && no_addr)
+        RAD_WARN("mover: card %d has a DMA queue, but the %s at %p has no device address, so stage "
+                 "and swap copies stay on a compute queue of the mover's own, which can slow every "
+                 "step", device, no_addr, no_addr_base);
+    else if (!dma_queue && !device_is_host())
+        RAD_INFO("mover: card %d has no DMA queue for the mover, so stage and swap copies stay on a "
+                 "compute queue of its own", device);
+    if (dma_queue && !no_addr) {
         if (mover_ != s) {
             if (mover_ && !mover_shared_) {
                 RAD_TRY(rad_stream_sync(mover_));
