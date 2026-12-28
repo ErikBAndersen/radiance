@@ -14,6 +14,7 @@
 #include "sample/mtp_couple_evidence.h"
 #include "sample/sampler.h"
 #include "sample/vocab_view.h"
+#include "sample/word_scan.h"
 #include "text/tokenizer.h"
 
 #include "build/rad_build.h"
@@ -26,6 +27,8 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -407,9 +410,8 @@ TEST(dry_breakers_cap_the_repeat_and_exempt_themselves_in_the_reference) {
       CHECK_EQ(s.c[1].logit, 0.0f); }
 }
 
-/* The penalty's exponent is clamped so pow() stays finite: a 300-token run at base 3 would be
- * 3^297, and the clamp is floor(log(FLT_MAX) / ln 3) = 80. An infinite penalty would make the
- * recovered logprob of such a token NaN. */
+/* The penalty stops short of float overflow via bounded multiplication matching sample_dry:
+ * multiplier * base^exp never overflows to +inf even when multiplier > 1 or base is near 1. */
 TEST(dry_penalty_exponent_is_clamped_below_overflow) {
     std::vector<int32_t> hist(300, 0);
     DryParams dp;
@@ -419,8 +421,24 @@ TEST(dry_penalty_exponent_is_clamped_below_overflow) {
     auto s = set_of({ 0.0f, 0.0f });
     host_dry(s, hist.data(), 300, 300, dp, DryBreakers{});
     CHECK(std::isfinite(s.c[0].logit));
-    CHECK_EQ(s.c[0].logit, -std::pow(3.0f, 80.0f));
+    const float ref_pow = -std::pow(3.0f, 80.0f);
+    CHECK(std::fabs(s.c[0].logit - ref_pow) / std::fabs(ref_pow) < 1e-5f);
     CHECK_EQ(s.c[1].logit, 0.0f);
+
+    /* multiplier > 1 with base = 1.75 over a 200-token run would overflow multiplier * pow(). */
+    dp.multiplier = 2.0f;
+    dp.base = 1.75f;
+    auto s2 = set_of({ 0.0f, 0.0f });
+    host_dry(s2, hist.data(), 200, 200, dp, DryBreakers{});
+    CHECK(std::isfinite(s2.c[0].logit));
+    CHECK(s2.c[0].logit < -1e37f);
+
+    /* base just above 1.0 still terminates finitely. */
+    dp.multiplier = 1.5f;
+    dp.base = 1.0000005f;
+    auto s3 = set_of({ 0.0f, 0.0f });
+    host_dry(s3, hist.data(), 300, 300, dp, DryBreakers{});
+    CHECK(std::isfinite(s3.c[0].logit));
 }
 
 TEST(xtc_zero_probability_never_fires) {
@@ -4063,6 +4081,474 @@ TEST(host_ref_handles_nan_logits_without_ub) {
     s4.from_logits(lg.data(), (int32_t)lg.size());
     host_temp(s4, 0.0f);
     CHECK_EQ(host_pick(s4, 1, 0), 3);
+}
+
+TEST(host_dry_overflow_matches_sample_dry_and_recovers_logprob) {
+    HostChain ch(32, 1, 0);
+    NEED_CHAIN(ch)
+
+    /* 64 repeated copies of token 21 at mult=10, base=5, allowed_length=2 hits the overflow
+     * ceiling; host_dry must agree with sample_dry bit-for-bit so logprobs_for stays finite. */
+    SamplingParams sp;
+    sp.top_k = 1;
+    sp.temp = 1.0f;
+    sp.dry_multiplier = 10.0f;
+    sp.dry_base = 5.0f;
+    sp.dry_allowed_length = 2;
+    sp.n_probs = 0;
+    for (int32_t t = 0; t < 32; ++t)
+        if (t != 21) sp.suppress_tokens.push_back(t);
+
+    std::vector<int32_t> prompt(64, 21);
+    std::vector<float> lg(32, 0.0f);
+    for (int t = 0; t <= 20; ++t) lg[(size_t)t] = 5.0f;
+    lg[21] = 4.0f;
+
+    Request a = make_req(9101, prompt, sp);
+    CHECK_EQ(ch.step1(a, lg), 21);
+
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, 21, &lp));
+    CHECK(std::isfinite(lp.logprob));
+
+    /* Direct bit-for-bit check between host_dry and libref's sample_dry on the same repeat. */
+    std::vector<float> ref_lg(32, 0.0f);
+    RadSampleParams rp{};
+    rp.flags = RAD_SP_DRY;
+    rp.dry_multiplier = 10.0f;
+    rp.dry_base = 5.0f;
+    rp.dry_allowed_length = 2;
+    rp.dry_penalty_last_n = -1;
+    rp.hist_len = 64;
+    RadTensor t_lg{}; t_lg.data = ref_lg.data(); t_lg.dtype = RAD_F32; t_lg.rank = 2;
+    t_lg.shape[0] = 1; t_lg.shape[1] = 32; t_lg.stride[0] = 32; t_lg.stride[1] = 1;
+    RadTensor t_pr{}; t_pr.data = &rp; t_pr.dtype = RAD_U32; t_pr.rank = 2;
+    t_pr.shape[0] = 1; t_pr.shape[1] = (int64_t)(sizeof(rp) / 4);
+    t_pr.stride[0] = t_pr.shape[1]; t_pr.stride[1] = 1;
+    RadTensor t_hi{}; t_hi.data = prompt.data(); t_hi.dtype = RAD_I32; t_hi.rank = 2;
+    t_hi.shape[0] = 1; t_hi.shape[1] = 64; t_hi.stride[0] = 64; t_hi.stride[1] = 1;
+    RadTensor t_none{};
+    std::vector<RadParam> ps = {
+        RadParam{ "M", RAD_P_INT, 1, 0, nullptr },
+        RadParam{ "n_vocab", RAD_P_INT, 32, 0, nullptr },
+    };
+    CHECK_OK(call_op(ch.reg, "sample_dry", { t_lg, t_pr, t_hi, t_none }, ps));
+
+    CandidateSet cs;
+    std::vector<float> zero_lg(32, 0.0f);
+    cs.from_logits(zero_lg.data(), 32);
+    DryParams dp;
+    dp.multiplier = 10.0f;
+    dp.base = 5.0f;
+    dp.allowed_length = 2;
+    host_dry(cs, prompt.data(), 64, 64, dp, DryBreakers{});
+    CHECK_EQ(cs.c[21].logit, ref_lg[21]);
+    CHECK(std::isfinite(cs.c[21].logit));
+}
+
+TEST(vocab_parallel_check_request_refuses_missing_allgather) {
+    Registry reg;
+    const std::string path = home() + "/kernels/libavx.so";
+    if (reg.load_plugin(path, 0) < 0) ARTIFACT_MISSING(path);
+
+    /* libavx constrains all_gather to world_size <= 1 while resolving sample_temp, sample_topk,
+     * sample_pick and sample_merge_topk, so a split-vocab sampler leaves op_allgather_ null. */
+    Sampler s;
+    SamplerConfig cfg;
+    cfg.n_vocab = 64; cfg.n_vocab_local = 32; cfg.max_seqs = 2;
+    cfg.world_size = 2; cfg.rank = 0; cfg.vocab_off = 0;
+    cfg.max_hist = 16; cfg.max_candidates = 8;
+    REQUIRE_OK(declare_sampler_only(reg, s, cfg, "vp_missing_ag"));
+
+    std::string why;
+    SamplingParams sp = plain_params();
+    sp.top_k = 4;
+    CHECK_EQ(s.check_request(sp, &why), RAD_E_NOKERNEL);
+    CHECK(why.find("all_gather") != std::string::npos);
+
+    why.clear();
+    CHECK_EQ(s.check_request(greedy_params(), &why), RAD_E_NOKERNEL);
+    CHECK(why.find("all_gather") != std::string::npos);
+}
+
+TEST(admission_refuses_invalid_dry_multiplier_and_base) {
+    Sampler s;
+    SamplingParams sp;
+    sp = plain_params(); sp.dry_multiplier = -0.5f;
+    check_admit_inval(s, sp, "dry_multiplier");
+    sp = plain_params(); sp.dry_multiplier = std::numeric_limits<float>::quiet_NaN();
+    check_admit_inval(s, sp, "dry_multiplier");
+    sp = plain_params(); sp.dry_multiplier = std::numeric_limits<float>::infinity();
+    sp.dry_penalty_last_n = 0;
+    check_admit_inval(s, sp, "dry_multiplier");
+
+    sp = plain_params(); sp.dry_multiplier = 0.8f; sp.dry_base = 0.5f;
+    check_admit_inval(s, sp, "dry_base");
+    sp = plain_params(); sp.dry_multiplier = 0.8f;
+    sp.dry_base = std::numeric_limits<float>::quiet_NaN();
+    check_admit_inval(s, sp, "dry_base");
+    sp = plain_params(); sp.dry_multiplier = 0.8f; sp.dry_base = 1e7f;
+    check_admit_inval(s, sp, "dry_base");
+
+    std::string why;
+    sp = plain_params(); sp.dry_multiplier = 0.0f;
+    CHECK(s.check_request(sp, &why) != RAD_E_INVAL);
+}
+
+TEST(greedy_top_k_one_chain_row_skips_temp_and_recovers_logprobs) {
+    HostChain ch(32, 1, 0);
+    NEED_CHAIN(ch)
+
+    /* With temp=1e-5f and large logits, running sample_temp would overflow both 1.0e35 and 1.5e35
+     * to +inf, reversing the argmax tie-break from 7 to 3 and failing logprobs_for. */
+    SamplingParams sp;
+    sp.top_k = 1;
+    sp.temp = 1e-5f;
+    sp.n_probs = 0;
+    std::vector<float> lg(32, 0.0f);
+    lg[3] = 1.0e35f;
+    lg[7] = 1.5e35f;
+    Request a = make_req(9102, { 1 }, sp);
+    CHECK_EQ(ch.step1(a, lg), 7);
+    CHECK(!vocab_temp_issued(ch));
+
+    int64_t n = 0;
+    CHECK_EQ(ch.s.staged_params(&n)[0].temp, 1.0f);
+
+    TokenLogprobs lp;
+    CHECK_OK(ch.s.logprobs_for(0, 7, &lp));
+    CHECK(std::isfinite(lp.logprob));
+    CHECK_NEAR(lp.logprob, 0.0f, 1e-5);
+}
+
+TEST(host_ref_nan_and_negative_id_parity) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    /* host_min_p: NaN p is a no-op; trailing NaN candidates are pruned when i >= min_keep. */
+    {
+        auto s = set_of({ 3.0f, 2.9f, nan, nan });
+        host_min_p(s, nan, 1);
+        CHECK_EQ(s.c.size(), (size_t)4);
+        host_min_p(s, 0.5f, 1);
+        REQUIRE_EQ(s.c.size(), (size_t)2);
+        CHECK_EQ(s.c[0].id, 0);
+        CHECK_EQ(s.c[1].id, 1);
+    }
+    {
+        auto s = set_of({ nan, nan });
+        host_min_p(s, 0.5f, 1);
+        CHECK_EQ(s.c.size(), (size_t)2);
+    }
+
+    /* host_argmax: all-NaN returns -1 (matching sample_argmax); all -inf returns 0. */
+    {
+        const float all_nan[3] = { nan, nan, nan };
+        CHECK_EQ(host_argmax(all_nan, 3), -1);
+        const float all_ninf[3] = { -INFINITY, -INFINITY, -INFINITY };
+        CHECK_EQ(host_argmax(all_ninf, 3), 0);
+    }
+
+    /* host_mask: negative candidate ids become -inf without OOB read. */
+    {
+        CandidateSet s;
+        s.c.push_back(Candidate{ -1, 5.0f, 0.0f });
+        s.c.push_back(Candidate{ 1, 2.0f, 0.0f });
+        const uint32_t bm = 0xFFFFFFFFu;
+        host_mask(s, &bm, 1);
+        CHECK(std::isinf(s.c[0].logit) && s.c[0].logit < 0.0f);
+        CHECK_EQ(s.c[1].logit, 2.0f);
+    }
+
+    /* host_temp: clears s.sorted on overflow so host_pick breaks the +inf tie by lowest id. */
+    {
+        CandidateSet s;
+        s.c.push_back(Candidate{ 5, 1.5e35f, 0.0f });
+        s.c.push_back(Candidate{ 1, 1.0e35f, 0.0f });
+        s.sort_desc();
+        CHECK(s.sorted);
+        host_temp(s, 1e-5f);
+        CHECK(!s.sorted);
+        /* Both overflowed to +inf; clearing s.sorted forces host_pick to re-sort ties by
+         * ascending id (id 1 before id 5), matching a canonically ordered reference on every seed. */
+        CandidateSet ref;
+        ref.c.push_back(Candidate{ 1, INFINITY, 0.0f });
+        ref.c.push_back(Candidate{ 5, INFINITY, 0.0f });
+        ref.sorted = true;
+        bool saw_1 = false, saw_5 = false;
+        for (uint64_t seed = 0; seed < 16; ++seed) {
+            const int32_t got = host_pick(s, seed, 0);
+            const int32_t want = host_pick(ref, seed, 0);
+            CHECK_EQ(got, want);
+            saw_1 |= (got == 1);
+            saw_5 |= (got == 5);
+        }
+        CHECK(saw_1 && saw_5);
+        CHECK_NEAR(s.c[0].p, 0.5f, 1e-6f);
+        CHECK_NEAR(s.c[1].p, 0.5f, 1e-6f);
+
+        auto s0 = set_of({ 1.0f, 2.0f, 3.0f });
+        s0.sort_desc();
+        host_temp(s0, 0.0f);
+        CHECK(!s0.sorted);
+
+        auto sn = set_of({ 1.0f, 2.0f });
+        sn.sort_desc();
+        host_temp(sn, nan);
+        CHECK(!sn.sorted);
+    }
+
+    /* host_xtc: NaN probability must not fire. */
+    {
+        auto s = set_of(logits_for({ 0.5, 0.3, 0.15, 0.05 }));
+        host_xtc(s, nan, 0.1f, 1, 7, 0);
+        CHECK_EQ(s.c.size(), (size_t)4);
+    }
+}
+
+TEST(defensive_guards_declare_word_scanner_accept_tree_dry_breakers) {
+    /* Sampler::declare refuses invalid geometry fields. */
+    {
+        Registry reg;
+        (void)reg.load_plugin(home() + "/kernels/libref.so", 0);
+        auto bad_cfg = [&](SamplerConfig cfg) {
+            Sampler s;
+            CHECK_EQ(declare_sampler_only(reg, s, cfg, "bad_decl"), RAD_E_INVAL);
+        };
+        SamplerConfig base;
+        base.n_vocab = 16; base.n_vocab_local = 16; base.max_seqs = 2;
+        base.max_hist = 16; base.max_candidates = 8;
+        { auto c = base; c.world_size = 0; bad_cfg(c); }
+        { auto c = base; c.rank = -1; bad_cfg(c); }
+        { auto c = base; c.rank = 1; bad_cfg(c); }
+        { auto c = base; c.max_candidates = 0; bad_cfg(c); }
+        { auto c = base; c.max_hist = 0; bad_cfg(c); }
+        { auto c = base; c.max_spec = -1; bad_cfg(c); }
+        { auto c = base; c.vocab_off = -1; bad_cfg(c); }
+        { auto c = base; c.vocab_off = 16; bad_cfg(c); }
+    }
+
+    /* WordScanner::build commits atomically: a failed rebuild leaves prior state usable. */
+    {
+        WordScanner ws;
+        std::string err;
+        REQUIRE_OK(ws.build({ "abc" }, &err));
+        std::string all_bytes(256, '\0');
+        for (int i = 0; i < 256; ++i) all_bytes[(size_t)i] = (char)i;
+        CHECK_EQ(ws.build({ all_bytes }, &err), RAD_E_INVAL);
+        WordScanner::State st;
+        const uint64_t hit = ws.feed(st, "xxabc", 5);
+        CHECK_EQ(hit, (uint64_t)2);
+    }
+
+    /* accept_tree allows null draft/path when n_draft == 0 (matching accept_greedy). */
+    {
+        const int32_t target[1] = { 42 };
+        int32_t out[1] = { -1 }, n = -1;
+        CHECK_OK(accept_tree(nullptr, nullptr, 0, target, out, nullptr, &n));
+        CHECK_EQ(n, 0);
+        CHECK_EQ(out[0], 42);
+    }
+
+    /* dry_prepare_breakers deduplicates whole-breaker entries and skips empty partial tails. */
+    {
+        SimpleVocab v({ "a", "b", "\n" });
+        DryBreakers dup;
+        REQUIRE_OK(dry_prepare_breakers(v, { "\n", "\n" }, &dup));
+        CHECK_EQ(dup.seqs.count(2), (size_t)1);
+
+        DryBreakers zero_tail;
+        REQUIRE_OK(dry_prepare_breakers(v, { "ab" }, &zero_tail, /*max_tail_len=*/0));
+        CHECK(!zero_tail.is_single(0));
+        CHECK(!zero_tail.is_head(0));
+    }
+}
+
+TEST(dead_grammar_at_k0_skips_speculative_draft_rows) {
+    SimpleVocab v({ "a", "b" });
+    HostChain ch(2, 1, 3, &v);
+    NEED_CHAIN(ch)
+
+    SamplingParams sp = greedy_params();
+    sp.grammar = "root ::= \"a\"";
+
+    auto run_case = [&](uint64_t req_id, const int32_t* parent) {
+        Request a = make_req(req_id, { 1 }, sp);
+        std::string err;
+        REQUIRE_OK(ch.s.begin_request(a.id, a.sp, &err));
+        REQUIRE_OK(ch.s.accept_token(a.id, 0));  /* complete with no EOG -> dead at k == 0 */
+        a.output.push_back(0);
+        const int32_t drafts[3] = { 0, 1, 0 };
+        a.n_draft = 3;
+        a.draft = drafts;
+        a.draft_parent = parent;
+        CHECK_OK(ch.s.build_step({ &a }));
+        CHECK(ch.s.take_failed() == (std::vector<uint64_t>{ req_id }));
+        int64_t n = 0;
+        const DeviceSampleParams* p = ch.s.staged_params(&n);
+        REQUIRE_EQ(n, (int64_t)4);
+        for (int k = 0; k < 4; ++k) CHECK_EQ((uint32_t)(p[k].flags & RAD_SP_MASK), 0u);
+        ch.s.end_request(a.id);
+    };
+
+    run_case(9201, nullptr);
+    const int32_t tree_parent[3] = { 0, 0, 1 };
+    run_case(9202, tree_parent);
+}
+
+TEST(dry_breakers_cache_and_fast_rep_limit_equivalence) {
+    /* Cache returns the exact same shared_ptr on hit and never collides across lifetimes at the
+     * same address. */
+    {
+        alignas(SimpleVocab) unsigned char storage[sizeof(SimpleVocab)];
+        SimpleVocab* v1 = new (storage) SimpleVocab({ "a", "\n", "b" });
+        std::shared_ptr<const DryBreakers> b1, b2;
+        REQUIRE_OK(dry_prepare_breakers_cached(*v1, { "\n" }, &b1));
+        REQUIRE_OK(dry_prepare_breakers_cached(*v1, { "\n" }, &b2));
+        REQUIRE(b1 != nullptr);
+        CHECK(b1.get() == b2.get());
+        CHECK(b1->is_single(1));
+        /* Adding a token invalidates the cached breaker set. */
+        const int32_t id3 = v1->add("x\ny");
+        std::shared_ptr<const DryBreakers> b3;
+        REQUIRE_OK(dry_prepare_breakers_cached(*v1, { "\n" }, &b3));
+        CHECK(b3.get() != b1.get());
+        CHECK(b3->is_single(id3));
+        v1->~SimpleVocab();
+
+        /* Construct a different vocabulary at the identical address: must not serve v1's cache. */
+        SimpleVocab* v2 = new (storage) SimpleVocab({ "\n", "a", "b" });
+        std::shared_ptr<const DryBreakers> b4;
+        REQUIRE_OK(dry_prepare_breakers_cached(*v2, { "\n" }, &b4));
+        REQUIRE(b4 != nullptr);
+        CHECK(b4->is_single(0));
+        CHECK(!b4->is_single(1));
+        v2->~SimpleVocab();
+    }
+
+    /* dry_rep_limit with indexed bitsets (including single-only, multi-token, and mixed heads)
+     * must match the unindexed multimap scan on every window. */
+    {
+        SimpleVocab v({ "x", "\n", "a", "b", "c", "ab", "\na" });
+        const std::vector<std::vector<std::string>> sets = {
+            { "\n" },
+            { "ab" },
+            { "\n", "\nab" },
+            { "\n", "abc", "x" },
+        };
+        const std::vector<std::vector<int32_t>> windows = {
+            {},
+            { 1 },
+            { 2 },
+            { 0, 1, 2, 3, 4 },
+            { 0, 1, 2, 3 },
+            { 0, 6, 3, 4 },
+            { 0, 1, 5, 4 },
+            { 4, 2, 3, 4, 1 },
+            { 0, 2, 3, 0, 2, 3, 1, 2, 3 },
+        };
+        for (const auto& brks : sets) {
+            DryBreakers indexed;
+            REQUIRE_OK(dry_prepare_breakers(v, brks, &indexed));
+            DryBreakers unindexed;
+            unindexed.seqs = indexed.seqs;  /* heads/singles/multi_heads left empty */
+            for (const auto& w : windows) {
+                const int got  = dry_rep_limit(indexed, w.empty() ? nullptr : w.data(), (int)w.size());
+                const int want = dry_rep_limit(unindexed, w.empty() ? nullptr : w.data(), (int)w.size());
+                CHECK_EQ(got, want);
+            }
+        }
+    }
+
+    /* Mixed batch across multiple steps exercises LpRow slot reuse and trimmed [lo, hi) H2D
+     * uploads for history, DRY breakers, and grammar masks. */
+    {
+        SimpleVocab v;
+        for (int i = 0; i < 32; ++i) v.add(i == 24 ? "\n" : ("t" + std::to_string(i) + "."));
+        HostChain ch(32, 4, 0, &v);
+        NEED_CHAIN(ch)
+
+        SamplingParams plain = greedy_params();
+        SamplingParams active;
+        active.top_k = 1;
+        active.temp = 1.0f;
+        active.freq_penalty = 1.0f;
+        active.dry_multiplier = 0.5f;
+        active.dry_base = 1.75f;
+        active.dry_allowed_length = 2;
+        active.dry_seq_breakers = { "\n" };
+        active.n_probs = 0;
+
+        Request r0 = make_req(9301, { 1 }, plain);
+        Request r1 = make_req(9302, outside_prompt({ 24, 22, 23, 21 }, { 24, 22, 23 }), active);
+        Request r2 = make_req(9303, { 2, 3 }, plain);
+        r2.sp.grammar = "root ::= \"t7.\"+";
+        Request r3 = make_req(9304, { 1 }, plain);
+
+        const std::vector<float> lg_plain = [&]() {
+            std::vector<float> g(32, 0.0f); g[5] = 4.0f; return g;
+        }();
+        const std::vector<float> lg_act = outside_logits(5.0f, 5.0f, 0.0f);
+        std::vector<float> batch_lg;
+        batch_lg.insert(batch_lg.end(), lg_plain.begin(), lg_plain.end());
+        batch_lg.insert(batch_lg.end(), lg_act.begin(), lg_act.end());
+        batch_lg.insert(batch_lg.end(), lg_plain.begin(), lg_plain.end());
+        batch_lg.insert(batch_lg.end(), lg_plain.begin(), lg_plain.end());
+
+        for (int iter = 0; iter < 3; ++iter) {
+            std::vector<int32_t> tok;
+            REQUIRE_OK(ch.step({ &r0, &r1, &r2, &r3 }, batch_lg, &tok));
+            REQUIRE_EQ(tok.size(), (size_t)4);
+            CHECK_EQ(tok[0], 5);
+            CHECK_EQ(tok[1], 21);
+            CHECK_EQ(tok[2], 7);
+            CHECK_EQ(tok[3], 5);
+            TokenLogprobs lp;
+            CHECK_OK(ch.s.logprobs_for(1, tok[1], &lp));
+            CHECK_NEAR(lp.logprob, 5.0 - log_sum_exp(lg_act), 1e-5);
+            CHECK_EQ(ch.s.logprobs_for(0, tok[0], &lp), RAD_E_STATE);
+            CHECK_OK(ch.s.accept_token(r2.id, 7));
+        }
+    }
+}
+
+TEST(host_top_k_and_host_pick_sorted_equivalence) {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    std::vector<float> lg(128);
+    for (int i = 0; i < 128; ++i) {
+        if (i % 19 == 0) lg[(size_t)i] = nan;
+        else if (i % 23 == 0) lg[(size_t)i] = -INFINITY;
+        else lg[(size_t)i] = (float)((i * 37) % 17 - 8) * 0.25f;
+    }
+
+    for (int32_t k : { 1, 5, 32, 128 }) {
+        auto fast = set_of(lg);
+        host_top_k(fast, k);
+
+        auto ref = set_of(lg);
+        ref.sort_desc();
+        ref.c.resize((size_t)k);
+
+        REQUIRE_EQ(fast.c.size(), ref.c.size());
+        CHECK(fast.sorted);
+        for (size_t i = 0; i < ref.c.size(); ++i) {
+            CHECK_EQ(fast.c[i].id, ref.c[i].id);
+            CHECK_EQ(std::isnan(fast.c[i].logit), std::isnan(ref.c[i].logit));
+            if (!std::isnan(ref.c[i].logit)) CHECK_EQ(fast.c[i].logit, ref.c[i].logit);
+        }
+
+        /* host_pick on s.sorted == true must match host_pick on an unsorted permutation. */
+        for (uint64_t pos = 0; pos < 16; ++pos) {
+            CandidateSet a = fast;
+            CandidateSet b = fast;
+            std::reverse(b.c.begin(), b.c.end());
+            b.sorted = false;
+            const int32_t ta = host_pick(a, 12345, pos);
+            const int32_t tb = host_pick(b, 12345, pos);
+            CHECK_EQ(ta, tb);
+            for (size_t i = 0; i < a.c.size(); ++i)
+                CHECK_EQ(a.c[i].p, b.c[b.c.size() - 1 - i].p);
+        }
+    }
 }
 
 RAD_TEST_MAIN()

@@ -280,14 +280,16 @@ std::vector<Case> build_cases() {
         add("hc_write",  { HI("M", 5), HI("n", 128), HI("hc", 4), HS("dtype", dt) });
         add("hc_project",{ HI("M", 5), HI("n", 128), HI("hc", 4), HF("scale", 1.0),
                            HS("dtype", dt) });
-        /* The model's own width: Qwen3.8-Flash-Next's stream is 2560 wide with hc 4, and a decode
-         * step is one row per sequence (with speculation, up to 1 + depth). One case at that
-         * geometry is what says whether 41 of these a step is affordable. */
-        add("hc_project",{ HI("M", 4), HI("n", 2560), HI("hc", 4), HF("scale", 1.0),
-                           HS("dtype", "bf16") });
-        /* Inkling 2's stream: a plain bf16 residual, one stream, at its 2304 width. */
-        add("hc_project",{ HI("M", 4), HI("n", 2304), HI("hc", 1), HF("scale", 1.0),
-                           HS("dtype", "bf16") });
+        if (!std::strcmp(dt, "bf16")) {
+            /* The model's own width: Qwen3.8-Flash-Next's stream is 2560 wide with hc 4, and a
+             * decode step is one row per sequence (with speculation, up to 1 + depth). One case at
+             * that geometry is what says whether 41 of these a step is affordable. */
+            add("hc_project",{ HI("M", 4), HI("n", 2560), HI("hc", 4), HF("scale", 1.0),
+                               HS("dtype", "bf16") });
+            /* Inkling 2's stream: a plain bf16 residual, one stream, at its 2304 width. */
+            add("hc_project",{ HI("M", 4), HI("n", 2304), HI("hc", 1), HF("scale", 1.0),
+                               HS("dtype", "bf16") });
+        }
         add("hc_read",   { HI("M", 5), HI("n", 128), HI("hc", 4), HI("lowrank", 8),
                            HF("eps", 1e-6), HS("dtype", dt), HF("wadd", 1), HI("inject", 1),
                            HI("group", 0) });
@@ -315,14 +317,16 @@ std::vector<Case> build_cases() {
             EB(4, 4 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
         add("wres_write", { HI("M", 4), HI("n", 3072), HI("streams", 3), HF("max_forget", 0.1),
                             HS("dtype", dt) }, EB(4, 8 * 3072, std::strcmp(dt, "f32") ? 2.0 : 4.0, 1));
-        /* The model's own geometry: n 2560, four streams, the packed row 10240 wide. */
-        add("raon_mhc_route", { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16"),
-                                HF("eps", 1e-5), HF("post_factor", 2.0) },
-            EB(1, (4 + 17) * 10240, 2.0, 1));
-        add("raon_mhc_agg",   { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16") },
-            EB(1, 4 * 10240 + 4 * 2560, 2.0, 1));
-        add("raon_mhc_mix",   { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16") },
-            EB(1, 4 * 10240 + 4 * 2560 + 4 * 10240, 2.0, 1));
+        if (!std::strcmp(dt, "bf16")) {
+            /* The model's own geometry: n 2560, four streams, the packed row 10240 wide. */
+            add("raon_mhc_route", { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16"),
+                                    HF("eps", 1e-5), HF("post_factor", 2.0) },
+                EB(1, (4 + 17) * 10240, 2.0, 1));
+            add("raon_mhc_agg",   { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16") },
+                EB(1, 4 * 10240 + 4 * 2560, 2.0, 1));
+            add("raon_mhc_mix",   { HI("M", 4), HI("n", 2560), HI("streams", 4), HS("dtype", "bf16") },
+                EB(1, 4 * 10240 + 4 * 2560 + 4 * 10240, 2.0, 1));
+        }
         add("ple_gate",  { HI("M", 5), HI("n", 128), HI("hc", 4), HF("eps", 1e-6), HS("dtype", dt),
                            HF("wadd", 1), HF("gate_eps", 1e-6) });
         add("ple_conv",  { HI("M", 9), HI("n", 128), HI("width", 4), HI("dilation", 2),
@@ -349,6 +353,18 @@ std::vector<Case> build_cases() {
     /* One scale per column over the rows: no group. */
     add("quant_cols_fp8", { HI("M", 5), HI("n", 256), HS("dtype", "bf16") }, EB(5, 256, 2, 1.5));
     add("quant_cols_fp8", { HI("M", 7), HI("n", 96), HS("dtype", "f32") }, EB(7, 96, 4, 1.25));
+
+    /* prism-ml's Walsh-Hadamard basis (the Ternary Bonsai GGUFs): blocks 512 (v2) and 1024 (v1),
+     * several a row, forward and inverse, bf16 and f32; and a block of 128, the narrowest the
+     * device libraries take. */
+    for (const char* dt : { "bf16", "f32" }) {
+        add("had_rotate", { HI("M", 5), HI("n", 1536), HI("block", 512), HI("inverse", 0),
+                            HS("dtype", dt) });
+        add("had_rotate", { HI("M", 3), HI("n", 2048), HI("block", 1024), HI("inverse", 1),
+                            HS("dtype", dt) });
+        add("had_rotate", { HI("M", 7), HI("n", 384), HI("block", 128), HI("inverse", 1),
+                            HS("dtype", dt) });
+    }
 
     /* IQ8R's activation: one scale per 256 columns, each 128-wide half rotated on its own. */
     add("had_quant_act_i8g", { HI("M", 5), HI("n", 512), HI("group", 256), HS("dtype", "bf16") });
@@ -378,7 +394,7 @@ std::vector<Case> build_cases() {
                                     HS("dtype", "bf16") });
         add("dequant",            { HI("M", 5), HI("n", 256), HI("group", group),
                                     HS("dtype", "bf16") });
-    add("gated_had_quant_i8", { HI("M", 5), HI("n", 256), HI("group", group),
+        add("gated_had_quant_i8", { HI("M", 5), HI("n", 256), HI("group", group),
                                     HS("dtype", "bf16"), HS("act", "silu"), HI("mode", 0) });
         add("rmsnorm_had_quant_i8", { HI("M", 5), HI("n", 256), HF("eps", 1e-6),
                                       HI("group", group), HS("dtype", "bf16"), HF("wadd", 0) });
@@ -511,7 +527,7 @@ std::vector<Case> build_cases() {
         add("gemm_nt_multi", { HI("M", M), HI("K", 128), HI("N0", 2048), HI("N1", 2048),
                                HS("dtype", "bf16"), HI("src0", 0), HI("src1", 1) }, 0,
             2.0 * M * (2048 + 2048) * 128);
-    /* The gated form, which libref describes at fp8a8 only. N is the weight's rows, so the output
+    /* The gated form. N is the weight's rows, so the output
      * is N/2 = 96 wide. */
     for (int M : { 1, 65 })
         for (const char* act : { "silu", "sigmoid" })
@@ -520,6 +536,10 @@ std::vector<Case> build_cases() {
                 2.0 * M * 192 * 256);
     add("gemm_nt_q_gated", { HI("M", 7), HI("N", 512), HI("K", 256), HI("group", 128),
                              HS("dtype", "fp8a8"), HS("act", "silu") }, 0, 2.0 * 7 * 512 * 256);
+    for (int M : { 1, 20 })
+        add("gemm_nt_q_gated", { HI("M", M), HI("N", 512), HI("K", 256), HI("group", 128),
+                                 HS("dtype", "i8a8h"), HS("act", "silu") }, 0,
+            2.0 * M * 512 * 256);
     for (int M : { 1, 7 })
         for (int ue : { 0, 1 })
             add("gemm_nt_q_quant_fp8", { HI("M", M), HI("N", 128), HI("K", 256), HI("group", 128),
@@ -962,43 +982,47 @@ std::vector<Case> build_cases() {
         for (const char* order : { "token", "sorted" }) {
             add("moe_gemm",   { HI("M", 9), HI("N", 64), HI("K", 128), HI("n_expert", 8),
                                 HI("top_k", 2), HS("a_order", order), HS("dtype", dt) });
-            /* `fp8a8` (block fp8): libref describes a grouped GEMM's scale plane only for a
-             * dtype that names its grid. */
-            add("moe_gemm_q", { HI("M", 9), HI("N", 64), HI("K", 128), HI("n_expert", 8),
-                                HI("top_k", 2), HI("group", 128), HS("a_order", order),
-                                HS("dtype", "fp8a8") });
-            add("moe_gemm_q",
-                { HI("M", 9), HI("N", 128), HI("K", 256), HI("n_expert", 8), HI("top_k", 2),
-                  HI("group", 128), HS("a_order", order), HS("dtype", "fp8a8f32") });
+            if (!std::strcmp(dt, "bf16")) {
+                /* `fp8a8` (block fp8): libref describes a grouped GEMM's scale plane only for a
+                 * dtype that names its grid. */
+                add("moe_gemm_q", { HI("M", 9), HI("N", 64), HI("K", 128), HI("n_expert", 8),
+                                    HI("top_k", 2), HI("group", 128), HS("a_order", order),
+                                    HS("dtype", "fp8a8") });
+                add("moe_gemm_q",
+                    { HI("M", 9), HI("N", 128), HI("K", 256), HI("n_expert", 8), HI("top_k", 2),
+                      HI("group", 128), HS("a_order", order), HS("dtype", "fp8a8f32") });
+            }
         }
-        /* Two classes at different widths: a gate/up pair whose odd experts are half as wide
-         * (the output's second part begins past the odd class's zeros), and a down projection
-         * whose odd experts are half as long. */
-        add("moe_gemm_q", { HI("M", 9), HI("N", 256), HI("K", 128), HI("N_odd", 128),
-                            HI("parts", 2), HI("n_expert", 8), HI("top_k", 2), HI("group", 128),
-                            HS("a_order", "token"), HS("dtype", "fp8a8") });
-        add("moe_gemm_q", { HI("M", 9), HI("N", 64), HI("K", 256), HI("K_odd", 128),
-                            HI("n_expert", 8), HI("top_k", 2), HI("group", 128),
-                            HS("a_order", "sorted"), HS("dtype", "fp8a8") });
-        /* Four classes at three widths (a four-rank slice of a five-block expert is two blocks of
-         * one class and one of each other), over ten experts, so classes 2 and 3 hold one fewer
-         * than 0 and 1; for the gate/up pair and the down projection. */
-        add("moe_gemm_q_mod4", { HI("M", 9), HI("N", 128), HI("K", 128), HI("N_1", 256),
-                                 HI("N_2", 128), HI("N_3", 128), HI("parts", 2),
-                                 HI("n_expert", 10), HI("top_k", 2), HI("group", 128),
-                                 HS("a_order", "token"), HS("dtype", "fp8a8") });
-        add("moe_gemm_q_mod4", { HI("M", 9), HI("N", 64), HI("K", 128), HI("K_1", 128),
-                                 HI("K_2", 256), HI("K_3", 128), HI("n_expert", 10),
-                                 HI("top_k", 2), HI("group", 128), HS("a_order", "sorted"),
-                                 HS("dtype", "fp8a8") });
-        add("moe_gemm_q_sparse6", { HI("M", 9), HI("N", 256), HI("K", 128), HI("parts", 2),
-                                    HI("n_expert", 12), HI("top_k", 2), HI("group", 128),
-                                    HI("skip_mod6", 2), HS("a_order", "token"),
-                                    HS("dtype", "fp8a8") });
-        add("moe_gemm_q_sparse6", { HI("M", 9), HI("N", 64), HI("K", 128), HI("parts", 1),
-                                    HI("n_expert", 12), HI("top_k", 2), HI("group", 128),
-                                    HI("skip_mod6", 0), HS("a_order", "sorted"),
-                                    HS("dtype", "fp8a8") });
+        if (!std::strcmp(dt, "bf16")) {
+            /* Two classes at different widths: a gate/up pair whose odd experts are half as wide
+             * (the output's second part begins past the odd class's zeros), and a down projection
+             * whose odd experts are half as long. */
+            add("moe_gemm_q", { HI("M", 9), HI("N", 256), HI("K", 128), HI("N_odd", 128),
+                                HI("parts", 2), HI("n_expert", 8), HI("top_k", 2), HI("group", 128),
+                                HS("a_order", "token"), HS("dtype", "fp8a8") });
+            add("moe_gemm_q", { HI("M", 9), HI("N", 64), HI("K", 256), HI("K_odd", 128),
+                                HI("n_expert", 8), HI("top_k", 2), HI("group", 128),
+                                HS("a_order", "sorted"), HS("dtype", "fp8a8") });
+            /* Four classes at three widths (a four-rank slice of a five-block expert is two blocks
+             * of one class and one of each other), over ten experts, so classes 2 and 3 hold one
+             * fewer than 0 and 1; for the gate/up pair and the down projection. */
+            add("moe_gemm_q_mod4", { HI("M", 9), HI("N", 128), HI("K", 128), HI("N_1", 256),
+                                     HI("N_2", 128), HI("N_3", 128), HI("parts", 2),
+                                     HI("n_expert", 10), HI("top_k", 2), HI("group", 128),
+                                     HS("a_order", "token"), HS("dtype", "fp8a8") });
+            add("moe_gemm_q_mod4", { HI("M", 9), HI("N", 64), HI("K", 128), HI("K_1", 128),
+                                     HI("K_2", 256), HI("K_3", 128), HI("n_expert", 10),
+                                     HI("top_k", 2), HI("group", 128), HS("a_order", "sorted"),
+                                     HS("dtype", "fp8a8") });
+            add("moe_gemm_q_sparse6", { HI("M", 9), HI("N", 256), HI("K", 128), HI("parts", 2),
+                                        HI("n_expert", 12), HI("top_k", 2), HI("group", 128),
+                                        HI("skip_mod6", 2), HS("a_order", "token"),
+                                        HS("dtype", "fp8a8") });
+            add("moe_gemm_q_sparse6", { HI("M", 9), HI("N", 64), HI("K", 128), HI("parts", 1),
+                                        HI("n_expert", 12), HI("top_k", 2), HI("group", 128),
+                                        HI("skip_mod6", 0), HS("a_order", "sorted"),
+                                        HS("dtype", "fp8a8") });
+        }
     }
     for (int rd : { 0, 1 })
         for (int ue : { 0, 1 })
@@ -1158,7 +1182,8 @@ std::vector<Case> build_cases() {
                                     HF("max_period", 10000.0), HI("round", round),
                                     HS("dtype", dt) });
         for (int g : { 5, 1025 })
-            add("timestep_embed", { HI("M", 3), HI("n", 8), HI("curve", g), HS("dtype", dt) });
+            add("timestep_embed", { HI("M", 3), HI("n", 8), HF("scale", 1000.0),
+                                    HF("max_period", 10000.0), HI("curve", g), HS("dtype", dt) });
         add("lane_gather", { HI("M", 24), HI("n", 64), HI("stride", 16), HI("n_seq", 2),
                              HS("dtype", dt) });
         add("lane_store",  { HI("M", 12), HI("n", 64), HI("stride", 16), HS("dtype", dt) });
@@ -1295,6 +1320,20 @@ std::vector<Case> build_cases() {
                           HS("std", "0.229 0.224 0.225") });
     add("grid_pos3", { HI("M", 40), HI("T", 2), HI("H", 3), HI("W", 4), HI("period", 27),
                        HF("scale", 6.283185307179586) });
+
+    /* Sol VAE decoder ops (MiniMax-H3). */
+    for (const char* dt : { "f32", "bf16" }) {
+        add("sol_gather", { HI("M", 6), HI("n", 37), HS("dtype", dt) });
+        add("sol_perm", { HI("M", 6), HI("n", 37), HI("win", 2), HS("dtype", dt), HI("globals", 1) });
+        add("sol_unperm", { HI("M", 1), HI("n", 37), HI("win", 2), HS("dtype", dt), HI("globals", 1) });
+    }
+    add("sol_pos3", { HI("M", 6), HI("win", 16), HF("scale", 6.283185307179586),
+                      HI("shift", 8), HI("tshift", 2) });
+    add("sol_cu", { HI("M", 2) });
+    add("sol_wcu", { HI("M", 2), HI("win", 2), HI("shift", 1), HI("tshift", 2), HI("globals", 1) });
+    add("sol_qkv_perm", { HI("M", 4), HI("head_dim", 16), HI("n_head", 3) });
+    add("sol_stitch", { HI("M", 4), HI("scale", 2), HI("pt", 4),
+                        HS("mean", "0.485 0.456 0.406"), HS("std", "0.229 0.224 0.225") });
 
     /* The tiled encoder over the shape functions' 20 x 20 latent plane: the encoder's tile 16
      * with its 4 overlap (two tiles an axis), and a 3-overlap-1 split (ten tiles an axis, one of
@@ -1702,6 +1741,9 @@ std::vector<Case> build_cases() {
         add("index_score", { HI("M", 4), HI("heads", 4), HI("dim", 64), HI("ratio", 4),
                              HI("width", 13), HF("wscale", 0.25), HS("dtype", dt),
                              HI("row_part", 2) });
+        /* Under index_candidates' bits: only a kept block's positions are scored. */
+        add("index_score", { HI("M", 9), HI("heads", 4), HI("dim", 64), HI("ratio", 4),
+                             HI("width", 140), HF("wscale", 0.25), HS("dtype", dt), HI("block", 4) });
         add("entry_store", { HI("M", 5), HI("n", 128), HI("block_size", 4), HS("dtype", dt) });
         /* Block-scaled E4M3 entries (rad_kv_fp8.h): stored, attended and scored. */
         for (const char* kf : { "e4m3_e4m3_16", "e4m3_ue8m0_32" }) {

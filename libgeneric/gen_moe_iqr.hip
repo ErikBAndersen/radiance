@@ -690,6 +690,9 @@ int launch(const RadArgs* a, RadStream stream, int ncls) {
 
 }  // namespace
 
-extern "C" int gen_rad_moe_gemm_iqr(const RadArgs* a, RadStream s) { return launch(a, s, 2); }
+extern "C" int gen_rad_moe_gemm_iqr(const RadArgs* a, RadStream s) {
+    if (a && gen_geti_or(a, "no_zero_tail", 0) != 0) return GEN_NO(RAD_E_UNSUPPORTED);
+    return launch(a, s, 2);
+}
 /* Four classes by expert number mod 4 (moe_gemm_q_mod4, a four-rank split): the same kernel. */
 extern "C" int gen_rad_moe_gemm_iqr_mod4(const RadArgs* a, RadStream s) { return launch(a, s, 4); }

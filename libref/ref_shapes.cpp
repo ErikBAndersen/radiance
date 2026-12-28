@@ -991,11 +991,12 @@ SHAPE_FN(conv2d) {
     int64_t T, W, cin, kh, kw, To, Wo, vst;
     if (!conv2d_geom(p, n_p, &T, &W, &cin, &kh, &kw, &To, &Wo, &vst)) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
-    const int64_t cout = G("cout");
+    const int64_t cout = G("cout"), grp = GD("groups", 1);
+    if (grp <= 0 || cin % grp) return RAD_E_UNSUPPORTED;
     Opd o;
     o.t(D, { T, W * cin });                                   /* x */
-    if (G("t_last")) o.t(D, { cout, cin, kw, kh });           /* w, time last */
-    else             o.t(D, { cout, cin, kh, kw });           /* w */
+    if (G("t_last")) o.t(D, { cout, cin / grp, kw, kh });     /* w, time last */
+    else             o.t(D, { cout, cin / grp, kh, kw });     /* w */
     return o.cu(1).idx({ T * vst }, 2).t(D, { To, Wo * cout }).t(D, { cout })
         .finish("conv2d", operand, out);
 }
@@ -1294,7 +1295,7 @@ static int ple_conv_shape(const RadParam* p, int n_p, int operand, const char* o
     const int64_t dil = dilated ? GD("dilation", 1) : 1;
     const int64_t heads = mid_kind == 2 ? G("heads") : 0;
     if (M <= 0 || n <= 0 || wid <= 0 || dil <= 0 || heads < 0) return RAD_E_UNSUPPORTED;
-    const int64_t S = 1, depth = (wid - 1) * dil - 1 + M;
+    const int64_t S = 1, depth = std::max<int64_t>(1, (wid - 1) * dil - 1 + M);
     Opd o;
     o.t(D, { M, n }).t(D, { n, wid }).t(D, { S, n, depth }).cu(S);
     if (mid_kind == 1) o.t(D, { M, n });
@@ -1401,6 +1402,13 @@ SHAPE_FN(had_quant_act_i8) {
     const uint32_t D = act_dt(p, n_p);
     const int64_t M = G("M"), n = G("n");
     return Opd().t(D, { M, n }).i8({ M, n }).f32({ M, 1 }).finish("had_quant_act_i8", operand, out);
+}
+
+SHAPE_FN(had_rotate) {
+    const uint32_t D = act_dt(p, n_p);
+    const int64_t M = G("M"), n = G("n"), blk = G("block");
+    if (M <= 0 || n <= 0 || blk < 2 || (blk & (blk - 1)) || n % blk) return RAD_E_UNSUPPORTED;
+    return Opd().t(D, { M, n }).i8({ 1, n }).t(D, { M, n }).finish("had_rotate", operand, out);
 }
 
 SHAPE_FN(rmsnorm_had_quant_i8) {
@@ -1814,10 +1822,18 @@ SHAPE_FN(rmsnorm_kv_store) {
 SHAPE_FN(kv_store_streamed) {
     const int64_t M   = G("M"), hd  = G("head_dim"), kvh = G("n_head_kv"), bs  = G("block_size");
     if (M <= 0 || hd <= 0 || kvh <= 0 || bs <= 0 || M > bs) return RAD_E_UNSUPPORTED;
-    const uint32_t kv = dt_parse(gs(p, n_p, "kv_dtype"));
+    const char* kv_s = gs(p, n_p, "kv_dtype");
+    if (kv_s && !std::strcmp(kv_s, "fp8_ds")) {
+        if (kvh != 1 || hd < 128 || hd % 128 != 0) return RAD_E_UNSUPPORTED;
+        const int64_t rowe = 2 * hd + 4 * (2 * hd / 128);
+        return Opd().bf16({ M, 1, hd }).bf16({ M, 1, hd })
+            .idx_u({ M }, bs).u8({ 1, 1, bs, rowe }).idx({ 1 }, 1).u8({ 1, bs * rowe })
+            .idx({ 1 }, 1).finish("kv_store_streamed", operand, out);
+    }
+    const uint32_t kv = dt_parse(kv_s);
     const uint32_t KV = kv == (uint32_t)RAD_DT_INVALID ? (uint32_t)RAD_I8 : kv;
     const int64_t rowe = rad_kv_row_elems(KV, hd);
-    const int64_t row = kvh * bs * rowe * (KV == (uint32_t)RAD_BF16 ? 2 : 1);
+    const int64_t row = rad_dtype_bytes(KV, kvh * bs * rowe);
 
     return Opd().bf16({ M, kvh, hd }).bf16({ M, kvh, hd })
         .idx_u({ M }, bs).t(KV, { 1, kvh, bs, rowe }).idx({ 1 }, 1).u8({ 1, row }).idx({ 1 }, 1)
@@ -1975,6 +1991,8 @@ SHAPE_FN(index_score) {
         { ncb, 1, ratio, kslots / ratio });  /* index cache: an entry a block */
     o.idx({ 1, ncb }, ncb).idx({ Mq }, Mq)
      .t_idx({ 2 }, Mq, -1, (uint32_t)RAD_OPD_F_IDX_CU).f32({ M, C });
+    if (G("block") > 0) o.idx({ M, ref_keep_words(C, G("block")) }, 0x7fffffff);
+    else o.skip();
     return o.finish("index_score", operand, out);
 }
 
@@ -2014,10 +2032,12 @@ SHAPE_FN(entry_store) {
 
 #ifdef REF_HAVE_GGML
 extern "C" int64_t ref_ggml_block(const char* type);
-SHAPE_FN(gemm_nt_ggml) {
+static int64_t ggml_blk_of(const RadParam* p, int n_p) {
     const RadParam* t = rad_param_find(p, n_p, "type");
-    const int64_t blk = ref_ggml_block(t && t->kind == RAD_P_STR ? t->sval : nullptr);
-    const int64_t M = G("M"), N = G("N"), K = G("K");
+    return ref_ggml_block(t && t->kind == RAD_P_STR ? t->sval : nullptr);
+}
+SHAPE_FN(gemm_nt_ggml) {
+    const int64_t blk = ggml_blk_of(p, n_p), M = G("M"), N = G("N"), K = G("K");
     if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk) return RAD_E_UNSUPPORTED;
     const uint32_t D = act_dt(p, n_p);
     return Opd().t(D, { M, K }).f32({ N, K }).t(D, { M, N }).finish("gemm_nt_ggml", operand, out);
@@ -2225,8 +2245,7 @@ SHAPE_FN(moe_gemm) {
 #ifdef REF_HAVE_GGML
 /* moe_gemm's operands with each expert's weight in gemm_nt_ggml's logical form. */
 SHAPE_FN(moe_gemm_ggml) {
-    const RadParam* t = rad_param_find(p, n_p, "type");
-    const int64_t blk = ref_ggml_block(t && t->kind == RAD_P_STR ? t->sval : nullptr), M  = G("M");
+    const int64_t blk = ggml_blk_of(p, n_p), M = G("M");
     const int64_t N  = G("N"), K = G("K"), ne = G("n_expert"), k  = G("top_k");
     if (blk <= 0 || M <= 0 || N <= 0 || K <= 0 || K % blk || ne <= 0 || k <= 0)
         return RAD_E_UNSUPPORTED;
@@ -2239,10 +2258,6 @@ SHAPE_FN(moe_gemm_ggml) {
 }
 
 /* logits_gemm's and embed_lookup's operands with the table in gemm_nt_ggml's logical form. */
-static int64_t ggml_blk_of(const RadParam* p, int n_p) {
-    const RadParam* t = rad_param_find(p, n_p, "type");
-    return ref_ggml_block(t && t->kind == RAD_P_STR ? t->sval : nullptr);
-}
 SHAPE_FN(logits_gemm_ggml) {
     const int64_t blk = ggml_blk_of(p, n_p), M  = G("M"), nv = G("n_vocab"), ne = G("n_embd");
     if (blk <= 0 || M <= 0 || nv <= 0 || ne <= 0 || ne % blk) return RAD_E_UNSUPPORTED;
@@ -2543,11 +2558,17 @@ SHAPE_FN(gemm_nt_q_gated) {
     const int64_t M = G("M"), N = G("N"), K = G("K"), group = G("group");
     const char* q = gs(p, n_p, "dtype");
     const bool a8 = q && std::strcmp(q, "fp8a8") == 0;
-    if (!a8 || N <= 0 || K <= 0 || group <= 0 || (N & 1)) return RAD_E_UNSUPPORTED;
+    const bool i8 = q && std::strcmp(q, "i8a8h") == 0;
+    if ((!a8 && !i8) || N <= 0 || K <= 0 || group <= 0 || (N & 1)) return RAD_E_UNSUPPORTED;
     const int64_t n  = N / 2;
     const int64_t kb = (K + group - 1) / group;
     const int64_t nb = (N + group - 1) / group;
     const int64_t ng = scale_groups(n, group);
+    if (i8) {
+        if ((group != 128 && group != 256) || n % group != 0) return RAD_E_UNSUPPORTED;
+        return Opd().i8({ M, K }).f32({ M, kb }).i8({ N, K }).bf16({ N, kb })
+            .i8({ M, n }).f32({ M, ng }).bf16({ M, n }).finish("gemm_nt_q_gated", operand, out);
+    }
     return Opd().fp8({ M, K }).f32({ M, kb }).fp8({ N, K }).bf16({ nb, kb })
         .fp8({ M, n }).f32({ M, ng }).bf16({ M, n }).finish("gemm_nt_q_gated", operand, out);
 }
@@ -3182,6 +3203,7 @@ SHAPE_FN(flow_sampler) {
         .cu(S)
         .t(D, { REF_LANES * st, n }).f32({ 2 * REF_LANES * st, n })
         .t(D, { REF_LANES * st, n })
+        .bf16({ REF_LANES * st, n }).f32({ REF_LANES * st })
         .finish("flow_sampler", operand, out);
 }
 
@@ -3491,6 +3513,65 @@ SHAPE_FN(grid_pos3) {
     const int64_t M = G("M");
     if (M <= 0) return RAD_E_UNSUPPORTED;
     return Opd().f32({ 3, M }).finish("grid_pos3", operand, out);
+}
+
+SHAPE_FN(sol_gather) {
+    const int64_t M = G("M"), n = G("n");
+    if (n <= 0 || M < 6) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { 1, n }).t(D, { 4, n }).idx_c({ 3 }, 1).t(D, { M, n })
+        .finish("sol_gather", operand, out);
+}
+
+SHAPE_FN(sol_pos3) {
+    const int64_t M = G("M"), win = G("win");
+    if (M <= 0 || win <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().idx_c({ 3 }, 1).f32({ 3, M }).finish("sol_pos3", operand, out);
+}
+
+SHAPE_FN(sol_cu) {
+    const int64_t M = G("M");
+    if (M < 2) return RAD_E_UNSUPPORTED;
+    return Opd().idx_c({ 3 }, 1).i32({ M }).finish("sol_cu", operand, out);
+}
+
+SHAPE_FN(sol_perm) {
+    const int64_t M = G("M"), n = G("n"), win = G("win");
+    const bool globals = gi(p, n_p, "globals", 0) != 0;
+    if (n <= 0 || win <= 0 || M < (globals ? 6 : 1)) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M + 5, n }).idx_c({ 3 }, 1).t(D, { M, n }).finish("sol_perm", operand, out);
+}
+
+SHAPE_FN(sol_unperm) {
+    const int64_t M = G("M"), n = G("n"), win = G("win");
+    const bool globals = gi(p, n_p, "globals", 0) != 0;
+    if (n <= 0 || win <= 0 || M < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M + (globals ? 5 : 0), n }).idx_c({ 3 }, 1).t(D, { M, n })
+        .finish("sol_unperm", operand, out);
+}
+
+SHAPE_FN(sol_wcu) {
+    const int64_t M = G("M"), win = G("win");
+    if (M < 2 || win <= 0) return RAD_E_UNSUPPORTED;
+    return Opd().idx_c({ 3 }, 1).i32({ M }).finish("sol_wcu", operand, out);
+}
+
+SHAPE_FN(sol_qkv_perm) {
+    const int64_t M = G("M"), hd = G("head_dim"), nh = G("n_head");
+    if (hd <= 0 || nh <= 0 || M < 1) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { M, 3 * nh * hd }).t(D, { M, 3 * nh * hd })
+        .finish("sol_qkv_perm", operand, out);
+}
+
+SHAPE_FN(sol_stitch) {
+    const int64_t M = G("M"), S = G("scale"), pt = G("pt");
+    if (S <= 0 || pt < 4 || M < (pt - 3) * S * S) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    return Opd().t(D, { 6, 3 * pt * S * S }).idx_c({ 3 }, 1).u8({ M, 3 })
+        .finish("sol_stitch", operand, out);
 }
 
 /* ---- the latent upscaler. A volume is c x c x c voxels, c the largest whose cube M holds (the

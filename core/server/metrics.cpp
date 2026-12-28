@@ -196,6 +196,7 @@ void Metrics::sample(const SchedMetrics& m) {
     c_mixed_step_target_misses_.advance_to(m.mixed_step_target_misses);
     c_rows_unspec_.advance_to(m.decode_rows_unspeculated);
     c_step_secs_.advance_to((double)m.step_ns * 1e-9);
+    c_step_secs_mixed_.advance_to((double)m.step_ns_mixed * 1e-9);
     c_step_secs_decode_.advance_to((double)m.step_ns_decode * 1e-9);
     c_prefill_tokens_.advance_to(m.prefill_tokens);
     c_decode_tokens_.advance_to(m.decode_tokens);
@@ -471,6 +472,9 @@ std::string Metrics::render() const {
      * step; wall clock over a step count does so only for a saturated window with no prefill. */
     w.counter("radiance:engine_step_seconds_total",
               "Seconds spent inside a scheduler step, all shapes.", L, c_step_secs_.get());
+    w.counter("radiance:engine_step_seconds_mixed_total",
+              "Seconds spent inside steps carrying both prefill and decode rows.",
+              L, c_step_secs_mixed_.get());
     w.counter("radiance:engine_step_seconds_decode_total",
               "Seconds spent inside a scheduler step carrying only decode rows.",
               L, c_step_secs_decode_.get());

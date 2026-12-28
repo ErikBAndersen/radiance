@@ -1140,7 +1140,9 @@ TEST(token_map_and_stream_gate_add) {
 TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
     struct Ty { const char* name; uint32_t type; std::vector<size_t> f16_at; };
     const Ty types[] = {
+        { "q5_1",    7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
         { "q8_0",    8,  { offsetof(lq::ggml::block_q8_0, d) } },
+        { "q4_K",    12, { offsetof(lq::ggml::block_q4_K, d), offsetof(lq::ggml::block_q4_K, dmin) } },
         { "q5_K",    13, { offsetof(lq::ggml::block_q5_K, d), offsetof(lq::ggml::block_q5_K, dmin) } },
         { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
         { "iq4_nl",  20, { offsetof(lq::ggml::block_iq4_nl, d) } },
@@ -1200,7 +1202,9 @@ TEST(gemm_nt_ggml_reads_native_blocks_as_llama_cpp_dequantises) {
 TEST(moe_gemm_ggml_routes_rows_to_native_block_experts) {
     struct Ty { const char* name; uint32_t type; std::vector<size_t> f16_at; };
     const Ty types[] = {
+        { "q5_1",    7,  { offsetof(lq::ggml::block_q5_1, d), offsetof(lq::ggml::block_q5_1, m) } },
         { "q8_0",    8,  { offsetof(lq::ggml::block_q8_0, d) } },
+        { "q4_K",    12, { offsetof(lq::ggml::block_q4_K, d), offsetof(lq::ggml::block_q4_K, dmin) } },
         { "q6_K",    14, { offsetof(lq::ggml::block_q6_K, d) } },
         { "iq2_xxs", 16, { offsetof(lq::ggml::block_iq2_xxs, d) } },
         { "iq1_s",   19, { offsetof(lq::ggml::block_iq1_s, d) } },
@@ -1385,7 +1389,7 @@ TEST(embed_lookup_planes_gathers_imported_ggml_tables_in_place) {
         T tok(RAD_I32, {4}); tok.n({3, -1, 0, 4});
         T x(RAD_F32, {4, E});
         A a; a.t(tok).t(codes).t(scale);
-        T table(it >= 0 ? e.plane[it].dtype : RAD_I8, {1, it >= 0 ? e.plane[it].extent[1] : 1});
+        T table(it >= 0 ? e.plane[it].dtype : (uint32_t)RAD_I8, {1, it >= 0 ? e.plane[it].extent[1] : 1});
         if (it >= 0) { table.raw(planes[(size_t)it]); a.t(table); } else a.tnull();
         a.t(x).i("M", 4).i("n_embd", E).i("n_vocab", V).i("group", G).s("dtype", "f32");
         REQUIRE_EQ(run("embed_lookup_planes", a), RAD_OK);
@@ -3379,6 +3383,8 @@ TEST(op_vocabulary) {
         "softmax",
         "quant_act_i8", "quant_act_i8g", "quant_act_fp8", "quant_cols_fp8", "had_quant_act_i8",
         "had_quant_act_i8g",
+        /* prism-ml's Walsh-Hadamard basis on an activation (Ternary Bonsai). */
+        "had_rotate",
         "gram_accum",
         /* The fused fp8 forms. A host run needs every op covered, so these keep a host-backend run
          * from failing with "site 'host' is unavailable for this band". */
@@ -3456,6 +3462,9 @@ TEST(op_vocabulary) {
         "rms_mod", "rms_mod_had_quant_i8g", "flow_x0_step", "flow_res_multistep", "patch_unfold",
         "vtile_gather",
         "vtile_stitch", "grid_pos3", "snake_aa",
+        /* Its Sol decoder: 5-latent blocks whole, window-local positions, trimmed stitch. */
+        "sol_gather", "sol_pos3", "sol_cu", "sol_stitch",
+        "sol_perm", "sol_unperm", "sol_wcu", "sol_qkv_perm",
         /* Its step-distilled form's video sparse attention: the tile selection and the
          * block-sparse attention over it. */
         "vsa_select", "attn_vsa",
@@ -6790,6 +6799,198 @@ TEST(op_gated_had_quant_i8_situ) {
     CHECK_NEAR(s.at(0), v / 127.0, 1e-6);
 }
 
+/* had_rotate is prism-ml's Walsh-Hadamard basis on an activation (the Ternary Bonsai
+ * models): forward y = x . D . H / sqrt(b), inverse y = x . H / sqrt(b) . D, held to
+ * the explicit matrices in f64 -- D = diag(signs), H[r][c] = (-1)^popcount(r & c), as llama.cpp's
+ * load_tensors_hadamard builds it -- at both blocks the files use (512 v2, 1024 v1), three groups a
+ * row, the input pitched. The f32 butterflies and the one bf16 rounding keep each output within a
+ * bf16 step of the f64 value. Forward then inverse returns the input to within the two roundings;
+ * in place gives the out-of-place bits; without signs D is the identity; and a folded weight
+ * W_f = W . D . H against the rotated input gives W x, the identity a rotated linear rests on. */
+TEST(had_rotate_is_the_explicit_signed_hadamard_in_both_directions) {
+    for (const int64_t blk : { (int64_t)512, (int64_t)1024 }) {
+        const int64_t G = 3, n = G * blk, M = 4, P = n + 64;
+        uint32_t seed = 0x4ad00000u + (uint32_t)blk;
+        auto unit = [&] { return (double)(int32_t)(lcg32(seed) >> 8) / (double)(1 << 23); };
+        T x(RAD_BF16, {M, P});
+        x.t.shape[1] = n;                                      /* rows P apart */
+        for (int64_t r = 0; r < M; ++r)
+            for (int64_t c = 0; c < n; ++c)
+                x.set(r * P + c, (float)(2.0 * unit() + (c % 97 == 0 ? 8.0 : 0.0)));
+        T sg(RAD_I8, {1, n});
+        std::vector<double> sd((size_t)n);
+        for (int64_t c = 0; c < n; ++c) {
+            sd[(size_t)c] = (lcg32(seed) >> 31) ? -1.0 : 1.0;
+            sg.set(c, (float)sd[(size_t)c]);
+        }
+        std::vector<double> H((size_t)(blk * blk));
+        for (int64_t r = 0; r < blk; ++r)
+            for (int64_t c = 0; c < blk; ++c)
+                H[(size_t)(r * blk + c)] =
+                    (__builtin_popcountll((unsigned long long)(r & c)) & 1 ? -1.0 : 1.0) /
+                    std::sqrt((double)blk);
+        auto xin = [&](int64_t r, int64_t c) { return (double)x.at(r * P + c); };
+        /* row r of x . D . H (inv false) or x . H . D (inv true), signs or none */
+        auto ref = [&](int64_t r, bool inv, bool signs, std::vector<double>* out) {
+            out->assign((size_t)n, 0.0);
+            for (int64_t g = 0; g < n; g += blk)
+                for (int64_t c = 0; c < blk; ++c) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < blk; ++k)
+                        acc += xin(r, g + k) * (signs && !inv ? sd[(size_t)(g + k)] : 1.0) *
+                               H[(size_t)(k * blk + c)];
+                    (*out)[(size_t)(g + c)] = acc * (signs && inv ? sd[(size_t)(g + c)] : 1.0);
+                }
+        };
+        for (const int inv : { 0, 1 })
+            for (const bool signs : { true, false }) {
+                T y(RAD_BF16, {M, n});
+                A a;
+                a.t(x);
+                if (signs) a.t(sg); else a.tnull();
+                a.t(y).i("M", M).i("n", n).i("block", blk).i("inverse", inv).s("dtype", "bf16");
+                REQUIRE_EQ(run("had_rotate", a), RAD_OK);
+                int bad = 0;
+                std::vector<double> want;
+                for (int64_t r = 0; r < M; ++r) {
+                    ref(r, inv != 0, signs, &want);
+                    for (int64_t c = 0; c < n; ++c) {
+                        const double w = want[(size_t)c], got = y.at(r * n + c);
+                        bad += !(std::fabs(got - w) <= std::fabs(w) / 128.0 + 1e-4);
+                    }
+                }
+                if (bad) std::fprintf(stderr, "    block %lld inverse %d signs %d: %d off\n",
+                                      (long long)blk, inv, (int)signs, bad);
+                CHECK_EQ(bad, 0);
+            }
+
+        /* forward, then inverse into the same buffer in place: x again */
+        T y(RAD_BF16, {M, n});
+        REQUIRE_EQ(run("had_rotate", A().t(x).t(sg).t(y).i("M", M).i("n", n).i("block", blk)
+                                         .s("dtype", "bf16")), RAD_OK);
+        T z(RAD_BF16, {M, n});
+        std::memcpy(z.t.data, y.t.data, (size_t)(M * n * 2));
+        REQUIRE_EQ(run("had_rotate", A().t(z).t(sg).t(z).i("M", M).i("n", n).i("block", blk)
+                                         .i("inverse", 1).s("dtype", "bf16")), RAD_OK);
+        double worst = 0.0;
+        for (int64_t r = 0; r < M; ++r) {
+            double ss = 0.0;
+            for (int64_t c = 0; c < n; ++c) ss += xin(r, c) * xin(r, c);
+            const double rms = std::sqrt(ss / (double)n);
+            for (int64_t c = 0; c < n; ++c)
+                worst = std::max(worst, std::fabs((double)z.at(r * n + c) - xin(r, c)) / rms);
+        }
+        CHECK(worst < 0.02);
+        /* the same inverse out of place: the in-place bits */
+        T z2(RAD_BF16, {M, n});
+        REQUIRE_EQ(run("had_rotate", A().t(y).t(sg).t(z2).i("M", M).i("n", n).i("block", blk)
+                                         .i("inverse", 1).s("dtype", "bf16")), RAD_OK);
+        CHECK_EQ(std::memcmp(z.t.data, z2.t.data, (size_t)(M * n * 2)), 0);
+
+        /* W_f = W . D . H (f64) against the rotated input y gives W x */
+        const int64_t N = 3;
+        std::vector<double> W((size_t)(N * n)), Wf((size_t)(N * n), 0.0);
+        for (double& v : W) v = unit();
+        for (int64_t o = 0; o < N; ++o)
+            for (int64_t g = 0; g < n; g += blk)
+                for (int64_t c = 0; c < blk; ++c) {
+                    double acc = 0.0;
+                    for (int64_t k = 0; k < blk; ++k)
+                        acc += W[(size_t)(o * n + g + k)] * sd[(size_t)(g + k)] *
+                               H[(size_t)(k * blk + c)];
+                    Wf[(size_t)(o * n + g + c)] = acc;
+                }
+        for (int64_t r = 0; r < M; ++r)
+            for (int64_t o = 0; o < N; ++o) {
+                double plain = 0.0, folded = 0.0, mag = 0.0;
+                for (int64_t c = 0; c < n; ++c) {
+                    plain += W[(size_t)(o * n + c)] * xin(r, c);
+                    folded += Wf[(size_t)(o * n + c)] * (double)y.at(r * n + c);
+                    mag += std::fabs(W[(size_t)(o * n + c)] * xin(r, c));
+                }
+                CHECK(std::fabs(plain - folded) <= mag / 256.0);
+            }
+    }
+
+    /* the shapes and parameters it refuses */
+    T x(RAD_BF16, {2, 1024}), y(RAD_BF16, {2, 1024}), s1(RAD_I8, {1, 512});
+    T tall(RAD_BF16, {3, 1024});
+    auto go = [&](T& out, T* sg, int64_t n, int64_t blk, int64_t inv) {
+        A a;
+        a.t(x);
+        if (sg) a.t(*sg); else a.tnull();
+        a.t(out).i("M", 2).i("n", n).i("block", blk).i("inverse", inv).s("dtype", "bf16");
+        return run("had_rotate", a);
+    };
+    CHECK_EQ(go(y, nullptr, 1024, 512, 0), RAD_OK);
+    CHECK_EQ(go(y, nullptr, 1024, 384, 0), RAD_E_SHAPE);    /* not a power of two */
+    CHECK_EQ(go(y, nullptr, 1024, 2048, 0), RAD_E_SHAPE);   /* wider than the row */
+    CHECK_EQ(go(y, nullptr, 1024, 512, 2), RAD_E_INVAL);
+    CHECK_EQ(go(y, &s1, 1024, 512, 0), RAD_E_SHAPE);        /* a sign a column */
+    CHECK_EQ(go(tall, nullptr, 1024, 512, 0), RAD_E_SHAPE); /* more rows out than in */
+}
+
+/* had_rotate over the gated delta net's per-head output read whole, as a rotated ssm_out reads it
+ * (Ternary-Bonsai-2-2B: [T, 16, 128] as [T, 2048]): the trailing axes one row of n, dense or at a
+ * row pitch, in and out, give the bits of the same rows viewed [T, n] at that pitch, which the
+ * card's kernels read alike (libr4d/r4d_had_rotate.h).
+ * A column slice of those axes (no one pitch describes its rows) is refused, not misread. */
+TEST(had_rotate_reads_a_per_head_buffer_as_rows_at_its_pitch) {
+    const int64_t M = 5, H = 16, D = 128, n = H * D;
+    uint32_t seed = 0x6d0e0001u;
+    T sg(RAD_I8, {1, n});
+    for (int64_t c = 0; c < n; ++c) sg.set(c, (lcg32(seed) >> 31) ? -1.0f : 1.0f);
+    auto heads = [&](T& b, int64_t P) {                    /* b's rows as [M, H, D], P apart */
+        RadTensor v = b.t;
+        v.rank = 3;
+        v.shape[0] = M; v.shape[1] = H; v.shape[2] = D;
+        v.stride[0] = P; v.stride[1] = D; v.stride[2] = 1;
+        return v;
+    };
+    for (const int64_t P : { n, n + 64 })
+        for (const int inv : { 0, 1 }) {
+            T x(RAD_BF16, {M, P});
+            for (int64_t i = 0; i < M * P; ++i)
+                x.set(i, (float)(int32_t)(lcg32(seed) >> 8) / (float)(1 << 21));
+            T flat = x;
+            flat.t.data = flat.mem.data();
+            flat.t.shape[1] = n;                           /* [M, n], rows P apart */
+            T want(RAD_BF16, {M, P}), got(RAD_BF16, {M, P});
+            T wv = want;
+            wv.t.data = want.t.data;
+            wv.t.shape[1] = n;
+            A a;
+            a.t(flat).t(sg).t(wv).i("M", M).i("n", n).i("block", 512).i("inverse", inv)
+                .s("dtype", "bf16");
+            REQUIRE_EQ(run("had_rotate", a), RAD_OK);
+            A b;
+            b.ts = { heads(x, P), sg.t, heads(got, P) };
+            b.i("M", M).i("n", n).i("block", 512).i("inverse", inv).s("dtype", "bf16");
+            REQUIRE_EQ(run("had_rotate", b), RAD_OK);
+            CHECK_EQ(std::memcmp(want.t.data, got.t.data, (size_t)(M * P * 2)), 0);
+            /* in place, the per-head view on both sides */
+            T z = x;
+            z.t.data = z.mem.data();
+            A c;
+            c.ts = { heads(z, P), sg.t, heads(z, P) };
+            c.i("M", M).i("n", n).i("block", 512).i("inverse", inv).s("dtype", "bf16");
+            REQUIRE_EQ(run("had_rotate", c), RAD_OK);
+            for (int64_t r = 0; r < M; ++r)
+                CHECK_EQ(std::memcmp((const uint8_t*)z.t.data + r * P * 2,
+                                     (const uint8_t*)want.t.data + r * P * 2, (size_t)(n * 2)), 0);
+        }
+    /* half of each head: rows of 1024 that no single pitch describes */
+    T x(RAD_BF16, {M, n}), y(RAD_BF16, {M, n / 2});
+    RadTensor half = x.t;
+    half.rank = 3;
+    half.shape[0] = M; half.shape[1] = H; half.shape[2] = D / 2;
+    half.stride[0] = n; half.stride[1] = D; half.stride[2] = 1;
+    A a;
+    a.ts = { half, RadTensor{}, y.t };
+    a.i("M", M).i("n", n / 2).i("block", 512).i("inverse", 0).s("dtype", "bf16");
+    CHECK_EQ(run("had_rotate", a), RAD_E_STRIDE);
+}
+
 TEST(op_dequant) {
     T q(RAD_I8, {1, 4}); q.n({1, 2, 3, 4});
     T s(RAD_F32, {1, 2}); s.f({0.5f, 2.0f});
@@ -7190,6 +7391,53 @@ TEST(op_gemm_nt_q_quant_fp8_is_the_pair) {
         CHECK_EQ(bad_s, (int64_t)0);
         CHECK_EQ(bad_y, (int64_t)0);
     }
+}
+
+/* gemm_nt_q_gated at i8a8h feeds a rotated down projection: the chain is gemm_nt_q, the gated
+ * product and had_quant_act_i8g, not the unrotated int8 codes. */
+TEST(op_gemm_nt_q_gated_i8a8h_is_the_rotated_chain) {
+    const int64_t M = 3, K = 256, n = 256, N = 2 * n;
+    const int64_t kb = K / 128, ng = n / 128;
+
+    uint32_t rs = 0x17417411u;
+    auto rnd_i8 = [&]() -> int8_t {
+        rs = rs * 1664525u + 1013904223u;
+        return (int8_t)((int32_t)((rs >> 16) % 255u) - 127);
+    };
+
+    T a_(RAD_I8, {M, K});
+    for (int64_t i = 0; i < M * K; ++i) ((int8_t*)a_.t.data)[i] = rnd_i8();
+    T b_(RAD_I8, {N, K});
+    for (int64_t i = 0; i < N * K; ++i) ((int8_t*)b_.t.data)[i] = rnd_i8();
+    T as(RAD_F32, {M, kb});
+    for (int64_t i = 0; i < M * kb; ++i) st_dt(RAD_F32, as.t.data, i, 0.008f + 0.001f * (float)i);
+    T bs(RAD_BF16, {N, kb});
+    for (int64_t i = 0; i < N * kb; ++i)
+        st_dt(RAD_BF16, bs.t.data, i, 0.003f + 0.0005f * (float)(i % 13));
+
+    T q1(RAD_I8, {M, n}), s1(RAD_F32, {M, ng}), y1(RAD_BF16, {M, n});
+    CHECK_OK(run("gemm_nt_q_gated", A().t(a_).t(as).t(b_).t(bs).t(q1).t(s1).t(y1)
+          .i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", "i8a8h").s("act", "silu")));
+
+    T gu(RAD_BF16, {M, N});
+    CHECK_OK(run("gemm_nt_q", A().t(a_).t(as).t(b_).t(bs).t(gu)
+          .i("M", M).i("N", N).i("K", K).i("group", 128).s("dtype", "i8a8h")));
+    /* The unrotated quantiser: its product is the one wanted, its codes are not. */
+    T q3(RAD_I8, {M, n}), s3(RAD_F32, {M, ng}), y2(RAD_BF16, {M, n});
+    CHECK_OK(run("gated_quant_fp8", A().t(gu).t(q3).t(s3).t(y2)
+          .i("M", M).i("n", n).i("group", 128).s("dtype", "bf16").s("act", "silu")));
+    T q2(RAD_I8, {M, n}), s2(RAD_F32, {M, ng});
+    CHECK_OK(run("had_quant_act_i8g", A().t(y2).t(q2).t(s2)
+          .i("M", M).i("n", n).i("group", 128).s("dtype", "bf16")));
+
+    int64_t bad = 0, same_unrotated = 0;
+    for (int64_t i = 0; i < M * n; ++i) {
+        bad += q1.iat(i) != q2.iat(i) || y1.at(i) != y2.at(i);
+        same_unrotated += q1.iat(i) == q3.iat(i);
+    }
+    for (int64_t i = 0; i < M * ng; ++i) bad += s1.at(i) != s2.at(i);
+    CHECK_EQ(bad, (int64_t)0);
+    CHECK(same_unrotated < M * n / 8);
 }
 
 TEST(op_gemm_nt_q_relu2_had_i8g_is_the_pair) {
@@ -12628,6 +12876,180 @@ TEST(grid_pos3_places_each_tile_token_and_zeroes_the_rest) {
     CHECK_EQ(at3(2, 29), 1.5f);
 }
 
+/* ================================================================== the Sol decoder
+ * docs/OPS.md "Video generation", the Sol decoder: one 5-latent block whole, its voxel rows
+ * then the 4 register tokens and a zero row, window-local rotary positions, window-major
+ * permutation, and the unpatchify with the block's first 3 frames trimmed. */
+
+/* Fill a test tensor row by row with row_step * r + c. */
+static void sol_fill_rows(T& t, int64_t rows, int64_t cols, float row_step) {
+    std::vector<float> v((size_t)(rows * cols));
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t c = 0; c < cols; ++c)
+            v[(size_t)(r * cols + c)] = row_step * (float)r + (float)c;
+    t.f(v);
+}
+
+/* One Sol window-perm round trip with `globals` appended to every window segment:
+ * geometry (frames, H, W), win x win windows shifted by `shift`, time bands shifted by
+ * `tshift`, nw windows and n columns. `first_cu` > 0 also checks the first window size. */
+static void sol_perm_window_case(int64_t frames, int64_t H, int64_t W, int64_t win,
+                                 int64_t shift, int64_t tshift, int64_t nw, int64_t n,
+                                 int64_t first_cu) {
+    const int64_t vox = frames * H * W;
+    T x(RAD_F32, {vox + 5, n});
+    sol_fill_rows(x, vox + 5, n, 10.0f);
+    T geom(RAD_I32, {3}); geom.n({frames, H, W});
+    T cu(RAD_I32, {nw + 1});
+    CHECK_OK(run("sol_wcu", A().t(geom).t(cu).i("M", nw + 1).i("win", win).i("shift", shift)
+                   .i("tshift", tshift).i("globals", 1)));
+    CHECK_EQ(cu.iat(nw), vox + 5 * nw);
+    if (first_cu > 0) CHECK_EQ(cu.iat(1), first_cu);
+    T y(RAD_F32, {vox + 5 * nw, n});
+    CHECK_OK(run("sol_perm", A().t(x).t(geom).t(y).i("M", vox + 5 * nw).i("n", n).i("win", win)
+                   .i("shift", shift).i("tshift", tshift).i("globals", 1).s("dtype", "f32")));
+    /* Every window segment's last 5 rows are the global rows, in order. */
+    for (int64_t wi = 0; wi < nw; ++wi)
+        for (int64_t g = 0; g < 5; ++g)
+            for (int64_t c = 0; c < n; ++c)
+                CHECK_EQ(y.at((cu.iat(wi + 1) - 5 + g) * n + c), x.at((vox + g) * n + c));
+    T back(RAD_F32, {vox, n});
+    CHECK_OK(run("sol_unperm", A().t(y).t(geom).t(back).i("M", vox).i("n", n).i("win", win)
+                   .i("shift", shift).i("tshift", tshift).i("globals", 1).s("dtype", "f32")));
+    for (int64_t i = 0; i < vox * n; ++i) CHECK_EQ(back.at(i), x.at(i));
+}
+
+TEST(sol_gather_appends_registers_then_a_zero_row) {
+    T x(RAD_F32, {12, 2}); sol_fill_rows(x, 12, 2, 10.0f);
+    T reg(RAD_F32, {4, 2}); sol_fill_rows(reg, 4, 2, 100.0f);
+    T geom(RAD_I32, {3}); geom.n({2, 2, 3});
+    T y(RAD_F32, {17, 2});
+    CHECK_OK(run("sol_gather", A().t(x).t(reg).t(geom).t(y).i("M", 17).i("n", 2)));
+    for (int64_t r = 0; r < 12; ++r)
+        for (int64_t c = 0; c < 2; ++c) CHECK_EQ(y.at(r * 2 + c), x.at(r * 2 + c));
+    for (int64_t r = 0; r < 4; ++r)
+        for (int64_t c = 0; c < 2; ++c)
+            CHECK_EQ(y.at((12 + r) * 2 + c), reg.at(r * 2 + c));
+    CHECK_EQ(y.at(16 * 2), 0.0f);
+    CHECK_EQ(y.at(16 * 2 + 1), 0.0f);
+    T short_y(RAD_F32, {16, 2});
+    CHECK_EQ(run("sol_gather", A().t(x).t(reg).t(geom).t(short_y).i("M", 16).i("n", 2)),
+             RAD_E_SHAPE);
+}
+
+TEST(sol_pos3_is_window_local_and_zeroes_the_suffix_rows) {
+    T geom(RAD_I32, {3}); geom.n({2, 3, 4});
+    T y(RAD_F32, {3, 29});
+    auto at3 = [&](int c, int m) { return y.at(c * 29 + m); };
+    CHECK_OK(run("sol_pos3", A().t(geom).t(y).i("M", 29).i("win", 2).i("shift", 0)
+                   .i("tshift", 0).d("scale", 1.0)));
+    CHECK_NEAR(at3(0, 0), -0.8, 1e-6); CHECK_NEAR(at3(1, 0), -0.5, 1e-6);
+    CHECK_NEAR(at3(2, 0), -0.5, 1e-6);
+    CHECK_NEAR(at3(0, 1), -0.8, 1e-6); CHECK_NEAR(at3(1, 1), -0.5, 1e-6);
+    CHECK_NEAR(at3(2, 1), 0.5, 1e-6);
+    CHECK_NEAR(at3(0, 4), -0.8, 1e-6); CHECK_NEAR(at3(1, 4), 0.5, 1e-6);
+    CHECK_NEAR(at3(2, 4), -0.5, 1e-6);
+    CHECK_NEAR(at3(0, 12), -0.4, 1e-6); CHECK_NEAR(at3(1, 12), -0.5, 1e-6);
+    CHECK_NEAR(at3(2, 12), -0.5, 1e-6);
+    for (int c = 0; c < 3; ++c) {
+        CHECK_EQ(at3(c, 24), 0.0f);
+        CHECK_EQ(at3(c, 28), 0.0f);
+    }
+    /* Odd layers: time shifted by one latent, space by half a window. */
+    CHECK_OK(run("sol_pos3", A().t(geom).t(y).i("M", 29).i("win", 2).i("shift", 1)
+                   .i("tshift", 1).d("scale", 1.0)));
+    CHECK_NEAR(at3(0, 0), -0.4, 1e-6); CHECK_NEAR(at3(1, 0), 0.5, 1e-6);
+    CHECK_NEAR(at3(2, 0), 0.5, 1e-6);
+    CHECK_NEAR(at3(0, 3), -0.4, 1e-6); CHECK_NEAR(at3(1, 3), 0.5, 1e-6);
+    CHECK_NEAR(at3(2, 3), -0.5, 1e-6);
+}
+
+TEST(sol_cu_and_wcu_bound_the_block_and_windows) {
+    T geom(RAD_I32, {3}); geom.n({2, 3, 4});
+    T cu(RAD_I32, {2});
+    CHECK_OK(run("sol_cu", A().t(geom).t(cu).i("M", 2)));
+    check_eq_i(cu, {0, 29});
+    T y(RAD_I32, {5});
+    CHECK_OK(run("sol_wcu", A().t(geom).t(y).i("M", 5).i("win", 2).i("shift", 0)));
+    check_eq_i(y, {0, 8, 16, 20, 24});
+    T y1(RAD_I32, {7});
+    CHECK_OK(run("sol_wcu", A().t(geom).t(y1).i("M", 7).i("win", 2).i("shift", 1)));
+    check_eq_i(y1, {0, 2, 6, 8, 12, 20, 24});
+}
+
+TEST(sol_perm_orders_window_major_and_unperm_inverts_it) {
+    T geom(RAD_I32, {3}); geom.n({2, 3, 4});
+    T x(RAD_F32, {29, 1}); sol_fill_rows(x, 29, 1, 1.0f);
+    T y(RAD_F32, {24, 1});
+    T back(RAD_F32, {24, 1});
+    const float want[2][24] = {
+        {0, 1, 4, 5, 12, 13, 16, 17, 2, 3, 6, 7, 14, 15, 18, 19,
+         8, 9, 20, 21, 10, 11, 22, 23},
+        {0, 12, 1, 2, 13, 14, 3, 15, 4, 8, 16, 20, 5, 6, 9, 10,
+         17, 18, 21, 22, 7, 11, 19, 23}
+    };
+    /* shift=0 unshifted; shift=1 row bands [0,1)/[1,3), column bands [0,1)/[1,3)/[3,4). */
+    for (int sh = 0; sh < 2; ++sh) {
+        CHECK_OK(run("sol_perm", A().t(x).t(geom).t(y).i("M", 24).i("n", 1).i("win", 2)
+                       .i("shift", sh)));
+        for (int64_t i = 0; i < 24; ++i) CHECK_EQ(y.at(i), want[sh][i]);
+        CHECK_OK(run("sol_unperm", A().t(y).t(geom).t(back).i("M", 24).i("n", 1).i("win", 2)
+                       .i("shift", sh)));
+        for (int64_t i = 0; i < 24; ++i) CHECK_EQ(back.at(i), (float)i);
+    }
+}
+
+TEST(sol_perm_globals_appends_globals_and_round_trips) {
+    sol_perm_window_case(2, 3, 5, 2, 1, 0, 6, 4, 0);
+}
+
+TEST(sol_perm_tshift_splits_time_and_round_trips) {
+    /* The first window covers t [0,3) x h [0,1) x w [0,1): 3 tokens + 5 globals. */
+    sol_perm_window_case(5, 3, 5, 2, 1, 2, 12, 4, 8);
+}
+
+TEST(sol_qkv_perm_moves_per_head_triples_to_global_thirds) {
+    T x(RAD_F32, {2, 12}); sol_fill_rows(x, 2, 12, 100.0f);
+    T y(RAD_F32, {2, 12});
+    CHECK_OK(run("sol_qkv_perm", A().t(x).t(y).i("M", 2).i("head_dim", 2).i("n_head", 2)));
+    for (int64_t r = 0; r < 2; ++r)
+        for (int64_t h = 0; h < 2; ++h)
+            for (int64_t p = 0; p < 3; ++p)
+                for (int64_t j = 0; j < 2; ++j)
+                    CHECK_EQ(y.at(r * 12 + p * 4 + h * 2 + j),
+                             (float)(100 * r + h * 6 + p * 2 + j));
+}
+
+TEST(sol_stitch_unpatchifies_trimming_the_first_three_frames) {
+    T geom(RAD_I32, {3}); geom.n({1, 2, 2});
+    T x(RAD_F32, {9, 48});
+    std::vector<float> xv((size_t)(9 * 48));
+    for (int64_t r = 0; r < 9; ++r)
+        for (int64_t c = 0; c < 48; ++c)
+            xv[(size_t)(r * 48 + c)] = (float)((r * 48 + c) % 256) / 255.0f;
+    x.f(xv);
+    T y(RAD_U8, {16, 3});
+    CHECK_OK(run("sol_stitch", A().t(x).t(geom).t(y).i("M", 16).i("scale", 2).i("pt", 4)
+                   .s("mean", "0 0 0").s("std", "1 1 1")));
+    for (int64_t px = 0; px < 16; ++px) {
+        const int64_t Y = px / 4, X = px % 4;
+        const int64_t row = (Y / 2) * 2 + X / 2;
+        for (int64_t c = 0; c < 3; ++c) {
+            const int64_t col = c * 16 + 3 * 4 + (Y % 2) * 2 + X % 2;
+            CHECK_EQ(y.at(px * 3 + c), (float)((row * 48 + col) % 256));
+        }
+    }
+    /* Out-of-range values clamp before rounding. */
+    x.f(std::vector<float>((size_t)(9 * 48), 2.0f));
+    CHECK_OK(run("sol_stitch", A().t(x).t(geom).t(y).i("M", 16).i("scale", 2).i("pt", 4)
+                   .s("mean", "0 0 0").s("std", "1 1 1")));
+    for (int64_t i = 0; i < 48; ++i) CHECK_EQ(y.at(i), 255.0f);
+    x.f(std::vector<float>((size_t)(9 * 48), -1.0f));
+    CHECK_OK(run("sol_stitch", A().t(x).t(geom).t(y).i("M", 16).i("scale", 2).i("pt", 4)
+                   .s("mean", "0 0 0").s("std", "1 1 1")));
+    for (int64_t i = 0; i < 48; ++i) CHECK_EQ(y.at(i), 0.0f);
+}
+
 /* ================================================================== the tiled encoder
  * docs/OPS.md "Video generation", the tiled encoder: vae.py's split over a one-frame plane, the
  * plane cut into tiles, and the per-tile moments blended back with the RAW neighbours. */
@@ -15944,6 +16366,8 @@ std::vector<Geo> geometries() {
         G("quant_cols_fp8", "M", 3, a.i("M", R).i("n", 32).s("dtype", "f32")),
         G("had_quant_act_i8g", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
         G("had_quant_act_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
+        G("had_rotate", "M", 3, a.i("M", R).i("n", 32).i("block", 16).i("inverse", 1)
+                                .s("dtype", "f32")),
         G("rmsnorm_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).d("eps", 1e-6).i("group", 16)
                                           .s("dtype", "f32")),
         G("gated_had_quant_i8", "M", 3, a.i("M", R).i("n", 32).i("group", 16).s("dtype", "f32")),
@@ -16319,6 +16743,15 @@ std::vector<Geo> geometries() {
                                     .s("std", "0.229 0.224 0.225")),
         G("grid_pos3", "M", 40, a.i("M", R).i("T", 2).i("H", 3).i("W", 4).i("period", 27)
                                 .d("scale", 1.0)),
+        G("sol_gather", "M", 6, a.i("M", R).i("n", 8).s("dtype", "f32")),
+        G("sol_pos3", "M", 6, a.i("M", R).i("win", 16).d("scale", 1.0)),
+        G("sol_cu", "M", 2, a.i("M", R)),
+        G("sol_stitch", "M", 4, a.i("M", R).i("scale", 2).i("pt", 4)
+                                 .s("mean", "0.485 0.456 0.406").s("std", "0.229 0.224 0.225")),
+        G("sol_perm", "M", 1, a.i("M", R).i("n", 8).i("win", 2).s("dtype", "f32")),
+        G("sol_unperm", "M", 1, a.i("M", R).i("n", 8).i("win", 2).s("dtype", "f32")),
+        G("sol_wcu", "M", 2, a.i("M", R).i("win", 2)),
+        G("sol_qkv_perm", "M", 1, a.i("M", R).i("head_dim", 2).i("n_head", 2)),
         G("snake_aa", "M", 8, a.i("M", R).i("n", 8).i("ratio", 2).i("k", 12).s("dtype", "f32")),
         G("fsq_tanh_round", "M", 4, a.i("M", R).i("n", 8).d("scale", 9.0).s("dtype", "f32")),
         G("cfg_zero_euler", "M", 3, a.i("M", R).i("n", 8).s("dtype", "f32")),
@@ -17621,7 +18054,7 @@ TEST(op_moe_gemm_q_relu2_fp8_is_the_pair) {
 /* gen.cpp's beta schedule and er_sde first-sigma offset. ref_test links rad_core, which defines
  * these; the declarations are repeated here so the case does not pull in all of core/gen/gen.h. */
 namespace rad { namespace gen {
-std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps);
+std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps, int64_t tokens = 0);
 float flow_percent_to_sigma(double shift, double percent);
 int32_t sampler_id(const std::string& name);
 }}
@@ -17687,6 +18120,48 @@ TEST(flow_sampler_euler_is_bit_identical_to_flow_euler) {
     for (int64_t i = 0; i < len * n; ++i) {
         CHECK_EQ(state_s.at(i), state_e.at(i));
         CHECK_EQ(prev_s.at(i), prev_e.at(i));
+    }
+}
+
+/* A repaint's Euler step is flow_euler's bit for bit too, and over an f32 state a bf16 velocity
+ * steps in f32: no rounding of the state to bf16. */
+TEST(flow_sampler_repaints_and_keeps_an_f32_state) {
+    const int64_t n = 2, len = 2;
+    T v(RAD_BF16, {len, n}); v.f({1.0f, -0.5f, 0.25f, 0.5f});
+    T sg(RAD_F32, {1});  sg.f({0.8f});
+    T sgn(RAD_F32, {1}); sgn.f({0.4f});
+    T zero(RAD_F32, {1}); zero.f({0.0f});
+    T cfg(RAD_F32, {1}); cfg.f({1.0f});
+    T pair(RAD_I32, {1}); pair.n({-1});
+    T lane(RAD_I32, {1}); lane.n({0});
+    T fl(RAD_I32, {1}); fl.n({2});
+    T seed(RAD_U32, {2}); seed.n({0x1234ABCD, 0x5678EF01});
+    T smp(RAD_I32, {1}); smp.n({0});
+    T stp(RAD_I32, {1}); stp.n({0});
+    T cu(RAD_I32, {2}); cu.n({0, len});
+    T inp(RAD_BF16, {len, n}); inp.f({0.75f, 0.5f, -0.25f, 1.0f});
+    T mask(RAD_F32, {len}); mask.f({0.0f, 0.25f});
+    T hist(RAD_F32, {2 * len, n});
+    T want(RAD_BF16, {len, n}); want.f({0.5f, -0.5f, 0.25f, 0.75f});
+    T got(RAD_BF16, {len, n}); got.f({0.5f, -0.5f, 0.25f, 0.75f});
+    CHECK_OK(run("flow_euler", A().t(v).t(sg).t(sgn).t(cfg).t(pair).t(lane).t(fl).t(seed).t(cu)
+                 .t(inp).t(mask).t(want).tnull()
+                 .i("M", len).i("n", n).i("stride", len).s("dtype", "bf16")));
+    CHECK_OK(run("flow_sampler", A().t(v).t(sg).t(sgn).t(zero).t(zero).t(cfg).t(pair).t(lane)
+                 .t(fl).t(seed).t(smp).t(stp).t(cu).t(got).t(hist).tnull().t(inp).t(mask)
+                 .i("M", len).i("n", n).i("stride", len).s("dtype", "bf16")));
+    for (int64_t i = 0; i < len * n; ++i) CHECK_EQ(got.at(i), want.at(i));
+
+    fl.n({0});
+    const float x0[4] = { 0.123456789f, -0.987654321f, 0.333333333f, 0.700000001f };
+    T state(RAD_F32, {len, n}); state.f({x0[0], x0[1], x0[2], x0[3]});
+    CHECK_OK(run("flow_sampler", A().t(v).t(sg).t(sgn).t(zero).t(zero).t(cfg).t(pair).t(lane)
+                 .t(fl).t(seed).t(smp).t(stp).t(cu).t(state).t(hist).tnull()
+                 .i("M", len).i("n", n).i("stride", len).s("dtype", "f32")));
+    const float dts = 0.4f - 0.8f;
+    for (int64_t i = 0; i < len * n; ++i) {
+        const float dx = dts * (float)v.at(i);
+        CHECK_EQ((float)state.at(i), x0[i] + dx);
     }
 }
 
@@ -17771,6 +18246,504 @@ TEST(flow_sampler_euler_ancestral_matches_comfyui) {
                      .i("M", 2).i("n", n).i("stride", st).s("dtype", "f32")));
         for (int64_t j = 0; j < len * n; ++j)
             CHECK_NEAR(state.at(j), anima_er_golden::kEulerAnc[i * len * n + j], 1e-3);
+    }
+}
+
+/* ================================================================== host bug-fix & opt regressions */
+
+TEST(kv_store_fp8ds_handles_head_dim_above_4096) {
+    const int64_t D = 4224;   /* 33 * 128 => 66 groups (> 64) */
+    const int64_t groups = 2 * D / 128;
+    const int64_t row = 2 * D + 4 * groups;
+    T k(RAD_BF16, {1, 1, D}), v(RAD_BF16, {1, 1, D});
+    k.set(0, 3.0f);
+    v.set(D - 1, -7.0f);
+    T sm(RAD_I32, {1}); sm.n({0});
+    T kv(RAD_U8, {1, 1, 1, row});
+    CHECK_OK(run("kv_store_fp8ds",
+                 A().t(k).t(v).t(sm).t(kv).i("M", 1).i("head_dim", D).i("block_size", 1)));
+    float s0 = 0.0f, sl = 0.0f;
+    std::memcpy(&s0, kv.mem.data() + 2 * D, sizeof(float));
+    std::memcpy(&sl, kv.mem.data() + 2 * D + 4 * (groups - 1), sizeof(float));
+    CHECK(std::isfinite(s0) && s0 > 0.0f);
+    CHECK(std::isfinite(sl) && sl > 0.0f);
+}
+
+TEST(subframe_expand_tail_and_bounds) {
+    T x(RAD_F32, {2, 3}); x.f({10, 20, 30, 40, 50, 60});
+    T w(RAD_F32, {3, 3}); w.f({1, 2, 3, 4, 5, 6, 7, 8, 9});
+    T y(RAD_F32, {5, 3});
+    CHECK_OK(run("subframe_expand", A().t(x).t(w).t(y).i("n", 3).i("mult", 3)));
+    check_near(y, {11, 22, 33,  14, 25, 36,  17, 28, 39,  41, 52, 63,  44, 55, 66}, 1e-6);
+    CHECK_EQ(run("subframe_expand", A().t(x).t(w).t(y).i("n", 3).i("mult", 0)), (int)RAD_E_SHAPE);
+    T wshort(RAD_F32, {2, 3});
+    CHECK_EQ(run("subframe_expand", A().t(x).t(wshort).t(y).i("n", 3).i("mult", 3)),
+             (int)RAD_E_SHAPE);
+}
+
+TEST(kv_resolve_ranged_band_and_slot_state_width) {
+    T sel(RAD_I32, {1, 2}); sel.n({2, -1});
+    T nsel(RAD_I32, {1});   nsel.n({1});
+    T res(RAD_I32, {4});    res.n({-1, -1, -1, -1});
+    T sblk(RAD_I32, {4});   sblk.n({-1, -1, -1, -1});
+    T sst(RAD_I32, {4, 2});
+    T ctl(RAD_I32, {16});
+    T host(RAD_U8, {4, 16});
+    for (int i = 0; i < 16; ++i) host.mem[(size_t)(2 * 16 + i)] = 0x5Au;
+    T pool(RAD_U8, {4, 16});
+    /* Param M=4 is a ranged ceiling above sel.shape[0]=1. */
+    CHECK_OK(run("kv_resolve",
+                 A().t(sel).t(nsel).t(res).t(sblk).t(sst).t(ctl).t(host).t(pool)
+                     .i("M", 4).i("blocks", 4).i("slots", 4).i("sel_pitch", 2).i("block_bytes", 16)));
+    CHECK_EQ(sel.iat(0), 2LL);
+    CHECK_EQ(res.iat(2), 2LL);
+    CHECK_EQ(ctl.iat(2), 1LL);
+    CHECK_EQ(pool.mem[(size_t)(2 * 16)], (uint8_t)0x5Au);
+
+    T bad_sst(RAD_I32, {4, 1});
+    CHECK_EQ(run("kv_resolve",
+                 A().t(sel).t(nsel).t(res).t(sblk).t(bad_sst).t(ctl).t(host).t(pool)
+                     .i("M", 4).i("blocks", 4).i("slots", 4).i("sel_pitch", 2).i("block_bytes", 16)),
+             (int)RAD_E_STRIDE);
+}
+
+TEST(moe_gather_handles_over_4096_tokens) {
+    const int64_t N = 4200;
+    T experts(RAD_F32, {N, 2}), weights(RAD_F32, {N, 1}), sorted(RAD_I32, {N}), out(RAD_F32, {N, 2});
+    for (int64_t i = 0; i < N; ++i) {
+        experts.set(2 * i, (float)i);
+        experts.set(2 * i + 1, -(float)i);
+        weights.set(i, 2.0f);
+        st_int(RAD_I32, sorted.t.data, i, N - 1 - i);
+    }
+    CHECK_OK(run("moe_gather",
+                 A().t(experts).t(weights).t(sorted).tnull().tnull().t(out)
+                     .i("M", N).i("n", 2).i("top_k", 1).s("dtype", "f32")));
+    for (int64_t tok : { (int64_t)0, (int64_t)4095, (int64_t)4096, N - 1 }) {
+        const int64_t src = N - 1 - tok;
+        CHECK_NEAR(out.at(2 * tok), 2.0f * (float)src, 1e-4);
+        CHECK_NEAR(out.at(2 * tok + 1), -2.0f * (float)src, 1e-4);
+    }
+}
+
+TEST(hc_project_hc1_vsep_strided_and_dtype_checks) {
+    /* hc == 1 with nonzero vsep must not require extra streams past n. */
+    T h1(RAD_F32, {2, 2}); h1.f({0.6f, 0.8f, 1.0f, 2.0f});
+    T v1(RAD_F32, {2});    v1.f({0.6f, 0.8f});
+    T on1(RAD_I32, {2});   on1.n({1, 0});
+    CHECK_OK(run("hc_project",
+                 A().t(h1).t(v1).t(on1).i("M", 2).i("n", 2).i("hc", 1).i("vsep", 64)
+                     .d("scale", 1.0).s("dtype", "f32")));
+    CHECK_NEAR(h1.at(0), 0.0f, 1e-6);
+    CHECK_NEAR(h1.at(1), 0.0f, 1e-6);
+    CHECK_EQ(h1.at(2), 1.0f);
+    CHECK_EQ(h1.at(3), 2.0f);
+
+    /* Non-unit last stride on h across multiple streams (c * n * hs). */
+    T hs_buf(RAD_F32, {1, 8});
+    hs_buf.f({0.6f, 9.0f, 0.8f, 9.0f, 1.0f, 9.0f, 0.0f, 9.0f});
+    RadTensor h_view = hs_buf.t;
+    h_view.shape[1] = 4;
+    h_view.stride[0] = 8;
+    h_view.stride[1] = 2;
+    T on2(RAD_I32, {1}); on2.n({1});
+    A sa; sa.ts.push_back(h_view); sa.t(v1).t(on2);
+    sa.i("M", 1).i("n", 2).i("hc", 2).d("scale", 1.0).s("dtype", "f32");
+    CHECK_OK(run("hc_project", sa));
+    CHECK_NEAR(hs_buf.at(0), 0.0f, 1e-6);
+    CHECK_NEAR(hs_buf.at(2), 0.0f, 1e-6);
+    CHECK_NEAR(hs_buf.at(4), 0.64f, 1e-6);
+    CHECK_NEAR(hs_buf.at(6), -0.48f, 1e-6);
+    CHECK_EQ(hs_buf.at(1), 9.0f);
+    CHECK_EQ(hs_buf.at(5), 9.0f);
+
+    /* hc_token_gate_add refuses non-f32 steering vectors. */
+    T h_bad(RAD_F32, {1, 4}), v_bad(RAD_BF16, {1, 4}), rg(RAD_F32, {1, 1});
+    CHECK_EQ(run("hc_token_gate_add",
+                 A().t(h_bad).t(v_bad).t(rg).tnull().i("M", 1).i("n", 2).i("hc", 2)
+                     .i("n_gates", 1).s("dtype", "f32")),
+             (int)RAD_E_DTYPE);
+}
+
+TEST(stream_gate_add_optional_mask_preserves_masked_rows) {
+    const int64_t M = 3, n = 4, hc = 2;
+    T h(RAD_F32, {M, hc * n}), k(RAD_F32, {M, hc * n}), v(RAD_F32, {M, n}), w(RAD_F32, {hc * n});
+    T out(RAD_F32, {M, hc * n}), mask(RAD_I32, {M});
+    for (int64_t i = 0; i < M * hc * n; ++i) {
+        h.set(i, 0.25f * (float)(i + 1));
+        k.set(i, 0.5f);
+    }
+    for (int64_t i = 0; i < M * n; ++i) v.set(i, 1.0f);
+    for (int64_t i = 0; i < hc * n; ++i) w.set(i, 1.0f);
+    mask.n({0, 1, 0});
+    CHECK_OK(run("stream_gate_add",
+                 A().t(h).t(k).t(v).t(w).t(out).t(mask)
+                     .i("M", M).i("n", n).i("hc", hc).d("eps", 1e-12).d("gate_eps", 1e-6)
+                     .s("dtype", "f32")));
+    for (int64_t i = 0; i < hc * n; ++i) {
+        CHECK_EQ(out.at(1 * hc * n + i), h.at(1 * hc * n + i));
+        CHECK(out.at(0 * hc * n + i) > h.at(0 * hc * n + i));
+        CHECK(out.at(2 * hc * n + i) > h.at(2 * hc * n + i));
+    }
+}
+
+TEST(softmax_bf16_single_rounding_and_all_neginf) {
+    T x(RAD_F32, {2, 4});
+    x.f({-INFINITY, -INFINITY, -INFINITY, -INFINITY,  0.0f, 1.0f, 2.0f, 3.0f});
+    T y(RAD_F32, {2, 4});
+    CHECK_OK(run("softmax", A().t(x).t(y).i("M", 2).i("n", 4).s("dtype", "f32")));
+    for (int64_t i = 0; i < 4; ++i) {
+        CHECK(std::isfinite(y.at(i)));
+        CHECK_EQ(y.at(i), 0.0f);
+    }
+    float s = 0.0f;
+    for (int64_t i = 4; i < 8; ++i) s += y.at(i);
+    CHECK_NEAR(s, 1.0f, 1e-6);
+
+    T xb(RAD_BF16, {1, 4}); xb.f({0.0f, 0.5f, 1.0f, 1.5f});
+    T yb(RAD_BF16, {1, 4});
+    CHECK_OK(run("softmax", A().t(xb).t(yb).i("M", 1).i("n", 4).s("dtype", "bf16")));
+    float ev[4], sum = 0.0f;
+    for (int i = 0; i < 4; ++i) { ev[i] = std::exp(xb.at(i) - 1.5f); sum += ev[i]; }
+    for (int i = 0; i < 4; ++i)
+        CHECK_EQ(yb.at(i), rad_bf16_to_f32(rad_f32_to_bf16(ev[i] / sum)));
+}
+
+TEST(window_order_null_cu_and_atomic_error) {
+    const int64_t P = 4;
+    /* crd rows: [0]=r, [1]=c, [2]=gh, [3]=gw. */
+    T crd(RAD_I32, {4, P});
+    crd.n({0, 0, 1, 1,  0, 1, 0, 1,  2, 2, 2, 2,  2, 2, 2, 2});
+    T idx(RAD_I32, {P}), inv(RAD_I32, {P}), pos(RAD_I32, {2, P}), cuw(RAD_I32, {4});
+    CHECK_OK(run("window_order",
+                 A().t(crd).tnull().t(idx).t(inv).t(pos).t(cuw).i("M", P).i("window", 2)));
+    check_eq_i(idx, {0, 1, 2, 3});
+    check_eq_i(inv, {0, 1, 2, 3});
+    check_eq_i(cuw, {0, 4, 4, 4});
+
+    /* Invalid cu (end < start) must fail before writing any output buffer. */
+    idx.n({77, 77, 77, 77});
+    T bad_cu(RAD_I32, {2}); bad_cu.n({2, 1});
+    CHECK_EQ(run("window_order",
+                 A().t(crd).t(bad_cu).t(idx).t(inv).t(pos).t(cuw).i("M", P).i("window", 2)),
+             (int)RAD_E_SHAPE);
+    check_eq_i(idx, {77, 77, 77, 77});
+}
+
+TEST(all_gather_rejects_invalid_world_and_bad_row) {
+    T x(RAD_F32, {4}); x.f({1, 2, 3, 4});
+    T y(RAD_F32, {4});
+    CHECK_EQ(run("all_gather", A().t(x).t(y).i("numel", 4).i("world_size", 0)), (int)RAD_E_INVAL);
+    CHECK_EQ(run("all_gather", A().t(x).t(y).i("numel", 4).i("world_size", 1).i("row", -1)),
+             (int)RAD_E_SHAPE);
+    CHECK_EQ(run("all_gather", A().t(x).t(y).i("numel", 4).i("world_size", 1).i("row", 3)),
+             (int)RAD_E_SHAPE);
+    CHECK_OK(run("all_gather", A().t(x).t(x).i("numel", 4).i("world_size", 1)));
+    check_near(x, {1, 2, 3, 4}, 0.0);
+}
+
+TEST(sam_attn_null_cu_and_strided_heads) {
+    const int64_t nh = 2, hd = 4, W = nh * hd;
+    T q(RAD_BF16, {1, 2 * W}), k(RAD_BF16, {1, 2 * W});
+    T v(RAD_BF16, {1, 2 * W}), o(RAD_BF16, {1, 2 * W});
+    for (int64_t i = 0; i < 2 * W; ++i) o.set(i, 99.0f);
+    for (int64_t h = 0; h < nh; ++h)
+        for (int64_t d = 0; d < hd; ++d) {
+            const int64_t pos = 2 * (h * hd + d);
+            q.set(pos, 1.0f);
+            k.set(pos, 1.0f);
+            v.set(pos, (float)(10 * h + d + 1));
+        }
+    auto mk2 = [&](const T& buf) {
+        RadTensor t = buf.t;
+        t.rank = 2;
+        t.shape[0] = 1; t.shape[1] = W;
+        t.stride[0] = 2 * W; t.stride[1] = 2;   /* non-unit last stride across heads */
+        return t;
+    };
+    T rh(RAD_BF16, {1, hd}), rw(RAD_BF16, {1, hd});
+    A a;
+    a.ts.push_back(mk2(q)); a.ts.push_back(mk2(k)); a.ts.push_back(mk2(v));
+    a.tnull();
+    a.ts.push_back(mk2(o));
+    a.t(rh).t(rw).i("M", 1).i("head_dim", hd).i("n_head", nh).i("grid_h", 1).i("grid_w", 1)
+     .i("window", 1).d("scale", 0.5).s("dtype", "bf16");
+    CHECK_OK(run("sam_attn", a));
+    for (int64_t h = 0; h < nh; ++h)
+        for (int64_t d = 0; d < hd; ++d) {
+            const int64_t pos = 2 * (h * hd + d);
+            CHECK_EQ(o.at(pos), (float)(10 * h + d + 1));
+            CHECK_EQ(o.at(pos + 1), 99.0f);
+        }
+}
+
+TEST(seg_groupnorm_rejects_bad_range_and_short_mask) {
+    T x(RAD_F32, {2, 4}); x.f({1, 2, 3, 4, 5, 6, 7, 8});
+    T w(RAD_F32, {4});    w.f({1, 1, 1, 1});
+    T b(RAD_F32, {4});    b.f({0, 0, 0, 0});
+    T y(RAD_F32, {2, 4}); y.f({99, 99, 99, 99, 99, 99, 99, 99});
+    T bad_cu(RAD_I32, {2}); bad_cu.n({-1, 2});
+    CHECK_EQ(run("seg_groupnorm",
+                 A().t(x).t(w).t(b).t(bad_cu).tnull().t(y).i("n", 4).d("eps", 1e-5)),
+             (int)RAD_E_SHAPE);
+    CHECK_EQ(y.at(0), 99.0f);
+
+    T ok_cu(RAD_I32, {2}); ok_cu.n({0, 2});
+    T short_mask(RAD_F32, {1}); short_mask.f({1.0f});
+    CHECK_EQ(run("seg_groupnorm",
+                 A().t(x).t(w).t(b).t(ok_cu).t(short_mask).t(y).i("n", 4).d("eps", 1e-5)),
+             (int)RAD_E_SHAPE);
+    CHECK_EQ(y.at(0), 99.0f);
+}
+
+TEST(qsa_work_rp_bounds_and_dflash_conv_aliasing) {
+    /* Non-contiguous positions pushing t0 + (f - p0) >= t1 must fail even when sx[s] < 0. */
+    T k(RAD_BF16, {4, 2}), pos(RAD_I32, {4}), cu(RAD_I32, {2}), tail(RAD_BF16, {1, 1, 7, 2});
+    T sx(RAD_I32, {1, 1}), bt(RAD_I32, {1, 4}), rp(RAD_I32, {3, 4});
+    T stage(RAD_BF16, {8, 2}), page(RAD_I32, {2}), bpos(RAD_I32, {2, 3}), nc(RAD_I32, {1});
+    pos.n({0, 1, 2, 7}); cu.n({0, 4}); sx.n({-1}); bt.n({0, 1, 2, 3});
+    CHECK_EQ(run("qsa_work",
+                 A().t(k).t(pos).t(cu).t(tail).t(sx).t(bt).t(rp).t(stage).t(page).t(bpos).t(nc)
+                     .i("M", 4).i("n", 2).i("ratio", 4).i("ring", 7).i("seqs", 1).i("work", 2)
+                     .s("dtype", "bf16")),
+             (int)RAD_E_SHAPE);
+
+    /* dflash_conv rejects overlapping input/output, allows disjoint column slices of one buffer. */
+    T buf(RAD_F32, {2, 8});
+    for (int64_t i = 0; i < 16; ++i) buf.set(i, (float)(i + 1));
+    T dl(RAD_F32, {2, 2, 2}); dl.f({0, 0, 0, 0,  0, 0, 0, 0});
+    T bs(RAD_F32, {2, 4});    bs.f({1, 1, 1, 1,  0.5f, 0.5f, 0.5f, 0.5f});
+    RadTensor xv = buf.t; xv.shape[1] = 4; xv.stride[0] = 8; xv.stride[1] = 1;
+    RadTensor ov = buf.t; ov.data = (float*)buf.t.data + 4;
+    ov.shape[1] = 4; ov.stride[0] = 8; ov.stride[1] = 1;
+    A bad; bad.ts.push_back(xv); bad.t(dl).t(bs); bad.ts.push_back(xv);
+    bad.i("taps", 2).i("group_size", 2).i("NG", 2).i("block_size", 2);
+    CHECK_EQ(run("dflash_conv", bad), (int)RAD_E_INVAL);
+    A ok; ok.ts.push_back(xv); ok.t(dl).t(bs); ok.ts.push_back(ov);
+    ok.i("taps", 2).i("group_size", 2).i("NG", 2).i("block_size", 2);
+    CHECK_OK(run("dflash_conv", ok));
+    CHECK_NEAR(buf.at(4), 1.0f, 1e-6);
+    CHECK_NEAR(buf.at(12), 9.0f + 0.5f * 1.0f, 1e-6);
+}
+
+TEST(dequant_w4_handles_small_group_below_16) {
+    const int64_t N = 16, K = 64, group = 8, ng = K / group;
+    T wq(RAD_U32, {N * K / 8}), ws(RAD_U32, {N * ng}), y(RAD_F32, {N, K});
+    /* Nibble 9 with twos=1 decodes to ((9 ^ 8) - 8) = -7; nibble 1 decodes to ((1 ^ 8) - 8) = +1. */
+    uint32_t* Wq = (uint32_t*)wq.t.data;
+    for (int64_t i = 0; i < N * K / 8; ++i) Wq[i] = 0x11111111u;
+    uint32_t* Ws = (uint32_t*)ws.t.data;
+    const uint16_t s1 = rad_f32_to_f16(1.0f), s2 = rad_f32_to_f16(2.0f);
+    for (int64_t g = 0; g < ng; ++g)
+        for (int64_t r = 0; r < 16; ++r)
+            Ws[g * 16 + r] = (uint32_t)(g == 1 ? s2 : s1);
+    CHECK_OK(run("dequant_w4", A().t(wq).t(ws).t(y).i("group", group).i("twos", 1)));
+    CHECK_NEAR(y.at(0), 1.0f, 1e-6);
+    CHECK_NEAR(y.at(8), 2.0f, 1e-6);
+}
+
+TEST(dsa_pool_inf_scale_safety) {
+    T kg(RAD_BF16, {4, 256}), ape(RAD_F32, {4, 128}), q(RAD_F8E4M3, {1, 128});
+    T scales(RAD_F32, {1, 1}), pages(RAD_I32, {1}), cache(RAD_U8, {1, 1, 4, 34});
+    kg.set(0, INFINITY);
+    pages.n({0});
+    CHECK_OK(run("dsa_pool",
+                 A().t(kg).t(ape).t(q).t(scales).t(pages).t(cache)
+                     .i("M", 1).i("n", 128).i("ratio", 4).s("dtype", "bf16")));
+    CHECK(std::isfinite(scales.at(0)) && scales.at(0) > 0.0f);
+}
+
+TEST(ssd_update_rejects_zero_slots) {
+    T x(RAD_F32, {1, 1, 2}), B(RAD_F32, {1, 1, 2}), C(RAD_F32, {1, 1, 2}), dt(RAD_F32, {1, 1, 1});
+    T alog(RAD_F32, {1}), dtb(RAD_F32, {1}), dskip(RAD_F32, {1});
+    T state(RAD_F32, {1, 1, 2, 2}); state.t.shape[0] = 0;   /* zero slots */
+    T idx(RAD_I32, {1}); idx.n({0});
+    T cu(RAD_I32, {2});  cu.n({0, 1});
+    T out(RAD_F32, {1, 1, 2});
+    CHECK_EQ(run("ssd_update",
+                 A().t(x).t(B).t(C).t(dt).t(alog).t(dtb).t(dskip).t(state).t(idx).t(cu)
+                     .tnull().tnull().t(out)
+                     .i("heads", 1).i("head_dim", 2).i("d_state", 2).i("groups", 1)
+                     .s("mode", "prefill").s("state_form", "per_candidate")),
+             (int)RAD_E_SHAPE);
+}
+
+TEST(vsa_attn_nvis_zero_applies_coarse_gate) {
+    const int64_t R = 2, hd = 2;
+    T q(RAD_F32, {R, hd}), k(RAD_F32, {R, hd}), v(RAD_F32, {R, hd});
+    T segs(RAD_I32, {2}); segs.n({0, R});
+    T geom(RAD_I32, {RAD_VGEOM_N});
+    std::vector<int64_t> gv((size_t)RAD_VGEOM_N, 0);
+    gv[RAD_VGEOM_LAT_FRAMES] = 1; gv[RAD_VGEOM_LAT_H] = 1; gv[RAD_VGEOM_LAT_W] = 2;
+    geom.n(gv);
+    T sel(RAD_I32, {1, 2, 1}); sel.n({-1, -1});   /* zero visible keys */
+    T co(RAD_F32, {1, 2, hd}); co.f({4.0f, -6.0f, 8.0f, 2.0f});
+    T gt(RAD_F32, {R, hd});    gt.f({0.5f, 0.25f, 0.5f, 0.5f});
+    T o(RAD_F32, {R, hd});
+    CHECK_OK(run("attn_vsa",
+                 A().t(q).t(k).t(v).t(segs).t(geom).t(sel).t(co).t(gt).t(o)
+                     .i("M", R).i("head_dim", hd).i("tile_t", 1).i("tile_h", 1).i("tile_w", 1)
+                     .i("patch", 1).s("dtype", "f32")));
+    check_near(o, {2.0f, -1.5f, 4.0f, 1.0f}, 1e-6);
+}
+
+TEST(gemm_nt_q_parted_null_scale_and_tiled_fused_equivalence) {
+    /* Parted MXFP4 gemm_nt_q with absent b_scale must refuse cleanly instead of crashing. */
+    T a8(RAD_F8E4M3, {2, 64}), as_(RAD_F32, {2, 2}), b4(RAD_FP4E2M1, {32, 32}), y(RAD_BF16, {2, 32});
+    CHECK_EQ(run("gemm_nt_q",
+                 A().t(a8).t(as_).t(b4).tnull().t(y).tnull().tnull()
+                     .i("M", 2).i("N", 32).i("K", 32).i("group", 32).i("pb1", 16).s("dtype", "mxfp4a8")),
+             (int)RAD_E_INVAL);
+
+    /* Tiled strip path in ref_gemm_nt_q_gated across M = 12 (> 8) rows matches hand arithmetic. */
+    const int64_t M = 12, N = 8, n = N / 2, K = 16;
+    T A_in(RAD_F32, {M, K}), B_in(RAD_F32, {N, K});
+    for (int64_t i = 0; i < M * K; ++i) A_in.set(i, 0.1f * (float)((i % 7) - 3));
+    for (int64_t i = 0; i < N * K; ++i) B_in.set(i, 0.1f * (float)((i % 5) - 2));
+    T q(RAD_F8E4M3, {M, n}), sc(RAD_F32, {M, 1}), ob(RAD_F32, {M, n});
+    CHECK_OK(run("gemm_nt_q_gated",
+                 A().t(A_in).tnull().t(B_in).tnull().t(q).t(sc).t(ob)
+                     .i("N", N).i("K", K).i("group", n).s("act", "silu")));
+    for (int64_t m = 0; m < M; ++m)
+        for (int64_t j = 0; j < n; ++j) {
+            float g = 0.0f, u = 0.0f;
+            for (int64_t k = 0; k < K; ++k) {
+                g += A_in.at(m * K + k) * B_in.at(j * K + k);
+                u += A_in.at(m * K + k) * B_in.at((n + j) * K + k);
+            }
+            const float gr = rad_bf16_to_f32(rad_f32_to_bf16(g));
+            const float ur = rad_bf16_to_f32(rad_f32_to_bf16(u));
+            const float want = rad_bf16_to_f32(rad_f32_to_bf16((gr / (1.0f + std::exp(-gr))) * ur));
+            CHECK_EQ(ob.at(m * n + j), want);
+        }
+}
+
+TEST(sample_argmax_and_topp_handle_nan_and_inf) {
+    const float nanv = std::nanf("");
+    T lg(RAD_F32, {2, 4});
+    lg.f({nanv, -1.0f, 3.0f, nanv,  nanv, nanv, nanv, nanv});
+    SP spa(2);
+    T tk(RAD_I32, {2});
+    CHECK_OK(run("sample_argmax", A().t(lg).t(spa.operand()).t(tk).i("M", 2).i("n_vocab", 4)));
+    CHECK_EQ(tk.iat(0), 2LL);
+    CHECK_EQ(tk.iat(1), -1LL);
+
+    T ci(RAD_I32, {1, 4}); ci.n({0, 1, 2, 3});
+    T cv(RAD_F32, {1, 4}); cv.f({INFINITY, 1.0f, -INFINITY, nanv});
+    SP spp(1); spp[0].top_p = 0.5f;
+    CHECK_OK(run("sample_topp", A().t(ci).t(cv).t(spp.operand()).i("M", 1).i("n_cand", 4)));
+    CHECK_EQ(ci.iat(0), 0LL);
+    CHECK_EQ(ci.iat(1), -1LL);
+    CHECK_EQ(ci.iat(3), -1LL);
+}
+
+TEST(ref_shapes_conv2d_ple_conv_and_kv_store_streamed) {
+    const RadKernelInfo* k_conv = kern("conv2d");
+    REQUIRE(k_conv && k_conv->opd_shape);
+    {
+        RadParam ps[] = { RAD_INT("M", 4), RAD_INT("width", 4), RAD_INT("pad", 0),
+                          RAD_INT("cin", 8), RAD_INT("cout", 4), RAD_INT("kh", 3),
+                          RAD_INT("kw", 3), RAD_INT("groups", 2), RAD_STR("dtype", "f32") };
+        RadOpdDesc d{};
+        REQUIRE(k_conv->opd_shape(ps, 9, 1, &d) >= 0);
+        CHECK_EQ(d.shape[1], 4LL);   /* cin / groups */
+    }
+    const RadKernelInfo* k_ple = kern("ple_conv");
+    REQUIRE(k_ple && k_ple->opd_shape);
+    {
+        RadParam ps[] = { RAD_INT("M", 1), RAD_INT("n", 8), RAD_INT("width", 1),
+                          RAD_STR("dtype", "f32") };
+        RadOpdDesc d{};
+        REQUIRE(k_ple->opd_shape(ps, 4, 2, &d) >= 0);
+        CHECK_EQ(d.shape[2], 1LL);   /* depth clamped to >= 1 */
+    }
+    const RadKernelInfo* k_kvs = kern("kv_store_streamed");
+    REQUIRE(k_kvs && k_kvs->opd_shape);
+    {
+        RadParam ps[] = { RAD_INT("M", 1), RAD_INT("head_dim", 128), RAD_INT("n_head_kv", 1),
+                          RAD_INT("block_size", 2), RAD_STR("kv_dtype", "fp8_ds") };
+        RadOpdDesc dk{}, dh{};
+        REQUIRE(k_kvs->opd_shape(ps, 5, 3, &dk) >= 0);
+        REQUIRE(k_kvs->opd_shape(ps, 5, 5, &dh) >= 0);
+        CHECK_EQ(dk.dtype, (uint32_t)RAD_U8);
+        CHECK_EQ(dk.shape[3], 264LL);
+        CHECK_EQ(dh.shape[1], 528LL);
+    }
+    {
+        RadParam ps[] = { RAD_INT("M", 1), RAD_INT("head_dim", 16), RAD_INT("n_head_kv", 1),
+                          RAD_INT("block_size", 2), RAD_STR("kv_dtype", "f16") };
+        RadOpdDesc dh{};
+        REQUIRE(k_kvs->opd_shape(ps, 5, 5, &dh) >= 0);
+        CHECK_EQ(dh.shape[1], rad_dtype_bytes(RAD_F16, 2 * rad_kv_row_elems(RAD_F16, 16)));
+    }
+}
+
+/* Regression tests for NaN/+Inf softmax/router/MLA propagation, subnormal-scale quantizer
+ * reciprocal floor, short tpar bounds check, and rank-1 parted gemm_nt_q scale handling. */
+TEST(w3_nan_inf_subnormal_and_bounds_regressions) {
+    const float nanv = std::nanf("");
+
+    /* Softmax: NaN propagates (never zeroed); +Inf gives 1.0; all -Inf gives 0.0. */
+    {
+        T x(RAD_F32, {4, 3}), y(RAD_F32, {4, 3});
+        x.f({ nanv, 1.0f, 2.0f,
+              nanv, nanv, nanv,
+              INFINITY, 1.0f, -INFINITY,
+              -INFINITY, -INFINITY, -INFINITY });
+        REQUIRE_EQ(run("softmax", A().t(x).t(y).i("n", 3)), RAD_OK);
+        for (int i = 0; i < 6; ++i) CHECK(std::isnan(y.at(i)));
+        CHECK_NEAR(y.at(6), 1.0f, 1e-6f);
+        CHECK_EQ(y.at(7), 0.0f);
+        CHECK_EQ(y.at(8), 0.0f);
+        CHECK_EQ(y.at(9), 0.0f);
+        CHECK_EQ(y.at(10), 0.0f);
+        CHECK_EQ(y.at(11), 0.0f);
+    }
+
+    /* router_topk: +Inf logit gets weight 1.0; NaN logit propagates NaN weight. */
+    {
+        T lg(RAD_F32, {2, 4}), ids(RAD_I32, {2, 2}), w(RAD_F32, {2, 2});
+        lg.f({ INFINITY, 1.0f, 2.0f, -INFINITY,
+               nanv, 1.0f, 2.0f, 3.0f });
+        REQUIRE_EQ(run("router_topk", A().t(lg).t(ids).t(w).i("n_expert", 4).i("top_k", 2).i("norm", 0)),
+                   RAD_OK);
+        CHECK_EQ(ids.iat(0), 0LL);
+        CHECK_NEAR(w.at(0), 1.0f, 1e-6f);
+        CHECK_EQ(w.at(1), 0.0f);
+        CHECK(std::isnan(w.at(2)));
+        CHECK(std::isnan(w.at(3)));
+    }
+
+    /* quant_act_fp8 and quant_act_i8g on subnormal-scale amax (1e-37f): zeros must stay 0. */
+    {
+        T x(RAD_F32, {1, 8}), q8(RAD_I8, {1, 8}), s8(RAD_F32, {1, 1});
+        x.f({ 0.0f, 1e-37f, 0.0f, -1e-37f, 0.0f, 0.0f, 0.0f, 0.0f });
+        REQUIRE_EQ(run("quant_act_i8g", A().t(x).t(q8).t(s8).i("n", 8).i("group", 8)), RAD_OK);
+        for (int i = 0; i < 8; ++i) CHECK_EQ(q8.at(i), 0.0f);
+        CHECK(std::isfinite(s8.at(0)));
+    }
+
+    /* attn_paged_tree rejects short tpar (numel < rows) with RAD_E_SHAPE. */
+    {
+        T q(RAD_F32, {2, 1, 4}), kv(RAD_F32, {1, 1, 4, 8}), bt(RAD_I32, {1, 1});
+        T su(RAD_I32, {1}), o(RAD_F32, {2, 1, 4}), tpar(RAD_I32, {1});
+        bt.n({0}); su.n({2}); tpar.n({-2});
+        A args;
+        args.t(q).t(kv).t(bt).t(su).tnull().tnull().tnull().t(o).t(tpar)
+            .i("head_dim", 4).i("gqa", 1).i("block_size", 4).i("causal", 1);
+        CHECK_EQ(run("attn_paged_tree", args), (int)RAD_E_SHAPE);
+    }
+
+    /* Parted gemm_nt_q with rank-1 bs [N] validates shape and succeeds without OOB. */
+    {
+        const int64_t M = 1, N = 32, K = 32;
+        T a(RAD_F8E4M3, {M, 2 * K}), as_(RAD_F32, {M, 2});
+        T b(RAD_FP4E2M1, {N, K}), bs(RAD_F32, {N}), y(RAD_F32, {M, N});
+        as_.f({ 1.0f, 1.0f });
+        for (int64_t n = 0; n < N; ++n) bs.set(n, 1.0f);
+        A args;
+        args.t(a).t(as_).t(b).t(bs).t(y).i("N", N).i("K", K).i("pb1", 16);
+        CHECK_EQ(run("gemm_nt_q", args), RAD_OK);
     }
 }
 

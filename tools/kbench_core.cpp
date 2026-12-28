@@ -231,6 +231,13 @@ void digest_of(const float* v, int64_t n, uint64_t seed, bool sketch, Digest* ou
     else out->sketch.clear();
 }
 
+void digest_of_raw(const void* raw, uint32_t dtype, int64_t n, uint64_t seed, bool sketch,
+                   Digest* out) {
+    out->n = n;
+    kf_digest_raw(raw, dtype, n, seed, sketch, &out->sumsq, &out->nonfinite, &out->sample,
+                  &out->sketch);
+}
+
 Digest digest_of(const KfOperand& rec) {
     Digest d;
     d.n = rec.ref_n;
@@ -360,14 +367,41 @@ std::string cap_key(const KfCase& c, const std::string& kernel, const std::strin
 }
 
 uint64_t host_weight_key(const KfOperand& d, size_t k) {
-    const uint64_t wk = kf_weight_seed(d, k);
-    uint64_t ck = wk;
+    /* Mix every operand field that affects the drawn bytes or layout planes, with splitmix
+     * diffusion between fields so distinct (k, shape) pairs that share a kf_weight_seed (e.g.
+     * (k=5, shape={1}) vs (k=2, shape={4}), both giving (k+1)^shape[0]==7) never alias in the
+     * host or device weight caches. */
+    auto mix = [](uint64_t h, uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ull;
+        return rad_splitmix(h);
+    };
+    uint64_t ck = kf_weight_seed(d, k);
+    ck = mix(ck, (uint64_t)k);
+    ck = mix(ck, ((uint64_t)(uint32_t)d.role << 32) | (uint64_t)d.dtype);
+    ck = mix(ck, (uint64_t)d.shape.size());
+    for (int64_t x : d.shape) ck = mix(ck, (uint64_t)x);
+    const uint64_t flags = (uint64_t)(d.has_enc ? 1 : 0) | ((uint64_t)(d.undrawn ? 1 : 0) << 1) |
+                           ((uint64_t)(d.is_index ? 1 : 0) << 2) |
+                           ((uint64_t)(d.idx_cu ? 1 : 0) << 3) |
+                           ((uint64_t)(d.idx_prefix ? 1 : 0) << 4) |
+                           ((uint64_t)(d.idx_unique ? 1 : 0) << 5) |
+                           ((uint64_t)(d.idx_history ? 1 : 0) << 6) |
+                           ((uint64_t)(uint32_t)d.fill << 16);
+    ck = mix(ck, flags);
+    if (d.is_index) {
+        ck = mix(ck, (uint64_t)d.idx_max);
+        ck = mix(ck, (uint64_t)d.idx_const);
+    }
+    if (d.fill != KF_FILL_NORMAL) ck = mix(ck, (uint64_t)d.fill_chunk);
     if (d.has_enc) {
         const uint8_t* e = (const uint8_t*)&d.enc;
-        for (size_t i = 0; i < sizeof d.enc; ++i) ck = (ck ^ e[i]) * 0x100000001b3ull;
-        for (int s : d.sel) ck = (ck ^ (uint64_t)(uint32_t)s) * 0x100000001b3ull;
-        uint64_t mix = ck ^ 0x5bd1e995ull;
-        ck = rad_splitmix(mix);
+        uint64_t eh = 0xcbf29ce484222325ull;
+        for (size_t i = 0; i < sizeof d.enc; ++i) eh = (eh ^ e[i]) * 0x100000001b3ull;
+        ck = mix(ck, eh);
+        ck = mix(ck, (uint64_t)d.sel.size());
+        for (int s : d.sel) ck = mix(ck, (uint64_t)(uint32_t)s);
+        for (int64_t r : d.sel_rows) ck = mix(ck, (uint64_t)r);
+        for (int64_t c : d.sel_cols) ck = mix(ck, (uint64_t)c);
     }
     return ck;
 }
@@ -520,8 +554,13 @@ int64_t batch_launches(double est_us, double target_us, int64_t room, int64_t fi
      * thread has no queue to fill). */
     constexpr int64_t kMaxBatch = 4096;
     int64_t n = 1;
-    if (fixed > 0) n = fixed;
-    else if (est_us > 0 && target_us > 0) n = (int64_t)std::ceil(target_us / est_us);
+    if (fixed > 0) {
+        n = fixed;
+    } else if (est_us > 0 && target_us > 0) {
+        const double q = std::ceil(target_us / est_us);
+        if (!std::isfinite(q) || q >= (double)kMaxBatch) n = kMaxBatch;
+        else if (q > 1.0) n = (int64_t)q;
+    }
     n = std::min(std::max<int64_t>(n, 1), kMaxBatch);
     if (room >= 1) n = std::min(n, room);
     return n;
@@ -1271,13 +1310,25 @@ int write_skeleton(const std::string& src, const std::string& dst, std::string* 
     for (const Span& s : spans) {
         for (uint64_t done = 0; rc == RAD_OK && done < s.bytes;) {
             const size_t n = (size_t)std::min<uint64_t>(buf.size(), s.bytes - done);
-            const ssize_t r = ::pread(in, buf.data(), n, (off_t)(s.off + done));
-            if (r <= 0) { rc = RAD_E_IO; why = "short read"; break; }
-            if (::pwrite(out, buf.data(), (size_t)r, (off_t)(s.off + done)) != r) {
-                rc = RAD_E_IO;
-                why = std::strerror(errno);
-                break;
+            ssize_t r;
+            do {
+                r = ::pread(in, buf.data(), n, (off_t)(s.off + done));
+            } while (r < 0 && errno == EINTR);
+            if (r <= 0) { rc = RAD_E_IO; why = r < 0 ? std::strerror(errno) : "short read"; break; }
+            size_t written = 0;
+            while (written < (size_t)r) {
+                const ssize_t w = ::pwrite(out, buf.data() + written, (size_t)r - written,
+                                           (off_t)(s.off + done + written));
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    rc = RAD_E_IO;
+                    why = std::strerror(errno);
+                    break;
+                }
+                if (w == 0) { rc = RAD_E_IO; why = "short write"; break; }
+                written += (size_t)w;
             }
+            if (rc != RAD_OK) break;
             done += (uint64_t)r;
         }
     }

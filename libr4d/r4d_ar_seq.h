@@ -275,7 +275,7 @@ __device__ __forceinline__ void r4d_ar_word_handshake(unsigned int* peer_flags,
   /* Every wave's pushes are out before the one barrier in front of the flag (the drain modes of
    * the plain kernels; 2 is thread 0's fence below). */
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  else asm volatile("s_wait_storecnt 0x0" ::: "memory");
   r4d_lds_barrier();
   if (tid == 0) {
     unsigned int t = 0u;

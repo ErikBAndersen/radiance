@@ -29,6 +29,7 @@
 #include "vocab_view.h"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -119,16 +120,18 @@ void host_penalties(CandidateSet& s, const int32_t* history, int64_t n_history,
  * lookup. */
 struct DryBreakers {
     std::unordered_multimap<int32_t, std::vector<int32_t>> seqs;
-    std::vector<uint32_t> heads;     /* bit t: token t heads at least one breaker sequence */
-    std::vector<uint32_t> singles;   /* bit t: token t is a whole breaker by itself */
+    std::vector<uint32_t> heads;       /* bit t: token t heads at least one breaker sequence */
+    std::vector<uint32_t> singles;     /* bit t: token t is a whole breaker by itself */
+    std::vector<uint32_t> multi_heads; /* bit t: token t heads at least one multi-token breaker */
 
     bool empty() const { return seqs.empty(); }
 
-    /* Build the two bitsets from `seqs`. dry_prepare_breakers calls it; a set filled by hand is
+    /* Build the bitsets from `seqs`. dry_prepare_breakers calls it; a set filled by hand is
      * answered from the multimap until indexed, so both answer the same. */
     void index(int32_t n_vocab);
     bool is_head(int32_t t) const;
     bool is_single(int32_t t) const;
+    bool has_multi_tail(int32_t t) const;
 
 private:
     static bool bit(const std::vector<uint32_t>& v, int32_t t) {
@@ -151,6 +154,12 @@ constexpr int    kDryBreakerMaxTail   = 20;
  * has no tokeniser, rather than silently running DRY without breakers. */
 int dry_prepare_breakers(const VocabView& vocab, const std::vector<std::string>& breakers,
                          DryBreakers* out, int max_tail_len = kDryBreakerMaxTail);
+
+/* Cached form of dry_prepare_breakers: shares immutable resolved DryBreakers across requests and
+ * ranks on vocab.dry_cache (bound to the vocabulary's lifetime). Thread-safe. */
+int dry_prepare_breakers_cached(const VocabView& vocab, const std::vector<std::string>& breakers,
+                                std::shared_ptr<const DryBreakers>* out,
+                                int max_tail_len = kDryBreakerMaxTail);
 
 /* Step 1 of upstream's llama_sampler_dry_apply: walking back from the end of `window` (n tokens,
  * oldest first), the first token that heads a complete breaker sequence caps the counted repeat

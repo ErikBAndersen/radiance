@@ -1014,11 +1014,38 @@ void check_asym_step(RadBuilder& b, const Kit* pk, int rank, int world,
     CHECK_EQ(quants, want_quants);
 }
 
+/* Every GEMM of the f16 kernels over f16 rows reads a buffer a cast of the same step wrote before
+ * it, over the step's rows: the copy gate, k and v share is q's, made at this height. Returns how
+ * many read f16 rows; the others read bf16 ones. */
+int check_f16_rows_are_cast(RadBuilder& b, const Kit* pk, int rank, int world, int64_t rows) {
+    auto v = step_checked(b, pk, rank, world);
+    std::set<rad_buf> written;
+    int n_f16 = 0;
+    for (const auto& i : v[0]->issues) {
+        const RecOp* o = b.op_of(i.op);
+        if (!o) continue;
+        if (o->op == "cast" && pstr(o, "to") == "f16" && i.opd.size() > 1)
+            written.insert((rad_buf)i.opd[1].handle);
+        if (o->op != "gemm_nt_q" || i.opd.empty()) continue;
+        const std::string dt = pstr(o, "dtype");
+        if (dt != "w4a16_asym" && dt != "w5a16") continue;
+        const rad_buf x = (rad_buf)i.opd[0].handle;
+        const uint32_t xdt = b.bufs[(size_t)x - 1].d.dtype;
+        CHECK_EQ(i.opd[0].rows, rows);
+        CHECK_EQ(o->reads[0], x);
+        CHECK_EQ(written.count(x), (size_t)(xdt == RAD_F16 ? 1 : 0));
+        if (xdt == RAD_F16) ++n_f16;
+        else CHECK_EQ(dt, std::string("w4a16_asym"));   /* w5a16 takes f16 rows only */
+    }
+    return n_f16;
+}
+
 }  /* namespace */
 
 /* Per layer seven linears, each on the asymmetric u4 grid: quant_act_i8g over the norm output,
- * gemm_nt_q at w4a8i8_asym for prefill and the a16 split (an f16 cast, gemm_nt_q at
- * w4a16_asym under 64 rows) for decode; the views' planes and shapes; gate, k and v keeping
+ * gemm_nt_q at w4a8i8_asym for prefill and w4a16_asym up to 64 rows for decode, over the bf16 input
+ * row itself up to 16 rows and over an f16 cast of it above, gate, k and v reading q's; the views'
+ * planes and shapes; gate, k and v keeping
  * their own quantisers (an a4 q writes no pair below its decode band); the fused gate/up concat
  * quantised in the checkpoint's row order; a decode step issuing only the f16 band and a 200-row
  * prefill only the int8 one. */
@@ -1031,10 +1058,12 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
 
         /* Per linear: the codes view, the joined scale+zero view, the quantiser, the int8 GEMM,
-         * the f16 cast and the decode GEMM. */
+         * the decode GEMM over the bf16 row, the f16 cast (q's, o's, gate_up's and down's) and the
+         * decode GEMM over it. */
         CHECK_EQ(count_op(b, "quant_act_i8g"), 56);        /* 7 linears x 8 layers */
-        CHECK_EQ(count_op(b, "cast"), 56);
-        int a8 = 0, a16 = 0;
+        CHECK_EQ(count_op(b, "cast"), 32);
+        const auto a_dtype = [&b](rad_buf h) { return b.bufs[(size_t)h - 1].d.dtype; };
+        int a8 = 0, a16 = 0, nar = 0;
         for (const RecOp& o : b.ops) {
             if (o.op != "gemm_nt_q") continue;
             const std::string dt = pstr(&o, "dtype");
@@ -1042,15 +1071,19 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
                 ++a8;
                 CHECK_EQ(pint(&o, "group"), (int)rad::arch::RAD_SCALE_GROUP);
             } else if (dt == "w4a16_asym") {
-                ++a16;
                 const RecParam* m = param(&o, "M");
                 REQUIRE(m != nullptr);
-                CHECK_EQ(m->ihi, 64LL);
+                REQUIRE_EQ(o.reads.size(), (size_t)1);
+                const bool narrow = a_dtype(o.reads[0]) == RAD_BF16;
+                if (!narrow) CHECK_EQ(a_dtype(o.reads[0]), (uint32_t)RAD_F16);
+                CHECK_EQ(m->ihi, narrow ? 16LL : 64LL);
+                ++(narrow ? nar : a16);
             }
             CHECK(param(&o, "pb1") == nullptr);
         }
         CHECK_EQ(a8, 56);
         CHECK_EQ(a16, 56);
+        CHECK_EQ(nar, 56);
 
         /* The views: codes u4, the joined scale+zero f16 over the same row. Row-sharded weights
          * cut N; o_proj and down are cut along K in whole scale groups. */
@@ -1074,10 +1107,15 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         CHECK_EQ(find_w(b, "blk.0.attn_norm.weight")->d.dtype, (uint32_t)RAD_F32);
         CHECK(find_w(b, "v.patch.weight") == nullptr);
 
-        /* The steps: a decode batch inside the a16 band issues only cast + w4a16_asym per linear;
-         * a 200-row prefill issues only quant_act_i8g + w4a8i8_asym. */
-        auto dec = kit(b, { 1, 1, 1, 1 }, {});
-        check_asym_step(b, dec.get(), world - 1, world, 56, 0, "w4a16_asym");
+        /* The steps: up to 16 rows a decode batch issues only w4a16_asym per linear, over the bf16
+         * row; from there to 64 also the four casts a layer; a 200-row prefill issues only
+         * quant_act_i8g + w4a8i8_asym. */
+        for (const int rows : { 1, 4, 16, 17, 32, 64 }) {
+            auto dec = kit(b, {}, { rows });
+            check_asym_step(b, dec.get(), world - 1, world, rows <= 16 ? 0 : 32, 0, "w4a16_asym");
+            CHECK_EQ(check_f16_rows_are_cast(b, dec.get(), world - 1, world, rows),
+                     rows <= 16 ? 0 : 56);
+        }
         auto pf = kit(b, {}, { 200 });
         check_asym_step(b, pf.get(), world - 1, world, 0, 56, "w4a8i8_asym");
     }
@@ -1162,6 +1200,27 @@ TEST(museglimmer_ct_serves_a_bf16_container_as_the_bf16_plugin_does) {
         CHECK_PASSES(b, v);
         CHECK_LINT(b, v[0].get());
         CHECK_EQ(join(issued_ops(b, *v[0])), join(trunk_step(8, world)));
+    }
+}
+
+/* A u4 q makes no f16 copy up to 16 rows, so a five-bit gate, k or v beside it, which reads f16
+ * rows at every height, keeps a cast of its own; beside a five-bit q a u4 one reads q's copy. */
+TEST(museglimmer_ct_shares_the_f16_copy_only_where_q_makes_one) {
+    const RadEncoding u4 = muse_a4_enc(RAD_U4), u5 = muse_a4_enc(RAD_U5);
+    for (const bool q5 : { false, true }) {
+        RadBuilder b;
+        b.encs = { { "attn_q.", q5 ? u5 : u4 },      { "attn_gate.", q5 ? u4 : u5 },
+                   { "attn_k.", q5 ? u4 : u5 },      { "attn_v.", q5 ? u4 : u5 },
+                   { "attn_output.", u4 },           { "ffn_gate_up.", u4 },
+                   { "ffn_down.", u4 } };
+        RadBuildCtx ctx = muse_ctx(0, 1);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
+        for (const int rows : { 4, 40 }) {
+            auto dec = kit(b, {}, { rows });
+            /* f16 rows a layer: the five-bit ones at 4 rows, all seven at 40 */
+            CHECK_EQ(check_f16_rows_are_cast(b, dec.get(), 0, 1, rows),
+                     8 * (rows > 16 ? 7 : q5 ? 1 : 3));
+        }
     }
 }
 
@@ -1495,14 +1554,28 @@ RadEncoding muse_iqr_v4_enc(uint32_t codes, int64_t tcq_rows, bool row_scale = t
     return e;
 }
 
+/* Trellis runs (tcq_rows on block[0]) must divide each rank's N for gemm_iqr's weight_view: on
+ * muse_meta_iqr_v4 at TP2 the smallest per-rank N is q/k/v at 128, so q/gate/k/v/gate_up take 128
+ * and o_proj/down (N = n_embd = 256 on every rank) take 256. */
 std::vector<std::pair<std::string, RadEncoding>> muse_iqr_v4_encs() {
-    return { { "attn_q.", muse_iqr_v4_enc(RAD_U4, 1024) },
-             { "attn_gate.", muse_iqr_v4_enc(RAD_U4, 1024) },
+    return { { "attn_q.", muse_iqr_v4_enc(RAD_U4, 128) },
+             { "attn_gate.", muse_iqr_v4_enc(RAD_U4, 128) },
              { "attn_k.", muse_iqr_v4_enc(RAD_U4, 128) },
              { "attn_v.", muse_iqr_v4_enc(RAD_U4, 128) },
              { "attn_output.", muse_iqr_v4_enc(RAD_U5, 256, false) },
-             { "ffn_gate_up.", muse_iqr_v4_enc(RAD_U4, 512) },
-             { "ffn_down.", muse_iqr_v4_enc(RAD_U4, 1024) } };
+             { "ffn_gate_up.", muse_iqr_v4_enc(RAD_U4, 128) },
+             { "ffn_down.", muse_iqr_v4_enc(RAD_U4, 256) } };
+}
+
+/* IQ6R: the same computed-trellis V4 form as IQ4R-V4 at 6-bit unsigned codes (RAD_U6), group 128. */
+std::vector<std::pair<std::string, RadEncoding>> muse_iq6r_encs() {
+    return { { "attn_q.", muse_iqr_v4_enc(RAD_U6, 128) },
+             { "attn_gate.", muse_iqr_v4_enc(RAD_U6, 128) },
+             { "attn_k.", muse_iqr_v4_enc(RAD_U6, 128) },
+             { "attn_v.", muse_iqr_v4_enc(RAD_U6, 128) },
+             { "attn_output.", muse_iqr_v4_enc(RAD_U6, 256, false) },
+             { "ffn_gate_up.", muse_iqr_v4_enc(RAD_U6, 128) },
+             { "ffn_down.", muse_iqr_v4_enc(RAD_U6, 256) } };
 }
 
 MetaKV muse_meta_iqr_v4() {
@@ -1588,12 +1661,19 @@ std::vector<std::unique_ptr<RadCtx>> run_draft_step(RadBuilder& b, int n_seq,
  * centered norm and gated-product producers; q/k/v/gate share a pair, output and down have their
  * own. Check decode and prefill graph lint at TP1 and TP2, including the skinny KV shard. */
 TEST(museglimmer_ct_serves_an_iq4r_v4_trunk) {
+    MetaKV mk = muse_meta_iqr_v4();
+    {   /* n_embd 512, q 4x128 so o_proj's per-rank K at TP2 is 256 (gemm_iqr's K step). */
+        RadModelMeta m = *mk.meta();
+        m.n_embd = 512;
+        m.n_head = 4;
+        mk = MetaKV(m);
+    }
     for (int world : { 1, 2 })
         for (int rank = 0; rank < world; ++rank) {
             RadBuilder b;
             b.encs = muse_iqr_v4_encs();
             RadBuildCtx ctx = muse_ctx(rank, world);
-            REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iqr_v4().meta(), &ctx), RAD_OK);
+            REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
             const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
             CHECK(m.iqr_v4);
             CHECK(!m.iq8r);
@@ -1616,17 +1696,205 @@ TEST(museglimmer_ct_serves_an_iq4r_v4_trunk) {
                 CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
                 CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16);
                 CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
-                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 8);
+                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
             }
         }
+}
+
+/* gate_had_quant_i8g for a rotated o_proj, per layer: computed-trellis IQ4R-V4 at group 128
+ * (head_dim 128, so the per-head form would also fit) and IQ8R at group 256 with head_dim 8
+ * (the flat [T, q_dim] form only: a 256-column group spans heads, as had_quant_act_i8g's
+ * flat quantiser does). The fed pair is a per-layer copy: `a_attn.q8_fed` stays false, the
+ * o_proj GEMM reads the pair, and no BF16 gate or o_proj quantiser is declared. */
+TEST(museglimmer_ct_fuses_gate_had_quant_for_rotated_o_proj) {
+    MetaKV mk_v4 = muse_meta_iqr_v4();
+    {
+        RadModelMeta mm = *mk_v4.meta();
+        mm.n_embd = 512;
+        mm.n_head = 4;
+        mk_v4 = MetaKV(mm);
+    }
+    struct Case { std::vector<std::pair<std::string, RadEncoding>> encs; MetaKV meta;
+                  int64_t group, q_dim; };
+    for (int world : { 1, 2 }) {
+        std::vector<Case> cases = {
+            { muse_iqr_v4_encs(), mk_v4, 128, 512 / world },
+            { muse_iq8r_encs(), muse_meta_iq8r(), 256, 512 / world },
+        };
+        for (Case& c : cases) {
+            RadBuilder b;
+            b.encs = c.encs;
+            RadBuildCtx ctx = muse_ctx(world - 1, world);
+            REQUIRE_EQ(museglimmer_ct::declare(&b, c.meta.meta(), &ctx), RAD_OK);
+            const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+            CHECK(!m.a_attn.q8_fed);
+            CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 8);
+            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
+            CHECK_EQ(count_op(b, "act_mul"), 0);
+            CHECK_EQ(count_op(b, "sigmoid"), 0);
+            const rad_buf aq = (rad_buf)b_h(b, "attn_out.q8"), as = (rad_buf)b_h(b, "attn_out.s8");
+            for (const RecOp& o : b.ops) {
+                if (o.op != "gate_had_quant_i8g") continue;
+                CHECK_EQ(pint(&o, "n"), c.q_dim);
+                CHECK_EQ(pint(&o, "group"), c.group);
+                CHECK_EQ(pstr(&o, "act"), std::string("sigmoid"));
+                CHECK(in(o.reads, (rad_buf)b_h(b, "attn_gate")));
+                CHECK(in(o.reads, (rad_buf)b_h(b, "attn_out")));
+                REQUIRE_EQ(o.writes.size(), (size_t)2);  /* codes only when not calibrating */
+                CHECK_EQ(o.writes[0], aq);
+                CHECK_EQ(o.writes[1], as);
+            }
+            const RecOp* og = q_gemm_of(b, "blk.0.attn_output");
+            REQUIRE(og != nullptr);
+            CHECK_EQ(og->reads[0], aq);
+            CHECK_EQ(og->reads[1], as);
+            for (const auto& ly : m.layers) CHECK(ly.op_gate_hq != 0);
+            for (int pass = 0; pass < 2; ++pass) {
+                auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
+                auto v = step_checked(b, k.get(), world - 1, world);
+                const auto is = issued_ops(b, *v[0]);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 8);
+                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
+                CHECK_EQ(count_issued(is, "act_mul"), 0);
+            }
+        }
+    }
+
+    /* Only o_proj rotated (every other trunk linear plain bf16): the fused gate still serves
+     * it, and the plain linears read the producers' BF16 rows. */
+    RadBuilder b;
+    auto e = muse_linears(rad_enc_plain(RAD_BF16));
+    for (auto& kv : e) if (kv.first == "attn_output.") kv.second = muse_iq8r_enc();
+    b.encs = e;
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iq8r().meta(), &ctx), RAD_OK);
+    const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+    for (const auto& ly : m.layers) CHECK_EQ((int)ly.rot, 16);
+    CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 8);
+    CHECK_EQ(count_op(b, "gemm_nt_q"), 8);
+    CHECK_EQ(count_op(b, "gemm_nt"), 48);
+    auto k = kit(b, { 1, 1, 1, 1 }, {});
+    auto v = run_passes(b, museglimmer_ct::step, { k.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+    CHECK_LINT(b, v[0].get());
+    CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gate_had_quant_i8g"), 8);
+}
+
+/* Missing-op fallback: without gate_had_quant_i8g the BF16 gate (act_mul, or sigmoid+mul
+ * where act_mul is also gone) runs and a rotated o_proj quantises the product itself with
+ * had_quant_act_i8g; nothing else changes. */
+TEST(museglimmer_ct_falls_back_from_gate_had_quant) {
+    for (int drop_act_mul : { 0, 1 }) {
+        RadBuilder b;
+        b.undeclared = { "gate_had_quant_i8g" };
+        if (drop_act_mul) b.undeclared.insert("act_mul");
+        b.encs = muse_iq8r_encs();
+        RadBuildCtx ctx = muse_ctx(0, 1);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iq8r().meta(), &ctx), RAD_OK);
+        const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+        CHECK(!m.a_attn.q8_fed);
+        for (const auto& ly : m.layers) CHECK(ly.op_gate_hq == 0);
+        CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 0);
+        CHECK_EQ(count_op(b, "had_quant_act_i8g"), 8);
+        CHECK_EQ(count_op(b, "act_mul"), drop_act_mul ? 0 : 8);
+        CHECK_EQ(count_op(b, "sigmoid"), drop_act_mul ? 8 : 0);
+        CHECK_EQ(count_op(b, "mul"), drop_act_mul ? 8 : 0);
+        auto k = kit(b, { 1, 1, 1, 1 }, {});
+        auto v = run_passes(b, museglimmer_ct::step, { k.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        CHECK_LINT(b, v[0].get());
+        const auto is = issued_ops(b, *v[0]);
+        CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
+        CHECK_EQ(count_issued(is, "act_mul"), drop_act_mul ? 0 : 8);
+    }
+}
+
+/* IQ6R (6-bit computed trellis, group 128): gate_had_quant_i8g fuses the rotated o_proj's
+ * gated input at TP1 and TP2, exactly as for IQ4R-V4 -- the code width is the weight's, the
+ * activation pair is the same int8 group-128 grid. */
+TEST(museglimmer_ct_fuses_gate_had_quant_for_iq6r) {
+    MetaKV mk = muse_meta_iqr_v4();
+    {
+        RadModelMeta mm = *mk.meta();
+        mm.n_embd = 512;
+        mm.n_head = 4;
+        mk = MetaKV(mm);
+    }
+    for (int world : { 1, 2 }) {
+        RadBuilder b;
+        b.encs = muse_iq6r_encs();
+        RadBuildCtx ctx = muse_ctx(0, world);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+        CHECK(m.iqr_v4);
+        CHECK(!m.iq8r);
+        CHECK_EQ(m.rot_group, 128);
+        CHECK(!m.a_attn.q8_fed);
+        CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 8);
+        CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
+        CHECK_EQ(count_op(b, "act_mul"), 0);
+        for (const RecOp& o : b.ops)
+            if (o.op == "gate_had_quant_i8g") {
+                CHECK_EQ(pint(&o, "n"), 512 / world);
+                CHECK_EQ(pint(&o, "group"), 128);
+                CHECK_EQ(pstr(&o, "act"), std::string("sigmoid"));
+                CHECK_EQ(o.writes.size(), (size_t)2);
+            }
+        for (const auto& ly : m.layers) CHECK(ly.op_gate_hq != 0);
+        auto k = kit(b, { 1, 1, 1, 1 }, {});
+        auto v = run_passes(b, museglimmer_ct::step, { k.get() }, 0, world);
+        CHECK_PASSES(b, v);
+        CHECK_LINT(b, v[0].get());
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gate_had_quant_i8g"), 8);
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "had_quant_act_i8g"), 0);
+    }
+}
+
+/* IQ6R fallback: without gate_had_quant_i8g a rotated o_proj quantises the BF16 gated product
+ * itself (had_quant_act_i8g at group 128) and the BF16 gate runs; no fed pair is claimed. */
+TEST(museglimmer_ct_falls_back_from_gate_had_quant_for_iq6r) {
+    RadBuilder b;
+    b.undeclared = { "gate_had_quant_i8g" };
+    b.encs = muse_iq6r_encs();
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iqr_v4().meta(), &ctx), RAD_OK);
+    const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+    CHECK(!m.a_attn.q8_fed);
+    for (const auto& ly : m.layers) CHECK(ly.op_gate_hq == 0);
+    CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 0);
+    CHECK_EQ(count_op(b, "had_quant_act_i8g"), 8);
+    CHECK_EQ(count_op(b, "act_mul"), 8);
+    for (const RecOp& o : b.ops)
+        if (o.op == "had_quant_act_i8g") CHECK_EQ(pint(&o, "group"), 128);
+    auto k = kit(b, { 1, 1, 1, 1 }, {});
+    auto v = run_passes(b, museglimmer_ct::step, { k.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+    CHECK_LINT(b, v[0].get());
+    CHECK_EQ(count_issued(issued_ops(b, *v[0]), "had_quant_act_i8g"), 8);
+}
+
+/* Negative: an IQ8R trunk whose per-rank q_dim is not a whole number of 256-column groups
+ * (33 heads x 8 = 264) is refused before any gate_had_quant_i8g could be declared over it. */
+TEST(museglimmer_ct_refuses_iq8r_q_dim_not_a_group_multiple) {
+    MetaKV mk = muse_meta_iq8r();
+    RadModelMeta m = *mk.meta();
+    m.n_head = 33;
+    mk = MetaKV(m);
+    set_layer_sched(mk);
+    RadBuilder b;
+    b.encs = muse_iq8r_encs();
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    CHECK_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_E_UNSUPPORTED);
+    CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 0);
 }
 
 /* The IQ8R container at one rank and at two: every trunk linear gemm_nt_q at i8a8h, group 256, over
  * the codes view (i8 [N, K]) and one "scale,scale.1" u8 view at the logical [N, K]; both pre-norms
  * rmsnorm_had_quant_i8g (centered, at rms_norm_eps, no residual, no all-reduce form at two ranks:
  * the collectives feed the post norms) writing the pair q, gate, k, v and gate/up read; the gated
- * product gated_had_quant_i8g writing down_proj's pair and no bf16 product; o_proj's own
- * had_quant_act_i8g over the gated attention output; the head plain int8. No other quantiser, no
+ * product gated_had_quant_i8g writing down_proj's pair and no bf16 product; gate_had_quant_i8g
+ * over sigmoid(gate)*attn writing o_proj's pair (flat [T, q_dim] at group 256); the head plain int8. No other quantiser, no
  * E4M3 plane, no bf16 GEMM. Decode and prefill issue that graph lint-clean. */
 TEST(museglimmer_ct_serves_an_iq8r_trunk) {
     for (int world : { 1, 2 })
@@ -1662,12 +1930,13 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                     CHECK_EQ(pint(&o, "group"), 256);
                 }
 
-            /* The producers: two rotating norms, one gated quantiser and o_proj's quantiser a
+            /* The producers: two rotating norms and two fused gate quantisers a
              * layer, each at group 256 over its row's width. */
             CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 16);
             CHECK_EQ(count_op(b, "ar_rmsnorm_had_quant_i8g"), 0);
             CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 8);
-            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 8);
+            CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 8);
+            CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
             for (const char* op : { "quant_act_i8g", "quant_act_i8", "quant_act_fp8",
                                     "rmsnorm_quant_fp8", "gated_quant_fp8", "silu_mul", "cast",
                                     "gemm_nt_q_gated" })
@@ -1700,12 +1969,15 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                     CHECK_EQ(o.writes[0], fq);
                     CHECK_EQ(o.writes[1], fs);
                 }
-                if (o.op == "had_quant_act_i8g") {
+                if (o.op == "gate_had_quant_i8g") {
                     CHECK_EQ(pint(&o, "n"), Q);
                     CHECK_EQ(pint(&o, "group"), 256);
+                    CHECK_EQ(pstr(&o, "act"), std::string("sigmoid"));
+                    CHECK(in(o.reads, (rad_buf)b_h(b, "attn_gate")));
                     CHECK(in(o.reads, (rad_buf)b_h(b, "attn_out")));
-                    CHECK(in(o.writes, aq));
-                    CHECK(in(o.writes, as));
+                    REQUIRE_EQ(o.writes.size(), (size_t)2);
+                    CHECK_EQ(o.writes[0], aq);
+                    CHECK_EQ(o.writes[1], as);
                 }
             }
             CHECK_EQ(norms, 16);
@@ -1755,7 +2027,8 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk) {
                 CHECK_EQ(count_issued(is, "ar_rmsnorm_post_had_quant_i8g"), fused);
                 CHECK_EQ(count_issued(is, "rmsnorm_had_quant_i8g"), 16 - fused);
                 CHECK_EQ(count_issued(is, "gated_had_quant_i8g"), 8);
-                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 8);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 8);
+                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), 0);
                 CHECK_EQ(count_issued(is, "gemm_nt_q"), 56);
                 CHECK_EQ(count_issued(is, "all_reduce"), world > 1 ? 1 + 16 - fused : 0);
             }
@@ -1844,7 +2117,7 @@ TEST(museglimmer_ct_iq8r_fuses_sandwich_junctions) {
 TEST(museglimmer_ct_iq8r_quantises_its_inputs_without_the_rotating_producers) {
     for (int world : { 1, 2 }) {
         RadBuilder b;
-        b.undeclared = { "rmsnorm_had_quant_i8g", "gated_had_quant_i8g" };
+        b.undeclared = { "rmsnorm_had_quant_i8g", "gated_had_quant_i8g", "gate_had_quant_i8g" };
         b.encs = muse_iq8r_encs();
         RadBuildCtx ctx = muse_ctx(world - 1, world);
         REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_iq8r().meta(), &ctx), RAD_OK);
@@ -1854,6 +2127,7 @@ TEST(museglimmer_ct_iq8r_quantises_its_inputs_without_the_rotating_producers) {
         CHECK(!m.a_ffn.q8_fed);
         CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 0);
         CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 0);
+        CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 0);
         CHECK_EQ(count_op(b, "silu_mul"), 8);
         CHECK_EQ(count_op(b, "had_quant_act_i8g"), 32);
         for (const RecOp& o : b.ops)
@@ -1879,6 +2153,7 @@ TEST(museglimmer_ct_iq8r_quantises_its_inputs_without_the_rotating_producers) {
         auto v = run_passes(b, museglimmer_ct::step, { k.get() }, world - 1, world);
         CHECK_PASSES(b, v);
         CHECK_LINT(b, v[0].get());
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gate_had_quant_i8g"), 0);
         CHECK_EQ(count_issued(issued_ops(b, *v[0]), "had_quant_act_i8g"), 32);
         CHECK_EQ(count_issued(issued_ops(b, *v[0]), "gemm_nt_q"), 56);
     }
@@ -1991,15 +2266,19 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk_with_bf16_linears) {
             CHECK_EQ(count_op(b, "gemm_nt"), 10);
             for (const RecOp& o : b.ops)
                 if (o.op == "gemm_nt_q") CHECK_EQ(pint(&o, "group"), 256);
+            /* gate_had_quant_i8g is declared in both branches (only the norm/gated producers
+             * are undeclared when !fused): the seven rotated o_proj layers fuse, layer 2's
+             * plain o_proj keeps the BF16 gate. */
+            CHECK_EQ(count_op(b, "gate_had_quant_i8g"), 7);
             if (fused) {
                 CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 14);
                 CHECK_EQ(count_op(b, "gated_had_quant_i8g"), 7);
                 CHECK_EQ(count_op(b, "silu_mul"), 1);
-                CHECK_EQ(count_op(b, "had_quant_act_i8g"), 7);
+                CHECK_EQ(count_op(b, "had_quant_act_i8g"), 0);
             } else {
                 CHECK_EQ(count_op(b, "rmsnorm_had_quant_i8g"), 0);
                 CHECK_EQ(count_op(b, "silu_mul"), 8);
-                CHECK_EQ(count_op(b, "had_quant_act_i8g"), 28);
+                CHECK_EQ(count_op(b, "had_quant_act_i8g"), 21);
             }
 
             const rad_buf h = (rad_buf)b_h(b, "h"), ffn = (rad_buf)b_h(b, "ffn"),
@@ -2046,7 +2325,8 @@ TEST(museglimmer_ct_serves_an_iq8r_trunk_with_bf16_linears) {
                 CHECK_EQ(count_issued(is, "gemm_nt_q"), 46);
                 CHECK_EQ(count_issued(is, "gemm_nt"), 10);
                 CHECK_EQ(count_issued(is, "silu_mul"), fused ? 1 : 8);
-                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), fused ? 7 : 28);
+                CHECK_EQ(count_issued(is, "gate_had_quant_i8g"), 7);
+                CHECK_EQ(count_issued(is, "had_quant_act_i8g"), fused ? 0 : 21);
             }
         }
 
@@ -2160,6 +2440,37 @@ TEST(museglimmer_ct_iq8r_splits_uneven_ffn_on_block_boundaries) {
     RadBuildCtx ctx_bad = muse_ctx(0, world);
     CHECK_EQ(stderr_of_rc([&] { return museglimmer_ct::declare(&b_bad, bad.meta(), &ctx_bad); }),
              RAD_E_UNSUPPORTED);
+}
+
+/* IQ4R-V4's gate|up runs its trellis down 512 rows. Muse Glimmer 1.5's n_ff is 39 such runs, so
+ * TP2's even share is 19.5: each part is cut at a whole run, 20 on rank 0 and 19 on rank 1. */
+TEST(museglimmer_ct_iq4r_v4_splits_ffn_on_trellis_runs) {
+    MetaKV mk = muse_meta_iqr_v4();
+    RadModelMeta mm = *mk.meta();
+    mm.n_embd = 512;
+    mm.n_head = 4;
+    mm.n_ff = 19968;
+    mk = MetaKV(mm);
+    set_layer_sched(mk);
+    auto encs = muse_iqr_v4_encs();
+    for (auto& kv : encs)
+        if (kv.first == "ffn_gate_up.") kv.second = muse_iqr_v4_enc(RAD_U4, 512);
+    const int64_t cut[3] = { 0, 10240, 19968 };
+    for (int rank = 0; rank < 2; ++rank) {
+        RadBuilder b;
+        b.encs = encs;
+        RadBuildCtx ctx = muse_ctx(rank, 2);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const RecWeight* gu = find_w(b, "blk.0.ffn_gate_up.weight");
+        const RecWeight* dn = find_w(b, "blk.0.ffn_down.weight");
+        REQUIRE(gu != nullptr);
+        REQUIRE(dn != nullptr);
+        for (int part = 0; part < 2; ++part) CHECK_EQ(gu->d.row_parts[part], cut[rank + 1] - cut[rank]);
+        CHECK_EQ(gu->span_lo, cut[rank]);
+        CHECK_EQ(gu->span_hi, cut[rank + 1]);
+        CHECK_EQ(dn->span_lo, cut[rank]);
+        CHECK_EQ(dn->span_hi, cut[rank + 1]);
+    }
 }
 
 /* ==================================================================== 6. the DFlash drafter */
@@ -2582,6 +2893,306 @@ TEST(museglimmer_fuses_qkv_norm_rope_kv_store_and_act_mul) {
     CHECK_PASSES(fb, v_fb);
     CHECK_EQ(count_issued(issued_ops(fb, *v_fb[0]), "kv_store"), 8);
     CHECK_EQ(count_issued(issued_ops(fb, *v_fb[0]), "sigmoid"), 8);
+}
+
+/* ==================================================================== 6c. mixed group-128 IQR trunk */
+
+namespace {
+
+/* Rotated int8 on the 128-column scale grid (`codes=i8 group=128 scale=bf16 transform=fwht128`):
+ * linear_w8h_form is W8hForm::I8 and LinearQ serves it at gemm_nt_q i8a8h. */
+RadEncoding muse_i8h_rot_enc() {
+    RadEncoding e = rad_enc_affine(RAD_I8, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+/* Unsigned 6-bit codes less a u8 zero point per [1 x 128] under a bf16 scale and fwht128
+ * (`u6 zero=u8 group=128 scale=bf16 transform=fwht128`): W8hForm::Zero. */
+RadEncoding muse_u6_zero_enc() {
+    RadEncoding e = rad_enc_affine(RAD_U6, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+    rad_enc_add_plane(&e, "zero", RAD_U8, 1, rad::arch::RAD_SCALE_GROUP);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+/* Unsigned 5-bit codes indexing a 32-entry i8 codebook (`table`), bf16 scale per [1 x 128] and
+ * fwht128: W8hForm::Table. */
+RadEncoding muse_u5_table_enc() {
+    RadEncoding e = rad_enc_affine(RAD_U5, RAD_BF16, 1, rad::arch::RAD_SCALE_GROUP);
+    rad_enc_add_table(&e, "table", RAD_I8, 1, 32);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+/* Geometry whose group-128 IQR tensors all take whole 128s and 256-column K tiles at TP1 and TP2:
+ * n_embd 512, q 4x128 (512 all, 256 a rank at TP2), KV 2x128 (256 all, 128 a rank at TP2), ffn 512
+ * (256 a rank at TP2). */
+MetaKV muse_meta_iqr_mix() {
+    MetaKV k = muse_meta();
+    RadModelMeta m = *k.meta();
+    m.n_embd = 512;
+    m.n_head = 4;
+    m.n_head_kv = 2;
+    m.head_dim = 128;
+    m.n_ff = 512;
+    k = MetaKV(m);
+    set_layer_sched(k);
+    return k;
+}
+
+std::vector<std::pair<std::string, RadEncoding>> muse_iqr_mix_encs() {
+    return { { "attn_q.", muse_i8h_rot_enc() },
+             { "attn_gate.", muse_u6_zero_enc() },
+             { "attn_k.", rad_enc_plain(RAD_BF16) },
+             { "attn_v.", rad_enc_plain(RAD_BF16) },
+             { "attn_output.", muse_iqr_v4_enc(RAD_U7, 256, false) },
+             { "ffn_gate_up.", muse_u5_table_enc() },
+             { "ffn_down.", muse_iqr_v4_enc(RAD_U6, 128, true) } };
+}
+
+int declare_mix_rc(const std::vector<std::pair<std::string, RadEncoding>>& encs, MetaKV mk,
+                   int rank = 0, int world = 1) {
+    RadBuilder b;
+    b.encs = encs;
+    RadBuildCtx ctx = muse_ctx(rank, world);
+    return museglimmer_ct::declare(&b, mk.meta(), &ctx);
+}
+
+}  /* namespace */
+
+/* A group-128 IQR trunk mixes linear_w8h forms per tensor (rotated int8, zero-point u6, codebook
+ * table u5, MAD trellis at bf16 block or f32 row+column scales) with plain bf16 K/V on one shared
+ * 128-group rotated activation pair. Decode and prefill pass graph lint at TP1 and TP2. */
+TEST(museglimmer_ct_serves_a_mixed_group128_iqr_trunk) {
+    MetaKV mk = muse_meta_iqr_mix();
+    for (int world : { 1, 2 })
+        for (int rank = 0; rank < world; ++rank) {
+            RadBuilder b;
+            b.encs = muse_iqr_mix_encs();
+            RadBuildCtx ctx = muse_ctx(rank, world);
+            REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+            const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+            CHECK(m.iqr_v4);
+            CHECK(!m.iq8r);
+            CHECK(m.rotated_i8);
+            CHECK_EQ(m.rot_group, 128);
+            for (const museglimmer_ct::Layer& ly : m.layers)
+                CHECK_EQ(ly.rot, (uint8_t)(museglimmer_ct::kRotQ | museglimmer_ct::kRotGate |
+                                          museglimmer_ct::kRotO | museglimmer_ct::kRotGU |
+                                          museglimmer_ct::kRotDown));
+
+            const RecWeight* q = find_w(b, "blk.0.attn_q.weight");
+            REQUIRE(q != nullptr);
+            CHECK_EQ(std::string(q->d.planes), std::string("codes"));
+            CHECK_EQ(q->d.dtype, (uint32_t)RAD_I8);
+            const RecOp* qg = q_gemm_of(b, "blk.0.attn_q");
+            REQUIRE(qg != nullptr);
+            CHECK_EQ(pstr(qg, "dtype"), std::string("i8a8h"));
+            CHECK_EQ(pint(qg, "group"), 128);
+
+            const RecWeight* gate = find_w(b, "blk.0.attn_gate.weight");
+            REQUIRE(gate != nullptr);
+            CHECK_EQ(std::string(gate->d.planes), std::string("codes,zero"));
+            CHECK_EQ(gate->d.dtype, (uint32_t)RAD_U6);
+
+            const RecWeight* gu = find_w(b, "blk.0.ffn_gate_up.weight");
+            REQUIRE(gu != nullptr);
+            CHECK_EQ(std::string(gu->d.planes), std::string("codes,table"));
+            CHECK_EQ(gu->d.dtype, (uint32_t)RAD_U5);
+
+            const RecWeight* dn = find_w(b, "blk.0.ffn_down.weight");
+            REQUIRE(dn != nullptr);
+            CHECK_EQ(std::string(dn->d.planes), std::string("codes,trellis,trellis.mad"));
+            const RecWeight* dns = find_w(b, "blk.0.ffn_down.scale");
+            REQUIRE(dns != nullptr);
+            CHECK_EQ(std::string(dns->d.planes), std::string("scale,scale.col"));
+
+            const RecWeight* kw = find_w(b, "blk.0.attn_k.weight");
+            REQUIRE(kw != nullptr);
+            CHECK_EQ(kw->d.dtype, (uint32_t)RAD_BF16);
+
+            for (int pass = 0; pass < 2; ++pass) {
+                auto k = pass == 0 ? kit(b, { 1, 1, 1, 1 }, {}) : kit(b, {}, { 200 });
+                auto v = step_checked(b, k.get(), rank, world);
+                CHECK_PASSES(b, v);
+                CHECK_LINT(b, v[0].get());
+            }
+        }
+}
+
+/* Clean refusals by name: non-rotated asymmetric and group-128 int8 forms, rotated wnh (f16 scale),
+ * an IQ8R (group 256) weight beside group-128 forms (and vice versa), a trellis run that does not
+ * divide the rank's N or stacked row parts, and an IQR weight whose K cuts a 256-column GEMM tile. */
+TEST(museglimmer_ct_refuses_bad_group128_iqr_mixes) {
+    MetaKV mk = muse_meta_iqr_mix();
+    for (int bad = 0; bad < 4; ++bad) {
+        auto e = muse_iqr_mix_encs();
+        RadEncoding w{};
+        if (bad == 0) w = muse_a4_enc(RAD_U4);                   /* unrotated u4 asym */
+        if (bad == 1) w = muse_i8g_enc();                        /* unrotated i8 group 128 */
+        if (bad == 2) {                                          /* rotated wnh (f16 scale) */
+            w = muse_a4_enc(RAD_U4);
+            rad_enc_copy_str(w.transform, "fwht128");
+        }
+        if (bad == 3) w = muse_iq8r_enc();                       /* group 256 beside group 128 */
+        for (auto& kv : e)
+            if (kv.first == "attn_v.") kv.second = w;
+        CHECK_EQ(declare_mix_rc(e, mk), RAD_E_DTYPE);
+    }
+    {   /* IQ8R trunk still refuses a group-128 rotated int8 linear. */
+        auto e = muse_iq8r_encs();
+        for (auto& kv : e)
+            if (kv.first == "attn_k.") kv.second = muse_i8h_rot_enc();
+        CHECK_EQ(declare_mix_rc(e, muse_meta_iq8r()), RAD_E_DTYPE);
+    }
+    {   /* trellis run tcq_rows=512 cuts this rank's N=256 on attn_v (K/V N=256 at TP1). */
+        auto e = muse_iqr_mix_encs();
+        for (auto& kv : e)
+            if (kv.first == "attn_v.") kv.second = muse_iqr_v4_enc(RAD_U4, 512);
+        CHECK_EQ(declare_mix_rc(e, mk), RAD_E_INVAL);
+    }
+    {   /* stacked gate|up with N=2*256=512 divisible by tcq_rows=512, but each part (256) is not. */
+        auto e = muse_iqr_mix_encs();
+        for (auto& kv : e)
+            if (kv.first == "ffn_gate_up.") kv.second = muse_iqr_v4_enc(RAD_U4, 512);
+        CHECK_EQ(declare_mix_rc(e, mk, 0, 2), RAD_E_INVAL);
+    }
+    {   /* n_ff=384 is whole 128s but not whole 256-column IQR K tiles for a trellis ffn_down. */
+        MetaKV m384 = muse_meta_iqr_mix();
+        RadModelMeta mm = *m384.meta();
+        mm.n_ff = 384;
+        m384 = MetaKV(mm);
+        set_layer_sched(m384);
+        auto e = muse_iqr_mix_encs();
+        CHECK_EQ(declare_mix_rc(e, m384), RAD_E_INVAL);
+        /* Rotated int8 ffn_down at group 128 takes K % 128 (no gemm_iqr row needed): allowed. */
+        for (auto& kv : e)
+            if (kv.first == "ffn_down.") kv.second = muse_i8h_rot_enc();
+        CHECK_EQ(declare_mix_rc(e, m384), RAD_OK);
+    }
+}
+
+/* Group-128 IQR splits an uneven TP4 FFN on 256-column boundaries (the IQR K-tile width), not on
+ * 128s: n_ff=19968 (= 78 * 256) gives ranks 0..3 5120, 5120, 4864, 4864 instead of 4992, so a
+ * trellis ffn_down's K stays a multiple of 256 on every rank. */
+TEST(museglimmer_ct_iqr128_splits_uneven_ffn_on_256_boundaries) {
+    MetaKV mk = muse_meta_iqr_mix();
+    RadModelMeta mm = *mk.meta();
+    mm.n_embd = 256;
+    mm.n_head = 8;
+    mm.n_head_kv = 8;
+    mm.head_dim = 128;
+    mm.n_ff = 19968;
+    mk = MetaKV(mm);
+    set_layer_sched(mk);
+
+    auto e = muse_linears(muse_iqr_v4_enc(RAD_U4, 128));
+    const int64_t want_ff[4] = { 5120, 5120, 4864, 4864 };
+    for (int rank = 0; rank < 4; ++rank) {
+        RadBuilder b;
+        b.encs = e;
+        RadBuildCtx ctx = muse_ctx(rank, 4);
+        REQUIRE_EQ(museglimmer_ct::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const museglimmer_ct::Model& m = museglimmer_ct::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(m.g.n_ff, want_ff[rank]);
+        auto k = kit(b, { 1, 1, 1, 1 }, {});
+        auto v = step_checked(b, k.get(), rank, 4);
+        CHECK_PASSES(b, v);
+        CHECK_LINT(b, v[0].get());
+    }
+}
+
+/* The control vector on Muse Glimmer's single residual stream: the probe admits the architecture;
+ * a build with a vector declares one hc_project per steered layer (layers 1..7 of 8; layer 0 has
+ * no direction in the format) on hc=1 bf16 residual, declares projection_on, and disables fused
+ * IQ8R junctions so the projection lands before the next layer reads residual. A build with no
+ * vector declares nothing; a request that does not ask issues nothing; one that does issues one
+ * hc_project per steered layer. */
+TEST(museglimmer_declares_the_control_vector_projection_on_its_stream) {
+    MetaKV mk = muse_meta();
+    RadArchProbe p{};
+    CHECK_OK(museglimmer::probe(mk.meta(), &p));
+    CHECK_EQ(p.control_vector_ok, 1);
+
+    std::vector<float> dir((size_t) (8 * 128), 0.0f);
+    for (int l = 1; l < 8; ++l)
+        for (int64_t i = 0; i < 128; ++i)
+            dir[(size_t) l * 128 + (size_t) i] = (float) ((i % 7) - 3) * 0.1f;
+    float scales[8] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+    const RadControlVector cv{ dir.data(), scales, 128, 8 };
+
+    RadBuilder b;
+    RadBuildCtx ctx = muse_ctx(0, 1);
+    ctx.cvec = &cv;
+    REQUIRE_EQ(museglimmer::declare(&b, mk.meta(), &ctx), RAD_OK);
+    CHECK_EQ(count_op(b, "hc_project"), 7);
+    bool saw_proj_on = false;
+    for (const RecBuf& rb : b.bufs) {
+        if (rb.name == "projection_on") {
+            saw_proj_on = true;
+            CHECK_EQ(rb.d.rank, 2u);
+            CHECK_EQ(rb.d.shape[0], ctx.max_tok);
+            CHECK_EQ(rb.d.shape[1], (int64_t) 2);
+        }
+    }
+    CHECK(saw_proj_on);
+    const RecOp* prj = find_op(b, "hc_project");
+    REQUIRE(prj != nullptr);
+    CHECK_EQ(pint(prj, "hc"), 1);
+    CHECK_EQ(pint(prj, "n"), 128);
+    CHECK(near(pflt(prj, "scale"), 1.0, 1e-12));
+    CHECK_EQ(pstr(prj, "dtype"), std::string("bf16"));
+    CHECK_EQ(prj->reads.size(), (size_t)2);
+    CHECK_EQ(prj->reads[1], (rad_buf)b_h(b, "projection_on"));
+    CHECK_EQ(prj->writes.size(), (size_t)1);
+
+    /* A request that does not ask for the vector issues no projection. */
+    auto k0 = kit(b, { 1, 1, 1, 1 }, {});
+    auto v0 = run_passes(b, museglimmer::step, { k0.get() }, 0, 1);
+    CHECK_PASSES(b, v0);
+    CHECK_LINT(b, v0[0].get());
+    CHECK_EQ(count_issued(issued_ops(b, *v0[0]), "hc_project"), 0);
+    /* Decode and prefill steps that ask for it issue one per steered layer. */
+    auto k1 = kit(b, { 1, 1, 1, 1 }, {});
+    k1->b.control_vector = 1;
+    auto v1 = run_passes(b, museglimmer::step, { k1.get() }, 0, 1);
+    CHECK_PASSES(b, v1);
+    CHECK_LINT(b, v1[0].get());
+    CHECK_EQ(count_issued(issued_ops(b, *v1[0]), "hc_project"), 7);
+    auto p1 = kit(b, {}, { 200 });
+    p1->b.control_vector = 1;
+    auto vp = run_passes(b, museglimmer::step, { p1.get() }, 0, 1);
+    CHECK_PASSES(b, vp);
+    CHECK_LINT(b, vp[0].get());
+    CHECK_EQ(count_issued(issued_ops(b, *vp[0]), "hc_project"), 7);
+
+    /* And no vector: no switch, no projections -- the stock build. */
+    RadBuilder b0;
+    RadBuildCtx c0 = muse_ctx(0, 1);
+    REQUIRE_EQ(museglimmer::declare(&b0, mk.meta(), &c0), RAD_OK);
+    CHECK_EQ(count_op(b0, "hc_project"), 0);
+
+    /* IQ8R fused junctions stay off while a vector is loaded so projection precedes next norm. */
+    std::vector<float> dir_i((size_t) (8 * 256), 0.0f);
+    float scales_i[8] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+    const RadControlVector cvi{ dir_i.data(), scales_i, 256, 8 };
+    RadBuilder bi;
+    bi.encs = muse_iq8r_encs();
+    RadBuildCtx ci = muse_ctx(0, 2);
+    ci.cvec = &cvi;
+    REQUIRE_EQ(museglimmer::declare(&bi, muse_meta_iq8r().meta(), &ci), RAD_OK);
+    const museglimmer_ct::Model& mi = museglimmer_ct::g_model[rad_build_slot(&ci)];
+    CHECK(!mi.fuse_junc);
+    CHECK_EQ(count_op(bi, "ar_rmsnorm_post_had_quant_i8g"), 0);
+    CHECK_EQ(count_op(bi, "hc_project"), 7);
+    auto ki = kit(bi, { 1, 1, 1, 1 }, {});
+    ki->b.control_vector = 1;
+    auto vi = run_passes(bi, museglimmer::step, { ki.get() }, 0, 2);
+    CHECK_PASSES(bi, vi);
+    CHECK_LINT(bi, vi[0].get());
+    CHECK_EQ(count_issued(issued_ops(bi, *vi[0]), "hc_project"), 7);
+    CHECK_EQ(count_issued(issued_ops(bi, *vi[0]), "ar_rmsnorm_post_had_quant_i8g"), 0);
 }
 
 RAD_TEST_MAIN()

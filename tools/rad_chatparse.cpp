@@ -52,7 +52,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -332,7 +331,8 @@ int breakdown(const Bench& b, const Tok& tk, const TokenView& view, int reps) {
     std::string text = long_reply(m, 262144);
     const std::string vfirst = "    x = compute(a, b)";
     const size_t v0 = text.find(vfirst);
-    const size_t v1 = text.rfind(" \n") + 2;
+    const size_t rpos = text.rfind(" \n");
+    const size_t v1 = rpos == std::string::npos ? text.size() : rpos + 2;
     std::string typed;
     for (int i = 0; i < 40; ++i)
         typed += C(m, "bash", { { "command", "grep -rn TODO src | head -" + std::to_string(i) },

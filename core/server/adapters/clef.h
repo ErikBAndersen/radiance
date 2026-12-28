@@ -34,9 +34,9 @@ struct ClefQuestion {
     std::vector<std::string> options;
     std::vector<TokenSpan>   option_spans;
     /* The response's own order and wording: a choice lists its options as the request gave them,
-     * a score carries its legend: each level's criterion as given, any JSON value, dumped. */
+     * a score carries its legend: each level's criterion as given, any JSON value. */
     std::vector<std::string> response_order;
-    std::vector<std::string> legend;
+    std::vector<json>        legend;
 };
 
 struct ClefRequest {

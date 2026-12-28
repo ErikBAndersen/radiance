@@ -172,6 +172,7 @@ REF_OP_DECL(ref_softmax);
 REF_OP_DECL(ref_quant_act_i8);
 REF_OP_DECL(ref_quant_act_i8g);
 REF_OP_DECL(ref_had_quant_act_i8);
+REF_OP_DECL(ref_had_rotate);
 REF_OP_DECL(ref_quant_act_fp8);
 REF_OP_DECL(ref_quant_cols_fp8);
 REF_OP_DECL(ref_had_quant_act_i8g);
@@ -274,6 +275,14 @@ REF_OP_DECL(ref_patch_unfold);
 REF_OP_DECL(ref_vtile_gather);
 REF_OP_DECL(ref_vtile_stitch);
 REF_OP_DECL(ref_grid_pos3);
+REF_OP_DECL(ref_sol_gather);
+REF_OP_DECL(ref_sol_pos3);
+REF_OP_DECL(ref_sol_cu);
+REF_OP_DECL(ref_sol_stitch);
+REF_OP_DECL(ref_sol_perm);
+REF_OP_DECL(ref_sol_unperm);
+REF_OP_DECL(ref_sol_wcu);
+REF_OP_DECL(ref_sol_qkv_perm);
 REF_OP_DECL(ref_patch_fold);
 REF_OP_DECL(ref_conv3d_ndhwc);
 REF_OP_DECL(ref_group_norm);
@@ -309,10 +318,8 @@ REF_OP_DECL(ref_vsa_select);
 REF_OP_DECL(ref_attn_vsa);
 /* ref_audio.cpp */
 REF_OP_DECL(ref_conv1d);
-int ref_elu(const RadArgs*, RadStream);
-int ref_vq_euclidean(const RadArgs*, RadStream);
-int ref_elu_shape(const RadParam*, int, int, RadOpdDesc*);
-int ref_vq_euclidean_shape(const RadParam*, int, int, RadOpdDesc*);
+REF_OP_DECL(ref_elu);
+REF_OP_DECL(ref_vq_euclidean);
 REF_OP_DECL(ref_conv_t1d);
 REF_OP_DECL(ref_snake);
 REF_OP_DECL(ref_snake_aa);
@@ -443,30 +450,17 @@ REF_OP_DECL(ref_sample_logprobs);
  * geometry lacks what the description needs; callers skip and count those rather than guess, since
  * an invented extent tests bounds handling, not correctness. */
 
-#ifdef REF_HAVE_GGML
-#endif
-
 REF_OP_DECL(ref_attn_umt5);
 REF_OP_DECL(ref_gelu_umt5);
-
 REF_OP_DECL(ref_wan_rope_table);
-
 REF_OP_DECL(ref_wan_rope);
-
 REF_OP_DECL(ref_wan_mod_norm);
-
 REF_OP_DECL(ref_wan_gated_add);
-
 REF_OP_DECL(ref_wan_unpatch);
-
 REF_OP_DECL(ref_wan_vae_frame_cu);
-
 REF_OP_DECL(ref_wan_vae_history);
-
 REF_OP_DECL(ref_wan_vae_expand);
-
 REF_OP_DECL(ref_timestep_embed_f64);
-
 REF_OP_DECL(ref_flow_unipc_step);
 
 REF_OP_DECL(ref_attn_dense_ref);

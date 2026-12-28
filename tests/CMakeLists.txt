@@ -1,3 +1,7 @@
+# The root adds -Wfloat-conversion; the tests opt out, since their un-suffixed float literals
+# narrow double to float by the tens of thousands.
+add_compile_options(-Wno-float-conversion)
+
 # Tests are discovered from *_test.cpp; unit, server, scheduler, E2E, and specialized-link tests
 # are grouped into domain runner binaries (rad_suite_*) to avoid linking librad_core.a dozens of
 # times.
@@ -19,13 +23,13 @@
 # depending on core/build/'s builder. With the archive linked, a new ABI call missing from the fake
 # would pull in rad_builder.cpp.o and collide on every rad_decl_* symbol; without it the error is a
 # single undefined reference.
-set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test voxcpm2_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test relicy2k_test nemotronh_test qwen25_vit_test zimage_arch_test mossimage_arch_test seedvr2_test flashvsr_arch_test kandinskyimagesr_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
+set(RAD_TESTS_NO_CORE qwen3vl_arch_test minimaxh3_limits_test ltx2_vocoder_names_test wan_arch_test wan_vae_test wan_denoiser_test wan_conditioning_test arch_test bailing_hybrid_arch_test breeze_arch_test voxcpm2_arch_test fishomni_arch_test flint_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test hyv4flash_dfly21_test museglimmer_test nemotron35_test spark25_arch_test laguna_arch_test relicy2k_test nemotronh_test qwen25_vit_test zimage_arch_test mossimage_arch_test seedvr2_test flashvsr_arch_test kandinskyimagesr_arch_test moe_calib_rows_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
 
 # Pure header-only / standalone host tests grouped into rad_suite_standalone (zero rad_core link).
 set(RAD_SUITE_STANDALONE_TESTS
     wan_patch_test wan_unipc_test convert_work_queue_test r4d_bf16_gemm_rows_test
     expert_restore_test r4d_ar_links_test v20_signed_iqr_test rank_cards_test calib_rows_test
-    philox_dist_test)
+    philox_dist_test r4d_gemm_w4asym_split_test)
 
 # Shared core/util/rad_util.cpp object compiled once for all no-core tests and standalone GPU helpers.
 add_library(rad_test_util OBJECT ${CMAKE_SOURCE_DIR}/core/util/rad_util.cpp)
@@ -37,12 +41,12 @@ target_include_directories(rad_test_util PRIVATE ${CMAKE_SOURCE_DIR}/core ${CMAK
 # `--suite <name>`, keeping per-test isolation, CPU budgets, and `ctest -R <name>` unchanged.
 set(RAD_SUITE_CORE_TESTS
     abi_layout_test advance_test async_dma_guard_test build_test caps_cache_test ckpt_store_test
-    config_test cputail_test cvec_test diag_test diagnose_test engine_base_refill_test
+    config_test cputail_test cputail_trellis_test qfn_real_bytes_test cputail_mxfp4_test cputail_mxfp4_pool_test cvec_test diag_test diagnose_test engine_base_refill_test
     engine_memory_guard_test engine_quiet_test fleet_config_test fleet_guard_test gguf_pair_test gpu_family_test hostbench_test
     hostmem_test issue_div_test kernel_contract_test kld_test kv_i4r_test kv_prefix_state_test
     kv_window_test mtp_block_test mtp_rrs_test p4b_kv_ring_test place_test plugin_options_test
-    plugin_test shard_auto_test share_test spechub_wiring_test systemone_test xstats_test yarn_test
-    calib_rows_device_test)
+    plugin_test shard_auto_test share_test spechub_wiring_test systemone_test util_test
+    vision_cache_test xstats_test yarn_test calib_rows_device_test)
 set(RAD_SUITE_TEXT_TESTS
     adversarial_input_test chat_test chatparse_harmony_test ernie55_chat_test json_test
     mistrallarge5_chat_test
@@ -57,10 +61,12 @@ set(RAD_SUITE_MISC_TESTS
     mm_test mtp_couple_plan_test projection_test seedvr2_parity_test spechub_accept_test
     spechub_cooperative_test spechub_couple_test spechub_dflash_couple_test)
 set(RAD_SUITE_SERVER_TESTS
-    dashboard_test documents_test front_test images_test lifecycle_test server_test shapes_test
-    speech_align_test speech_stream_test speech_test stream_test transport_test videos_test)
+    dashboard_test documents_test filter_edits_test front_test images_test lifecycle_test
+    restoration_edits_test server_test shapes_test speech_align_test speech_stream_test
+    speech_test stream_test trace_context_test transport_test videos_test)
 set(RAD_SUITE_SCHED_TESTS
-    audio_gen_test gen_test sched_test shape_test video_gen_test)
+    audio_gen_test gen_test restoration_driver_test restoration_tiles_test sched_test shape_test
+    video_gen_test)
 set(RAD_SUITE_E2E_TESTS
     engine_e2e_test convert_test clef_decision_test laya_decision_test readout_decision_test
     spark25_convert_test modernbert_e2e_test)
@@ -73,7 +79,7 @@ set(RAD_SUITE_TOKREF_TESTS
 set(RAD_SUITE_GBNF_TESTS
     sample_test gbnf_test)
 set(RAD_SUITE_R4D_HOST_TESTS
-    relayout_parity_test relayout_iqr_test)
+    relayout_parity_test relayout_iqr_test cputail_mxfp4_layout_test)
 
 set(RAD_GROUPED_TESTS
     ${RAD_SUITE_CORE_TESTS} ${RAD_SUITE_TEXT_TESTS} ${RAD_SUITE_FORMAT_TESTS}
@@ -92,20 +98,15 @@ set(RAD_TESTS_GPU_ONLY
 # kbench_mutant_test runs rad-kbench itself against known-bad kernel libraries and exports core
 # symbols (ENABLE_EXPORTS ON), so it stays standalone beside rad_suite_tools.
 set(RAD_TESTS_WITH_TOOLS kbench_mutant_test)
-set(RAD_TESTS_WITH_IFACE "")
-set(RAD_TESTS_WITH_TOKREF "")
-set(RAD_TESTS_WITH_GBNF_ORACLE "")
 
 # The legacy reply parser as an oracle for core/text/chatparse.h: reuses the objects compiled once
 # in tools/CMakeLists.txt (rad_legacy_toolparse_objs).
 add_library(rad_legacy_toolparse STATIC $<TARGET_OBJECTS:rad_legacy_toolparse_objs>)
 target_link_libraries(rad_legacy_toolparse PUBLIC rad_core)
 target_include_directories(rad_legacy_toolparse PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/legacy)
-set(RAD_TESTS_WITH_LEGACY "")
 
 # relayout_parity_test and relayout_iqr_test check libr4d's host-only layout sources compiled once
 # in rad_test_r4d_host with -ffp-contract=off (grouped into rad_suite_r4d_host).
-set(RAD_TESTS_WITH_R4D_HOST "")
 add_executable(r3d_moe_iqr_host r3d_moe_iqr_host.cpp ../libr3d/r3dh_moe_iqr_layout.cpp)
 target_link_libraries(r3d_moe_iqr_host PRIVATE radiance::abi)
 add_test(NAME r3d_moe_iqr_host COMMAND r3d_moe_iqr_host)
@@ -147,8 +148,6 @@ if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libref)
   add_dependencies(dsa_indexer_bench libr4d libref)
   add_test(NAME dsa_indexer_bench COMMAND dsa_indexer_bench ${RAD_PLUGIN_OUT}/kernels/libr4d.so
                                   2048,131072 1,24 new)
-  set_tests_properties(dsa_indexer_bench PROPERTIES LABELS gpu SKIP_RETURN_CODE 77
-                       ENVIRONMENT "BENCH_REF=${RAD_PLUGIN_OUT}/kernels/libref.so")
 endif()
 # Their relayouts' vector loops, at every CPU level (libr4d/r4d_hsimd.h), built for these tests
 # whether or not libr4d itself is.
@@ -202,6 +201,9 @@ set_target_properties(harness_fixture PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAK
 set(RAD_TEST_SHARDS_gbnf_test 4)
 set(RAD_TEST_SHARDS_mtp_block_test 4)
 set(RAD_TEST_SHARDS_mtp_rrs_test 14)  # chi-square statistics: ~5 CPU minutes in all (unit;slow)
+set(RAD_TEST_SHARDS_declare_matrix_test 3)
+set(RAD_TEST_SHARDS_engine_e2e_test 8)
+set(RAD_TEST_SHARDS_convert_test 4)
 
 # ------------------------------------------------------------------ the environment of every test
 #
@@ -221,7 +223,15 @@ set(RAD_TEST_SHARDS_mtp_rrs_test 14)  # chi-square statistics: ~5 CPU minutes in
 # RAD_TEST_CPU_BUDGET: a unit binary that spends more CPU seconds than this fails (rad_test.h), so
 # a slow case or a spinning thread pool is caught when it lands. Sanitised and Debug builds run
 # several times slower and have no budget.
+cmake_host_system_information(RESULT _rad_host_cores QUERY NUMBER_OF_LOGICAL_CORES)
+if(NOT _rad_host_cores OR _rad_host_cores LESS 4)
+  set(_rad_host_cores 4)
+endif()
 set(RAD_TEST_OMP_THREADS 4)
+set(RAD_TEST_CARD_OMP_THREADS ${_rad_host_cores})
+if(RAD_TEST_CARD_OMP_THREADS GREATER 16)
+  set(RAD_TEST_CARD_OMP_THREADS 16)
+endif()
 set(RAD_TEST_TIMEOUT 120)
 set(RAD_TEST_CPU_BUDGET 10)
 set(RAD_TEST_SAN_ENV "")
@@ -230,6 +240,7 @@ if(RAD_ASAN)
 elseif(RAD_TSAN)
   # libgomp is not instrumented, so its synchronisation would read as races: one thread.
   set(RAD_TEST_OMP_THREADS 1)
+  set(RAD_TEST_CARD_OMP_THREADS 1)
   list(APPEND RAD_TEST_SAN_ENV "TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1")
 endif()
 if(RAD_ASAN OR RAD_TSAN OR CMAKE_BUILD_TYPE STREQUAL "Debug")
@@ -238,10 +249,20 @@ if(RAD_ASAN OR RAD_TSAN OR CMAKE_BUILD_TYPE STREQUAL "Debug")
 endif()
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/tmp)
 set(RAD_TEST_OMP_ENV "OMP_WAIT_POLICY=passive" "OMP_NUM_THREADS=${RAD_TEST_OMP_THREADS}")
-set(RAD_TEST_CARD_ENV "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home" ${RAD_TEST_OMP_ENV}
+# Card-locked GPU tests and exclusive kbench runs hold RESOURCE_LOCK card / kbench_memory so
+# sibling GPU tests do not run beside them; give their host/reference OpenMP teams full width.
+set(RAD_TEST_CARD_OMP_ENV "OMP_WAIT_POLICY=passive" "OMP_NUM_THREADS=${RAD_TEST_CARD_OMP_THREADS}")
+set(RAD_TEST_CARD_ENV "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home" ${RAD_TEST_CARD_OMP_ENV}
                       "RAD_TEST_STRICT=1" "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp"
                       ${RAD_TEST_SAN_ENV})
-set(RAD_TEST_ENV ${RAD_TEST_CARD_ENV} "ROCR_VISIBLE_DEVICES=99")
+set(RAD_TEST_ENV "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home" ${RAD_TEST_OMP_ENV}
+                 "RAD_TEST_STRICT=1" "RAD_TEST_TMPDIR=${CMAKE_BINARY_DIR}/tmp"
+                 ${RAD_TEST_SAN_ENV} "ROCR_VISIBLE_DEVICES=99")
+if(TARGET dsa_indexer_bench)
+  set_tests_properties(dsa_indexer_bench PROPERTIES LABELS gpu SKIP_RETURN_CODE 77
+                       TIMEOUT ${RAD_TEST_TIMEOUT}
+                       ENVIRONMENT "${RAD_TEST_CARD_ENV};BENCH_REF=${RAD_PLUGIN_OUT}/kernels/libref.so")
+endif()
 
 # Binaries that need more CPU than the default budget, and what costs it. Lower an entry when its
 # cost comes down, so the tripwire stays tight.
@@ -250,7 +271,7 @@ set(RAD_TEST_CPU_BUDGET_mtp_block_test 40)  # exact enumeration (g up to 4) plus
 set(RAD_TEST_CPU_BUDGET_quant_ggml_test 25)  # llama.cpp's iq1_s and iq2_* grid searches, ~13 s
 set(RAD_TEST_CPU_BUDGET_tokenizer_test 20)  # the reference encoder over every corpus: ~3 s built by GCC 16, ~10.5 s by GCC 14 (the image's Ubuntu)
 set(RAD_TEST_CPU_BUDGET_arch_test 15)  # every plugin's graph declared; ~10.8 s with the batched-tower case
-set(RAD_TEST_CPU_BUDGET_device_test 50)  # the host fallback stubs rad::aql::chains, so this binary links at all and its 83 cases run: the disk-tier park and refill cases are 7 s and 3 s of that, and 40-46 s of CPU is what main and this branch both measure here
+set(RAD_TEST_CPU_BUDGET_device_test 50)  # host fallback stubs rad::aql::chains so all cases run; disk-tier park and refill account for ~10 s of the ~40-46 s CPU total
 set(RAD_TEST_CPU_BUDGET_glm5next_test 20)  # GLM-5.3-Flash's graphs and op schemas: ~4.8 s built by GCC 16, ~10.1 s by GCC 14 (the image's Ubuntu)
 set(RAD_TEST_CPU_BUDGET_declare_matrix_test 40)  # full 3-backend (libr4d/libr3d/libhalo) declare matrix across 60 cases (~20.3 s CPU under GCC 14)
 
@@ -278,7 +299,7 @@ function(rad_unit_test name bin)
   elseif(budget AND DEFINED RAD_TEST_CPU_BUDGET_${bin})
     set(budget ${RAD_TEST_CPU_BUDGET_${bin}})
   endif()
-  add_test(NAME ${name} COMMAND ${bin} -perf_ ${ARGN})
+  add_test(NAME ${name} COMMAND ${bin} -^perf_ ${ARGN})
   # 77 is the harness's "nothing was checked" (rad_test.h).
   set_tests_properties(${name} PROPERTIES
     LABELS unit
@@ -326,6 +347,23 @@ function(rad_add_test_suite suite_bin)
                                                   RAD_GOLDEN_FIXTURES="${RAD_GOLDEN_FIXTURES}")
   target_include_directories(${suite_bin} PRIVATE ${CMAKE_SOURCE_DIR}/core ${CMAKE_SOURCE_DIR}/abi
                                                   ${CMAKE_BINARY_DIR}/rad_include ${S_EXTRA_INCS})
+  list(LENGTH S_TESTS _n_suite_tests)
+  if(_n_suite_tests GREATER_EQUAL 4)
+    target_precompile_headers(${suite_bin} PRIVATE
+      $<$<COMPILE_LANGUAGE:CXX>:<algorithm>>
+      $<$<COMPILE_LANGUAGE:CXX>:<atomic>>
+      $<$<COMPILE_LANGUAGE:CXX>:<cmath>>
+      $<$<COMPILE_LANGUAGE:CXX>:<cstdint>>
+      $<$<COMPILE_LANGUAGE:CXX>:<cstdio>>
+      $<$<COMPILE_LANGUAGE:CXX>:<cstring>>
+      $<$<COMPILE_LANGUAGE:CXX>:<functional>>
+      $<$<COMPILE_LANGUAGE:CXX>:<map>>
+      $<$<COMPILE_LANGUAGE:CXX>:<memory>>
+      $<$<COMPILE_LANGUAGE:CXX>:<mutex>>
+      $<$<COMPILE_LANGUAGE:CXX>:<string>>
+      $<$<COMPILE_LANGUAGE:CXX>:<unordered_map>>
+      $<$<COMPILE_LANGUAGE:CXX>:<vector>>)
+  endif()
   set_target_properties(${suite_bin} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/tests)
   set(_perf_append "")
   foreach(n ${S_TESTS})
@@ -351,7 +389,8 @@ rad_add_test_suite(rad_suite_core
   EXTRA_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/abi_c_test.c
   EXTRA_INCS ${CMAKE_SOURCE_DIR}/plugin/spechub)
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/abi_c_test.c PROPERTIES
-  COMPILE_OPTIONS "-std=c11;-pedantic-errors;-Wall;-Wextra")
+  COMPILE_OPTIONS "-std=c11;-pedantic-errors;-Wall;-Wextra"
+  SKIP_PRECOMPILE_HEADERS ON)
 rad_add_test_suite(rad_suite_text   TESTS ${RAD_SUITE_TEXT_TESTS})
 rad_add_test_suite(rad_suite_format TESTS ${RAD_SUITE_FORMAT_TESTS} EXTRA_INCS ${CMAKE_SOURCE_DIR}/libquant)
 rad_add_test_suite(rad_suite_misc   TESTS ${RAD_SUITE_MISC_TESTS})
@@ -407,7 +446,7 @@ if(NOT RAD_HIP_FOUND)
   list(FILTER RAD_TESTS EXCLUDE REGEX "/(dspark|attn_rel|vsa|gdp|sdsa)_device_test\\.cpp$")
 endif()
 # A card test takes a plugin's path and is registered below, on the card only.
-list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|cdna_ink_fused|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|r2d_moe|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r4d_ds41_pf_small)_device_test\\.cpp$")
+list(FILTER RAD_TESTS EXCLUDE REGEX "/(sconv|cdna_lora|cdna_w4a8|cdna_moe_iqr|cdna_ink_fused|l2clip|posemb|r3d_iqr|r3dh_iqr_head|r2d_tile|r2d_moe|v20_attn_dense|v20_iqr_prefill|v20_gemm_bias_bf16|v20_group256|v20_moe|v20_fp8|v20_mxfp4|r4d_ds41_pf_small|had_rotate)_device_test\\.cpp$")
 # CMake initializes HIP_ARCHITECTURES from CMAKE_HIP_ARCHITECTURES even on host-only targets when
 # HIP is enabled; query spechub's own compile definition so non-gfx11/gfx12 builds stay host-only.
 set(_spechub_with_device OFF)
@@ -451,6 +490,8 @@ foreach(t ${RAD_TESTS})
                                  ${CMAKE_SOURCE_DIR}/core/mm/media.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/adapters/nemotron35.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/oai.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/server/json_partial.cpp
+                                 ${CMAKE_SOURCE_DIR}/core/server/sink.cpp
                                  ${CMAKE_SOURCE_DIR}/core/server/documents.cpp)
       # Exercise the actual request parser without pulling the unrelated core runtime into the
       # recording-builder test. Unused completion/response helpers are discarded at link time.
@@ -498,27 +539,9 @@ foreach(t ${RAD_TESTS})
     add_executable(${n} ${t})
     add_dependencies(${n} harness_fixture)
     target_compile_definitions(${n} PRIVATE RAD_HARNESS_FIXTURE="$<TARGET_FILE:harness_fixture>")
-  elseif(n IN_LIST RAD_TESTS_WITH_TOKREF)
-    add_executable(${n} ${t})
-    target_link_libraries(${n} PRIVATE rad_tokref ${RAD_TEST_CORE})
   elseif(n IN_LIST RAD_TESTS_WITH_TOOLS)
     add_executable(${n} ${t})
     target_link_libraries(${n} PRIVATE rad_tool_shared ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
-  elseif(n IN_LIST RAD_TESTS_WITH_IFACE)
-    add_executable(${n} ${t})
-    target_link_libraries(${n} PRIVATE rad_tool_shared ${RAD_TEST_CORE})
-  elseif(n IN_LIST RAD_TESTS_WITH_R4D_HOST)
-    add_executable(${n} ${t})
-    target_link_libraries(${n} PRIVATE rad_test_r4d_host ${RAD_TEST_CORE} ${CMAKE_DL_LIBS})
-    target_compile_options(${n} PRIVATE -ffp-contract=off)
-    # relayout_parity_test also holds tools/opshapes.cpp's fallback table to these hooks' byte
-    # totals, so it needs the table's source too.
-    if(n STREQUAL relayout_parity_test)
-      target_link_libraries(${n} PRIVATE rad_tool_shared)
-    endif()
-    if(n STREQUAL relayout_iqr_test)
-      target_sources(${n} PRIVATE ${CMAKE_SOURCE_DIR}/libr4d/r4d_iqr_layout.cpp)
-    endif()
   elseif(n STREQUAL "r4d_attn_prefill_gqa1_shape_test")
     # The h256 gqa1 prefill row's declare, checked against the bench's own shape: the
     # declare is pure host C++, so only r4d_shapes.cpp is compiled in.
@@ -543,19 +566,9 @@ foreach(t ${RAD_TESTS})
     add_executable(${n} ${t})
     target_link_libraries(${n} PRIVATE stdc++ "$<LINK_LIBRARY:WHOLE_ARCHIVE,rad_core>")
     set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
-  elseif(n IN_LIST RAD_TESTS_WITH_GBNF_ORACLE)
-    add_executable(${n} ${t})
-    target_link_libraries(${n} PRIVATE rad_test_gbnf_oracle ${RAD_TEST_CORE})
-    # Chat templates whose tool-call grammars are checked against the oracle (checked in; the
-    # tokenizers are too large).
-    target_compile_definitions(${n} PRIVATE
-      RAD_GBNF_TEST_DATA="${CMAKE_CURRENT_SOURCE_DIR}/data/chat")
   else()
     add_executable(${n} ${t})
     target_link_libraries(${n} PRIVATE ${RAD_TEST_CORE})
-  endif()
-  if(n IN_LIST RAD_TESTS_WITH_LEGACY)
-    target_link_libraries(${n} PRIVATE rad_legacy_toolparse)
   endif()
   target_compile_definitions(${n} PRIVATE RAD_CHAT_FIXTURES="${RAD_CHAT_FIXTURES}"
                                           RAD_MEDIA_FIXTURES="${RAD_MEDIA_FIXTURES}"
@@ -569,7 +582,7 @@ foreach(t ${RAD_TESTS})
   if(n STREQUAL "mem_test")
     set_target_properties(${n} PROPERTIES ENABLE_EXPORTS ON)
   endif()
-  if(n STREQUAL "mtp_block_test" OR n STREQUAL "mtp_rrs_test" OR n STREQUAL "spechub_device_test")
+  if(n STREQUAL "spechub_device_test")
     target_include_directories(${n} PRIVATE ${CMAKE_SOURCE_DIR}/plugin/spechub)
   endif()
   if(n IN_LIST RAD_TESTS_GPU_ONLY)
@@ -907,6 +920,23 @@ if(RAD_HIP_FOUND AND TARGET libr4d AND TARGET libgeneric)
     ENVIRONMENT "${RAD_TEST_CARD_ENV}")
 endif()
 
+# had_rotate (prism-ml's Walsh-Hadamard basis) on the card against libref, bit for bit: libr4d's row
+# here, libgeneric's below (libhalo has none and skips).
+rad_plugin_device_test(had_rotate_device_test NEEDS_LIBREF
+  R4D_ARGS  ${RAD_PLUGIN_OUT}/kernels/libref.so
+  HALO_ARGS ${RAD_PLUGIN_OUT}/kernels/libref.so)
+if(TARGET had_rotate_device_test AND TARGET libgeneric)
+  add_dependencies(had_rotate_device_test libgeneric)
+  add_test(NAME had_rotate_device_test_generic_card
+           COMMAND had_rotate_device_test ${RAD_PLUGIN_OUT}/kernels/libgeneric.so
+                   ${RAD_PLUGIN_OUT}/kernels/libref.so)
+  set_tests_properties(had_rotate_device_test_generic_card PROPERTIES
+    LABELS gpu
+    SKIP_RETURN_CODE 77
+    TIMEOUT ${RAD_TEST_TIMEOUT}
+    ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+endif()
+
 # ================================================================== the device tests on a card
 #
 # The unit entries run on the host backend. These run the tests whose code differs on a card (the
@@ -920,7 +950,7 @@ endif()
 if(RAD_HIP_FOUND)
   foreach(n device_test mem_test runtime_test quant_tcq_gpu_test glm_device_test quant_ggml_gpu_test)
     if(TARGET ${n})
-      add_test(NAME ${n}_card COMMAND ${n} -perf_)
+      add_test(NAME ${n}_card COMMAND ${n} -^perf_)
       set_tests_properties(${n}_card PROPERTIES
         LABELS gpu
         SKIP_RETURN_CODE 77
@@ -934,7 +964,7 @@ if(RAD_HIP_FOUND)
   if(TEST quant_tcq_gpu_test_card AND NOT (RAD_ASAN OR RAD_TSAN OR CMAKE_BUILD_TYPE STREQUAL "Debug"))
     set_tests_properties(quant_tcq_gpu_test_card PROPERTIES TIMEOUT 900)
   endif()
-  add_test(NAME place_test_card COMMAND rad_suite_core --suite place_test -perf_)
+  add_test(NAME place_test_card COMMAND rad_suite_core --suite place_test -^perf_)
   set_tests_properties(place_test_card PROPERTIES
     LABELS gpu
     SKIP_RETURN_CODE 77
@@ -1006,7 +1036,7 @@ endif()
 
 # ================================================================== whole models on the CPU
 set(RAD_E2E_DEPS radiance rad-convert rad-sidecar libref libquant nemotron35_embed qwen35_bf16 lfm2_bf16 lfm3_bf16 gemma4 gemma4_bf16
-                 llama_fp8 qwenimage21 qwen3_embed qwen3asr_bf16 spark25_bf16 clef laya readout_bf16 modernbert inkling2)
+                 llama_fp8 qwenimage21 flux2 qwen3_embed qwen3asr_bf16 spark25_bf16 clef laya readout_bf16 modernbert inkling2)
 if(TARGET libavx)
   list(APPEND RAD_E2E_DEPS libavx)
 endif()
@@ -1029,18 +1059,33 @@ if(TARGET generator_lora_engine_test)
   target_compile_definitions(generator_lora_engine_test PRIVATE
     RAD_E2E_CONVERT="$<TARGET_FILE:rad-convert>" RAD_E2E_HOME="${RAD_PLUGIN_OUT}")
   add_dependencies(generator_lora_engine_test rad-convert libref libquant qwenimage21)
-  set_tests_properties(generator_lora_engine_test PROPERTIES LABELS "e2e" TIMEOUT 90)
+  set(_rad_gen_lora_timeout 90)
+  if(RAD_TEST_TIMEOUT GREATER _rad_gen_lora_timeout)
+    set(_rad_gen_lora_timeout ${RAD_TEST_TIMEOUT})
+  endif()
+  set_tests_properties(generator_lora_engine_test PROPERTIES LABELS "e2e" TIMEOUT ${_rad_gen_lora_timeout})
+endif()
+set(_rad_e2e_timeout 300)
+if(RAD_TEST_TIMEOUT GREATER _rad_e2e_timeout)
+  set(_rad_e2e_timeout ${RAD_TEST_TIMEOUT})
 endif()
 foreach(_e2e engine_e2e_test convert_test spark25_convert_test
              clef_decision_test laya_decision_test readout_decision_test modernbert_e2e_test)
-  if(TEST ${_e2e})
-    set_tests_properties(${_e2e} PROPERTIES LABELS "e2e" TIMEOUT 300)
+  if(DEFINED RAD_TEST_SHARDS_${_e2e})
+    math(EXPR _e2e_last "${RAD_TEST_SHARDS_${_e2e}} - 1")
+    foreach(_k RANGE 0 ${_e2e_last})
+      if(TEST ${_e2e}_shard${_k})
+        set_tests_properties(${_e2e}_shard${_k} PROPERTIES LABELS "e2e" TIMEOUT ${_rad_e2e_timeout})
+      endif()
+    endforeach()
+  elseif(TEST ${_e2e})
+    set_tests_properties(${_e2e} PROPERTIES LABELS "e2e" TIMEOUT ${_rad_e2e_timeout})
   endif()
 endforeach()
 
 # arch_test and nemotronh_test read libref's vocabulary from $RADIANCE_HOME/kernels to check that
 # each architecture declares on it, and glm5next_test checks both libref and libavx schemas.
-foreach(t arch_test breeze_arch_test voxcpm2_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
+foreach(t arch_test breeze_arch_test voxcpm2_arch_test flashvsr_arch_test glm5next_test deepseek41_test ernie55_test ernie55_ffn_test ernie55_attn_test ernie55_dspark_test hyv4flash_dfly21_test nemotronh_test mistrallarge5_moe_test mistrallarge5_sdsa_test mistrallarge5_test mistrallarge5_vision_test)
   if(TARGET libref AND TARGET ${t})
     add_dependencies(${t} libref)
   endif()
@@ -1078,15 +1123,17 @@ if(TARGET declare_matrix_test)
     RAD_MATRIX_HOME="${RAD_PLUGIN_OUT}" RAD_MATRIX_RECIPES="${CMAKE_SOURCE_DIR}/data/recipes")
   set_target_properties(declare_matrix_test PROPERTIES ENABLE_EXPORTS ON)
   foreach(_dm_dep libref libquant libgeneric libr4d libr3d libhalo qwen4exp_fp8 qwen35_fp8
-                  qwen35_bf16 gemma4 gemma4_bf16 ernie55 mistrallarge5)
+                  qwen35_bf16 gemma4 gemma4_bf16 ernie55 mistrallarge5 u2net realplksr gptoss)
     if(TARGET ${_dm_dep})
       add_dependencies(declare_matrix_test ${_dm_dep})
     endif()
   endforeach()
-  set_tests_properties(declare_matrix_test PROPERTIES
-    LABELS "unit;fast"
-    SKIP_RETURN_CODE 77
-    TIMEOUT 120)
+  if(TEST declare_matrix_test)
+    set_tests_properties(declare_matrix_test PROPERTIES
+      LABELS "unit;fast"
+      SKIP_RETURN_CODE 77
+      TIMEOUT ${RAD_TEST_TIMEOUT})
+  endif()
 endif()
 
 # ================================================================== the device selftest
@@ -1102,6 +1149,17 @@ if(RAD_HIP_FOUND AND TARGET r4d_selftest)
     LABELS "slow;gpu"
     SKIP_RETURN_CODE 77
     TIMEOUT 2400
+    ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home;OMP_WAIT_POLICY=passive;OMP_NUM_THREADS=2")
+endif()
+
+# The same binary's host half: the catalogue, the static checks, and the count and names of the rows
+# no smoke case launches. No card, milliseconds.
+if(RAD_HIP_FOUND AND TARGET r4d_selftest)
+  add_test(NAME r4d_selftest_rows
+           COMMAND r4d_selftest ${RAD_PLUGIN_OUT}/kernels/libr4d.so --rows)
+  set_tests_properties(r4d_selftest_rows PROPERTIES
+    LABELS "fast;unit"
+    TIMEOUT ${RAD_TEST_TIMEOUT}
     ENVIRONMENT "RADIANCE_HOME=${CMAKE_BINARY_DIR}/radiance_home")
 endif()
 
@@ -1237,7 +1295,7 @@ endif()
 # instead (core/device/aql.cpp, "pinned host memory, in pieces"). HSA_USE_SVM=0 forces that path, so
 # device_test runs a second time on the card under it.
 if(RAD_HIP_FOUND AND TARGET device_test)
-  add_test(NAME device_test_nosvm COMMAND device_test -perf_)
+  add_test(NAME device_test_nosvm COMMAND device_test -^perf_)
   set_tests_properties(device_test_nosvm PROPERTIES
     LABELS gpu
     SKIP_RETURN_CODE 77
@@ -1253,7 +1311,7 @@ endif()
 if(RAD_HIP_FOUND)
   foreach(n device_test runtime_test)
     if(TARGET ${n})
-      add_test(NAME ${n}_hostkargs COMMAND ${n} --host-kargs -perf_)
+      add_test(NAME ${n}_hostkargs COMMAND ${n} --host-kargs -^perf_)
       set_tests_properties(${n}_hostkargs PROPERTIES
         LABELS gpu
         SKIP_RETURN_CODE 77
@@ -1268,13 +1326,21 @@ endif()
 # rad-avx-check compares libavx with libref op by op at every ISA level the machine supports, and
 # runs embed_lookup_q over a file-backed table with two ranks racing the read-ahead. The table is
 # written beside the binary (filesystem reports a direct-I/O alignment) and in TMPDIR (a tmpfs
-# reports none, so reads align by block size, as on btrfs).
+# reports none, so reads align by block size, as on btrfs). Registered per ISA level so all four
+# levels check in parallel instead of sitting serially on the fast tier's critical path.
 if(TARGET libavx AND TARGET rad-avx-check)
-  add_test(NAME avx_check
-           COMMAND rad-avx-check --ref ${RAD_PLUGIN_OUT}/kernels/libref.so
-                                 --avx ${RAD_PLUGIN_OUT}/kernels/libavx.so)
   set(env ${RAD_TEST_OMP_ENV} "ROCR_VISIBLE_DEVICES=99" ${RAD_TEST_SAN_ENV})
-  set_tests_properties(avx_check PROPERTIES TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${env}")
+  foreach(_lvl_spec IN ITEMS 0:scalar 1:avx 2:avx2 3:avx512)
+    string(REPLACE ":" ";" _lvl_pair ${_lvl_spec})
+    list(GET _lvl_pair 0 _lvl_num)
+    list(GET _lvl_pair 1 _lvl_name)
+    add_test(NAME avx_check_${_lvl_name}
+             COMMAND rad-avx-check --ref ${RAD_PLUGIN_OUT}/kernels/libref.so
+                                   --avx ${RAD_PLUGIN_OUT}/kernels/libavx.so
+                                   --level ${_lvl_num})
+    set_tests_properties(avx_check_${_lvl_name} PROPERTIES
+      TIMEOUT ${RAD_TEST_TIMEOUT} ENVIRONMENT "${env}")
+  endforeach()
 endif()
 
 # The same checker on another host library (avx_subset_plugin.cpp: part of libref under another
@@ -1383,7 +1449,10 @@ set_tests_properties(artifact_sums PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_T
 # figures. Cheap, and it needs neither Node nor a browser.
 add_test(NAME page_rules
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/page_rules.sh ${CMAKE_SOURCE_DIR})
-set_tests_properties(page_rules PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
+set_tests_properties(page_rules PROPERTIES LABELS "fast;unit" SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT})
+add_test(NAME hfget_test
+         COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/hfget_test.sh ${CMAKE_SOURCE_DIR}/scripts/hfget.sh)
+set_tests_properties(hfget_test PROPERTIES LABELS "fast;unit" SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT})
 add_test(NAME plugin_symbols
          COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/plugin_symbols.sh ${RAD_PLUGIN_OUT})
 set_tests_properties(plugin_symbols PROPERTIES LABELS "fast;unit" SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT})
@@ -1392,6 +1461,12 @@ if(RAD_PYTHON3)
   add_test(NAME gpu_kernel_audit
            COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/gpu_kernel_audit.py ${CMAKE_SOURCE_DIR})
   set_tests_properties(gpu_kernel_audit PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
+  add_test(NAME audit_tools_test
+           COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/audit_tools_test.py ${CMAKE_SOURCE_DIR})
+  set_tests_properties(audit_tools_test PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
+  add_test(NAME comfyui_test
+           COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/comfyui_test.py ${CMAKE_SOURCE_DIR})
+  set_tests_properties(comfyui_test PROPERTIES LABELS "fast;unit" TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME vhead_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/vhead_test.py)
   set_tests_properties(vhead_test PROPERTIES LABELS "unit;fast" SKIP_RETURN_CODE 77 TIMEOUT ${RAD_TEST_TIMEOUT})
   add_test(NAME rad_export_test COMMAND ${RAD_PYTHON3} ${CMAKE_CURRENT_SOURCE_DIR}/rad_export_test.py)
@@ -1465,8 +1540,8 @@ if(TARGET rad-kbench AND EXISTS ${CMAKE_SOURCE_DIR}/data/kernels.rkb)
     LABELS "${RAD_KBENCH_LABELS}"
     TIMEOUT 1800
     RESOURCE_LOCK kbench_memory
-    PROCESSORS 4
-    ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};${RAD_TEST_OMP_ENV};${RAD_TEST_SAN_ENV}")
+    PROCESSORS ${RAD_TEST_CARD_OMP_THREADS}
+    ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};${RAD_TEST_CARD_OMP_ENV};${RAD_TEST_SAN_ENV}")
 endif()
 
 # The same replay over the routed fixture, which covers the MoE ops, the gqa 8 attention dispatch
@@ -1481,27 +1556,30 @@ if(TARGET rad-kbench AND EXISTS ${CMAKE_SOURCE_DIR}/data/kernels_moe.rkb)
     LABELS "${RAD_KBENCH_LABELS}"
     TIMEOUT 1800
     RESOURCE_LOCK kbench_memory
-    PROCESSORS 4
-    ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};${RAD_TEST_OMP_ENV};${RAD_TEST_SAN_ENV}")
+    PROCESSORS ${RAD_TEST_CARD_OMP_THREADS}
+    ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};${RAD_TEST_CARD_OMP_ENV};${RAD_TEST_SAN_ENV}")
 endif()
 
-# The same replay over every served model's fixture (data/fixtures, see the root CMakeLists), one test a fixture:
-# kbench_model_<leaf>. Labelled `kbench_models` as well, so `ctest -L kbench_models` replays every model.
-foreach(fx IN LISTS RAD_MODEL_FIXTURES)
-  get_filename_component(leaf ${fx} NAME_WLE)
-  if(TARGET rad-kbench)
-    add_test(NAME kbench_model_${leaf}
-             COMMAND rad-kbench --home ${RAD_PLUGIN_OUT} --max-cases 1 --no-ref --strict
-                     --coverage ${RAD_KBENCH_ROWS}
-                     --fixture ${RAD_PLUGIN_OUT}/fixtures/${leaf}.rkb)
-    set_tests_properties(kbench_model_${leaf} PROPERTIES
-      LABELS "${RAD_KBENCH_LABELS};kbench_models"
-      TIMEOUT 3600
-      RESOURCE_LOCK kbench_memory
-      PROCESSORS 4
-      ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};${RAD_TEST_OMP_ENV};${RAD_TEST_SAN_ENV}")
-  endif()
-endforeach()
+# The same replay over every served model's fixture (data/fixtures, see the root CMakeLists) in
+# one rad-kbench run so shared weights and identical cases across kvbf16/kvi8 pairs and models are
+# deduplicated while per-fixture coverage checks still run for every fixture.
+if(TARGET rad-kbench AND RAD_MODEL_FIXTURES)
+  set(RAD_MODEL_FIXTURE_ARGS "")
+  foreach(fx IN LISTS RAD_MODEL_FIXTURES)
+    get_filename_component(leaf ${fx} NAME_WLE)
+    list(APPEND RAD_MODEL_FIXTURE_ARGS --fixture ${RAD_PLUGIN_OUT}/fixtures/${leaf}.rkb)
+  endforeach()
+  add_test(NAME kbench_models
+           COMMAND rad-kbench --home ${RAD_PLUGIN_OUT} --max-cases 1 --no-ref --strict
+                   --coverage ${RAD_KBENCH_ROWS}
+                   ${RAD_MODEL_FIXTURE_ARGS})
+  set_tests_properties(kbench_models PROPERTIES
+    LABELS "${RAD_KBENCH_LABELS};kbench_models"
+    TIMEOUT 3600
+    RESOURCE_LOCK kbench_memory
+    PROCESSORS ${RAD_TEST_CARD_OMP_THREADS}
+    ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};${RAD_TEST_CARD_OMP_ENV};${RAD_TEST_SAN_ENV}")
+endif()
 
 # libref against its own recordings, both fixtures, at tolerance zero: it is deterministic and
 # machine-independent by construction, so any difference is a change in libref (or in the draw)
@@ -1520,8 +1598,8 @@ if(TARGET rad-kbench AND TARGET libref AND EXISTS ${CMAKE_SOURCE_DIR}/data/kerne
     LABELS "kbench;slow"
     TIMEOUT 3600
     RESOURCE_LOCK kbench_memory
-    PROCESSORS 4
-    ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};${RAD_TEST_OMP_ENV};${RAD_TEST_SAN_ENV}")
+    PROCESSORS ${RAD_TEST_CARD_OMP_THREADS}
+    ENVIRONMENT "RADIANCE_HOME=${RAD_PLUGIN_OUT};${RAD_TEST_CARD_OMP_ENV};${RAD_TEST_SAN_ENV}")
 endif()
 
 # Model-local device kernels are checked on the actual engine queue against libref.
@@ -1712,11 +1790,27 @@ foreach(t ${RAD_ALL_TESTS})
   endif()
 endforeach()
 foreach(cost IN ITEMS kbench_ref:500 r4d_selftest:350 halo_selftest:350 r3d_selftest:200
-                      kbench:20 kbench_moe:15 engine_e2e_test:12
-                      device_test:25 quant_ggml_test:20 arch_test:15 tokenizer_test:15
-                      glm5next_test:15 ref_test:12 mem_test:12 sched_test:10 checkpoint_test:10
-                      mtp_block_test_shard0:10 mtp_block_test_shard1:10
-                      mtp_block_test_shard2:10 mtp_block_test_shard3:10)
+                      engine_e2e_test_shard0:40 engine_e2e_test_shard1:40 engine_e2e_test_shard2:40
+                      engine_e2e_test_shard3:40 engine_e2e_test_shard4:40 engine_e2e_test_shard5:40
+                      engine_e2e_test_shard6:40 engine_e2e_test_shard7:40
+                      convert_test_shard0:25 convert_test_shard1:25 convert_test_shard2:25
+                      convert_test_shard3:25
+                      mtp_rrs_test_shard6:22 mtp_rrs_test_shard0:19 mtp_rrs_test_shard4:18
+                      kbench:20 kbench_moe:15
+                      device_test:14 mtp_rrs_test_shard10:13 mtp_rrs_test_shard12:12
+                      avx_check_scalar:8 avx_check_avx:8 avx_check_avx2:8 avx_check_avx512:8
+                      mtp_rrs_test_shard2:11 quant_ggml_test:10
+                      mtp_rrs_test_shard1:10 mtp_rrs_test_shard3:10 mtp_rrs_test_shard5:10
+                      mtp_rrs_test_shard7:10 mtp_rrs_test_shard8:10 mtp_rrs_test_shard9:10
+                      mtp_rrs_test_shard11:10 mtp_rrs_test_shard13:10
+                      mtp_block_test_shard2:8 mtp_block_test_shard0:6 mtp_block_test_shard1:6
+                      mtp_block_test_shard3:6 glm5next_test:7
+                      bailing_hybrid_arch_test:6 ref_test:6 mem_test:6
+                      sched_test:5 checkpoint_test:5 shape_test:5
+                      gbnf_test_shard0:5 gbnf_test_shard1:5 gbnf_test_shard2:5 gbnf_test_shard3:5
+                      tokenizer_test:5 arch_test:4
+                      declare_matrix_test_shard0:8 declare_matrix_test_shard1:8
+                      declare_matrix_test_shard2:8 kbench_models:200)
   string(REPLACE ":" ";" cost ${cost})
   list(GET cost 0 t)
   list(GET cost 1 c)
@@ -1726,5 +1820,5 @@ foreach(cost IN ITEMS kbench_ref:500 r4d_selftest:350 halo_selftest:350 r3d_self
 endforeach()
 
 if(TEST vision_cache_test)
-  set_tests_properties(vision_cache_test PROPERTIES ENVIRONMENT "RADIANCE_DS41_VISION_MIB=16")
+  set_property(TEST vision_cache_test APPEND PROPERTY ENVIRONMENT "RADIANCE_DS41_VISION_MIB=16")
 endif()

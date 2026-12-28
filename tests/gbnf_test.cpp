@@ -41,6 +41,7 @@
 
 #include <arch/rad_gemma4_chat.h>
 #include "util/json.h"
+#include "util/simd.h"
 
 #include <algorithm>
 #include <atomic>
@@ -49,7 +50,6 @@
 #include <fstream>
 #include <map>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -1250,6 +1250,38 @@ TEST(gbnf_dead_and_complete_states_agree_with_the_oracle) {
     CHECK(g->accept_token(bv->by_piece.at("x")) < 0);         /* no parse left */
     CHECK_EQ(compare(*g, bv->v, a, b, t, "dead"), RAD_E_STATE);
     CHECK_EQ(t.mismatches, 0);
+}
+
+/* --grammar-mask-mib: a grammar past the mask size is refused with the option and its value in the
+ * message, and the same grammar compiles once the size is raised. */
+TEST(gbnf_the_mask_size_is_configurable_and_named_when_it_refuses) {
+    auto bv = bpe_like(37, 1500);
+    std::string g = "root ::= ";
+    for (int i = 0; i < 40; ++i)
+        g += "\"k" + std::to_string(i) + "\" [^" + std::string(1, (char)('a' + i % 26)) + "]{0,200} ";
+    g += "\n";
+    std::shared_ptr<const GbnfProgram> p;
+    std::string err;
+    gbnf_limits_configure(&bv->v, 1ull << 20);
+    CHECK_EQ(gbnf_compile(g, "root", &bv->v, &p, &err), RAD_E_UNSUPPORTED);
+    CHECK(err.find("more than 1 MiB") != std::string::npos);
+    CHECK(err.find("--grammar-mask-mib, currently 1 MiB") != std::string::npos);
+
+    gbnf_limits_configure(&bv->v, 256ull << 20);
+    CHECK_EQ(gbnf_cache_stats(&bv->v).max_bytes, 1024ull << 20);
+    err.clear();
+    REQUIRE_EQ(gbnf_compile(g, "root", &bv->v, &p, &err), RAD_OK);
+    CHECK(gbnf_program_info(*p).bytes > (1ull << 20));
+
+    /* The work bound rises with the size, never falls below its default, and names the option. */
+    CHECK_EQ(gbnf::PlanLimits::for_bytes(1ull << 20).work, gbnf::kMaxCompileWork);
+    CHECK_EQ(gbnf::PlanLimits::for_bytes(128ull << 20).work, 2 * gbnf::kMaxCompileWork);
+    gbnf::OpWork w;
+    w.compile = true;
+    w.plan_bytes = 96ull << 20;
+    std::string what;
+    try { w.add(w.limit + 1); } catch (const gbnf::GbnfLimit& e) { what = e.what(); }
+    CHECK(what.find("--grammar-mask-mib, currently 96 MiB") != std::string::npos);
 }
 
 /* A repetition longer than any token is a star to the plan. `x{0,n}` is n rules and `x{n}` n
@@ -2715,6 +2747,404 @@ TEST(json_schema_adversarial_allof_cycle_many_opt_props_not_strings_and_int_boun
         CHECK(GbnfGrammar::create("root ::= []\n", "root", &bv->v, false, {}, {}, &g, &err) < 0);
         CHECK(GbnfGrammar::create("root ::= [^]\n", "root", &bv->v, false, {}, {}, &g, &err) < 0);
     }
+}
+
+namespace {
+
+/* VocabView where tokenize() splits `<special>` into two sub-pieces (parse_special=false) while
+ * tokenize_special() resolves it to the single special token id (parse_special=true). */
+class SpecialOnlyVocab final : public VocabView {
+public:
+    SpecialOnlyVocab()
+        : pieces_{ "<", "special>", "<special>", "o", "k", "<|eos|>" } {}
+
+    int32_t n_tokens() const override { return (int32_t)pieces_.size(); }
+    const std::string& token_piece(int32_t id) const override {
+        static const std::string kEmpty;
+        return (id >= 0 && (size_t)id < pieces_.size()) ? pieces_[(size_t)id] : kEmpty;
+    }
+    bool is_eog(int32_t id) const override { return id == 5; }
+    int tokenize(const std::string& text, std::vector<int32_t>* out) const override {
+        if (!out) return RAD_E_INVAL;
+        if (text == "<special>") {
+            out->push_back(0);
+            out->push_back(1);
+            return RAD_OK;
+        }
+        for (int32_t i = 0; i < (int32_t)pieces_.size(); ++i) {
+            if (pieces_[(size_t)i] == text) { out->push_back(i); return RAD_OK; }
+        }
+        return RAD_E_NOTFOUND;
+    }
+    int tokenize_special(const std::string& text, std::vector<int32_t>* out) const override {
+        if (!out) return RAD_E_INVAL;
+        for (int32_t i = 0; i < (int32_t)pieces_.size(); ++i) {
+            if (pieces_[(size_t)i] == text) { out->push_back(i); return RAD_OK; }
+        }
+        return RAD_E_NOTFOUND;
+    }
+
+private:
+    std::vector<std::string> pieces_;
+};
+
+}  /* namespace */
+
+TEST(gbnf_named_and_numeric_token_terminal_validation) {
+    SpecialOnlyVocab sv;
+    std::string err;
+
+    /* Named special token `<special>` must resolve via tokenize_special (1 token), not tokenize
+     * (which splits it into 2 pieces). */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        REQUIRE_EQ(GbnfGrammar::create("root ::= <special> \"ok\"\n", "root", &sv, false, {}, {},
+                                       &g, &err), RAD_OK);
+        const int64_t nw = bitmask_words(sv.n_tokens());
+        std::vector<uint32_t> m((size_t)nw), ref((size_t)nw);
+        Tally t;
+        CHECK_OK(compare(*g, sv, m, ref, t, "named special start"));
+        CHECK(has(m, 2));
+        CHECK(!has(m, 0));
+        CHECK_OK(g->accept_token(2));
+        CHECK_OK(compare(*g, sv, m, ref, t, "named special after"));
+        CHECK_OK(g->accept_token(3));
+        CHECK_OK(g->accept_token(4));
+        CHECK(g->complete());
+        CHECK_OK(compare(*g, sv, m, ref, t, "named special complete"));
+        CHECK_EQ(t.mismatches, 0);
+    }
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        REQUIRE_EQ(GbnfGrammar::create("root ::= !<special> \"k\"\n", "root", &sv, false, {}, {},
+                                       &g, &err), RAD_OK);
+        const int64_t nw = bitmask_words(sv.n_tokens());
+        std::vector<uint32_t> m((size_t)nw), ref((size_t)nw);
+        Tally t;
+        CHECK_OK(compare(*g, sv, m, ref, t, "negated named special"));
+        CHECK(!has(m, 2));
+        CHECK(has(m, 3));
+        CHECK_EQ(t.mismatches, 0);
+    }
+
+    /* Numeric token ids >= 2^32 (must not wrap modulo 2^32), >= 2^64, or >= n_tokens are refused. */
+    {
+        std::unique_ptr<GbnfGrammar> g;
+        CHECK_EQ(GbnfGrammar::create("root ::= <[4294967296]>\n", "root", &sv, false, {}, {},
+                                     &g, &err), RAD_E_FORMAT);
+        CHECK_EQ(GbnfGrammar::create("root ::= <[18446744073709551616]>\n", "root", &sv, false,
+                                     {}, {}, &g, &err), RAD_E_FORMAT);
+        CHECK_EQ(GbnfGrammar::create("root ::= <[999]>\n", "root", &sv, false, {}, {},
+                                     &g, &err), RAD_E_FORMAT);
+        CHECK_EQ(GbnfGrammar::create("root ::= <[2]>\n", "root", &sv, false, {}, {},
+                                     &g, &err), RAD_OK);
+    }
+    /* Without a vocabulary, 32-bit overflow is still rejected. */
+    {
+        GbnfParser p;
+        CHECK_EQ(p.parse("root ::= <[4294967296]>\n", &err), RAD_E_FORMAT);
+        CHECK_EQ(p.parse("root ::= <[4294967295]>\n", &err), RAD_OK);
+    }
+}
+
+TEST(gbnf_parser_reuse_push_state_and_accept_str_status) {
+    /* Reusing one GbnfParser clears stale symbols and rules across successful and failed parses. */
+    GbnfParser p;
+    std::string err;
+    REQUIRE_EQ(p.parse("root ::= extra\nextra ::= \"x\"\n", &err), RAD_OK);
+    CHECK_EQ(p.symbol_ids().count("extra"), (size_t)1);
+
+    CHECK_EQ(p.parse("root ::= [\n", &err), RAD_E_FORMAT);
+    CHECK(p.rules().empty());
+    CHECK(p.symbol_ids().empty());
+
+    REQUIRE_EQ(p.parse("root ::= \"a\"\n", &err), RAD_OK);
+    CHECK_EQ(p.symbol_ids().size(), (size_t)1);
+    CHECK_EQ(p.symbol_ids().count("extra"), (size_t)0);
+
+    /* push_state returns RAD_OK, and accept_str on invalid UTF-8 clears automaton state cleanly. */
+    SimpleVocab v({ "a", "b", "<eos>" });
+    v.add("", true);
+    std::unique_ptr<GbnfGrammar> g;
+    REQUIRE_EQ(GbnfGrammar::create("root ::= \"ab\"\n", "root", &v, false, {}, {}, &g, &err),
+               RAD_OK);
+    CHECK_EQ(g->push_state(), RAD_OK);
+    CHECK_OK(g->accept_token(0));
+    const int64_t nw = bitmask_words(v.n_tokens());
+    std::vector<uint32_t> mask((size_t)nw, 0u);
+    CHECK_OK(g->fill_mask(mask.data(), nw));  /* warms DFA fast-path cache for post-"a" state */
+    CHECK_EQ(g->accept_str(std::string("\xff", 1)), RAD_E_STATE);
+    CHECK_EQ(g->fill_mask(mask.data(), nw), RAD_E_STATE);
+    CHECK_OK(g->rollback());
+    CHECK_OK(g->fill_mask(mask.data(), nw));
+}
+
+TEST(gbnf_nontail_self_recursive_two_alt_agrees_with_oracle) {
+    auto bv = bpe_like(113, 1000);
+    Tally t;
+    /* Balanced two-alt non-tail self-recursive rule, and one whose operand exceeds max_cps. */
+    walk_and_compare("root ::= \"(\" root \")\" | \"\"\n", *bv, 701, 6, 30, t, "balanced parens");
+    walk_and_compare("root ::= \"a\"{80} root \"b\" | \"\"\n", *bv, 702, 4, 40, t,
+                     "long nontail selfrec");
+    CHECK_EQ(t.mismatches, 0);
+}
+
+TEST(gbnf_dfa_fast_path_lru_eviction_and_simd_or_match_oracle) {
+    auto bv = bpe_like(127, 2048);
+    std::string err;
+
+    /* Walk 560 distinct states (past kMaxMasks = 512) to exercise O(1) LRU eviction, DFA-key
+     * fast-path hits, and state-stack byte accounting against the oracle. */
+    {
+        const std::string gbnf = "root ::= [a-z]{560}\n";
+        std::shared_ptr<const GbnfProgram> prog;
+        REQUIRE_EQ(gbnf_compile(gbnf, "root", &bv->v, &prog, &err), RAD_OK);
+        const size_t bytes_before = gbnf_cache_stats(&bv->v).pinned_bytes;
+
+        std::unique_ptr<GbnfGrammar> g;
+        REQUIRE_EQ(GbnfGrammar::create_from_program(prog, &bv->v, false, {}, {}, &g, &err),
+                   RAD_OK);
+        const int32_t tok_a = bv->by_piece.at("a");
+        const int64_t nw = bitmask_words(bv->v.n_tokens());
+        std::vector<uint32_t> m1((size_t)nw), m2((size_t)nw), ref((size_t)nw);
+        Tally t;
+
+        for (int step = 0; step < 560; ++step) {
+            REQUIRE_OK(g->fill_mask(m1.data(), nw));
+            const uint64_t walked = g->masks_walked();
+            /* Second fill_mask at the exact same DFA state must hit without recomputing. */
+            REQUIRE_OK(g->fill_mask(m2.data(), nw));
+            CHECK_EQ(g->masks_walked(), walked);
+            CHECK(m1 == m2);
+            if (step < 5 || (step >= 510 && step <= 525) || step % 40 == 0 || step == 559) {
+                CHECK_OK(compare(*g, bv->v, m2, ref, t, "lru step"));
+            }
+            REQUIRE_OK(g->accept_token(tok_a));
+        }
+        CHECK(g->complete());
+        CHECK_EQ(t.mismatches, 0);
+
+        /* Memo byte accounting must reflect stored masks plus key stack metadata. */
+        const size_t bytes_after = gbnf_cache_stats(&bv->v).pinned_bytes;
+        CHECK(bytes_after > bytes_before + (size_t)nw * 4 * 512);
+    }
+
+    /* Dense bitmask OR via SIMD must agree bit-for-bit with scalar across levels and oracle. */
+    {
+        const std::string gbnf =
+            "root ::= \"{\" \"\\\"s\\\":\" \"\\\"\" [^\"\\\\]* \"\\\"\" \"}\"\n";
+        const int orig_lvl = simd::level();
+        struct SimdGuard {
+            int saved;
+            ~SimdGuard() { simd::force_level(saved); }
+        } simd_guard{ orig_lvl };
+        const int64_t nw = bitmask_words(bv->v.n_tokens());
+        REQUIRE(nw >= 16);
+        std::vector<uint32_t> m_scalar((size_t)nw), m_simd((size_t)nw), ref((size_t)nw);
+
+        auto run_at = [&](int lvl, std::vector<uint32_t>* out) {
+            simd::force_level(lvl);
+            gbnf_cache_clear(&bv->v);
+            std::unique_ptr<GbnfGrammar> g;
+            REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, false, {}, {}, &g, &err), RAD_OK);
+            for (int32_t tok : bv->tokenize("{\"s\":\"hello")) REQUIRE_OK(g->accept_token(tok));
+            REQUIRE_OK(g->fill_mask(out->data(), nw));
+            if (lvl == simd::kScalar) {
+                Tally t;
+                CHECK_OK(compare(*g, bv->v, m_scalar, ref, t, "simd scalar oracle"));
+                CHECK_EQ(t.mismatches, 0);
+            }
+        };
+        run_at(simd::kScalar, &m_scalar);
+        run_at(simd::detect_level(), &m_simd);
+        CHECK(m_scalar == m_simd);
+    }
+}
+
+TEST(gbnf_invalid_utf8_vocab_tokens_match_oracle) {
+    /* Vocabulary mixing invalid raw UTF-8 sequences with valid ASCII and split UTF-8 pieces:
+     * invalid pieces are omitted from VocabIndex::trie while valid continuations still resume. */
+    SimpleVocab v;
+    v.add("a");
+    v.add("b");
+    v.add("\x80");              /* lone continuation: invalid at start, valid in resume[0] */
+    v.add("\xA9");              /* continuation for U+00E9 (é = C3 A9) */
+    v.add("\xC3");              /* incomplete 2-byte lead */
+    v.add("\xC0\x80");          /* overlong NUL */
+    v.add("\xED\xA0\x80");      /* UTF-16 surrogate */
+    v.add("\xF5\x80\x80\x80");  /* > U+10FFFF */
+    v.add("a\xFF");             /* valid prefix followed by invalid byte */
+    v.add("<|eos|>", true);
+
+    const std::string grammars[] = {
+        "root ::= [^x]+\n",
+        "root ::= \"a\"? \"\\u00e9\" \"b\"\n",
+        "root ::= <[0]> | !<[1]>\n",
+    };
+    const int64_t nw = bitmask_words(v.n_tokens());
+    std::vector<uint32_t> m((size_t)nw), ref((size_t)nw);
+    Tally t;
+    std::string err;
+    for (const std::string& gbnf : grammars) {
+        std::unique_ptr<GbnfGrammar> g;
+        REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &v, false, {}, {}, &g, &err), RAD_OK);
+        CHECK_OK(compare(*g, v, m, ref, t, "invalid utf8 clean start"));
+        /* Invalid UTF-8 tokens (2, 3, 5, 6, 7, 8) are never admitted from a clean start. */
+        for (int32_t bad : { 2, 3, 5, 6, 7, 8 }) CHECK(!has(m, bad));
+    }
+    /* Mid-character state after accepting 0xC3 must still admit 0xA9 via resume[0]. */
+    std::unique_ptr<GbnfGrammar> gr;
+    REQUIRE_EQ(GbnfGrammar::create("root ::= \"\\u00e9\" \"b\"\n", "root", &v, false, {}, {},
+                                   &gr, &err), RAD_OK);
+    REQUIRE_OK(gr->accept_token(4));  /* \xC3 */
+    CHECK_OK(compare(*gr, v, m, ref, t, "invalid utf8 split resume"));
+    CHECK(has(m, 3));  /* \xA9 completes é */
+    CHECK(!has(m, 2)); /* \x80 would form U+00C0, not U+00E9 */
+    CHECK_EQ(t.mismatches, 0);
+}
+
+TEST(gbnf_cache_hit_trims_memo_growth_without_stats_refresh) {
+    /* Even without an intervening gbnf_cache_stats() call, a cache hit must detect runtime memo
+     * growth via memo_gen and trim LRU victims past max_bytes. */
+    auto bv = bpe_like(131, 1000);
+    std::string err;
+    const std::string ga = "root ::= \"first_\" [0-9]+ \"_\" [a-z]+\n";
+    const std::string gb = "root ::= \"second_\" [0-9]+ \"_\" [a-z]+\n";
+    std::shared_ptr<const GbnfProgram> pa, pb;
+    REQUIRE_EQ(gbnf_compile(ga, "root", &bv->v, &pa, &err), RAD_OK);
+    REQUIRE_EQ(gbnf_compile(gb, "root", &bv->v, &pb, &err), RAD_OK);
+    const size_t base_bytes = gbnf_cache_stats(&bv->v).pinned_bytes;
+    gbnf_cache_configure(&bv->v, /*max_entries=*/16, /*max_bytes=*/base_bytes + 64);
+
+    std::unique_ptr<GbnfGrammar> walk;
+    REQUIRE_EQ(GbnfGrammar::create_from_program(pa, &bv->v, false, {}, {}, &walk, &err), RAD_OK);
+    const int64_t nw = bitmask_words(bv->v.n_tokens());
+    std::vector<uint32_t> mask((size_t)nw, 0u);
+    for (int32_t tok : bv->tokenize("first_98765_abc")) {
+        REQUIRE_OK(walk->fill_mask(mask.data(), nw));
+        REQUIRE_OK(walk->accept_token(tok));
+    }
+
+    /* Call gbnf_compile(gb) directly without calling gbnf_cache_stats() first. */
+    std::shared_ptr<const GbnfProgram> pb_hit;
+    REQUIRE_EQ(gbnf_compile(gb, "root", &bv->v, &pb_hit, &err), RAD_OK);
+    CHECK(pb_hit.get() == pb.get());
+    const GbnfCacheStats after = gbnf_cache_stats(&bv->v);
+    CHECK_EQ(after.pinned_entries, (size_t)1);
+    CHECK(after.evictions >= (uint64_t)1);
+}
+
+TEST(json_schema_ref_preflight_and_word_scanner_table_cap) {
+    /* Unresolved local $ref fails fast without dumping a large $defs target into errors. */
+    {
+        std::string schema = R"({"$defs":{)";
+        for (int i = 0; i < 64; ++i) {
+            if (i) schema += ",";
+            schema += "\"k" + std::to_string(i) + "\":{\"type\":\"string\"}";
+        }
+        schema += R"(},"type":"object","properties":{"x":{"$ref":"#/$defs/missing"}}})";
+        std::string gbnf, err;
+        CHECK_EQ(grammar_from_json_schema(schema, "root", &gbnf, &err), RAD_E_INVAL);
+        CHECK(err.find("unresolved schema $ref") != std::string::npos);
+        CHECK(err.size() < 256u);
+    }
+
+    /* Deep-copy fanout across many distinct $ref targets exceeding node cap is rejected. */
+    {
+        std::string big_obj = R"({"type":"object","properties":{)";
+        for (int i = 0; i < 600; ++i) {
+            if (i) big_obj += ",";
+            big_obj += "\"f" + std::to_string(i) + "\":{\"type\":\"string\"}";
+        }
+        big_obj += "}}";
+        std::string schema = R"({"$defs":{"big":)" + big_obj + R"(},"type":"object","properties":{)";
+        for (int i = 0; i < 200; ++i) {
+            if (i) schema += ",";
+            schema += "\"p" + std::to_string(i) + "\":{\"$ref\":\"#/$defs/big\"}";
+        }
+        schema += "}}";
+        /* Single distinct ref target stays within node cap and succeeds. */
+        std::string gbnf, err;
+        CHECK_OK(grammar_from_json_schema(schema, "root", &gbnf, &err));
+        CHECK(!gbnf.empty());
+
+        /* > 512 distinct local $ref targets are rejected cleanly by pre-flight. */
+        std::string many = R"({"$defs":{)";
+        for (int i = 0; i < 520; ++i) {
+            if (i) many += ",";
+            many += "\"d" + std::to_string(i) + "\":{\"type\":\"string\"}";
+        }
+        many += R"(},"type":"object","properties":{)";
+        for (int i = 0; i < 520; ++i) {
+            if (i) many += ",";
+            many += "\"p" + std::to_string(i) + "\":{\"$ref\":\"#/$defs/d" + std::to_string(i) + "\"}";
+        }
+        many += "}}";
+        gbnf.clear(); err.clear();
+        CHECK_EQ(grammar_from_json_schema(many, "root", &gbnf, &err), RAD_E_INVAL);
+        CHECK(err.find("distinct $ref") != std::string::npos);
+    }
+
+    /* WordScanner caps its dense transition table at 4 MiB. */
+    {
+        std::string alpha;
+        for (int c = 1; c <= 128; ++c) alpha.push_back((char)c);
+        std::vector<std::string> words;
+        words.push_back(alpha);
+        for (int i = 0; i < 120; ++i) {
+            std::string w = std::to_string(i) + "_" + std::string(100, (char)('a' + (i % 26)));
+            w.push_back((char)(1 + (i % 120)));
+            words.push_back(std::move(w));
+        }
+        WordScanner ws;
+        std::string err;
+        CHECK_EQ(ws.build(words, &err), RAD_E_INVAL);
+        CHECK(err.find("MiB") != std::string::npos);
+    }
+}
+
+TEST(gbnf_refuses_eog_during_incomplete_utf8_character) {
+    /* G01: root ::= "a" | "a€" with token 0 = "a\xE2" leaves one empty stack ("a") beside an
+     * open UTF-8 character (n_remain == 2). Neither fill_mask nor accept_token may admit EOG
+     * until the UTF-8 continuation bytes finish. */
+    SimpleVocab v;
+    const int32_t t_a_lead = v.add(std::string("a\xe2", 2));
+    const int32_t t_cont12 = v.add(std::string("\x82\xac", 2));
+    const int32_t t_eog    = v.add("<eos>", /*eog=*/true);
+    const int32_t t_a      = v.add("a");
+    const int32_t t_c1     = v.add(std::string("\x82", 1));
+    const int32_t t_c2     = v.add(std::string("\xac", 1));
+
+    std::unique_ptr<GbnfGrammar> g;
+    std::string err;
+    REQUIRE_OK(GbnfGrammar::create("root ::= \"a\" | \"a\xe2\x82\xac\"\n", "root", &v, false,
+                                   {}, {}, &g, &err));
+
+    std::vector<uint32_t> mask(1, 0u);
+    REQUIRE_OK(g->accept_token(t_a_lead));
+    CHECK(!g->complete());
+    REQUIRE_OK(g->fill_mask(mask.data(), 1));
+    CHECK((mask[0] & (1u << t_eog)) == 0u);
+    CHECK((mask[0] & (1u << t_cont12)) != 0u);
+    CHECK((mask[0] & (1u << t_c1)) != 0u);
+    CHECK(g->accept_token(t_eog) < 0);
+
+    /* Valid continuation completes the UTF-8 character and then allows EOG. */
+    REQUIRE_OK(g->accept_token(t_c1));
+    CHECK(!g->complete());
+    REQUIRE_OK(g->accept_token(t_c2));
+    CHECK(g->complete());
+    REQUIRE_OK(g->fill_mask(mask.data(), 1));
+    CHECK((mask[0] & (1u << t_eog)) != 0u);
+    REQUIRE_OK(g->accept_token(t_eog));
+
+    /* Plain "a" followed by EOG still works. */
+    std::unique_ptr<GbnfGrammar> g2;
+    REQUIRE_OK(GbnfGrammar::create("root ::= \"a\" | \"a\xe2\x82\xac\"\n", "root", &v, false,
+                                   {}, {}, &g2, &err));
+    REQUIRE_OK(g2->accept_token(t_a));
+    CHECK(g2->complete());
+    REQUIRE_OK(g2->accept_token(t_eog));
 }
 
 RAD_TEST_MAIN()

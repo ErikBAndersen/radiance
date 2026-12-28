@@ -20,7 +20,7 @@ int ref_gemm_nt_f32(const RadArgs* a, RadStream) {
     else if (std::strcmp(wd, "f32") != 0) return RAD_E_DTYPE;
     if (x.dtype != RAD_BF16 || w.dtype != wdt || y.dtype != RAD_F32) return RAD_E_DTYPE;
     if (!x.data || !w.data || !y.data) return RAD_E_INVAL;
-#pragma omp parallel for schedule(static)
+    REF_PAR_FOR(x.shape[0] * n * k)
     for (int64_t r = 0; r < x.shape[0]; ++r)
         for (int64_t col = 0; col < n; ++col) {
             float sum = 0;
@@ -57,20 +57,27 @@ bool router_io_ok(const RadTensor& lg, const RadTensor& bias, const RadTensor& i
            lg.data && bias.data && ids.data && weights.data;
 }
 
-bool pick_topk(const float* scores, float* select, const bool* keep, int64_t ne, int64_t k,
+bool pick_topk(const float* scores, const float* select, const bool* keep, int64_t ne, int64_t k,
                int* index, float* chosen, float* sum_out) {
+    bool used[512] = {};
     float sum = 0;
     for (int64_t j = 0; j < k; ++j) {
         int best = -1;
-        for (int64_t e = 0; e < ne; ++e)
-            if ((!keep || keep[e]) && select[e] > -INFINITY &&
-                (best < 0 || select[e] > select[best]))
-                best = (int)e;
+        for (int64_t e = 0; e < ne; ++e) {
+            if ((keep && !keep[e]) || used[e]) continue;
+            const float v = select[e];
+            if (v != v) continue;
+            if (best < 0 || v > select[best]) best = (int)e;
+        }
+        if (best < 0) {
+            for (int64_t e = 0; e < ne; ++e)
+                if ((!keep || keep[e]) && !used[e]) { best = (int)e; break; }
+        }
         if (best < 0) return false;
+        used[best] = true;
         index[j] = best;
         chosen[j] = scores[best];
         sum += chosen[j];
-        select[best] = -INFINITY;
     }
     *sum_out = sum;
     return true;
@@ -114,16 +121,24 @@ int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool 
             if (score == Score::Sigmoid || score == Score::SigmoidLogit)
                 scores[e] = act_sigmoid(scores[e]);
             else if (score == Score::SqrtSoftplus) scores[e] = std::sqrt(softplus(scores[e]));
-            else { scores[e] = std::exp(scores[e] - mx); den += scores[e]; }
+            else if (mx == -INFINITY) scores[e] = 0.0f;
+            else if (mx == INFINITY) {
+                scores[e] = raw[e] == INFINITY ? 1.0f : 0.0f;
+                den += scores[e];
+            } else {
+                scores[e] = std::exp(scores[e] - mx);
+                den += scores[e];
+            }
         }
         for (int64_t e = 0; e < ne; ++e) {
-            if (score == Score::Softmax) scores[e] /= den;
+            if (score == Score::Softmax) scores[e] = den > 0.0f ? scores[e] / den : 0.0f;
             const float base = score == Score::SigmoidLogit ? raw[e] : scores[e];
             select[e] = base + ldt(bsel, e * laststride(bsel));
         }
         bool keep[512] = {};
         if (grouped) {
             float gscore[512];
+            bool gused[512] = {};
             for (int64_t gi = 0; gi < ng; ++gi) {
                 float t0 = -INFINITY, t1 = -INFINITY;
                 for (int64_t e = gi * gsz; e < (gi + 1) * gsz; ++e) {
@@ -134,12 +149,17 @@ int router_topk_scored(const RadArgs* a, Score score, bool has_vl = false, bool 
             }
             for (int64_t j = 0; j < kg; ++j) {
                 int best = -1;
-                for (int64_t gi = 0; gi < ng; ++gi)
-                    if (gscore[gi] > -INFINITY && (best < 0 || gscore[gi] > gscore[best]))
-                        best = (int)gi;
+                for (int64_t gi = 0; gi < ng; ++gi) {
+                    if (gused[gi] || gscore[gi] != gscore[gi]) continue;
+                    if (best < 0 || gscore[gi] > gscore[best]) best = (int)gi;
+                }
+                if (best < 0) {
+                    for (int64_t gi = 0; gi < ng; ++gi)
+                        if (!gused[gi]) { best = (int)gi; break; }
+                }
                 if (best < 0) return RAD_E_SHAPE;
+                gused[best] = true;
                 for (int64_t e = best * gsz; e < (best + 1) * gsz; ++e) keep[e] = true;
-                gscore[best] = -INFINITY;
             }
         }
         float sum = 0;
@@ -164,7 +184,7 @@ int swiglu_clamped_impl(const RadArgs* a, bool post_clamp, bool oss = false) {
         gu.rank != 2 || y.rank != 2 || !gu.data || !y.data || y.shape[0] < 1 ||
         gu.shape[0] != y.shape[0] || gu.shape[1] != 2 * n || y.shape[1] != n)
         return RAD_E_SHAPE;
-#pragma omp parallel for schedule(static)
+    REF_PAR_FOR(y.shape[0] * n)
     for (int64_t r = 0; r < y.shape[0]; ++r)
         for (int64_t i = 0; i < n; ++i) {
             const int64_t b = rowoff(&gu, r, 2 * n), s = laststride(&gu);
@@ -264,7 +284,7 @@ int ref_moe_bias_add(const RadArgs* a, RadStream) {
         const int64_t r1 = ld_int(off.dtype, off.data, offlin(&off, e + 1));
         if (r0 >= r1) continue;
         const int64_t bb = rowoff(&bias, e, N), bs = laststride(&bias);
-#pragma omp parallel for schedule(static)
+        REF_PAR_FOR((r1 - r0) * N)
         for (int64_t r = r0; r < r1; ++r) {
             const int64_t yb = rowoff(&y, r, N), ys = laststride(&y);
             for (int64_t j = 0; j < N; ++j)

@@ -33,15 +33,18 @@ uint32_t utf8_at(const unsigned char* p, size_t left, size_t* len) {
     const unsigned char b = p[0];
     auto cont = [&](size_t k) { return k < left && (p[k] & 0xC0) == 0x80; };
     if (b < 0x80) { *len = 1; return b; }
-    if ((b & 0xE0) == 0xC0 && cont(1)) { *len = 2; return ((b & 0x1Fu) << 6) | (p[1] & 0x3Fu); }
-    if ((b & 0xF0) == 0xE0 && cont(1) && cont(2)) {
-        *len = 3;
-        return ((b & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu);
+    if (b >= 0xC2 && b <= 0xDF && cont(1)) {
+        *len = 2;
+        return ((b & 0x1Fu) << 6) | (p[1] & 0x3Fu);
     }
-    if ((b & 0xF8) == 0xF0 && cont(1) && cont(2) && cont(3)) {
-        *len = 4;
-        return ((b & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) |
-               (p[3] & 0x3Fu);
+    if ((b & 0xF0) == 0xE0 && cont(1) && cont(2)) {
+        const uint32_t cp = ((b & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu);
+        if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) { *len = 3; return cp; }
+    }
+    if (b >= 0xF0 && b <= 0xF4 && cont(1) && cont(2) && cont(3)) {
+        const uint32_t cp = ((b & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) |
+                            (p[3] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) { *len = 4; return cp; }
     }
     *len = 1;
     return 0xFFFD;
@@ -143,6 +146,7 @@ int PrecompiledMap::load(std::string_view b64, std::string* why) {
 }
 
 bool PrecompiledMap::transform(std::string_view s, std::string_view* out) const {
+    if (trie_.empty()) return false;
     auto offset = [](uint32_t u) { return (u >> 10) << ((u & (1u << 9)) >> 6); };
     auto label  = [](uint32_t u) { return u & ((1u << 31) | 0xFFu); };
     auto leaf   = [](uint32_t u) { return ((u >> 8) & 1u) != 0; };

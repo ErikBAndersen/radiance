@@ -548,6 +548,9 @@ public:
         int32_t long_overlap_chunks = 0;
         int32_t keyframes_with_refs = 0;
     } video_long;
+    /* rad_video_enc_image_side: 0 when not stated (use video_gen.max_enc_side). */
+    int64_t video_enc_image_side = 0;
+    uint32_t video_samplers = 0;   /* rad_video_samplers: 0 when not stated */
     /* The image or video generator's recommended ranges (rad_gen_recommend): min_steps 0 when
      * none were stated, the guidance pair negative when none was. */
     struct GenRecommended {
@@ -960,6 +963,65 @@ struct Request {
     std::vector<int32_t> prompt;
     std::vector<int32_t> output;
     SamplingParams       sp;
+
+    /* Incremental ReasoningCount watermark over output[0..rc_synced_), avoiding O(L) per-step
+     * output rescans in CAST and think-exit staging. */
+    mutable ReasoningCount rc_cache_{};
+    mutable size_t         rc_synced_ = 0;
+    mutable bool           rc_valid_ = false;
+    mutable ReasoningSpan  rc_span_{};
+    mutable int32_t        rc_tok0_ = 0;
+    mutable int32_t        rc_tok_last_ = 0;
+
+    ReasoningCount reasoning_at(size_t upto) const {
+        if (upto > output.size()) upto = output.size();
+        auto span_same = [](const ReasoningSpan& a, const ReasoningSpan& b) {
+            if (a.open != b.open || a.close != b.close || a.frame != b.frame ||
+                a.starts_open != b.starts_open || a.n_open != b.n_open ||
+                a.n_close != b.n_close || a.open_alt_first != b.open_alt_first ||
+                a.open_alt_last != b.open_alt_last || a.close_alt_last != b.close_alt_last)
+                return false;
+            for (uint8_t i = 0; i < a.n_open && i < ReasoningSpan::kMaxSeq; ++i)
+                if (a.open_seq[i] != b.open_seq[i]) return false;
+            for (uint8_t i = 0; i < a.n_close && i < ReasoningSpan::kMaxSeq; ++i)
+                if (a.close_seq[i] != b.close_seq[i]) return false;
+            return true;
+        };
+        const bool same_span = rc_valid_ && span_same(rc_span_, sp.reasoning);
+        if (same_span && rc_synced_ <= upto &&
+            (rc_synced_ == 0 ||
+             (output[0] == rc_tok0_ && output[rc_synced_ - 1] == rc_tok_last_))) {
+            if (rc_cache_.st != ReasoningCount::Done) {
+                for (size_t i = rc_synced_; i < upto; ++i) {
+                    rc_cache_.push(sp.reasoning, output[i]);
+                    if (rc_cache_.st == ReasoningCount::Done) break;
+                }
+            }
+            rc_synced_ = upto;
+            if (upto > 0) {
+                rc_tok0_ = output[0];
+                rc_tok_last_ = output[upto - 1];
+            }
+            return rc_cache_;
+        }
+        ReasoningCount rc;
+        rc.start(sp.reasoning);
+        for (size_t i = 0; i < upto; ++i) {
+            rc.push(sp.reasoning, output[i]);
+            if (rc.st == ReasoningCount::Done) break;
+        }
+        if (!same_span || output.size() < rc_synced_ || upto >= rc_synced_) {
+            rc_cache_ = rc;
+            rc_synced_ = upto;
+            rc_span_ = sp.reasoning;
+            rc_valid_ = true;
+            if (upto > 0) {
+                rc_tok0_ = output[0];
+                rc_tok_last_ = output[upto - 1];
+            }
+        }
+        return rc;
+    }
     int32_t              max_tokens = 0;
     std::vector<std::string> stop;
     /* Generate past the end-of-text token, up to max_tokens, so the output length is fixed (for
@@ -1104,6 +1166,10 @@ struct Config {
      * collectives (RadBuildCtx::weight_prefetch_off), for an engine that shares its cards with
      * another server, where the second lane's read costs a queue switch every decode step. */
     bool  weight_prefetch = true;
+    /* --prefill-staging on|off: on (default) copies a prefill step's pooled experts into the
+     * arena's ring before the GEMMs that read them; off reads them in place over the link instead
+     * and returns the staging ring VRAM to resident experts. */
+    bool  prefill_staging = true;
     /* --row-prefetch: read a host gather's table rows on the mapped tier ahead of or beside its
      * kernel (runtime/rowprefetch.h); CtxDesc::row_prefetch. */
     bool  row_prefetch = true;
@@ -1249,16 +1315,26 @@ struct Config {
      * RAD_ACCESS_PER_REQUEST (the vision tower, and an audio encoder where present). Vram, the
      * default, keeps it on the card. Ram pins it in its own host memory, `tower_host_mib` per rank
      * on top of host_pool_mib like the embedding; the encoder reads it over the link once per
-     * image, and its VRAM goes to the KV cache. */
+     * image, and its VRAM goes to the KV cache. Disk keeps them in the container: an encode reads
+     * them into one pinned buffer every rank reads, and releases it afterwards (`tower_disk_mib`
+     * is what that read needs, reported and never allocated at startup). */
     TablePlacement tower_placement = TablePlacement::Vram;
     TablePlacement tower_resolved  = TablePlacement::Vram;
     int64_t        tower_host_mib  = 0;
+    int64_t        tower_disk_mib  = 0;
+    /* The part of tower_host_mib whose units are replicated across TP ranks and read-only: rank 0
+     * pins one shared copy and ranks 1..tp-1 reuse its device-mapped pointer. Each rank still pins
+     * its own shard of a sharded tower unit. */
+    int64_t        tower_shared_mib = 0;
     /* The pinned host pool one rank allocates: --host-pool-mib and the tables placed beside it. */
     int64_t host_pool_total_mib() const { return host_pool_mib + embedding_host_mib + tower_host_mib; }
-    /* The encoder tower is replicated across TP ranks and read-only, so rank 0 pins one shared
-     * copy in host memory and ranks 1..tp-1 reuse its device-mapped pointer. */
     int64_t host_pool_total_mib_for_rank(int rank) const {
-        return host_pool_mib + embedding_host_mib + (rank == 0 ? tower_host_mib : 0);
+        return host_pool_mib + embedding_host_mib +
+               (rank == 0 ? tower_host_mib : tower_host_mib - tower_shared_mib);
+    }
+    /* What every rank's encoder towers pin together. */
+    int64_t tower_host_mib_all() const {
+        return tower_host_mib + (int64_t)(tp - 1) * (tower_host_mib - tower_shared_mib);
     }
     bool    deterministic = false;
     /* --control-vector off|on. Without the flag (`disabled`) no vector is loaded: the program
@@ -1353,6 +1429,11 @@ struct Config {
      *   at its last quantum boundary. Up to a chunk less is re-prefilled a turn, and a hit can
      *   differ from a cold run in the last bits (a near-tie in greedy text). */
     bool    prefix_exact = true;
+    /* --reply-snapshot: also snapshot the sliding window where a reply ends (Scheduler::
+     * close_request), so that a next turn that carries the reply resumes there rather than at the
+     * end of the prompt before it. Needs --prefix-resume nearest and a model whose slots hold a
+     * window and no linear state (Engine::reply_snapshot_open). */
+    bool    reply_snapshot = false;
     /* --checkpoint-draft-window: a block drafter's window KV group (a windowed DFlash/DSpark block,
      * such as Inkling 2's DFlash2) also rides in the checkpoint slots of a model WITH
      * linear state, so a prefix hit restores it instead of capping the hit for draft refill. Costs one
@@ -1433,6 +1514,7 @@ struct Config {
      * wherever it runs. */
     int     spec_ngram_min = 2;
     int     spec_ngram_max = 4;
+    int     spec_ngram_cost = 0;   /* a draft row's cost in % of a plain step; 0: measured online */
     DraftWindow draft_window = kDraftWindowDefault;   /* --draft-window */
     /* A block drafter's short block (rad_drafter_short_block) from this many decoding sequences in
      * the step just run; 0 never. -1, auto: never for a chain, and from two for a tree
@@ -1579,7 +1661,7 @@ struct Config {
     std::string diagnose_baseline;      /* --diagnose-baseline FILE: an earlier diagnose.json to compare outputs with */
     bool diagnose_mode() const { return !diagnose.empty(); }
     /* --autodiagnose: run automated correctness checks (greedy determinism, op-repeat, op-oracle
-     * vs libref, prefix-cache consistency) on short forward passes and exit (#812). */
+     * vs libref, prefix-cache consistency) on short forward passes and exit. */
     bool autodiagnose = false;
     bool autodiagnose_mode() const { return autodiagnose; }
 
@@ -1593,6 +1675,15 @@ struct Config {
      * shrinks the buffers the generator sizes for it, the activation arena with them. */
     int64_t image_gen_max_pixels = 0;
     int64_t image_gen_max_refs = 0;
+    /* --video-gen-max-frames (RadBuildCtx::gen_max_frames): the most frames one video of a video
+     * generator may run; the step-sized activation buffers, and the arena with them, are sized for
+     * it. 0: the model's own (its longest video). */
+    int64_t video_gen_max_frames = 0;
+    /* --video-gen-max-steps (RadBuildCtx::gen_max_steps): the most denoising steps one video of a
+     * video generator may run; the step-sized persistent buffers (the modulation table above all),
+     * and the arena with them, are sized for it. 0: the model's own (its trained schedule, else
+     * the plugin's maximum). A request asking for more steps than the bound is refused. */
+    int64_t video_gen_max_steps = 0;
     /* The audio encoder's pass in frames, resolved at bring-up from the plugin's probe when the
      * container carries an audio encoder; --mm-max-patches 0 (text only) turns it off too. */
     int64_t mm_audio_frames = -1;
@@ -1689,6 +1780,9 @@ struct Config {
      * them (HuggingFace's skip_special_tokens=False for just these). For a model whose output
      * format is built from control tokens, e.g. Unlimited-OCR's <td>/<tr> table cells. */
     std::vector<std::string> keep_tokens;
+    /* --grammar-mask-mib: the most host memory one compiled grammar's token masks may take. A
+     * grammar that needs more is refused; compile work and the grammar cache scale with it. */
+    int64_t     grammar_mask_mib = 64;
     /* --reasoning-format auto|none: `auto` returns a reasoning block as reasoning_content, `none`
      * leaves it inline in content for a client that reads it there. */
     std::string reasoning_format = "auto";

@@ -47,6 +47,8 @@ TEST(reports_the_level) {
     CHECK(true);
 }
 
+TEST(mid_perf_case) { CHECK(true); }
+
 TEST(perf_a_timed_case) { CHECK(true); }
 
 RAD_TEST_MAIN()

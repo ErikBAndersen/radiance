@@ -28,6 +28,7 @@ __device__ __forceinline__ float block_sum(float v, float* lds) {
     float s = 0.0f;
 #pragma unroll
     for (uint32_t w = 0; w < NW; ++w) s += lds[w];
+    __syncthreads();
     return s;
 }
 

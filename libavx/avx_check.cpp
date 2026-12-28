@@ -9,9 +9,9 @@
  * Checks, in order:
  *
  *   1. Schema agreement. The loader refuses a whole plugin on any schema disagreement, which would
- *      make every row unreachable. libavx's schema table is a hand-kept copy of libref's
- *      (avx_registry.cpp), checked here with the loader's rule: parameter key/type/requiredness
- *      and operand role/optionality, by position; names are not compared.
+ *      make every row unreachable. Both plugins build their schema tables from abi/rad_op_schemas.h
+ *      (rad_build_kernel_schema_subset), checked here with the loader's rule: parameter
+ *      key/type/requiredness and operand role/optionality, by position; names are not compared.
  *
  *   2. Coverage. libavx must implement every op libref implements. An absent row and a row that
  *      returns RAD_E_UNSUPPORTED are reported separately and neither passes; this catches kernels
@@ -38,7 +38,7 @@
 #include "avx_check.h"
 #include "avx_isa.h"
 
-#include <cinttypes>
+#include <unordered_map>
 
 /* ================================================================== comparison */
 Err compare(const float* got, const float* ref, int64_t n) {
@@ -206,7 +206,20 @@ static bool intact(const Prepared& pr, bool side_a, const char* who, const Case&
     return ok;
 }
 
-static void run_case(const Check& ck, const Case& c, Stats* st) {
+struct CaseCache {
+    bool ready = false;
+    bool skipped = false;
+    std::string skip_why;
+    Prepared pr;
+};
+
+static size_t prepared_bytes(const Prepared& pr) {
+    size_t n = 0;
+    for (const Opd& o : pr.opd) n += o.master.size() + o.a.size() + o.b.size();
+    return n + pr.sa.size() + pr.sb.size();
+}
+
+static void run_case(const Check& ck, const Case& c, Stats* st, CaseCache* cc = nullptr) {
     const Lib& ref = *ck.ref;
     const Lib& lib = *ck.lib;
     const char* who = lib.info->name;
@@ -232,11 +245,44 @@ static void run_case(const Check& ck, const Case& c, Stats* st) {
     }
 
     /* Side A is libref, side B the library under test; operands are sized by the oracle's
-     * description. A case libref cannot describe or run fails as a skip: the table is wrong. */
-    Prepared pr = h_prepare(ref, kr, c, kr, ka);
-    if (pr.skipped || !pr.ok) { skip("libref's opd_shape declines this geometry"); return; }
+     * description. A case libref cannot describe or run fails as a skip: the table is wrong.
+     * Across ISA levels, libref's drawn inputs and verified outputs are reused from `cc`. */
+    const bool hit = cc && cc->ready;
+    if (hit && cc->skipped) { skip(cc->skip_why.c_str()); return; }
 
-    const int rr = kr->launch(&pr.aa, nullptr);
+    Prepared local_pr;
+    Prepared& pr = hit ? cc->pr : local_pr;
+    int rr = RAD_OK;
+    if (hit) {
+        for (Opd& o : pr.opd)
+            if (!o.absent) o.b.assign(o.master);
+        h_build_tensors(pr.opd, false, &pr.tb);
+        pr.ab = RadArgs{};
+        pr.ab.t = pr.tb.data(); pr.ab.n_t = (int)pr.tb.size();
+        pr.ab.p = pr.params.data(); pr.ab.n_p = (int)pr.params.size();
+        pr.ab.rank = 0; pr.ab.world_size = 1;
+        pr.sb = GBuf{};
+        if (ka && ka->scratch) {
+            const int64_t n = ka->scratch(&pr.ab);
+            if (n > 0) {
+                pr.sb.assign(nullptr, (size_t)n);
+                pr.ab.scratch = pr.sb.data();
+                pr.ab.scratch_bytes = n;
+            }
+        }
+    } else {
+        local_pr = h_prepare(ref, kr, c, kr, ka);
+        if (local_pr.skipped || !local_pr.ok) {
+            if (cc) {
+                cc->ready = true;
+                cc->skipped = true;
+                cc->skip_why = "libref's opd_shape declines this geometry";
+            }
+            skip("libref's opd_shape declines this geometry");
+            return;
+        }
+        rr = kr->launch(&local_pr.aa, nullptr);
+    }
     const int ra = ka->launch(&pr.ab, nullptr);
 
     /* Check the oracle first: if libref declines, there is nothing to compare, even if the library
@@ -244,6 +290,11 @@ static void run_case(const Check& ck, const Case& c, Stats* st) {
     if (rr < 0) {
         char why[64];
         std::snprintf(why, sizeof why, "libref's launch returned %d", rr);
+        if (cc) {
+            cc->ready = true;
+            cc->skipped = true;
+            cc->skip_why = why;
+        }
         skip(why);
         return;
     }
@@ -260,8 +311,8 @@ static void run_case(const Check& ck, const Case& c, Stats* st) {
         return;
     }
 
-    bool ok = intact(pr, true, "libref", c);
-    ok = intact(pr, false, who, c) && ok;
+    const bool ref_intact = hit ? true : intact(pr, true, "libref", c);
+    bool ok = intact(pr, false, who, c) && ref_intact;
     double worst = 0;
     const double tol = ck.tol_override >= 0 ? ck.tol_override : tolerance_for(c.op, case_dtype(c));
     for (size_t i = 0; i < pr.opd.size(); ++i) {
@@ -281,8 +332,9 @@ static void run_case(const Check& ck, const Case& c, Stats* st) {
     /* A launch that left every output's values as drawn compares the draw with itself: the case
      * proves nothing about the arithmetic (all-zero weights, or a stage its parameters switch
      * off). -0 counts as 0, so a product of zeros does not pass for work. */
-    bool wrote = false;
+    bool wrote = hit;
     for (const Opd& o : pr.opd) {
+        if (wrote) break;
         if (o.absent || o.n <= 0 || (o.role != RAD_OPD_OUT && o.role != RAD_OPD_INOUT)) continue;
         std::vector<float> now((size_t)o.n), was((size_t)o.n);
         h_widen(o.a.data(), o.d.dtype, o.n, now.data());
@@ -330,6 +382,10 @@ static void run_case(const Check& ck, const Case& c, Stats* st) {
     if (ck.verbose)
         std::printf("  %-22s %-46s rel_l2=%.3e tol=%.1e %s\n", c.op, case_str(c).c_str(), worst,
                     tol, ok ? "ok" : "FAIL");
+    if (!hit && cc && ref_intact && wrote && prepared_bytes(local_pr) <= (size_t)16 * 1024 * 1024) {
+        cc->pr = std::move(local_pr);
+        cc->ready = true;
+    }
 }
 
 /* ================================================================== zero rows
@@ -339,7 +395,14 @@ static void run_case(const Check& ck, const Case& c, Stats* st) {
  * and is set to zero, and both plugins are launched with the row parameter at 0 (a cumulative
  * length draws as all zeros, every sequence empty). libref answering anything else means the
  * construction does not fit the op, which is reported and not counted. */
-static bool zero_row_cases(const Check& ck, const std::vector<Case>& cases) {
+struct ZeroCache {
+    bool described = false;
+    int rr = 0;
+    Prepared pr;
+};
+
+static bool zero_row_cases(const Check& ck, const std::vector<Case>& cases,
+                           std::unordered_map<std::string, ZeroCache>* zcache = nullptr) {
     const Lib& ref = *ck.ref;
     const Lib& lib = *ck.lib;
     std::vector<std::string> seen;
@@ -364,51 +427,92 @@ static bool zero_row_cases(const Check& ck, const std::vector<Case>& cases) {
         };
         long long r1 = 0;
         for (const P& p : c.p) if (!std::strcmp(p.k, key)) r1 = p.i;
-        std::vector<RadParam> p1, p2 = with(2), p0 = with(0);
-        for (const P& p : c.p) p1.push_back(h_mk(p));
+        std::vector<RadParam> p0 = with(0);
         const RadKernelInfo* ka = lib.select(c.op, p0.data(), (int)p0.size());
         const RadOpSchema* sch = ref.schema(c.op);
         if (!ka || !sch || r1 <= 0) continue;
 
-        Prepared pr;
-        pr.schema = sch;
-        pr.opd.assign((size_t)sch->n_operands, Opd{});
-        bool described = true;
-        for (int i = 0; i < sch->n_operands && described; ++i) {
-            RadOpdDesc d1{}, d2{};
-            d1.idx_const = d2.idx_const = -1;
-            described = kr->opd_shape(p1.data(), (int)p1.size(), i, &d1) >= 0 &&
-                        kr->opd_shape(p2.data(), (int)p2.size(), i, &d2) >= 0;
-            Opd& o = pr.opd[(size_t)i];
-            o.d = d1;
-            for (uint32_t k = 0; k < d1.rank; ++k)
-                if (d1.shape[k] != d2.shape[k]) o.d.shape[k] = 0;
-            o.absent = (d1.flags & RAD_OPD_F_ABSENT) != 0;
-            o.role = sch->operands[i].role;
-            o.n = o.absent ? 0 : desc_numel(o.d);
+        Prepared local_pr;
+        ZeroCache* zc = nullptr;
+        bool hit = false;
+        if (zcache) {
+            auto it = zcache->find(c.op);
+            if (it != zcache->end()) { zc = &it->second; hit = true; }
         }
-        if (!described) continue;
-        for (size_t k = 0; k < pr.opd.size(); ++k) h_draw(pr.opd, k, 0, 0x2e70u + k);
-        for (Opd& o : pr.opd) {
-            o.a.assign(o.master);
-            o.b.assign(o.master);
-        }
-        pr.params = p0;
-        h_build_tensors(pr.opd, true, &pr.ta);
-        h_build_tensors(pr.opd, false, &pr.tb);
-        pr.aa.t = pr.ta.data(); pr.aa.n_t = (int)pr.ta.size();
-        pr.aa.p = pr.params.data(); pr.aa.n_p = (int)pr.params.size();
-        pr.aa.world_size = 1;
-        pr.ab = pr.aa;
-        pr.ab.t = pr.tb.data();
+        int rr = 0;
+        if (hit) {
+            if (!zc->described) continue;
+            rr = zc->rr;
+            if (rr != RAD_E_SHAPE) {
+                ++unfit;
+                if (ck.verbose)
+                    std::printf("  %-22s zero rows: libref returned %d; not counted\n", c.op, rr);
+                continue;
+            }
+            for (Opd& o : zc->pr.opd) o.b.assign(o.master);
+            h_build_tensors(zc->pr.opd, false, &zc->pr.tb);
+            zc->pr.ab = RadArgs{};
+            zc->pr.ab.t = zc->pr.tb.data(); zc->pr.ab.n_t = (int)zc->pr.tb.size();
+            zc->pr.ab.p = zc->pr.params.data(); zc->pr.ab.n_p = (int)zc->pr.params.size();
+            zc->pr.ab.world_size = 1;
+        } else {
+            std::vector<RadParam> p1, p2 = with(2);
+            for (const P& p : c.p) p1.push_back(h_mk(p));
+            local_pr.schema = sch;
+            local_pr.opd.assign((size_t)sch->n_operands, Opd{});
+            bool described = true;
+            for (int i = 0; i < sch->n_operands && described; ++i) {
+                RadOpdDesc d1{}, d2{};
+                d1.idx_const = d2.idx_const = -1;
+                described = kr->opd_shape(p1.data(), (int)p1.size(), i, &d1) >= 0 &&
+                            kr->opd_shape(p2.data(), (int)p2.size(), i, &d2) >= 0;
+                Opd& o = local_pr.opd[(size_t)i];
+                o.d = d1;
+                for (uint32_t k = 0; k < d1.rank; ++k)
+                    if (d1.shape[k] != d2.shape[k]) o.d.shape[k] = 0;
+                o.absent = (d1.flags & RAD_OPD_F_ABSENT) != 0;
+                o.role = sch->operands[i].role;
+                o.n = o.absent ? 0 : desc_numel(o.d);
+            }
+            if (!described) {
+                if (zcache) (*zcache)[c.op] = ZeroCache{ false, 0, {} };
+                continue;
+            }
+            for (size_t k = 0; k < local_pr.opd.size(); ++k)
+                h_draw(local_pr.opd, k, 0, 0x2e70u + k);
+            for (Opd& o : local_pr.opd) {
+                o.a.assign(o.master);
+                o.b.assign(o.master);
+            }
+            local_pr.params = p0;
+            h_build_tensors(local_pr.opd, true, &local_pr.ta);
+            h_build_tensors(local_pr.opd, false, &local_pr.tb);
+            local_pr.aa.t = local_pr.ta.data(); local_pr.aa.n_t = (int)local_pr.ta.size();
+            local_pr.aa.p = local_pr.params.data(); local_pr.aa.n_p = (int)local_pr.params.size();
+            local_pr.aa.world_size = 1;
+            local_pr.ab = local_pr.aa;
+            local_pr.ab.t = local_pr.tb.data();
 
-        const int rr = kr->launch(&pr.aa, nullptr);
-        if (rr != RAD_E_SHAPE) {
-            ++unfit;
-            if (ck.verbose)
-                std::printf("  %-22s zero rows: libref returned %d; not counted\n", c.op, rr);
-            continue;
+            rr = kr->launch(&local_pr.aa, nullptr);
+            if (zcache) {
+                ZeroCache& entry = (*zcache)[c.op];
+                entry.described = true;
+                entry.rr = rr;
+                if (rr == RAD_E_SHAPE) {
+                    entry.pr = std::move(local_pr);
+                    entry.pr.ab.t = entry.pr.tb.data();
+                    entry.pr.ab.p = entry.pr.params.data();
+                    zc = &entry;
+                }
+            }
+            if (rr != RAD_E_SHAPE) {
+                ++unfit;
+                if (ck.verbose)
+                    std::printf("  %-22s zero rows: libref returned %d; not counted\n", c.op, rr);
+                continue;
+            }
         }
+        Prepared& pr = zc ? zc->pr : local_pr;
         const int ra = ka->launch(&pr.ab, nullptr);
         bool untouched = true;
         for (const Opd& o : pr.opd)
@@ -442,7 +546,9 @@ static bool zero_row_cases(const Check& ck, const std::vector<Case>& cases) {
  * every midpoint between two adjacent values with 1 and 2 f32 ulps to either side, where
  * round-to-nearest-even decides and a rounding error lands, then the overflow edges and every
  * class of NaN. */
-static bool exhaustive_cast(const Check& ck) {
+static bool exhaustive_cast(
+        const Check& ck,
+        std::unordered_map<std::string, std::vector<uint8_t>>* cast_cache = nullptr) {
     const Lib& ref = *ck.ref;
     const Lib& lib = *ck.lib;
     const RadKernelInfo* kr = ref.row("cast");
@@ -480,7 +586,19 @@ static bool exhaustive_cast(const Check& ck) {
         RadArgs aa{}, ab{};
         aa.t = ta; aa.n_t = 2; aa.p = p; aa.n_p = 4; aa.world_size = 1;
         ab = aa; ab.t = tb;
-        const int rr = kr->launch(&aa, nullptr), ra = kb->launch(&ab, nullptr);
+        int rr = RAD_OK;
+        if (cast_cache) {
+            auto it = cast_cache->find(label);
+            if (it != cast_cache->end() && it->second.size() == ob) {
+                ya = it->second;
+            } else {
+                rr = kr->launch(&aa, nullptr);
+                if (rr >= 0) (*cast_cache)[label] = ya;
+            }
+        } else {
+            rr = kr->launch(&aa, nullptr);
+        }
+        const int ra = kb->launch(&ab, nullptr);
         if (rr < 0 || ra < 0) {
             std::printf("EXACT   cast %-16s refused: libref %d, %s %d\n", label, rr,
                         lib.info->name, ra);
@@ -743,7 +861,7 @@ int main(int argc, char** argv) {
         std::printf("cpu    : highest executable level is %s\n", lib.isa_name(lib.isa_detect()));
         lo = only_level >= 0 ? only_level : 0;
         hi = only_level >= 0 ? only_level : AVX_N_LEVELS - 1;
-        top = std::min(hi, lib.isa_detect());
+        top = lib.isa_detect();
     }
     if (ck.threads > 0 && !lib.par_force) {
         std::printf("Note: %s exports no avx_par_force, so its parallel regions are not forced.\n",
@@ -762,11 +880,15 @@ int main(int argc, char** argv) {
     int rc = ck.own && missing ? 1 : 0;
     const bool gather = ck.own && (ck.only_op.empty() || ck.only_op == "embed_lookup_q");
     /* Run before any gather: the case forks, best done before the gather's threads exist. */
-    if (gather) {
+    if (gather && (only_level < 0 || only_level == 0)) {
         std::printf("\n");
         if (!ngram_init_case(lib)) rc = 1;
     }
     std::vector<std::string> declined_ops;
+    const bool multi_level = hi > lo;
+    std::vector<CaseCache> case_cache(multi_level ? cases.size() : 0);
+    std::unordered_map<std::string, ZeroCache> zero_cache;
+    std::unordered_map<std::string, std::vector<uint8_t>> cast_cache;
     for (int lvl = lo; lvl <= hi; ++lvl) {
         if (lib.isa_force) {
             const int actual = lib.isa_force(lvl);
@@ -782,14 +904,15 @@ int main(int argc, char** argv) {
         }
         /* Exhaustive conversion check first, per level (the vector bodies differ per level). */
         if (ck.only_op.empty() || ck.only_op == "cast")
-            if (!exhaustive_cast(ck)) rc = 1;
+            if (!exhaustive_cast(ck, multi_level ? &cast_cache : nullptr)) rc = 1;
         Stats st;
-        for (const Case& c : cases) {
+        for (size_t ci = 0; ci < cases.size(); ++ci) {
+            const Case& c = cases[ci];
             if (!ck.only_op.empty() && ck.only_op != c.op) continue;
             /* Speed-only cases are not checked (avx_harness.h). */
             if (c.speed_only) continue;
             const int before = st.declined;
-            run_case(ck, c, &st);
+            run_case(ck, c, &st, multi_level ? &case_cache[ci] : nullptr);
             if (st.declined != before &&
                 std::find(declined_ops.begin(), declined_ops.end(), c.op) == declined_ops.end())
                 declined_ops.push_back(c.op);
@@ -804,7 +927,7 @@ int main(int argc, char** argv) {
         std::printf("\n");
         if (st.failed || st.declined || st.skipped || (ck.own && st.missing)) rc = 1;
         if (!hand_cases(ck)) rc = 1;
-        if (!zero_row_cases(ck, cases)) rc = 1;
+        if (!zero_row_cases(ck, cases, multi_level ? &zero_cache : nullptr)) rc = 1;
         if (gather) {
             /* The E4M3 table of quantised containers and the plain bf16 one of an unconverted
              * checkpoint: one path, two row sizes. The reads, the cache and the reader thread are

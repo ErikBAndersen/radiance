@@ -22,6 +22,7 @@
  */
 #include "server.h"
 #include "server_priv.h"
+#include "trace_context.h"
 
 #include "mm/align.h"
 #include "mm/processor.h"
@@ -126,37 +127,48 @@ int speech_prompt(const SpeechFormat& f, ITokenizer& tok, const std::string& con
       if (!tk.empty()) {
         if (ei >= tk.size()) break;
         const std::string& e = tk[ei++];
-        size_t at = e.find('{');
+        const bool has_slot = e.find("{context}") != std::string::npos ||
+                              e.find("{language}") != std::string::npos ||
+                              e.find("{audio}") != std::string::npos;
         /* One element, one id: `find`, not `encode`. A template whose first element is a
          * word-start marker comes back with two ids through the encoder, because the chain's
          * Prepend fires on it; the reference's processor maps the element and gets one. */
-        if (at == std::string::npos) {
+        if (!has_slot) {
             int32_t id = tok.find(e);
             if (id >= 0) { out->tokens.push_back(id); continue; }
             add(e, true);
             continue;
         }
-        add(e.substr(0, at), true);
-        if (!e.compare(at, 9, "{context}")) { add(context, false); continue; }
-        if (!e.compare(at, 10, "{language}")) {
-            /* The marker a template fills in is one token of its own: `<|ar|>` is a vocabulary
-             * entry, and encoding it as text splits it into the byte tokens for `<`, `|` and `>`. */
-            int32_t id = tok.find(language_text);
-            if (id >= 0) { out->tokens.push_back(id); continue; }
-            add(language_text, true);
-            continue;
+        size_t epos = 0;
+        while (epos < e.size()) {
+            size_t at = e.find('{', epos);
+            if (at == std::string::npos) at = e.size();
+            add(e.substr(epos, at - epos), true);
+            if (at == e.size()) break;
+            if (!e.compare(at, 9, "{context}")) {
+                add(context, false);
+                epos = at + 9;
+            } else if (!e.compare(at, 10, "{language}")) {
+                /* The marker a template fills in is one token of its own: `<|ar|>` is a vocabulary
+                 * entry, and encoding it as text splits it into the byte tokens for `<`, `|` and `>`. */
+                int32_t id = tok.find(language_text);
+                if (id >= 0) out->tokens.push_back(id);
+                else add(language_text, true);
+                epos = at + 10;
+            } else if (!e.compare(at, 7, "{audio}")) {
+                mm::Placed pl;
+                pl.item = item;
+                pl.tok = (int32_t)out->tokens.size();
+                out->tokens.insert(out->tokens.end(), item->expand.begin(), item->expand.end());
+                out->text += RAD_MEDIA_MARKER;
+                pm->items.push_back(std::move(pl));
+                placed = true;
+                epos = at + 7;
+            } else {
+                add("{", true);
+                epos = at + 1;
+            }
         }
-        if (!e.compare(at, 7, "{audio}")) {
-            mm::Placed pl;
-            pl.item = item;
-            pl.tok = (int32_t)out->tokens.size();
-            out->tokens.insert(out->tokens.end(), item->expand.begin(), item->expand.end());
-            out->text += RAD_MEDIA_MARKER;
-            pm->items.push_back(std::move(pl));
-            placed = true;
-            continue;
-        }
-        add(e, true);
         continue;
       }
         size_t at = t.find('{', pos);
@@ -300,7 +312,8 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
     const FormPart* file = req.part("file");
     if (!file || file->data.empty())
         return error_response(err_bad("file", "the audio file is missing or empty"), req.peer);
-    const std::string fmt = field("response_format").empty() ? "json" : field("response_format");
+    const std::string raw_fmt = field("response_format");
+    const std::string fmt = raw_fmt.empty() ? "json" : raw_fmt;
     if (fmt != "json" && fmt != "text" && fmt != "verbose_json")
         return error_response(err_unsupported("response_format",
                                               "json, text or verbose_json; not '" + fmt + "'"),
@@ -322,24 +335,41 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
                                   req.peer);
     }
     bool words = false;
-    for (const FormPart& p : req.form)
-        if ((p.name == "timestamp_granularities[]" || p.name == "timestamp_granularities") &&
-            trim(p.data) == "word") {
-            words = true;
+    bool saw_gran = false;
+    for (const FormPart& p : req.form) {
+        if (p.name != "timestamp_granularities[]" && p.name != "timestamp_granularities") continue;
+        const std::string g = trim(p.data);
+        if (g.empty()) continue;
+        saw_gran = true;
+        if (g == "word") {
             if (!deps_.mm->aligns_words())
                 return error_response(err_unsupported("timestamp_granularities",
                                                       "word timestamps are not produced; "
                                                       "verbose_json carries one segment a clip"),
                                       req.peer);
+            words = true;
+        } else if (g != "segment") {
+            ApiError e = err_bad("timestamp_granularities",
+                                 "expected 'word' or 'segment', not '" + g + "'");
+            e.supported = deps_.mm->aligns_words()
+                ? std::vector<std::string>{ "word", "segment" }
+                : std::vector<std::string>{ "segment" };
+            return error_response(e, req.peer);
         }
+    }
+    if (saw_gran && (stream || fmt != "verbose_json"))
+        return error_response(err_bad("timestamp_granularities",
+                                      "timestamp_granularities requires response_format "
+                                      "'verbose_json' without stream"),
+                              req.peer);
     std::string forced;
-    if (!field("language").empty()) {
-        forced = f.language_name(field("language"));
+    if (const std::string raw_lang = field("language"); !raw_lang.empty()) {
+        forced = f.language_name(raw_lang);
         if (forced.empty()) {
             std::string known;
             for (const auto& l : f.languages) known += (known.empty() ? "" : ", ") + l.first;
             return error_response(err_bad("language", "this model names no language '" +
-                                                          field("language") + "'; it knows " +
+                                                          raw_lang + "'; it knows " +
                                                           known),
                                   req.peer);
         }
@@ -375,6 +405,7 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
     b.id = random_id("tr-");
     b.created = (int64_t)std::time(nullptr);
     b.peer = req.peer;
+    b.trace = request_trace(req);
     b.n = 1;
     b.sp = SamplingParams{};
     b.sp.temp = 0.0f;
@@ -393,7 +424,8 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
         if (job->places > 0) { self->release(job->places); job->places = 0; }
     };
     /* Prepare and submit the next wave; false with `*err` set when it could not be. */
-    auto start_wave = [self, job, fp, wave](ApiError* err) -> bool {
+    const bool keep_items = words && !stream && fmt == "verbose_json";
+    auto start_wave = [self, job, fp, wave, keep_items](ApiError* err) -> bool {
         const size_t n = std::min(wave, job->cuts.size() - job->next);
         job->r = job->base;
         job->r.prompts.clear();
@@ -414,7 +446,7 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
                                            "slot");
                 return false;
             }
-            job->items.push_back(item);
+            if (keep_items) job->items.push_back(item);
             longest = std::max<int64_t>(longest, (int64_t)p.tokens.size());
             job->n_prompt += (int64_t)p.tokens.size();
             job->r.prompts.push_back(std::move(p));
@@ -454,6 +486,7 @@ HttpResponse Server::handle_transcription(const HttpRequest& req) {
         self->record(job->r, job->gens, overall);
         self->retire(job->gens);
         job->next += job->r.prompts.size();
+        job->r.prompts.clear();
         job->running = false;
         return overall != Finish::Error;
     };

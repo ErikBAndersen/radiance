@@ -156,7 +156,7 @@ Json yy_convert(yyjson_val* root, int64_t budget, int max_depth, bool* over, boo
             continue;
         }
         const size_t k = t == YYJSON_TYPE_ARR ? yyjson_arr_size(v) : yyjson_obj_size(v);
-        /* Children sit on the stack in reverse document order. */
+        /* Children sit on the stack in document order. */
         const size_t base = st.size() - k;
         Json d;
         if (t == YYJSON_TYPE_ARR) {
@@ -443,65 +443,79 @@ struct Dumper {
 
     void write_double(double d) { json_append_double(out, d); }
 
-    void write(const Json& j, int level) {
-        switch (j.type()) {
-        case Json::value_t::null: out += "null"; return;
-        case Json::value_t::boolean: out += j.get<bool>() ? "true" : "false"; return;
-        case Json::value_t::number_integer: {
-            char buf[24];
-            const auto r = std::to_chars(buf, buf + sizeof buf, j.get<int64_t>());
-            out.append(buf, r.ptr);
-            return;
-        }
-        case Json::value_t::number_unsigned: {
-            char buf[24];
-            const auto r = std::to_chars(buf, buf + sizeof buf, j.get<uint64_t>());
-            out.append(buf, r.ptr);
-            return;
-        }
-        case Json::value_t::number_float: write_double(j.get<double>()); return;
-        case Json::value_t::string: {
-            write_string(j.get_ref<const std::string&>());
-            return;
-        }
-        case Json::value_t::array: {
-            if (j.empty()) {
-                out += "[]";
+    void write(const Json& root) {
+        struct Frame {
+            Json::const_iterator it;
+            Json::const_iterator end;
+            int  level = 0;
+            bool is_obj = false;
+            bool first = true;
+        };
+        std::vector<Frame> stack;
+
+        auto emit_or_push = [&](const Json& j, int level) {
+            switch (j.type()) {
+            case Json::value_t::null: out += "null"; return;
+            case Json::value_t::boolean: out += j.get<bool>() ? "true" : "false"; return;
+            case Json::value_t::number_integer: {
+                char buf[24];
+                const auto r = std::to_chars(buf, buf + sizeof buf, j.get<int64_t>());
+                out.append(buf, r.ptr);
                 return;
             }
-            out += '[';
-            bool first = true;
-            for (const Json& e : j) {
-                if (!first) out += ',';
-                first = false;
-                newline_indent(level + 1);
-                write(e, level + 1);
-            }
-            newline_indent(level);
-            out += ']';
-            return;
-        }
-        case Json::value_t::object: {
-            if (j.empty()) {
-                out += "{}";
+            case Json::value_t::number_unsigned: {
+                char buf[24];
+                const auto r = std::to_chars(buf, buf + sizeof buf, j.get<uint64_t>());
+                out.append(buf, r.ptr);
                 return;
             }
-            out += '{';
-            bool first = true;
-            for (auto it = j.begin(); it != j.end(); ++it) {
-                if (!first) out += ',';
-                first = false;
-                newline_indent(level + 1);
-                write_string(it.key());
+            case Json::value_t::number_float: write_double(j.get<double>()); return;
+            case Json::value_t::string:
+                write_string(j.get_ref<const std::string&>());
+                return;
+            case Json::value_t::array:
+                if (j.empty()) {
+                    out += "[]";
+                    return;
+                }
+                out += '[';
+                stack.push_back(Frame{ j.begin(), j.end(), level, false, true });
+                return;
+            case Json::value_t::object:
+                if (j.empty()) {
+                    out += "{}";
+                    return;
+                }
+                out += '{';
+                stack.push_back(Frame{ j.begin(), j.end(), level, true, true });
+                return;
+            case Json::value_t::discarded:
+                throw Json::exception("json: cannot dump a discarded value");
+            }
+        };
+
+        emit_or_push(root, 0);
+        while (!stack.empty()) {
+            Frame& f = stack.back();
+            if (f.it == f.end) {
+                const int lvl = f.level;
+                const bool is_obj = f.is_obj;
+                stack.pop_back();
+                newline_indent(lvl);
+                out += is_obj ? '}' : ']';
+                continue;
+            }
+            if (!f.first) out += ',';
+            f.first = false;
+            const int child_level = f.level + 1;
+            newline_indent(child_level);
+            if (f.is_obj) {
+                write_string(f.it.key());
                 out += indent < 0 ? ":" : ": ";
-                write(*it, level + 1);
             }
-            newline_indent(level);
-            out += '}';
-            return;
-        }
-        case Json::value_t::discarded:
-            throw Json::exception("json: cannot dump a discarded value");
+            const Json& child = *f.it;
+            ++f.it;
+            emit_or_push(child, child_level);
         }
     }
 };
@@ -601,7 +615,7 @@ std::string Json::dump(int indent, char indent_char, bool ensure_ascii,
     d.indent_char = indent_char;
     d.ensure_ascii = ensure_ascii;
     d.eh = eh;
-    d.write(*this, 0);
+    d.write(*this);
     return std::move(d.out);
 }
 

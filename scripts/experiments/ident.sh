@@ -18,7 +18,7 @@
 # is worth bisecting. Byte identity across that boundary would need a pinned split count in the
 # fp8 GEMM, at a throughput cost for one M or the other.
 #
-#   P=8100 scripts/ident.sh          # against a server already up
+#   P=8100 scripts/experiments/ident.sh          # against a server already up
 P=${P:-8100}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/ident.XXXXXX"); trap 'rm -rf "$WORK"' EXIT INT TERM
 ask() {

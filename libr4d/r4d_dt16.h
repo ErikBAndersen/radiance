@@ -8,9 +8,22 @@
 #pragma once
 #include "r4d_common.h"
 
+/* AMDGPU builtins that take 16-bit vectors name their operand element type, and a vector of
+ * another element type is not converted to it: upstream LLVM 22 accepted any, LLVM 23 and later
+ * (llvm/llvm-project#176033) do not. Under a compiler that rejects them, RAD_HIP_STRICT_BUILTINS
+ * (CMake probes for it) declares each fragment as what its builtin names -- `short` for a bf16 WMMA
+ * operand, `_Float16` for an f16 one -- which is the same 16 bits: a fragment is only ever made by
+ * a union or a bit-cast and handed to the builtin. The other declarations of such operands in
+ * libr4d and libr2d are guarded the same way. */
+#if defined(RAD_HIP_STRICT_BUILTINS)
+typedef short    v8bf __attribute__((ext_vector_type(8)));
+typedef _Float16 v8hf __attribute__((ext_vector_type(8)));  // what the f16 WMMA builtin takes
+typedef _Float16 v2hf __attribute__((ext_vector_type(2)));  // what fdot2 takes
+#else
 typedef __bf16   v8bf __attribute__((ext_vector_type(8)));
 typedef __fp16   v8hf __attribute__((ext_vector_type(8)));  // what the f16 WMMA builtin takes
 typedef __fp16   v2hf __attribute__((ext_vector_type(2)));  // what cvt_pkrtz returns
+#endif
 
 // GROW = how many octaves the running row max may exceed the reference max before the accumulator
 // must be rescaled. p = 2^(s - m_ref) must stay inside the format, so GROW is log2(format max) with
@@ -28,6 +41,16 @@ template<> struct DT16<0> {                       // bf16: exponent range of f32
     }
     __device__ __forceinline__ static v8f wmma(frag a, frag b, v8f c) {
         return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+    }
+    /* Element e of a fragment holds one value's bits. Store through this: the element type is the
+     * builtin's, and where it is short (RAD_HIP_STRICT_BUILTINS) a direct store would convert the
+     * value to an integer instead of keeping its bits. */
+    __device__ __forceinline__ static void set(frag& f, int e, __bf16 x) {
+#if defined(RAD_HIP_STRICT_BUILTINS)
+        f[e] = __builtin_bit_cast(short, x);
+#else
+        f[e] = x;
+#endif
     }
     __device__ __forceinline__ static uint32_t pk(float x, float y) {
         return (uint32_t)f32_to_bf16(x) | ((uint32_t)f32_to_bf16(y) << 16);
@@ -51,17 +74,19 @@ template<> struct DT16<1> {                       // f16: 3 more mantissa bits, 
         return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
     }
     __device__ __forceinline__ static uint32_t pk(float x, float y) {
-        union { v2hf h; uint32_t u; } q; q.h = __builtin_amdgcn_cvt_pkrtz(x, y); return q.u;
+        union { v2hf h; uint32_t u; } q;
+        q.u = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(x, y)); return q.u;
     }
     __device__ __forceinline__ static uint32_t pkv(v2f x) {
         union { v2f f; float e[2]; } s; s.f = x;
-        union { v2hf h; uint32_t u; } q; q.h = __builtin_amdgcn_cvt_pkrtz(s.e[0], s.e[1]); return q.u;
+        union { v2hf h; uint32_t u; } q;
+        q.u = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(s.e[0], s.e[1])); return q.u;
     }
     // two bf16 in a dword -> two f16 in a dword. bf16->f32 is a shift, so this is 3 VALU.
     __device__ __forceinline__ static uint32_t from_bf16w(uint32_t w) {
         union { v2hf h; uint32_t u; } q;
-        q.h = __builtin_amdgcn_cvt_pkrtz(__builtin_bit_cast(float, w << 16),
-                                         __builtin_bit_cast(float, w & 0xffff0000u));
+        q.u = __builtin_bit_cast(uint32_t, __builtin_amdgcn_cvt_pkrtz(__builtin_bit_cast(float, w << 16),
+                                                                    __builtin_bit_cast(float, w & 0xffff0000u)));
         return q.u;
     }
 };

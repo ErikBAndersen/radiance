@@ -1,5 +1,6 @@
 /* r3d_dsa_token_score_lanes.hip -- dsa_token_score below 16 heads on gfx11 (NemoChonk's indexer has 4).
  *
+ * Long window=0 4-head rows use the key-sharing kernel below; other shapes use a thread a key.
  * r3d_ernie_dsa.hip's kernel scores sixteen heads a matrix tile; at 4 heads three quarters of it
  * would be padding. This one is a thread a key: the row's queries decoded once to f16 in LDS, a
  * tile of 256 keys staged through LDS as bytes, each key's codes decoded through a 256-entry
@@ -51,6 +52,149 @@ __global__ __launch_bounds__(64) void dsa_lanes_rebase_cu_kernel(const int32_t* 
         out[(long)i * os] = cu[(long)i * cs] - row0;
 }
 
+/* Long TP4 rows (four-head indexer). Note: four lanes cooperate on each key,
+ * so the 128-element FP8 dot product uses a 4-lane tree reduction rather than
+ * strict ascending scalar order (analogous to libr4d's WMMA scorer). */
+constexpr int kScThreads = 128;   /* 4 waves */
+constexpr int kScWaves   = 4;
+
+template <int NR, bool Packed = false>
+__global__ __launch_bounds__(kScThreads) void dsa_token_score_h4_kernel(
+    const uint8_t* __restrict__ q, const float* __restrict__ qs,
+    const float* __restrict__ gate, const uint8_t* __restrict__ cache,
+    const int32_t* __restrict__ bt, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, float* __restrict__ out, TokenScoreMeta m, int kstep) {
+    __shared__ float4 qa[NR * 4][32];
+    __shared__ float qs_s[NR * 4], gate_s[NR * 4];
+    __shared__ int   sh_seq[NR], sh_rem[NR];
+    __shared__ int   seq_k, rem_k;
+
+    const int tid  = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int wave = tid >> 5;
+    const int lr0  = (int)blockIdx.y * (Packed ? 1 : NR);
+    // Packed boundaries live on device. Launch one candidate per row, retaining
+    // only leaders at multiples of NR relative to this sequence's first local
+    // row. Clip the last group to the sequence even for ragged/partial batches.
+    if constexpr (Packed) {
+        const int sr = m.row0 + lr0;
+        int end = lr0 + 1;  // uncovered padding still needs a row of -infinity
+        for (int i = 0; i < m.seqs; ++i) {
+            const int begin = cu[(long)i * m.cur], next = cu[(long)(i + 1) * m.cur];
+            if (sr >= begin && sr < next) {
+                if ((sr - max(begin, m.row0)) % NR) return;
+                end = next - m.row0;
+                break;
+            }
+        }
+        m.rows = min(m.rows, end);
+    }
+    const int tb   = (int)blockIdx.x * kstep;
+    const int tend = (int)min((long)m.cols, (long)tb + kstep);
+
+    if (tid < NR) {
+        const int lr = lr0 + tid, sr = m.row0 + lr;
+        int s = -1;
+        if (lr < m.rows) {
+            for (int i = 0; i < m.seqs; ++i) {
+                if (sr >= cu[(long)i * m.cur] && sr < cu[(long)(i + 1) * m.cur]) {
+                    s = i;
+                    break;
+                }
+            }
+        }
+        const int p = (s >= 0) ? pos[(long)sr * m.pos_s] : -1;
+        sh_seq[tid] = (s >= 0 && p >= 0) ? s : -1;
+        const long rem_raw = (s >= 0 && p >= 0) ? max(0L, (long)p - m.window + 1) : 0L;
+        sh_rem[tid] = (int)min(rem_raw, (long)m.cols);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int sq = -1, rm = 0;
+        for (int k = 0; k < NR; ++k) {
+            sq = max(sq, sh_seq[k]);
+            rm = max(rm, sh_rem[k]);
+        }
+        seq_k = sq;
+        rem_k = rm;
+    }
+    __syncthreads();
+
+    const int seq = seq_k, rem = rem_k;
+    if (seq < 0 || rem <= 0 || tb >= rem) {
+        for (long tok = (long)tb + tid; tok < (long)tend; tok += kScThreads) {
+            for (int k = 0; k < NR; ++k)
+                if (lr0 + k < m.rows) out[(long)(lr0 + k) * m.op + tok] = -INFINITY;
+        }
+        return;
+    }
+
+    for (int s = tid; s < NR * 4; s += kScThreads) {
+        const int k = s >> 2, h = s & 3;
+        const bool ok = (lr0 + k < m.rows) && (sh_seq[k] >= 0);
+        qs_s[s]   = ok ? qs[(long)(lr0 + k) * m.qsr + (long)h * m.qsc] : 0.0f;
+        gate_s[s] = ok ? gate[(long)(lr0 + k) * m.gr + (long)h * m.gc] : 0.0f;
+    }
+    for (int s = wave; s < NR * 4; s += kScWaves) {
+        const int k = s >> 2, h = s & 3;
+        const bool ok = (lr0 + k < m.rows) && (sh_seq[k] >= 0);
+        const uint32_t w = ok ? bytes4(q + (long)(lr0 + k) * m.qr + (long)h * m.qh + lane * 4) : 0u;
+        qa[s][lane] = make_float4(r3dh_fp8::e4m3(w & 255),
+                                  r3dh_fp8::e4m3((w >> 8) & 255),
+                                  r3dh_fp8::e4m3((w >> 16) & 255),
+                                  r3dh_fp8::e4m3(w >> 24));
+    }
+    __syncthreads();
+
+    /* Four lanes cooperate on a key, so all four heads reduce with two shuffles.
+     * Each query vector is reused across 32 keys in the block. Each key vector
+     * is unpacked just once for all the heads and all NR queries. */
+    constexpr int width = 4;
+    const int sub = tid % width;
+    for (long tok = (long)tb + tid / width; tok < (long)tend; tok += kScThreads / width) {
+        const int page = tok < rem ? bt[(long)seq * m.btr + (long)(tok / m.bs) * m.btc] : -1;
+        if (page < 0 || page >= m.pages) {
+            if (sub == 0) {
+                for (int k = 0; k < NR; ++k)
+                    if (lr0 + k < m.rows) out[(long)(lr0 + k) * m.op + tok] = -INFINITY;
+            }
+            continue;
+        }
+        const uint8_t* key = cache + (long)page * m.kp + (long)(tok % m.bs) * m.kt;
+        float acc[NR * 4] = {};
+#pragma unroll 2
+        for (int c = sub; c < 32; c += width) {
+            const uint32_t kw = bytes4(key + c * 4);
+            const float4 v = make_float4(r3dh_fp8::e4m3(kw & 255),
+                                         r3dh_fp8::e4m3((kw >> 8) & 255),
+                                         r3dh_fp8::e4m3((kw >> 16) & 255),
+                                         r3dh_fp8::e4m3(kw >> 24));
+#pragma unroll
+            for (int i = 0; i < NR * 4; ++i) {
+                const float4 u = qa[i][c];
+                acc[i] += u.x * v.x + u.y * v.y + u.z * v.z + u.w * v.w;
+            }
+        }
+        const float sc = *(const float*)(key + 128);
+#pragma unroll
+        for (int k = 0; k < NR; ++k) {
+            if (lr0 + k >= m.rows) break;
+            float val = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const int i = k * 4 + h;
+                float d = acc[i];
+                d += __shfl_xor(d, 2, width);
+                d += __shfl_xor(d, 1, width);
+                val += fmaxf(d, 0.0f) * qs_s[i] * gate_s[i];
+            }
+            if (sub == 0)
+                out[(long)(lr0 + k) * m.op + tok] = tok < sh_rem[k] ? val * sc * m.norm : -INFINITY;
+        }
+    }
+}
+
+/* General 1..15-head portable scoring kernel: 1 row per block, 8 wave32 waves walking keys. */
 constexpr int kScoreThreads = 256;   /* a thread a key */
 constexpr int kScorePitch   = 132;   /* bytes a staged key: 128 codes + 4, 33 dwords (odd: no bank aliasing) */
 
@@ -270,6 +414,30 @@ extern "C" int r3d_rad_dsa_token_score_lanes(const RadArgs* a, RadStream s) {
                                  (long)cu.stride[0], (long)cu_part->stride[0],
                                  (int)cu.shape[0], (int)row0);
         if (rc != RAD_OK) return rc;
+    }
+
+    if (h == 4 && win == 0 && m.cols > 12288) {
+        // Only share decoded keys among queries using the same page table.
+        const bool packed = m.seqs > 1 && rows <= 24 && rows >= 2L * m.seqs;
+        const int nr = packed ? (rows >= 3L * m.seqs ? 3 : 2)
+                              : m.seqs != 1 ? 1 : rows >= 8 ? 8 : rows >= 4 ? 4 : 1;
+        const long gy = (rows + nr - 1) / nr;
+        const long candidates = packed ? rows : gy;
+        const long want_gx = std::max(1L, 512L / gy);
+        const long raw_step = (m.cols + want_gx - 1) / want_gx;
+        const int kstep = (int)std::min(1024L, ((raw_step + 31) / 32) * 32);
+        const unsigned gx = (unsigned)(((long)m.cols + kstep - 1) / kstep);
+#define SCORE_H4(NR, PACKED)                                                                            \
+        R3DH_EMIT(s, (dsa_token_score_h4_kernel<NR, PACKED>), dim3(gx, (unsigned)candidates), dim3(kScThreads), \
+                  0, (const uint8_t*)q.data, (const float*)qs.data, (const float*)gate.data,     \
+                  (const uint8_t*)cache.data, (const int32_t*)bt.data, (const int32_t*)pos.data, \
+                  (const int32_t*)cu.data, (float*)out.data, m, kstep)
+        if (packed && nr == 3) return SCORE_H4(3, true);
+        if (packed) return SCORE_H4(2, true);
+        if (nr == 8) return SCORE_H4(8, false);
+        if (nr == 4) return SCORE_H4(4, false);
+        return SCORE_H4(1, false);
+#undef SCORE_H4
     }
 
 #define TOKEN_SCORE_LAUNCH(HH)                                                                   \

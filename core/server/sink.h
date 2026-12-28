@@ -199,6 +199,8 @@ private:
     std::atomic<int32_t>  prog_done_{-1};
     std::atomic<int32_t>  prog_total_{0};
     std::atomic<int32_t>  prog_cached_{0};
+    std::atomic<uint64_t> prog_seq_{0};
+    uint64_t              prog_seen_{0};         /* consumer only: last progress update observed */
     std::vector<SinkAlt>  alts_;                 /* [capacity * alt_w_], parallel to ring_ */
     std::vector<int32_t>  alt_n_;                /* [capacity] */
     int                   alt_w_ = 0;

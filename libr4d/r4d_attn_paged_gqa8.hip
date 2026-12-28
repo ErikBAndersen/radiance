@@ -96,7 +96,7 @@ using std::max;
 #endif
 // K prefetch 2 at head_dim 256, as in the h256/gqa6 prefill (P_OPT there): 4 spills the m-tile
 // loop. The head_dim-128 set keeps prefetch 4, which fits.
-#define G8_P_OPT_256 3954187
+#define G8_P_OPT_256 (3954187 | O_KLATE)
 #define G8_P_OPT_128 3430923        // without O_KWIDE, prefetch 4
 #define G8_P_OPT_64  G8_P_OPT_128
 #define G8_D_TILE   16

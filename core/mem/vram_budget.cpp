@@ -23,14 +23,13 @@ int64_t to_mib_up(int64_t bytes) { return bytes > 0 ? (bytes + kMiB - 1) / kMiB 
  * has come in 4 MiB below what the driver later held, leaving the first kernel launches short of
  * headroom. Four times that, charged before anything is split. */
 constexpr int64_t kDriverDrift = 16 * kMiB;
-}  /* namespace */
 
 /* A rank's expert floor against the host room it actually gets: every expert (plus the slab's
  * spare slots) less what that room can hold, never more than all of them. The expert_vram_floor the
  * planner uses adds a two-unit churn cushion on top (core/place/planner.h); this check does not,
  * because that cushion is planning slack the engine runs without (a 32 GiB card at 492 experts ran
  * with its pool exactly full), and requiring it here refused a configuration that works. */
-static int64_t rank_expert_floor(int64_t experts, int64_t spare, int64_t room) {
+int64_t rank_expert_floor(int64_t experts, int64_t spare, int64_t room) {
     if (experts <= 0) return 0;
     const int64_t all = experts + spare;
     return std::min(all, std::max<int64_t>(all - room, 0));
@@ -38,7 +37,7 @@ static int64_t rank_expert_floor(int64_t experts, int64_t spare, int64_t room) {
 
 /* One buffer of the prefill staging ring: a layer's share of the experts left off the card
  * (`off` of `experts`), the most one step can see, RAD_ALIGN_UNIT-aligned. */
-static int64_t stage_buffer(int64_t off, int64_t experts, int64_t layer_max) {
+int64_t stage_buffer(int64_t off, int64_t experts, int64_t layer_max) {
     const double f = (double)off / (double)experts;
     return ((int64_t)std::ceil(f * (double)layer_max) + RAD_ALIGN_UNIT - 1) / RAD_ALIGN_UNIT *
            RAD_ALIGN_UNIT;
@@ -47,10 +46,34 @@ static int64_t stage_buffer(int64_t off, int64_t experts, int64_t layer_max) {
 /* The fraction of the paged (context) part of the ceiling the cache backs. The ceiling also
  * includes fixed recurrent and conv state (gigabytes per card on a hybrid model), which a ratio
  * over the whole ceiling would wrongly count as context. */
-static double paged_share(const VramBudget& b) {
+double paged_share(const VramBudget& b) {
     const double ctx = (double)(b.kv_ceiling - b.kv_fixed);
     return ctx > 0 ? std::max(0.0, (double)(b.kv - b.kv_fixed)) / ctx : 0.0;
 }
+
+int64_t rank_room(const Config& cfg, const VramFacts& f, size_t rank) {
+    return f.free - std::max(vram_budget_headroom_mib(cfg, rank) * kMiB, f.host_reserve);
+}
+
+/* The full-length sessions the ceiling prices: --max-num-seqs, or under a streamed
+ * --kv-host-tokens the sessions that budget holds (kvstream_id_blocks sizes the streamed group and
+ * its dense-read sibling for it, so the ceiling is the budget, not every sequence). */
+bool ceiling_budgeted(const Config& cfg) {
+    return cfg.kv_streams && cfg.kv_host_tokens > 0 && cfg.max_ctx > 0 &&
+           cfg.kv_host_tokens < cfg.max_seqs * cfg.max_ctx;
+}
+std::string ceiling_case(const Config& cfg) {
+    if (ceiling_budgeted(cfg))
+        return fmt("--kv-host-tokens %lld shared by %lld sequences of up to %lld tokens",
+                   (long long)cfg.kv_host_tokens, (long long)cfg.max_seqs, (long long)cfg.max_ctx);
+    return fmt("%lld sequences all at %lld tokens", (long long)cfg.max_seqs, (long long)cfg.max_ctx);
+}
+double ceiling_sessions(const Config& cfg) {
+    if (ceiling_budgeted(cfg)) return (double)cfg.kv_host_tokens / (double)cfg.max_ctx;
+    return (double)cfg.max_seqs;
+}
+
+}  /* namespace */
 
 int64_t vram_budget_headroom_mib(const Config& cfg, size_t rank) {
     if (rank < cfg.devices.size()) {
@@ -58,10 +81,6 @@ int64_t vram_budget_headroom_mib(const Config& cfg, size_t rank) {
         if (it != cfg.card_headroom_mib.end()) return std::max<int64_t>(it->second, 0);
     }
     return std::max<int64_t>(cfg.gpu_headroom_mib, 0);
-}
-
-static int64_t rank_room(const Config& cfg, const VramFacts& f, size_t rank) {
-    return f.free - std::max(vram_budget_headroom_mib(cfg, rank) * kMiB, f.host_reserve);
 }
 
 int64_t vram_budget_rank_spare_mib(const Config& cfg, const std::vector<VramFacts>& per_rank,
@@ -77,27 +96,11 @@ int64_t vram_budget_rank_spare_mib(const Config& cfg, const std::vector<VramFact
     return std::max<int64_t>((rank_room(cfg, per_rank[rank], rank) - least) / kMiB, 0);
 }
 
-/* The full-length sessions the ceiling prices: --max-num-seqs, or under a streamed
- * --kv-host-tokens the sessions that budget holds (kvstream_id_blocks sizes the streamed group and
- * its dense-read sibling for it, so the ceiling is the budget, not every sequence). */
-static bool ceiling_budgeted(const Config& cfg) {
-    return cfg.kv_streams && cfg.kv_host_tokens > 0 && cfg.max_ctx > 0 &&
-           cfg.kv_host_tokens < cfg.max_seqs * cfg.max_ctx;
-}
-static std::string ceiling_case(const Config& cfg) {
-    if (ceiling_budgeted(cfg))
-        return fmt("--kv-host-tokens %lld shared by %lld sequences of up to %lld tokens",
-                   (long long)cfg.kv_host_tokens, (long long)cfg.max_seqs, (long long)cfg.max_ctx);
-    return fmt("%lld sequences all at %lld tokens", (long long)cfg.max_seqs, (long long)cfg.max_ctx);
-}
-static double ceiling_sessions(const Config& cfg) {
-    if (ceiling_budgeted(cfg)) return (double)cfg.kv_host_tokens / (double)cfg.max_ctx;
-    return (double)cfg.max_seqs;
-}
+namespace {
 
 /* The resolver. `log` is false for vram_budget_trial, whose split may never be used, so its
  * refusals must not print as startup failures. */
-static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudget* out, bool log) {
+int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudget* out, bool log) {
     VramBudget b;
     if (per_rank.empty()) { if (out) *out = b; return RAD_OK; }
 
@@ -141,7 +144,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     /* One RAM ledger on a unified-memory device: the pinned host pools come off the same
      * bytes as the device pools. Every rank must agree the device is unified for the
      * charge to apply (the ranks share the host on one node). */
-    b.unified = !per_rank.empty();
+    b.unified = true;
     for (const VramFacts& f : per_rank) {
         b.unified = b.unified && f.unified;
         if (f.unified) b.host_pinned = std::max(b.host_pinned, f.host_pinned);
@@ -181,17 +184,25 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     }
     b.headroom = 0;
     bool shared = false;
-    if (!claimed) {
+    size_t bind = 0;
+    if (!claimed && b.capacity > 0) {
         int64_t least_room = INT64_MAX;
         for (size_t i = 0; i < per_rank.size(); ++i) {
-            const int64_t configured = vram_budget_headroom_mib(cfg, i) * kMiB;
-            shared = shared || per_rank[i].host_reserve > configured;
-            b.headroom = std::max(b.headroom, std::max(configured, per_rank[i].host_reserve));
-            least_room = std::min(least_room, rank_room(cfg, per_rank[i], i));
+            const int64_t room_i = rank_room(cfg, per_rank[i], i);
+            if (room_i < least_room ||
+                (room_i == least_room && per_rank[i].capacity < per_rank[bind].capacity)) {
+                least_room = room_i;
+                bind = i;
+            }
         }
-        /* Keep one common split, bounded by the card with least room after its own reserve.
-         * Express that bound as free + the largest reserve for the existing budget report. */
-        freeb = least_room + b.headroom;
+        /* Keep one common split bounded by the card with least room after its own reserve, and
+         * derive capacity/headroom/free consistently from that binding rank so a larger card's
+         * higher reserve cannot be charged against a smaller card's capacity. */
+        const int64_t configured = vram_budget_headroom_mib(cfg, bind) * kMiB;
+        shared = per_rank[bind].host_reserve > configured;
+        b.capacity = per_rank[bind].capacity;
+        b.headroom = std::max(configured, per_rank[bind].host_reserve);
+        freeb = per_rank[bind].free;
     }
 
     /* A device that reports no capacity has nothing to split, and inventing one is the inference
@@ -219,7 +230,11 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * `held_out` is taken back out: it is the engine's own allocation that the program does not
      * see (core/cvec.h's direction table), which the headroom already covers. */
     int64_t held_out = 0;
-    for (const VramFacts& f : per_rank) held_out = std::max(held_out, f.held_out);
+    if (!claimed) {
+        held_out = per_rank[bind].held_out;
+    } else {
+        for (const VramFacts& f : per_rank) held_out = std::max(held_out, f.held_out);
+    }
     b.already_held = std::max<int64_t>(b.capacity - freeb - held_out, 0);
 
     /* What is left after the fixed terms. */
@@ -241,6 +256,10 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
               "back: pass --gpu-headroom-mib and --host-pool-mib explicitly, and lower "
               "--max-num-batched-tokens (the logits rows scale with it).\n"
             : "";
+        const std::string host_line = b.host_pinned > 0
+            ? fmt("  host pinned        %10s   (unified memory: pinned host pools share RAM)\n",
+                  humanb(b.host_pinned).c_str())
+            : std::string();
         b.report = fmt(
             "VRAM does not cover the fixed costs before a single pool is sized:\n"
             "  card total         %10s\n"
@@ -251,13 +270,14 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             "  step staging       %10s   (block tables, media and KV tier staging)\n"
             "  hardware queues    %10s   (%d at %s each, measured, + resident queue scratch)\n"
             "  expert prefetch    %10s   (its ring of expert units and buffers)\n"
+            "%s"
             "  ------------------------------\n"
             "  short by           %10s\n"
             "%s",
             humanb(b.capacity).c_str(), humanb(b.already_held).c_str(), humanb(b.drift).c_str(),
             humanb(b.headroom).c_str(), humanb(b.arena).c_str(), humanb(b.staging).c_str(),
             humanb(b.queues).c_str(), b.n_queues, humanb(b.queue_bytes).c_str(),
-            humanb(b.prefetch).c_str(), humanb(-b.claimable).c_str(), how);
+            humanb(b.prefetch).c_str(), host_line.c_str(), humanb(-b.claimable).c_str(), how);
         if (*kld_hint) b.report += kld_hint;
         if (log) RAD_ERR("%s", b.report.c_str());
         if (out) *out = b;
@@ -266,22 +286,45 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
 
     /* ---- the static weights come off the top, as a floor ------------------------------------ */
     const int64_t want_statics = b.statics;
+    /* A dense, KV-less generator (no KV groups at all: a video/image model in the joint layout)
+     * has no cache to feed and no cache floor to protect, so under any placement its weights pool
+     * ends up the whole claimable (see the split below). --placement layer_offload changes nothing
+     * about that; what it adds is that the planner streams the tail of the layers that no longer
+     * fit (assign_layer_offload), staged one layer at a time -- which is why the warning below
+     * words itself that way under that placement alone. */
+    const bool no_kv = b.kv_ceiling == 0 && kv_one == 0;
+    const bool streams_layers =
+        cfg.placement == "layer_offload" && no_kv && want_statics > b.claimable;
+    /* Clamped to the card. For a KV-less model the part that does not fit comes back as elastic and
+     * joins the weights pool below, so that pool ends up the whole claimable whatever this takes
+     * off (no_kv, and the division that follows). */
     b.statics = std::min(b.statics, b.claimable);
     if (want_statics >= b.claimable && b.claimable > 0) {
         /* Not fatal: the planner demotes what does not fit and the model serves slowly. Warn so
          * the slowdown is explained at startup. */
-        if (log) RAD_WARN("the static (non-expert) weights alone want %s of the %s this card can "
-                          "give, so every expert streams from host memory and the KV cache gets "
-                          "nothing; use more cards or a smaller --max-num-batched-tokens",
-                          humanb(want_statics).c_str(), humanb(b.claimable).c_str());
+        if (log) {
+            if (streams_layers)
+                RAD_WARN("the static weights alone want %s of the %s this card can give: "
+                         "layer_offload keeps %s of them on the card and streams the tail of the "
+                         "layers that do not fit from the pinned host pool (--host-pool-mib), one "
+                         "layer at a time; a bigger --host-pool-mib, more cards, or a smaller "
+                         "--max-num-batched-tokens",
+                         humanb(want_statics).c_str(), humanb(b.claimable).c_str(),
+                         humanb(b.statics).c_str());
+            else if (cfg.placement != "layer_offload" || b.claimable <= kv_one)
+                RAD_WARN("the static (non-expert) weights alone want %s of the %s this card can "
+                         "give, so every expert streams from host memory and the KV cache gets "
+                         "nothing; use more cards or a smaller --max-num-batched-tokens",
+                         humanb(want_statics).c_str(), humanb(b.claimable).c_str());
+        }
     }
     /* An explicit --placement layer_offload keeps one --max-model-len sequence's cache ahead of the
      * static weights: the planner spills the layers that no longer fit to the pinned host pool and
      * stages them in each pass (assign_layer_offload). Otherwise a dense model whose weights
      * nearly fill the card could never hold one full-length sequence. */
     if (cfg.placement == "layer_offload" && kv_one > 0 && b.claimable - b.statics < kv_one) {
-        const int64_t spilled = b.statics - std::max<int64_t>(b.claimable - kv_one, 0);
-        b.statics -= spilled;
+        b.statics = std::max<int64_t>(b.claimable - kv_one, 0);
+        const int64_t spilled = want_statics - b.statics;
         if (log) RAD_INFO("layer_offload: %s of the static weights leave the card so one "
                           "--max-model-len sequence's cache (%s) fits",
                           humanb(spilled).c_str(), humanb(kv_one).c_str());
@@ -298,10 +341,15 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     /* ---- the rest is divided ---------------------------------------------------------------- */
     {
         /* An unset cache ceiling (plan_groups failed) bounds nothing. An expert ceiling of zero is
-         * real: weight_footprint always measures it. */
-        const int64_t kv_cap = b.kv_ceiling > 0 ? b.kv_ceiling : b.elastic;
+         * real: weight_footprint always measures it. A model with no KV groups at all has no
+         * cache to feed: the elastic is the weights' -- under layer_offload whatever does not fit
+         * the pool streams less of the model per step, and the cache keeps its 1 MiB floor. */
+        const int64_t kv_cap = no_kv ? 0 : (b.kv_ceiling > 0 ? b.kv_ceiling : b.elastic);
         int64_t kv = 0, exp = 0;
-        if (kv_cap + b.expert_ceiling <= b.elastic) {
+        if (no_kv) {
+            kv  = 0;
+            exp = std::min(b.expert_ceiling, b.elastic);
+        } else if (kv_cap + b.expert_ceiling <= b.elastic) {
             /* Both fit: nothing trades. */
             kv  = kv_cap;
             exp = b.expert_ceiling;
@@ -334,7 +382,10 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         b.experts  = exp;
         b.kv       = kv;
         b.weights  = b.statics + exp;
-        b.unusable = std::max<int64_t>(b.elastic - kv - exp, 0);
+        /* No KV groups: the elastic the experts did not take joins the weights pool instead of
+         * sitting in an empty cache, so nothing is unusable. */
+        if (no_kv) b.weights += b.elastic - exp;
+        b.unusable = no_kv ? 0 : std::max<int64_t>(b.elastic - kv - exp, 0);
     }
     /* The weights pool must exist even when empty (every weight read from the container's
      * mapping on the host backend), since the pools treat a zero budget as an unresolved one. One
@@ -365,21 +416,25 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * there, as in an even world. A world where a rank frees pool room (an attention-zero rank with
      * every expert resident) still sizes its rings per rank. */
     bool stage_from_experts = false;
-    /* When >2/3 of routed experts live in host RAM even with idle-KV lending on a single-pass
-     * prefill (max_tok <= 2048), SDMA staging is link-bound below zero-copy shader read bandwidth
-     * and steals ring VRAM from resident experts. Skipping the ring keeps its VRAM in b.experts
-     * while leaving decode arena lending active. Multi-pass prefills (max_tok > 2048) still stage
-     * each layer once across MoE passes. */
-    const int64_t max_on_card = std::min(
-        b.expert_ceiling, b.experts + (b.lends ? std::max<int64_t>(0, b.kv - kv_one) : 0));
-    const int64_t min_off_card = b.expert_ceiling - max_on_card;
+    /* When >2/3 of routed experts sit off the card at baseline residency on a single-pass prefill
+     * (max_tok <= 2048), SDMA staging is link-bound below zero-copy shader read bandwidth and
+     * steals ring VRAM from resident experts. Skipping the ring keeps its VRAM in b.experts while
+     * leaving decode arena lending active. Multi-pass prefills (max_tok > 2048) still stage each
+     * layer once across MoE passes. */
+    const int64_t gross_off_card = std::max<int64_t>(0, b.expert_ceiling - b.experts);
     const bool heavy_spill =
-        b.expert_ceiling > 0 && min_off_card * 3 > b.expert_ceiling * 2 && cfg.max_tok <= 2048;
-    const bool off_card = layer_max > 0 && b.expert_ceiling > b.experts && !heavy_spill;
-    if (log && layer_max > 0 && b.expert_ceiling > b.experts && heavy_spill)
-        RAD_INFO("prefill ring: skipped (%s of %s experts off-card on single-pass prefill; "
-                 "zero-copy streaming keeps the ring VRAM in resident experts)",
-                 humanb(min_off_card).c_str(), humanb(b.expert_ceiling).c_str());
+        b.expert_ceiling > 0 && gross_off_card * 3 > b.expert_ceiling * 2 && cfg.max_tok <= 2048;
+    const bool off_card =
+        cfg.prefill_staging && layer_max > 0 && b.expert_ceiling > b.experts && !heavy_spill;
+    if (log && layer_max > 0 && b.expert_ceiling > b.experts) {
+        if (!cfg.prefill_staging)
+            RAD_INFO("prefill ring: skipped (--prefill-staging off; "
+                     "pooled experts read in place, keeping the ring VRAM in resident experts)");
+        else if (heavy_spill)
+            RAD_INFO("prefill ring: skipped (%s of %s experts off-card on single-pass prefill; "
+                     "zero-copy streaming keeps the ring VRAM in resident experts)",
+                     humanb(gross_off_card).c_str(), humanb(b.expert_ceiling).c_str());
+    }
     const int64_t one =
         off_card ? stage_buffer(b.expert_ceiling - b.experts, b.expert_ceiling, layer_max) : 0;
     /* Engine::plan's own arithmetic for the per-rank rings, at the common split: true when some
@@ -411,7 +466,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                 b.stage = 2 * one;
                 b.experts -= b.stage;
                 stage_from_experts = true;
-                b.weights = b.statics + b.experts;
+                b.weights = std::max<int64_t>(b.statics + b.experts, kMiB);
             } else if (b.kv - 2 * one >= kv_one) {
                 b.stage = 2 * one;
                 b.kv   -= b.stage;
@@ -420,7 +475,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
             b.stage    = 2 * one;
             b.experts -= b.stage;
             stage_from_experts = true;
-            b.weights  = b.statics + b.experts;
+            b.weights  = std::max<int64_t>(b.statics + b.experts, kMiB);
         }
     }
 
@@ -473,6 +528,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
      * per-rank overflow, so a card that now holds all its experts gets none. Equal cards, an even
      * split, the default `off` and a fleet claim leave per_card empty, and every rank gets the same
      * split as before. */
+    size_t small_card = 0;
     if (cfg.per_card_budget == "on" && !claimed && per_rank.size() > 1 &&
         cfg.placement == "expert_tiered") {
         bool expert_uneven = false, cap_differs = false;
@@ -501,15 +557,14 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
              * is resident, and the largest even count it could hold fully resident with the common
              * cache: the number to give it in --expert-split. One line, only when the cards differ
              * and both sides of the split are stated here (facts[i].expert_count). */
-            size_t small = 0;
             for (size_t i = 1; i < per_rank.size(); ++i)
-                if (per_rank[i].capacity < per_rank[small].capacity) small = i;
-            const VramFacts& sf = per_rank[small];
-            const RankBudget& sr = b.per_card[small];
+                if (per_rank[i].capacity < per_rank[small_card].capacity) small_card = i;
+            const VramFacts& sf = per_rank[small_card];
+            const RankBudget& sr = b.per_card[small_card];
             if (sf.expert_count > 0 && sf.experts > 0) {
                 const int64_t bpe = sf.experts / sf.expert_count;   /* one expert, average */
                 const int64_t room = sr.claimable - sr.statics - sr.kv_mib * kMiB - sf.expert_spare;
-                b.per_card[small].suggested = vram_budget_suggested_experts(
+                b.per_card[small_card].suggested = vram_budget_suggested_experts(
                     room, bpe, std::max<int64_t>(sf.expert_least, 2));
             }
             /* The common cache must fit every card after that card's own fixed terms, its static
@@ -535,8 +590,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                      * engine would fit. */
                     const int64_t all = per_rank[i].statics + per_rank[i].experts +
                                         per_rank[i].expert_spare;
-                    const int64_t diff = std::max<int64_t>(0, all - b.per_card[i].weights_mib * kMiB);
-                    over[i] = (diff + kMiB - 1) / kMiB;
+                    over[i] = to_mib_up(all - b.per_card[i].weights_mib * kMiB);
                 }
                 const int64_t total_host_mib =
                     std::max<int64_t>(cfg.host_pool_mib, 0) * (int64_t)per_rank.size();
@@ -545,7 +599,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                     std::vector<int64_t> donor_cap(per_rank.size(), 0);
                     for (size_t i = 0; i < per_rank.size(); ++i) {
                         if (over[i] <= 0) continue;
-                        const int64_t stat_mib = (per_rank[i].statics + kMiB - 1) / kMiB;
+                        const int64_t stat_mib = to_mib_up(per_rank[i].statics);
                         donor_cap[i] = std::max<int64_t>(0, b.per_card[i].weights_mib - stat_mib);
                     }
                     /* As Engine::plan: any pool left after the overflows funds spare donor slots,
@@ -639,14 +693,22 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         humanb(b.statics).c_str(),
         "off the top: every rank's own shard, and not a share of anything",
         humanb(b.elastic).c_str(),
-        b.lends ? "the experts keep what the host pool cannot hold; the cache takes the rest\n"
-                  "                                  and lends what no live request holds to the "
-                  "expert slab"
-                : "no lender: the experts first, the cache at least one full-length sequence",
+        no_kv
+            ? "no KV groups: the weights take it all, and under layer_offload the part that\n"
+              "                                  does not fit the pool streams less of the model\n"
+              "                                  per step"
+            : b.lends
+            ? "the experts keep what the host pool cannot hold; the cache takes the rest\n"
+              "                                  and lends what no live request holds to the "
+              "expert slab"
+            : "no lender: the experts first, the cache at least one full-length sequence",
         humanb(b.experts).c_str(), 100.0 * (double)b.experts / ela,
         b.expert_ceiling == 0
-            ? " -- a dense model, so there is no expert plane for this share to fill and the\n"
-              "                                  cache took everything it could address"
+            ? (no_kv
+                   ? " -- a dense model with no KV groups, so this share is the weights' and\n"
+                     "                                  the cache keeps its 1 MiB floor"
+                   : " -- a dense model, so there is no expert plane for this share to fill and the\n"
+                     "                                  cache took everything it could address")
         : (b.experts >= b.expert_ceiling)
             ? " -- the whole expert plane is resident, so more would do nothing" : "",
         humanb(b.kv).c_str(), 100.0 * (double)b.kv / ela,
@@ -729,10 +791,7 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
          * could hold fully resident with the common cache -- the number to give it in
          * --expert-split. Printed only when both sides of the split are stated (facts
          * .expert_count), i.e. for a configured list. */
-        size_t small = 0;
-        for (size_t i = 1; i < b.per_card.size(); ++i)
-            if (b.per_card[i].capacity < b.per_card[small].capacity) small = i;
-        const RankBudget& sr = b.per_card[small];
+        const RankBudget& sr = b.per_card[small_card];
         if (sr.expert_count > 0) {
             const std::string holds =
                 sr.all_resident ? std::string("every one is resident, so none crosses its link")
@@ -744,16 +803,16 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                     "experts and %s. The most it could hold fully resident with the common %s cache "
                     "is %lld experts (even, and at least the routed-expert GEMM's floor): give it "
                     "that in --expert-split, the rest to the other ranks\n",
-                    small, humanb(sr.capacity).c_str(), (long long)sr.expert_count, holds.c_str(),
-                    humanb(sr.kv_mib * kMiB).c_str(), (long long)sr.suggested);
+                    small_card, humanb(sr.capacity).c_str(), (long long)sr.expert_count,
+                    holds.c_str(), humanb(sr.kv_mib * kMiB).c_str(), (long long)sr.suggested);
             else
                 b.report += fmt(
                     "    the smaller card is rank %zu (%s); it holds %lld of a layer's routed "
                     "experts and %s. It cannot hold even the routed-expert GEMM's least fully "
                     "resident with the common %s cache: give it no experts of its own and keep them "
                     "all on the larger cards, or free this card\n",
-                    small, humanb(sr.capacity).c_str(), (long long)sr.expert_count, holds.c_str(),
-                    humanb(sr.kv_mib * kMiB).c_str());
+                    small_card, humanb(sr.capacity).c_str(), (long long)sr.expert_count,
+                    holds.c_str(), humanb(sr.kv_mib * kMiB).c_str());
         }
     }
 
@@ -776,6 +835,8 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
     if (out) *out = b;
     return RAD_OK;
 }
+
+}  /* namespace */
 
 int vram_budget_resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudget* out) {
     return resolve(cfg, per_rank, out, true);
@@ -865,7 +926,7 @@ RankStage vram_budget_rank_stage(int64_t weights_mib, int64_t statics, int64_t e
     if (st.off_card <= 0) return st;   /* every expert resident: nothing to stage */
     const int64_t ring = 2 * stage_buffer(st.off_card, experts, layer_max);
     /* Whole MiB, rounded up, so the weights pool plus the ring stay within the pool it had. */
-    const int64_t cut = (ring + kMiB - 1) / kMiB;
+    const int64_t cut = to_mib_up(ring);
     if (cut > pool_room_mib || cut * kMiB >= on_card) {
         st.no_room = true;
         return st;
@@ -880,7 +941,7 @@ RankStage vram_budget_rank_stage(int64_t weights_mib, int64_t statics, int64_t e
  * plus the floor or the ceiling of the two elastic shares. */
 void vram_budget_need(const std::vector<VramFacts>& per_rank, int64_t* need, int64_t* want) {
     int64_t arena = 0, staging = 0, prefetch = 0, queues = 0, statics = 0, floor = 0, kv_one = 0,
-            experts = 0, kv_ceiling = 0, host_pinned = 0;
+            experts = 0, expert_spare = 0, kv_ceiling = 0, host_pinned = 0;
     for (const VramFacts& f : per_rank) {
         arena = std::max(arena, f.arena);
         staging = std::max(staging, f.staging);
@@ -890,13 +951,15 @@ void vram_budget_need(const std::vector<VramFacts>& per_rank, int64_t* need, int
         floor = std::max(floor, f.expert_floor);
         kv_one = std::max(kv_one, f.kv_one);
         experts = std::max(experts, f.experts);
+        expert_spare = std::max(expert_spare, f.expert_spare);
         kv_ceiling = std::max(kv_ceiling, f.kv_ceiling);
         if (f.unified) host_pinned = std::max(host_pinned, f.host_pinned);
     }
     const int64_t fixed = kDriverDrift + arena + staging + prefetch + queues + host_pinned + statics;
+    const int64_t exp_total = experts > 0 ? experts + expert_spare : 0;
     /* MiB of rounding on each pool, as resolve() rounds them up out of the claim. */
-    *need = fixed + std::min(floor, experts) + kv_one + 2 * kMiB;
-    *want = fixed + experts + std::max(kv_ceiling, kv_one) + 2 * kMiB;
+    *need = fixed + std::min(floor, exp_total) + kv_one + 2 * kMiB;
+    *want = fixed + exp_total + std::max(kv_ceiling, kv_one) + 2 * kMiB;
 }
 
 bool vram_budget_host_pool_split(const std::vector<int64_t>& overflow_mib, int64_t total_host_mib,

@@ -106,7 +106,8 @@ static rad_op affine_latent(RadBuilder* b, const RadModelMeta* meta, rad_buf fro
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    if (!b || !meta || !ctx || rad_build_slot(ctx) >= MAX_SLOTS) return RAD_E_INVAL;
+    if (!b || !meta || !ctx || rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
+        return RAD_E_INVAL;
     if (ctx->is_draft || ctx->world_size != 1 || ctx->rank != 0) return RAD_E_UNSUPPORTED;
     RAD_ARCH_TRY(check_format(meta));
     if (ctx->max_tok < kMaxPassRows) return RAD_E_SHAPE;
@@ -200,7 +201,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     d.shift_video = 5.0;
     d.step_text_rows = TextConditioning::prompt_rows;
     d.guidance = RAD_VIDEO_GUIDANCE_CFG;
-    // Wan-Video/Wan2.2 at 1ea34ff4, wan/configs/shared_config.py.
+    // Default negative prompt from Wan-Video/Wan2.2 (wan/configs/shared_config.py).
     d.default_negative = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，"
                          "整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，"
                          "画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，"
@@ -270,8 +271,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const bool guided = v.guidance_h[0] != 1.0f;
         const auto negative = guided
             ? brow_slice(m.velocities, kMaxVoxels, voxels, kChannels) : RAD_NONE;
-        if (m.denoiser.step(c, v, state, m.text.context(0, 0), positive) != RAD_OK) return;
-        if (guided && m.denoiser.step(c, v, state, m.text.context(0, 1), negative) != RAD_OK) return;
+        if (m.denoiser.step(c, v, state, m.text.context(0, 0), positive, true) != RAD_OK) return;
+        if (guided && m.denoiser.step(c, v, state, m.text.context(0, 1), negative, false) != RAD_OK) return;
         RAD_ISSUE_N(c, m.sample, voxels, positive,
                     praw(v.sched + RAD_VIDEO_UNIPC_COEFF_OFFSET, RAD_F32, rad_unipc::COUNT),
                     history, state, negative, guided ? praw(v.guidance, RAD_F32, 1) : RAD_NONE);

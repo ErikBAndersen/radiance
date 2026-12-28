@@ -75,6 +75,8 @@ struct AttnWire {
     rad_buf qa = 0;       /* [T, q_lora] q_a's output, normed in place (HF's q_resid) */
     rad_buf qa_raw = 0;   /* [T, q_lora] q_a's output in front of a fused norm (Attn::qfuse); declared
                              by the first layer that fuses */
+    rad_buf q_whole = 0;  /* [T, H, nope + R] a q_b kept whole (Attn::q_b); declared by the first
+                             layer that has one */
     rad_buf q_nope = 0;   /* [T, H*nope] */
     rad_buf q_rope = 0;   /* [T, H*R] rotated in place */
     rad_buf row = 0;      /* [T, L + R] the cache row */
@@ -134,6 +136,12 @@ struct Attn {
     rad_buf xa = 0, ya = 0;
     rad_kvgroup kv = 0;
     Lin q_a{}, q_nope{}, q_rope{}, kv_a{}, gate{}, out{};
+    /* q_b as one linear, where its form does not cut inside a head: block fp8 keeps a scale a 128
+     * rows, a whole head's nope and rope parts, so the GEMM runs over whole heads and its output is
+     * copied apart (as the draft layers do). */
+    Lin q_b{};
+    bool q_one = false;
+    rad_op op_qb_n = 0, op_qb_r = 0;
     rad_weight qa_gain = 0, kv_gain = 0, post_gain = 0, kv_b = 0, sinks = 0;
     rad_op op_qa_norm = 0, op_kv_norm = 0, op_q_rope = 0, op_k_rope = 0, op_store = 0;
     /* The q residual's norm writes q_nope's and q_rope's rotated int8 codes in its pass
@@ -222,9 +230,25 @@ struct Attn {
             }
             return RAD_OK;
         };
-        RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_nope.weight", l), 0, N));
-        RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_rope.weight", l), N, R));
-        q_nope.mapped = q_rope.mapped = true;
+        /* Asked whole first: a scale block over the rows of both parts (block fp8) keeps q_b one
+         * weight. The parts are not mapped then, since rad-convert reports every name it was asked
+         * for and could not plan. A container with the parts knows no whole q_b. */
+        const char* qbn = nm.f("blk.%d.attn_q_b.weight", l);
+        {
+            RadEncoding e{};
+            RAD_ARCH_TRY(map_copy(b, qbn, qsrc));
+            q_one = false;
+            if (weight_enc(b, qbn, &e))
+                for (int i = 1; i < e.n_planes; ++i)
+                    q_one = q_one || (e.plane[i].kind == RAD_PLANE_TILED && e.plane[i].block[0] > 1 &&
+                                      (N % e.plane[i].block[0] || R % e.plane[i].block[0]));
+            q_b.mapped = q_one;
+        }
+        if (!q_one) {
+            RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_nope.weight", l), 0, N));
+            RAD_ARCH_TRY(part(nm.f("blk.%d.attn_q_rope.weight", l), N, R));
+        }
+        q_nope.mapped = q_rope.mapped = !q_one;
 
         /* The int8 inputs (Lin::feed): q_a, kv_a and the gate read the attention norm's output,
          * q_nope and q_rope the normed q residual; each group quantises once. Where both q_b
@@ -269,10 +293,24 @@ struct Attn {
         if (qfuse) q_nope.fed_codes = q_rope.fed_codes = &qcodes;
         q_nope.lead = "q_res";
         q_rope.feed = &q_nope;
-        RAD_ARCH_TRY(q_nope.declare(b, nm, g, nm.f("blk.%d.attn_q_nope", l), H * N, s.q_lora,
-                                    RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_nope));
-        RAD_ARCH_TRY(q_rope.declare(b, nm, g, nm.f("blk.%d.attn_q_rope", l), H * R, s.q_lora,
-                                    RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_rope));
+        if (q_one) {
+            if (!wire.q_whole) {
+                wire.q_whole = decl_b(b, nm.f("%s.q_b", sliding ? "sliding" : "sparse"), RAD_BF16,
+                                      { T, H, a.qk() });
+                if (!wire.q_whole) return RAD_E_INVAL;
+            }
+            w.q_whole = wire.q_whole;
+            RAD_ARCH_TRY(q_b.declare(b, nm, g, nm.f("blk.%d.attn_q_b", l), H * a.qk(), s.q_lora,
+                                     RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_whole));
+            op_qb_n = decl_copy(b, T, H * N, RAD_BF16, w.q_whole, w.q_nope);
+            op_qb_r = decl_copy(b, T, H * R, RAD_BF16, w.q_whole, w.q_rope);
+            HY4_NEED(op_qb_n && op_qb_r, "cast");
+        } else {
+            RAD_ARCH_TRY(q_nope.declare(b, nm, g, nm.f("blk.%d.attn_q_nope", l), H * N, s.q_lora,
+                                        RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_nope));
+            RAD_ARCH_TRY(q_rope.declare(b, nm, g, nm.f("blk.%d.attn_q_rope", l), H * R, s.q_lora,
+                                        RAD_SHARD_ROW, grp, { qsrc }, act(w.qa), w.q_rope));
+        }
         q_nope.fed_codes = q_rope.fed_codes = nullptr;   /* `qcodes` moves with the layer */
 
         /* kv_a's rows are the latent then the shared rotary key (`kv_a_proj_with_mqa`). */
@@ -311,7 +349,7 @@ struct Attn {
         /* The row's norm, the key part's rotary and the store as one op, where a library has it and
          * nothing reads between them (the taps); declared after kv_store, whose block size the group
          * takes. The streamed store and the staged pass keep the three. */
-        if (!taps_on() && rad_op_declared(b, "mla_row_norm_rope_store")) {
+        if (!ki8 && !taps_on() && rad_op_declared(b, "mla_row_norm_rope_store")) {
             op_row_front =
                 sec && *sec
                     ? mk_opt(b, "mla_row_norm_rope_store",
@@ -593,8 +631,18 @@ struct Attn {
             else
                 RAD_ISSUE_N(c, op_qa_norm, M, brows(qa_out, M), RAD_W(qa_gain), brows(w.qa, M));
             t_q_resid.step(c, brows(w.qa, M), M);
-            q_nope.step(c, act(w.qa), w.q_nope, M);
-            q_rope.step(c, act(w.qa), w.q_rope, M);
+            if (q_one) {
+                q_b.step(c, act(w.qa), w.q_whole, M);
+                RadOperand qn = brows(w.q_whole, M), qr = qn;
+                qn.cols = a.qk_nope;
+                qr.offset = a.qk_nope;
+                qr.cols = a.qk_rope;
+                RAD_ISSUE_N(c, op_qb_n, M, qn, brows(w.q_nope, M));
+                RAD_ISSUE_N(c, op_qb_r, M, qr, brows(w.q_rope, M));
+            } else {
+                q_nope.step(c, act(w.qa), w.q_nope, M);
+                q_rope.step(c, act(w.qa), w.q_rope, M);
+            }
         }
         kv_a.step(c, act(xa), w.row, T);
         const RadOperand rpos = rope_pos_of(s, batch, T);
@@ -802,13 +850,13 @@ struct Attn {
                         brow_slice(w.gate, g0, T - g0, vw), brow_slice(w.ag, g0, T - g0, vw));
         }
         out.step(c, act(w.ag), w.o, T, 0, 0, -1, fused_q);
+        /* After every attention launch of this layer (core/kvstream/stage.h). */
+        if (kb && kb->stream) kv_stage_next(c, kv, layer);
         if (fused_tail) return;
         issue_all_reduce(c, op_ar, w.o, T, s.n_embd);
         t_o_proj.step(c, brows(w.o, T), T);
         RAD_ISSUE_N(c, op_post_norm, T, brows(w.o, T), RAD_W(post_gain), brows(ya, T));
         t_out.step(c, brows(ya, T), T);
-        /* After every attention launch of this layer (core/kvstream/stage.h). */
-        if (kb && kb->stream) kv_stage_next(c, kv, layer);
     }
     void tail_taps(RadCtx* c, int64_t T) const {
         t_o_proj.step(c, brows(w.o, T), T);

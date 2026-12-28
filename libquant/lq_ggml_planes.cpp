@@ -529,6 +529,26 @@ void pack_q8_0(const uint8_t* const* row, int64_t nb, void* v) {
     }
 }
 
+/* q5_1: value j's low four bits are the low nibble of qs[j] (j < 16) or the high one of
+ * qs[j - 16], its fifth bit j of qh; m is the min plane negated back. */
+void pack_q5_1(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q5_1* b = (block_q5_1*)v;
+    BitsIn c(row[0]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_q5_1& x = b[i];
+        uint32_t qh = 0;
+        std::memset(x.qs, 0, sizeof x.qs);
+        for (int j = 0; j < QK5_1; ++j) {
+            const uint32_t q = c.get(5);
+            x.qs[j % 16] |= (uint8_t)(j < 16 ? (q & 15) : (q & 15) << 4);
+            qh |= ((q >> 4) & 1u) << j;
+        }
+        for (int k = 0; k < 4; ++k) x.qh[k] = (uint8_t)(qh >> (8 * k));
+        x.d = get16(row[1], i);
+        x.m = (uint16_t)(get16(row[2], i) ^ 0x8000u);
+    }
+}
+
 void pack_iq4_nl(const uint8_t* const* row, int64_t nb, void* v) {
     block_iq4_nl* b = (block_iq4_nl*)v;
     for (int64_t i = 0; i < nb; ++i) {
@@ -547,6 +567,27 @@ inline void k4_put_scale_min(int j, uint32_t d, uint32_t m, uint8_t* q) {
         q[j + 4] = (uint8_t)((d & 0xF) | (m & 0xF) << 4);
         q[j - 4] = (uint8_t)((q[j - 4] & 63) | (d >> 4) << 6);
         q[j] = (uint8_t)((q[j] & 63) | (m >> 4) << 6);
+    }
+}
+
+void pack_q4_K(const uint8_t* const* row, int64_t nb, void* v) {
+    block_q4_K* b = (block_q4_K*)v;
+    BitsIn s(row[1]), m(row[3]);
+    for (int64_t i = 0; i < nb; ++i) {
+        block_q4_K& x = b[i];
+        std::memset(x.qs, 0, sizeof x.qs);
+        std::memset(x.scales, 0, sizeof x.scales);
+        for (int k = 0; k < QK_K; ++k) {
+            const uint32_t q = nib(row[0], QK_K * i + k);
+            uint8_t& lo = x.qs[32 * (k / 64) + k % 32];
+            lo |= (uint8_t)((k % 64) < 32 ? q : q << 4);
+        }
+        for (int j = 0; j < QK_K / 32; ++j) {
+            const uint32_t sc = s.get(6), mn = m.get(6);
+            k4_put_scale_min(j, sc, mn, x.scales);
+        }
+        x.d = get16(row[2], i);
+        x.dmin = get16(row[4], i);
     }
 }
 
@@ -603,7 +644,8 @@ void pack_iq2_xxs(const uint8_t* const* row, int64_t nb, void* v) {
                 a0 |= (uint32_t)row[0][32 * i + 4 * ib32 + l] << 8 * l;
                 a1 |= (uint32_t)(row[2][32 * i + 4 * ib32 + l] & 127u) << 7 * l;
             }
-            a1 |= ((s.get(5) - 1u) / 2u) << 28;
+            const uint32_t sc = s.get(5);
+            a1 |= ((sc >= 1u ? (sc - 1u) / 2u : 0u) & 15u) << 28;
             uint16_t* q = b[i].qs + 4 * ib32;
             q[0] = (uint16_t)a0;
             q[1] = (uint16_t)(a0 >> 16);
@@ -623,7 +665,8 @@ void pack_iq3_xxs(const uint8_t* const* row, int64_t nb, void* v) {
             uint32_t a = 0;
             for (int l = 0; l < 4; ++l)
                 a |= (uint32_t)(row[2][32 * i + 4 * ib32 + l] & 127u) << 7 * l;
-            a |= ((s.get(5) - 1u) / 2u) << 28;
+            const uint32_t sc = s.get(5);
+            a |= ((sc >= 1u ? (sc - 1u) / 2u : 0u) & 15u) << 28;
             std::memcpy(b[i].qs + QK_K / 4 + 4 * ib32, &a, sizeof a);
         }
         b[i].d = get16(row[4], i);
@@ -641,7 +684,8 @@ void pack_iq1_s(const uint8_t* const* row, int64_t nb, void* v) {
                 b[i].qs[4 * ib + l] = (uint8_t)code;
                 h |= ((code >> 8) & 7u) << 3 * l;
             }
-            h |= ((s.get(4) - 1u) / 2u & 7u) << 12;
+            const uint32_t sc = s.get(4);
+            h |= ((sc >= 1u ? (sc - 1u) / 2u : 0u) & 7u) << 12;
             if (get16(row[4], (QK_K / 32) * i + ib) == iq1_zero(true)) h |= 0x8000u;
             b[i].qh[ib] = (uint16_t)h;
         }
@@ -651,7 +695,9 @@ void pack_iq1_s(const uint8_t* const* row, int64_t nb, void* v) {
 
 struct PackEntry { ggml_type type; PackFn fn; };
 const PackEntry kPacks[] = {
+    { GGML_TYPE_Q5_1,    pack_q5_1 },
     { GGML_TYPE_Q8_0,    pack_q8_0 },
+    { GGML_TYPE_Q4_K,    pack_q4_K },
     { GGML_TYPE_Q5_K,    pack_q5_K },
     { GGML_TYPE_Q6_K,    pack_q6_K },
     { GGML_TYPE_IQ4_NL,  pack_iq4_nl },
@@ -660,31 +706,31 @@ const PackEntry kPacks[] = {
     { GGML_TYPE_IQ1_S,   pack_iq1_s },
 };
 
+const PlaneKind kPlaneKinds[] = {
+    { "q4_0",    GGML_TYPE_Q4_0,    QK4_0,  sizeof(block_q4_0),    unpack_q4_0,    "ggml_q4_0"    },
+    { "q4_1",    GGML_TYPE_Q4_1,    QK4_1,  sizeof(block_q4_1),    unpack_q4_1,    "ggml_q4_1"    },
+    { "q5_0",    GGML_TYPE_Q5_0,    QK5_0,  sizeof(block_q5_0),    unpack_q5_0,    "ggml_q5_0"    },
+    { "q5_1",    GGML_TYPE_Q5_1,    QK5_1,  sizeof(block_q5_1),    unpack_q5_1,    "ggml_q5_1"    },
+    { "q8_0",    GGML_TYPE_Q8_0,    QK8_0,  sizeof(block_q8_0),    unpack_q8_0,    "ggml_q8_0"    },
+    { "q2_K",    GGML_TYPE_Q2_K,    QK_K,   sizeof(block_q2_K),    unpack_q2_K,    "ggml_q2_K"    },
+    { "q3_K",    GGML_TYPE_Q3_K,    QK_K,   sizeof(block_q3_K),    unpack_q3_K,    "ggml_q3_K"    },
+    { "q4_K",    GGML_TYPE_Q4_K,    QK_K,   sizeof(block_q4_K),    unpack_q4_K,    "ggml_q4_K"    },
+    { "q5_K",    GGML_TYPE_Q5_K,    QK_K,   sizeof(block_q5_K),    unpack_q5_K,    "ggml_q5_K"    },
+    { "q6_K",    GGML_TYPE_Q6_K,    QK_K,   sizeof(block_q6_K),    unpack_q6_K,    "ggml_q6_K"    },
+    { "iq4_nl",  GGML_TYPE_IQ4_NL,  QK4_NL, sizeof(block_iq4_nl),  unpack_iq4_nl,  "ggml_iq4_nl"  },
+    { "iq4_xs",  GGML_TYPE_IQ4_XS,  QK_K,   sizeof(block_iq4_xs),  unpack_iq4_xs,  "ggml_iq4_xs"  },
+    { "iq2_xxs", GGML_TYPE_IQ2_XXS, QK_K,   sizeof(block_iq2_xxs), unpack_iq2_xxs, "ggml_iq2_xxs" },
+    { "iq2_xs",  GGML_TYPE_IQ2_XS,  QK_K,   sizeof(block_iq2_xs),  unpack_iq2_xs,  "ggml_iq2_xs"  },
+    { "iq2_s",   GGML_TYPE_IQ2_S,   QK_K,   sizeof(block_iq2_s),   unpack_iq2_s,   "ggml_iq2_s"   },
+    { "iq3_xxs", GGML_TYPE_IQ3_XXS, QK_K,   sizeof(block_iq3_xxs), unpack_iq3_xxs, "ggml_iq3_xxs" },
+    { "iq3_s",   GGML_TYPE_IQ3_S,   QK_K,   sizeof(block_iq3_s),   unpack_iq3_s,   "ggml_iq3_s"   },
+    { "iq1_s",   GGML_TYPE_IQ1_S,   QK_K,   sizeof(block_iq1_s),   unpack_iq1_s,   "ggml_iq1_s"   },
+    { "iq1_m",   GGML_TYPE_IQ1_M,   QK_K,   sizeof(block_iq1_m),   unpack_iq1_m,   "ggml_iq1_m"   },
+};
+
 }  /* namespace */
 
 /* ================================================================== the types */
-
-const PlaneKind kPlaneKinds[] = {
-    { "q4_0",    GGML_TYPE_Q4_0,    QK4_0,  sizeof(block_q4_0),    unpack_q4_0 },
-    { "q4_1",    GGML_TYPE_Q4_1,    QK4_1,  sizeof(block_q4_1),    unpack_q4_1 },
-    { "q5_0",    GGML_TYPE_Q5_0,    QK5_0,  sizeof(block_q5_0),    unpack_q5_0 },
-    { "q5_1",    GGML_TYPE_Q5_1,    QK5_1,  sizeof(block_q5_1),    unpack_q5_1 },
-    { "q8_0",    GGML_TYPE_Q8_0,    QK8_0,  sizeof(block_q8_0),    unpack_q8_0 },
-    { "q2_K",    GGML_TYPE_Q2_K,    QK_K,   sizeof(block_q2_K),    unpack_q2_K },
-    { "q3_K",    GGML_TYPE_Q3_K,    QK_K,   sizeof(block_q3_K),    unpack_q3_K },
-    { "q4_K",    GGML_TYPE_Q4_K,    QK_K,   sizeof(block_q4_K),    unpack_q4_K },
-    { "q5_K",    GGML_TYPE_Q5_K,    QK_K,   sizeof(block_q5_K),    unpack_q5_K },
-    { "q6_K",    GGML_TYPE_Q6_K,    QK_K,   sizeof(block_q6_K),    unpack_q6_K },
-    { "iq4_nl",  GGML_TYPE_IQ4_NL,  QK4_NL, sizeof(block_iq4_nl),  unpack_iq4_nl },
-    { "iq4_xs",  GGML_TYPE_IQ4_XS,  QK_K,   sizeof(block_iq4_xs),  unpack_iq4_xs },
-    { "iq2_xxs", GGML_TYPE_IQ2_XXS, QK_K,   sizeof(block_iq2_xxs), unpack_iq2_xxs },
-    { "iq2_xs",  GGML_TYPE_IQ2_XS,  QK_K,   sizeof(block_iq2_xs),  unpack_iq2_xs },
-    { "iq2_s",   GGML_TYPE_IQ2_S,   QK_K,   sizeof(block_iq2_s),   unpack_iq2_s },
-    { "iq3_xxs", GGML_TYPE_IQ3_XXS, QK_K,   sizeof(block_iq3_xxs), unpack_iq3_xxs },
-    { "iq3_s",   GGML_TYPE_IQ3_S,   QK_K,   sizeof(block_iq3_s),   unpack_iq3_s },
-    { "iq1_s",   GGML_TYPE_IQ1_S,   QK_K,   sizeof(block_iq1_s),   unpack_iq1_s },
-    { "iq1_m",   GGML_TYPE_IQ1_M,   QK_K,   sizeof(block_iq1_m),   unpack_iq1_m },
-};
 
 PackFn pack_of(uint32_t type) {
     for (const PackEntry& e : kPacks)

@@ -46,7 +46,7 @@ __global__ void validate(const int* x, int64_t stride, int64_t plane, int M, int
             if (ok) p += h * w;
         }
     }
-    if (!ok) __builtin_trap();
+    if (!ok) return;
     *valid = 1;
 }
 

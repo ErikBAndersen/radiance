@@ -132,6 +132,7 @@ void Sink::set_prompt_progress(int32_t processed, int32_t total, int32_t cached)
     prog_total_.store(total, std::memory_order_release);
     prog_cached_.store(cached, std::memory_order_release);
     prog_done_.store(processed, std::memory_order_release);
+    prog_seq_.fetch_add(1, std::memory_order_seq_cst);
     notify();
 }
 
@@ -178,14 +179,23 @@ bool Sink::wait(int timeout_ms) {
     auto ready = [&] {
         return head_.load(std::memory_order_acquire) != tail_.load(std::memory_order_relaxed)
             || finish_.load(std::memory_order_acquire) != (int)Finish::None
-            || cancel_.load(std::memory_order_acquire);
+            || cancel_.load(std::memory_order_acquire)
+            || prog_seq_.load(std::memory_order_acquire) != prog_seen_;
     };
-    if (ready()) return true;
+    auto ack_progress = [&] {
+        prog_seen_ = prog_seq_.load(std::memory_order_acquire);
+    };
+    if (ready()) {
+        ack_progress();
+        return true;
+    }
     std::unique_lock<std::mutex> lk(m_);
     asleep_.store(true, std::memory_order_seq_cst);
     cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), ready);
     asleep_.store(false, std::memory_order_relaxed);
-    return ready();
+    const bool ok = ready();
+    if (ok) ack_progress();
+    return ok;
 }
 
 bool Sink::wait_done(int timeout_ms) {

@@ -139,6 +139,22 @@ static inline int rad_yarn_valid(const RadYarn* y) {
         (y->factor >= 1.0f && isfinite(y->low) && isfinite(y->high) && y->high >= y->low &&
          isfinite(y->magnitude) && y->magnitude > 0.0f));
 }
+
+static inline RadLlama3 rad_llama3_args(const RadArgs* a) {
+    RadLlama3 l = { 0.0f, 0.0f, 0.0f, 0.0f };
+    l.factor = (float)rad_args_getf_or(a, "llama3_factor", 0.0);
+    if (l.factor == 0.0f) return l;
+    l.low  = (float)rad_args_getf_or(a, "llama3_low", 0.0);
+    l.high = (float)rad_args_getf_or(a, "llama3_high", 0.0);
+    l.orig = (float)rad_args_getf_or(a, "llama3_orig", 0.0);
+    return l;
+}
+
+static inline int rad_llama3_valid(const RadLlama3* l) {
+    return isfinite(l->factor) &&
+           (l->factor == 0.0f || (l->factor >= 1.0f && l->low > 0.0f && l->high > l->low &&
+                                  isfinite(l->high) && l->orig > 0.0f && isfinite(l->orig)));
+}
 #endif
 
 #endif

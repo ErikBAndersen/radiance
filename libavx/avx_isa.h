@@ -130,7 +130,7 @@ int         avx_par_force(int threads);
     X(dequant)              X(quant_cols_fp8)       X(had_quant_act_i8g)    X(dequant_w4)         \
     X(rmsnorm_quant_fp8)    X(gated_quant_fp8)      X(relu2_clamped_quant_fp8)                    \
     X(relu2_clamped_had_quant_i8g)                  X(wres_read_had_quant_i8g)                    \
-    X(gdp_gate_norm_had_quant_i8g)                                                                \
+    X(gdp_gate_norm_had_quant_i8g)                  X(had_rotate)                                 \
     /* ---- gemm and the vocabulary edges */                                                      \
     X(gemm_nt)              X(gemm_nt_multi)        X(gemm_nt_bias)         X(gemm_nt_q)          \
     X(gemm_nt_q_bias)       X(gemm_nt_q_gated)      X(gemm_nt_q_quant_fp8)  X(gemm_nt_q_relu2_had_i8g) \
@@ -176,6 +176,8 @@ int         avx_par_force(int threads);
     /* ---- video generation */                                                                   \
     X(rms_mod)              X(rms_mod_had_quant_i8g) X(flow_x0_step)        X(patch_unfold)       \
     X(vtile_gather)         X(vtile_stitch)         X(grid_pos3)            X(vsa_select)         \
+    X(sol_gather)           X(sol_pos3)             X(sol_cu)               X(sol_stitch)         \
+    X(sol_perm)             X(sol_unperm)           X(sol_wcu)              X(sol_qkv_perm)       \
     X(attn_vsa)             X(conv3d_ndhwc)         X(group_norm)           X(tconv_dw)           \
     X(seg_groupnorm)                                                                    \
     X(resize_bilinear)      X(patch_fold)           X(flow_renoise)         X(flow_res_multistep) \

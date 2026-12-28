@@ -1,7 +1,6 @@
 /* ctx.cpp -- the run phase outside the hot path: arena and plan bring-up, the step driver, the
  * routing handoff and opt-in per-op timing. The hot path is issue.cpp.
  */
-#include <vector>
 #include "ctx.h"
 #include "kvstream/bind.h"
 #include "kvstream/stage.h"
@@ -11,9 +10,10 @@
 #include "../device/aql.h"
 
 #include <algorithm>
-#include <cstring>
 #include <cstdlib>
+#include <cstring>
 #include <string>
+#include <vector>
 
 namespace rad {
 
@@ -87,8 +87,7 @@ void Ctx::shutdown() {
     if (stream_) rad_stream_sync(stream_);
     if (lane1_) rad_stream_sync(lane1_);
 
-    for (PassTape& t : tapes_) tape_drop(t);
-    tapes_.clear();
+    drop_tapes();
 
     for (auto& p : prof_ring_) {
         if (p.a) rad_event_destroy(p.a);
@@ -248,11 +247,13 @@ int Ctx::bind_buffers() {
                     bi.name.c_str(), bi.decl.domain == RAD_DOMAIN_HOST ? "host" : "device");
             return RAD_E_STATE;
         }
-        if (bi.arena_offset + bi.bytes > a.bytes()) {
-            RAD_ERR("buffer '%s' at offset %lld + %s runs past the %s arena (%s)",
+        const int64_t limit = a.buffer_limit();
+        if (bi.arena_offset < 0 || bi.bytes < 0 || bi.arena_offset > limit ||
+            bi.bytes > limit - bi.arena_offset) {
+            RAD_ERR("buffer '%s' at offset %lld + %s runs past the %s arena buffer region (%s)",
                     bi.name.c_str(), (long long)bi.arena_offset, humanb(bi.bytes).c_str(),
                     bi.decl.domain == RAD_DOMAIN_HOST ? "host" : "device",
-                    humanb(a.bytes()).c_str());
+                    humanb(limit).c_str());
             return RAD_E_FULL;
         }
 
@@ -288,7 +289,9 @@ int Ctx::add_level(int64_t rows, const std::vector<int64_t>& offset,
             for (uint32_t d = 0; d < decl[i].rank; ++d) n *= decl[i].shape[d];
             return n;
         }());
-        if (offset[i] < P.arena_fixed_bytes || offset[i] + bytes > arena_.bytes()) {
+        const int64_t limit = arena_.buffer_limit();
+        if (offset[i] < P.arena_fixed_bytes || bytes < 0 || offset[i] > limit ||
+            bytes > limit - offset[i]) {
             RAD_ERR("arena level for %lld rows puts buffer '%s' at %lld + %s, outside the arena's "
                     "transient region", (long long)rows, bi.name.c_str(), (long long)offset[i],
                     humanb(bytes).c_str());
@@ -355,6 +358,7 @@ int Ctx::bind_ops() {
     band_table_.clear();
     issue_table_.clear();
     gate_params_.clear();
+    has_dyn_prefill_split_ = false;
 
     int64_t n_bands_total = 0;
     for (auto& o : P.ops) n_bands_total += (int64_t)o.bands.size();
@@ -396,6 +400,8 @@ int Ctx::bind_ops() {
                     ip.launch  = r.row->info->launch;
                     ip.ranged_div = r.ranged_div;
                     if (r.row->collective) p.collective = true;
+                    if (r.row->info->capabilities & RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT)
+                        has_dyn_prefill_split_ = true;
 
                     /* args.p views the frozen geometry inside Program::ops; declare must not
                      * touch a Resolved after this, or these pointers dangle. */
@@ -667,7 +673,9 @@ int Ctx::route_flush() {
 }
 
 int Ctx::route_report(int layer, const RadRouting* r) {
-    if (rec_ && r) rec_->route.emplace_back(layer, *r);
+    if (!r || layer < 0 || (size_t)layer >= route_.size())
+        return route_report_impl(layer, r, true);
+    if (rec_) rec_->route.emplace_back(layer, *r);
     return route_report_impl(layer, r, true);
 }
 
@@ -1066,12 +1074,9 @@ uint64_t Ctx::pass_key(const RadBatch* b) const {
      * context, so a prefill or mixed pass of a program holding such a launcher is not recorded.
      * Its decode, verify and draft passes are: their launches get the keyed context bound in
      * place of the live maximum (Ctx::issue_body). */
-    if (!arch_pass_key_ && (b->phase == RAD_PHASE_PREFILL || b->phase == RAD_PHASE_MIXED)) {
-        for (const IssuePlan& ip : issue_table_)
-            if (ip.row && ip.row->info &&
-                (ip.row->info->capabilities & RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT))
-                return 0;
-    }
+    if (!arch_pass_key_ && has_dyn_prefill_split_ &&
+        (b->phase == RAD_PHASE_PREFILL || b->phase == RAD_PHASE_MIXED))
+        return 0;
     /* A pass carrying a request's words for the plugin is shaped by them (a head issues per
      * sequence from their counts), and such a step samples a prompt's first token, which is not
      * the repeating decode pass. */
@@ -1146,6 +1151,17 @@ void Ctx::tape_cut() {
     rec_mark_ = m;
 }
 
+void Ctx::drop_tapes() {
+    for (PassTape& t : tapes_) tape_drop(t);
+    tapes_.clear();
+    tape_keys_.clear();
+    last_tape_idx_ = 0;
+    tape_refused_.clear();
+    tape_refused_at_ = 0;
+    std::memset(tape_seen_, 0, sizeof(tape_seen_));
+    tape_seen_at_ = 0;
+}
+
 void Ctx::tape_drop(PassTape& t) {
     if (t.dev) tape_destroy(t.dev);
     t.dev = nullptr;
@@ -1180,6 +1196,7 @@ Ctx::LinkTraffic Ctx::traffic() const {
         t.route_calls[i] += tr_calls_[i].load(std::memory_order_relaxed);
         t.route_bytes[i] += tr_bytes_[i].load(std::memory_order_relaxed);
     }
+    t.uncounted += tr_uncounted_.load(std::memory_order_relaxed);
     return t;
 }
 
@@ -1202,7 +1219,12 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
     RadTape t = tape_end(step_status_ >= 0);
     if (!t) {
         if (step_status_ >= 0) {
-            tape_refused_.push_back(key);
+            if (std::find(tape_refused_.begin(), tape_refused_.end(), key) == tape_refused_.end()) {
+                if (tape_refused_.size() < kTapeRefused)
+                    tape_refused_.push_back(key);
+                else
+                    tape_refused_[tape_refused_at_++ % kTapeRefused] = key;
+            }
             RAD_WARN("rank %d: draft pass %d at %lld tokens is issued in full every step: %s",
                      rank_, b->draft_pass, (long long)b->n_tok, rad_dev_last_error());
         }
@@ -1219,6 +1241,7 @@ int Ctx::record_pass(const RadBatch* b, uint64_t key, PassTape* out) {
             out->traffic.route_calls[i] = tr1.route_calls[i] - tr0.route_calls[i];
             out->traffic.route_bytes[i] = tr1.route_bytes[i] - tr0.route_bytes[i];
         }
+        out->traffic.uncounted = tr1.uncounted - tr0.uncounted;
     }
     out->touch_pending[0] = host_touch_pending_[0];
     out->touch_pending[1] = host_touch_pending_[1];
@@ -1394,7 +1417,8 @@ int Ctx::play_pass(PassTape& t) {
         play_a = play_b = -1;
         return r;
     };
-    for (const TapeStep& st : t.steps) {
+    for (size_t si = 0; si < t.steps.size(); ++si) {
+        const TapeStep& st = t.steps[si];
         int rc = RAD_OK;
         switch (st.kind) {
         case kTapePlay:
@@ -1408,26 +1432,34 @@ int Ctx::play_pass(PassTape& t) {
                 if (rc >= 0) { play_a = st.a; play_b = st.b; }
             }
             break;
-        case kTapeTable: {
-            WeightTable& wt = wtabs_[(size_t)st.a];
-            if (wt.full || !wt.pend.empty()) {
-                rc = flush_play();
-                if (rc >= 0) {
-                    lane_ = st.lane;
-                    rc = table_refresh((rad_op)st.b, st.opd, wt);
-                    lane_ = l0;
-                }
-            }
-            break;
-        }
+        case kTapeTable:
         case kTapeCtTable: {
-            WeightTable& wt = wtabs_[(size_t)st.a];
-            if (wt.full || !wt.pend.empty()) {
+            WeightTable& wt0 = wtabs_[(size_t)st.a];
+            if (wt0.full || !wt0.pend.empty()) {
                 rc = flush_play();
                 if (rc >= 0) {
-                    lane_ = st.lane;
-                    rc = ct_refresh_live(wt);
+                    /* Batch consecutive same-lane table refreshes into one wtab_patch dispatch. */
+                    const uint8_t run_lane = st.lane;
+                    lane_ = run_lane;
+                    wtab_gather_ = true;
+                    size_t sj = si;
+                    for (; sj < t.steps.size(); ++sj) {
+                        const TapeStep& s2 = t.steps[sj];
+                        if ((s2.kind != kTapeTable && s2.kind != kTapeCtTable) ||
+                            s2.lane != run_lane)
+                            break;
+                        WeightTable& wt = wtabs_[(size_t)s2.a];
+                        if (!wt.full && wt.pend.empty()) continue;
+                        rc = (s2.kind == kTapeTable)
+                                 ? table_refresh((rad_op)s2.b, s2.opd, wt)
+                                 : ct_refresh_live(wt);
+                        if (rc < 0) break;
+                    }
+                    wtab_gather_ = false;
+                    const int fr = wtab_flush();
+                    if (rc >= 0 && fr < 0) rc = fr;
                     lane_ = l0;
+                    if (sj > si) si = sj - 1;
                 }
             }
             break;
@@ -1456,15 +1488,6 @@ int Ctx::play_pass(PassTape& t) {
             lane_ = l0;
             if (rc < 0) step_fail_ = fmt("a host op of a recorded pass (op %u) failed: %s",
                                          (unsigned)th.h, rad_strerror(rc));
-            break;
-        }
-        case kTapeRoute: {
-            const int step = batch_ ? batch_->step : 0;
-            const int bank = ((step % kRouteBanks) + kRouteBanks) % kRouteBanks;
-            if (route_lo_ <= route_hi_ && route_bank_ != bank) rc = flush_play();
-            if (rc >= 0)
-                rc = route_report_impl(t.route[(size_t)st.a].first, &t.route[(size_t)st.a].second,
-                                       false);
             break;
         }
         case kTapeXp: {
@@ -1534,6 +1557,7 @@ int Ctx::play_pass(PassTape& t) {
             if (t.traffic.route_calls[i]) tr_calls_[i].fetch_add(t.traffic.route_calls[i], std::memory_order_relaxed);
             if (t.traffic.route_bytes[i]) tr_bytes_[i].fetch_add(t.traffic.route_bytes[i], std::memory_order_relaxed);
         }
+        if (t.traffic.uncounted) tr_uncounted_.fetch_add(t.traffic.uncounted, std::memory_order_relaxed);
     }
     host_touch_pending_[0] = t.touch_pending[0];
     host_touch_pending_[1] = t.touch_pending[1];
@@ -1559,7 +1583,17 @@ int Ctx::run_pass(const RadBatch* b) {
         return RAD_OK;
     }
     PassTape* t = nullptr;
-    for (PassTape& x : tapes_) if (x.key == key) { t = &x; break; }
+    if (last_tape_idx_ < tape_keys_.size() && tape_keys_[last_tape_idx_] == key) {
+        t = &tapes_[last_tape_idx_];
+    } else {
+        for (size_t i = 0; i < tape_keys_.size(); ++i) {
+            if (tape_keys_[i] == key) {
+                last_tape_idx_ = i;
+                t = &tapes_[i];
+                break;
+            }
+        }
+    }
 
     if (t && t->plays > 0 && t->plays % kAuditPlays != 0) {
         bump(pc_played_);
@@ -1617,12 +1651,17 @@ int Ctx::run_pass(const RadBatch* b) {
     }
     nt.used = ++tape_clock_;
     if (tapes_.size() < kTapes) {
+        last_tape_idx_ = tapes_.size();
         tapes_.push_back(std::move(nt));
+        tape_keys_.push_back(key);
     } else {
-        PassTape* lru = &tapes_[0];
-        for (PassTape& x : tapes_) if (x.used < lru->used) lru = &x;
-        tape_drop(*lru);
-        *lru = std::move(nt);
+        size_t lru_i = 0;
+        for (size_t i = 1; i < tapes_.size(); ++i)
+            if (tapes_[i].used < tapes_[lru_i].used) lru_i = i;
+        tape_drop(tapes_[lru_i]);
+        tapes_[lru_i] = std::move(nt);
+        tape_keys_[lru_i] = key;
+        last_tape_idx_ = lru_i;
     }
     return RAD_OK;
 }
@@ -1646,7 +1685,7 @@ int Ctx::run_step(const RadBatch* b) {
     step_fail_.clear();
     prof_n_      = 0;
     kvstream_enter(this, b);
-    {
+    if (step_status_ >= 0) {
         const int rc = run_pass(b);
         if (rc < 0 && step_status_ >= 0) step_status_ = rc;
     }
@@ -1682,6 +1721,8 @@ int Ctx::run_step(const RadBatch* b) {
 /* Copies OpPlan::issued into the Program for the graph dump. Walks only ops not yet seen issued
  * and compacts the list in place (no allocation). */
 void Ctx::flush_issued() {
+    if (!issued_dirty_) return;
+    issued_dirty_ = false;
     size_t w = 0;
     for (size_t r = 0; r < unflushed_.size(); ++r) {
         const uint32_t i = unflushed_[r];

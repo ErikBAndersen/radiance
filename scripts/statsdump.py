@@ -17,7 +17,7 @@
 #
 # A failed poll leaves no row. Failures are reported on stderr as they happen and counted in the
 # exit summary, and a run that wrote no row exits 1.
-import argparse, json, os, sys, time, urllib.error, urllib.request
+import argparse, json, math, os, signal, sys, time, urllib.error, urllib.request
 
 class RecorderDead(Exception):
     """The output file could not be reopened, so recording cannot continue. Raised instead of
@@ -37,10 +37,19 @@ def main():
     ap.add_argument("--api-key", default=os.environ.get("RADIANCE_API_KEY"),
                     help="or set RADIANCE_API_KEY; the key is never echoed")
     a = ap.parse_args()
+    if not math.isfinite(a.every) or a.every <= 0:
+        ap.error("--every must be positive and finite")
+    if not math.isfinite(a.seconds) or a.seconds < 0:
+        ap.error("--seconds must be non-negative and finite")
+
+    def _on_term(_sig, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, _on_term)
 
     base = (a.url or "http://127.0.0.1:%d" % a.port).rstrip("/")
     hdr = {"Authorization": "Bearer " + a.api_key} if a.api_key else {}
-    deadline = time.time() + a.seconds if a.seconds > 0 else None
+    deadline = time.monotonic() + a.seconds if a.seconds > 0 else None
 
     # Append, never truncate: the rows carry their own timestamps.
     out = open(a.out, "a")
@@ -76,6 +85,7 @@ def main():
     try:
         while True:
             t0 = time.time()
+            m0 = time.monotonic()
             try:
                 req = urllib.request.Request(base + "/stats", headers=hdr)
                 with urllib.request.urlopen(req, timeout=max(5.0, 4 * a.every)) as r:
@@ -120,10 +130,10 @@ def main():
                             rotate()
                     except OSError:
                         pass   # a size check must never be the thing that kills the poller
-            if deadline is not None and time.time() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 break
             # Sleep from the poll's START, so a slow engine does not walk the schedule later.
-            left = a.every - (time.time() - t0)
+            left = a.every - (time.monotonic() - m0)
             if left > 0:
                 time.sleep(left)
     except KeyboardInterrupt:

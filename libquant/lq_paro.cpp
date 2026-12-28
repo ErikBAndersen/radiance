@@ -31,7 +31,6 @@
 #include "lq_autoround.h"
 #include "lq_hess.h"
 #include "lq_quant.h"
-#include "lq_common.h"
 #include "rad_plugin.h"
 
 #include <algorithm>
@@ -81,6 +80,8 @@ int paro_setup(const RadParam* o, int n_o, const RadQuantWeight* w, Paro* p) {
                       "rotation groups", (long long)w->cols, (long long)p->gr);
         return refuse(w, m);
     }
+    const double lr = rad_param_getf(o, n_o, "lr", 0.05);
+    if (!(lr > 0.0) || !std::isfinite(lr)) return refuse(w, "lr= must be positive and finite");
     return RAD_OK;
 }
 
@@ -142,7 +143,7 @@ std::vector<int32_t> draw_pairs(const char* name, int stages, int64_t K, int64_t
     return pairs;
 }
 
-/* The transform's tables, and its forward and inverse over one row. */
+/* The transform's tables, and its forward and inverse over one row using precomputed cos/sin. */
 struct Rot {
     int S = 0;
     int64_t K = 0;
@@ -150,36 +151,67 @@ struct Rot {
     std::vector<float> angle;     /* [S x K/2] */
     std::vector<float> scale;     /* [K] */
 
+    /* Precompute cos/sin for all stages once per Adam step / transform pass. */
+    void trig(std::vector<float>* cs, std::vector<float>* sn) const {
+        const size_t n = angle.size();
+        cs->resize(n);
+        sn->resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            (*cs)[i] = std::cos(angle[i]);
+            (*sn)[i] = std::sin(angle[i]);
+        }
+    }
+
     /* v = w . D . G_1 ... G_S, in place. */
-    void forward(float* x) const {
+    void forward(float* x, const float* cs, const float* sn) const {
         for (int64_t k = 0; k < K; ++k) x[k] *= scale[(size_t)k];
         for (int s = 0; s < S; ++s)
             for (int64_t p = 0; p < K / 2; ++p) {
-                const int32_t a = pairs[(size_t)(s * K + 2 * p)], b = pairs[(size_t)(s * K + 2 * p + 1)];
-                const float t = angle[(size_t)(s * (K / 2) + p)], c = std::cos(t), sn = std::sin(t);
+                const size_t idx = (size_t)(s * (K / 2) + p);
+                const int32_t a = pairs[(size_t)(s * K + 2 * p)],
+                              b = pairs[(size_t)(s * K + 2 * p + 1)];
+                const float c = cs[idx], si = sn[idx];
                 const float xa = x[a], xb = x[b];
-                x[a] = xa * c + xb * sn;
-                x[b] = xb * c - xa * sn;
+                x[a] = xa * c + xb * si;
+                x[b] = xb * c - xa * si;
             }
     }
-    /* y = e . T^-1, keeping every intermediate in ys[k] (after the k-th inverse stage; k = 0 is
-     * e). The result, divided by the scales, goes to `out`. */
-    void inverse(const float* e, float* ys, float* out) const {
+
+    /* y = e . T^-1 without keeping stage intermediates (each stage pairs disjoint channels). */
+    void inverse_only(const float* e, float* y, float* out, const float* cs,
+                      const float* sn) const {
+        std::memcpy(y, e, (size_t)K * sizeof(float));
+        for (int k = 1; k <= S; ++k) {
+            const int s = S - k;
+            for (int64_t p = 0; p < K / 2; ++p) {
+                const size_t idx = (size_t)(s * (K / 2) + p);
+                const int32_t a = pairs[(size_t)(s * K + 2 * p)],
+                              b = pairs[(size_t)(s * K + 2 * p + 1)];
+                const float c = cs[idx], si = sn[idx];
+                const float ya = y[a], yb = y[b];
+                y[a] = c * ya - si * yb;
+                y[b] = si * ya + c * yb;
+            }
+        }
+        for (int64_t k = 0; k < K; ++k) out[k] = y[k] / scale[(size_t)k];
+    }
+
+    /* Every inverse stage intermediate into ys[0..S], for one row's backward pass. */
+    void inverse_stages(const float* e, float* ys, const float* cs, const float* sn) const {
         std::memcpy(ys, e, (size_t)K * sizeof(float));
         for (int k = 1; k <= S; ++k) {
             const int s = S - k;
             const float* y0 = ys + (size_t)(k - 1) * K;
             float* y1 = ys + (size_t)k * K;
-            std::memcpy(y1, y0, (size_t)K * sizeof(float));
             for (int64_t p = 0; p < K / 2; ++p) {
-                const int32_t a = pairs[(size_t)(s * K + 2 * p)], b = pairs[(size_t)(s * K + 2 * p + 1)];
-                const float t = angle[(size_t)(s * (K / 2) + p)], c = std::cos(t), sn = std::sin(t);
-                y1[a] = c * y0[a] - sn * y0[b];
-                y1[b] = sn * y0[a] + c * y0[b];
+                const size_t idx = (size_t)(s * (K / 2) + p);
+                const int32_t a = pairs[(size_t)(s * K + 2 * p)],
+                              b = pairs[(size_t)(s * K + 2 * p + 1)];
+                const float c = cs[idx], si = sn[idx];
+                y1[a] = c * y0[a] - si * y0[b];
+                y1[b] = si * y0[a] + c * y0[b];
             }
         }
-        const float* yl = ys + (size_t)S * K;
-        for (int64_t k = 0; k < K; ++k) out[k] = yl[k] / scale[(size_t)k];
     }
 };
 
@@ -199,14 +231,15 @@ void fit(const Paro& p, const float* w, int64_t N, int64_t K, const float* H, co
     const Grid& g = p.g;
     const int S = rot->S;
     const int64_t P = (int64_t)S * (K / 2) + K;            /* the angles, then the scales */
-    const int64_t unit = g.br > 0 ? g.br : N;
+    const int64_t rb = grid_row_block(g);
+    const int64_t unit = rb > 0 ? rb : N;
     const int64_t nunits = (N + unit - 1) / unit;
     const int64_t take = std::min<int64_t>(nunits, std::max<int64_t>(1, want / unit));
     std::vector<double> m((size_t)P, 0.0), v((size_t)P, 0.0);
     double norm = 0.0;                                     /* the first step's loss */
     const double b1 = 0.9, b2 = 0.999, eps = 1e-8, lr_min = lr / 20.0;
 
-    std::vector<float> ws, vs, fake, E, D, G, ys, part;
+    std::vector<float> ws, vs, fake, E, D, G, part, cs, sn;
     for (int t = 0; t < steps; ++t) {
         /* This step's rows: the next `take` row units, wrapping. */
         std::vector<int64_t> us;
@@ -214,22 +247,29 @@ void fit(const Paro& p, const float* w, int64_t N, int64_t K, const float* H, co
         std::sort(us.begin(), us.end());
         us.erase(std::unique(us.begin(), us.end()), us.end());
         const int64_t R = gather_units(w, N, K, unit, us, &ws);
+        rot->trig(&cs, &sn);
         vs = ws;
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-        for (int64_t r = 0; r < R; ++r) rot->forward(&vs[(size_t)(r * K)]);
+        for (int64_t r = 0; r < R; ++r) rot->forward(&vs[(size_t)(r * K)], cs.data(), sn.data());
         fake.resize(vs.size());
         grid_fake(g, vs.data(), R, K, fake.data());
         E.resize(vs.size());
         for (size_t i = 0; i < vs.size(); ++i) E[i] = fake[i] - vs[i];
         D.resize(vs.size());
-        ys.resize((size_t)(R * (S + 1) * K));
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel
 #endif
-        for (int64_t r = 0; r < R; ++r)
-            rot->inverse(&E[(size_t)(r * K)], &ys[(size_t)(r * (S + 1) * K)], &D[(size_t)(r * K)]);
+        {
+            std::vector<float> y((size_t)K);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int64_t r = 0; r < R; ++r)
+                rot->inverse_only(&E[(size_t)(r * K)], y.data(), &D[(size_t)(r * K)],
+                                  cs.data(), sn.data());
+        }
         G.resize(vs.size());
         err_grad(D.data(), R, K, H, diag, G.data());
         double loss = 0.0;
@@ -242,35 +282,43 @@ void fit(const Paro& p, const float* w, int64_t N, int64_t K, const float* H, co
 
         /* Backward pass, one row at a time into the row's own slot of `part`: dL/dD = 2 G,
          * D = y_S / scale, and each inverse stage (a, b) -> (c a - s b, s a + c b) gives
-         * dL/dt = g_a (-y_b) + g_b y_a over its outputs and sends g back by the transpose. */
+         * dL/dt = g_a (-y_b) + g_b y_a over its outputs and sends g back by the transpose.
+         * Stage intermediates are recomputed per thread into a (S + 1) * K buffer instead of
+         * retaining R * (S + 1) * K across the batch. */
         part.assign((size_t)(R * P), 0.0f);
 #ifdef _OPENMP
-#pragma omp parallel for schedule(static)
+#pragma omp parallel
 #endif
-        for (int64_t r = 0; r < R; ++r) {
-            float* gp = &part[(size_t)(r * P)];
+        {
+            std::vector<float> yr((size_t)((S + 1) * K));
             std::vector<float> gg((size_t)K);
-            const float* d = &D[(size_t)(r * K)];
-            const float* gr = &G[(size_t)(r * K)];
-            for (int64_t k = 0; k < K; ++k) {
-                const float sc = rot->scale[(size_t)k];
-                const float gk = 2.0f * gr[k];
-                gp[(int64_t)S * (K / 2) + k] = gk * (-d[k] / sc);
-                gg[(size_t)k] = gk / sc;
-            }
-            const float* yr = &ys[(size_t)(r * (S + 1) * K)];
-            for (int k = S; k >= 1; --k) {
-                const int s = S - k;
-                const float* y1 = yr + (size_t)k * K;
-                for (int64_t q = 0; q < K / 2; ++q) {
-                    const int32_t a = rot->pairs[(size_t)(s * K + 2 * q)];
-                    const int32_t b = rot->pairs[(size_t)(s * K + 2 * q + 1)];
-                    const float th = rot->angle[(size_t)(s * (K / 2) + q)];
-                    const float c = std::cos(th), sn = std::sin(th);
-                    const float ga = gg[(size_t)a], gb = gg[(size_t)b];
-                    gp[s * (K / 2) + q] = ga * (-y1[b]) + gb * y1[a];
-                    gg[(size_t)a] = c * ga + sn * gb;
-                    gg[(size_t)b] = -sn * ga + c * gb;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (int64_t r = 0; r < R; ++r) {
+                rot->inverse_stages(&E[(size_t)(r * K)], yr.data(), cs.data(), sn.data());
+                float* gp = &part[(size_t)(r * P)];
+                const float* d = &D[(size_t)(r * K)];
+                const float* gr = &G[(size_t)(r * K)];
+                for (int64_t k = 0; k < K; ++k) {
+                    const float sc = rot->scale[(size_t)k];
+                    const float gk = 2.0f * gr[k];
+                    gp[(int64_t)S * (K / 2) + k] = gk * (-d[k] / sc);
+                    gg[(size_t)k] = gk / sc;
+                }
+                for (int k = S; k >= 1; --k) {
+                    const int s = S - k;
+                    const float* y1 = yr.data() + (size_t)k * K;
+                    for (int64_t q = 0; q < K / 2; ++q) {
+                        const int32_t a = rot->pairs[(size_t)(s * K + 2 * q)];
+                        const int32_t b = rot->pairs[(size_t)(s * K + 2 * q + 1)];
+                        const size_t idx = (size_t)(s * (K / 2) + q);
+                        const float c = cs[idx], si = sn[idx];
+                        const float ga = gg[(size_t)a], gb = gg[(size_t)b];
+                        gp[s * (K / 2) + q] = ga * (-y1[b]) + gb * y1[a];
+                        gg[(size_t)a] = c * ga + si * gb;
+                        gg[(size_t)b] = -si * ga + c * gb;
+                    }
                 }
             }
         }
@@ -300,21 +348,41 @@ void fit(const Paro& p, const float* w, int64_t N, int64_t K, const float* H, co
     }
 }
 
-/* T^-1 H T^-T by rotation group. T^-1 is block-diagonal over the groups, so its rows are formed
- * once by sending each unit vector through the inverse, and each block of H is multiplied by them
- * on both sides. */
-std::vector<float> transformed_hessian(const Rot& rot, const float* H, const float* diag,
-                                       int64_t K, int64_t gr) {
+/* T^-1 H T^-T by rotation group. T^-1 is block-diagonal over the gr-wide groups, so each unit
+ * vector only traverses its own group's gr/2 pairs per stage using precomputed cos/sin, and each
+ * block of H is multiplied by M on both sides. */
+std::vector<float> transformed_hessian(const Rot& rot, const float* cs, const float* sn,
+                                       const float* H, const float* diag, int64_t K, int64_t gr) {
     const int64_t ng = K / gr;
+    const int64_t pg = gr / 2;
     std::vector<float> M((size_t)(K * gr));                 /* row i: e_i . T^-1, its group's span */
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
     {
-        std::vector<float> e((size_t)K, 0.0f), ys((size_t)((rot.S + 1) * K)), out((size_t)K);
+        std::vector<float> y((size_t)gr);
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
         for (int64_t i = 0; i < K; ++i) {
-            e[(size_t)i] = 1.0f;
-            rot.inverse(e.data(), ys.data(), out.data());
             const int64_t g0 = (i / gr) * gr;
-            for (int64_t j = 0; j < gr; ++j) M[(size_t)(i * gr + j)] = out[(size_t)(g0 + j)];
-            e[(size_t)i] = 0.0f;
+            const int64_t p0 = g0 / 2;
+            std::fill(y.begin(), y.end(), 0.0f);
+            y[(size_t)(i - g0)] = 1.0f;
+            for (int k = 1; k <= rot.S; ++k) {
+                const int s = rot.S - k;
+                for (int64_t q = 0; q < pg; ++q) {
+                    const int32_t la = rot.pairs[(size_t)(s * K + g0 + 2 * q)] - (int32_t)g0;
+                    const int32_t lb = rot.pairs[(size_t)(s * K + g0 + 2 * q + 1)] - (int32_t)g0;
+                    const size_t idx = (size_t)(s * (K / 2) + p0 + q);
+                    const float c = cs[idx], si = sn[idx];
+                    const float ya = y[(size_t)la], yb = y[(size_t)lb];
+                    y[(size_t)la] = c * ya - si * yb;
+                    y[(size_t)lb] = si * ya + c * yb;
+                }
+            }
+            for (int64_t j = 0; j < gr; ++j)
+                M[(size_t)(i * gr + j)] = y[(size_t)j] / rot.scale[(size_t)(g0 + j)];
         }
     }
     std::vector<float> Hv((size_t)(K * K), 0.0f);
@@ -364,12 +432,13 @@ int paro_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
     const Gram Hg = calib_gram(dir, w->name, K, 0, "paroquant");
     const float* H = Hg ? Hg->data() : nullptr;
     const float* diag = H ? nullptr : w->importance;
+    const char* wname = w->name ? w->name : "?";
     if (!H && diag)
         std::fprintf(stderr, "libquant: paroquant: '%s' has no Hessian; the imatrix's diagonal "
-                             "stands in for it\n", w->name);
+                             "stands in for it\n", wname);
     if (!H && !diag)
         std::fprintf(stderr, "libquant: paroquant: '%s' has neither a Hessian nor an imatrix; its "
-                             "transform is the identity\n", w->name);
+                             "transform is the identity\n", wname);
 
     Rot rot;
     rot.S = p.stages;
@@ -379,18 +448,21 @@ int paro_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
     rot.scale.assign((size_t)K, 1.0f);
     if ((H || diag) && steps > 0) fit(p, src, N, K, H, diag, steps, lr, want, &rot);
 
+    std::vector<float> cs, sn;
+    rot.trig(&cs, &sn);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
 #endif
-    for (int64_t r = 0; r < N; ++r) rot.forward(src + r * K);
+    for (int64_t r = 0; r < N; ++r) rot.forward(src + r * K, cs.data(), sn.data());
 
     const Planes pl = grid_planes(p.g, K, planes);
     const std::string no = autoround_refusal(p.g);
     if ((H || diag) && iters > 0 && !no.empty())
         std::fprintf(stderr, "libquant: paroquant: '%s': stage two is AutoRound, and %s; the "
-                             "transformed weight is rounded to nearest\n", w->name, no.c_str());
+                             "transformed weight is rounded to nearest\n", wname, no.c_str());
     if ((H || diag) && iters > 0 && no.empty()) {
-        const std::vector<float> Hv = transformed_hessian(rot, H, diag, K, p.gr);
+        const std::vector<float> Hv = transformed_hessian(rot, cs.data(), sn.data(), H, diag, K,
+                                                          p.gr);
         autoround_rows(p.g, src, N, K, Hv.data(), nullptr, iters, 1.0 / iters, pl);
     } else {
         st = grid_rtn(p.g, src, 0, N, K, pl, nullptr);

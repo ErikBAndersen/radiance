@@ -2,7 +2,6 @@
  * array once per step, issue the chain. No sampler is implemented here; see sampler.h.
  */
 #include "sampler.h"
-#include "gbnf.h"
 #include "../sched/draft.h"   /* RAD_SCHED_MAX_SPEC */
 #include "../util/simd.h"
 
@@ -87,11 +86,9 @@ void Sampler::shard_mask(uint32_t* dst) const {
         return;
     }
     /* The window is the full mask's bitstream shifted right by vocab_off: word i of the shard is
-     * (full[w0+i] >> sh) | (full[w0+i+1] << (32-sh)), which simd::bitstream_shr does a vector at
-     * a time where the per-bit loop did one bit (and one dependent read-modify-write) at a time.
-     * Bits at or past the last global token this shard may name are cleared after, as the loop's
-     * `g >= n_vocab` break cleared them: the shift can pull in bits past n_vocab that
-     * mask_full_'s tail word happens to hold. */
+     * (full[w0+i] >> sh) | (full[w0+i+1] << (32-sh)), computed vector-wise via simd::bitstream_shr.
+     * Bits at or past the last global token in this shard are cleared afterwards, since the shift
+     * can pull in trailing bits past n_vocab from mask_full_'s final word. */
     const int64_t w0 = cfg_.vocab_off >> 5;
     const unsigned sh = (unsigned)(cfg_.vocab_off & 31);
     const int64_t have = full - w0;   /* source words at and after w0 */
@@ -144,9 +141,9 @@ static RadOperand opd_none() {
 static int64_t rows_for(const SamplerConfig& c) {
     /* One row per sampled position: a verify samples n_spec+1 positions per sequence, each with
      * its own RNG coordinate. Sized for the worst step, as the arena is (spec §3.1). A step
-     * carries at most max_tok tokens and samples at most one row per token, so a deep drafter
-     * at the default 256 sequences no longer sizes every plane for 256 * (depth + 1) rows; a
-     * drafter's greedy pass stages one row per drafting sequence, so never below max_seqs. */
+     * carries at most max_tok tokens and samples at most one row per token, so planes are capped
+     * at max(max_tok, max_seqs); never below max_seqs, since a drafter's greedy pass stages one
+     * row per drafting sequence. */
     const int64_t want = c.max_seqs * (int64_t)(c.max_spec + 1);
     if (c.max_tok <= 0) return want;
     return std::min(want, std::max(c.max_tok, c.max_seqs));
@@ -156,16 +153,28 @@ static int64_t rows_for(const SamplerConfig& c) {
 
 int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
     if (!b) return RAD_E_INVAL;
-    if (cfg.n_vocab <= 0 || cfg.max_seqs <= 0) {
-        RAD_ERR("sampler: n_vocab=%lld max_seqs=%lld is not a configuration",
-                (long long)cfg.n_vocab, (long long)cfg.max_seqs);
+    if (cfg.n_vocab <= 0 || cfg.max_seqs <= 0 || cfg.world_size <= 0 ||
+        cfg.rank < 0 || cfg.rank >= cfg.world_size ||
+        cfg.max_candidates <= 0 || cfg.max_hist <= 0 || cfg.max_spec < 0 ||
+        cfg.vocab_off < 0 || cfg.vocab_off >= cfg.n_vocab) {
+        RAD_ERR("sampler: n_vocab=%lld max_seqs=%lld world_size=%d rank=%d max_candidates=%lld "
+                "max_hist=%lld max_spec=%d vocab_off=%lld is not a configuration",
+                (long long)cfg.n_vocab, (long long)cfg.max_seqs, cfg.world_size, cfg.rank,
+                (long long)cfg.max_candidates, (long long)cfg.max_hist, cfg.max_spec,
+                (long long)cfg.vocab_off);
+        return RAD_E_INVAL;
+    }
+    const int64_t n_vocab_local = cfg.n_vocab_local > 0 ? cfg.n_vocab_local
+                                                        : cfg.n_vocab / cfg.world_size;
+    if (n_vocab_local <= 0) {
+        RAD_ERR("sampler: n_vocab_local=%lld is not positive", (long long)n_vocab_local);
         return RAD_E_INVAL;
     }
 
     cfg_ = cfg;
+    cfg_.n_vocab_local = n_vocab_local;
     couple_ = cfg.draft_coupling;
     trav_ = cfg.draft_coupling && cfg.draft_verify_traversal;
-    if (cfg_.n_vocab_local <= 0) cfg_.n_vocab_local = cfg_.n_vocab / cfg_.world_size;
 
     /* The staged mask covers this rank's shard; the grammar's covers the whole vocabulary.
      * `sample_mask` indexes its bitmask from bit zero over `n_vocab_local`, so handing rank 1 the
@@ -488,33 +497,26 @@ int Sampler::stage_alloc() {
 }
 
 void Sampler::stage_free() {
-    if (params_stage_) rad_dev_free(params_stage_, RAD_MEM_HOST_PINNED);
-    if (greedy_stage_) rad_dev_free(greedy_stage_, RAD_MEM_HOST_PINNED);
-    if (late_stage_)   rad_dev_free(late_stage_,   RAD_MEM_HOST_PINNED);
-    if (hist_stage_)   rad_dev_free(hist_stage_,   RAD_MEM_HOST_PINNED);
-    if (brk_stage_)    rad_dev_free(brk_stage_,    RAD_MEM_HOST_PINNED);
-    if (ngram_stage_)    rad_dev_free(ngram_stage_,    RAD_MEM_HOST_PINNED);
-    if (ngram_wl_stage_) rad_dev_free(ngram_wl_stage_, RAD_MEM_HOST_PINNED);
-    if (mask_stage_)   rad_dev_free(mask_stage_,   RAD_MEM_HOST_PINNED);
-    if (couple_stage_) rad_dev_free(couple_stage_, RAD_MEM_HOST_PINNED);
-    couple_stage_ = nullptr;
-    if (trav_stage_) rad_dev_free(trav_stage_, RAD_MEM_HOST_PINNED);
-    trav_stage_ = nullptr;
-    if (lp_host_)      rad_dev_free(lp_host_,      RAD_MEM_HOST_PINNED);
-    if (lp_ci_host_)   rad_dev_free(lp_ci_host_,   RAD_MEM_HOST_PINNED);
-    if (lp_cv_host_)   rad_dev_free(lp_cv_host_,   RAD_MEM_HOST_PINNED);
-    lp_host_      = nullptr;
-    lp_ci_host_   = nullptr;
-    lp_cv_host_   = nullptr;
-    params_stage_ = nullptr;
-    greedy_stage_ = nullptr;
-    late_stage_   = nullptr;
-    cur_stage_    = nullptr;
-    hist_stage_   = nullptr;
-    brk_stage_    = nullptr;
-    ngram_stage_    = nullptr;
-    ngram_wl_stage_ = nullptr;
-    mask_stage_   = nullptr;
+    auto free_pinned = [](auto*& p) {
+        if (p) {
+            rad_dev_free(p, RAD_MEM_HOST_PINNED);
+            p = nullptr;
+        }
+    };
+    free_pinned(params_stage_);
+    free_pinned(greedy_stage_);
+    free_pinned(late_stage_);
+    free_pinned(hist_stage_);
+    free_pinned(brk_stage_);
+    free_pinned(ngram_stage_);
+    free_pinned(ngram_wl_stage_);
+    free_pinned(mask_stage_);
+    free_pinned(couple_stage_);
+    free_pinned(trav_stage_);
+    free_pinned(lp_host_);
+    free_pinned(lp_ci_host_);
+    free_pinned(lp_cv_host_);
+    cur_stage_ = nullptr;
 }
 
 Sampler::~Sampler() { stage_free(); }
@@ -555,12 +557,15 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     if (penalties_on(sp) && (!(sp.rep_penalty >= 1e-6f && sp.rep_penalty <= 1e6f) ||
                              !std::isfinite(sp.rep_penalty)))
         return refuse("rep_penalty must be finite and in [1e-6, 1e6]", RAD_E_INVAL);
-    /* The DRY kernels read an allowed length below 1 as 2; refused rather than rewritten. */
-    if (dry_on(sp)) {
-        if (!std::isfinite(sp.dry_multiplier) || !std::isfinite(sp.dry_base) ||
-            !(sp.dry_base >= 1.0f && sp.dry_base <= 1e6f))
-            return refuse("dry_multiplier and dry_base must be finite (dry_base in [1, 1e6])",
-                          RAD_E_INVAL);
+    /* DRY requires a non-negative finite multiplier (0 turns it off); when active, dry_base must
+     * be finite in [1, 1e6] and dry_allowed_length >= 1 (the kernels read < 1 as 2; refused rather
+     * than rewritten). */
+    if (!(sp.dry_multiplier >= 0.0f) || !std::isfinite(sp.dry_multiplier))
+        return refuse("dry_multiplier must be finite and >= 0", RAD_E_INVAL);
+    const bool dry_active = sp.dry_multiplier > 0.0f && sp.dry_penalty_last_n != 0;
+    if (dry_active) {
+        if (!std::isfinite(sp.dry_base) || !(sp.dry_base >= 1.0f && sp.dry_base <= 1e6f))
+            return refuse("dry_base must be finite and in [1, 1e6]", RAD_E_INVAL);
         if (sp.dry_allowed_length < 1)
             return refuse("dry_allowed_length must be >= 1", RAD_E_INVAL);
     }
@@ -581,8 +586,8 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
                         " logprobs alternatives may be asked for";
         return RAD_E_INVAL;
     }
-    /* Each breaker is a full-vocabulary scan on the scheduler thread (see kDryMaxBreakers).
-     * Refused rather than truncated, which would silently change the output. */
+    /* Each breaker is a full-vocabulary scan (see kDryMaxBreakers). Refused rather than truncated,
+     * which would silently change the output. */
     if (dry_on(sp) && sp.dry_seq_breakers.size() > kDryMaxBreakers) {
         if (why)
             *why = "dry_sequence_breakers has " + std::to_string(sp.dry_seq_breakers.size()) +
@@ -608,6 +613,10 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     /* Every chain row needs top-k, whatever its top_k: it writes the candidate set the later
      * stages read. top_k = 0 means the whole candidate width (max_candidates). */
     if (!missing) missing = need(!sp.greedy() || greedy_chain, op_topk_, "sample_topk");
+    if (!missing) missing = need(vocab_parallel() && (!sp.greedy() || greedy_chain),
+                                 op_allgather_, "all_gather");
+    if (!missing) missing = need(vocab_parallel() && (!sp.greedy() || greedy_chain),
+                                 op_merge_, "sample_merge_topk");
     if (!missing) missing = need(sp.top_p < 1.0f, op_topp_, "sample_topp");
     if (!missing) missing = need(sp.min_p > 0.0f, op_minp_, "sample_minp");
     if (!missing) missing = need(sp.typical_p < 1.0f, op_typical_, "sample_typical");
@@ -643,6 +652,18 @@ int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
             return refuse(kLazyNoTrigger, RAD_E_INVAL);
     }
 
+    /* Resolve and cache DRY sequence breakers on the admitting thread so begin_request on the
+     * scheduler thread hits the vocabulary cache in O(1) across every TP rank. */
+    if (dry_on(sp) && !sp.dry_seq_breakers.empty() && vocab_) {
+        std::shared_ptr<const DryBreakers> resolved;
+        const int st = dry_prepare_breakers_cached(*vocab_, sp.dry_seq_breakers, &resolved,
+                                                   kDryBreakerMaxTail);
+        if (st < 0) {
+            if (why) *why = "a DRY sequence breaker could not be resolved against the vocabulary";
+            return st;
+        }
+    }
+
     return RAD_OK;
 }
 
@@ -676,10 +697,9 @@ int Sampler::begin_request(uint64_t req_id, const SamplingParams& sp, std::strin
             if (err) *err = "DRY needs a vocabulary to resolve its sequence breakers";
             return RAD_E_STATE;
         }
-        /* Once per request: a full vocabulary scan per breaker costs milliseconds at a 151K
-         * vocab. */
-        const int s = dry_prepare_breakers(*vocab_, sp.dry_seq_breakers, &st.dry,
-                                           kDryBreakerMaxTail);
+        /* Cached on vocab_->dry_cache across requests and TP ranks, warmed at admission. */
+        const int s = dry_prepare_breakers_cached(*vocab_, sp.dry_seq_breakers, &st.dry,
+                                                  kDryBreakerMaxTail);
         if (s < 0) {
             if (err) *err = "a DRY sequence breaker could not be resolved against the vocabulary";
             return s;
@@ -775,7 +795,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
     any_couple_ = false;
     cur_stage_ = params_stage_;
     short_.issued = false;
-    lp_rows_.clear();
+    lp_count_ = 0;
     /* The evidence snapshot this build owns; build_greedy never touches it. */
     couple_build_.step = step;
     couple_build_.rows = 0;
@@ -842,7 +862,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
         auto it = seqs_.find(r->id);
         SeqState* st = it == seqs_.end() ? nullptr : &it->second;
-        const DryBreakers* brk = st && !st->dry.empty() ? &st->dry : nullptr;
+        const DryBreakers* brk = st && st->dry && !st->dry->empty() ? st->dry.get() : nullptr;
 
         /* The window is walked, then rewound: position k is masked against the state after
          * accepting drafts 0..k-1. The push happens even when the grammar is not yet
@@ -858,7 +878,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
         const int32_t* tpar = r->draft_parent;
         const bool walk = gr && n_pos > 1 && !tpar;
         const bool walk_tree = gr && n_pos > 1 && tpar;
-        if (walk) gr->push_state();
+        if (walk) RAD_TRY(gr->push_state());
         bool dead = false;
         ReasoningCount gwalk = st ? st->gthink : ReasoningCount{};
 
@@ -907,7 +927,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 dead = true;
             bool row_dead = false;   /* a tree row whose path the grammar refuses */
             bool pushed   = false;
-            if (walk_tree && dk > 0) {
+            if (walk_tree && dk > 0 && !dead) {
                 RAD_TRY(gr->push_state());
                 pushed = true;
                 ReasoningCount gk = st->gthink;
@@ -940,13 +960,12 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * leaves the pick's token alone. */
             if (couple_) {
                 couple_stage_[row] = RadMtpCoupleState{};
-                const auto sit = seqs_.find(r->id);
                 /* A suffix or hybrid prompt-lookup chain (Request::draft_suffix / draft_ngram) was
                  * not drawn from the head's law: no row of it binds a state, so each is the
                  * target's plain draw. */
-                if (sit != seqs_.end() && !sp.greedy() && r->draft && !r->draft_suffix &&
-                    !r->draft_ngram && k + 1 < n_pos && k < sit->second.couple_n) {
-                    const RadMtpCoupleState& c = sit->second.couple[k];
+                if (st && !sp.greedy() && r->draft && !r->draft_suffix &&
+                    !r->draft_ngram && k + 1 < n_pos && k < st->couple_n) {
+                    const RadMtpCoupleState& c = st->couple[k];
                     /* Same request and seed, this row's round, position and proposed token
                      * (rad_mtp_couple_binds); anything else is a stale state from another step. */
                     if (rad_mtp_couple_binds(c, r->id, sp.seed, (uint64_t)n_out, k, r->draft[k],
@@ -1029,7 +1048,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
              * pick does not overwrite the argmax's token. */
             const bool want_lp = sp.n_probs >= 0;
             if (sp.greedy()) {
-                if (vocab_parallel() || want_lp) p.top_k = 1;
+                if (vocab_parallel() || want_lp) { p.top_k = 1; p.temp = 1.0f; }
                 else                             p.flags |= RAD_SP_GREEDY;
             }
             if (want_lp) p.flags |= RAD_SP_LOGPROBS;
@@ -1058,9 +1077,7 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 const int64_t take = std::min<int64_t>(len, cfg_.max_hist);
                 int32_t* h = hist_stage_ + row * cfg_.max_hist;
                 /* The three sources are contiguous runs of one logical sequence, so the tail
-                 * `take` long is at most three memcpys where the element loop branched per token
-                 * (per row per step: at 8k of history the copies are the difference between a
-                 * few microseconds of memcpy and tens of the branchy loop). */
+                 * `take` long copies with at most three memcpys instead of branching per token. */
                 {
                     int64_t i = 0, src = len - take;
                     auto seg = [&](const int32_t* p, int64_t base, int64_t end) {
@@ -1094,11 +1111,11 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 /* Memo hits and computed masks are told apart by the grammar's walk counter, not
                  * by duration: a computed mask can be as fast as a memo hit on a large
                  * vocabulary. */
-                const uint64_t w0 = inst ? st->grammar->masks_walked() : 0;
+                const uint64_t w0 = inst ? gr->masks_walked() : 0;
                 if (!vocab_parallel()) {
-                    s = st->grammar->fill_mask(dst, mask_words_);
+                    s = gr->fill_mask(dst, mask_words_);
                 } else {
-                    s = st->grammar->fill_mask(mask_full_.data(), (int64_t)mask_full_.size());
+                    s = gr->fill_mask(mask_full_.data(), (int64_t)mask_full_.size());
                     if (s >= 0) shard_mask(dst);
                 }
                 if (inst) {
@@ -1106,8 +1123,8 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                                           std::chrono::steady_clock::now() - t0).count();
                     mask_us_ += us;
                     mask_worst_us_ = std::max(mask_worst_us_, us);
-                    if (st->grammar->masks_walked() != w0) { ++mask_slow_; mask_walk_us_ += us; }
-                    else                                     ++mask_fast_;
+                    if (gr->masks_walked() != w0) { ++mask_slow_; mask_walk_us_ += us; }
+                    else                            ++mask_fast_;
                     if (++mask_us_n_ == 256) {
                         /* Mean per computed mask is what a new state costs; the overall mean
                          * is dominated by memo hits. */
@@ -1129,11 +1146,12 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                     if (!tpar) dead = true;
                 } else if (s < 0) {
                     /* A dead grammar fails its request, not the step: an error status would stop
-                     * the step loop for every client. The row stays unmasked and the engine
-                     * cancels the request. */
+                     * the step loop for every client. The row stays unmasked, the remaining draft
+                     * rows skip grammar work, and the engine cancels the request. */
                     RAD_WARN("sampler: request %llu has no admissible token under its grammar; "
                              "failing that request", (unsigned long long)r->id);
                     failed_.push_back(r->id);
+                    dead = true;
                 } else {
                     p.mask_row = (int32_t)row;
                     p.flags |= RAD_SP_MASK;
@@ -1169,9 +1187,11 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
 
             if (want_lp) {
                 /* Temperature the candidate value carries: early and late, each counted only
-                 * where its kernel applies it (temp > 0 and not 1). */
+                 * where its kernel applies it (temp > 0 and not 1). Reuse LpRow slots to keep
+                 * hist buffer capacities across steps. */
                 auto t_of = [](float t) { return t > 0.0f && t != 1.0f ? t : 1.0f; };
-                LpRow L;
+                if (lp_count_ == lp_rows_.size()) lp_rows_.emplace_back();
+                LpRow& L = lp_rows_[lp_count_++];
                 L.row   = row;
                 L.n_top = sp.n_probs;
                 L.temp  = t_of(p.temp) * t_of(late_stage_[row].temp);
@@ -1179,9 +1199,10 @@ int Sampler::build_step(const std::vector<Request*>& reqs, int64_t step) {
                 if (p.hist_len > 0) {
                     const int32_t* h = hist_stage_ + row * cfg_.max_hist;
                     L.hist.assign(h, h + p.hist_len);
+                } else {
+                    L.hist.clear();
                 }
                 L.dry = brk;
-                lp_rows_.push_back(std::move(L));
             }
         }
 
@@ -1258,9 +1279,8 @@ int Sampler::build_greedy(int64_t n) {
     cur_stage_ = greedy_stage_;
     /* Nothing a step's build staged is written here: a drafter's pass is built right after the
      * step's chain was issued, whose uploads read the pinned staging only when the stream reaches
-     * them, behind the step's forward. So the n-gram pairs stay as the step staged them and the
-     * ban is gated on any_ngram_, which this clears; before, the pairs were zeroed here and a
-     * banning step with drafter passes uploaded the zeros, so the ban never ran on the card. */
+     * them, behind the step's forward. So the n-gram pairs stay untouched and the ban is gated on
+     * any_ngram_, which this clears. */
     if (greedy_ready_) return RAD_OK;
     for (int64_t i = 0; i < cap; ++i) {
         DeviceSampleParams& p = greedy_stage_[i];
@@ -1285,11 +1305,30 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool coarse) {
     bool any_mask = false, any_greedy = false, any_chain = false;
     bool any_penalty = false, any_dry = false, any_xtc = false;
     bool any_topp = false, any_minp = false, any_typ = false, any_temp = false;
+    int64_t hist_lo = n_seq_, hist_hi = 0;
+    int64_t brk_lo  = n_seq_, brk_hi  = 0;
+    int64_t mask_lo = n_seq_, mask_hi = 0;
     for (int64_t i = 0; i < n_seq_; ++i) {
         const DeviceSampleParams& p = cur_stage_[i];
-        any_mask    |= (p.flags & RAD_SP_MASK)    != 0;
+        if (p.flags & RAD_SP_MASK) {
+            any_mask = true;
+            if (p.mask_row >= 0) {
+                mask_lo = std::min<int64_t>(mask_lo, p.mask_row);
+                mask_hi = std::max<int64_t>(mask_hi, (int64_t)p.mask_row + 1);
+            }
+        }
         any_penalty |= (p.flags & RAD_SP_PENALTY) != 0;
-        any_dry     |= (p.flags & RAD_SP_DRY)     != 0;
+        if (p.flags & RAD_SP_DRY) {
+            any_dry = true;
+            if (p.hist_len > 0) {
+                brk_lo = std::min(brk_lo, i);
+                brk_hi = std::max(brk_hi, i + 1);
+            }
+        }
+        if (p.hist_len > 0) {
+            hist_lo = std::min(hist_lo, i);
+            hist_hi = std::max(hist_hi, i + 1);
+        }
         if (p.flags & RAD_SP_GREEDY) any_greedy = true;
         else {
             any_chain = true;
@@ -1297,12 +1336,8 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool coarse) {
             any_temp |= p.temp > 0.0f && p.temp != 1.0f;
             /* The cuts only remove candidates, and a top-1 row has one: a greedy row over a split
              * vocabulary or asking for logprobs, and every row of a drafter's greedy pass. Every
-             * implementation keeps it (top-p and min-p keep the best, typical keeps a lone
-             * candidate, XTC needs two above its threshold), so such a row issues none of them;
-             * nor does a top_p or typical_p outside (0, 1), which every kernel skips. A drafter's
-             * greedy pass under a split vocabulary, whose rows are zeroed, issued top-p and
-             * typical every round: two launches with a max and a sum over the candidate width a
-             * row, for nothing. */
+             * cut keeps that lone candidate, and top_p/typical_p outside (0, 1) are no-ops, so
+             * skip those launches when no non-top-1 row enables them. */
             if (p.top_k != 1) {
                 any_topp |= p.top_p > 0.0f && p.top_p < 1.0f;
                 any_minp |= p.min_p > 0.0f;
@@ -1337,13 +1372,20 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool coarse) {
     if (late)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_params_late_), late_stage_,
                                  n_seq_ * (int64_t)sizeof(DeviceSampleParams), s));
+    auto upload_rows = [&](rad_buf buf, const void* src, int64_t row_bytes,
+                           int64_t lo, int64_t hi) -> int {
+        if (lo >= hi) return RAD_OK;
+        char* dst = (char*)rad_buf_ptr(c, buf);
+        if (!dst) return RAD_E_STATE;
+        const int64_t off = lo * row_bytes;
+        return rad_memcpy_async(dst + off, (const char*)src + off, (hi - lo) * row_bytes, s);
+    };
     if (any_penalty || any_dry || any_ngram)
-        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_hist_), hist_stage_,
-                                 n_seq_ * cfg_.max_hist * 4, s));
+        RAD_TRY(upload_rows(buf_hist_, hist_stage_, cfg_.max_hist * (int64_t)sizeof(int32_t),
+                            hist_lo, hist_hi));
     const bool pass_brk = any_dry && any_brk_;
     if (pass_brk)
-        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_brk_), brk_stage_,
-                                 n_seq_ * cfg_.max_hist, s));
+        RAD_TRY(upload_rows(buf_brk_, brk_stage_, cfg_.max_hist, brk_lo, brk_hi));
     /* The ban's whitelist rides with the ban, and only a row that runs the ban reads it. */
     const bool pass_wl = any_ngram && any_ngram_wl_;
     if (any_ngram)
@@ -1353,8 +1395,8 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool coarse) {
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_ngram_wl_), ngram_wl_stage_,
                                  n_seq_ * mask_words_ * 4, s));
     if (any_mask)
-        RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_mask_), mask_stage_,
-                                 n_seq_ * mask_words_ * 4, s));
+        RAD_TRY(upload_rows(buf_mask_, mask_stage_, mask_words_ * (int64_t)sizeof(uint32_t),
+                            mask_lo, mask_hi));
     if (any_couple_)
         RAD_TRY(rad_memcpy_async(rad_buf_ptr(c, buf_couple_), couple_stage_,
                                  n_seq_ * (int64_t)sizeof(RadMtpCoupleState), s));
@@ -1402,7 +1444,7 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool coarse) {
     /* The logprobs summary reads the raw logits, before any stage writes them in place. Only for
      * a build_step build with logprobs rows: a draft pass must not overwrite the summary rank 0
      * is about to copy back. */
-    const bool lp = !lp_rows_.empty() && cur_stage_ == params_stage_ && op_logprobs_;
+    const bool lp = lp_count_ > 0 && cur_stage_ == params_stage_ && op_logprobs_;
     const RadOperand o_lp = opd_rows(buf_lp_, n_seq_);
     if (lp) {
         RAD_TRY(issue(op_logprobs_, { o_logits, o_params, o_lp }));
@@ -1440,8 +1482,7 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool coarse) {
     if (!any_chain) return RAD_OK;
 
     /* Only where some row is scaled: a greedy request under a split vocabulary (temperature 0)
-     * and a plain T=1 one are left alone, and the launch over the whole vocabulary still costs
-     * ~10 us a step (4x R9700). */
+     * and a T=1 request are left untouched, avoiding a full-vocabulary pass when none needs it. */
     if (any_temp) RAD_TRY(issue(op_temp_, { o_logits, o_params }));
     if (any_mask && !any_greedy)
         RAD_TRY(issue(op_mask_, { o_logits, o_params, o_mask }));
@@ -1451,7 +1492,7 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool coarse) {
     // full planes for unrestricted top-k, extra filters and logprob readback.
     const bool compact = has_compact_traversal() && cur_stage_ == params_stage_ &&
         any_couple_ && any_chain && !any_greedy && !any_mask && !any_penalty && !any_dry &&
-        !any_ngram && !any_minp && !any_typ && !any_xtc && !late && lp_rows_.empty() &&
+        !any_ngram && !any_minp && !any_typ && !any_xtc && !late && lp_count_ == 0 &&
         compact_traversal(cur_stage_, n_seq_, couple_build_.rows, couple_build_.seqs.size());
     if (compact) {
         const auto& f = short_;
@@ -1509,8 +1550,8 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool coarse) {
      * it): the summary and the candidate planes, which logprobs_for reads when the summary lacks
      * the token. Only rows from the first to the last that asked. */
     if (lp && cfg_.rank == 0) {
-        lp_lo_ = lp_rows_.front().row;
-        lp_hi_ = lp_rows_.back().row + 1;
+        lp_lo_ = lp_rows_[0].row;
+        lp_hi_ = lp_rows_[lp_count_ - 1].row + 1;
         const int64_t w = lp_width() * (vocab_parallel() ? cfg_.world_size : 1);
         const int64_t nc = cfg_.max_candidates, n = lp_hi_ - lp_lo_;
         const char* sp = (const char*)rad_buf_ptr(c, vocab_parallel() ? buf_lp_g_ : buf_lp_);
@@ -1608,8 +1649,8 @@ int merge_logprob_rows(const float* st, int W, int k, double* log_z, int32_t* id
 int Sampler::logprobs_for(int64_t row, int32_t token, TokenLogprobs* out) const {
     if (!out || !lp_host_ || row < lp_lo_ || row >= lp_hi_) return RAD_E_STATE;
     const LpRow* L = nullptr;
-    for (const LpRow& x : lp_rows_)
-        if (x.row == row) { L = &x; break; }
+    for (size_t i = 0; i < lp_count_; ++i)
+        if (lp_rows_[i].row == row) { L = &lp_rows_[i]; break; }
     if (!L) return RAD_E_STATE;
 
     /* Merge every rank's shard summary. */

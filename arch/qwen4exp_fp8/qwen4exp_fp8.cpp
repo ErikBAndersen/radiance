@@ -14,8 +14,8 @@
  *                              the routed feed-forward with a gated shared expert, the MTP
  *                              position.
  *   new                        the gated residual (arch/common/rad_block_hc.h), the n-gram / PLE
- *                              layer (arch/common/rad_block_ple.h), QSA's indexer
- *                              (arch/common/rad_qsa.h), stacked dense expert tensors
+ *                              layer (arch/qwen4exp_fp8/rad_block_ple.h), QSA's indexer
+ *                              (arch/qwen4exp_fp8/rad_qsa.h), stacked dense expert tensors
  *                              (tools/rad_convert.cpp, slice_stacked), gqa 12, and the delta net's
  *                              sigmoid output gate.
  *
@@ -77,12 +77,13 @@
  * tokens of context every complete block is selected, so QSA equals dense causal attention bit for
  * bit; the engine issues the cheaper dense attention there, and it serves as the oracle for QSA.
  * Above it the selection is per query on both prefill and decode (docs/QSA.md,
- * arch/common/rad_qsa.h).
+ * arch/qwen4exp_fp8/rad_qsa.h).
  *
  * The vision tower is declared through arch/common/rad_block_vit.h, only when the container
  * carries one and the deployment asked for media; rad-convert writes only declared weights.
  */
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -136,6 +137,9 @@ constexpr int64_t kPrefetchBlocksVerify = 32;
  * indexer's projection moved nothing, and of the mixer's first projection cost 1.0 %: a read there
  * takes the memory from the connection's own. */
 constexpr int64_t kRouterPrefetchBytes = (int64_t)4 << 20;
+/* Tokens in a page of the attention's KV group, which is one compress block of the QSA indexer:
+ * a selected block is read as a page (docs/QSA.md). declare() refuses another ratio. */
+constexpr int64_t kKvPage = 4;
 
 struct Layer {
     int          full = 0;
@@ -237,7 +241,7 @@ struct Model {
     rad_buf b_h_out = 0, b_hout = 0, b_logits = 0;
     CoarseHead chead{};
 
-    /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h). Declared only when
+    /* ---- the multi-token-prediction head (arch/qwen4exp_fp8/rad_block_mtp_hc.h). Declared only when
      * the deployment speculates, since its ~2.5 GiB of weights would otherwise be loaded and never
      * issued. rad-convert declares at a non-zero max_spec so the container carries everything the
      * model can serve. */
@@ -402,6 +406,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     o.src_buf      = m.b_dfsrc;
     o.tok_embd     = m.w_tok;
     o.head_w       = m.w_lm_head;
+    /* The draft head is a copy of the target's head, which llama.cpp's GGUF spells output.weight
+     * (the release's lm_head.weight). */
+    o.ck_head      = m.gguf ? "output.weight" : "lm_head.weight";
     o.kv_repl_ok   = true;
     o.allow_couple = true;
     {
@@ -493,6 +500,27 @@ static bool dflash2_meta_problem(const RadModelMeta* meta, char* why, size_t n) 
     return false;
 }
 
+/* The layers of the config's MTP head: `num_mtp_layers` in the reference's config class, which
+ * takes `mtp_num_hidden_layers`, the released checkpoints' key, where it is absent. */
+static int64_t mtp_layer_count(const RadModelMeta* meta) {
+    return meta_text_geti(meta, "num_mtp_layers",
+                          meta_int2(meta, "qwen4exp.mtp_num_hidden_layers",
+                                    "mtp_num_hidden_layers", 0));
+}
+
+/* Whether the head's first layer is one MtpHcBlock builds, an attention layer. A config that does
+ * not name the kinds means attention. */
+static bool mtp_layer_is_attention(const RadModelMeta* meta) {
+    bool linear = false;
+    for_each_token(meta_text_gets(meta, "mtp_layer_types",
+                                  meta_text_gets(meta, "mtp.layer_types", nullptr)),
+                   [&](const char* t, size_t n) {
+                       linear = token_is(t, n, "linear_attention");
+                       return false;
+                   });
+    return !linear;
+}
+
 /* Whether --calib-layers LO:HI (HI exclusive; 0:0 every layer) records layer `l`. */
 static bool calib_ctx_layer(const RadBuildCtx* ctx, int64_t l) {
     return !ctx->calib_layer_hi || (l >= ctx->calib_layer_lo && l < ctx->calib_layer_hi);
@@ -549,11 +577,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.hccfg.reduce = 1;
     const int64_t HN = m.hccfg.hc * g.n_embd;
 
-    /* ---- partial rotary: 0.25 of head_dim 256 is 64; the other 192 dims pass through. */
+    /* ---- partial rotary: 0.25 of head_dim 256 is 64; the other 192 dims pass through. A config
+     * without the key means 1.0, the whole head (the reference reads
+     * `rope_parameters.get("partial_rotary_factor", 1.0)`). Every release so far states 0.25, so
+     * the load says when it is absent. */
     {
-        const double pr = rad_meta_getf(meta, "text_config.rope_parameters.partial_rotary_factor",
-                          rad_meta_getf(meta, "rope_parameters.partial_rotary_factor",
-                          rad_meta_getf(meta, "partial_rotary_factor", 1.0)));
+        double pr = rad_meta_getf(meta, "text_config.rope_parameters.partial_rotary_factor",
+                    rad_meta_getf(meta, "rope_parameters.partial_rotary_factor",
+                    rad_meta_getf(meta, "partial_rotary_factor", NAN)));
+        if (std::isnan(pr)) {
+            pr = 1.0;
+            if (!ctx->shape_probe && ctx->rank == 0)
+                fprintf(stderr, "radiance: WARNING: qwen4exp: the config has no "
+                                "partial_rotary_factor. 1.0 is used, the reference's default: "
+                                "all %lld dims of a head are rotated.\n", (long long)g.head_dim);
+        }
         m.n_rot = (int64_t)((double)g.head_dim * pr);
         if (m.n_rot <= 0 || m.n_rot > g.head_dim || (m.n_rot % 2)) {
             fprintf(stderr, "radiance: qwen4exp: partial_rotary_factor %.6g of head_dim %lld is "
@@ -568,19 +606,46 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * than the model. */
 
     /* ---- the layer schedule. */
-    const int64_t interval = meta_int2(meta, "qwen4exp.full_attention_interval",
-                                       "full_attention_interval", 0);
+    /* The names of a QSA layer: the released config files say "full_attention", which the
+     * reference's config class rewrites to "indexed_attention" (once "qwen_sparse_attention"). */
+    const std::initializer_list<const char*> full_names = {
+        "full_attention", "indexed_attention", "qwen_sparse_attention" };
+    const char* const layer_types = meta_text_gets(meta, "layer_types", nullptr);
+    bool have_interval = false;
+    int64_t interval = meta_int2(meta, "qwen4exp.full_attention_interval",
+                                 "full_attention_interval", 0, &have_interval);
+    /* The reference stores only `layer_types`. The layers are built by an interval, so take it
+     * from the first full layer and refuse a list that does not keep to it. */
+    if (!have_interval && layer_types && *layer_types) {
+        std::vector<int> kind;
+        RAD_ARCH_TRY(parse_layer_kinds("qwen4exp", layer_types, full_names, "linear_attention",
+                                       &kind));
+        for (size_t l = 0; l < kind.size() && !interval; ++l)
+            if (kind[l]) interval = (int64_t)l + 1;
+        int64_t at = interval > 1 ? 0 : -1;
+        while (at >= 0 && at < g.n_layer && at < (int64_t)kind.size() &&
+               (kind[(size_t)at] != 0) == is_full_attention(at, interval)) ++at;
+        if (at < 0 || (at < g.n_layer && at < (int64_t)kind.size())) {
+            fprintf(stderr, "radiance: qwen4exp: layer_types must repeat some linear_attention "
+                            "layers and one full-attention layer; ");
+            if (at < 0) fprintf(stderr, "it %s\n", interval ? "starts with a full one"
+                                                           : "names no full one");
+            else        fprintf(stderr, "layer %lld breaks that\n", (long long)at);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    if (!have_interval && !interval) {
+        fprintf(stderr, "radiance: qwen4exp: the config states neither layer_types nor "
+                        "full_attention_interval, which decide which layers are linear\n");
+        return RAD_E_INVAL;
+    }
     if (interval <= 1) {
         fprintf(stderr, "radiance: qwen4exp: full_attention_interval is %lld; this is a hybrid "
                         "architecture and the interval decides which layers are linear\n",
                 (long long)interval);
         return RAD_E_INVAL;
     }
-    /* The config file says "full_attention" for the QSA layers (HuggingFace's post_init rewrites
-     * them to "qwen_sparse_attention" in memory), so both spellings mean a full layer. */
-    RAD_ARCH_TRY(check_layer_schedule("qwen4exp", meta_text_gets(meta, "layer_types", nullptr),
-                                      g.n_layer, interval,
-                                      {"full_attention", "qwen_sparse_attention"}));
+    RAD_ARCH_TRY(check_layer_schedule("qwen4exp", layer_types, g.n_layer, interval, full_names));
     /* The trunk's full layers bind the streamed group (an MTP layer may add one more, which only
      * makes this an undercount: Geom::kv_stream_layers). */
     g.kv_stream_layers = 0;
@@ -686,7 +751,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                      (long long)mc.shared_lo, (long long)mc.shared_hi,
                      (long long)(mc.n_ff_shared / RAD_SCALE_GROUP), (long long)nb);
         }
-        mc.norm_topk   = 1;
+        /* `norm_topk_prob`, true where the config does not say (the reference's default). */
+        mc.norm_topk   = meta_text_getb(
+            meta, "norm_topk_prob", rad_meta_geti(meta, "qwen4exp.expert_weights_norm", 1) != 0);
         /* GPTQ calibration run, enabled by the same setting that names the output directory (a
          * calibration with nowhere to write would be a 1.34 GB allocation and two launches per
          * layer for nothing). A separate run from serving; see MoeQ::Config::calib. */
@@ -709,7 +776,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* A piece of a spanned step; `mc.rows` itself grows to the step under
          * --prefill-span-pass step (below, once the span is known). */
         m.piece_rows   = mc.rows;
-        if (mc.n_expert <= 0 || mc.top_k <= 0 || mc.top_k > mc.n_expert) {
+        if (mc.n_expert <= 0) {
+            fprintf(stderr, "radiance: qwen4exp: the container describes no experts (num_experts "
+                            "is absent or 0), so its feed-forward is dense. This architecture "
+                            "serves the mixture-of-experts models of the family; a dense one is "
+                            "not supported.\n");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (mc.top_k <= 0 || mc.top_k > mc.n_expert) {
             fprintf(stderr, "radiance: qwen4exp: the container describes %lld expert(s) with "
                             "top_k %lld\n", (long long)mc.n_expert, (long long)mc.top_k);
             return RAD_E_INVAL;
@@ -940,14 +1014,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                           rad_meta_gets(meta, "ple_layer_ids", nullptr));
         if (ple && *ple) {
             /* One-indexed: `ple_layer_ids: [2]` is layer_idx 1 (the reference uses
-             * `config.ple_layer_ids.index(layer_idx + 1)` and validates [1, num_hidden_layers]). */
-            m.ple_layer = (int64_t)std::strtoll(ple, nullptr, 10) - 1;
-            if (m.ple_layer < 0 || m.ple_layer >= g.n_layer) {
-                /* Outside the declared layers: the n-gram embedding is not in this build, and the
-                 * note says so rather than dropping it silently. */
-                rad_note(b, "ple_layer_ids = %s is outside the %lld layers declared, so the n-gram "
-                            "embedding is not in this build.", ple, (long long)g.n_layer);
-                m.ple_layer = -1;
+             * `config.ple_layer_ids.index(layer_idx + 1)` and validates [1, num_hidden_layers]).
+             * The ids are separated by spaces from a config.json, by commas from a GGUF. */
+            for (const char* p = ple; *p;) {
+                char* end = nullptr;
+                const int64_t id = (int64_t)std::strtoll(p, &end, 10);
+                if (end == p) { ++p; continue; }
+                p = end;
+                if (id < 1 || id > g.n_layer) {
+                    /* Outside the declared layers: that n-gram embedding is not in this build, and
+                     * the note says so rather than dropping it silently. */
+                    rad_note(b, "ple_layer_ids = %s: %lld is outside the %lld layers declared, so "
+                                "its n-gram embedding is not in this build.", ple, (long long)id,
+                             (long long)g.n_layer);
+                } else if (m.ple_layer >= 0 && m.ple_layer != id - 1) {
+                    fprintf(stderr, "radiance: qwen4exp: ple_layer_ids is '%s'. The n-gram "
+                                    "embedding is served on one layer, and this model has it on "
+                                    "more.\n", ple);
+                    return RAD_E_UNSUPPORTED;
+                } else {
+                    m.ple_layer = id - 1;
+                }
             }
         }
     }
@@ -959,6 +1046,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         m.qsacfg.ratio    = ratio;
         m.qsacfg.heads    = meta_int2(meta, "qwen4exp.indexer_n_heads", "indexer_n_heads", 0);
         m.qsacfg.head_dim = meta_int2(meta, "qwen4exp.indexer_head_dim", "indexer_head_dim", 0);
+        if (m.qsacfg.heads > 0 && m.qsacfg.head_dim > 0 && ratio != kKvPage) {
+            fprintf(stderr, "radiance: qwen4exp: indexer_compress_ratio is %lld. The sparse "
+                            "attention reads each selected block of tokens as one page of the "
+                            "attention cache, and those pages are %lld tokens here, so only a "
+                            "ratio of %lld is served.\n",
+                    (long long)ratio, (long long)kKvPage, (long long)kKvPage);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The indexer rotates its keys as the attention does; the reference refuses this too. */
+        if (m.qsacfg.heads > 0 && m.qsacfg.head_dim > 0 && m.n_rot > m.qsacfg.head_dim) {
+            fprintf(stderr, "radiance: qwen4exp: the attention rotates %lld dims of a head "
+                            "(partial_rotary_factor of head_dim %lld), which do not fit "
+                            "indexer_head_dim %lld\n",
+                    (long long)m.n_rot, (long long)g.head_dim, (long long)m.qsacfg.head_dim);
+            return RAD_E_SHAPE;
+        }
         m.qsacfg.rot        = m.n_rot;
         m.qsacfg.topk       = (ratio > 0) ? budget / ratio : 0;
         m.qsacfg.max_blocks = (ratio > 0) ? (g.max_ctx + ratio - 1) / ratio : 0;
@@ -972,7 +1075,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * tail is always attended, so QSA equals dense causal attention bit for bit. */
             const int64_t exact_to = budget + ratio - 1;
             /* The context bound is not capped: prefill selects per query exactly as decode does
-             * (arch/common/rad_qsa.h, docs/QSA.md). There is deliberately no force-dense switch,
+             * (arch/qwen4exp_fp8/rad_qsa.h, docs/QSA.md). There is deliberately no force-dense switch,
              * since above the bound dense attention is not the trained model. */
             if (g.max_ctx > exact_to)
                 rad_note(b, "QSA: sparse past %lld tokens of context, %lld blocks of %lld per "
@@ -1042,7 +1145,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         /* ---- the QSA indexer's tail, which is state, not a buffer.
          *
          * It carries an unfinished block's raw index keys across steps, so it is indexed by
-         * sequence and layer, which a step-local buffer cannot express (arch/common/rad_qsa.h,
+         * sequence and layer, which a step-local buffer cannot express (arch/qwen4exp_fp8/rad_qsa.h,
          * Wire). As a linear group the engine keeps a slot stable for the sequence's life, zeroes
          * it on allocation, and saves and restores it with the linear state on prefix-cache
          * checkpoints, so a resume onto a half-built block reads defined data.
@@ -1217,7 +1320,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const int64_t hd = m.qsacfg.head_dim, rt = m.qsacfg.ratio, wk = m.qsacfg.max_work;
         m.qsaw.stage = decl_b(b, nm.f("qsa_stage"), g.act_dtype, { wk * rt, hd });
         m.qsaw.page  = decl_b(b, nm.f("qsa_page"),  RAD_I32, { wk });
-        /* Three components a block under M-RoPE (arch/common/rad_qsa.h). */
+        /* Three components a block under M-RoPE (arch/qwen4exp_fp8/rad_qsa.h). */
         m.qsaw.bpos  = g.rope_mc ? decl_b(b, nm.f("qsa_bpos"), RAD_I32, { wk, 3 })
                                  : decl_b(b, nm.f("qsa_bpos"), RAD_I32, { wk });
         m.qsaw.nc    = decl_b(b, nm.f("qsa_nc"),    RAD_I32, { g.max_seqs });
@@ -1229,7 +1332,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         const int64_t qsa_rows = (m.span_on && ctx->max_mixed_tok <= m.piece_rows)
                                      ? m.piece_rows : g.max_tok;
         m.qsacfg.plane_rows = qsa_rows < g.max_tok ? qsa_rows : 0;
-        /* One row per query, not per sequence (arch/common/rad_qsa.h). The score plane is the
+        /* One row per query, not per sequence (arch/qwen4exp_fp8/rad_qsa.h). The score plane is the
          * only buffer whose size is the product of two deployment bounds, so an oversized one is
          * refused here, naming the two flags, rather than failing later as an allocation. */
         const int64_t sc_elems = qsa_rows * m.qsacfg.max_blocks;
@@ -1592,7 +1695,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * table rather than a new attention kernel (docs/QSA.md); the attention rows must
              * declare the same 4 or nothing resolves. Page size only affects the block-table walk:
              * pages of 4 and 16 cost the same at long context and give identical text. */
-            lay.attn.kv_block = 4;
+            lay.attn.kv_block = kKvPage;
             /* The selection must be set before the attention is declared: `attn_paged` declares
              * `sel` and `seqused` as reads, and a read declared after the op does not count
              * (rad_block_attn_gated_q.h). The indexer itself is declared after the attention
@@ -1627,7 +1730,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                           false, false, kArNone, lay.hc_mix.op_ar_write != 0));
             /* The indexer, after the attention block so its ops sit where the sparse attention
              * reads them. It reads the same normed fp8 input as the projections
-             * (arch/common/rad_qsa.h, docs/QSA.md). */
+             * (arch/qwen4exp_fp8/rad_qsa.h, docs/QSA.md). */
             if (m.qsaw.qk) {
                 QsaIndexer::Config qc = m.qsacfg;
                 qc.mode    = lay.attn.mode;
@@ -1885,7 +1988,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     {m.b_hout}, {m.b_logits});
     if (!m.op_embed || !m.op_gather || !m.op_logits) return RAD_E_INVAL;
 
-    /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h).
+    /* ---- the multi-token-prediction head (arch/qwen4exp_fp8/rad_block_mtp_hc.h).
      *
      * Declared after op_logits; do not move it. Declaration order is the planner's liveness, and a
      * drafter declared before the trunk's tail ops would share a trunk buffer with one of the
@@ -1894,8 +1997,18 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * Declared only when the checkpoint carries a head and the deployment speculates; at
      * max_spec 0 the weights stay off the card (the container still carries them, since
      * rad-convert declares at a non-zero max_spec). */
-    const int64_t nextn = meta_int2(meta, "qwen4exp.mtp_num_hidden_layers",
-                                    "mtp_num_hidden_layers", 0);
+    int64_t nextn = mtp_layer_count(meta);
+    if (nextn > 0 && m.n_taps == 0 && !ctx->shape_probe && g.rank == 0) {
+        if (!mtp_layer_is_attention(meta))
+            fprintf(stderr, "radiance: WARNING: qwen4exp: the MTP head's layer is "
+                            "linear_attention, and only an attention layer is supported there. "
+                            "The head is not loaded and does not draft.\n");
+        else if (nextn > 1)
+            fprintf(stderr, "radiance: WARNING: qwen4exp: the model has %lld MTP layers. The "
+                            "first one makes every draft; the others are not loaded.\n",
+                    (long long)nextn);
+    }
+    if (!mtp_layer_is_attention(meta)) nextn = 0;
     /* Not with a DFlash2 drafter (`n_taps` > 0): a deployment drafts with one of the two. */
     if (nextn > 0 && rad_ctx_draft_head(ctx) && m.n_taps == 0) {
         const char* mpre = "mtp";
@@ -1919,7 +2032,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             return RAD_E_UNSUPPORTED;
         }
         if (!q2_off &&
-            mtp_draft_head_q2(b, MtpHcBlock::head_name(nm), nm.ckpt("lm_head.weight"))) {
+            mtp_draft_head_q2(b, MtpHcBlock::head_name(nm),
+                              nm.ckpt(m.gguf ? "output.weight" : "lm_head.weight"),
+                              head_is_tied(meta)
+                                  ? nm.ckpt(m.gguf ? "token_embd.weight"
+                                                   : "model.language_model.embed_tokens.weight")
+                                  : nullptr)) {
             const int64_t dmpad = ((g.max_logit_rows + 15) / 16) * 16;
             m.b_mtp_dq   = decl_b(b, nm.f("mtp_dq"),   RAD_I8,  {g.max_logit_rows, g.n_embd});
             m.b_mtp_ds   = decl_b(b, nm.f("mtp_ds"),   RAD_F32, {g.max_logit_rows, 1});
@@ -2047,7 +2165,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
         /* Set before declare(), as for the trunk: `attn_paged` declares `sel` and `seqused` as
          * reads, which must precede the op. */
-        m.mtp.attn.kv_block = 4;
+        m.mtp.attn.kv_block = kKvPage;
         /* The head's layer takes the trunk's issue order at decode heights (declare, above). */
         m.mtp.attn.kv_first_rows = kPrefetchRows;
         m.mtp.mlp.sh_down_first_lo = kVerifyRows;
@@ -2069,6 +2187,56 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             ts.qsa.k_norm  = nm.ckpt("%s.layers.0.self_attn.indexer.k_layernorm.weight", mpre);
             ts.qsa.kv_attn  = m.kv_full;
             ts.qsa.emit_sel = m.mtp.attn.qsa_sel != 0;
+        }
+
+        /* llama.cpp's GGUF keeps the head as the block after the trunk, `blk.<n_layer>.*`, spelled
+         * like a trunk layer, with the entry's tensors under `nextn.`. */
+        if (m.gguf) {
+            const long long l = (long long)g.n_layer;
+            auto at = [&](const char* suffix) { return nm.ckpt("blk.%lld.%s", l, suffix); };
+            ts.fc_hidden          = at("nextn.fc_hidden.weight");
+            ts.fc_embedding       = at("nextn.fc_embedding.weight");
+            ts.pre_norm_hidden    = at("nextn.hnorm.weight");
+            ts.pre_norm_embedding = at("nextn.enorm.weight");
+
+            ts.hc_attn.norm     = at("hc_attn_norm.weight");
+            ts.hc_attn.mix_down = at("hc_attn_down.weight");
+            ts.hc_attn.mix_up   = at("hc_attn_up.weight");
+            ts.hc_attn.inject_w = at("hc_attn_inject.weight");
+            ts.hc_mlp.norm      = at("hc_ffn_norm.weight");
+            ts.hc_mlp.mix_down  = at("hc_ffn_down.weight");
+            ts.hc_mlp.mix_up    = at("hc_ffn_up.weight");
+            ts.hc_mlp.inject_w  = at("hc_ffn_inject.weight");
+            ts.hc_mix.norm      = at("nextn.hc_head_norm.weight");
+            ts.hc_mix.mix_down  = at("nextn.hc_head_down.weight");
+            ts.hc_mix.mix_up    = at("nextn.hc_head_up.weight");
+
+            ts.attn.qg     = at("attn_q.weight");
+            ts.attn.k      = at("attn_k.weight");
+            ts.attn.v      = at("attn_v.weight");
+            ts.attn.q_norm = at("attn_q_norm.weight");
+            ts.attn.k_norm = at("attn_k_norm.weight");
+            ts.attn.o      = at("attn_output.weight");
+
+            ts.mlp.router       = at("ffn_gate_inp.weight");
+            ts.mlp.experts      = nullptr;
+            ts.mlp.experts_gate_up = nullptr;
+            ts.mlp.experts_gate = at("ffn_gate_exps.weight");
+            ts.mlp.experts_up   = at("ffn_up_exps.weight");
+            ts.mlp.experts_down = at("ffn_down_exps.weight");
+            if (m.moecfg.n_ff_shared > 0) {
+                ts.mlp.shared          = nullptr;
+                ts.mlp.shared_mlp_gate = at("ffn_gate_shexp.weight");
+                ts.mlp.shared_mlp_up   = at("ffn_up_shexp.weight");
+                ts.mlp.shared_mlp_down = at("ffn_down_shexp.weight");
+                ts.mlp.shared_gate     = at("ffn_gate_inp_shexp.weight");
+            }
+            if (m.qsaw.qk) {
+                ts.qsa.qk_proj = at("indexer.q_proj.weight");
+                ts.qsa.k_proj  = at("indexer.k_proj.weight");
+                ts.qsa.q_norm  = at("indexer.q_norm.weight");
+                ts.qsa.k_norm  = at("indexer.k_norm.weight");
+            }
         }
 
         m.mtp.media = m.media;
@@ -2603,7 +2771,7 @@ uint64_t pass_key(RadCtx* c, const RadBatch* batch, const int32_t* used_max_h) {
     bool has_full_attention = false;
     for (const Layer& layer : m.layers) {
         if (!layer.full) continue;
-        if (layer.attn.kv_block != 4) return 0;
+        if (layer.attn.kv_block != kKvPage) return 0;
         has_full_attention = true;
     }
     if (!has_full_attention) return 1 | sel;
@@ -2667,8 +2835,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
                                 "speculative decoding stays off for it.\n", why);
         }
     }
-    if (out->draft_depth == 0 &&
-        meta_int2(meta, "qwen4exp.mtp_num_hidden_layers", "mtp_num_hidden_layers", 0) > 0)
+    if (out->draft_depth == 0 && mtp_layer_count(meta) > 0 && mtp_layer_is_attention(meta))
         out->draft_depth = 3;
     /* The vision tower's merged block, so a pass size the core picks itself is whole output rows. */
     if (VisionTower::present(meta)) {

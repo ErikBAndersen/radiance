@@ -36,8 +36,8 @@ DT = {"BF16": (np.uint16, 2), "F16": (np.float16, 2), "F32": (np.float32, 4), "I
 
 MAX_ST_HEADER = 100 << 20
 
-def st_read(path):
-    """-> (header dict with tensor meta, raw bytes mmap). Tiny safetensors reader."""
+def st_header_only(path):
+    """-> (header dict, data offset). Reads only the JSON header without mmapping the shard."""
     with open(path, "rb") as f:
         raw = f.read(8)
         if len(raw) != 8:
@@ -46,7 +46,12 @@ def st_read(path):
         if n == 0 or n > MAX_ST_HEADER:
             raise ValueError(f"{path}: invalid safetensors header length ({n} bytes)")
         hdr = json.loads(f.read(n))
-    data = np.memmap(path, dtype=np.uint8, mode="r", offset=8 + n)
+    return hdr, 8 + n
+
+def st_read(path):
+    """-> (header dict with tensor meta, raw bytes mmap). Tiny safetensors reader."""
+    hdr, offset = st_header_only(path)
+    data = np.memmap(path, dtype=np.uint8, mode="r", offset=offset)
     return hdr, data
 
 def st_tensor(hdr, data, name):
@@ -54,10 +59,9 @@ def st_tensor(hdr, data, name):
     return np.frombuffer(data[a:b], dtype=dt).reshape(m["shape"])
 
 def st_write_stream(path, meta, items):
-    """items: iterable of (name, dtype_str, fn) where fn() returns the ndarray. ONE tensor is live at
-    a time (the 12:42 version held a whole 4.7 GB shard and was memcg-OOM-killed beside the daily):
-    the header needs every shape and byte count first, so the pass is made twice -- shapes are
-    cheap to compute from the source header, so items carry a `shape_of()` too."""
+    """items: iterable of (name, dtype_str, shape, nbytes, fn) where fn() returns the ndarray.
+    Streams one tensor at a time so multi-GB shards do not sit resident in memory: the header needs
+    every shape and byte count first, so metadata is assembled up front from the source header."""
     hdr = {}; off = 0; order = []
     for name, dts, shape, nbytes, fn in items:
         hdr[name] = {"dtype": dts, "shape": list(shape), "data_offsets": [off, off + nbytes]}
@@ -101,6 +105,81 @@ def pad_cols(w, n2, axis=1):
     pad = [(0, 0)] * w.ndim; pad[axis] = (0, n2 - w.shape[axis])
     return np.pad(w, pad)
 
+def _parts(w_, sizes, news, axis=0):
+    """pad each consecutive segment of `sizes` along `axis` to `news` (zeros after the real rows)."""
+    o = 0; outs = []
+    for sz, s2 in zip(sizes, news):
+        seg = np.take(w_, range(o, o + sz), axis=axis); o += sz
+        pad = [(0, 0)] * w_.ndim; pad[axis] = (0, s2 - sz); outs.append(np.pad(seg, pad))
+    assert o == w_.shape[axis], f"segments {sizes} do not cover axis {axis} of shape {w_.shape}"
+    return np.concatenate(outs, axis=axis)
+
+
+_NON_TEXT_TOWER_RE = re.compile(r"(?:^|\.)(?:visual|vision_tower|vision_model|audio_tower|audio_model)\.")
+
+
+def plan_tensor(name, shape, *, n_head, n_kv, n_head2, n_kv2, hd, qmap, kmap,
+                n_ff, n_ff2, n_ffe, n_ffe2, gk=None, gv=None, gkd=None, gvd=None, gk2=None, gv2=None):
+    """-> (kind, out_shape, transform) for a tensor, computed algebraically without allocating."""
+    if _NON_TEXT_TOWER_RE.search(name):
+        return None, shape, None
+    if n_head2 != n_head and re.search(r"self_attn\.q_proj\.(weight|bias)$", name):
+        # Qwen3-Next gated attention fuses q and its gate: rows = n_head * 2 * hd, per head [q | gate].
+        # A plain q_proj has n_head * hd rows. Either way one head is one block of rows.
+        blk = shape[0] // n_head
+        assert blk in (hd, 2 * hd), f"{name}: {shape[0]} rows is neither {n_head}*{hd} nor {n_head}*{2*hd}"
+        return "q", (len(qmap) * blk,) + shape[1:], lambda w, b=blk: take_rows(w, qmap, b)
+    if n_kv2 != n_kv and re.search(r"self_attn\.[kv]_proj\.(weight|bias)$", name):
+        return "kv", (len(kmap) * hd,) + shape[1:], lambda w: take_rows(w, kmap, hd)
+    if n_head2 != n_head and re.search(r"self_attn\.o_proj\.weight$", name):
+        return "o", shape[:1] + (len(qmap) * hd,) + shape[2:], lambda w: take_cols(w, qmap, hd)
+    if n_ff2 != n_ff and re.search(r"mlp\.(gate|up)_proj\.weight$", name):
+        return "ff", (n_ff2,) + shape[1:], lambda w: pad_rows(w, n_ff2)
+    if n_ff2 != n_ff and re.search(r"mlp\.down_proj\.weight$", name):
+        return "ff", shape[:1] + (n_ff2,) + shape[2:], lambda w: pad_cols(w, n_ff2)
+    if n_ffe2 != n_ffe and re.search(r"experts\.gate_up_proj$", name):
+        # 3-D stacked [E, 2*ffe, hidden]: fused gate|up rows, [0,ffe)=gate [ffe,2*ffe)=up.
+        half = shape[1] // 2
+        assert 2 * half == shape[1] and half == n_ffe, \
+            f"{name}: fused axis {shape[1]} != 2 * moe_intermediate_size {2 * n_ffe}"
+        return "moe_gu", (shape[0], 2 * n_ffe2) + shape[2:], lambda w, h=half: _parts(w, [h, h], [n_ffe2, n_ffe2], axis=1)
+    if n_ffe2 != n_ffe and re.search(r"experts\.down_proj$", name):
+        # 3-D stacked [E, hidden, ffe]: zero columns on the input/K axis (last axis).
+        return "moe_d", shape[:2] + (n_ffe2,) + shape[3:], lambda w: pad_cols(w, n_ffe2, axis=2)
+    if n_ffe2 != n_ffe and (mr := re.search(
+            r"moe\.(experts\.\d+|shared_experts)\.(gate|up|down)_proj\.(weight|weight_scale_inv)$", name)):
+        down, scale = mr.group(2) == "down", mr.group(3) == "weight_scale_inv"
+        if mr.group(1) == "shared_experts" and scale:
+            return None, shape, None
+        if scale:
+            assert n_ffe % 32 == 0 and n_ffe2 % 32 == 0, \
+                f"{name}: e8m0 scales are one per 32 of K; widths {n_ffe} -> {n_ffe2} must be multiples of 32"
+        if down and scale:
+            return "moe_d", shape[:1] + (n_ffe2 // 32,) + shape[2:], lambda w: pad_cols(w, n_ffe2 // 32)
+        if down:
+            return "moe_d", shape[:1] + (n_ffe2,) + shape[2:], lambda w: pad_cols(w, n_ffe2)
+        return "moe_gu", (n_ffe2,) + shape[1:], lambda w: pad_rows(w, n_ffe2)
+    if gk and re.search(r"linear_attn\.", name) and (gk2 != gk or gv2 != gv):
+        qkv_s, qkv_n = [gk * gkd, gk * gkd, gv * gvd], [gk2 * gkd, gk2 * gkd, gv2 * gvd]
+        if re.search(r"in_proj_qkvz\.weight$", name):
+            return "gdn", (sum(qkv_n) + gv2 * gvd,) + shape[1:], lambda w: _parts(w, qkv_s + [gv * gvd], qkv_n + [gv2 * gvd])
+        if re.search(r"in_proj_qkv\.weight$", name):
+            return "gdn", (sum(qkv_n),) + shape[1:], lambda w: _parts(w, qkv_s, qkv_n)
+        if re.search(r"in_proj_z\.weight$", name):
+            return "gdn", (gv2 * gvd,) + shape[1:], lambda w: pad_rows(w, gv2 * gvd)
+        if re.search(r"in_proj_ba\.weight$", name):
+            return "gdn", (2 * gv2,) + shape[1:], lambda w: _parts(w, [gv, gv], [gv2, gv2])
+        if re.search(r"in_proj_[ab]\.weight$", name):
+            return "gdn", (gv2,) + shape[1:], lambda w: pad_rows(w, gv2)
+        if re.search(r"conv1d\.(weight|bias)$", name):
+            return "gdn", (sum(qkv_n),) + shape[1:], lambda w: _parts(w, qkv_s, qkv_n)
+        if re.search(r"(A_log|dt_bias)$", name):
+            return "gdn", (gv2,) + shape[1:], lambda w: pad_rows(w, gv2)
+        if re.search(r"out_proj\.weight$", name):
+            return "gdn", shape[:1] + (gv2 * gvd,) + shape[2:], lambda w: pad_cols(w, gv2 * gvd)
+    return None, shape, None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("src"); ap.add_argument("dst")
@@ -142,104 +221,59 @@ def main():
         if not isinstance(fn, str) or not fn or fn != os.path.basename(fn) or fn in (".", ".."):
             sys.exit(f"{idx_path}: shard name {fn!r} is not a file name in the checkpoint directory")
 
-    def parts(w_, sizes, news, axis=0):
-        """pad each consecutive segment of `sizes` along `axis` to `news` (zeros after the real rows)."""
-        o = 0; outs = []
-        for sz, s2 in zip(sizes, news):
-            seg = np.take(w_, range(o, o + sz), axis=axis); o += sz
-            pad = [(0, 0)] * w_.ndim; pad[axis] = (0, s2 - sz); outs.append(np.pad(seg, pad))
-        assert o == w_.shape[axis], f"segments {sizes} do not cover axis {axis} of shape {w_.shape}"
-        return np.concatenate(outs, axis=axis)
-
     def plan(name, shape):
-        """-> (kind, transform) for a tensor, by name and SOURCE shape. None = untouched."""
-        if n_head2 != n_head and re.search(r"self_attn\.q_proj\.(weight|bias)$", name):
-            # Qwen3-Next gated attention fuses q and its gate: rows = n_head * 2 * hd, per head [q | gate].
-            # A plain q_proj has n_head * hd rows. Either way one head is one block of rows.
-            blk = shape[0] // n_head
-            assert blk in (hd, 2 * hd), f"{name}: {shape[0]} rows is neither {n_head}*{hd} nor {n_head}*{2*hd}"
-            return "q", lambda w: take_rows(w, qmap, blk)
-        if n_kv2 != n_kv and re.search(r"self_attn\.[kv]_proj\.(weight|bias)$", name):   return "kv", lambda w: take_rows(w, kmap, hd)
-        if n_head2 != n_head and re.search(r"self_attn\.o_proj\.weight$", name):        return "o",  lambda w: take_cols(w, qmap, hd)
-        if n_ff2 != n_ff and re.search(r"mlp\.(gate|up)_proj\.weight$", name): return "ff", lambda w: pad_rows(w, n_ff2)
-        if n_ff2 != n_ff and re.search(r"mlp\.down_proj\.weight$", name):      return "ff", lambda w: pad_cols(w, n_ff2)
-        if n_ffe2 != n_ffe and re.search(r"experts\.gate_up_proj$", name):
-            # 3-D stacked [E, 2*ffe, hidden]: fused gate|up rows, [0,ffe)=gate [ffe,2*ffe)=up. Split into the
-            # two blocks and zero-pad each (gate rows then up rows; gelu(0)*0 = 0). Qwen-style 2-D names
-            # (mlp.*_proj) never match this.
-            half = shape[1] // 2
-            assert 2 * half == shape[1] and half == n_ffe, \
-                f"{name}: fused axis {shape[1]} != 2 * moe_intermediate_size {2 * n_ffe}"
-            return "moe_gu", lambda w: parts(w, [half, half], [n_ffe2, n_ffe2], axis=1)
-        if n_ffe2 != n_ffe and re.search(r"experts\.down_proj$", name):
-            # 3-D stacked [E, hidden, ffe]: zero columns on the input/K axis (last axis).
-            return "moe_d", lambda w: pad_cols(w, n_ffe2, axis=2)
-        if n_ffe2 != n_ffe and (mr := re.search(
-                r"moe\.(experts\.\d+|shared_experts)\.(gate|up|down)_proj\.(weight|weight_scale_inv)$", name)):
-            # Per-expert 2-D experts (DeepSeek/Raon naming): gate/up [ffe, hidden] gain zero
-            # rows, down [hidden, ffe] zero columns on the input axis -- silu(0)*0 = 0 and the
-            # padded rows meet zero columns. The MXFP8 pair travels with the weight: codes are
-            # the same zero rows/columns, the e8m0 scales the same zero bytes (byte 0 is
-            # 2^-127; a zero code scales to zero). The scale follows whichever axis of its
-            # weight tracks ffe: down's is [hidden, ffe/32] (one byte per 32 of K), gate/up's
-            # is [ffe, hidden/32] and pads rows. The shared
-            # expert ships wide, so it carries no scale pair.
-            down, scale = mr.group(2) == "down", mr.group(3) == "weight_scale_inv"
-            if mr.group(1) == "shared_experts" and scale: return None, None
-            if scale:
-                assert n_ffe % 32 == 0 and n_ffe2 % 32 == 0, \
-                    f"{name}: e8m0 scales are one per 32 of K; widths {n_ffe} -> {n_ffe2} must be multiples of 32"
-            if down and scale: return "moe_d", lambda w: pad_cols(w, n_ffe2 // 32)
-            if down:           return "moe_d", lambda w: pad_cols(w, n_ffe2)
-            if scale:          return "moe_gu", lambda w: pad_rows(w, n_ffe2)
-            return "moe_gu", lambda w: pad_rows(w, n_ffe2)
-        if gk and re.search(r"linear_attn\.", name) and (gk2 != gk or gv2 != gv):
-            # Qwen3-Next GDN, both spellings. Fused: in_proj_qkvz rows [q gk*gkd][k gk*gkd][v gv*gvd][z gv*gvd],
-            # in_proj_ba [b gv][a gv]. Separate (Qwen3.8-Flash-Next): in_proj_qkv [q][k][v], in_proj_z [z],
-            # in_proj_a / in_proj_b [gv] each. conv1d channels = q,k,v. A_log / dt_bias per v head.
-            # out_proj columns = gv*gvd. norm is per gvd and untouched.
-            qkv_s, qkv_n = [gk*gkd, gk*gkd, gv*gvd], [gk2*gkd, gk2*gkd, gv2*gvd]
-            if re.search(r"in_proj_qkvz\.weight$", name): return "gdn", lambda w: parts(w, qkv_s + [gv*gvd], qkv_n + [gv2*gvd])
-            if re.search(r"in_proj_qkv\.weight$", name):  return "gdn", lambda w: parts(w, qkv_s, qkv_n)
-            if re.search(r"in_proj_z\.weight$", name):    return "gdn", lambda w: pad_rows(w, gv2 * gvd)
-            if re.search(r"in_proj_ba\.weight$", name):   return "gdn", lambda w: parts(w, [gv, gv], [gv2, gv2])
-            if re.search(r"in_proj_[ab]\.weight$", name): return "gdn", lambda w: pad_rows(w, gv2)
-            if re.search(r"conv1d\.(weight|bias)$", name): return "gdn", lambda w: parts(w, qkv_s, qkv_n)
-            if re.search(r"(A_log|dt_bias)$", name):       return "gdn", lambda w: pad_rows(w, gv2)
-            if re.search(r"out_proj\.weight$", name):      return "gdn", lambda w: pad_cols(w, gv2 * gvd)
-        return None, None
+        return plan_tensor(name, shape, n_head=n_head, n_kv=n_kv, n_head2=n_head2, n_kv2=n_kv2,
+                           hd=hd, qmap=qmap, kmap=kmap, n_ff=n_ff, n_ff2=n_ff2, n_ffe=n_ffe,
+                           n_ffe2=n_ffe2, gk=gk, gv=gv, gkd=gkd, gvd=gvd, gk2=gk2, gv2=gv2)
+
+    def read_single_tensor(shard_path, meta_entry, data_off):
+        a0, b0 = meta_entry["data_offsets"]
+        dt, _ = DT[meta_entry["dtype"]]
+        with open(shard_path, "rb") as sf:
+            sf.seek(data_off + a0)
+            raw = sf.read(b0 - a0)
+        return np.frombuffer(raw, dtype=dt).reshape(meta_entry["shape"])
 
     weight_map = {}; total = 0; touched = {}; sparse_items = []; sparse_bytes = 0
     for fn in files:
-        hdr, data = st_read(os.path.join(a.src, fn)); meta = hdr.pop("__metadata__", None); items = []
+        shard_path = os.path.join(a.src, fn)
+        if a.sparse:
+            hdr, data_off = st_header_only(shard_path)
+            data = None
+        else:
+            hdr, data = st_read(shard_path)
+            data_off = 0
+        meta = hdr.pop("__metadata__", None); items = []
         for name in hdr:
-            dts = hdr[name]["dtype"]; esz = DT[dts][1]; src_shape = tuple(hdr[name]["shape"])
-            kind, tf = plan(name, src_shape)
+            entry = hdr[name]
+            dts = entry["dtype"]; esz = DT[dts][1]; src_shape = tuple(entry["shape"])
+            kind, shape, tf = plan(name, src_shape)
             if kind:
-                shape = tf(np.zeros(src_shape, dtype=np.uint8)).shape      # from the source shape alone; cheap
                 touched[kind] = touched.get(kind, 0) + 1
-            else:
-                shape = src_shape
             nbytes = int(np.prod(shape)) * esz; total += nbytes
-            item = (name, dts, shape, nbytes, (lambda h=hdr, d=data, n=name, t=tf: t(st_tensor(h, d, n)) if t else st_tensor(h, d, n)))
             if a.sparse:
-                if kind: sparse_items.append(item); sparse_bytes += nbytes
+                if kind:
+                    item = (name, dts, shape, nbytes,
+                            (lambda sp=shard_path, en=entry, off=data_off, t=tf: t(read_single_tensor(sp, en, off))))
+                    sparse_items.append(item); sparse_bytes += nbytes
                 weight_map[name] = fn                 # overridden below for padded names
             else:
+                item = (name, dts, shape, nbytes,
+                        (lambda h=hdr, d=data, n=name, t=tf: t(st_tensor(h, d, n)) if t else st_tensor(h, d, n)))
                 items.append(item); weight_map[name] = fn
         if a.sparse:
             dstf = os.path.join(a.dst, fn)
             if not os.path.exists(dstf):
-                r = subprocess.run(["cp", "--reflink=always", os.path.join(a.src, fn), dstf],
+                r = subprocess.run(["cp", "--reflink=always", shard_path, dstf],
                                    stderr=subprocess.DEVNULL).returncode
                 if r:
-                    try: os.link(os.path.join(a.src, fn), dstf)      # not btrfs/xfs: hard link, still no copy
+                    try: os.link(shard_path, dstf)      # not btrfs/xfs: hard link, still no copy
                     except OSError:
-                        shutil.copy2(os.path.join(a.src, fn), dstf)  # cross-FS: plain copy (reflink/hardlink impossible)
+                        shutil.copy2(shard_path, dstf)  # cross-FS: plain copy (reflink/hardlink impossible)
                         print(f"  copied {fn} (reflink/hardlink unavailable)", flush=True)
         else:
             st_write_stream(os.path.join(a.dst, fn), meta, items); print(f"  wrote {fn} ({len(items)} tensors)", flush=True)
-    if a.sparse:
+    if a.sparse and sparse_items:
         # new shards, ~2 GB each, named to sort before every original ("model-00000-…" < "model-00001-…")
         CH = 2 << 30; chunks = [[]]; acc = 0
         for it in sparse_items:

@@ -5,7 +5,6 @@
  * read once per query, which is cheap next to the depth-times-n multiply that dominates. f32 all
  * the way, so the one rounding is the store into y.
  */
-#include <cstdint>
 #include "avx_vec.h"
 #include "avx_common.h"
 
@@ -15,7 +14,7 @@
 using namespace avx;
 
 AVX_KERNEL(attn_res_mix) {
-    if (a->n_t < 6) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 6) return RAD_E_INVAL;
     const RadTensor *st = &a->t[0], *cur = &a->t[1], *qry = &a->t[3], *y = &a->t[5];
     const RadTensor* add = rad_arg_in(a, 2);
     const RadTensor* wt = rad_arg_in(a, 4);
@@ -35,7 +34,9 @@ AVX_KERNEL(attn_res_mix) {
            : (y->rank != 3 || y->shape[0] != nQ || y->shape[1] < M || y->shape[2] != n))
         return RAD_E_SHAPE;
     if (numel(cur) < M * n || numel(qry) < nQ * n) return RAD_E_SHAPE;
-    if (qry->rank != 2 || qry->shape[1] != n || (wt && (wt->rank != 2 || wt->shape[1] != n)))
+    const bool wt1 = wt && wt->rank == 1 && nQ == 1 && wt->shape[0] == n;
+    if (qry->rank != 2 || qry->shape[1] != n ||
+        (wt && !wt1 && (wt->rank != 2 || wt->shape[1] != n)))
         return RAD_E_SHAPE;
     if (add && numel(add) < M * n) return RAD_E_SHAPE;
     if (wt && numel(wt) < nQ * n) return RAD_E_SHAPE;
@@ -52,11 +53,17 @@ AVX_KERNEL(attn_res_mix) {
     for (int64_t t = 0; t < M; ++t) {
         float* v = scratch_f32((size_t)(K * n));
         float* m = scratch_f32_b((size_t)n);
+        float* qv = scratch_f32_c((size_t)n);
         for (int64_t i = 0; i < K; ++i) {
             float* vi = v + i * n;
             if (i < nS) {
                 const int64_t base = i * st->stride[0] + t * st->stride[1];
-                for (int64_t c = 0; c < n; ++c) vi[c] = ldt(st, base + c * ss);
+                if (ss == 1) {
+                    const float* s = in_row(st, base, n, vi);
+                    if (s != vi) std::memcpy(vi, s, (size_t)n * sizeof(float));
+                } else {
+                    for (int64_t c = 0; c < n; ++c) vi[c] = ldt(st, base + c * ss);
+                }
             } else {
                 const int64_t cb = rowoff(cur, t, n), ab = add ? rowoff(add, t, n) : 0;
                 for (int64_t c = 0; c < n; ++c) {
@@ -65,42 +72,48 @@ AVX_KERNEL(attn_res_mix) {
                     vi[c] = x;
                 }
             }
-            float ss2 = 0.0f;
-            for (int64_t c = 0; c < n; ++c) ss2 += vi[c] * vi[c];
+            const float ss2 = row_sumsq(vi, n);
             const float r = 1.0f / std::sqrt(ss2 / (float)n + eps);
-            for (int64_t c = 0; c < n; ++c) vi[c] *= r;
+            const vf vr = vf_set1(r);
+            int64_t c = 0;
+            for (; c + VF_N <= n; c += VF_N) vf_storeu(vi + c, vf_mul(vf_loadu(vi + c), vr));
+            for (; c < n; ++c) vi[c] *= r;
         }
         for (int64_t q = 0; q < nQ; ++q) {
+            const int64_t qbase = q * qry->stride[0];
+            for (int64_t c = 0; c < n; ++c) qv[c] = ldt(qry, qbase + c * qs);
             /* The scores over the depth, then the softmax with its maximum subtracted. */
             float sc[64];
             float mx = -INFINITY;
             for (int64_t i = 0; i < K; ++i) {
-                const float* vi = v + i * n;
-                float d = 0.0f;
-                for (int64_t c = 0; c < n; ++c) d += vi[c] * ldt(qry, q * qry->stride[0] + c * qs);
-                sc[i] = d * inv_sqrt_n;
+                sc[i] = dotf(v + i * n, qv, n) * inv_sqrt_n;
                 mx = std::max(mx, sc[i]);
             }
             float den = 0.0f;
             for (int64_t i = 0; i < K; ++i) {
-                sc[i] = std::exp(sc[i] - mx);
+                sc[i] = mx > -INFINITY ? sc_exp(sc[i] - mx) : 0.0f;
                 den += sc[i];
             }
-            for (int64_t c = 0; c < n; ++c) m[c] = 0.0f;
+            std::memset(m, 0, (size_t)n * sizeof(float));
+            const float inv_den = den > 0.0f ? 1.0f / den : 0.0f;
             for (int64_t i = 0; i < K; ++i) {
-                const float p = sc[i] / den;
+                const float p = sc[i] * inv_den;
+                const vf vp = vf_set1(p);
                 const float* vi = v + i * n;
-                for (int64_t c = 0; c < n; ++c) m[c] += p * vi[c];
+                int64_t c = 0;
+                for (; c + VF_N <= n; c += VF_N)
+                    vf_storeu(m + c, vf_fma(vp, vf_loadu(vi + c), vf_loadu(m + c)));
+                for (; c < n; ++c) m[c] += p * vi[c];
             }
             if (wt) {
-                float ss2 = 0.0f;
-                for (int64_t c = 0; c < n; ++c) ss2 += m[c] * m[c];
+                const float ss2 = row_sumsq(m, n);
                 const float r = 1.0f / std::sqrt(ss2 / (float)n + eps);
-                for (int64_t c = 0; c < n; ++c)
-                    m[c] = m[c] * r * ldt(wt, q * wt->stride[0] + c * ws);
+                const int64_t wbase = wt1 ? 0 : q * wt->stride[0];
+                for (int64_t c = 0; c < n; ++c) m[c] = m[c] * r * ldt(wt, wbase + c * ws);
             }
             const int64_t yb = y2 ? t * y->stride[0] : q * y->stride[0] + t * y->stride[1];
-            for (int64_t c = 0; c < n; ++c) stt(y, yb + c * ys, m[c]);
+            if (ys == 1) out_row(y, yb, n, m);
+            else for (int64_t c = 0; c < n; ++c) stt(y, yb + c * ys, m[c]);
         }
     }
     return RAD_OK;

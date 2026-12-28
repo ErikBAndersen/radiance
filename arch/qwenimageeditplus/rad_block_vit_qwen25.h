@@ -305,6 +305,20 @@ struct VisionTowerQwen25 {
                                   RAD_NOWEIGHTS),
                         { b_mout, b_inv }, { b_out });
 
+        if (!patch_w || !mn_w || !mfc1_w || !mfc1_b || !mfc2_w || !mfc2_b ||
+            !b_x0 || !b_x || !b_h || !b_qkv || !b_att || !b_g || !b_u || !b_ff ||
+            !b_mf || !b_mout || !b_out || !b_perm || !b_inv || !b_pos || !b_cuw ||
+            !op_patch || !op_gather || !op_mln || !op_mfc1 || !op_mfc2 || !op_scatter)
+            return RAD_E_INVAL;
+        for (const Block& B : blocks) {
+            if (!B.norm1_w || !B.qkv_w || !B.qkv_b || !B.proj_w || !B.proj_b ||
+                !B.norm2_w || !B.gate_w || !B.gate_b || !B.up_w || !B.up_b ||
+                !B.down_w || !B.down_b || !B.op_ln1 || !B.op_qkv || !B.op_rope ||
+                !B.op_att || !B.op_o || !B.op_ln2 || !B.op_g || !B.op_u ||
+                !B.op_act || !B.op_d)
+                return RAD_E_INVAL;
+        }
+
         if (!ctx->shape_probe) {
             RadEncoderDecl e{};
             e.name        = "vision";

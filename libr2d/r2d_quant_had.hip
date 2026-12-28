@@ -318,12 +318,16 @@ __global__ __launch_bounds__(kThr) void gated_had_quant_kernel(
         ld_bf4(gr + n + c, up);
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            /* act_sigmoid's own expression, then silu as libref's `x * sigmoid(x)` forms it: two
-             * roundings only where the reference has two. */
-            const float sg = 1.0f / (1.0f + expf(-ga[j]));
             float a;
-            if constexpr (ACT == 0) a = ga[j] * sg;
-            else                    a = sg;
+            if constexpr (ACT == 2) {
+                const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                const float g = ga[j];
+                a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+            } else {
+                const float sg = 1.0f / (1.0f + expf(-ga[j]));
+                if constexpr (ACT == 0) a = ga[j] * sg;
+                else                    a = sg;
+            }
             h[j] = f32_to_bf16(a * up[j]);
             v[b][j] = bf16_to_f32(h[j]);
         }
@@ -442,11 +446,12 @@ static void q_grid(const QPlan& pl, long long rows, unsigned* grid, long long* w
  * it -- `situ` computes a different function, so running one of these in its place would be wrong --
  * and so is an op that states no activation (docs/OPS.md: silu when absent, sigmoid for the gate
  * form, whose chain has no silu at all). */
-static int q_act(const RadArgs* a, int dflt) {
+static int q_act(const RadArgs* a, int dflt, bool allow_gelu_tanh = false) {
     const char* v = r2d_gets(a, "act");
     if (!v) return dflt;
     if (std::strcmp(v, "silu") == 0) return 0;
     if (std::strcmp(v, "sigmoid") == 0) return 1;
+    if (allow_gelu_tanh && std::strcmp(v, "gelu_tanh") == 0) return 2;
     return -1;
 }
 
@@ -559,7 +564,7 @@ extern "C" int r2d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     const RadTensor* S  = r2d_opt(a, 2);
     const RadTensor* OB = r2d_opt(a, 3);
     if (!GU || !q_dtype_ok(a)) return R2D_NO(RAD_E_INVAL);
-    const int act = q_act(a, 0);                    /* the packed form's product is silu_mul */
+    const int act = q_act(a, 0, true);              /* the packed form's product is silu_mul */
     if (act < 0) return R2D_NO(RAD_E_UNSUPPORTED);
 
     const long long n = r2d_geti_or(a, "n", 0);
@@ -583,11 +588,13 @@ extern "C" int r2d_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
         (const uint16_t*)GU->data, OB ? (uint16_t*)OB->data : nullptr, (signed char*)Q->data,        \
         (float*)S->data, (int)n, (int)pl.nkb, (int)gp, (int)yp, (int)pl.qp, (int)pl.sp, work)
     if (pl.sub == 1) {
-        if (act == 0) { if (OB) R2D_GATED(0, true, 1); else R2D_GATED(0, false, 1); }
-        else          { if (OB) R2D_GATED(1, true, 1); else R2D_GATED(1, false, 1); }
+        if (act == 0)      { if (OB) R2D_GATED(0, true, 1); else R2D_GATED(0, false, 1); }
+        else if (act == 1) { if (OB) R2D_GATED(1, true, 1); else R2D_GATED(1, false, 1); }
+        else               { if (OB) R2D_GATED(2, true, 1); else R2D_GATED(2, false, 1); }
     } else {
-        if (act == 0) { if (OB) R2D_GATED(0, true, kSub); else R2D_GATED(0, false, kSub); }
-        else          { if (OB) R2D_GATED(1, true, kSub); else R2D_GATED(1, false, kSub); }
+        if (act == 0)      { if (OB) R2D_GATED(0, true, kSub); else R2D_GATED(0, false, kSub); }
+        else if (act == 1) { if (OB) R2D_GATED(1, true, kSub); else R2D_GATED(1, false, kSub); }
+        else               { if (OB) R2D_GATED(2, true, kSub); else R2D_GATED(2, false, kSub); }
     }
 #undef R2D_GATED
     return hipGetLastError() == hipSuccess ? RAD_OK : R2D_NO(RAD_E_DEVICE);

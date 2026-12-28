@@ -22,6 +22,7 @@ int ceil_log2_bits(float v) {
     return (int)((u >> 23) & 0xffu) - 127 + ((u & 0x7fffffu) ? 1 : 0);
 }
 float pow2_bits(int e) {
+    e = std::clamp(e, -126, 127);
     const uint32_t u = (uint32_t)(e + 127) << 23;
     float f;
     std::memcpy(&f, &u, 4);
@@ -36,6 +37,8 @@ enum class QScale { Ue8m0, E4m3, F32 };
  * at or above amax * f32(1/max) -- the product, not the quotient, which differs at a power of two;
  * an e4m3 scale is fp8(amax / 6); an f32 scale is amax * f32(1/max). */
 float block_scale(float amax, QFmt f, QScale s) {
+    if (!(amax >= 0.0f)) amax = 0.0f;
+    if (!std::isfinite(amax)) amax = 3.402823466e38f;
     if (f == QFmt::Fp8E4m3) {
         amax = std::max(amax, 1e-4f);
         const float inv = 1.0f / 448.0f;
@@ -74,10 +77,9 @@ int ref_quant_roundtrip(const RadArgs* a, RadStream) {
     else if (!std::strcmp(ss, "e4m3") && f == QFmt::Fp4E2m1) s = QScale::E4m3;
     else if (!std::strcmp(ss, "f32") && f == QFmt::Fp8E4m3) s = QScale::F32;
     else return RAD_E_UNSUPPORTED;
-    if (n < 1 || block < 1 || n % block || !x.data || x.rank != 2 || x.shape[0] < 1 ||
-        x.shape[1] != n)
+    if (n < 1 || block < 1 || n % block || x.rank != 2 || x.shape[0] < 1 || x.shape[1] != n)
         return RAD_E_SHAPE;
-#pragma omp parallel for schedule(static)
+    REF_PAR_FOR(x.shape[0] * n)
     for (int64_t m = 0; m < x.shape[0]; ++m) {
         const int64_t xb = rowoff(&x, m, n), xs = laststride(&x);
         for (int64_t b0 = 0; b0 < n; b0 += block) {
@@ -104,12 +106,12 @@ int ref_softmax_pool(const RadArgs* a, RadStream) {
     const RadTensor &st = a->t[0], &out = a->t[1];
     const RadTensor* page = a->n_t > 2 && a->t[2].data ? &a->t[2] : nullptr;
     const int64_t n = p_int(a, "n", 0), ratio = p_int(a, "ratio", 0);
-    if (n < 1 || ratio < 1 || ratio > 64 || !st.data || !out.data || st.rank != 2 ||
-        out.rank != 2 || out.shape[0] < 1 || out.shape[1] != n ||
+    if (n < 1 || ratio < 1 || ratio > 64 || st.rank != 2 || out.rank != 2 ||
+        out.shape[0] < 1 || out.shape[1] != n ||
         st.shape[0] != out.shape[0] * ratio || st.shape[1] != 2 * n ||
         (page && numel(page) < out.shape[0]))
         return RAD_E_SHAPE;
-#pragma omp parallel for schedule(static)
+    REF_PAR_FOR(out.shape[0] * ratio * n)
     for (int64_t w = 0; w < out.shape[0]; ++w) {
         if (page && ld_int(page->dtype, page->data, offlin(page, w)) < 0) continue;
         const int64_t ob = rowoff(&out, w, n), os = laststride(&out), ss = laststride(&st);
@@ -119,12 +121,15 @@ int ref_softmax_pool(const RadArgs* a, RadStream) {
                 sc[i] = ldt(&st, rowoff(&st, w * ratio + i, 2 * n) + (n + c) * ss);
                 mx = std::max(mx, sc[i]);
             }
-            for (int64_t i = 0; i < ratio; ++i) {
-                sc[i] = std::exp(sc[i] - mx);
-                den += sc[i];
+            if (mx > -INFINITY) {
+                for (int64_t i = 0; i < ratio; ++i) {
+                    sc[i] = std::exp(sc[i] - mx);
+                    den += sc[i];
+                }
+                if (den > 0.0f)
+                    for (int64_t i = 0; i < ratio; ++i)
+                        acc += sc[i] / den * ldt(&st, rowoff(&st, w * ratio + i, 2 * n) + c * ss);
             }
-            for (int64_t i = 0; i < ratio; ++i)
-                acc += sc[i] / den * ldt(&st, rowoff(&st, w * ratio + i, 2 * n) + c * ss);
             stt(&out, ob + c * os, acc);
         }
     }
@@ -187,68 +192,79 @@ int ref_attn_sparse_sink(const RadArgs* a, RadStream) {
                  cbt->rank != 2 || sel->rank != 2 || sel->shape[0] != q.shape[0] ||
                  sel->shape[1] != topk || cbt->shape[0] != wbt.shape[0]))
         return RAD_E_SHAPE;
-    if (comp && lf && (cc->dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(cc)))
-        return RAD_E_SHAPE;
+    if (comp && lf && cc->dtype != RAD_F8E4M3) return RAD_E_SHAPE;
+    if (!rad_tensor_is_contiguous(&wc) || (comp && !rad_tensor_is_contiguous(cc)))
+        return RAD_E_STRIDE;
     const int64_t M = q.shape[0], S = numel(&cu) - 1, bs = wc.shape[2];
+    if (wbt.shape[0] < S) return RAD_E_SHAPE;
+    if (cu_at(&cu, 0) != 0 || cu_at(&cu, S) != M) return RAD_E_SHAPE;
+    for (int64_t s = 0; s < S; ++s)
+        if (cu_at(&cu, s) > cu_at(&cu, s + 1)) return RAD_E_SHAPE;
     const int64_t nkeys = win + (comp ? topk : 0);
-#pragma omp parallel for schedule(dynamic)
-    for (int64_t m = 0; m < M; ++m) {
-        const int64_t s = seq_of_row(cu, S, m);
-        const int64_t p = ld_int(pos.dtype, pos.data, offlin(&pos, m));
-        const int64_t last = ld_int(pos.dtype, pos.data, offlin(&pos, cu_at(&cu, s + 1) - 1));
-        const int64_t first = last + 1 - ld_int(wused.dtype, wused.data, offlin(&wused, s));
-        /* Each key's first element as a (tensor, flat offset) pair; -1 when there is no key. */
-        std::vector<const RadTensor*> kt((size_t)nkeys, nullptr);
-        std::vector<int64_t> ko((size_t)nkeys, -1);
-        for (int64_t i = 0; i < win; ++i) {
-            const int64_t j = p - win + 1 + i, r = j - first;
-            if (j < 0 || r < 0 || r / bs >= wbt.shape[1]) continue;
-            const int64_t blk = ld_int(wbt.dtype, wbt.data, rowoff(&wbt, s, wbt.shape[1]) +
-                                                               (r / bs) * laststride(&wbt));
-            if (blk < 0 || blk >= wc.shape[0]) continue;
-            kt[(size_t)i] = &wc;
-            ko[(size_t)i] = ((blk * bs) + r % bs) * D;
-        }
-        for (int64_t t = 0; comp && t < topk; ++t) {
-            const int64_t c = ld_int(sel->dtype, sel->data,
-                                     rowoff(sel, m, topk) + t * laststride(sel));
-            if (c < 0 || (c * ratio) / cbs >= cbt->shape[1]) continue;
-            const int64_t blk = ld_int(cbt->dtype, cbt->data, rowoff(cbt, s, cbt->shape[1]) +
-                                                                  ((c * ratio) / cbs) * laststride(cbt));
-            if (blk < 0 || blk >= cc->shape[0]) continue;
-            kt[(size_t)(win + t)] = cc;
-            ko[(size_t)(win + t)] = (blk * cbs + (c * ratio) % cbs) * (cslots / ratio);
-        }
-        /* Key k's value d: its cache element, or (an E4M3 entry) code x scale, the same f32 */
-        auto kval = [&](int64_t k, int64_t d) {
-            return lf && k >= win ? rad_kvf_value(lf, (const uint8_t*)cc->data + ko[(size_t)k], D,
-                                                  d)
-                                  : ldt(kt[(size_t)k], ko[(size_t)k] + d);
-        };
-        std::vector<float> sc((size_t)nkeys), acc((size_t)D);
-        for (int64_t h = 0; h < H; ++h) {
-            const int64_t qb = rowoff(&q, m, H * D) + h * D * laststride(&q);
-            float mx = -1e30f;
-            for (int64_t k = 0; k < nkeys; ++k) {
-                if (!kt[(size_t)k]) continue;
-                float dot = 0;
+    REF_PAR_REGION(M * H * nkeys * D)
+    {
+        std::vector<const RadTensor*> kt((size_t)nkeys);
+        std::vector<int64_t> ko((size_t)nkeys);
+        float* const ws = ws_get((size_t)(nkeys + D));
+        float* const sc = ws;
+        float* const acc = ws + nkeys;
+        REF_FOR_DYN
+        for (int64_t m = 0; m < M; ++m) {
+            const int64_t s = seq_of_row(cu, S, m);
+            const int64_t p = ld_int(pos.dtype, pos.data, offlin(&pos, m));
+            const int64_t last = ld_int(pos.dtype, pos.data, offlin(&pos, cu_at(&cu, s + 1) - 1));
+            const int64_t first = last + 1 - ld_int(wused.dtype, wused.data, offlin(&wused, s));
+            std::fill(kt.begin(), kt.end(), nullptr);
+            std::fill(ko.begin(), ko.end(), -1);
+            for (int64_t i = 0; i < win; ++i) {
+                const int64_t j = p - win + 1 + i, r = j - first;
+                if (j < 0 || r < 0 || r / bs >= wbt.shape[1]) continue;
+                const int64_t blk = ld_int(wbt.dtype, wbt.data, rowoff(&wbt, s, wbt.shape[1]) +
+                                                                   (r / bs) * laststride(&wbt));
+                if (blk < 0 || blk >= wc.shape[0]) continue;
+                kt[(size_t)i] = &wc;
+                ko[(size_t)i] = ((blk * bs) + r % bs) * D;
+            }
+            for (int64_t t = 0; comp && t < topk; ++t) {
+                const int64_t c = ld_int(sel->dtype, sel->data,
+                                         rowoff(sel, m, topk) + t * laststride(sel));
+                if (c < 0 || (c * ratio) / cbs >= cbt->shape[1]) continue;
+                const int64_t blk = ld_int(cbt->dtype, cbt->data, rowoff(cbt, s, cbt->shape[1]) +
+                                                                      ((c * ratio) / cbs) * laststride(cbt));
+                if (blk < 0 || blk >= cc->shape[0]) continue;
+                kt[(size_t)(win + t)] = cc;
+                ko[(size_t)(win + t)] = (blk * cbs + (c * ratio) % cbs) * (cslots / ratio);
+            }
+            /* Key k's value d: its cache element, or (an E4M3 entry) code x scale, the same f32 */
+            auto kval = [&](int64_t k, int64_t d) {
+                return lf && k >= win ? rad_kvf_value(lf, (const uint8_t*)cc->data + ko[(size_t)k], D,
+                                                      d)
+                                      : ldt(kt[(size_t)k], ko[(size_t)k] + d);
+            };
+            for (int64_t h = 0; h < H; ++h) {
+                const int64_t qb = rowoff(&q, m, H * D) + h * D * laststride(&q);
+                float mx = -1e30f;
+                for (int64_t k = 0; k < nkeys; ++k) {
+                    if (!kt[(size_t)k]) continue;
+                    float dot = 0;
+                    for (int64_t d = 0; d < D; ++d)
+                        dot += ldt(&q, qb + d * laststride(&q)) * kval(k, d);
+                    sc[k] = dot * scale;
+                    mx = std::max(mx, sc[k]);
+                }
+                float den = 0;
+                std::fill(acc, acc + D, 0.0f);
+                for (int64_t k = 0; k < nkeys; ++k) {
+                    if (!kt[(size_t)k]) continue;
+                    const float pk = std::exp(sc[k] - mx);
+                    den += pk;
+                    for (int64_t d = 0; d < D; ++d) acc[d] += pk * kval(k, d);
+                }
+                den += std::exp(ldt(&sink, h * laststride(&sink)) - mx);
+                const int64_t ob = rowoff(&out, m, H * D) + h * D * laststride(&out);
                 for (int64_t d = 0; d < D; ++d)
-                    dot += ldt(&q, qb + d * laststride(&q)) * kval(k, d);
-                sc[(size_t)k] = dot * scale;
-                mx = std::max(mx, sc[(size_t)k]);
+                    stt(&out, ob + d * laststride(&out), den > 0.0f ? acc[d] / den : 0.0f);
             }
-            float den = 0;
-            std::fill(acc.begin(), acc.end(), 0.0f);
-            for (int64_t k = 0; k < nkeys; ++k) {
-                if (!kt[(size_t)k]) continue;
-                const float pk = std::exp(sc[(size_t)k] - mx);
-                den += pk;
-                for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += pk * kval(k, d);
-            }
-            den += std::exp(ldt(&sink, h * laststride(&sink)) - mx);
-            const int64_t ob = rowoff(&out, m, H * D) + h * D * laststride(&out);
-            for (int64_t d = 0; d < D; ++d)
-                stt(&out, ob + d * laststride(&out), acc[(size_t)d] / den);
         }
     }
     return RAD_OK;
@@ -286,12 +302,23 @@ int ref_index_score(const RadArgs* a, RadStream) {
         sc.rank != 2 || sc.shape[0] < 1 || (part < 0 && sc.shape[0] != q.shape[0]) ||
         sc.shape[1] < 1 || sc.dtype != RAD_F32)
         return RAD_E_SHAPE;
-    if (kf && (kc.dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(&kc))) return RAD_E_SHAPE;
+    if (kf && kc.dtype != RAD_F8E4M3) return RAD_E_SHAPE;
+    if (!rad_tensor_is_contiguous(&kc)) return RAD_E_STRIDE;
     const int64_t Mq = q.shape[0], M = sc.shape[0], C = sc.shape[1], S = numel(&cu) - 1,
         cbs = kc.shape[2];
-    const int64_t row0 = part > 0 ? part * M : 0;
+    if (bt.shape[0] < S) return RAD_E_SHAPE;
+    if (cu_at(&cu, 0) < 0 || cu_at(&cu, S) > Mq) return RAD_E_SHAPE;
+    for (int64_t s = 0; s < S; ++s)
+        if (cu_at(&cu, s) > cu_at(&cu, s + 1)) return RAD_E_SHAPE;
+    const int64_t row0 = part > 0 ? (part > Mq / M + 1 ? Mq : part * M) : 0;
     const uint32_t dt = q.dtype;
-#pragma omp parallel for schedule(dynamic)
+    /* keep: index_candidates' bits over blocks of `block`, a row a score row */
+    const RadTensor* kp = a->n_t > 7 && a->t[7].data ? &a->t[7] : nullptr;
+    const int64_t kblk = p_int(a, "block", 0);
+    if (kp && (kblk < 1 || kp->rank != 2 || kp->shape[0] < std::min(M, Mq - row0) ||
+               kp->shape[1] != ref_keep_words(C, kblk)))
+        return RAD_E_SHAPE;
+    REF_PAR_FOR_DYN(M * C * H * Dm)
     for (int64_t i = 0; i < M; ++i) {
         const int64_t m = row0 + i;
         if (m >= Mq) {
@@ -305,7 +332,9 @@ int ref_index_score(const RadArgs* a, RadStream) {
         for (int64_t j = 0; j < C; ++j) {
             float v = -INFINITY;
             const int64_t col = (j * ratio) / cbs;
-            if (j < reach && col < bt.shape[1]) {
+            const bool in = !kp || ((uint32_t)ld_int(kp->dtype, kp->data, rowoff(kp, i, kp->shape[1]) +
+                                    j / kblk / 32 * laststride(kp)) >> (j / kblk % 32) & 1u);
+            if (in && j < reach && col < bt.shape[1]) {
                 const int64_t blk = ld_int(bt.dtype, bt.data,
                                            rowoff(&bt, s, bt.shape[1]) + col * laststride(&bt));
                 if (blk >= 0 && blk < kc.shape[0]) {
@@ -341,7 +370,11 @@ std::vector<int64_t> top_indices(const std::vector<float>& v, int64_t k) {
     for (size_t i = 0; i < idx.size(); ++i) idx[i] = (int64_t)i;
     k = std::min<int64_t>(k, (int64_t)idx.size());
     std::partial_sort(idx.begin(), idx.begin() + k, idx.end(), [&](int64_t x, int64_t y) {
-        return v[(size_t)x] > v[(size_t)y] || (v[(size_t)x] == v[(size_t)y] && x < y);
+        const float vx = v[(size_t)x], vy = v[(size_t)y];
+        const bool nx = vx != vx, ny = vy != vy;
+        if (nx != ny) return !nx;
+        if (nx) return x < y;
+        return vx > vy || (vx == vy && x < y);
     });
     idx.resize((size_t)k);
     return idx;
@@ -367,7 +400,7 @@ int ref_index_candidates(const RadArgs* a, RadStream) {
     if (keep.dtype != RAD_I32) return RAD_E_DTYPE;
     const int64_t M = sc.shape[0], C = sc.shape[1], nb = (C + block - 1) / block;
     const int64_t KW = keep.shape[1];
-#pragma omp parallel for schedule(dynamic)
+    REF_PAR_FOR_DYN(M * C)
     for (int64_t m = 0; m < M; ++m) {
         std::vector<float> bs((size_t)nb, -INFINITY);
         for (int64_t j = 0; j < C; ++j)
@@ -403,7 +436,7 @@ int ref_index_topk(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     if (keep && keep->dtype != RAD_I32) return RAD_E_DTYPE;
     const int64_t M = sc.shape[0], C = sc.shape[1], KW = keep ? keep->shape[1] : 0;
-#pragma omp parallel for schedule(dynamic)
+    REF_PAR_FOR_DYN(M * C)
     for (int64_t m = 0; m < M; ++m) {
         const int64_t reach = std::min<int64_t>(C, (ld_int(pos.dtype, pos.data, offlin(&pos, m)) + 1) / ratio);
         std::vector<float> v((size_t)std::max<int64_t>(reach, 0), -INFINITY);
@@ -444,12 +477,14 @@ int ref_entry_store(const RadArgs* a, RadStream) {
         numel(&page) < x.shape[0] || cache.rank != 4 || cache.shape[2] != bs ||
         cache.shape[1] * cache.shape[2] * cache.shape[3] != ne)
         return RAD_E_SHAPE;
-    if (f && (cache.dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(&cache))) return RAD_E_SHAPE;
+    if (f && cache.dtype != RAD_F8E4M3) return RAD_E_SHAPE;
+    if (!rad_tensor_is_contiguous(&cache)) return RAD_E_STRIDE;
+    for (int64_t w = 0; w < x.shape[0]; ++w)
+        if (ld_int(page.dtype, page.data, offlin(&page, w)) >= cache.shape[0]) return RAD_E_INVAL;
     std::vector<float> row((size_t)n);
     for (int64_t w = 0; w < x.shape[0]; ++w) {
         const int64_t pg = ld_int(page.dtype, page.data, offlin(&page, w));
         if (pg < 0) continue;
-        if (pg >= cache.shape[0]) return RAD_E_INVAL;
         const int64_t xb = rowoff(&x, w, n), xs = laststride(&x);
         if (f) {
             for (int64_t i = 0; i < n; ++i) row[(size_t)i] = ldt(&x, xb + i * xs);
@@ -484,6 +519,7 @@ int ref_token_map(const RadArgs* a, RadStream) {
 int ref_stream_gate_add(const RadArgs* a, RadStream) {
     if (!have(a, 5)) return RAD_E_INVAL;
     const RadTensor &h = a->t[0], &k = a->t[1], &v = a->t[2], &w = a->t[3], &out = a->t[4];
+    const RadTensor* mask = a->n_t >= 6 && a->t[5].data ? &a->t[5] : nullptr;
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
     const float eps = p_f32(a, "eps", -1.0f), ge = p_f32(a, "gate_eps", -1.0f);
     if (n < 1 || hc < 1 || hc > 16 || !(eps >= 0) || !(ge >= 0) || h.rank != 2 || h.shape[0] < 1 ||
@@ -491,14 +527,23 @@ int ref_stream_gate_add(const RadArgs* a, RadStream) {
         v.rank != 2 || v.shape[0] != h.shape[0] || v.shape[1] != n || numel(&w) != hc * n ||
         w.dtype != RAD_F32 || out.rank != 2 || out.shape[0] != h.shape[0] || out.shape[1] != hc * n)
         return RAD_E_SHAPE;
-#pragma omp parallel for schedule(static)
+    if (mask) {
+        if (mask->dtype != RAD_I32) return RAD_E_DTYPE;
+        if (numel(mask) < h.shape[0]) return RAD_E_SHAPE;
+    }
+    REF_PAR_FOR(h.shape[0] * hc * n)
     for (int64_t m = 0; m < h.shape[0]; ++m) {
         const int64_t hb = rowoff(&h, m, hc * n), kb = rowoff(&k, m, hc * n);
         const int64_t vb = rowoff(&v, m, n), ob = rowoff(&out, m, hc * n);
+        const int64_t hs = laststride(&h), os = laststride(&out);
+        if (mask && ld_int(mask->dtype, mask->data, offlin(mask, m)) != 0) {
+            for (int64_t i = 0; i < hc * n; ++i) stt(&out, ob + i * os, ldt(&h, hb + i * hs));
+            continue;
+        }
         for (int64_t s = 0; s < hc; ++s) {
             float sh = 0, sk = 0, dot = 0;
             for (int64_t i = 0; i < n; ++i) {
-                const float hv = ldt(&h, hb + (s * n + i) * laststride(&h));
+                const float hv = ldt(&h, hb + (s * n + i) * hs);
                 const float kv = ldt(&k, kb + (s * n + i) * laststride(&k));
                 sh += hv * hv;
                 sk += kv * kv;
@@ -510,8 +555,8 @@ int ref_stream_gate_add(const RadArgs* a, RadStream) {
             const float gate =
                 1.0f / (1.0f + std::exp(-std::copysign(std::sqrt(std::max(std::fabs(dot), ge)), dot)));
             for (int64_t i = 0; i < n; ++i) {
-                const float hv = ldt(&h, hb + (s * n + i) * laststride(&h));
-                stt(&out, ob + (s * n + i) * laststride(&out),
+                const float hv = ldt(&h, hb + (s * n + i) * hs);
+                stt(&out, ob + (s * n + i) * os,
                     hv + gate * ldt(&v, vb + i * laststride(&v)));
             }
         }

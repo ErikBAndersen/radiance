@@ -2,12 +2,12 @@
  * activations.
  *
  * Scope: the text trunk plus the DeepEncoder vision tower
- * (arch/common/rad_block_sam.h: SAM ViT-B/16 -> map -> CLIP ViT-L/14 -> the projector
+ * (arch/unlimitedocr_bf16/rad_block_sam.h: SAM ViT-B/16 -> map -> CLIP ViT-L/14 -> the projector
  * -> the 273-row layout of a 1024 view / 110 rows of a 640 tile, declared with
  * rad_declare_encoder(RAD_MM_IMAGE), patch_dim 768 = 3*16*16, merge 16, n_embd 1280). The tower
  * serves both view geometries the processor stages -- the gundam mode's 640 tiles and global
  * view, and the base mode's pages -- as two op sets over the same weights, the 40 grid's absolute
- * position tables bicubic+antialias resamples of the checkpoint's (arch/common/rad_resample.h).
+ * position tables bicubic+antialias resamples of the checkpoint's (arch/unlimitedocr_bf16/rad_resample.h).
  * The tower's weights are mapped always; its ops and the encoder pass are declared only when
  * SAM's `sam_attn` op resolves, because no existing op
  * can carry the decomposed rel_pos_h/rel_pos_w attention bias (rad_block_sam.h's header states the
@@ -89,7 +89,7 @@ struct Model {
     rad_buf b_sgu = 0, b_sff = 0, b_sout = 0;
 
     MoeQ::Config moecfg{};
-    /* The DeepEncoder vision tower (arch/common/rad_block_sam.h). Its weights are mapped always;
+    /* The DeepEncoder vision tower (arch/unlimitedocr_bf16/rad_block_sam.h). Its weights are mapped always;
      * its ops and the encoder pass only when SAM's attention op resolves. */
     DeepEncoder enc;
 

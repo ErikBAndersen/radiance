@@ -84,117 +84,124 @@ int ref_kda_update(const RadArgs* a, RadStream) {
                 }
         }
     }
-#pragma omp parallel for schedule(static)
-    for (int64_t sh = 0; sh < N * H; ++sh) {
-        const int64_t seq = sh / H, head = sh % H;
-        const int64_t begin = ld_int(cu.dtype, cu.data, seq * cu.stride[0]);
-        const int64_t end = ld_int(cu.dtype, cu.data, (seq + 1) * cu.stride[0]);
-        if (begin == end) continue;
-        const int64_t na =
-            accepted ? ld_int(accepted->dtype, accepted->data, offlin(accepted, seq)) : 1;
-        const int64_t read =
-            ld_int(idx.dtype, idx.data,
-                   seq * idx.stride[0] + (verify && !anchor ? na - 1 : 0) * idx.stride[1]);
-        if (read < 0) {
-            for (int64_t t = begin; t < end; ++t)
-                for (int64_t e = 0; e < V; ++e) stt(&out, off(out, t, head, e, V), 0);
-            continue;
-        }
-        float S[128 * 128], qn[128], kn[128], decay[128];
-        const bool initialized = !init || ld_int(init->dtype, init->data, offlin(init, seq)) != 0;
-        const int64_t sb = read * state.stride[0] + head * state.stride[1];
-        for (int64_t e = 0; e < V; ++e)
-            for (int64_t d = 0; d < K; ++d)
-                S[e * K + d] =
-                    initialized ? ldt(&state, sb + e * state.stride[2] + d * state.stride[3]) : 0;
-        const int64_t scratch =
-            anchor ? ld_int(idx.dtype, idx.data, seq * idx.stride[0] + (width / 2) * idx.stride[1])
-                   : 0;
-        auto factor_at = [&](int64_t i) {
-            return scratch * state.stride[0] + head * state.stride[1] + (i / K) * state.stride[2] +
-                   (i % K) * state.stride[3];
-        };
-        constexpr int factors = 385;
-        if (anchor && verify) {
-            const int replay = initialized ? (int)ldt(&state, factor_at(0)) : 0;
-            for (int t = 0; t < (replay ? na : 0); ++t) {
-                const int f = 1 + t * factors;
-                for (int d = 0; d < 128; ++d) {
-                    kn[d] = ldt(&state, factor_at(f + d));
-                    decay[d] = ldt(&state, factor_at(f + 256 + d));
-                }
-                const float bt = ldt(&state, factor_at(f + 384));
-                for (int e = 0; e < 128; ++e) {
-                    float prediction = 0;
-                    for (int d = 0; d < 128; ++d) {
-                        S[e * K + d] *= decay[d];
-                        prediction += S[e * K + d] * kn[d];
-                    }
-                    const float delta = bt * (ldt(&state, factor_at(f + 128 + e)) - prediction);
-                    for (int d = 0; d < 128; ++d) S[e * K + d] += delta * kn[d];
-                }
+    REF_PAR_REGION(N * H * V * K) {
+        float* S = ws_get((size_t)(128 * 128));
+        REF_FOR_STATIC
+        for (int64_t sh = 0; sh < N * H; ++sh) {
+            const int64_t seq = sh / H, head = sh % H;
+            const int64_t begin = ld_int(cu.dtype, cu.data, seq * cu.stride[0]);
+            const int64_t end = ld_int(cu.dtype, cu.data, (seq + 1) * cu.stride[0]);
+            if (begin == end) continue;
+            const int64_t na =
+                accepted ? ld_int(accepted->dtype, accepted->data, offlin(accepted, seq)) : 1;
+            const int64_t read =
+                ld_int(idx.dtype, idx.data,
+                       seq * idx.stride[0] + (verify && !anchor ? na - 1 : 0) * idx.stride[1]);
+            if (read < 0) {
+                for (int64_t t = begin; t < end; ++t)
+                    for (int64_t e = 0; e < V; ++e) stt(&out, off(out, t, head, e, V), 0);
+                continue;
             }
-            // Publish only the accepted prefix. Current candidates remain in registers.
-            for (int e = 0; e < 128; ++e)
-                for (int d = 0; d < 128; ++d)
-                    stt(&state, sb + e * state.stride[2] + d * state.stride[3], S[e * K + d]);
-        }
-        const float gain = std::exp(ldt(&alog, head * laststride(&alog)));
-        for (int64_t t = begin; t < end; ++t) {
-            float qs = 0, ks = 0;
-            for (int64_t d = 0; d < K; ++d) {
-                qn[d] = ldt(&q, off(q, t, head, d, K));
-                kn[d] = ldt(&k, off(k, t, head, d, K));
-                qs += qn[d] * qn[d];
-                ks += kn[d] * kn[d];
-            }
-            const float qi = scale / std::sqrt(qs + eps), ki = 1.0f / std::sqrt(ks + eps);
-            for (int64_t d = 0; d < K; ++d) {
-                qn[d] *= qi;
-                kn[d] *= ki;
-                const float z = gain * (ldt(&g, off(g, t, head, d, K)) +
-                                        ldt(&bias, (head * K + d) * laststride(&bias)));
-                decay[d] = std::exp(lower / (1.0f + std::exp(-z)));
-            }
-            const float bt = 1.0f / (1.0f + std::exp(-ldt(&beta, off(beta, t, head, 0, 1))));
+            float qn[128], kn[128], decay[128];
+            const bool initialized =
+                !init || ld_int(init->dtype, init->data, offlin(init, seq)) != 0;
+            const int64_t sb = read * state.stride[0] + head * state.stride[1];
+            for (int64_t e = 0; e < V; ++e)
+                for (int64_t d = 0; d < K; ++d)
+                    S[e * K + d] =
+                        initialized ? ldt(&state, sb + e * state.stride[2] + d * state.stride[3])
+                                    : 0;
+            const int64_t scratch =
+                anchor ? ld_int(idx.dtype, idx.data,
+                                seq * idx.stride[0] + (width / 2) * idx.stride[1])
+                       : 0;
+            auto factor_at = [&](int64_t i) {
+                return scratch * state.stride[0] + head * state.stride[1] +
+                       (i / K) * state.stride[2] + (i % K) * state.stride[3];
+            };
+            constexpr int factors = 385;
             if (anchor && verify) {
-                const int f = 1 + (int)(t - begin) * factors;
-                for (int d = 0; d < 128; ++d) {
-                    stt(&state, factor_at(f + d), kn[d]);
-                    stt(&state, factor_at(f + 256 + d), decay[d]);
+                const int replay = initialized ? (int)ldt(&state, factor_at(0)) : 0;
+                for (int t = 0; t < (replay ? na : 0); ++t) {
+                    const int f = 1 + t * factors;
+                    for (int d = 0; d < 128; ++d) {
+                        kn[d] = ldt(&state, factor_at(f + d));
+                        decay[d] = ldt(&state, factor_at(f + 256 + d));
+                    }
+                    const float bt = ldt(&state, factor_at(f + 384));
+                    for (int e = 0; e < 128; ++e) {
+                        float prediction = 0;
+                        for (int d = 0; d < 128; ++d) {
+                            S[e * K + d] *= decay[d];
+                            prediction += S[e * K + d] * kn[d];
+                        }
+                        const float delta =
+                            bt * (ldt(&state, factor_at(f + 128 + e)) - prediction);
+                        for (int d = 0; d < 128; ++d) S[e * K + d] += delta * kn[d];
+                    }
                 }
+                // Publish only the accepted prefix. Current candidates remain in registers.
                 for (int e = 0; e < 128; ++e)
-                    stt(&state, factor_at(f + 128 + e), ldt(&v, off(v, t, head, e, V)));
-                stt(&state, factor_at(f + 384), bt);
+                    for (int d = 0; d < 128; ++d)
+                        stt(&state, sb + e * state.stride[2] + d * state.stride[3], S[e * K + d]);
             }
-            for (int64_t e = 0; e < V; ++e) {
-                float predicted = 0;
+            const float gain = std::exp(ldt(&alog, head * laststride(&alog)));
+            for (int64_t t = begin; t < end; ++t) {
+                float qs = 0, ks = 0;
                 for (int64_t d = 0; d < K; ++d) {
-                    S[e * K + d] *= decay[d];
-                    predicted += S[e * K + d] * kn[d];
+                    qn[d] = ldt(&q, off(q, t, head, d, K));
+                    kn[d] = ldt(&k, off(k, t, head, d, K));
+                    qs += qn[d] * qn[d];
+                    ks += kn[d] * kn[d];
                 }
-                const float delta = bt * (ldt(&v, off(v, t, head, e, V)) - predicted);
-                float result = 0;
+                const float qi = scale / std::sqrt(qs + eps), ki = 1.0f / std::sqrt(ks + eps);
                 for (int64_t d = 0; d < K; ++d) {
-                    S[e * K + d] += delta * kn[d];
-                    result += S[e * K + d] * qn[d];
+                    qn[d] *= qi;
+                    kn[d] *= ki;
+                    const float z = gain * (ldt(&g, off(g, t, head, d, K)) +
+                                            ldt(&bias, (head * K + d) * laststride(&bias)));
+                    decay[d] = std::exp(lower / (1.0f + std::exp(-z)));
                 }
-                stt(&out, off(out, t, head, e, V), result);
+                const float bt = 1.0f / (1.0f + std::exp(-ldt(&beta, off(beta, t, head, 0, 1))));
+                if (anchor && verify) {
+                    const int f = 1 + (int)(t - begin) * factors;
+                    for (int d = 0; d < 128; ++d) {
+                        stt(&state, factor_at(f + d), kn[d]);
+                        stt(&state, factor_at(f + 256 + d), decay[d]);
+                    }
+                    for (int e = 0; e < 128; ++e)
+                        stt(&state, factor_at(f + 128 + e), ldt(&v, off(v, t, head, e, V)));
+                    stt(&state, factor_at(f + 384), bt);
+                }
+                for (int64_t e = 0; e < V; ++e) {
+                    float predicted = 0;
+                    for (int64_t d = 0; d < K; ++d) {
+                        S[e * K + d] *= decay[d];
+                        predicted += S[e * K + d] * kn[d];
+                    }
+                    const float delta = bt * (ldt(&v, off(v, t, head, e, V)) - predicted);
+                    float result = 0;
+                    for (int64_t d = 0; d < K; ++d) {
+                        S[e * K + d] += delta * kn[d];
+                        result += S[e * K + d] * qn[d];
+                    }
+                    stt(&out, off(out, t, head, e, V), result);
+                }
+                if ((!anchor && verify) || (!verify && t + 1 == end)) {
+                    const int64_t write =
+                        ld_int(idx.dtype, idx.data,
+                               seq * idx.stride[0] + (verify ? t - begin : 0) * idx.stride[1]);
+                    if (write >= 0)
+                        for (int64_t e = 0; e < V; ++e)
+                            for (int64_t d = 0; d < K; ++d)
+                                stt(&state,
+                                    write * state.stride[0] + head * state.stride[1] +
+                                        e * state.stride[2] + d * state.stride[3],
+                                    S[e * K + d]);
+                }
             }
-            if ((!anchor && verify) || (!verify && t + 1 == end)) {
-                const int64_t write =
-                    ld_int(idx.dtype, idx.data,
-                           seq * idx.stride[0] + (verify ? t - begin : 0) * idx.stride[1]);
-                if (write >= 0)
-                    for (int64_t e = 0; e < V; ++e)
-                        for (int64_t d = 0; d < K; ++d)
-                            stt(&state,
-                                write * state.stride[0] + head * state.stride[1] +
-                                    e * state.stride[2] + d * state.stride[3],
-                                S[e * K + d]);
-            }
+            if (anchor) stt(&state, factor_at(0), verify ? (float)(end - begin) : 0.0f);
         }
-        if (anchor) stt(&state, factor_at(0), verify ? (float)(end - begin) : 0.0f);
     }
     return RAD_OK;
 }

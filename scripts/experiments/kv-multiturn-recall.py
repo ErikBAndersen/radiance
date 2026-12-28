@@ -9,9 +9,8 @@ request with the whole transcript, or a ring covering the context, cannot show i
 transcript goes turn by turn with a small ring, against the same transcript with streaming off.
 
 What it asserts:
-  * every arm answers the code, the name and the torque correctly (the code and torque are the
-    same-turn facts; the name is the one planted at turn 2 and asked at turn 20, nineteen turns and
-    ~35k tokens later);
+  * every arm answers both the code and the name correctly (the code is planted at turn 2 and the
+    name at turn 5, both asked at turn 20, fifteen+ turns and ~35k tokens later);
   * the off arm and the on arm each served a real prefix hit -- later turns report cached tokens,
     otherwise the arm is not a reuse test at all and this script fails rather than passing quietly;
   * the on arm streamed (nonzero kv_stream_misses_total), otherwise it is not the streamed arm.
@@ -28,7 +27,7 @@ import argparse, json, os, subprocess, sys, time, urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.environ.get("BUILD", "/src/build")
 MODELS = os.environ.get("MODELS", os.path.expanduser("~/models"))
-MODEL = os.environ.get("MODEL", "/models/qwen3.8-next-flash-fp8-iq4r-moe.rad")
+MODEL = os.environ.get("MODEL", "/models/qwen3.8-next-flash-iqr-v4.rad")
 OUT = os.environ.get("OUT", "/tmp/radiance-kv-multiturn")
 BASE = ["--model", MODEL, "--tp", "2", "--tp-wire", "exact", "--max-num-seqs", "2",
         "--max-model-len", "65536",
@@ -43,7 +42,6 @@ BASE = ["--model", MODEL, "--tp", "2", "--tp-wire", "exact", "--max-num-seqs", "
 CODE = "The maintenance code for bay seven is QX-4471."
 NAME = ("The duty archivist for the east wing on the day of the catalogue check was named "
         "Ilse Varga.")
-TORQUE = ""   # not planted in this transcript; the question asks for what is here
 QUESTION = ("Question: what is the maintenance code for bay seven, and who was the duty archivist "
             "for the east wing on the day of the catalogue check? Answer with both values.")
 RECORD = ("Record %d: the archivist checked the shelf, noted the catalogue number, and returned the "
@@ -116,17 +114,19 @@ class Server:
         self.flags = BASE + list(flags) + ["--port", str(port)]
 
     def start(self):
-        self.p = subprocess.Popen([
-            "docker", "run", "--rm", "--name", self.name, "--user", "1000:1000", "-e", "HOME=/tmp",
-            "--device", "/dev/kfd", "--device", "/dev/dri", "--group-add", "990", "--group-add", "44",
-            "--security-opt", "seccomp=unconfined", "--network", "host",
-            "-v", f"{ROOT}:/src", "-v", f"{MODELS}:/models", "-w", "/src", "rad-toolchain:latest",
-            "bash", "-lc", f"RADIANCE_HOME={BUILD}/radiance_home /src/scripts/radiance-flags {BUILD}/bin/radiance " + " ".join(self.flags)],
-            stdout=open(self.logf, "w"), stderr=subprocess.STDOUT)
-        t0 = time.time()
-        while time.time() - t0 < 300:
+        with open(self.logf, "w") as lf:
+            self.p = subprocess.Popen([
+                "docker", "run", "--rm", "--name", self.name, "--user", "1000:1000",
+                "-e", "HOME=/tmp", "-e", f"RADIANCE_HOME={BUILD}/radiance_home",
+                "--device", "/dev/kfd", "--device", "/dev/dri", "--group-add", "990", "--group-add", "44",
+                "--security-opt", "seccomp=unconfined", "--network", "host",
+                "-v", f"{ROOT}:/src", "-v", f"{MODELS}:/models", "-w", "/src", "rad-toolchain:latest",
+                "/src/scripts/radiance-flags", f"{BUILD}/bin/radiance", *self.flags],
+                stdout=lf, stderr=subprocess.STDOUT)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 300:
             if health(self.port):
-                log(f"[{self.tag}] health after {time.time() - t0:.0f}s")
+                log(f"[{self.tag}] health after {time.monotonic() - t0:.0f}s")
                 return
             if self.p.poll() is not None:
                 with open(self.logf) as lf:
@@ -137,10 +137,12 @@ class Server:
 
     def stop(self):
         subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
-        for _ in range(120):
-            if engine_pid() is None:
-                return
-            time.sleep(0.5)
+        if getattr(self, "p", None) is not None:
+            try:
+                self.p.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
 
 
 def turn_text(t):
@@ -221,14 +223,15 @@ def main():
         log(f"[{tag}] facts {'OK' if check(tag, final) else 'WRONG'}, "
             f"cached on {hits}/{N_TURNS - 1} continuing turns, "
             f"streamed {sum(row['misses'] for row in r['rows'])} blocks")
-        json.dump(results, open(f"{OUT}/multiturn.json", "w"), indent=1)
+        with open(f"{OUT}/multiturn.json", "w") as f:
+            json.dump(results, f, indent=1)
     for tag, r in results.items():
         final = r["answers"][N_TURNS]
         hits = sum(1 for row in r["rows"][1:] if row["cached"] > 0)
         if not check(tag, final):
             bad.append(f"{tag}: wrong facts")
-        if tag == "off" and hits < N_TURNS - 2:
-            bad.append(f"off: only {hits} turns served from the cache -- not a reuse arm")
+        if hits < N_TURNS - 2:
+            bad.append(f"{tag}: only {hits} turns served from the cache -- not a reuse arm")
         if tag == "on" and not any(row["misses"] for row in r["rows"]):
             bad.append("on: streamed nothing")
     if len(arms) == 2:
@@ -236,7 +239,8 @@ def main():
         log(f"[*] on and off agree byte for byte: {same}")
         if not same:
             bad.append("on and off differ")
-    json.dump(results, open(f"{OUT}/multiturn.json", "w"), indent=1)
+    with open(f"{OUT}/multiturn.json", "w") as f:
+        json.dump(results, f, indent=1)
     if bad:
         log("FAIL: " + "; ".join(bad))
         return 1

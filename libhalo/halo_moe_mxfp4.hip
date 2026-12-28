@@ -40,7 +40,11 @@
 
 namespace {
 
+#if defined(RAD_HIP_STRICT_BUILTINS)
+typedef _Float16 mx_v2hf __attribute__((ext_vector_type(2)));
+#else
 typedef __fp16 mx_v2hf __attribute__((ext_vector_type(2)));
+#endif
 typedef halo_u32x4 mx_g16 __attribute__((aligned(1)));
 
 struct MxMeta {
@@ -1435,9 +1439,10 @@ int mx_body(const RadArgs* a, RadStream stream) {
                kk[2] = { k0, halo_geti_or(a, "K_odd", k0) };
     const long ne = halo_geti_or(a, "n_expert", 0), top = halo_geti_or(a, "top_k", 0),
                parts = halo_geti_or(a, "parts", 1);
-    if (ne < 2 || ne > 512 || top < 1 || top > ne || parts < 1 || parts > INT_MAX ||
+    if (ne < 2 || ne > 512 || top < 1 || top > 32 || parts < 1 || parts > INT_MAX ||
         halo_geti_or(a, "group", 0) != 128)
         return HALO_NO(RAD_E_SHAPE);
+    if (halo_geti_or(a, "no_zero_tail", 0) != 0) return HALO_NO(RAD_E_UNSUPPORTED);
     const RadTensor* w[2] = { rad_arg_in(a, 2), rad_arg_in(a, 6) };
     const RadTensor* s[2] = { rad_arg_in(a, 3), rad_arg_in(a, 7) };
     for (int q = 0; q < 2; ++q) {
@@ -1570,9 +1575,10 @@ int mx_body_relu2_fp8(const RadArgs* a, RadStream stream) {
                kk[2] = { k0, halo_geti_or(a, "K_odd", k0) };
     const long ne = halo_geti_or(a, "n_expert", 0), top = halo_geti_or(a, "top_k", 0),
                parts = halo_geti_or(a, "parts", 1);
-    if (ne < 2 || ne > 512 || top < 1 || top > ne || parts != 1 ||
+    if (ne < 2 || ne > 512 || top < 1 || top > 32 || parts != 1 ||
         halo_geti_or(a, "group", 0) != 128)
         return HALO_NO(RAD_E_SHAPE);
+    if (halo_geti_or(a, "no_zero_tail", 0) != 0) return HALO_NO(RAD_E_UNSUPPORTED);
     const long a_group = halo_geti_or(a, "a_group", 128);
     if (a_group != 128 && a_group != 32) return HALO_NO(RAD_E_SHAPE);
     if (halo_geti_or(a, "out_group", 32) != 32) return HALO_NO(RAD_E_SHAPE);

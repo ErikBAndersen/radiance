@@ -45,6 +45,7 @@ public:
         return r > 0 && r < scratch_regions_ ? scratch_bytes1_ : scratch_bytes_;
     }
     int     scratch_regions() const { return scratch_regions_; }
+    int64_t buffer_limit()  const { return scratch_off_; }
     int64_t bytes()         const { return bytes_; }
     bool    live()          const { return base_ != nullptr; }
 
