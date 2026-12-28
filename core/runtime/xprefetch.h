@@ -51,7 +51,7 @@ struct XpRec {
     void*          newv[kXpEnts];
     const int32_t* cnt;
     int32_t        place;
-    int32_t        pad;
+    int32_t        landed;    /* 1 once xp_step found the copy on the card and redirected to it */
 };
 struct XpJob {
     uint64_t src, dst, bytes, tag;    /* tag: the request's number, written after the rest */
@@ -66,9 +66,10 @@ struct XpPools {
     uint64_t lo[kXpMaxPools], hi[kXpMaxPools], stride[kXpMaxPools];
     int32_t  n;
 };
-/* Restored records: [0] units copied, [1] of them the step routed; [2] units planned. */
+/* The records looked back on: `copied` of them, `landed` in time for their step, `routed` of those
+ * by the step. A request dropped or late leaves records too, which never landed. `planned`: all. */
 struct XpStats {
-    unsigned int copied, routed, planned, pad;
+    unsigned int copied, routed, planned, landed;
 };
 
 /* Device bytes the prefetch takes for `layers` routed layers with largest expert unit `unit` bytes:
@@ -146,5 +147,5 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
                                   int sig, const float* bias, void* stream);
 extern "C" int rad_xp_logits_f32_launch(const uint16_t* h, const float* w, float* logits, uint32_t rows,
                                         uint32_t n_embd, uint32_t ne, void* stream);
-extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
+extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, rad::XpRec* prec,
                                   const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream);

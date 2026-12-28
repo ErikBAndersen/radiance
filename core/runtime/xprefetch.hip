@@ -116,8 +116,8 @@ __global__ __launch_bounds__(256) void xp_logits_f32(const uint16_t* __restrict_
     }
 }
 
-/* One block. Counts whether the step routed the group's previous records, takes each row's top-k
- * with softmax probabilities, keeps distinct experts whose entries sit in one pinned pool slot
+/* One block. Counts whether the group's previous records landed and were routed, takes each row's
+ * top-k with softmax probabilities, keeps distinct experts whose entries sit in one pinned pool slot
  * (xp_unit_slot), scores each by its highest probability (x1.5 if the previous pass routed it at
  * this layer), and writes the kXpSlots best as jobs, then the mailbox number. xp_step has already
  * restored the previous records' entries. */
@@ -145,6 +145,8 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
         for (int t = 0; t < nr; ++t) {
             const rad::XpRec& rc = rec[t];
             atomicAdd(&stats->copied, 1u);
+            if (!rc.landed) continue;
+            atomicAdd(&stats->landed, 1u);
             if (rc.cnt && rc.place >= 0 && rc.cnt[rc.place] > 0) atomicAdd(&stats->routed, 1u);
         }
     }
@@ -249,6 +251,7 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
             __hip_atomic_store(&box->jobs[j].bytes, st, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             rec[j].cnt = cnt;
             rec[j].place = place ? place[e] : -1;
+            rec[j].landed = 0;
         }
         /* Only an entry that names the slot is redirected; another table's entry of the same weight
          * that names something else (its op not issued since a move, or ever) is left as it is. */
@@ -279,9 +282,9 @@ __global__ __launch_bounds__(256) void xp_plan(const float* __restrict__ lg, uin
 /* Compute stream, before a layer's routed GEMMs. Restores the previous layer's patches (its GEMMs
  * are earlier in the stream), then points this layer's units at the ring, only where an entry still
  * holds what the plan read (a later heat-engine move wins) and only if `done` holds the request
- * number, which the DMA list writes after its copies. */
+ * number, which the DMA list writes after its copies. Marks the units it redirects as landed. */
 __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rrec, const int32_t* __restrict__ rn,
-                                               const rad::XpRec* __restrict__ prec, const int32_t* __restrict__ pn,
+                                               rad::XpRec* __restrict__ prec, const int32_t* __restrict__ pn,
                                                const uint32_t* done, uint32_t seq) {
     static_assert(rad::kXpSlots * rad::kXpEnts <= 128, "one thread an entry of a group's records");
     const int t = (int)threadIdx.x;
@@ -308,8 +311,9 @@ __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rr
     asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
 #endif
     if (t >= *pn * rad::kXpEnts) return;
-    const rad::XpRec& r = prec[t / rad::kXpEnts];
+    rad::XpRec& r = prec[t / rad::kXpEnts];
     const int q = t % rad::kXpEnts;
+    if (q == 0) r.landed = 1;
     if (r.ent[q])
         atomicCAS((unsigned long long*)r.ent[q], (unsigned long long)r.oldv[q], (unsigned long long)r.newv[q]);
 }
@@ -343,7 +347,7 @@ extern "C" int rad_xp_plan_launch(const float* logits, uint32_t rows, uint32_t n
     return hipGetLastError() == hipSuccess ? 0 : -1;
 }
 
-extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, const rad::XpRec* prec,
+extern "C" int rad_xp_step_launch(const rad::XpRec* rrec, const int32_t* rn, rad::XpRec* prec,
                                   const int32_t* pn, const uint32_t* done, uint32_t seq, void* stream) {
     hipLaunchKernelGGL(xp_step, dim3(1), dim3(128), 0, (hipStream_t)stream, rrec, rn, prec, pn, done, seq);
     return hipGetLastError() == hipSuccess ? 0 : -1;
