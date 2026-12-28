@@ -244,6 +244,26 @@ int ref_hc_read(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+namespace {
+
+void hc_write_rows(const RadTensor* y, const RadTensor* inj, const RadTensor* h,
+                   int64_t rows, int64_t n, int64_t hc, int64_t hn, int64_t par_work) {
+    REF_PAR_FOR(par_work)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t yb = rowoff(y, r, n), hb = rowoff(h, r, hn), ib = rowoff(inj, r, hc);
+        const int64_t ys = laststride(y), hs = laststride(h), is = laststride(inj);
+        for (int64_t c = 0; c < hc; ++c) {
+            const float gain = ldt(inj, ib + c * is);
+            for (int64_t i = 0; i < n; ++i) {
+                const int64_t j = hb + (c * n + i) * hs;
+                stt(h, j, ldt(h, j) + gain * ldt(y, yb + i * ys));
+            }
+        }
+    }
+}
+
+}  /* namespace */
+
 /* ------------------------------------------------------------------ hc_write */
 /* h[s] += inj[s] * y for each of the hc streams, in place on the stream the paired read was given
  * (which the read left unchanged). */
@@ -263,18 +283,7 @@ int ref_hc_write(const RadArgs* a, RadStream) {
         numel(h) < rhn || numel(inj) < rhc)
         return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rhn)
-    for (int64_t r = 0; r < rows; ++r) {
-        const int64_t yb = rowoff(y, r, n), hb = rowoff(h, r, hn), ib = rowoff(inj, r, hc);
-        const int64_t ys = laststride(y), hs = laststride(h), is = laststride(inj);
-        for (int64_t c = 0; c < hc; ++c) {
-            const float gain = ldt(inj, ib + c * is);
-            for (int64_t i = 0; i < n; ++i) {
-                const int64_t j = hb + (c * n + i) * hs;
-                stt(h, j, ldt(h, j) + gain * ldt(y, yb + i * ys));
-            }
-        }
-    }
+    hc_write_rows(y, inj, h, rows, n, hc, hn, rhn);
     return RAD_OK;
 }
 
@@ -296,18 +305,7 @@ int ref_hc_write_read(const RadArgs* a, RadStream s) {
     const int64_t rows = numel(h) / hn;
     if (rows <= 0 || numel(y) < rows * n || numel(inj) < rows * hc) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * hn)
-    for (int64_t r = 0; r < rows; ++r) {
-        const int64_t yb = rowoff(y, r, n), hb = rowoff(h, r, hn), ib = rowoff(inj, r, hc);
-        const int64_t ys = laststride(y), hs = laststride(h), is = laststride(inj);
-        for (int64_t c = 0; c < hc; ++c) {
-            const float gain = ldt(inj, ib + c * is);
-            for (int64_t i = 0; i < n; ++i) {
-                const int64_t j = hb + (c * n + i) * hs;
-                stt(h, j, ldt(h, j) + gain * ldt(y, yb + i * ys));
-            }
-        }
-    }
+    hc_write_rows(y, inj, h, rows, n, hc, hn, rows * hn);
     return ref_hc_read(a, s);
 }
 
@@ -343,22 +341,31 @@ int ref_hc_project(const RadArgs* a, RadStream) {
     int64_t hn = 0, rhn = 0, rhc = 0, vspan = 0;
     if (n <= 0 || hc < 1 || vsep < 0 || !mul2_ok(hc, n, &hn)) return RAD_E_SHAPE;   /* hc 1: a plain residual stream */
     if (vsep > 0) {
-        if (!mul2_ok(hc - 1, vsep, &vspan) || vspan > INT64_MAX - n) return RAD_E_SHAPE;
-        vspan += n;
+        if (hc > 1) {
+            if (!mul2_ok(hc - 1, vsep, &vspan) || vspan > INT64_MAX - n) return RAD_E_SHAPE;
+            vspan += n;
+        } else {
+            vspan = n;
+        }
     } else {
         vspan = n;
     }
-    if (numel(v) < vspan) return RAD_E_SHAPE;
+    const int64_t v_nel = numel(v);
+    if (v_nel < vspan) return RAD_E_SHAPE;
 
     const int64_t rows = rows_of(h, hn);
     if (rows <= 0 || !mul2_ok(rows, hn, &rhn) || !mul2_ok(rows, hc, &rhc) || numel(on) < rows)
         return RAD_E_SHAPE;
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t sw = ld_int(on->dtype, on->data, offlin(on, r));
+        if (sw == INT64_MIN) return RAD_E_SHAPE;
+    }
 
     /* Rows are independent: each dot is over one row's own streams. The parallel index is the
      * (row, stream) pair, so one row's hc streams may run on different threads without sharing an
      * accumulator. Positive `sw` projects along `v + (sw - 1) + c * vsep`; negative `sw` adds
      * `scale * d` with `d` at `v + (-sw - 1) + c * vsep`. */
-    REF_PAR_FOR(rows * hc)
+    REF_PAR_FOR(rhn)
     for (int64_t k = 0; k < rows * hc; ++k) {
         const int64_t r = k / hc, c = k % hc;
         const int64_t sw = ld_int(on->dtype, on->data, offlin(on, r));
@@ -384,10 +391,6 @@ int ref_hc_project(const RadArgs* a, RadStream) {
         }
     }
     return RAD_OK;
-}
-
-static inline const RadTensor* hc_opt(const RadArgs* a, int idx) {
-    return (a && idx >= 0 && idx < a->n_t && a->t[idx].data) ? &a->t[idx] : nullptr;
 }
 
 static void hc_steer_stream_f64(double* hv, const float* vs, int64_t n, double scale,
@@ -469,9 +472,9 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     const RadTensor* rtbl        = &a->t[1];
     const RadTensor* on          = &a->t[2];
     const RadTensor* seq_route   = &a->t[3];
-    const RadTensor* ood_basis   = hc_opt(a, 4);
-    const RadTensor* ood_inv_std = hc_opt(a, 5);
-    const RadTensor* trace_out   = hc_opt(a, 6);
+    const RadTensor* ood_basis   = t_in(a, 4);
+    const RadTensor* ood_inv_std = t_in(a, 5);
+    const RadTensor* trace_out   = t_in(a, 6);
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
     const int64_t n_routes = p_int(a, "n_routes", 0), max_slots = p_int(a, "max_slots", 0);
     const float min_margin = p_f32(a, "min_margin", 0.0f);
@@ -486,6 +489,16 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
     if (ood_basis && ood_rank > 0 && numel(ood_basis) < ood_rank * hn) return RAD_E_SHAPE;
     if (ood_inv_std && numel(ood_inv_std) < hn) return RAD_E_SHAPE;
     if (trace_out && numel(trace_out) < max_slots * 6) return RAD_E_SHAPE;
+    if (rtbl->dtype != RAD_F32 || seq_route->dtype != RAD_I32 ||
+        (ood_basis && ood_basis->dtype != RAD_F32) ||
+        (ood_inv_std && ood_inv_std->dtype != RAD_F32) ||
+        (trace_out && trace_out->dtype != RAD_F32))
+        return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(rtbl) || !rad_tensor_is_contiguous(seq_route) ||
+        (ood_basis && !rad_tensor_is_contiguous(ood_basis)) ||
+        (ood_inv_std && !rad_tensor_is_contiguous(ood_inv_std)) ||
+        (trace_out && !rad_tensor_is_contiguous(trace_out)))
+        return RAD_E_STRIDE;
 
     const float* rt = (const float*)rtbl->data;
     const float* mu = rt;
@@ -515,7 +528,7 @@ int ref_hc_cast_route(const RadArgs* a, RadStream) {
         }
         const double inv = 1.0 / std::sqrt(ss + 1e-12);
         int32_t best = -1;
-        double best_s = -1e30, second_s = -1e30;
+        double best_s = -INFINITY, second_s = -INFINITY;
         for (int64_t c = 0; c < n_routes; ++c) {
             const float* wc = rt + (1 + c) * hn;
             double acc = 0.0;
@@ -575,7 +588,7 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
     const RadTensor* on        = &a->t[2];
     const RadTensor* seq_route = &a->t[3];
     const RadTensor* rmap      = &a->t[4];
-    const RadTensor* ecfg_t    = hc_opt(a, 5);
+    const RadTensor* ecfg_t    = t_in(a, 5);
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
     const int64_t n_routes = p_int(a, "n_routes", 0), n_experts = p_int(a, "n_experts", 0);
     const int64_t max_slots = p_int(a, "max_slots", 0);
@@ -589,10 +602,19 @@ int ref_hc_cast_add(const RadArgs* a, RadStream) {
         numel(seq_route) < max_slots || numel(rmap) < n_routes * 3)
         return RAD_E_SHAPE;
     if (ecfg_t && numel(ecfg_t) < n_experts * 4) return RAD_E_SHAPE;
+    if (v->dtype != RAD_F32 || seq_route->dtype != RAD_I32 || rmap->dtype != RAD_I32 ||
+        (ecfg_t && ecfg_t->dtype != RAD_F32))
+        return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(v) || !rad_tensor_is_contiguous(seq_route) ||
+        !rad_tensor_is_contiguous(rmap) || (ecfg_t && !rad_tensor_is_contiguous(ecfg_t)))
+        return RAD_E_STRIDE;
     const float* vt = (const float*)v->data;
     const int32_t* sr = (const int32_t*)seq_route->data;
     const int32_t* rm = (const int32_t*)rmap->data;
     const float* ec = ecfg_t ? (const float*)ecfg_t->data : nullptr;
+    int64_t rhn = REF_PAR_MIN;
+    mul2_ok(rows, hn, &rhn);
+    REF_PAR_FOR(rhn)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t flag = ld_int(on->dtype, on->data, offlin(on, r));
         const int64_t phase = flag & 0xF;
@@ -658,12 +680,16 @@ int ref_hc_token_gate_eval(const RadArgs* a, RadStream) {
     if (rows <= 0 || numel(gtbl) < 2 * n_gates * hn || numel(gcfg) < n_gates * 5 ||
         numel(on) < rows || numel(row_gates) < rows * n_gates)
         return RAD_E_SHAPE;
+    if (gtbl->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(gtbl)) return RAD_E_STRIDE;
 
     const float* gt = (const float*) gtbl->data;
     const int64_t rgl = laststride(row_gates);
     const int64_t cfgl = laststride(gcfg);
 
-    REF_PAR_FOR(rows * n_gates)
+    int64_t work = REF_PAR_MIN;
+    mul3_ok(rows, n_gates, hn, &work);
+    REF_PAR_FOR(work)
     for (int64_t k = 0; k < rows * n_gates; ++k) {
         const int64_t r = k / n_gates, g = k % n_gates;
         if (((eval_mask >> g) & 1) == 0) continue;
@@ -710,13 +736,13 @@ int ref_hc_token_gate_eval(const RadArgs* a, RadStream) {
 
 int ref_hc_token_gate_pid(const RadArgs* a, RadStream) {
     /* Operand 5 (num_accepted?) is optional; 0..4 and 6 are required. */
-    if (!a || a->n_t < 7 || !have(a, 5) || !hc_opt(a, 6)) return RAD_E_INVAL;
+    if (!a || a->n_t < 7 || !have(a, 5) || !t_in(a, 6)) return RAD_E_INVAL;
     const RadTensor* row_gates = &a->t[0];
     const RadTensor* pid_cfg   = &a->t[1];
     const RadTensor* gcfg      = &a->t[2];
     const RadTensor* on        = &a->t[3];
     const RadTensor* cu        = &a->t[4];
-    const RadTensor* num_acc_t = hc_opt(a, 5);
+    const RadTensor* num_acc_t = t_in(a, 5);
     const RadTensor* pid_state = &a->t[6];
 
     const int64_t n_gates   = p_int(a, "n_gates", 0);
@@ -725,6 +751,7 @@ int ref_hc_token_gate_pid(const RadArgs* a, RadStream) {
     const int32_t eval_mask = (int32_t)p_int(a, "eval_mask", -1);
     if (n_gates < 1 || n_gates > RAD_CONTROL_VECTOR_MAX_TOKEN_GATES || max_slots < 1 || pid_hist < 1)
         return RAD_E_SHAPE;
+    if (row_gates->rank < 1 || cu->rank < 1) return RAD_E_SHAPE;
     const int64_t rows = row_gates->shape[0];
     const int64_t n_seq = cu->shape[0] - 1;
     if (rows <= 0 || n_seq <= 0 || numel(row_gates) < rows * n_gates ||
@@ -737,6 +764,11 @@ int ref_hc_token_gate_pid(const RadArgs* a, RadStream) {
         pid_state->dtype != RAD_F32 || on->dtype != RAD_I32 || cu->dtype != RAD_I32 ||
         (num_acc_t && num_acc_t->dtype != RAD_I32))
         return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(pid_cfg) || !rad_tensor_is_contiguous(gcfg) ||
+        !rad_tensor_is_contiguous(on) || !rad_tensor_is_contiguous(cu) ||
+        !rad_tensor_is_contiguous(pid_state) ||
+        (num_acc_t && !rad_tensor_is_contiguous(num_acc_t)))
+        return RAD_E_STRIDE;
 
     const float* pcfg  = (const float*)pid_cfg->data;
     const float* gc    = (const float*)gcfg->data;
@@ -814,7 +846,7 @@ int ref_hc_token_gate_add(const RadArgs* a, RadStream) {
     const RadTensor* h         = &a->t[0];
     const RadTensor* v         = &a->t[1];
     const RadTensor* row_gates = &a->t[2];
-    const RadTensor* gsteer_t  = hc_opt(a, 3);
+    const RadTensor* gsteer_t  = t_in(a, 3);
 
     const int64_t n         = p_int(a, "n", 0);
     const int64_t hc        = p_int(a, "hc", 0);
@@ -828,12 +860,17 @@ int ref_hc_token_gate_add(const RadArgs* a, RadStream) {
     if (rows <= 0 || numel(v) < n_gates * hn || numel(row_gates) < rows * n_gates)
         return RAD_E_SHAPE;
     if (gsteer_t && numel(gsteer_t) < n_gates * 4) return RAD_E_SHAPE;
+    if (v->dtype != RAD_F32 || (gsteer_t && gsteer_t->dtype != RAD_F32)) return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(v) || (gsteer_t && !rad_tensor_is_contiguous(gsteer_t)))
+        return RAD_E_STRIDE;
 
     const float* vt = (const float*) v->data;
     const float* gs = gsteer_t ? (const float*) gsteer_t->data : nullptr;
     const int64_t rgl = laststride(row_gates);
 
-    REF_PAR_FOR(rows * hc)
+    int64_t rhn = REF_PAR_MIN;
+    mul2_ok(rows, hn, &rhn);
+    REF_PAR_FOR(rhn)
     for (int64_t k = 0; k < rows * hc; ++k) {
         const int64_t r = k / hc, c = k % hc;
         const int64_t rgb = rowoff(row_gates, r, n_gates);
@@ -890,8 +927,8 @@ int ref_hc_cast_tgate_add(const RadArgs* a, RadStream) {
     const RadTensor* rmap      = &a->t[4];
     const RadTensor* tv        = &a->t[5];
     const RadTensor* row_gates = &a->t[6];
-    const RadTensor* ecfg_t    = hc_opt(a, 7);
-    const RadTensor* gsteer_t  = hc_opt(a, 8);
+    const RadTensor* ecfg_t    = t_in(a, 7);
+    const RadTensor* gsteer_t  = t_in(a, 8);
 
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
     const int64_t n_routes = p_int(a, "n_routes", 0), n_experts = p_int(a, "n_experts", 0);
@@ -909,6 +946,15 @@ int ref_hc_cast_tgate_add(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     if (ecfg_t && numel(ecfg_t) < n_experts * 4) return RAD_E_SHAPE;
     if (gsteer_t && numel(gsteer_t) < n_gates * 4) return RAD_E_SHAPE;
+    if (v->dtype != RAD_F32 || tv->dtype != RAD_F32 || seq_route->dtype != RAD_I32 ||
+        rmap->dtype != RAD_I32 || (ecfg_t && ecfg_t->dtype != RAD_F32) ||
+        (gsteer_t && gsteer_t->dtype != RAD_F32))
+        return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(v) || !rad_tensor_is_contiguous(tv) ||
+        !rad_tensor_is_contiguous(seq_route) || !rad_tensor_is_contiguous(rmap) ||
+        (ecfg_t && !rad_tensor_is_contiguous(ecfg_t)) ||
+        (gsteer_t && !rad_tensor_is_contiguous(gsteer_t)))
+        return RAD_E_STRIDE;
 
     const float* vt = (const float*)v->data;
     const int32_t* sr = (const int32_t*)seq_route->data;
@@ -918,7 +964,9 @@ int ref_hc_cast_tgate_add(const RadArgs* a, RadStream) {
     const float* gs = gsteer_t ? (const float*)gsteer_t->data : nullptr;
     const int64_t rgl = laststride(row_gates);
 
-    REF_PAR_FOR(rows * hc)
+    int64_t rhn = REF_PAR_MIN;
+    mul2_ok(rows, hn, &rhn);
+    REF_PAR_FOR(rhn)
     for (int64_t k = 0; k < rows * hc; ++k) {
         const int64_t r = k / hc, c = k % hc;
         int32_t expert = -1;

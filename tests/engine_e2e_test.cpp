@@ -2846,6 +2846,115 @@ TEST(a_prompt_resumed_from_a_window_snapshot_returns_what_a_cold_run_does) {
     }
 }
 
+/* --reply-snapshot on the tiny 31B, whose sliding layers and DFlash2 drafter each have a window: the
+ * next turn (the prompt, the reply word for word, new tokens) resumes at the reply's last block
+ * boundary, and what follows -- tokens, probabilities, and draft by draft what the drafter proposes --
+ * is a cold run's, with no drafts and with draft trees. A turn that drops the reply after a few
+ * tokens resumes at the prompt's own snapshot, as every turn does with the switch off. Two
+ * conversations run at once. */
+TEST(the_next_turn_resumes_at_the_end_of_the_reply_and_returns_what_a_cold_run_does) {
+    REQUIRE(world().ok);
+    const std::vector<int32_t> p[2] = { prompt_ids(61, 600), prompt_ids(62, 700) };
+    constexpr int kReply[2] = { 40, 75 };
+    const std::string* const model = &world().g31_df2;
+    for (const char* mode : { "no", "tree" }) {
+        const bool drafts = std::strcmp(mode, "no") != 0;
+        const char* spec = drafts ? "7" : "0";
+        std::vector<int32_t> follow[2], dropped[2];
+        json warm[2][4];                                   /* off, on: two follow, two dropped */
+        std::vector<std::vector<std::string>> warm_p;
+        /* Off once: it is what the case above covers. */
+        const int from = drafts ? 1 : 0;
+        for (int on = from; on < 2; ++on) {
+            Server s;
+            REQUIRE(s.start(*model, { "--num-speculative-tokens", spec, "--max-num-seqs", "2",
+                                      "--checkpoint-slots", "24",
+                                      "--prefix-resume", "nearest", "--reply-snapshot",
+                                      on ? "on" : "off", "-v" }));
+            Call calls[2];
+            for (int i = 0; i < 2; ++i)
+                REQUIRE(calls[i].send(s.port, "POST", "/completion",
+                                      completion(p[i], kReply[i]).dump()));
+            for (int i = 0; i < 2; ++i) {
+                std::string body;
+                CHECK_EQ(calls[i].read(&body), 200);
+                const std::vector<int32_t> said =
+                    tokens_of(json::parse(body, nullptr, false));
+                REQUIRE_EQ(said.size(), (size_t)kReply[i]);
+                follow[i] = dropped[i] = p[i];
+                follow[i].insert(follow[i].end(), said.begin(), said.end());
+                dropped[i].insert(dropped[i].end(), said.begin(), said.begin() + 5);
+                for (int32_t t : prompt_ids(63 + (uint64_t)i, 21)) {
+                    follow[i].push_back(t);
+                    dropped[i].push_back(t);
+                }
+            }
+            for (int i = 0; i < 2; ++i) {
+                warm[on][i] = post(s.port, "/completion", completion(follow[i], 16, 0.0, 0, 3));
+                warm[on][2 + i] =
+                    post(s.port, "/completion", completion(dropped[i], 16, 0.0, 0, 3));
+            }
+            CHECK_EQ(s.stop(), 0);
+            CHECK_EQ(s.output().find("reply snapshot: on") != std::string::npos, on == 1);
+            CHECK_EQ(s.output().find("where its reply ends") != std::string::npos, on == 1);
+            if (on) warm_p = proposals(s.output(), 6);
+        }
+        json cold[4];
+        std::vector<std::vector<std::string>> cold_p;
+        {
+            Server s;
+            REQUIRE(s.start(*model, { "--num-speculative-tokens", spec, "--max-num-seqs", "2",
+                                      "--no-prefix-cache", "-v" }));
+            for (int i = 0; i < 2; ++i) {
+                cold[i] = post(s.port, "/completion", completion(follow[i], 16, 0.0, 0, 3));
+                cold[2 + i] = post(s.port, "/completion", completion(dropped[i], 16, 0.0, 0, 3));
+            }
+            CHECK_EQ(s.stop(), 0);
+            cold_p = proposals(s.output(), 4);
+        }
+        for (int i = 0; i < 2; ++i) {
+            const int64_t n = (int64_t)p[i].size();
+            const int64_t end = (n + kReply[i] - 1) / 16 * 16, own = (n - 16) / 16 * 16;
+            for (int on = from; on < 2; ++on) {
+                const int64_t at = timing(warm[on][i], "cache_n");
+                const int64_t cut = timing(warm[on][2 + i], "cache_n");
+                fprintf(stderr, "    %s drafts, prompt %lld + %d, %s: resumes at %lld, with the "
+                        "reply dropped at %lld\n", mode, (long long)n, kReply[i],
+                        on ? "on" : "off", (long long)at, (long long)cut);
+                CHECK_EQ(at, on ? end : own);
+                CHECK_EQ(cut, own);
+            }
+            for (int k : { i, 2 + i }) {
+                REQUIRE(cold[k].contains("completion_probabilities"));
+                CHECK_EQ(tokens_of(cold[k]).size(), (size_t)16);
+                for (int on = from; on < 2; ++on) {
+                    CHECK(tokens_of(warm[on][k]) == tokens_of(cold[k]));
+                    CHECK(warm[on][k]["completion_probabilities"] ==
+                          cold[k]["completion_probabilities"]);
+                }
+            }
+            if (drafts) {
+                CHECK(!cold_p[(size_t)(2 * i)].empty());
+                CHECK(warm_p[(size_t)(2 + 2 * i)] == cold_p[(size_t)(2 * i)]);
+                CHECK(warm_p[(size_t)(3 + 2 * i)] == cold_p[(size_t)(2 * i + 1)]);
+            }
+        }
+    }
+    /* Where it cannot work it says why, and the server runs. */
+    const struct { const std::string* model; std::vector<std::string> args; const char* why; } no[] = {
+        { &world().qwen35, { "--prefix-resume", "nearest" }, "recurrent or convolution state" } };
+    for (const auto& c : no) {
+        std::vector<std::string> args = { "--num-speculative-tokens", "0", "--reply-snapshot", "on" };
+        args.insert(args.end(), c.args.begin(), c.args.end());
+        Server s;
+        REQUIRE(s.start(*c.model, args));
+        CHECK_EQ(tokens_of(post(s.port, "/completion", completion(p[0], 4))).size(), (size_t)4);
+        CHECK_EQ(s.stop(), 0);
+        CHECK(s.output().find("--reply-snapshot on does nothing here") != std::string::npos);
+        CHECK(s.output().find(c.why) != std::string::npos);
+    }
+}
+
 /* LFM3 resumes three kinds of state at once: the full-attention layers from the cached blocks, the
  * sliding layers from a window snapshot, and the convolutions' last inputs from the same checkpoint
  * slot. The convolutions make it a linear-state model to the scheduler, so checkpoints follow the
@@ -5209,30 +5318,424 @@ struct TinyU2Net {
     }
 };
 
+/* A tiny BEN2 (embed 16, a decoder of 8, 12 x 12 windows) and its forward in double as
+ * PramaLLC/BEN2's BEN2.py runs it. */
+struct TinyBen2 {
+    std::vector<tiny::Tensor> ts;
+    std::map<std::string, std::vector<double>> w;
+    tiny::Rng r{ 12 };
+    static constexpr int64_t kEmbed = 16, kWin = 12, kDim = 8, kHead = 24, kHd = 8;
+    bool bf16 = false;                /* every tensor rounded to bf16, as the plugin stores them */
+    using Views = std::vector<Map>;   /* the four quadrants, then the whole */
+
+    void put(const std::string& n, std::vector<int64_t> shape, float amp, float center = 0.0f) {
+        tiny::Tensor t = tiny::noise(n, std::move(shape), r, amp, center, "F32");
+        std::vector<double>& d = w[n];
+        for (int64_t i = 0; i < tiny::numel(t.shape); ++i)
+            d.push_back(rad_load_f32(t.bytes.data(), RAD_F32, i));
+        ts.push_back(std::move(t));
+    }
+    void lin_w(const std::string& p, int64_t in, int64_t out, bool bias = true) {
+        put(p + ".weight", { out, in }, std::sqrt(3.0f / (float)in));
+        if (bias) put(p + ".bias", { out }, 0.1f);
+    }
+    void norm_w(const std::string& p, int64_t n) {
+        put(p + ".weight", { n }, 0.2f, 1.0f);
+        put(p + ".bias", { n }, 0.1f);
+    }
+    void conv_w(const std::string& p, int64_t in, int64_t out, int64_t k) {
+        put(p + ".weight", { out, in, k, k }, std::sqrt(3.0f / (float)(in * k * k)));
+        put(p + ".bias", { out }, 0.1f);
+    }
+    void att_w(const std::string& p) {
+        put(p + ".in_proj_weight", { 3 * kDim, kDim }, std::sqrt(3.0f / (float)kDim));
+        put(p + ".in_proj_bias", { 3 * kDim }, 0.1f);
+        lin_w(p + ".out_proj", kDim, kDim);
+    }
+    void ff_w(const std::string& p, const char* a, const char* b) {
+        lin_w(p + a, kDim, 2 * kDim);
+        lin_w(p + b, 2 * kDim, kDim);
+    }
+    TinyBen2() {
+        conv_w("backbone.patch_embed.proj", 3, kEmbed, 4);
+        norm_w("backbone.patch_embed.norm", kEmbed);
+        for (int64_t i = 0; i < 4; ++i) {
+            const int64_t C = kEmbed << i;
+            const std::string L = "backbone.layers." + std::to_string(i);
+            for (int j = 0; j < 2; ++j) {
+                const std::string B = L + ".blocks." + std::to_string(j);
+                norm_w(B + ".norm1", C);
+                lin_w(B + ".attn.qkv", C, 3 * C);
+                lin_w(B + ".attn.proj", C, C);
+                put(B + ".attn.relative_position_bias_table",
+                    { (2 * kWin - 1) * (2 * kWin - 1), C / kHd }, 1.0f);
+                norm_w(B + ".norm2", C);
+                lin_w(B + ".mlp.fc1", C, 4 * C);
+                lin_w(B + ".mlp.fc2", 4 * C, C);
+            }
+            if (i < 3) {
+                norm_w(L + ".downsample.norm", 4 * C);
+                lin_w(L + ".downsample.reduction", 4 * C, 2 * C, false);
+            }
+            norm_w("backbone.norm" + std::to_string(i), C);
+            conv_w("output" + std::to_string(i + 2) + ".0", C, kDim, 3);
+            conv_w("conv" + std::to_string(i + 1) + ".0", kDim, kDim, 3);
+            const std::string D = "dec_blk" + std::to_string(i + 1);
+            for (int a = 0; a < 4; ++a) att_w(D + ".attention." + std::to_string(a));
+            ff_w(D, ".linear3", ".linear4");
+            norm_w(D + ".norm1", kDim);
+            norm_w(D + ".norm2", kDim);
+            conv_w(D + ".sal_conv", kDim, 1, 1);
+        }
+        conv_w("output1.0", kEmbed, kDim, 3);
+        const std::string A = "multifieldcrossatt";
+        for (int a = 0; a < 5; ++a) att_w(A + ".attention." + std::to_string(a));
+        ff_w(A, ".linear1", ".linear2");
+        ff_w(A, ".linear3", ".linear4");
+        norm_w(A + ".norm1", kDim);
+        norm_w(A + ".norm2", kDim);
+        conv_w("insmask_head.0", kDim, kHead, 3);
+        conv_w("insmask_head.3", kHead, kHead, 3);
+        conv_w("insmask_head.6", kHead, kDim, 3);
+        conv_w("shallow.0", 3, kDim, 3);
+        conv_w("upsample1.0", kDim, kDim, 3);
+        conv_w("upsample2.0", kDim, kDim, 3);
+        conv_w("output.0", kDim, 1, 3);
+        conv_w("sideout1.0", kDim, 1, 3);
+    }
+
+    static double rd(double v) { return rad_bf16_to_f32(rad_f32_to_bf16((float)v)); }
+    Map rd(Map m) const {
+        if (bf16) for (double& v : m.v) v = rd(v);
+        return m;
+    }
+    TinyBen2 rounded() const {
+        TinyBen2 n = *this;
+        n.bf16 = true;
+        for (auto& [name, d] : n.w)
+            if (!name.ends_with("relative_position_bias_table")) for (double& v : d) v = rd(v);
+        return n;
+    }
+    static double gelu(double v) { return 0.5 * v * std::erfc(-v / std::sqrt(2.0)); }
+    Map sum(Map a, const Map& b) const {
+        for (size_t i = 0; i < a.v.size(); ++i) a.v[i] += b.v[i];
+        return rd(std::move(a));
+    }
+    Map up(const Map& x, int64_t H) const { return rd(TinyU2Net::up(x, H, H)); }
+    Map act(Map x) const {
+        for (double& v : x.v) v = gelu(v);
+        return rd(std::move(x));
+    }
+    Map lin(const Map& x, const std::vector<double>& W, const std::vector<double>* B, int64_t out,
+            int64_t row0 = 0) const {
+        Map y(x.h, x.w, out);
+        for (int64_t p = 0; p < x.h * x.w; ++p)
+            for (int64_t o = 0; o < out; ++o) {
+                double acc = B ? (*B)[(size_t)(row0 + o)] : 0.0;
+                for (int64_t c = 0; c < x.c; ++c)
+                    acc += W[(size_t)((row0 + o) * x.c + c)] * x.v[(size_t)(p * x.c + c)];
+                y.v[(size_t)(p * out + o)] = acc;
+            }
+        return rd(std::move(y));
+    }
+    Map lin(const Map& x, const std::string& p) const {
+        const auto b = w.find(p + ".bias");
+        const std::vector<double>& W = w.at(p + ".weight");
+        return lin(x, W, b == w.end() ? nullptr : &b->second, (int64_t)W.size() / x.c);
+    }
+    Map norm(const Map& x, const std::string& p) const {
+        const auto &g = w.at(p + ".weight"), &b = w.at(p + ".bias");
+        Map y = x;
+        for (size_t at = 0; at < y.v.size(); at += (size_t)x.c) {
+            double mu = 0, var = 0;
+            for (size_t c = 0; c < (size_t)x.c; ++c) mu += x.v[at + c] / (double)x.c;
+            for (size_t c = 0; c < (size_t)x.c; ++c)
+                var += (x.v[at + c] - mu) * (x.v[at + c] - mu) / (double)x.c;
+            for (size_t c = 0; c < (size_t)x.c; ++c)
+                y.v[at + c] = (x.v[at + c] - mu) / std::sqrt(var + 1e-5) * g[c] + b[c];
+        }
+        return rd(std::move(y));
+    }
+    Map ff(const Map& x, const std::string& a, const std::string& b) const {
+        return sum(lin(act(lin(x, a)), b), x);
+    }
+    Map conv(const Map& x, const std::string& p, int64_t k, int64_t st = 1) const {
+        const std::vector<double>&W = w.at(p + ".weight"), &B = w.at(p + ".bias");
+        const int64_t co = (int64_t)B.size(), pad = st == 1 ? k / 2 : 0;
+        Map y(x.h / st, x.w / st, co);
+        for (int64_t oy = 0; oy < y.h; ++oy)
+            for (int64_t ox = 0; ox < y.w; ++ox)
+                for (int64_t o = 0; o < co; ++o) {
+                    double acc = B[(size_t)o];
+                    for (int64_t i = 0; i < k; ++i)
+                        for (int64_t j = 0; j < k; ++j) {
+                            const int64_t iy = oy * st + i - pad, ix = ox * st + j - pad;
+                            if (iy < 0 || iy >= x.h || ix < 0 || ix >= x.w) continue;
+                            for (int64_t c = 0; c < x.c; ++c)
+                                acc += W[(size_t)(((o * x.c + c) * k + i) * k + j)] * x.at(iy, ix, c);
+                        }
+                    y.at(oy, ox, o) = acc;
+                }
+        return rd(std::move(y));
+    }
+    /* Conv2d, InstanceNorm2d, GELU. */
+    Map cbr(const Map& x, const std::string& p) const {
+        Map y = conv(x, p, 3);
+        const double n = (double)(y.h * y.w);
+        for (size_t c = 0; c < (size_t)y.c; ++c) {
+            double mu = 0, var = 0;
+            for (size_t i = c; i < y.v.size(); i += (size_t)y.c) mu += y.v[i] / n;
+            for (size_t i = c; i < y.v.size(); i += (size_t)y.c)
+                var += (y.v[i] - mu) * (y.v[i] - mu) / n;
+            for (size_t i = c; i < y.v.size(); i += (size_t)y.c)
+                y.v[i] = (y.v[i] - mu) / std::sqrt(var + 1e-5);
+        }
+        return act(rd(std::move(y)));
+    }
+    static Map crop(const Map& x, int64_t y0, int64_t x0, int64_t h, int64_t wd) {
+        Map y(h, wd, x.c);
+        for (int64_t i = 0; i < h; ++i)
+            for (int64_t j = 0; j < wd; ++j)
+                for (int64_t c = 0; c < x.c; ++c) y.at(i, j, c) = x.at(y0 + i, x0 + j, c);
+        return y;
+    }
+    static Map quadrant(const Map& x, int q) {
+        return crop(x, (q / 2) * x.h / 2, (q % 2) * x.w / 2, x.h / 2, x.w / 2);
+    }
+    static Map join(const Views& v) {
+        const int64_t h = v[0].h;
+        Map y(2 * h, 2 * h, v[0].c);
+        for (int64_t i = 0; i < 2 * h; ++i)
+            for (int64_t j = 0; j < 2 * h; ++j)
+                for (int64_t c = 0; c < y.c; ++c)
+                    y.at(i, j, c) = v[(size_t)(i / h * 2 + j / h)].at(i % h, j % h, c);
+        return y;
+    }
+    /* F.interpolate's nearest at a whole ratio, up or down. */
+    static Map nearest(const Map& x, int64_t H) {
+        Map y(H, H, x.c);
+        for (int64_t i = 0; i < H; ++i)
+            for (int64_t j = 0; j < H; ++j)
+                for (int64_t c = 0; c < x.c; ++c)
+                    y.at(i, j, c) = x.at(i * x.h / H, j * x.w / H, c);
+        return y;
+    }
+    static Map avg_pool(const Map& x, int64_t H) {
+        const int64_t k = x.h / H;
+        Map y(H, H, x.c);
+        for (int64_t i = 0; i < x.h; ++i)
+            for (int64_t j = 0; j < x.w; ++j)
+                for (int64_t c = 0; c < x.c; ++c)
+                    y.at(i / k, j / k, c) += x.at(i, j, c) / (double)(k * k);
+        return y;
+    }
+    /* b's positions after a's, each map a run of them. */
+    static Map rows(const std::vector<Map>& ms) {
+        Map y(0, 1, ms[0].c);
+        for (const Map& m : ms) {
+            y.h += m.h * m.w;
+            y.v.insert(y.v.end(), m.v.begin(), m.v.end());
+        }
+        return y;
+    }
+    static Map sine(int64_t h) {
+        const int64_t half = kDim / 2;
+        Map y(h, h, kDim);
+        for (int64_t i = 0; i < h; ++i)
+            for (int64_t j = 0; j < h; ++j)
+                for (int64_t c = 0; c < kDim; ++c) {
+                    const double at = ((double)(c < half ? i : j) + 0.5) / ((double)h + 1e-6);
+                    const int64_t e = c % half;
+                    const double a = at * 2.0 * M_PI /
+                                     std::pow(10000.0, 2.0 * (double)(e / 2) / (double)half);
+                    y.at(i, j, c) = e % 2 ? std::cos(a) : std::sin(a);
+                }
+        return y;
+    }
+
+    Map swin(const Map& x, const std::string& B, bool shift) const {
+        const int64_t C = x.c, S = (x.h + kWin - 1) / kWin * kWin, sh = shift ? kWin / 2 : 0;
+        const int64_t N = kWin * kWin, heads = C / kHd;
+        const Map n = norm(x, B + ".norm1");
+        Map pad(S, S, C), att(S, S, C);
+        for (int64_t i = 0; i < x.h; ++i)
+            for (int64_t j = 0; j < x.w; ++j)
+                for (int64_t c = 0; c < C; ++c) pad.at(i, j, c) = n.at(i, j, c);
+        const Map qkv = lin(pad, B + ".attn.qkv");
+        const std::vector<double>& rpb = w.at(B + ".attn.relative_position_bias_table");
+        auto zone = [&](int64_t i) { return i < S - kWin ? 0 : i < S - sh ? 1 : 2; };
+        std::vector<double> p((size_t)N);
+        for (int64_t wy = 0; wy < S; wy += kWin)
+            for (int64_t wx = 0; wx < S; wx += kWin)
+                for (int64_t hd = 0; hd < heads; ++hd)
+                    for (int64_t a = 0; a < N; ++a) {
+                        const int64_t ay = wy + a / kWin, ax = wx + a % kWin;
+                        const int64_t sy = (ay + sh) % S, sx = (ax + sh) % S;
+                        double top = -INFINITY, tot = 0;
+                        for (int64_t b = 0; b < N; ++b) {
+                            const int64_t by = wy + b / kWin, bx = wx + b % kWin;
+                            double d = 0;
+                            for (int64_t e = hd * kHd; e < (hd + 1) * kHd; ++e)
+                                d += qkv.at(sy, sx, e) *
+                                     qkv.at((by + sh) % S, (bx + sh) % S, C + e);
+                            d = d / std::sqrt((double)kHd) +
+                                rpb[(size_t)(((ay - by + kWin - 1) * (2 * kWin - 1) + ax - bx +
+                                              kWin - 1) * heads + hd)];
+                            if (shift && (zone(ay) != zone(by) || zone(ax) != zone(bx))) d -= 100.0;
+                            p[(size_t)b] = d;
+                            top = std::max(top, d);
+                        }
+                        for (double& v : p) tot += v = std::exp(v - top);
+                        for (int64_t b = 0; b < N; ++b)
+                            for (int64_t e = hd * kHd; e < (hd + 1) * kHd; ++e)
+                                att.at(sy, sx, e) += p[(size_t)b] / tot *
+                                                     qkv.at((wy + b / kWin + sh) % S,
+                                                            (wx + b % kWin + sh) % S, 2 * C + e);
+                    }
+        const Map y = sum(lin(rd(crop(att, 0, 0, x.h, x.w)), B + ".attn.proj"), x);
+        return sum(lin(act(lin(norm(y, B + ".norm2"), B + ".mlp.fc1")), B + ".mlp.fc2"), y);
+    }
+    Views backbone(const Map& in) const {
+        Map x = norm(conv(in, "backbone.patch_embed.proj", 4, 4), "backbone.patch_embed.norm");
+        Views f{ x };
+        for (int i = 0; i < 4; ++i) {
+            const std::string L = "backbone.layers." + std::to_string(i);
+            for (int j = 0; j < 2; ++j) x = swin(x, L + ".blocks." + std::to_string(j), j == 1);
+            f.push_back(norm(x, "backbone.norm" + std::to_string(i)));
+            if (i == 3) break;
+            Map u(x.h / 2, x.w / 2, 4 * x.c);
+            for (int64_t a = 0; a < u.h; ++a)
+                for (int64_t b = 0; b < u.w; ++b)
+                    for (int64_t c = 0; c < x.c; ++c) {
+                        u.at(a, b, c) = x.at(2 * a, 2 * b, c);
+                        u.at(a, b, x.c + c) = x.at(2 * a + 1, 2 * b, c);
+                        u.at(a, b, 2 * x.c + c) = x.at(2 * a, 2 * b + 1, c);
+                        u.at(a, b, 3 * x.c + c) = x.at(2 * a + 1, 2 * b + 1, c);
+                    }
+            x = lin(norm(u, L + ".downsample.norm"), L + ".downsample.reduction");
+        }
+        return f;
+    }
+    Map attend(const std::string& p, const Map& q, const Map& k, const Map& v) const {
+        const auto &W = w.at(p + ".in_proj_weight"), &B = w.at(p + ".in_proj_bias");
+        const Map Q = lin(q, W, &B, kDim), K = lin(k, W, &B, kDim, kDim),
+                  V = lin(v, W, &B, kDim, 2 * kDim);
+        Map o(q.h, q.w, kDim);
+        const size_t nq = Q.v.size() / kDim, nk = K.v.size() / kDim;
+        std::vector<double> s(nk);
+        for (size_t i = 0; i < nq; ++i) {
+            double top = -INFINITY, tot = 0;
+            for (size_t j = 0; j < nk; ++j) {
+                double d = 0;
+                for (size_t c = 0; c < kDim; ++c) d += Q.v[i * kDim + c] * K.v[j * kDim + c];
+                s[j] = d / std::sqrt((double)kDim);
+                top = std::max(top, s[j]);
+            }
+            for (double& e : s) tot += e = std::exp(e - top);
+            for (size_t j = 0; j < nk; ++j)
+                for (size_t c = 0; c < kDim; ++c) o.v[i * kDim + c] += s[j] / tot * V.v[j * kDim + c];
+        }
+        return lin(rd(std::move(o)), p + ".out_proj");
+    }
+    Map refresh(const std::string& p, const Map& x, const char* a, const char* b) const {
+        return norm(ff(norm(x, p + ".norm1"), p + a, p + b), p + ".norm2");
+    }
+    Views mclm(Views x) const {
+        const std::string p = "multifieldcrossatt";
+        const int64_t h = x[0].h;
+        const Map all = join(x);
+        std::vector<Map> pools, pos;
+        for (int64_t s : { h, h / 4, h / 8 }) {
+            pools.push_back(rd(avg_pool(all, s)));
+            pos.push_back(rd(sine(s)));
+        }
+        const Map kv = rows(pools);
+        const Map g = refresh(p, sum(attend(p + ".attention.0", sum(x[4], rd(sine(h))),
+                                            sum(kv, rows(pos)), kv), x[4]), ".linear1", ".linear2");
+        for (int q = 0; q < 4; ++q) {
+            const Map part = quadrant(g, q);
+            Map& l = x[(size_t)q];
+            l = refresh(p, sum(attend(p + ".attention." + std::to_string(q + 1), l, part, part), l),
+                        ".linear3", ".linear4");
+        }
+        x[4] = g;
+        return x;
+    }
+    Views mcrm(const std::string& p, Views x) const {
+        const int64_t h = x[0].h;
+        const Map sal = nearest(conv(x[4], p + ".sal_conv", 1), 2 * h);
+        for (int q = 0; q < 4; ++q) {
+            const Map gate = quadrant(sal, q), part = quadrant(x[4], q);
+            Map& l = x[(size_t)q];
+            for (size_t i = 0; i < l.v.size(); ++i)
+                l.v[i] /= 1.0 + std::exp(-gate.v[i / (size_t)kDim]);
+            l = rd(std::move(l));
+            const Map kv = rows({ part, rd(avg_pool(part, h / 4)), rd(avg_pool(part, h / 8)) });
+            l = refresh(p, sum(attend(p + ".attention." + std::to_string(q), l, kv, kv), l),
+                        ".linear3", ".linear4");
+        }
+        x[4] = sum(nearest(join(x), h), x[4]);
+        return x;
+    }
+    /* The matte of an RGB picture in [0, 1], normalised as the reference's loader does. */
+    Map forward(const Map& rgb) const {
+        const double mean[3] = { 0.485, 0.456, 0.406 }, sd[3] = { 0.229, 0.224, 0.225 };
+        Map x = rgb;
+        for (size_t i = 0; i < x.v.size(); ++i) x.v[i] = (x.v[i] - mean[i % 3]) / sd[i % 3];
+        x = rd(std::move(x));
+        std::vector<Views> f;
+        for (int q = 0; q < 5; ++q)
+            f.push_back(backbone(q < 4 ? quadrant(x, q) : up(x, x.h / 2)));
+        Views e;
+        for (int l = 5; l >= 1; --l) {
+            Views y;
+            for (size_t v = 0; v < 5; ++v) {
+                y.push_back(cbr(f[v][(size_t)l - 1], "output" + std::to_string(l) + ".0"));
+                if (l < 5) y[v] = sum(up(e[v], y[v].h), y[v]);
+            }
+            e = l == 5 ? mclm(std::move(y)) : mcrm("dec_blk" + std::to_string(l), std::move(y));
+            if (l < 5)
+                for (Map& v : e) v = cbr(v, "conv" + std::to_string(l) + ".0");
+        }
+        const Map shallow = conv(x, "shallow.0", 3);
+        Map y = join(e);
+        y = sum(up(e[4], y.h), y);
+        y = conv(cbr(cbr(y, "insmask_head.0"), "insmask_head.3"), "insmask_head.6", 3);
+        for (const char* p : { "upsample1.0", "upsample2.0" })
+            y = cbr(nearest(sum(up(shallow, y.h), y), 2 * y.h), p);
+        y = conv(y, "output.0", 3);
+        for (double& v : y.v) v = 1.0 / (1.0 + std::exp(-v));
+        return y;
+    }
+};
+
 }  /* namespace */
 
-/* A U^2-Net checkpoint through rad-convert's importer (BatchNorm folded) and the bf16 recipe, then
+/* A mask model checkpoint through rad-convert's importer and its bf16 recipe, then
  * /v1/images/mask on libref: the mask is the reference forward's, stretched to 0..255 as the core
- * stretches it, within bf16's rounding over the network's ~80 convolutions. The picture is the
- * network's side, so the core's resizes are the identity. */
-static void check_subject_mask(bool isnet) {
-    tiny::TempDir dir(isnet ? "e2e_isnet" : "e2e_u2net", std::getenv("RAD_E2E_KEEP") != nullptr);
+ * stretches it, within bf16's rounding over the network. The picture is the network's side `S`, so
+ * the core's resizes are the identity. A network that amplifies the rounding passes its reference
+ * with every tensor `rounded`, and may be twice as far from the exact one as that is. */
+template <class Net>
+static void check_subject_mask(const Net& net, const char* arch, int64_t S,
+                               const Net* rounded = nullptr) {
+    tiny::TempDir dir((std::string("e2e_") + arch).c_str(), std::getenv("RAD_E2E_KEEP") != nullptr);
     REQUIRE(dir.ok());
-    const TinyU2Net net(isnet);
-    const std::string st = dir / "u2netp.safetensors", rad = dir / "u2netp.rad";
+    const std::string st = dir / "mask.safetensors", rad = dir / "mask.rad";
     REQUIRE(tiny::write_safetensors(st, net.ts));
     std::string log;
-    const int rc = tiny::run({ RAD_E2E_CONVERT, st, "--recipe", RAD_E2E_RECIPES "/u2net-bf16.recipe",
-                               "--set", "u2net.side=64", "-o", rad },
+    const int rc = tiny::run({ RAD_E2E_CONVERT, st, "--recipe",
+                               std::string(RAD_E2E_RECIPES "/") + arch + "-bf16.recipe", "--set",
+                               std::string(arch) + ".side=" + std::to_string(S), "-o", rad },
                              engine_env(), &log);
     if (rc != 0) fprintf(stderr, "    rad-convert exited %d:\n%s\n", rc, tail(log).c_str());
     REQUIRE_EQ(rc, 0);
 
-    constexpr int64_t S = 64;
     std::vector<uint8_t> rgb((size_t)(S * S * 3)), png;
     for (int64_t y = 0; y < S; ++y)
         for (int64_t x = 0; x < S; ++x) {
-            const bool inside = (x - 30) * (x - 30) + (y - 34) * (y - 34) < 18 * 18;
+            const bool inside = (x - S * 30 / 64) * (x - S * 30 / 64) +
+                                    (y - S * 34 / 64) * (y - S * 34 / 64) < S * S * 81 / 1024;
             for (int64_t c = 0; c < 3; ++c)
                 rgb[(size_t)((y * S + x) * 3 + c)] =
                     (uint8_t)(inside ? 200 - 40 * c + (x + y) % 16 : 30 + 20 * c + (x * y) % 23);
@@ -5260,24 +5763,43 @@ static void check_subject_mask(bool isnet) {
 
     Map in(S, S, 3);
     for (size_t i = 0; i < in.v.size(); ++i) in.v[i] = rgb[i] / 255.0;
-    const Map want = net.forward(in);
-    const auto [lo, hi] = std::minmax_element(want.v.begin(), want.v.end());
-    REQUIRE(*hi > *lo);
-    double sum = 0, worst = 0;
-    for (int64_t i = 0; i < S * S; ++i) {
-        const double e = std::fabs(got.rgba[(size_t)i * 4] -
-                                   255.0 * (want.v[(size_t)i] - *lo) / (*hi - *lo));
-        sum += e;
-        worst = std::max(worst, e);
+    auto stretched = [&](const Net& n) {
+        Map y = n.forward(in);
+        const auto [a, b] = std::minmax_element(y.v.begin(), y.v.end());
+        const double lo = *a, hi = *b;
+        fprintf(stderr, "    mask: reference sigmoid %.4f..%.4f\n", lo, hi);
+        for (double& v : y.v) v = 255.0 * (v - lo) / (hi - lo);
+        return y;
+    };
+    const Map want = stretched(net);
+    auto error = [&](const char* what, auto&& at) {
+        double sum = 0, worst = 0;
+        for (size_t i = 0; i < want.v.size(); ++i) {
+            const double e = std::fabs(at(i) - want.v[i]);
+            sum += e;
+            worst = std::max(worst, e);
+        }
+        const double mean = sum / (double)want.v.size();
+        fprintf(stderr, "    mask: %s mean |error| %.3f, worst %.1f (of 255)\n", what, mean, worst);
+        return std::pair(mean, worst);
+    };
+    std::pair<double, double> limit{ 1.0, 16.0 };
+    if (rounded) {
+        const Map r16 = stretched(*rounded);
+        const auto own = error("bf16 reference", [&](size_t i) { return r16.v[i]; });
+        limit = { 2.0 * own.first, 2.0 * own.second };
     }
-    fprintf(stderr, "    mask: mean |error| %.3f, worst %.1f (of 255); reference sigmoid %.4f..%.4f\n",
-            sum / (double)(S * S), worst, *lo, *hi);
-    CHECK(sum / (double)(S * S) < 1.0);
-    CHECK(worst < 16.0);
+    const auto [mean, worst] = error("served", [&](size_t i) { return (double)got.rgba[i * 4]; });
+    CHECK(mean < limit.first);
+    CHECK(worst < limit.second);
 }
 
-TEST(a_subject_mask_is_what_u2net_computes) { check_subject_mask(false); }
-TEST(a_subject_mask_is_what_isnet_computes) { check_subject_mask(true); }
+TEST(a_subject_mask_is_what_u2net_computes) { check_subject_mask(TinyU2Net(false), "u2net", 64); }
+TEST(a_subject_mask_is_what_isnet_computes) { check_subject_mask(TinyU2Net(true), "u2net", 64); }
+TEST(a_subject_mask_is_what_ben2_computes) {
+    const TinyBen2 net, rounded = net.rounded();
+    check_subject_mask(net, "ben2", 512, &rounded);
+}
 
 /* ================================================================== E2E streaming, cancel, TP4, corrupt load */
 

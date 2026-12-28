@@ -117,8 +117,9 @@ diverge by about 1 ULP.
    `(const RadArgs*, RadStream)` entry beside the kernel. The selector reads only these rows, so a
    kernel without one cannot be resolved. Give it the `op` it implements (rows may share one) and
    write its geometry as constraints as well as prose.
-6. Add a case to `libr4d/r4d_selftest.cpp` so the row is called at least once; a row without one
-   reports `no smoke case`.
+6. Add a case to `libr4d/r4d_selftest.cpp` so the row is called at least once.
+   `r4d_selftest <libr4d.so> --rows` prints every row with its constraints, checks the table and
+   lists the rows without a case; it needs no card.
 
 ## Measuring W4 and BF16 decode GEMMs
 

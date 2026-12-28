@@ -10,9 +10,9 @@
 # none, so it sums the whole trace and every number is per run. The model load's kernels are in the
 # total, so the prompt must be long enough to make them negligible.
 #
-#   N=20000 OUT=<trace dir> scripts/fntrace.sh
+#   N=20000 OUT=<trace dir> scripts/experiments/fntrace.sh
 #
-# The default container is the production one, w4nl64-i8lm.rad (see scripts/fnserve.sh).
+# The default container is the production one, w4nl64-i8lm.rad (see scripts/experiments/fnserve.sh).
 P="${P:-8164}"
 M="${M:-$HOME/models/rad/w4nl64-i8lm.rad}"
 N="${N:-20000}"

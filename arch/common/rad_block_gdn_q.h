@@ -1,12 +1,9 @@
-/* rad_block_gdn_q.h -- the gated-delta-net block over LinearQ projections.
- *
- * The architecture (A_log convention, in-kernel L2 norm of q and k, the two declared paths,
- * `num_accepted`) is documented in rad_block_gdn_q.h and does not change with the weight format.
+/* rad_block_gdn_q.h -- the gated-delta-net block over LinearQ projections (plus a BF16-packed
+ * path via `bf16_pack`, where in_proj_qkv, in_proj_a and in_proj_b are fused into one weight).
  *
  * ============================== a AND b SPLIT OUT; z FUSED ==============================
  *
- * rad_block_gdn_q.h fuses in_proj_qkv, in_proj_a and in_proj_b into one weight. Here the
- * checkpoint prevents it:
+ * In the quantised path, the checkpoint prevents fusing in_proj_a and in_proj_b with qkv:
  *
  *   in_proj_qkv.weight   F8_E4M3 [10240, 5120]   with weight_scale_inv [80, 40]
  *   in_proj_z.weight     F8_E4M3 [ 6144, 5120]   with weight_scale_inv [48, 40]
@@ -285,7 +282,8 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                               RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias)),
                           {w.in.x}, {w.q, w.k, w.v, w.gdec, w.beta});
         op_kkt  = rw(b, RAD_OP(b, "gdn_kkt_solve",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                    RAD_INT("head_ratio", cfg.n_head_v / cfg.n_head_k)),
                          RAD_NOWEIGHTS), {w.k, w.beta, w.gdec}, {w.kkt});
         op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",
                          RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
@@ -293,7 +291,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                          RAD_NOWEIGHTS), {w.q, w.k, w.v, w.kkt, w.gdec, w.beta}, {w.o.x});
         op_gnorm = rw(b, RAD_OP(b, "gdn_gated_rmsnorm",
                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("channels", cfg.head_v),
-                                     RAD_F64("eps", g.eps), RAD_STR("act", "silu")),
+                                     RAD_F64("eps", g.eps), RAD_STR("act", cfg.act)),
                           RAD_WEIGHTS(w_out_norm)), {w.o.x, w.z}, {w.o.x});
         op_conv_update = rw(b, RAD_OP(b, "gdn_conv_update",
                                 RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok),
@@ -306,7 +304,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                      RAD_INT("head_v", cfg.head_v),
                                      RAD_INT("n_head_v", cfg.n_head_v),
                                      RAD_F64("scale", q_scale), RAD_F64("eps", g.eps),
-                                     RAD_STR("act", "silu"),
+                                     RAD_STR("act", cfg.act),
                                      RAD_STR("state_form",
                                              g.max_spec > 0 ? "anchor" : "per_candidate")),
                           RAD_WEIGHTS(w_a_log, w_dt_bias, w_out_norm)),
@@ -330,7 +328,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
      * rad_block_attn_gated_q.h. */
     ext_in = (s.norm == nullptr);
     if (ext_in) {
-        if (!w.h.x || (!g.w_bf16 && (!w.h.q || !w.h.s)) || ar_in != kArNone) return RAD_E_INVAL;
+        if (!w.h.x || (!g.w_bf16 && (!w.h.cq() || !w.h.cs())) || ar_in != kArNone) return RAD_E_INVAL;
     } else {
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_norm.weight", l), s.norm));
         w_norm = decl_w(b, nm.f("blk.%d.attn_norm.weight", l), RAD_F32, {g.n_embd},
@@ -420,7 +418,8 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                           RAD_WEIGHTS(w_conv, w_a_log, w_dt_bias)),
                       {w.in.x, w.ab}, {w.q, w.k, w.v, w.gdec, w.beta});
     op_kkt  = rw(b, RAD_OP(b, "gdn_kkt_solve",
-                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k)),
+                     RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
+                                RAD_INT("head_ratio", cfg.n_head_v / cfg.n_head_k)),
                      RAD_NOWEIGHTS),
                  {w.k, w.beta, w.gdec}, {w.kkt});
     op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",
@@ -442,7 +441,7 @@ inline int GdnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, const Confi
                                        RAD_INT("conv_width", cfg.conv_width)),
                             RAD_WEIGHTS(w_conv)),
                         {w.in.x}, {w.q, w.k, w.v});
-    /* `state_form`: anchor when speculating, else per_candidate (rad_block_gdn_q.h explains). */
+    /* `state_form`: anchor when speculating (per-token replay factors), else per_candidate. */
     op_recur = rw(b, RAD_OP(b, "gdn_recurrent_update",
                       RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_k", cfg.head_k),
                                  RAD_INT("head_v", cfg.head_v),
@@ -655,7 +654,8 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             RAD_ISSUE_N(c, op_scan, n,
                         brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
                         brows(w.gdec, T), brows(w.beta, T),
-                        kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                        (fresh_state && p == 0) ? RAD_NONE : kv_cache(kv_state, layer),
+                        praw(cu, RAD_I32, 2),
                         brows(w.o.x, T), kv_cache(kv_state, layer),
                         praw2(st_idx, RAD_I32, 1, st_w));
             RAD_ISSUE_N(c, op_gnorm, n,
@@ -810,7 +810,8 @@ inline void GdnQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
             RAD_ISSUE_N(c, op_scan, n,
                         brows(w.q, T), brows(w.k, T), brows(w.v, T), brows(w.kkt, T),
                         brows(w.gdec, T), brows(w.beta, T),
-                        kv_cache(kv_state, layer), praw(cu, RAD_I32, 2),
+                        (fresh_state && p == 0) ? RAD_NONE : kv_cache(kv_state, layer),
+                        praw(cu, RAD_I32, 2),
                         brows(w.o.x, T), kv_cache(kv_state, layer),
                         praw2(st_idx, RAD_I32, 1, st_w));
             if (p == 0) {

@@ -16,6 +16,7 @@
 #include "rad_internal.h"
 
 #include <atomic>
+#include <functional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -134,8 +135,14 @@ private:
     std::vector<GgufKV>     kv_;
     mutable std::vector<std::atomic<bool>> read_;   /* per kv_, set by find() */
     std::vector<GgufTensor> tensors_;
-    std::unordered_map<std::string, size_t> kv_index_;
-    std::unordered_map<std::string, size_t> tensor_index_;
+    struct StrHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+    std::unordered_map<std::string, size_t, StrHash, std::equal_to<>> kv_index_;
+    std::unordered_map<std::string, size_t, StrHash, std::equal_to<>> tensor_index_;
 };
 
 }  /* namespace rad */

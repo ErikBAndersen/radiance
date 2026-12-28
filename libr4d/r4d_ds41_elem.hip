@@ -1485,7 +1485,11 @@ __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
             if (lane + 32 * i < ne) mx = fmaxf(mx, p[i]);
         mx = r4d_wave_max(mx);
 #pragma unroll
-        for (int i = 0; i < OWN; ++i) p[i] = lane + 32 * i < ne ? ds_exp(p[i] - mx) : 0.0f;
+        for (int i = 0; i < OWN; ++i) {
+            if (lane + 32 * i >= ne) p[i] = 0.0f;
+            else if (isinf(mx))      p[i] = (mx > 0.0f && p[i] == mx) ? 1.0f : 0.0f;
+            else                     p[i] = ds_exp(p[i] - mx);
+        }
         float den = 0.0f;
 #pragma unroll
         for (int i = 0; i < OWN; ++i)
@@ -1493,7 +1497,7 @@ __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
                 if (32 * i + l < ne)
                     den += __int_as_float(__builtin_amdgcn_readlane(__float_as_int(p[i]), l));
 #pragma unroll
-        for (int i = 0; i < OWN; ++i) p[i] = p[i] / den;
+        for (int i = 0; i < OWN; ++i) p[i] = (den > 0.0f) ? (p[i] / den) : 0.0f;
     } else if (SCORE == kSigmoid || SCORE == kSigmoidLogit) {
         if constexpr (SCORE == kSigmoidLogit) {
 #pragma unroll
@@ -1551,7 +1555,7 @@ __device__ __forceinline__ void router_scored_run(DS_ROUTER_SCORED_PARAMS) {
 }
 template <int OWN, int SCORE, bool VariableLen, class CH>
 __global__ __launch_bounds__(128) void router_scored_kernel(DS_ROUTER_SCORED_PARAMS) {
-    if (CH::on) r4d_chain_wait_vec();
+    if (CH::on) r4d_chain_wait();
     router_scored_run<OWN, SCORE, VariableLen>(logits, lp, bias, bp, bias_vl, bpv, mask, mp, ids, ip,
                                                weights, wp, m, ne, k, norm, factor);
     if (CH::on) r4d_chain_done();

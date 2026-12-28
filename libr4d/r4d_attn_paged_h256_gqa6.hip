@@ -283,7 +283,8 @@ extern "C" int r4d_rad_attn_prefill_h256_bf16(const RadArgs* a, RadStream s) {
  * rows a sequence need 1.67x the band bound 6's). The laws are closed forms, so the sweep is cheap. */
 // Per-geometry byte counts over the shared partial layout, so one sweep serves all.
 // which: 0 = h256/gqa6, 1 = h128/gqa4, 2 = h256/gqa2 (Gemma 4 windowed), 3 = h128/gqa2
-// windowed (Gemma 3), 4 = h128/gqa8 windowed (a DFlash2 drafter).
+// windowed (Gemma 3), 4 = h128/gqa8 windowed (a DFlash2 drafter), 7 = h128/gqa16 windowed (Muse
+// Glimmer's sliding layers).
 static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
     if (which == 1) return (int64_t)r4d_attn_decode_h128_gqa4_scratch_bytes(r);
     if (which == 2) return (int64_t)r4d_attn_decode_h256_gqa2_scratch_bytes(r);
@@ -291,6 +292,7 @@ static int64_t decode_scratch_bytes_of(const R4DArgs* r, int which) {
     if (which == 4) return (int64_t)r4d_attn_decode_h128_gqa8w_scratch_bytes(r);
     if (which == 5) return (int64_t)r4d_attn_decode_h128_gqa4w_scratch_bytes(r);
     if (which == 6) return (int64_t)r4d_attn_decode_h128_gqa3_scratch_bytes(r);
+    if (which == 7) return (int64_t)r4d_attn_decode_h128_gqa16w_scratch_bytes(r);
     return (int64_t)r4d_attn_decode_h256_gqa6_scratch_bytes(r);
 }
 
@@ -420,6 +422,13 @@ DEF_SCR(r4d_rad_attn_decode_h128_gqa9w_scratch, 128, 4)
 DEF_SCR(r4d_rad_attn_decode_h128_gqa9w_i8_scratch, 128, 4, 260)
 DEF_DEC(r4d_rad_attn_decode_h128_gqa9w_i8, r4d_attn_decode_h128_gqa9w_i8kv, false, 128, 4, 260)
 DEF_DEC(r4d_rad_attn_decode_h128_gqa9w_bf16, r4d_attn_decode_h128_gqa9w_bf16kv, false, 128, 4)
+
+/* Muse Glimmer's sliding-window layers (head_dim 128, gqa 16, window 2048) at decode and verify
+ * heights; the kernels are in r4d_attn_paged_h128_gqa16w.hip. */
+DEF_SCR(r4d_rad_attn_decode_h128_gqa16w_scratch, 128, 7)
+DEF_SCR(r4d_rad_attn_decode_h128_gqa16w_i8_scratch, 128, 7, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa16w_i8, r4d_attn_decode_h128_gqa16w_i8kv, false, 128, 7, 260)
+DEF_DEC(r4d_rad_attn_decode_h128_gqa16w_bf16, r4d_attn_decode_h128_gqa16w_bf16kv, false, 128, 7)
 
 /* attn_paged_qrow: q read at its own row pitch (R4DArgs::q_ld). */
 DEF_SCR(r4d_rad_attn_qrow_decode_h256_gqa2_scratch, 256, 2, 0, 1, true)

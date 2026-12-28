@@ -218,7 +218,8 @@ struct QwenTeLayer {
                                RAD_NOWEIGHTS),
                      { buf.b_tx, buf.b_th2 }, { buf.b_tx });
         const bool ok_m = !cfg.dual_rope || !has_mrope || op_qkr_m;
-        return (op_n1 && op_qkr && ok_m && op_attn && op_add1 && op_n2 && op_add2)
+        const bool ok_ar = !cfg.shard_tp || g.world <= 1 || (op_ar1 && op_ar2);
+        return (op_n1 && op_qkr && ok_m && op_attn && op_add1 && op_n2 && op_add2 && ok_ar)
                    ? RAD_OK
                    : RAD_E_INVAL;
     }

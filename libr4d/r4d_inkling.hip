@@ -1098,7 +1098,8 @@ int attn_res_multi_launch(const RadArgs* a, RadStream stream, bool allow_w) {
         A.w_bf16 = (w_dt == RAD_BF16) ? 1 : 0;
     }
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) &&
+                       (uint64_t)M * (kMixThr / 32u) <= 384u;
     bool vec8_ok = (nS + 1) <= kMixFastK && (n % 8) == 0 && n <= kMixVec8Elem * 8 * kMixThr &&
                    rad_ptr_aligned(cur->data, 16) && (cur_rs % 8) == 0 &&
                    (nS == 0 || (rad_ptr_aligned(st->data, 16) && (st_ps % 8) == 0 && (st_rs % 8) == 0));
@@ -1173,9 +1174,12 @@ extern "C" int r4d_rad_loop_ctl(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_SCRATCH);
 
     const float eps = (float)r4d_getf(a, "eps", 1e-6);
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const size_t lds = (size_t)(2 * n) * sizeof(uint16_t);
     const unsigned nr_blk = (unsigned)((rank + kDownWaves - 1) / kDownWaves);
+    const unsigned ny = (unsigned)((n + kApplyCols - 1) / kApplyCols);
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) &&
+                       (uint64_t)M * nr_blk * (kDownThr / 32u) <= 384u &&
+                       (uint64_t)M * ny * (kApplyThr / 32u) <= 384u;
     const bool vec8 = (n % 8) == 0 && (wdx_ld % 8) == 0 && rad_ptr_aligned(wdx->data, 16) &&
                       (x_ld % 8) == 0 && (msg_ld % 8) == 0 &&
                       rad_ptr_aligned(x->data, 16) && rad_ptr_aligned(msg->data, 16);
@@ -1203,7 +1207,6 @@ extern "C" int r4d_rad_loop_ctl(const RadArgs* a, RadStream stream) {
 
     const bool vec64 = (rank % 64) == 0 && (wg_ld % 8) == 0 && (wf_ld % 8) == 0 &&
                        rad_ptr_aligned(wg->data, 16) && rad_ptr_aligned(wf->data, 16);
-    const unsigned ny = (unsigned)((n + kApplyCols - 1) / kApplyCols);
     if (vec64) {
         emit_rc = R4D_EMIT(stream,
                            (chain ? loop_ctl_apply_kernel<true, r4dchain>
@@ -1257,16 +1260,17 @@ extern "C" int r4d_rad_loop_ctl_blend(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_STRIDE);
     if (M <= 0 || Mm < M || Mg < M || Mf < M || My < M) return R4D_NO(RAD_E_SHAPE);
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const bool vec8 = (n % 8) == 0 && (x_ld % 8) == 0 && (msg_ld % 8) == 0 &&
                       (gp_ld % 8) == 0 && (fp_ld % 8) == 0 && (y_ld % 8) == 0 &&
                       rad_ptr_aligned(x->data, 16) && rad_ptr_aligned(msg->data, 16) &&
                       rad_ptr_aligned(gp->data, 16) && rad_ptr_aligned(fp->data, 16) &&
                       rad_ptr_aligned(y->data, 16);
     const unsigned gy = (unsigned)(M < 65535LL ? M : 65535LL);
+    const unsigned nx = (unsigned)(vec8 ? (((n / 8) + 255) / 256) : ((n + 255) / 256));
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) &&
+                       (uint64_t)nx * gy * 8u <= 384u;
     int emit_rc;
     if (vec8) {
-        const unsigned nx = (unsigned)(((n / 8) + 255) / 256);
         emit_rc = R4D_EMIT(stream,
                            (chain ? loop_ctl_blend_kernel<true, r4dchain>
                                   : loop_ctl_blend_kernel<true, R4dUnchained>),
@@ -1277,7 +1281,6 @@ extern "C" int r4d_rad_loop_ctl_blend(const RadArgs* a, RadStream stream) {
                            (const uint16_t*)fp->data, fp_ld,
                            (uint16_t*)y->data, y_ld, M, (int)n);
     } else {
-        const unsigned nx = (unsigned)((n + 255) / 256);
         emit_rc = R4D_EMIT(stream,
                            (chain ? loop_ctl_blend_kernel<false, r4dchain>
                                   : loop_ctl_blend_kernel<false, R4dUnchained>),
@@ -1309,20 +1312,20 @@ extern "C" int r4d_rad_plane_copy(const RadArgs* a, RadStream stream) {
         return R4D_NO(RAD_E_STRIDE);
     if (M > s_rows || M > d_rows) return R4D_NO(RAD_E_SHAPE);
 
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     const bool vec8 = (n % 8) == 0 && (s_ld % 8) == 0 && (d_ld % 8) == 0 &&
                       rad_ptr_aligned(src->data, 16) && rad_ptr_aligned(dst->data, 16);
     const unsigned gy = (unsigned)(M < 65535LL ? M : 65535LL);
+    const unsigned nx = (unsigned)(vec8 ? (((n / 8) + 255) / 256) : ((n + 255) / 256));
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M) &&
+                       (uint64_t)nx * gy * 8u <= 384u;
     int emit_rc;
     if (vec8) {
-        const unsigned nx = (unsigned)(((n / 8) + 255) / 256);
         emit_rc = R4D_EMIT(stream,
                            (chain ? plane_copy_kernel<true, r4dchain>
                                   : plane_copy_kernel<true, R4dUnchained>),
                            dim3(nx, gy), dim3(256), 0,
                            (const uint16_t*)src->data, s_ld, (uint16_t*)dst->data, d_ld, M, (int)n);
     } else {
-        const unsigned nx = (unsigned)((n + 255) / 256);
         emit_rc = R4D_EMIT(stream,
                            (chain ? plane_copy_kernel<false, r4dchain>
                                   : plane_copy_kernel<false, R4dUnchained>),
@@ -1375,8 +1378,9 @@ extern "C" int r4d_rad_kv_clip_norm_store(const RadArgs* a, RadStream stream) {
 
     const float threshold = (float)r4d_getf(a, "threshold", 0.0);
     const float eps       = (float)r4d_getf(a, "eps", 1e-6);
-    const bool  chain     = r4d_geti_or(a, "chain", 0) != 0;
     const unsigned gy     = (unsigned)(Tk < 65535LL ? Tk : 65535LL);
+    const bool  chain     = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(Tk) &&
+                            (uint64_t)n_head_kv * gy <= 384u;
 
     int emit_rc;
 #define R4D_KV_CNS(I8_, ME_, CH_)                                                               \
@@ -1450,8 +1454,9 @@ extern "C" int r4d_rad_qr_l2_clip(const RadArgs* a, RadStream stream) {
     const float inv_floor = (float)(1.0 / floorv);
     const int   gq_cnt    = (int)(nq / gq);
     const int   gr_cnt    = (int)(nr / gr);
-    const bool  chain     = r4d_geti_or(a, "chain", 0) != 0;
     const unsigned gy     = (unsigned)(T < 65535LL ? T : 65535LL);
+    const bool  chain     = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(T) &&
+                            (uint64_t)(gq_cnt + gr_cnt) * gy <= 384u;
 
     const int emit_rc = R4D_EMIT(
         stream, (chain ? qr_l2_clip_kernel<r4dchain> : qr_l2_clip_kernel<R4dUnchained>),

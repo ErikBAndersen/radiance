@@ -26,6 +26,7 @@ void TokTable::reserve(size_t n) {
 void TokTable::grow() { reserve(std::max<size_t>(16, (n_ + 1) * 2)); }
 
 bool TokTable::insert(std::string_view key, int32_t id) {
+    if (id < 0) return false;
     if ((n_ + 1) * 2 > slots_.size()) grow();
     const uint64_t h = tok_hash(key);
     const uint32_t tag = (uint32_t)(h >> 32);
@@ -36,12 +37,12 @@ bool TokTable::insert(std::string_view key, int32_t id) {
             s.len = (uint32_t)key.size();
             s.id = id;
             s.tag = tag;
-            keys_.append(key.data(), key.size());
+            if (!key.empty()) keys_.append(key.data(), key.size());
             ++n_;
             return true;
         }
         if (s.tag == tag && s.len == key.size() &&
-            std::memcmp(keys_.data() + s.off, key.data(), key.size()) == 0)
+            (key.empty() || std::memcmp(keys_.data() + s.off, key.data(), key.size()) == 0))
             return false;
     }
 }
@@ -54,7 +55,7 @@ int32_t TokTable::find(std::string_view key) const {
         const Slot& s = slots_[i];
         if (s.id < 0) return -1;
         if (s.tag == tag && s.len == key.size() &&
-            std::memcmp(keys_.data() + s.off, key.data(), key.size()) == 0)
+            (key.empty() || std::memcmp(keys_.data() + s.off, key.data(), key.size()) == 0))
             return s.id;
     }
 }

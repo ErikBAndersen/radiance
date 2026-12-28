@@ -30,6 +30,7 @@ struct FilterInfo {
     uint32_t scales = 0;             /* bit s: scale s is served */
     int32_t  input = RAD_FILTER_INPUT_NATIVE, blend = RAD_FILTER_BLEND_CROP, overlap = 0;
     int32_t  levels = 0, default_level = 0;
+    bool     strength = false;       /* serves FilterRequest::strength */
     int32_t  output = RAD_FILTER_OUTPUT_RGB;
     int64_t  max_pixels = 0;         /* the largest input picture, in pixels */
     bool serves(int32_t s) const { return s >= 1 && s <= 8 && (scales & (1u << s)); }
@@ -105,6 +106,8 @@ struct FilterRequest {
     mm::FrameRGBA picture;           /* the input, decoded */
     int32_t       scale = 0;         /* the network's factor, one the model serves; 0: its default */
     int32_t       level = -1;        /* the strength level, 0..levels-1; -1: the default */
+    /* The result's share over the resized picture's, 0..1, for a model that serves it. */
+    double        strength = 1.0;
     double        outscale = 0.0;    /* the output's side over the input's; 0: `scale` */
     int32_t       width = 0, height = 0;   /* the output's size, over `outscale`; 0: none */
     std::shared_ptr<FilterTicket> ticket;

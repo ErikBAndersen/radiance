@@ -820,15 +820,19 @@ TEST(environment_is_a_fixed_name_list) {
     char radfake[]    = "RADIATOR=not a prefix of RAD_ with a name";
     char vram[]       = "RADIANCE_HOST_VRAM_MIB=512";
     char pinned[]     = "RADIANCE_PINNED_NUMA_NODE=1";
-    char* env[] = { tp, omp, wait, suffix, key, home, radfake, vram, pinned, nullptr };
+    char aql_chain[]  = "RADIANCE_AQL_CHAIN=1";
+    char cpu_tail[]   = "RADIANCE_CPU_TAIL=1";
+    char* env[] = { tp, omp, wait, suffix, key, home, radfake, vram, pinned, aql_chain, cpu_tail, nullptr };
 
     const std::vector<std::string> v = diag::env_allowlist(env);
-    CHECK_EQ(v.size(), (size_t)5);
+    CHECK_EQ(v.size(), (size_t)7);
     CHECK(std::find(v.begin(), v.end(), "RADIANCE_LOG_STEPS") != v.end());
     CHECK(std::find(v.begin(), v.end(), "OMP_NUM_THREADS") != v.end());
     CHECK(std::find(v.begin(), v.end(), "OMP_WAIT_POLICY") != v.end());
     CHECK(std::find(v.begin(), v.end(), "RADIANCE_HOST_VRAM_MIB") != v.end());
     CHECK(std::find(v.begin(), v.end(), "RADIANCE_PINNED_NUMA_NODE") != v.end());
+    CHECK(std::find(v.begin(), v.end(), "RADIANCE_AQL_CHAIN") != v.end());
+    CHECK(std::find(v.begin(), v.end(), "RADIANCE_CPU_TAIL") != v.end());
     /* A suffix on an allowed name is not an allowed name: a prefix list would print this one. */
     for (const std::string& n : v) {
         CHECK(n.find('=') == std::string::npos);            /* names, never values */
@@ -1049,6 +1053,45 @@ TEST(markdown_renders_the_reproducibility_section) {
     CHECK(m.find("CPU governor powersave (energy preference performance)") != std::string::npos);
     CHECK(m.find("250 W (300 W)") != std::string::npos);
     CHECK(m.find("- a note") != std::string::npos);
+}
+
+TEST(phase_report_aggregate_tok_s_handles_late_single_token_stream) {
+    PhaseInput in;
+    in.name = "c2";
+    in.kind = PhaseKind::Decode;
+    in.streams = 2;
+    in.wall_ns = 2000000000ll;
+
+    /* Stream 0 emits 11 tokens (10 after first) over [0.5s, 1.5s]. */
+    RequestTiming r0;
+    r0.ok = true;
+    r0.tokens = 11;
+    r0.first_ns = 500000000ll;
+    r0.last_ns = 1500000000ll;
+    /* Stream 1 emits 1 token (0 after first) at 2.0s so first_max == last_max == 2.0s. */
+    RequestTiming r1;
+    r1.ok = true;
+    r1.tokens = 1;
+    r1.first_ns = 2000000000ll;
+    r1.last_ns = 2000000000ll;
+    in.requests = { r0, r1 };
+
+    const json rep = phase_report(in);
+    REQUIRE(rep["requests"]["aggregate_tok_s"].is_number());
+    /* 10 tokens over (2.0s - 0.5s) = 1.5s => 6.667 tok/s. */
+    CHECK_NEAR(rep["requests"]["aggregate_tok_s"].get<double>(), 10.0 / 1.5, 1e-2);
+
+    /* When no stream produced any token past its first, aggregate_tok_s stays null. */
+    in.requests[0].tokens = 1;
+    const json none = phase_report(in);
+    CHECK(none["requests"]["aggregate_tok_s"].is_null());
+}
+
+TEST(synthetic_document_clamps_negative_length_without_throwing) {
+    CHECK(synthetic_document(0, 1).empty());
+    CHECK(synthetic_document(-1, 1).empty());
+    CHECK(synthetic_document(-10000, 7).empty());
+    CHECK_EQ(synthetic_document(200, 3).size(), (size_t)200);
 }
 
 RAD_TEST_MAIN()

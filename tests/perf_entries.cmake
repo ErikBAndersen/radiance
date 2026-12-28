@@ -11,9 +11,9 @@ function(rad_perf_entry name src bin)
   file(STRINGS "${src}" hits REGEX "^TEST\\(perf_" LIMIT_COUNT 1)
   if(hits)
     if(ARGC GREATER 3)
-      add_test(${name}_perf "${bin}" --suite "${ARGV3}" perf_)
+      add_test(${name}_perf "${bin}" --suite "${ARGV3}" ^perf_)
     else()
-      add_test(${name}_perf "${bin}" perf_)
+      add_test(${name}_perf "${bin}" ^perf_)
     endif()
     set_tests_properties(${name}_perf PROPERTIES
       LABELS perf

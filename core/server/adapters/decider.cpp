@@ -7,10 +7,10 @@
 #include <rad_decider.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <limits>
 
 namespace rad {
@@ -144,9 +144,6 @@ std::string option_text(const std::string& name, const json* desc) {
     return name + ": " + decider_render(*desc);
 }
 
-/* pydantic's JSONContent: any JSON value (the parser yields nothing else). */
-bool is_object_of_strings_keys(const json& v) { return v.is_object(); }
-
 }  /* namespace */
 
 bool DeciderSettings::ok() const {
@@ -198,7 +195,6 @@ int parse_decider_request(const std::string& body, const ITokenizer& tok, const 
         return RAD_E_INVAL;
     }
     /* server.py prepare. */
-    if (!b.is_object()) { *err = unprocessable("Request must be a JSON object"); return RAD_E_INVAL; }
     {
         std::vector<std::string> unknown;
         for (const auto& kv : b.items())
@@ -272,7 +268,7 @@ int parse_decider_request(const std::string& body, const ITokenizer& tok, const 
         o.instr = decider_render(q["instructions"]);
         const json* crit = q.contains("criteria") ? &q["criteria"] : nullptr;
         if (type == "noul") {
-            if (crit && !crit->is_null() && !is_object_of_strings_keys(*crit)) {
+            if (crit && !crit->is_null() && !crit->is_object()) {
                 *err = unprocessable(path + ".criteria: Input should be a valid dictionary");
                 return RAD_E_INVAL;
             }
@@ -356,10 +352,6 @@ int parse_decider_request(const std::string& body, const ITokenizer& tok, const 
         const int64_t branch = (int64_t)(dq.ids.size() - head.size());
         if (branch > kMaxRow - (int64_t)head.size()) {
             *err = unprocessable("branch too long: " + std::to_string(branch));
-            return RAD_E_INVAL;
-        }
-        if ((int64_t)dq.ids.size() > kMaxRow) {
-            *err = unprocessable("Unsupported positions or question too long");
             return RAD_E_INVAL;
         }
         total += (int64_t)dq.ids.size();

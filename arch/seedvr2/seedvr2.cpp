@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-/* seedvr2 -- SeedVR2 3B (ByteDance-Seed): one-step diffusion restoration of pictures and clips. A
+/* seedvr2 -- SeedVR2 3B and 7B (ByteDance-Seed): one-step diffusion restoration of pictures and clips. A
  * restoration filter (abi/rad_builder.h, rad_declare_restoration): the core cuts a picture into
  * tiles of seedvr2.tile_side pixels and a clip into runs of up to restoration.clip_frames frames,
  * and the plugin restores each at its own size.
@@ -10,7 +10,8 @@
  *             space and 4x time, its mode times 0.9152
  *   predict   the NaDiT (dit.h) on [noise | latent] in 1 x 2 x 2 patches with the fixed positive
  *             prompt (pos_emb.pt) as text, at t = 1000; 32 blocks of window attention, 20 heads of
- *             128, the first ten with separate visual and text weights
+ *             128, the first ten with separate visual and text weights (7B: 36 blocks, 24 heads,
+ *             all separate; dit.h's Dims has the rest)
  *   correct   x0 = x_t - v, the sampler's one Euler step
  *   decode    the VAE's decoder on x0 over 0.9152
  *   colour    the decoded detail over the input's colour (colour.h), ComfyUI-SeedVR2's default
@@ -19,7 +20,7 @@
  * not the reference's torch.randn_like. A still takes the package's seedvr2.seed; a clip its
  * request's.
  *
- * rad-convert reads ComfyUI-SeedVR2's E4M3 checkpoint as shipped, with the VAE and pos_emb.pt
+ * rad-convert reads ComfyUI-SeedVR2's checkpoints as shipped, with the VAE and pos_emb.pt
  * added (core/format/checkpoint.cpp, open_seedvr2, says what it folds); docs/ARCHITECTURES.md has
  * the command.
  *
@@ -201,5 +202,5 @@ extern "C" int64_t rad_arch_encode_geom(int32_t kind, const int64_t* in, int32_t
 }
 
 RAD_ARCH_MULTI_INSTANCE()
-RAD_ARCH_PLUGIN(seedvr2, "seedvr2", "", "0.1", "SeedVR2 3B one-step restoration")
+RAD_ARCH_PLUGIN(seedvr2, "seedvr2", "", "0.1", "SeedVR2 one-step restoration")
 #endif

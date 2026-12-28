@@ -114,7 +114,6 @@ const CpSet& hex_set() {
 /* Case-folding orbits. `(?i)` makes a character match its whole orbit. */
 struct CaseData {
     std::vector<std::vector<uint32_t>> orbits;
-    std::unordered_map<uint32_t, uint32_t> orbit_of;
     CpSet multi;
 };
 
@@ -124,7 +123,6 @@ const CaseData& case_data() {
         for (size_t i = 0; i < ucd::k_case_orbits_n; ) {
             const uint32_t n = ucd::k_case_orbits[i++];
             std::vector<uint32_t> o(ucd::k_case_orbits + i, ucd::k_case_orbits + i + n);
-            for (uint32_t m : o) c.orbit_of[m] = (uint32_t)c.orbits.size();
             c.orbits.push_back(std::move(o));
             i += n;
         }
@@ -772,6 +770,7 @@ private:
     int parse_escape_atom(const Flags& f) {
         Esc e;
         if (!parse_escape(false, &e)) return -1;
+        if (f.i && e.prop) return failn("a property under (?i)");
         if (e.kind == E_ASSERT) return mk_assert(e.assert_kind);
         if (e.kind == E_SET) return mk_set(std::move(e.set));
         return literal(e.ch, f);
@@ -1386,6 +1385,7 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
              * patterns like `\s+$` over long non-matching runs while adding zero allocations on
              * normal short-token inputs. */
             const bool can_memo = n < (1ull << 32);
+            constexpr size_t kMaxDeadStates = 1u << 20;
             std::vector<std::pair<size_t, uint32_t>> walk_log;
             std::unordered_set<uint64_t> dead_states;
             size_t walk_steps = 0;
@@ -1395,11 +1395,11 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
             for (;;) {
                 int64_t e;
                 if (q < n) {
-                    if (can_memo && best < 0 && !dead_states.empty() && q > pos &&
+                    if (can_memo && !dead_states.empty() && q > pos &&
                         dead_states.count(dead_key(q, state))) {
-                        e = -1;
+                        e = best;
                     } else {
-                        if (can_memo && best < 0) {
+                        if (can_memo && q > pos) {
                             ++walk_steps;
                             if (walk_steps >= 64 || !dead_states.empty())
                                 walk_log.emplace_back(q, state);
@@ -1422,10 +1422,18 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
                     }
                 } else {
                     const uint32_t sid = Ascii ? state >> 7 : state / d.ncls;
-                    e = d.eoi_match[sid] ? (int64_t)n : best;
+                    if (d.eoi_match[sid]) {
+                        e = (int64_t)n;
+                        walk_log.clear();
+                    } else {
+                        e = best;
+                    }
                 }
-                if (e < 0 && !walk_log.empty()) {
-                    for (const auto& [bp, st] : walk_log) dead_states.insert(dead_key(bp, st));
+                if (!walk_log.empty() && dead_states.size() < kMaxDeadStates) {
+                    for (const auto& [bp, st] : walk_log) {
+                        if (dead_states.size() >= kMaxDeadStates) break;
+                        dead_states.insert(dead_key(bp, st));
+                    }
                 }
                 walk_log.clear();
                 walk_steps = 0;
@@ -1459,6 +1467,7 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
     const uint8_t* s = (const uint8_t*)text.data();
     const size_t n = text.size();
     const bool can_memo = n < (1ull << 32);
+    constexpr size_t kMaxDeadStates = 1u << 20;
     std::vector<std::pair<size_t, uint32_t>> walk_log;
     std::unordered_set<uint64_t> dead_states;
     auto dead_key = [](size_t bp, uint32_t st) -> uint64_t {
@@ -1481,13 +1490,12 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
             size_t walk_steps = 0;
             walk_log.clear();
             while (q < n) {
-                if (can_memo && best < 0 && !dead_states.empty() && q > pos &&
+                if (can_memo && !dead_states.empty() && q > pos &&
                     dead_states.count(dead_key(q, state))) {
-                    best = -1;
                     state = 0;
                     break;
                 }
-                if (can_memo && best < 0 && q > pos) {
+                if (can_memo && q > pos) {
                     ++walk_steps;
                     if (walk_steps >= 64 || !dead_states.empty())
                         walk_log.emplace_back(q, state);
@@ -1509,11 +1517,17 @@ void TokRegex::find_iter(std::string_view text, std::vector<TokSpan>& out) const
             }
             if (q == n && state != 0) {
                 const uint32_t sid = ascii ? (state >> 7) : (state / d.ncls);
-                if (d.eoi_match[sid]) best = (int64_t)n;
+                if (d.eoi_match[sid]) {
+                    best = (int64_t)n;
+                    walk_log.clear();
+                }
             }
             e = best;
-            if (e < 0 && !walk_log.empty()) {
-                for (const auto& [bp, st] : walk_log) dead_states.insert(dead_key(bp, st));
+            if (!walk_log.empty() && dead_states.size() < kMaxDeadStates) {
+                for (const auto& [bp, st] : walk_log) {
+                    if (dead_states.size() >= kMaxDeadStates) break;
+                    dead_states.insert(dead_key(bp, st));
+                }
             }
         }
         if (e >= 0 && !((size_t)e == pos && have_prev && prev_end == pos)) {

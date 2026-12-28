@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -307,6 +308,75 @@ struct Fixture {
 };
 
 /* ================================================================== tests */
+
+static uint16_t* g_vis_cap[2] = { nullptr, nullptr };
+static int g_vis_idx = 0;
+static int k_vis_cap(const RadArgs* a, RadStream s) {
+    const int i = g_vis_idx++;
+    if (i < 2 && g_vis_cap[i])
+        rad_memcpy_async(g_vis_cap[i], a->t[1].data, 32 * sizeof(uint16_t), s);
+    return record("vis_cap", a, s);
+}
+
+TEST(vision_gemm_stages_a_pinned_matrix_only_when_scratch_is_free_and_large_enough) {
+    constexpr int64_t bytes = 32 * sizeof(uint16_t);
+    auto* data = (uint16_t*)rad_dev_alloc(4 * bytes, RAD_MEM_HOST_PINNED);
+    REQUIRE(data != nullptr);
+    for (int i = 0; i < 32; ++i) {
+        data[i] = (uint16_t)(i + 1);
+        data[32 + i] = (uint16_t)(1000 + i);
+    }
+    g_vis_cap[0] = data + 64;
+    g_vis_cap[1] = data + 96;
+    for (int mode = 0; mode < 8; ++mode) {
+        Fixture f;
+        const int64_t rows = mode == 4 ? 255 : 256;
+        const auto w0 = f.add_weight("v.proj0", RAD_BF16, 8, 4, data);
+        const auto w1 = f.add_weight("v.proj1", RAD_BF16, 8, 4, data + 32);
+        const auto x = f.add_buffer("x", RAD_BF16, 256, 4, 0);
+        const auto y = f.add_buffer("y", RAD_BF16, 256, 8, 2048);
+        for (rad_weight w : { w0, w1 }) {
+            auto& weight = f.P.weights[w];
+            weight.decl.access = RAD_ACCESS_PER_REQUEST;
+            weight.tier = mode == 1 ? rad::Tier::VRAM : rad::Tier::HostPinned;
+            weight.stored_bytes = bytes;
+            if (mode == 6) weight.align = 6;   /* does not divide RAD_ALIGN_UNIT */
+        }
+        const rad_op op0 = f.add_gemm(w0, k_vis_cap, "vis_cap");
+        const rad_op op1 = f.add_gemm(w1, k_vis_cap, "vis_cap");
+        f.P.ops[op0].bands[0].dom[RAD_DOMAIN_DEVICE].scratch_bytes = mode == 2 ? 128 : 0;
+        f.P.ops[op1].bands[0].dom[RAD_DOMAIN_DEVICE].scratch_bytes = 0;
+        if (mode == 3) f.P.scratch_bytes = 32;
+        CHECK_OK(f.start(nullptr, /*profile=*/mode == 7));
+        f.batch.enc = mode == 5 ? 0 : RAD_MM_IMAGE;
+        std::memset(g_vis_cap[0], 0, bytes);
+        std::memset(g_vis_cap[1], 0, bytes);
+        g_vis_idx = 0;
+        g_rec.clear();
+        const int64_t n = mode == 7 ? 256 : rows;
+        CHECK_OK(f.step(n, 1, [&](Ctx& c) {
+            RadOperand opd0[3] = { RAD_B_N(x, 0, n), RAD_W(w0), RAD_B_N(y, 0, n) };
+            CHECK_OK(c.issue(op0, opd0, 3, n));
+            if (mode == 0) {
+                RadOperand opd1[3] = { RAD_B_N(x, 0, n), RAD_W(w1), RAD_B_N(y, 0, n) };
+                CHECK_OK(c.issue(op1, opd1, 3, n));
+            }
+        }));
+        const bool staged = (mode == 0 || mode == 7);
+        REQUIRE_EQ(g_rec.size(), mode == 0 ? 2u : 1u);
+        CHECK(g_rec[0].t[1].data == (staged ? f.ctx.scratch() : data));
+        if (mode == 0) {
+            /* Two back-to-back staged GEMMs on the same stream must each observe
+             * their own copied weight before the next copy overwrites scratch. */
+            CHECK(g_rec[1].t[1].data == f.ctx.scratch());
+            CHECK_OK(rad_stream_sync(g_rec[1].stream));
+            CHECK_EQ(std::memcmp(g_vis_cap[0], data, bytes), 0);
+            CHECK_EQ(std::memcmp(g_vis_cap[1], data + 32, bytes), 0);
+        }
+    }
+    g_vis_cap[0] = g_vis_cap[1] = nullptr;
+    rad_dev_free(data, RAD_MEM_HOST_PINNED);
+}
 
 /* Bucket boundaries are the constraint values and a band is inclusive at its upper bound (spec
  * §2.2). Off by one here means a prefill kernel running at M=1, a loss invisible in the output. */
@@ -956,6 +1026,7 @@ TEST(a_bank_is_credited_once_for_every_pass_of_its_step) {
     CHECK_OK(f.step(1, 9, report));
     CHECK_OK(f.step(1, 9 + rad::kRouteBanks, report));
     CHECK_EQ(f.ctx.route_dropped(), (uint64_t)1);
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
 }
 
 /* A plugin's routing table (rad_route_table) is the card-side rows: a layer's row is the table's,
@@ -3041,23 +3112,45 @@ int k_add_counter(const RadArgs* a, RadStream s) {
     return record("add_counter", a, s);
 }
 
+/* Right, with one Inf in the output. */
+int k_add_inf(const RadArgs* a, RadStream s) {
+    const int rc = k_add_f32<0>(a, s);
+    ((float*)a->t[2].data)[5] = INFINITY;
+    return rc;
+}
+/* A reference that does not implement the form asked for, or refuses the operands' shapes. */
+template <int Rc>
+int k_refuse(const RadArgs*, RadStream) { return Rc; }
+/* One fp8 code everywhere in the output. */
+template <int Code>
+int k_fp8_code(const RadArgs* a, RadStream s) {
+    std::memset(a->t[2].data, Code, (size_t)a->t[2].shape[0] * 8);
+    return record("fp8_code", a, s);
+}
+
 struct OracleRun {
     std::string log;
     int status = RAD_OK;
 };
+struct OracleOpts {
+    bool     host_is_reference = false;   /* the host row stands in for the reference library */
+    float    outlier = 7.0f;              /* a[7], which is 7 otherwise */
+    uint32_t y_dtype = RAD_F32;
+};
 
 /* One issue of `add` over f32 [4, 8] with the oracle (or repeat mode) armed through `env`, the
  * device row `dev` (null for none) and a host row `host` from a library that is not the
- * reference. `lane` issues it on that lane. */
+ * reference unless `opts` says so. `lane` issues it on that lane. */
 OracleRun oracle_run(rad::Registry* reg, const char* env, RadLaunchFn dev, RadLaunchFn host,
-                     int lane = 0, const char* name = "add", bool cvec_slots = false) {
+                     int lane = 0, const char* name = "add", bool cvec_slots = false,
+                     const OracleOpts& opts = {}) {
     OracleRun out;
     Fixture f;
     f.registry = reg;
     f.P.cvec_slots = cvec_slots;
     rad_buf a = f.add_buffer("a", RAD_F32, 4, 8, 0);
     rad_buf b = f.add_buffer("b", RAD_F32, 4, 8, 256);
-    rad_buf y = f.add_buffer("y", RAD_F32, 4, 8, 512);
+    rad_buf y = f.add_buffer("y", opts.y_dtype, 4, 8, 512);
     f.P.arena_bytes = 1024;
     rad_op op = f.add_op(name, "M", { 8192 }, { dev }, { "add_device" }, nullptr, {});
     rad::OpInfo& oi = f.P.ops[op];
@@ -3078,7 +3171,8 @@ OracleRun oracle_run(rad::Registry* reg, const char* env, RadLaunchFn dev, RadLa
         f.rows.push_back(rad::KernelRow{});
         rad::KernelRow& kr = f.rows.back();
         kr.info = &ki;
-        kr.plugin = "hostlib";                          /* not a reference library */
+        kr.plugin = "hostlib";
+        kr.reference = opts.host_is_reference;
         rad::Resolved& r = oi.bands[0].dom[RAD_DOMAIN_HOST];
         r.row = &kr;
         r.geom = oi.base;
@@ -3098,6 +3192,7 @@ OracleRun oracle_run(rad::Registry* reg, const char* env, RadLaunchFn dev, RadLa
          * holds exactly that) make repeat mode see an output that never changed. */
         float* py = (float*)f.ctx.buf_ptr(y);
         for (int i = 0; i < 32; ++i) { pa[i] = (float)i; pb[i] = 0.5f * (float)i; py[i] = -1.0f; }
+        pa[7] = opts.outlier;
         out.status = f.step(4, 0, [&](Ctx& c) {
             CHECK_OK(c.set_lane(lane));
             const RadOperand o[3] = { RAD_B(a), RAD_B(b), RAD_B(y) };
@@ -3159,6 +3254,97 @@ TEST(the_op_oracle_tells_a_right_device_kernel_from_a_wrong_one) {
     /* Not armed for this op: nothing is checked. */
     const OracleRun off = oracle_run(&ref.reg, "RADIANCE_OP_ORACLE=mul", k_add_f32<1>, nullptr);
     CHECK(!has(off.log, "oracle #"));
+}
+
+/* An Inf the reference does not have is a mismatch, and one both sides have does not become the
+ * scale the other elements are judged by. Dividing by it made the first NaN and the second 0,
+ * neither of which is above the tolerance. */
+TEST(the_op_oracle_is_not_silenced_by_an_infinity) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    const char* kEnv = "RADIANCE_OP_ORACLE=add";
+    OracleOpts o;
+    o.host_is_reference = true;
+    const OracleRun one = oracle_run(nullptr, kEnv, k_add_inf, k_add_f32<0>, 0, "add", false, o);
+    CHECK_OK(one.status);
+    CHECK(has(one.log, "op 'add' MISMATCH"));
+    CHECK(has(one.log, "worst at [5]"));
+    o.outlier = INFINITY;
+    const OracleRun wrong = oracle_run(nullptr, kEnv, k_add_f32<1>, k_add_f32<0>, 0, "add", false, o);
+    CHECK_OK(wrong.status);
+    CHECK(has(wrong.log, "op 'add' MISMATCH"));
+    const OracleRun right = oracle_run(nullptr, kEnv, k_add_f32<0>, k_add_f32<0>, 0, "add", false, o);
+    CHECK_OK(right.status);
+    CHECK(has(right.log, "op 'add' agrees"));
+}
+
+/* Adjacent fp8 codes are one rounding apart and agree, but E4M3's largest value (0x7E) and its
+ * NaN (0x7F) are adjacent codes too. */
+TEST(the_op_oracle_does_not_take_an_fp8_nan_for_a_rounding_step) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    const char* kEnv = "RADIANCE_OP_ORACLE=add";
+    OracleOpts o;
+    o.host_is_reference = true;
+    o.y_dtype = RAD_F8E4M3;
+    const OracleRun nan = oracle_run(nullptr, kEnv, k_fp8_code<0x7F>, k_fp8_code<0x7E>, 0, "add",
+                                     false, o);
+    CHECK_OK(nan.status);
+    CHECK(has(nan.log, "op 'add' MISMATCH"));
+    const OracleRun step = oracle_run(nullptr, kEnv, k_fp8_code<0x7D>, k_fp8_code<0x7E>, 0, "add",
+                                      false, o);
+    CHECK_OK(step.status);
+    CHECK(has(step.log, "op 'add' agrees"));
+}
+
+/* One large element puts every other element's error under the tolerance. The op still agrees,
+ * since a right kernel can be far off on elements near zero, but the report and the summary say
+ * how much was off. */
+TEST(the_op_oracle_reports_what_a_large_element_hides) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    const char* kEnv = "RADIANCE_OP_ORACLE=add";
+    OracleOpts o;
+    o.host_is_reference = true;
+    o.outlier = 1e4f;
+    const OracleRun r = oracle_run(nullptr, kEnv, k_add_f32<1>, k_add_f32<0>, 0, "add", false, o);
+    CHECK_OK(r.status);
+    CHECK(has(r.log, "op 'add' agrees"));
+    CHECK(has(r.log, "31 off by more than 0.02 of their own value"));
+    CHECK(has(r.log, "1 op(s) checked, 0 mismatched, 1 agree with most of an operand off"));
+    const OracleRun right = oracle_run(nullptr, kEnv, k_add_f32<0>, k_add_f32<0>, 0, "add", false, o);
+    CHECK(!has(right.log, "off by more than"));
+    CHECK(has(right.log, "1 op(s) checked, 0 mismatched, 0 agree with most of an operand off"));
+}
+
+/* An op the reference kernel would not run was not compared, so it is not counted as checked. A
+ * form the reference lacks is a gap in coverage; refused operands are counted apart. */
+TEST(the_op_oracle_does_not_count_an_op_the_reference_refused_as_checked) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    const char* kEnv = "RADIANCE_OP_ORACLE=add";
+    OracleOpts o;
+    o.host_is_reference = true;
+    const OracleRun gap = oracle_run(nullptr, kEnv, k_add_f32<1>, k_refuse<RAD_E_UNSUPPORTED>, 0,
+                                     "add", false, o);
+    CHECK_OK(gap.status);
+    CHECK(has(gap.log, "NOT CHECKED. the host kernel"));
+    CHECK(has(gap.log, "op oracle: 0 op(s) checked"));
+    CHECK(has(gap.log, "0 refused by the reference kernel, 1 not checked"));
+    const OracleRun refused = oracle_run(nullptr, kEnv, k_add_f32<1>, k_refuse<RAD_E_SHAPE>, 0,
+                                         "add", false, o);
+    CHECK_OK(refused.status);
+    CHECK(has(refused.log, "refused the engine's own operands"));
+    CHECK(has(refused.log, "op oracle: 0 op(s) checked"));
+    CHECK(has(refused.log, "1 refused by the reference kernel, 0 not checked"));
+}
+
+/* The verdict autodiagnose prints: a run that compared nothing does not pass. */
+TEST(an_op_oracle_run_that_compared_nothing_does_not_pass) {
+    Ctx::OracleStats st;
+    st.refused = 3;
+    st.unchecked = 5;
+    CHECK(!st.agrees());
+    st.checked = 1;
+    CHECK(st.agrees());
+    st.differed = 1;
+    CHECK(!st.agrees());
 }
 
 /* A kernel issued on the second lane is read back after it has run: the snapshot drains that
@@ -3731,6 +3917,398 @@ TEST(recorded_pass_coalesces_clean_table_refreshes_and_replays_routing) {
     REQUIRE(h != nullptr);
     CHECK_EQ(h[0], 7);
     if (f.ctx.records_passes()) CHECK(f.ctx.pass_counts().played >= 2);
+}
+
+TEST(arena_release_resets_secondary_scratch_and_buffer_limit_guards_scratch_overlap) {
+    rad::Arena a;
+    REQUIRE_EQ(a.init(4096, 512, RAD_MEM_DEVICE, /*regions=*/2, /*scratch_bytes1=*/256), RAD_OK);
+    CHECK_EQ(a.buffer_limit(), (int64_t)4096);
+    CHECK(a.bytes() > a.buffer_limit());
+    CHECK_EQ(a.scratch_bytes(0), (int64_t)512);
+    CHECK_EQ(a.scratch_bytes(1), (int64_t)256);
+    a.release();
+    CHECK_EQ(a.buffer_limit(), (int64_t)0);
+    CHECK_EQ(a.scratch_bytes(0), (int64_t)0);
+    CHECK_EQ(a.scratch_bytes(1), (int64_t)0);
+
+    /* add_level() must reject a transient buffer reaching into [buffer_limit, bytes) (scratch). */
+    Fixture f;
+    f.P.arena_bytes = 4096;
+    f.P.scratch_bytes = 4096;
+    f.add_buffer("x", RAD_BF16, 64, 4, 0);
+    CHECK_OK(f.start());
+    std::vector<RadBufDecl> decl(2);
+    decl[1] = f.P.buffers[1].decl;
+    /* Offset 4096 sits right inside the scratch region (<= arena_.bytes() == 8192, > buffer_limit() == 4096). */
+    std::vector<int64_t> bad_off = { 0, 4096 };
+    CHECK_EQ(f.ctx.add_level(64, bad_off, decl), RAD_E_STATE);
+    /* Offset 3584 + 512 == 4096 == buffer_limit() fits cleanly. */
+    std::vector<int64_t> good_off = { 0, 3584 };
+    CHECK_EQ(f.ctx.add_level(64, good_off, decl), 1);
+}
+
+TEST(raw_null_offset_gen_lora_dtype_stride_and_route_report_validation) {
+    /* 1. RAD_OPK_RAW with null data and non-zero offset must stay null without null+offset UB. */
+    Fixture f;
+    rad_op op = f.add_op("rope", "M", { 8192 }, { k_pre }, { "pre" }, nullptr, {});
+    CHECK_OK(f.start());
+    g_rec.clear();
+    CHECK_OK(f.step(4, 0, [&](Ctx& c) {
+        const RadOperand o[1] = { { RAD_OPK_RAW, RAD_BF16, 0, nullptr, /*offset=*/4, 8, 4 } };
+        CHECK_OK(c.issue(op, o, 1, RAD_N_BATCH));
+    }));
+    REQUIRE_EQ(g_rec.size(), 1u);
+    CHECK(g_rec[0].t[0].data == nullptr);
+
+    /* Invalid layers in route_report must return RAD_E_INVAL cleanly. */
+    RadRouting r{};
+    CHECK_EQ(f.ctx.route_report(-1, &r), RAD_E_INVAL);
+    CHECK_EQ(f.ctx.route_report(999, &r), RAD_E_INVAL);
+    CHECK_EQ(f.ctx.route_report(0, nullptr), RAD_E_INVAL);
+
+    /* 2. Generator LoRA replacement with F32 (4-byte elements) uses dtype width, not hardcoded 2,
+     * and rejects out-of-range slot buffer handles. */
+    Fixture fg;
+    float base_f32[4] = { 1.f, 2.f, 3.f, 4.f };
+    const float slot_f32[8] = { 10.f, 11.f, 12.f, 13.f, 20.f, 21.f, 22.f, 23.f };
+    const rad_weight w = fg.add_weight("proj.f32", RAD_F32, 1, 4, base_f32);
+    const rad_buf x = fg.add_buffer("x", RAD_F32, 1, 4, 0);
+    const rad_buf y = fg.add_buffer("y", RAD_F32, 1, 1, 128);
+    const rad_buf slots = fg.add_buffer("rep.f32", RAD_F32, 2, 4, 256);
+    auto& rep = fg.P.lora_replacements[w];
+    rep.slots = slots;
+    rep.rows = 4;
+    const rad_op gop = fg.add_op("gemm_nt", "M", { 16 }, { k_m16 }, { "f32_rep" }, &g_gemm_schema, { w });
+    fg.P.ops[gop].base.set_i("N", 1);
+    fg.P.ops[gop].bands[0].dom[RAD_DOMAIN_DEVICE].geom.set_i("N", 1);
+    REQUIRE_EQ(fg.start(), RAD_OK);
+    auto* packed = static_cast<float*>(fg.ctx.buf_ptr(slots));
+    REQUIRE(packed != nullptr);
+    std::memcpy(packed, slot_f32, sizeof(slot_f32));
+    fg.batch.gen = 1;
+    fg.ctx.set_gen_lora_slot(1);
+    g_rec.clear();
+    CHECK_OK(fg.step(1, 0, [&](Ctx& c) {
+        const RadOperand o[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+        CHECK_OK(c.issue(gop, o, 3, RAD_N_BATCH));
+    }));
+    REQUIRE_EQ(g_rec.size(), 1u);
+    CHECK_EQ(g_rec[0].t[1].data, (void*)(packed + 4));
+
+    /* Out-of-range slot buffer handle must abort with RAD_E_STATE rather than OOB buf_tmpl_[]. */
+    fg.P.lora_replacements[w].slots = (rad_buf)999;
+    CHECK_EQ(fg.step(1, 1, [&](Ctx& c) {
+        const RadOperand o[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+        c.issue(gop, o, 3, RAD_N_BATCH);
+    }), RAD_E_STATE);
+}
+
+TEST(row_page_runs_packed_fast_path_matches_strided_fallback) {
+    std::vector<uint8_t> table(4096 * 64, 0);
+    RadTensor tabs[2]{};
+    tabs[1].data = table.data();
+
+    rad::RowPrefetch rp{};
+    rp.n = 1;
+    rp.opd[0] = 1;
+    rp.row_bytes[0] = 600;
+    rp.rows = 256;
+    rp.voff = 5;
+
+    auto collect = [&](const RadTensor& ids, int64_t m, std::vector<rad::PageRun>* out) {
+        out->clear();
+        rad::RowPrefetchScratch sc;
+        sc.reserve(16, /*remember=*/true);
+        return rad::row_page_runs(rp, ids, m, tabs, 4096, &sc, [&](const rad::PageRun& r) {
+            out->push_back(r);
+        });
+    };
+
+    const int64_t M = 40;
+    std::vector<int32_t> i32_packed((size_t)M), i32_strided((size_t)(2 * M), -1);
+    std::vector<int64_t> i64_packed((size_t)M);
+    std::vector<uint32_t> u32_packed((size_t)M);
+    for (int64_t i = 0; i < M; ++i) {
+        const int32_t v = (int32_t)((i * 37) % 260);
+        i32_packed[(size_t)i] = v;
+        i32_strided[(size_t)(2 * i)] = v;
+        i64_packed[(size_t)i] = v;
+        u32_packed[(size_t)i] = (uint32_t)v;
+    }
+
+    RadTensor t_ref{};
+    t_ref.data = i32_strided.data(); t_ref.dtype = RAD_I32; t_ref.rank = 1;
+    t_ref.shape[0] = M; t_ref.stride[0] = 2;   /* strided -> row_id_at fallback */
+    std::vector<rad::PageRun> ref_runs;
+    const int64_t ref_pages = collect(t_ref, M, &ref_runs);
+    CHECK(ref_pages > 0);
+
+    /* Packed 1D I32, I64, U32 and packed 2D I32 must match strided reference identically. */
+    RadTensor t_i32{};
+    t_i32.data = i32_packed.data(); t_i32.dtype = RAD_I32; t_i32.rank = 1;
+    t_i32.shape[0] = M; t_i32.stride[0] = 1;
+    RadTensor t_i64 = t_i32;
+    t_i64.data = i64_packed.data(); t_i64.dtype = RAD_I64;
+    RadTensor t_u32 = t_i32;
+    t_u32.data = u32_packed.data(); t_u32.dtype = RAD_U32;
+    RadTensor t_2d{};
+    t_2d.data = i32_packed.data(); t_2d.dtype = RAD_I32; t_2d.rank = 2;
+    t_2d.shape[0] = 8; t_2d.shape[1] = 5; t_2d.stride[0] = 5; t_2d.stride[1] = 1;
+
+    for (const RadTensor& cand : { t_i32, t_i64, t_u32, t_2d }) {
+        std::vector<rad::PageRun> got;
+        CHECK_EQ(collect(cand, M, &got), ref_pages);
+        CHECK(got == ref_runs);
+    }
+}
+
+namespace {
+int k_add_nan(const RadArgs* a, RadStream s) {
+    const float* x = (const float*)a->t[0].data;
+    const float* y = (const float*)a->t[1].data;
+    float* o = (float*)a->t[2].data;
+    for (int64_t i = 0; i < a->t[2].shape[0] * 8; ++i) o[i] = x[i] + y[i];
+    o[3] = NAN;
+    return record("add_nan", a, s);
+}
+
+int g_negzero_flip = 0;
+int k_add_negzero(const RadArgs* a, RadStream s) {
+    float* o = (float*)a->t[2].data;
+    for (int64_t i = 0; i < a->t[2].shape[0] * 8; ++i) o[i] = 1.0f;
+    o[5] = (g_negzero_flip++ & 1) ? -0.0f : 0.0f;
+    return record("add_negzero", a, s);
+}
+}  /* namespace */
+
+TEST(oracle_counts_nan_and_negzero_mismatches_and_clears_aliased_skip) {
+    if (!rad::device_is_host()) SKIP("%s", kOracleHostOnly);
+    RefLib ref;
+    if (ref.ok) {
+        /* NaN mismatch must be counted in nbad and recorded in first bad at [3]. */
+        const OracleRun r = oracle_run(&ref.reg, "RADIANCE_OP_ORACLE=add", k_add_nan, nullptr);
+        CHECK_OK(r.status);
+        CHECK(has(r.log, "op 'add' MISMATCH"));
+        CHECK(has(r.log, "1 of 32 element(s) differ"));
+        CHECK(has(r.log, "first bad at 3"));
+    }
+
+    /* +0.0 vs -0.0 in repeat mode must record worst at [5] rather than worst at [-1]. */
+    g_negzero_flip = 0;
+    const OracleRun rz = oracle_run(nullptr, "RADIANCE_OP_REPEAT=add", k_add_negzero, nullptr);
+    CHECK_OK(rz.status);
+    CHECK(has(rz.log, "1 of 32 element(s) differ; worst at [5]"));
+    CHECK(!has(rz.log, "worst at [-1]"));
+
+    /* Repeat mode: op 0 skips oversized operand 1 (128 > 64); op 1 aliases operand 1 to operand 0
+     * (32 <= 64) and must clear stale o.skip[1] instead of falsely marking op 1 unchecked. */
+    Fixture f;
+    rad_buf big = f.add_buffer("big", RAD_F32, 4, 8, 0);     /* 128 bytes > maxbytes 64 */
+    rad_buf sm  = f.add_buffer("sm",  RAD_F32, 1, 8, 256);   /* 32 bytes <= maxbytes 64 */
+    rad_buf out = f.add_buffer("out", RAD_F32, 1, 8, 512);
+    f.P.arena_bytes = 1024;
+    rad_op op = f.add_op("add", "M", { 8192 }, { k_add_f32<0> }, { "add_dev" }, nullptr, {});
+    setenv("RADIANCE_OP_REPEAT", "add", 1);
+    setenv("RADIANCE_OP_REPEAT_MAXBYTES", "64", 1);
+    CHECK_OK(f.start());
+    auto* psm = (float*)f.ctx.buf_ptr(sm);
+    auto* pout = (float*)f.ctx.buf_ptr(out);
+    for (int i = 0; i < 8; ++i) { psm[i] = (float)(i + 1); pout[i] = -1.0f; }
+    CHECK_OK(f.step(1, 0, [&](Ctx& c) {
+        const RadOperand o0[3] = { RAD_B(sm), RAD_B(big), RAD_B(out) };
+        const RadOperand o1[3] = { RAD_B(sm), RAD_B(sm),  RAD_B(out) };
+        CHECK_OK(c.issue(op, o0, 3, RAD_N_BATCH));
+        CHECK_OK(c.issue(op, o1, 3, RAD_N_BATCH));
+    }));
+    const Ctx::OracleStats st = f.ctx.oracle_stop();
+    unsetenv("RADIANCE_OP_REPEAT");
+    unsetenv("RADIANCE_OP_REPEAT_MAXBYTES");
+    CHECK_EQ(st.unchecked, (int64_t)1);
+    CHECK_EQ(st.checked, (int64_t)1);
+    CHECK_EQ(st.differed, (int64_t)0);
+}
+
+TEST(kvstage_run_fatal_returns_negative_and_stage_to_ring_prefill_matches_mirror) {
+    constexpr int64_t kLayers = 2;
+    constexpr int64_t kBlocks = 6;
+    constexpr int64_t kSlots  = 4;
+    constexpr int64_t kBlkB   = 64;
+    const int64_t row_bytes = kBlocks * kBlkB;
+    const int64_t ring_bytes = kLayers * kSlots * kBlkB;
+    const int64_t pool_bytes = std::max(ring_bytes, row_bytes);
+
+    void* pool_vram = rad_dev_alloc(pool_bytes, RAD_MEM_DEVICE);
+    uint8_t* mirror = (uint8_t*)rad_dev_alloc(kLayers * row_bytes, RAD_MEM_HOST_PINNED);
+    int32_t* res_dev = (int32_t*)rad_dev_alloc(kLayers * kBlocks * (int64_t)sizeof(int32_t), RAD_MEM_DEVICE);
+    int32_t* sblk_dev = (int32_t*)rad_dev_alloc(kLayers * kSlots * (int64_t)sizeof(int32_t), RAD_MEM_DEVICE);
+    int32_t* sst_dev = (int32_t*)rad_dev_alloc(kLayers * kSlots * 2 * (int64_t)sizeof(int32_t), RAD_MEM_DEVICE);
+    int32_t* ctl_dev = (int32_t*)rad_dev_alloc(16 * (int64_t)sizeof(int32_t), RAD_MEM_DEVICE);
+    REQUIRE(pool_vram && mirror && res_dev && sblk_dev && sst_dev && ctl_dev);
+
+    for (int64_t i = 0; i < kLayers * row_bytes; ++i) mirror[i] = (uint8_t)((i * 29 + 7) & 0xFF);
+    std::memset(pool_vram, 0, (size_t)pool_bytes);
+
+    Fixture f;
+    f.kv.resize(2);
+    rad::KVPoolBinding& kb = f.kv[1];
+    kb.base = pool_vram;
+    kb.dtype = RAD_U8;
+    kb.layer_slot = { 0, 1 };
+    kb.ring.layer_stride = kSlots * kBlkB;
+    kb.ring.bytes = ring_bytes;
+    kb.ring.depth = 0;
+    kb.ring.shape0 = kSlots;
+    kb.stage.layer_stride = row_bytes;
+    kb.stage.bytes = row_bytes;
+    kb.stage.depth = 1;
+    kb.stage.shape0 = kBlocks;
+    kb.has_stage = true;
+    kb.layer_stride = kb.ring.layer_stride;
+    kb.bytes = kb.ring.bytes;
+    CHECK_OK(f.start());
+
+    RadKVStream view{};
+    view.host = mirror;
+    view.res = res_dev;
+    view.slot_block = sblk_dev;
+    view.slot_state = sst_dev;
+    view.ctl = ctl_dev;
+    view.block_bytes = kBlkB;
+    view.host_layer_stride = row_bytes;
+    view.slots = kSlots;
+    view.host_bytes = kLayers * row_bytes;
+    view.covered = 0;
+
+    RadKVGroupBatch kg{};
+    kg.group = 1;
+    kg.block_size = 16;
+    kg.max_blocks = kBlocks;
+    kg.stream = &view;
+
+    /* 1. Stage entry on a fresh prompt sets stage_dirty immediately, and kvstage_run() with an
+     * out-of-range layer returns a negative error code (never +1). */
+    f.batch.phase = RAD_PHASE_PREFILL;
+    f.batch.n_tok = 8;
+    f.batch.n_seq = 1;
+    f.batch.n_out = 1;
+    f.batch.n_kv_groups = 1;
+    f.batch.kv = &kg;
+    int bad_rc = 0;
+    const int st_fail = f.step(8, 0, [&](Ctx& c) {
+        const rad::KVPoolBinding* bnd = c.kv_binding(1);
+        REQUIRE(bnd != nullptr);
+        CHECK(bnd->stage_dirty);
+        bad_rc = rad::kvstage_run(&c, 1, /*layer=*/99, /*after=*/false);
+    });
+    CHECK(bad_rc < 0);
+    CHECK(st_fail < 0);
+
+    /* 2. Valid Stage pass followed by uncovered Ring transition triggers ring_prefill_from_mirror()
+     * (pinned batched copy), populating VRAM ring data and identity maps matching the mirror. */
+    f.ctx.kv_binding(1)->stage_runs = { { 0, kSlots * kBlkB } };
+    CHECK_OK(f.step(8, 1, [&](Ctx& c) {
+        CHECK(rad::kvstage_run(&c, 1, 0, false) >= 0);
+        CHECK(rad::kvstage_run(&c, 1, 0, true) >= 0);
+        CHECK(rad::kvstage_run(&c, 1, 1, false) >= 0);
+        CHECK(rad::kvstage_run(&c, 1, 1, true) >= 0);
+    }));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    /* Switch to uncovered Ring view (decode, n_tok = 1). */
+    f.batch.phase = RAD_PHASE_DECODE;
+    f.batch.n_tok = 1;
+    CHECK_OK(f.step(1, 2, [&](Ctx&) {}));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+
+    std::vector<uint8_t> got_vram((size_t)ring_bytes, 0);
+    std::vector<int32_t> got_res((size_t)(kLayers * kBlocks), -99);
+    std::vector<int32_t> got_sblk((size_t)(kLayers * kSlots), -99);
+    CHECK_OK(rad_memcpy_async(got_vram.data(), pool_vram, ring_bytes, f.ctx.stream()));
+    CHECK_OK(rad_memcpy_async(got_res.data(), res_dev, kLayers * kBlocks * (int64_t)sizeof(int32_t), f.ctx.stream()));
+    CHECK_OK(rad_memcpy_async(got_sblk.data(), sblk_dev, kLayers * kSlots * (int64_t)sizeof(int32_t), f.ctx.stream()));
+    CHECK_OK(rad_stream_sync(f.ctx.stream()));
+    for (int64_t l = 0; l < kLayers; ++l) {
+        CHECK_EQ(std::memcmp(got_vram.data() + l * kSlots * kBlkB, mirror + l * row_bytes,
+                             (size_t)(kSlots * kBlkB)), 0);
+        for (int64_t b = 0; b < kBlocks; ++b)
+            CHECK_EQ(got_res[(size_t)(l * kBlocks + b)], b < kSlots ? (int32_t)b : -1);
+        for (int64_t s = 0; s < kSlots; ++s)
+            CHECK_EQ(got_sblk[(size_t)(l * kSlots + s)], (int32_t)s);
+    }
+
+    f.ctx.shutdown();
+    rad_dev_free(pool_vram, RAD_MEM_DEVICE);
+    rad_dev_free(mirror, RAD_MEM_HOST_PINNED);
+    rad_dev_free(res_dev, RAD_MEM_DEVICE);
+    rad_dev_free(sblk_dev, RAD_MEM_DEVICE);
+    rad_dev_free(sst_dev, RAD_MEM_DEVICE);
+    rad_dev_free(ctl_dev, RAD_MEM_DEVICE);
+}
+
+TEST(pass_key_cached_dyn_prefill_split_and_traffic_uncounted) {
+    /* 1. Cached has_dyn_prefill_split_ returns 0 for prefill/mixed without arch_pass_key_,
+     * and non-zero for decode. */
+    Fixture f;
+    auto [w, x, y] = f.add_xyw();
+    (void)x;
+    (void)y;
+    (void)f.add_gemm(w);
+    f.infos.back().capabilities = RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT;
+    CHECK_OK(f.start());
+    RadBatch b{};
+    b.n_tok = 4; b.n_seq = 1;
+    b.phase = RAD_PHASE_PREFILL;
+    CHECK_EQ(f.ctx.pass_key(&b), (uint64_t)0);
+    b.phase = RAD_PHASE_MIXED;
+    CHECK_EQ(f.ctx.pass_key(&b), (uint64_t)0);
+    b.phase = RAD_PHASE_DECODE;
+    CHECK(f.ctx.pass_key(&b) != (uint64_t)0);
+
+    /* 2. Traffic source reports uncounted collectives cleanly via Ctx::traffic(). */
+    static std::atomic<long long> fake_unc{ 0 };
+    fake_unc.store(0);
+    Ctx::set_traffic_source([](int, long long* to, int cap, long long* routes, int cap_r,
+                               long long* uncounted) -> int {
+        for (int i = 0; i < cap; ++i) to[i] = 0;
+        for (int i = 0; i < 2 * cap_r; ++i) routes[i] = 0;
+        if (uncounted) *uncounted = fake_unc.load();
+        return 1;
+    });
+    Fixture ft;
+    auto [wt, xt, yt] = ft.add_xyw();
+    rad_op opt = ft.add_gemm(wt);
+    CHECK_OK(ft.start(nullptr, false, /*record=*/true));
+    for (int s = 0; s < 5; ++s) {
+        CHECK_OK(ft.step(1, s, [&](Ctx& c) {
+            fake_unc.fetch_add(3);
+            RadOperand o[3] = { RAD_B(xt), RAD_W(wt), RAD_B(yt) };
+            CHECK_OK(c.issue(opt, o, 3, RAD_N_BATCH));
+        }));
+    }
+    const Ctx::LinkTraffic tr = ft.ctx.traffic();
+    CHECK(tr.present);
+    /* Every step (recorded, audited, or played) accounts for 3 uncounted collectives -> 15 total. */
+    CHECK_EQ(tr.uncounted, (int64_t)15);
+    Ctx::set_traffic_source(nullptr);
+}
+
+TEST(drop_tapes_clears_parallel_keys_and_rerecords_cleanly) {
+    Fixture f;
+    auto [w, x, y] = f.add_xyw();
+    rad_op op = f.add_gemm(w);
+    CHECK_OK(f.start(nullptr, false, /*record=*/true));
+    auto run_one = [&](int s) {
+        return f.step(1, s, [&](Ctx& c) {
+            RadOperand o[3] = { RAD_B(x), RAD_W(w), RAD_B(y) };
+            CHECK_OK(c.issue(op, o, 3, RAD_N_BATCH));
+        });
+    };
+    /* Record, audit, and play a cached pass tape. */
+    for (int s = 0; s < 4; ++s) CHECK_OK(run_one(s));
+    /* Dropping tapes (as Engine::park does before freeing AR scratch) must clear the parallel
+     * key vector and MRU index so re-running the same key re-records instead of indexing past
+     * empty tapes_. */
+    f.ctx.drop_tapes();
+    for (int s = 4; s < 8; ++s) CHECK_OK(run_one(s));
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

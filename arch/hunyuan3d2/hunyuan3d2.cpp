@@ -877,7 +877,8 @@ static int declare_query(RadBuilder* b, Model& m) {
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    if (!b || !meta || !ctx || ctx->rank < 0 || rad_build_slot(ctx) >= RAD_MAX_SLOTS)
+    if (!b || !meta || !ctx || ctx->rank < 0 ||
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= RAD_MAX_SLOTS)
         return RAD_E_INVAL;
     Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};

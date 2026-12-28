@@ -4,8 +4,13 @@
  */
 #include "opshapes.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <exception>
+#include <mutex>
 #include <thread>
 
 namespace rad {
@@ -126,18 +131,18 @@ int rad_operand_shapes(const std::string& op, const Geometry& g, int n_opd, int6
     return RAD_OK;
 }
 
-void rad_widen(const void* src, uint32_t dtype, int64_t n, std::vector<float>* out) {
-    out->assign((size_t)n, 0.0f);
+void rad_widen_into(const void* src, uint32_t dtype, int64_t n, float* dst) {
+    if (n <= 0) return;
     switch (dtype) {
         case RAD_F32:
-            std::memcpy(out->data(), src, (size_t)n * 4);
+            std::memcpy(dst, src, (size_t)n * 4);
             break;
         case RAD_BF16:
             for (int64_t i = 0; i < n; ++i) {
                 const uint32_t b = (uint32_t)((const uint16_t*)src)[i] << 16;
                 float f;
                 std::memcpy(&f, &b, 4);
-                (*out)[(size_t)i] = f;
+                dst[i] = f;
             }
             break;
         case RAD_F16:
@@ -163,7 +168,7 @@ void rad_widen(const void* src, uint32_t dtype, int64_t n, std::vector<float>* o
                 }
                 float f;
                 std::memcpy(&f, &bits, 4);
-                (*out)[(size_t)i] = f;
+                dst[i] = f;
             }
             break;
         /* OCP fp8. Without these the fp8 family would pass vacuously: inputs and outputs would
@@ -190,7 +195,7 @@ void rad_widen(const void* src, uint32_t dtype, int64_t n, std::vector<float>* o
                 }
                 float f;
                 std::memcpy(&f, &bits, 4);
-                (*out)[(size_t)i] = f;
+                dst[i] = f;
             }
             break;
         case RAD_F8E5M2:
@@ -214,39 +219,45 @@ void rad_widen(const void* src, uint32_t dtype, int64_t n, std::vector<float>* o
                 }
                 float f;
                 std::memcpy(&f, &bits, 4);
-                (*out)[(size_t)i] = f;
+                dst[i] = f;
             }
             break;
         case RAD_I8:
-            for (int64_t i = 0; i < n; ++i) (*out)[(size_t)i] = (float)((const int8_t*)src)[i];
+            for (int64_t i = 0; i < n; ++i) dst[i] = (float)((const int8_t*)src)[i];
             break;
         case RAD_U8:
-            for (int64_t i = 0; i < n; ++i) (*out)[(size_t)i] = (float)((const uint8_t*)src)[i];
+            for (int64_t i = 0; i < n; ++i) dst[i] = (float)((const uint8_t*)src)[i];
             break;
         case RAD_I32:
-            for (int64_t i = 0; i < n; ++i) (*out)[(size_t)i] = (float)((const int32_t*)src)[i];
+            for (int64_t i = 0; i < n; ++i) dst[i] = (float)((const int32_t*)src)[i];
             break;
         /* Integer types must be readable here: an unhandled dtype widens to zeros on both the
          * recorder's and the reader's side, so any output would pass. The set matches what
          * libref's element accessor reads. i64 is exact only up to 2^24 in float, enough for
          * what these operands carry (sizes, offsets, token ids). */
         case RAD_I16:
-            for (int64_t i = 0; i < n; ++i) (*out)[(size_t)i] = (float)((const int16_t*)src)[i];
+            for (int64_t i = 0; i < n; ++i) dst[i] = (float)((const int16_t*)src)[i];
             break;
         case RAD_I64:
-            for (int64_t i = 0; i < n; ++i) (*out)[(size_t)i] = (float)((const int64_t*)src)[i];
+            for (int64_t i = 0; i < n; ++i) dst[i] = (float)((const int64_t*)src)[i];
             break;
         case RAD_U32:
-            for (int64_t i = 0; i < n; ++i) (*out)[(size_t)i] = (float)((const uint32_t*)src)[i];
+            for (int64_t i = 0; i < n; ++i) dst[i] = (float)((const uint32_t*)src)[i];
             break;
         case RAD_BOOL:
             for (int64_t i = 0; i < n; ++i)
-                (*out)[(size_t)i] = ((const uint8_t*)src)[i] ? 1.0f : 0.0f;
+                dst[i] = ((const uint8_t*)src)[i] ? 1.0f : 0.0f;
             break;
         default:
             /* Plugin-private dtype: left zeroed; the caller reports a zero reference as such. */
+            std::memset(dst, 0, (size_t)n * sizeof(float));
             break;
     }
+}
+
+void rad_widen(const void* src, uint32_t dtype, int64_t n, std::vector<float>* out) {
+    out->resize((size_t)std::max<int64_t>(n, 0));
+    rad_widen_into(src, dtype, n, out->data());
 }
 
 /* Fixture inputs are redrawn from recorded seeds (kfixture.h), so every rounding below is part of
@@ -339,24 +350,39 @@ void rad_narrow(const float* src, uint32_t dtype, int64_t n, void* dst) {
             }
             break;
         case RAD_I32:
-            for (int64_t i = 0; i < n; ++i) ((int32_t*)dst)[i] = (int32_t)std::lrintf(src[i]);
+            for (int64_t i = 0; i < n; ++i) {
+                const double v = !std::isnan(src[i]) ? (double)src[i] : 0.0;
+                const double c = v < -2147483648.0 ? -2147483648.0
+                               : (v > 2147483647.0 ? 2147483647.0 : v);
+                ((int32_t*)dst)[i] = (int32_t)std::llrint(c);
+            }
             break;
         /* Integer types must be handled here, since `default` zeroes silently; e.g. ngram_ids
          * refuses `vocab_size <= 0`, so zeroed sizes would skip it at every geometry. Keep this
          * set in step with rad_widen.
          *
-         * `llrintf`, not `lrintf`: long is 32-bit on some targets. Values past 2^24 do not
-         * round-trip through float; shapes needing a large exact value use idx_const. */
+         * Values past 2^24 do not round-trip through float; shapes needing a large exact value
+         * use idx_const. Clamp before conversion to avoid float-to-integer UB on NaN/Inf. */
         case RAD_I64:
-            for (int64_t i = 0; i < n; ++i) ((int64_t*)dst)[i] = (int64_t)std::llrintf(src[i]);
+            for (int64_t i = 0; i < n; ++i) {
+                const double v = !std::isnan(src[i]) ? (double)src[i] : 0.0;
+                const double c = v < -9.223372036854775e18 ? -9.223372036854775e18
+                               : (v > 9.223372036854774e18 ? 9.223372036854774e18 : v);
+                ((int64_t*)dst)[i] = (int64_t)std::llrint(c);
+            }
             break;
         case RAD_I16:
-            for (int64_t i = 0; i < n; ++i) ((int16_t*)dst)[i] = (int16_t)std::lrintf(src[i]);
+            for (int64_t i = 0; i < n; ++i) {
+                const double v = !std::isnan(src[i]) ? (double)src[i] : 0.0;
+                const double c = v < -32768.0 ? -32768.0 : (v > 32767.0 ? 32767.0 : v);
+                ((int16_t*)dst)[i] = (int16_t)std::lrint(c);
+            }
             break;
         case RAD_U32:
             for (int64_t i = 0; i < n; ++i) {
-                const float v = src[i] < 0.f ? 0.f : src[i];
-                ((uint32_t*)dst)[i] = (uint32_t)std::llrintf(v);
+                const double v = (!std::isnan(src[i]) && src[i] > 0.f) ? (double)src[i] : 0.0;
+                const double c = v > 4294967295.0 ? 4294967295.0 : v;
+                ((uint32_t*)dst)[i] = (uint32_t)std::llrint(c);
             }
             break;
         case RAD_BOOL:
@@ -416,18 +442,132 @@ void rad_fill_normal(float* p, int64_t n, uint64_t seed, float sigma) {
     });
 }
 
-void rad_for_blocks(int64_t nb, const std::function<void(int64_t)>& fn) {
-    const unsigned hw = std::thread::hardware_concurrency();
-    const int64_t nt = std::min<int64_t>(nb, hw ? (int64_t)hw : 1);
-    if (nt <= 1) {
-        for (int64_t b = 0; b < nb; ++b) fn(b);
-        return;
+namespace {
+
+thread_local bool g_in_block_worker = false;
+
+struct BlockWorkerScope {
+    bool prev;
+    BlockWorkerScope() : prev(g_in_block_worker) { g_in_block_worker = true; }
+    ~BlockWorkerScope() { g_in_block_worker = prev; }
+};
+
+/* Persistent worker pool for rad_for_blocks: avoids spawning and joining OS threads on every
+ * draw, hash, reduce and sketch block loop during fixture replay. */
+class BlockPool {
+public:
+    BlockPool() {
+        const unsigned hw = std::thread::hardware_concurrency();
+        cap_ = (int)std::min(31u, hw > 1 ? hw - 1 : 0u);
     }
-    std::vector<std::thread> th;
-    th.reserve((size_t)nt);
-    for (int64_t t = 0; t < nt; ++t)
-        th.emplace_back([&, t]() { for (int64_t b = t; b < nb; b += nt) fn(b); });
-    for (auto& x : th) x.join();
+
+    void run(int64_t nb, const std::function<void(int64_t)>& fn) {
+        if (nb <= 1 || cap_ <= 0 || g_in_block_worker) {
+            for (int64_t b = 0; b < nb; ++b) fn(b);
+            return;
+        }
+        std::unique_lock<std::mutex> run_lk(run_mu_);
+        const int want = (int)std::min<int64_t>(nb - 1, cap_);
+        start(want);
+        const int active = std::min(want, started_);
+        if (active <= 0) {
+            run_lk.unlock();
+            for (int64_t b = 0; b < nb; ++b) fn(b);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = &fn;
+            nb_ = nb;
+            next_.store(0, std::memory_order_relaxed);
+            err_ = nullptr;
+            wake_left_ = active;
+            busy_ = active;
+            ++gen_;
+        }
+        if (active >= started_) {
+            cv_.notify_all();
+        } else {
+            for (int i = 0; i < active; ++i) cv_.notify_one();
+        }
+        try {
+            BlockWorkerScope scope;
+            for (int64_t b; (b = next_.fetch_add(1, std::memory_order_relaxed)) < nb;) fn(b);
+        } catch (...) {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!err_) err_ = std::current_exception();
+        }
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [&] { return busy_ == 0; });
+        std::exception_ptr ex = err_;
+        fn_ = nullptr;
+        lk.unlock();
+        if (ex) std::rethrow_exception(ex);
+    }
+
+private:
+    void start(int want) {
+        while (started_ < want) {
+            try {
+                std::thread([this]() { worker(); }).detach();
+                ++started_;
+            } catch (...) {
+                cap_ = started_;
+                return;
+            }
+        }
+    }
+
+    void worker() {
+        BlockWorkerScope scope;
+        uint64_t seen = 0;
+        for (;;) {
+            const std::function<void(int64_t)>* fn = nullptr;
+            int64_t nb = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return gen_ != seen && wake_left_ > 0; });
+                seen = gen_;
+                --wake_left_;
+                fn = fn_;
+                nb = nb_;
+            }
+            std::exception_ptr ex;
+            try {
+                for (int64_t b; (b = next_.fetch_add(1, std::memory_order_relaxed)) < nb;) (*fn)(b);
+            } catch (...) {
+                ex = std::current_exception();
+            }
+            std::lock_guard<std::mutex> lk(mu_);
+            if (ex && !err_) err_ = ex;
+            if (--busy_ == 0) done_cv_.notify_one();
+        }
+    }
+
+    int cap_ = 0;
+    int started_ = 0;
+    std::mutex run_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    uint64_t gen_ = 0;
+    int wake_left_ = 0;
+    int busy_ = 0;
+    const std::function<void(int64_t)>* fn_ = nullptr;
+    int64_t nb_ = 0;
+    std::atomic<int64_t> next_{0};
+    std::exception_ptr err_;
+};
+
+BlockPool& block_pool() {
+    static BlockPool* p = new BlockPool();
+    return *p;
+}
+
+}  /* namespace */
+
+void rad_for_blocks(int64_t nb, const std::function<void(int64_t)>& fn) {
+    block_pool().run(nb, fn);
 }
 
 }  /* namespace rad */

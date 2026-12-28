@@ -12,7 +12,7 @@
 #   docker run --rm --security-opt seccomp=unconfined --user 1000:1000 -e HOME=/tmp \
 #     --device /dev/kfd --device /dev/dri --group-add 990 --group-add 44 \
 #     -v "$PWD":/src -v /path/to/models:/models -w /src rad-toolchain:latest \
-#     bash -lc 'bash scripts/kv-parity.sh'
+#     bash -lc 'bash scripts/experiments/kv-parity.sh'
 #
 # Two deterministic prompts: a sparse one of ~3000 tokens, since the sparse path engages only above
 # qsa_exact_to = 2051, and a short dense one. Both fit the 4096-token context.
@@ -111,7 +111,7 @@ run_arm on-dense   "$OUT/prompt-dense.txt"  --kv-resident "$RESIDENT" || FAILED=
 
 assert_streaming_log on-dense || FAILED=1
 
-# A ring smaller than the context is scripts/kv-stage-parity-64k.sh's case; this script keeps the
+# A ring smaller than the context is scripts/experiments/kv-stage-parity-64k.sh's case; this script keeps the
 # covering configuration.
 
 run_arm off-sparse "$OUT/prompt-sparse.txt"                    || FAILED=1

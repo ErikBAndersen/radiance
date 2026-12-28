@@ -5,6 +5,9 @@
 
 #include "rad_yarn.h"
 
+#include <algorithm>
+#include <vector>
+
 using namespace avx;
 
 AVX_KERNEL(pixtral_rope) {
@@ -15,20 +18,24 @@ AVX_KERNEL(pixtral_rope) {
     const int64_t D = p_int(a, "head_dim", 0), H = p_int(a, "n_head", 0);
     const float theta = p_f32(a, "theta", 0);
     if (M <= 0 || M > p_int(a, "M", 0) || D <= 0 || D % 4 || H <= 0 || !(theta > 0) ||
-        !std::isfinite(theta) || x->rank != 2 || x->shape[0] < M || x->shape[1] != 3 * H * D ||
+        !std::isfinite(theta) || x->shape[1] != 3 * H * D ||
         rc->rank != 2 || rc->shape[0] != 2 || rc->shape[1] != M)
         return RAD_E_SHAPE;
     if (rc->dtype != RAD_I32 || (x->dtype != RAD_BF16 && x->dtype != RAD_F32)) return RAD_E_DTYPE;
     for (int64_t r = 0; r < 2; ++r)
         for (int64_t p = 0; p < M; ++p)
             if (ldi(rc, r * rc->stride[0] + p * rc->stride[1]) < 0) return RAD_E_INVAL;
+    std::vector<float> inv((size_t)(D / 2));
+    for (int64_t i = 0; i < D / 2; ++i) {
+        const int64_t axis = i / (D / 4), j = i % (D / 4);
+        inv[(size_t)i] = 1.0f / sc_pow(theta, (float)(4 * j + 2 * axis) / D);
+    }
     AVX_PARALLEL_FOR_IF(M * H * D >= AVX_PAR_MIN)
     for (int64_t p = 0; p < M; ++p) {
         for (int64_t i = 0; i < D / 2; ++i) {
-            const int64_t axis = i / (D / 4), j = i % (D / 4);
+            const int64_t axis = i / (D / 4);
             const float pos = (float)ldi(rc, axis * rc->stride[0] + p * rc->stride[1]);
-            const float inv = 1.0f / sc_pow(theta, (float)(4 * j + 2 * axis) / D);
-            const float angle = pos * inv;
+            const float angle = pos * inv[(size_t)i];
             const float c = narrow1(x->dtype, sc_cos(angle)), s = narrow1(x->dtype, sc_sin(angle));
             for (int64_t h = 0; h < 2 * H; ++h) {
                 const int64_t u = rowoff(x, p, 3 * H * D) + (h * D + i) * laststride(x);
@@ -49,7 +56,7 @@ AVX_KERNEL(pixtral_merge) {
     const int64_t M = x->rank == 2 ? x->shape[0] : 0;
     const int64_t N = p_int(a, "n", 0), K = p_int(a, "merge", 0);
     if (M <= 0 || M > p_int(a, "M", 0) || N <= 0 || K <= 0 || K > M || M / K < K || M % (K * K) ||
-        x->rank != 2 || x->shape[0] != M || x->shape[1] != N || rc->rank != 2 ||
+        x->shape[1] != N || rc->rank != 2 ||
         rc->shape[0] != 4 || rc->shape[1] != M || y->rank != 2 || y->shape[0] != M / (K * K) ||
         y->shape[1] != N * K * K)
         return RAD_E_SHAPE;
@@ -61,6 +68,8 @@ AVX_KERNEL(pixtral_merge) {
     };
     /* Verify full raster grids before any write, including variable image widths. The grid at
      * each image's first patch defines its boundary; no image is merged with the next one. */
+    struct Seg { int64_t p, h, w; };
+    std::vector<Seg> segs;
     for (int64_t p = 0; p < M;) {
         const int64_t h = coord(2, p), w = coord(3, p);
         if (h <= 0 || w <= 0 || h % K || w % K || h > (M - p) / w) return RAD_E_INVAL;
@@ -68,23 +77,25 @@ AVX_KERNEL(pixtral_merge) {
             if (coord(0, p + j) != j / w || coord(1, p + j) != j % w || coord(2, p + j) != h ||
                 coord(3, p + j) != w)
                 return RAD_E_INVAL;
+        segs.push_back({ p, h, w });
         p += h * w;
     }
-    for (int64_t p = 0; p < M;) {
-        const int64_t h = coord(2, p), w = coord(3, p);
-        for (int64_t r = 0; r < h / K; ++r)
-            for (int64_t c = 0; c < w / K; ++c) {
-                const int64_t dst = p / (K * K) + r * (w / K) + c;
-                for (int64_t n = 0; n < N; ++n)
-                    for (int64_t dy = 0; dy < K; ++dy)
-                        for (int64_t dx = 0; dx < K; ++dx) {
-                            const int64_t src = p + (r * K + dy) * w + c * K + dx;
-                            const int64_t col = (n * K + dy) * K + dx;
-                            stt(y, rowoff(y, dst, N * K * K) + col * laststride(y),
-                                ldt(x, rowoff(x, src, N) + n * laststride(x)));
-                        }
-            }
-        p += h * w;
+    const int64_t xs = laststride(x), ys = laststride(y);
+    for (const Seg& sg : segs) {
+        const int64_t oh = sg.h / K, ow = sg.w / K;
+        AVX_PARALLEL_FOR_IF(oh * ow * N * K * K >= AVX_PAR_MIN)
+        for (int64_t rc_i = 0; rc_i < oh * ow; ++rc_i) {
+            const int64_t r = rc_i / ow, c = rc_i % ow;
+            const int64_t dst = sg.p / (K * K) + rc_i;
+            const int64_t yb = rowoff(y, dst, N * K * K);
+            for (int64_t n = 0; n < N; ++n)
+                for (int64_t dy = 0; dy < K; ++dy)
+                    for (int64_t dx = 0; dx < K; ++dx) {
+                        const int64_t src = sg.p + (r * K + dy) * sg.w + c * K + dx;
+                        const int64_t col = (n * K + dy) * K + dx;
+                        stt(y, yb + col * ys, ldt(x, rowoff(x, src, N) + n * xs));
+                    }
+        }
     }
     return RAD_OK;
 }
@@ -152,38 +163,56 @@ AVX_KERNEL(embed_attn) {
             return RAD_E_INVAL;
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)D));
     if (!std::isfinite(scale) || !(scale > 0)) return RAD_E_INVAL;
+    const int64_t qs = laststride(q), ks = laststride(k), vs = laststride(v), os = laststride(out);
     AVX_PARALLEL_FOR_IF(M * H * D >= AVX_PAR_MIN)
     for (int64_t sh = 0; sh < S * H; ++sh) {
         const int64_t s = sh / H, h = sh % H, kh = h / G;
         const int64_t begin = boundary(s), end = boundary(s + 1);
-        float scores[32768], accum[2048];
+        const int64_t len = end - begin;
+        float* const ws = scratch_f32((size_t)(len + 2 * D + 2 * len * D + 16));
+        float* const scores = ws;
+        float* const accum = scores + len;
+        float* const qf = accum + D;
+        float* const kf = qf + D;
+        float* const vf_buf = kf + len * D;
+        for (int64_t j = 0; j < len; ++j) {
+            const int64_t kb = rowoff(k, begin + j, H / G * D) + kh * D * ks;
+            const int64_t vb = rowoff(v, begin + j, H / G * D) + kh * D * vs;
+            if (ks == 1) row_to_f32(k->dtype, byte_at(k->data, k->dtype, kb), kf + j * D, D);
+            else for (int64_t d = 0; d < D; ++d) kf[j * D + d] = ldt(k, kb + d * ks);
+            if (vs == 1) row_to_f32(v->dtype, byte_at(v->data, v->dtype, vb), vf_buf + j * D, D);
+            else for (int64_t d = 0; d < D; ++d) vf_buf[j * D + d] = ldt(v, vb + d * vs);
+        }
         for (int64_t i = begin; i < end; ++i) {
-            const int64_t qb = rowoff(q, i, H * D) + h * D * laststride(q);
+            const int64_t qb = rowoff(q, i, H * D) + h * D * qs;
+            const float* qr = in_row(q, qb, D, qf);
             float maximum = -INFINITY;
-            for (int64_t j = begin; j < end; ++j) {
-                const int64_t kb = rowoff(k, j, H / G * D) + kh * D * laststride(k);
-                float dot = 0;
-                for (int64_t d = 0; d < D; ++d)
-                    dot += ldt(q, qb + d * laststride(q)) * ldt(k, kb + d * laststride(k));
+            for (int64_t j = 0; j < len; ++j) {
+                const float dot = dotf(qr, kf + j * D, D);
                 const float score = narrow1(q->dtype, narrow1(q->dtype, dot) * scale);
-                scores[j - begin] = score;
+                scores[j] = score;
                 maximum = std::max(maximum, score);
             }
             float sum = 0;
-            for (int64_t j = begin; j < end; ++j) {
-                scores[j - begin] = std::exp(scores[j - begin] - maximum);
-                sum += scores[j - begin];
+            if (maximum > -INFINITY) {
+                for (int64_t j = 0; j < len; ++j) {
+                    scores[j] = std::exp(scores[j] - maximum);
+                    sum += scores[j];
+                }
             }
             std::fill_n(accum, D, 0.0f);
-            for (int64_t j = begin; j < end; ++j) {
-                const float probability = narrow1(q->dtype, scores[j - begin] / sum);
-                const int64_t vb = rowoff(v, j, H / G * D) + kh * D * laststride(v);
-                for (int64_t d = 0; d < D; ++d)
-                    accum[d] += probability * ldt(v, vb + d * laststride(v));
+            if (sum > 0.0f) {
+                for (int64_t j = 0; j < len; ++j) {
+                    const float probability = narrow1(q->dtype, scores[j] / sum);
+                    const float* vr = vf_buf + j * D;
+                    const vf vp = vf_set1(probability);
+                    int64_t d = 0;
+                    for (; d + VF_N <= D; d += VF_N)
+                        vf_storeu(accum + d, vf_fma(vp, vf_loadu(vr + d), vf_loadu(accum + d)));
+                    for (; d < D; ++d) accum[d] += probability * vr[d];
+                }
             }
-            const int64_t ob = rowoff(out, i, H * D) + h * D * laststride(out);
-            for (int64_t d = 0; d < D; ++d)
-                stt(out, ob + d * laststride(out), accum[d]);
+            out_row(out, rowoff(out, i, H * D) + h * D * os, D, accum);
         }
     }
     return RAD_OK;
@@ -219,13 +248,23 @@ AVX_KERNEL(seg_mean_bf16_sum) {
     for (int64_t s = 0; s < S; ++s)
         if (at(s) < 0 || at(s + 1) <= at(s) || at(s + 1) > M)
             return RAD_E_INVAL;
-    for (int64_t s = 0; s < S; ++s)
-        for (int64_t c = 0; c < N; ++c) {
-            float sum = 0;
-            for (int64_t r = at(s); r < at(s + 1); ++r)
-                sum += ldt(x, r * x->stride[0] + c * x->stride[1]);
-            stt(y, s * y->stride[0] + c * y->stride[1],
-                narrow1(RAD_BF16, sum) / (float)(at(s + 1) - at(s)));
+    AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t r0 = at(s), r1 = at(s + 1);
+        const float denom = (float)(r1 - r0);
+        float* const buf = scratch_f32((size_t)(2 * N + 16));
+        float* const acc = buf;
+        float* const row = buf + N;
+        std::fill_n(acc, N, 0.0f);
+        for (int64_t r = r0; r < r1; ++r) {
+            const float* xr = in_row(x, r * x->stride[0], N, row);
+            int64_t c = 0;
+            for (; c + VF_N <= N; c += VF_N)
+                vf_storeu(acc + c, vf_add(vf_loadu(acc + c), vf_loadu(xr + c)));
+            for (; c < N; ++c) acc[c] += xr[c];
         }
+        for (int64_t c = 0; c < N; ++c) acc[c] = narrow1(RAD_BF16, acc[c]) / denom;
+        out_row(y, s * y->stride[0], N, acc);
+    }
     return RAD_OK;
 }

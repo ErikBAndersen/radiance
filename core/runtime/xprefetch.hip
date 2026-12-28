@@ -89,7 +89,7 @@ __global__ __launch_bounds__(256) void xp_logits(const uint16_t* __restrict__ h,
 }
 #pragma clang diagnostic pop
 
-/* logits[r, e] = h[r, :] . w[e, :] for an f32 router (the sigmoid routers declare theirs f32): one
+/* logits[r, e] = h[r, :] . w[e, :] for an f32 router (a sigmoid router not stored in bf16): one
  * 32-lane group an expert, eight experts a block, the weight row read once as float4 and every row
  * of h (bf16, at most kXpMaxRows, cached) against it. */
 __global__ __launch_bounds__(256) void xp_logits_f32(const uint16_t* __restrict__ h,
@@ -292,7 +292,21 @@ __global__ __launch_bounds__(128) void xp_step(const rad::XpRec* __restrict__ rr
             atomicCAS((unsigned long long*)r.ent[q], (unsigned long long)r.newv[q], (unsigned long long)r.oldv[q]);
     }
     if (!prec) return;
-    if (__hip_atomic_load((uint32_t*)done, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != seq) return;
+    __shared__ int s_ready;
+    if (t == 0)
+        s_ready = (__hip_atomic_load((uint32_t*)done, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == seq);
+    __syncthreads();
+    if (!s_ready) return;
+    /* Acquire agent caches and invalidate K$ so *pn and prec[] written on the prefetch stream
+     * after this packet launched are not served from stale vL0/sL1 lines. */
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#if defined(__GFX12__)
+    asm volatile("s_dcache_inv\n\ts_wait_kmcnt 0x0" ::: "memory");
+#elif defined(__GFX10__) || defined(__GFX11__)
+    asm volatile("s_gl1_inv\n\ts_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#else
+    asm volatile("s_dcache_inv\n\ts_waitcnt lgkmcnt(0)" ::: "memory");
+#endif
     if (t >= *pn * rad::kXpEnts) return;
     const rad::XpRec& r = prec[t / rad::kXpEnts];
     const int q = t % rad::kXpEnts;

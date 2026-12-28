@@ -453,18 +453,21 @@ TEST(one_node_with_several_children_emits_the_target_law) {
     for (int m = 2; m <= 4; ++m)
         for (int pair = 0; pair < 6; ++pair) {
             const Law L = law_at(1000 + (uint64_t)pair, 1.0 + 0.4 * pair);
+            RadMtpCoupleState st0{};
+            CHECK(rad_mtp_couple_build_q(L.qid, L.qval, 1000, &st0));
             std::vector<double> cnt((size_t)V, 0);
             for (int s = 0; s < trials; ++s) {
-                RadMtpCoupleState st{};
-                CHECK(rad_mtp_couple_build_q(L.qid, L.qval, 1000, &st));
+                RadMtpCoupleState st = st0;
                 st.draw = make_draw(0x9e3779b97f4a7c15ull * (uint64_t)(s + 1), (uint64_t)s);
                 st.status = 1; st.round = 1; st.pos = 5;
                 rad_mtp_rrs_draw(&st, 0, m);
-                CHECK(rad_mtp_couple_state_valid(st, 1000));
-                CHECK_EQ(st.nkids, std::min(m, st.count));
+                if (!rad_mtp_couple_state_valid(st, 1000) || st.nkids != std::min(m, st.count)) {
+                    CHECK(rad_mtp_couple_state_valid(st, 1000));
+                    CHECK_EQ(st.nkids, std::min(m, st.count));
+                }
                 const int y = verify(st, L, st.draw.seed, 5, -1);
-                CHECK(y >= 0 && y < V);
-                ++cnt[(size_t)y];
+                if (y < 0 || y >= V) CHECK(y >= 0 && y < V);
+                else ++cnt[(size_t)y];
             }
             std::vector<double> e(L.p, L.p + V);
             const double z = zscore(cnt, e, trials);
@@ -478,10 +481,11 @@ TEST(one_node_with_several_children_emits_the_target_law) {
 TEST(the_with_replacement_verify_is_not_exact_for_without_replacement_drafts) {
     const int trials = 400000, m = 3;
     const Law L = law_at(1002, 1.0);
+    RadMtpCoupleState st0{};
+    rad_mtp_couple_build_q(L.qid, L.qval, 1000, &st0);
     std::vector<double> cnt((size_t)V, 0);
     for (int s = 0; s < trials; ++s) {
-        RadMtpCoupleState st{};
-        rad_mtp_couple_build_q(L.qid, L.qval, 1000, &st);
+        RadMtpCoupleState st = st0;
         st.draw = make_draw(0x9e3779b97f4a7c15ull * (uint64_t)(s + 1), (uint64_t)s);
         rad_mtp_rrs_draw(&st, 0, m);
         double r[V], q[V];
@@ -544,9 +548,10 @@ TEST(degenerate_laws) {
     const double p20 = 1.0 / (1.0 + std::exp(-0.7));
     int n20 = 0;
     const int trials = 100000;
+    RadMtpCoupleState st0{};
+    CHECK(rad_mtp_couple_build_q(L.qid, L.qval, 1000, &st0));
     for (int s = 0; s < trials; ++s) {
-        RadMtpCoupleState st{};
-        CHECK(rad_mtp_couple_build_q(L.qid, L.qval, 1000, &st));
+        RadMtpCoupleState st = st0;
         st.draw = make_draw(77ull * (uint64_t)(s + 1), 0);
         st.status = 1; st.round = 1; st.pos = 3;
         rad_mtp_rrs_draw(&st, 0, 4);

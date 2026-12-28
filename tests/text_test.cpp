@@ -25,6 +25,7 @@
 
 #include "text/gguf.h"
 #include "text/tokenizer.h"
+#include "text/tokenizer_grapheme.h"
 #include "text/tokenizer_nfc.h"
 #include "text/unicode_norm.h"
 #include "norm_vectors.h"
@@ -1774,7 +1775,7 @@ const std::vector<const char*>& clip_decoded() {
         "1</w>0</w>2</w>4</w>x</w>1</w>0</w>2</w>4</w>2</w>.</w>5</w>v</w>1</w>.</w>0</w>",
         "caf\xc3\xa9</w>na\xc3\xafve</w>\xe6\x9d\xb1\xe4\xba\xac\xe3\x82\xbf\xe3\x83\xaf\xe3\x83\xbc</w>\xec\x84\x9c\xec\x9a\xb8</w>\xf0\x9f\x8d\xa3\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7</w>i</w>\xcc\x87</w>stanbul</w>\xcf\x83\xce\xaf\xcf\x83\xcf\x85\xcf\x86\xce\xbf\xcf\x83</w>",
         "many</w>spaces</w>tabs</w>newlines</w>",
-        "...!!!???</w>((()))[[]]</w>",
+        "...!!!??" "?</w>((()))[[]]</w>",
         "",
         "a</w>",
         "a</w>cat</w>",
@@ -2324,6 +2325,23 @@ TEST(gguf_vocabularies_are_rebuilt_from_the_pre_name) {
         CHECK(!v35.ignore_merges);
     }
     {
+        /* Muse Glimmer's inkling2 splits as gpt-4o (llama.cpp's LLAMA_VOCAB_PRE_TYPE_GPT4O) and
+         * takes whole pre-tokens from the vocab unmerged, as its tokenizer.json's ignore_merges. */
+        TokGguf ti = tok_gguf("gpt2", "inkling2"), to = tok_gguf("gpt2", "gpt-4o");
+        VocabBuild vi, vo;
+        CHECK_OK(ti.build(&vi));
+        CHECK_OK(to.build(&vo));
+        REQUIRE_EQ(vi.steps.size(), (size_t)3);
+        REQUIRE_EQ(vo.steps.size(), (size_t)3);
+        CHECK_EQ(vi.steps[0].kind, (uint32_t)RAD_PRE_SPLIT);
+        CHECK(vi.steps[0].arg0 == vo.steps[0].arg0);
+        CHECK_EQ(vi.steps[1].kind, (uint32_t)RAD_PRE_BYTELEVEL);
+        CHECK_EQ(vi.steps[2].kind, (uint32_t)RAD_DEC_BYTELEVEL);
+        CHECK(vi.ignore_merges);
+        CHECK(!vo.ignore_merges);
+        CHECK_EQ(vi.bos, 3);
+    }
+    {
         TokGguf t = tok_gguf("gpt2", "no-such-pre");
         VocabBuild vb;
         const std::string err = stderr_of([&] { CHECK_EQ(t.build(&vb), RAD_E_UNSUPPORTED); });
@@ -2571,6 +2589,241 @@ TEST(vocab_deserialize_refuses_truncated_and_out_of_bounds_headers) {
         h = *reinterpret_cast<const RadVocabHeader*>(f.data() + sec_off);
         h.merge_off = f.size() - 2;
         CHECK_EQ(vocab_deserialize(f.data(), f.size(), &h, out), RAD_E_FORMAT);
+    }
+}
+
+TEST(grapheme_utf8_and_empty_precompiled_map) {
+    /* Unloaded PrecompiledMap must return input unchanged without reading trie_[0]. */
+    PrecompiledMap empty;
+    CHECK(!empty.ready());
+    CHECK_EQ(empty.normalize("abc"), std::string("abc"));
+
+    /* Build a minimal Darts trie mapping lead bytes 0xC0 -> "C", 0xE0 -> "E", 0xED -> "S",
+     * 0xF4 -> "O" so invalid UTF-8 sequences (overlong, surrogate, > U+10FFFF) must be split
+     * byte-by-byte instead of decoded as multi-byte codepoints. */
+    std::vector<uint32_t> trie(262, 0);
+    trie[0] = (4u << 10);   /* root offset = 4 */
+    auto add_byte = [&](uint8_t b, uint32_t leaf_slot, uint32_t blob_off) {
+        const uint32_t pos = 4u ^ (uint32_t)b;
+        const uint32_t off = pos ^ leaf_slot;
+        trie[pos] = (off << 10) | (1u << 8) | (uint32_t)b;
+        trie[leaf_slot] = blob_off;
+    };
+    const std::string blob("C\0E\0S\0O\0", 8);
+    add_byte(0xC0u, 1u, 0u);
+    add_byte(0xE0u, 2u, 2u);
+    add_byte(0xEDu, 3u, 4u);
+    add_byte(0xF4u, 5u, 6u);
+
+    std::string raw;
+    const uint32_t tbytes = (uint32_t)(trie.size() * sizeof(uint32_t));
+    raw.resize(4 + tbytes + blob.size());
+    std::memcpy(raw.data(), &tbytes, 4);
+    std::memcpy(raw.data() + 4, trie.data(), tbytes);
+    std::memcpy(raw.data() + 4 + tbytes, blob.data(), blob.size());
+
+    static const char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string b64;
+    for (size_t i = 0; i < raw.size(); i += 3) {
+        const uint32_t b0 = (uint8_t)raw[i];
+        const uint32_t b1 = i + 1 < raw.size() ? (uint8_t)raw[i + 1] : 0u;
+        const uint32_t b2 = i + 2 < raw.size() ? (uint8_t)raw[i + 2] : 0u;
+        const uint32_t v = (b0 << 16) | (b1 << 8) | b2;
+        b64.push_back(kB64[(v >> 18) & 63]);
+        b64.push_back(kB64[(v >> 12) & 63]);
+        b64.push_back(i + 1 < raw.size() ? kB64[(v >> 6) & 63] : '=');
+        b64.push_back(i + 2 < raw.size() ? kB64[v & 63] : '=');
+    }
+
+    PrecompiledMap pm;
+    std::string why;
+    CHECK_OK(pm.load(b64, &why));
+    /* Overlong CR+LF (\xC0\x8D\xC0\x8A) must NOT coalesce into CR+LF grapheme cluster. */
+    CHECK_EQ(pm.normalize(std::string("\xC0\x8D\xC0\x8A", 4)), std::string("C\x8D""C\x8A", 4));
+    /* Overlong 3-byte, surrogate, and > U+10FFFF must each be split at the invalid lead byte. */
+    CHECK_EQ(pm.normalize(std::string("\xE0\x80\xAF", 3)), std::string("E\x80\xAF", 3));
+    CHECK_EQ(pm.normalize(std::string("\xED\xA0\x80", 3)), std::string("S\xA0\x80", 3));
+    CHECK_EQ(pm.normalize(std::string("\xF4\x90\x80\x80", 4)), std::string("O\x90\x80\x80", 4));
+}
+
+TEST(tokenizer_json_hardening_strip_gguf_ids_and_deserialize) {
+    /* 1. Strip decoder rejects floats, negative counts, and counts > INT32_MAX. */
+    const std::string base_pre =
+        R"("pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":false},)"
+        R"("model":{"type":"BPE","vocab":{"a":0},"merges":[]})";
+    for (const char* bad_strip : {
+             R"({"type":"Strip","content":" ","start":1.5,"stop":0})",
+             R"({"type":"Strip","content":" ","start":-1,"stop":0})",
+             R"({"type":"Strip","content":" ","start":0,"stop":3000000000})",
+             R"({"type":"Strip","content":" ","start":"1","stop":0})",
+         }) {
+        const std::string js = std::string("{\"decoder\":") + bad_strip + "," + base_pre + "}";
+        VocabBuild vb;
+        CHECK_EQ(parse_tokenizer_json_buf(js, "strip_bad.json", vb), RAD_E_FORMAT);
+    }
+    {
+        const std::string js =
+            R"({"decoder":{"type":"Strip","content":" ","start":2,"stop":1},)" + base_pre + "}";
+        VocabBuild vb;
+        CHECK_OK(parse_tokenizer_json_buf(js, "strip_ok.json", vb));
+    }
+
+    /* 2. vocab_from_gguf ignores 64-bit special IDs outside [-1, INT32_MAX] rather than wrapping. */
+    {
+        GgufBytes f;
+        f.header(0, 4);
+        f.str("tokenizer.ggml.model"); f.pod<uint32_t>(GGUF_STR); f.str("gpt2");
+        f.str("tokenizer.ggml.pre"); f.pod<uint32_t>(GGUF_STR); f.str("gpt-2");
+        f.str("tokenizer.ggml.tokens");
+        f.pod<uint32_t>(GGUF_ARR); f.pod<uint32_t>(GGUF_STR); f.pod<uint64_t>(2);
+        f.str("a"); f.str("b");
+        f.str("tokenizer.ggml.bos_token_id"); f.pod<uint32_t>(GGUF_U64);
+        f.pod<uint64_t>(0x100000000ull);
+        GgufFile g;
+        CHECK_OK(f.open(&g));
+        VocabBuild vb;
+        CHECK_OK(vocab_from_gguf(g, vb));
+        CHECK_EQ(vb.bos, -1);
+    }
+
+    /* 3. vocab_deserialize rejects out-of-bounds string offsets and reads unaligned tables cleanly. */
+    {
+        VocabBuild in;
+        in.kind = RAD_TOK_BPE;
+        in.tokens = { "a", "b", "ab" };
+        in.types = { RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL };
+        in.scores = { -1.0f, -2.0f, -0.5f };
+        in.merges = { { 0, 1 } };
+        in.chat_template = "hi";
+        VocabStep s;
+        s.kind = RAD_NORM_PREPEND;
+        s.arg0 = "p";
+        in.steps.push_back(s);
+
+        TestStrings st;
+        std::vector<uint8_t> sec;
+        const uint64_t sec_off = sizeof(RadFileHeader);
+        REQUIRE_EQ(vocab_serialize(in, st, sec_off, sec), RAD_OK);
+        const uint64_t str_off = sec_off + sec.size();
+        std::vector<uint8_t> file(str_off + st.blob.size(), 0);
+        RadFileHeader fh{};
+        fh.str_off = str_off;
+        fh.str_bytes = st.blob.size();
+        std::memcpy(file.data(), &fh, sizeof fh);
+        std::memcpy(file.data() + sec_off, sec.data(), sec.size());
+        std::memcpy(file.data() + str_off, st.blob.data(), st.blob.size());
+
+        /* OOB chat_template offset must fail RAD_E_FORMAT. */
+        RadVocabHeader h{};
+        std::memcpy(&h, file.data() + sec_off, sizeof h);
+        h.chat_template = fh.str_bytes;
+        VocabBuild out;
+        CHECK_EQ(vocab_deserialize(file.data(), file.size(), &h, out), RAD_E_FORMAT);
+
+        /* OOB token string offset must fail RAD_E_FORMAT. */
+        std::memcpy(&h, file.data() + sec_off, sizeof h);
+        auto bad_tok = file;
+        const rad_stroff oob = fh.str_bytes + 4;
+        std::memcpy(bad_tok.data() + h.tok_text_off, &oob, sizeof oob);
+        CHECK_EQ(vocab_deserialize(bad_tok.data(), bad_tok.size(), &h, out), RAD_E_FORMAT);
+
+        /* Unaligned table offsets (+1 byte shift) must still deserialize accurately under UBSan. */
+        std::memcpy(&h, file.data() + sec_off, sizeof h);
+        const uint64_t base_off = sec_off + sizeof(RadVocabHeader);
+        std::vector<uint8_t> unaligned(file.size() + 1, 0);
+        fh.str_off = str_off + 1;
+        std::memcpy(unaligned.data(), &fh, sizeof fh);
+        std::memcpy(unaligned.data() + base_off + 1, file.data() + base_off, file.size() - base_off);
+        h.tok_text_off  += 1;
+        h.tok_score_off += 1;
+        h.tok_type_off  += 1;
+        h.merge_off     += 1;
+        h.step_off      += 1;
+        CHECK_OK(vocab_deserialize(unaligned.data(), unaligned.size(), &h, out));
+        CHECK(out.tokens == in.tokens);
+        CHECK(out.scores == in.scores);
+        CHECK(out.merges == in.merges);
+        CHECK_EQ(out.chat_template, in.chat_template);
+        REQUIRE_EQ(out.steps.size(), (size_t)1);
+        CHECK_EQ(out.steps[0].arg0, std::string("p"));
+    }
+}
+
+TEST(gguf_empty_file_duplicate_kv_empty_arrays_and_transparent_lookup) {
+    /* 1. Empty 0-byte GGUF reports "is empty" rather than stale errno. */
+    {
+        const std::string p = radtest::tmp_path("empty.gguf");
+        FILE* fp = std::fopen(p.c_str(), "wb");
+        REQUIRE(fp != nullptr);
+        CHECK_EQ(std::fclose(fp), 0);
+        GgufFile g;
+        int st = RAD_OK;
+        const std::string err = stderr_of([&] { st = g.open(p.c_str()); });
+        ::unlink(p.c_str());
+        CHECK_EQ(st, RAD_E_IO);
+        CHECK(err.find("is empty") != std::string::npos);
+    }
+
+    /* 2. Duplicate KV keys do not leave shadowed entries permanently unread; empty typed arrays
+     * return true with empty output; string_view lookup matches std::string lookup. */
+    {
+        GgufBytes f;
+        f.header(1, 5);
+        f.kv_u32("dup.key", 1);
+        f.kv_u32("dup.key", 2);
+        f.str("arr.i64");
+        f.pod<uint32_t>(GGUF_ARR); f.pod<uint32_t>(GGUF_I64); f.pod<uint64_t>(0);
+        f.str("arr.f32");
+        f.pod<uint32_t>(GGUF_ARR); f.pod<uint32_t>(GGUF_F32); f.pod<uint64_t>(0);
+        f.kv_u32("unread.only", 7);
+        f.tensor({ 4 }, 0, 16);
+
+        GgufFile g;
+        CHECK_OK(f.open(&g));
+
+        int64_t v = 0;
+        CHECK(g.get_i64(std::string_view("dup.key"), &v));
+        CHECK_EQ(v, (int64_t)1);
+
+        std::vector<int64_t> iv = { 99 };
+        CHECK(g.get_i64s("arr.i64", &iv));
+        CHECK(iv.empty());
+        CHECK(!g.get_i64s("arr.f32", &iv));
+
+        std::vector<float> fv = { 1.5f };
+        CHECK(g.get_f32s("arr.f32", &fv));
+        CHECK(fv.empty());
+        CHECK(!g.get_f32s("arr.i64", &fv));
+
+        size_t n_unread = 99;
+        const std::string summary = g.unread_summary({}, &n_unread);
+        CHECK_EQ(n_unread, (size_t)1);
+        CHECK_EQ(summary, std::string("unread: only"));
+
+        CHECK(g.tensor(std::string_view("w")) != nullptr);
+        CHECK(g.tensor(std::string_view("missing")) == nullptr);
+    }
+}
+
+TEST(unorm_utf8_ascii_fast_path_and_nfc_quick_equivalence) {
+    /* Pure ASCII across SIMD boundary lengths returns identical bytes for all 4 forms. */
+    for (size_t len : { (size_t)0, (size_t)1, (size_t)15, (size_t)16, (size_t)31, (size_t)32,
+                        (size_t)63, (size_t)64, (size_t)100 }) {
+        const std::string s(len, 'A');
+        CHECK_EQ(unorm_utf8(s, false, true), s);
+        CHECK_EQ(unorm_utf8(s, true, true), s);
+        CHECK_EQ(unorm_utf8(s, false, false), s);
+        CHECK_EQ(unorm_utf8(s, true, false), s);
+    }
+    /* Non-ASCII at every SIMD lane offset matches tok_nfc and full unorm_utf8. */
+    for (size_t prefix : { (size_t)0, (size_t)1, (size_t)15, (size_t)16, (size_t)31, (size_t)32,
+                           (size_t)63, (size_t)64 }) {
+        const std::string s = std::string(prefix, 'a') + "e\xcc\x81" + std::string(7, 'z');
+        const std::string want = std::string(prefix, 'a') + "\xc3\xa9" + std::string(7, 'z');
+        CHECK_EQ(unorm_utf8(s, false, true), want);
+        std::string nfc = s;
+        tok_nfc(nfc);
+        CHECK_EQ(nfc, want);
     }
 }
 

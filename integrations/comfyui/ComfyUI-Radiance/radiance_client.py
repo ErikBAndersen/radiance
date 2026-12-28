@@ -10,6 +10,9 @@ from __future__ import annotations
 
 import base64
 import io
+import ipaddress
+import os
+import tempfile
 import time
 import wave
 from urllib.parse import quote, urlsplit
@@ -27,28 +30,64 @@ MAX_SEED = 2**53 - 1  # the server reads a seed as a double: the largest exact i
 class RadianceError(RuntimeError):
     """A radiance server refusal, with its message and field so the node can show them."""
 
-    def __init__(self, msg, status=0, param=None):
+    def __init__(self, msg, status=0, param=None, job_terminal=False):
         super().__init__(msg)
         self.status, self.param = status, param
+        self.job_terminal = job_terminal
 
 
 # The only upstream paths the ComfyUI routes /radiance/models and /radiance/loras proxy.
 PROXY_PATHS = {"models": "/v1/models", "loras": "/v1/loras"}
+PROXY_MAX_BYTES = 4 * 1024 * 1024
+_BLOCKED_PROXY_HOSTS = frozenset({"metadata.google.internal", "metadata.goog", "instance-data"})
+_BLOCKED_PROXY_IPS = frozenset({ipaddress.ip_address("100.100.100.200")})
 
 
-def proxy_target(kind, server_url, model=None) -> str:
+def _host_allowed(host: str, port: int | None, allowlist) -> bool:
+    h = host.lower()
+    entries = [x.strip().lower() for x in allowlist if x and x.strip()]
+    if not entries:
+        return True
+    hp = f"{h}:{port}" if port is not None else h
+    return h in entries or hp in entries
+
+
+def proxy_target(kind, server_url, model=None, allowed_hosts=None) -> str:
     """The upstream URL for one of ComfyUI's list routes: `<server_url>/v1/models`, or
     `<server_url>/v1/loras?model=<model>`, which always names the model (a server with several
-    refuses a bare /v1/loras). ValueError for an unknown kind, a missing model, or a server_url
-    that is not a plain http(s)://host[:port][/path] address."""
+    refuses a bare /v1/loras). ValueError for an unknown kind, a missing model, link-local /
+    metadata addresses, disallowed hosts, or a server_url that is not a plain
+    http(s)://host[:port][/path] address."""
     if kind not in PROXY_PATHS:
         raise ValueError(f"unknown list {kind!r}: only {', '.join(sorted(PROXY_PATHS))}")
     base = str(server_url or "").strip().rstrip("/")
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in base):
+        raise ValueError(f"server_url must not contain whitespace or control characters: {base!r}")
     parts = urlsplit(base)
-    if parts.scheme not in ("http", "https") or not parts.netloc:
+    if parts.scheme not in ("http", "https") or not parts.netloc or not parts.hostname:
         raise ValueError(f"server_url must be http://<host>:<port> or https://..., not {base!r}")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError(f"server_url must not carry credentials: {base!r}")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError(f"server_url has an invalid port: {base!r}") from None
     if "?" in base or "#" in base:
         raise ValueError(f"server_url must not carry a query or fragment: {base!r}")
+    host = parts.hostname.lower()
+    if host in _BLOCKED_PROXY_HOSTS:
+        raise ValueError(f"server_url host {host!r} is not allowed")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_link_local or ip in _BLOCKED_PROXY_IPS):
+        raise ValueError(f"server_url address {host!r} is not allowed")
+    if allowed_hosts is None:
+        env_allow = os.environ.get("RADIANCE_PROXY_ALLOWLIST", "")
+        allowed_hosts = [x for x in env_allow.split(",") if x.strip()] if env_allow.strip() else None
+    if allowed_hosts is not None and not _host_allowed(host, port, allowed_hosts):
+        raise ValueError(f"server_url host {host!r} is not in RADIANCE_PROXY_ALLOWLIST")
     url = base + PROXY_PATHS[kind]
     if kind == "loras":
         model = str(model or "").strip()
@@ -56,6 +95,32 @@ def proxy_target(kind, server_url, model=None) -> str:
             raise ValueError("listing adapters needs a model")
         url += "?model=" + quote(model, safe="")
     return url
+
+
+def proxy_fetch(url: str, timeout: float = 8.0, max_bytes: int = PROXY_MAX_BYTES):
+    """Stream-fetch an upstream proxy URL with a strict body byte cap and monotonic deadline."""
+    deadline = time.monotonic() + float(timeout)
+    with requests.get(url, timeout=timeout, allow_redirects=False, stream=True) as r:
+        cl = r.headers.get("Content-Length")
+        if cl is not None:
+            try:
+                if int(cl) > max_bytes:
+                    raise ValueError(f"upstream response exceeds {max_bytes} bytes")
+            except ValueError as e:
+                if "exceeds" in str(e):
+                    raise
+        chunks = []
+        total = 0
+        for chunk in r.iter_content(chunk_size=65536):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"upstream proxy response timed out after {timeout:g} s")
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"upstream response exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+        return r.status_code, r.headers.get("Content-Type", ""), b"".join(chunks)
 
 
 def caps_of(cards, model) -> dict | None:
@@ -234,7 +299,10 @@ def video_request(model, prompt, size, seconds, seed, steps, sampler, shift, aud
             task = "l2va"
         else:
             task = "t2va"
-    body = {"model": model, "task": task, "prompt": _prompt(prompt), "size": _size_field(size)}
+    body = {"model": model, "task": task, "prompt": _prompt(prompt)}
+    sz = _size_field(size)
+    if sz != "auto":
+        body["size"] = sz
     if seconds and float(seconds) > 0:
         body["seconds"] = float(seconds)
     s = _seed(seed)
@@ -376,17 +444,37 @@ class Client:
         self.timeout = float(timeout or DEFAULT_TIMEOUT)
         self.sess = requests.Session()
 
+    def close(self):
+        self.sess.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
     def _send(self, method, path, timeout=None, **kw):
         if not self.base:
             raise RadianceError("server_url is empty: give http://<host>:<port>")
+        eff_timeout = timeout or self.timeout
         try:
-            r = self.sess.request(method, self.base + path, timeout=timeout or self.timeout, **kw)
+            r = self.sess.request(method, self.base + path, timeout=eff_timeout, **kw)
         except requests.ConnectionError as e:
             raise RadianceError(f"cannot reach the radiance server at {self.base}: {e}") from e
         except requests.Timeout as e:
             raise TimeoutError(f"the radiance server at {self.base} did not answer {path} "
-                               f"in {timeout or self.timeout:g} s") from e
+                               f"in {eff_timeout:g} s") from e
+        except requests.RequestException as e:
+            raise RadianceError(f"request to {self.base}{path} failed: {e}") from e
         return self._check(r)
+
+    @staticmethod
+    def _decode_json(r, path):
+        try:
+            return r.json()
+        except ValueError as e:
+            snippet = (r.text or "")[:200]
+            raise RadianceError(f"invalid JSON from {path}: {snippet or e}", r.status_code) from e
 
     @staticmethod
     def _check(r):
@@ -405,16 +493,47 @@ class Client:
         raise RadianceError(msg or f"HTTP {r.status_code}", r.status_code, param)
 
     def get_json(self, path, timeout=None):
-        return self._send("GET", path, timeout).json()
+        return self._decode_json(self._send("GET", path, timeout), path)
 
     def get_bytes(self, path, timeout=None):
         return self._send("GET", path, timeout).content
 
+    def download_to(self, path, dest_path, timeout=600):
+        """Stream GET `path` to a sibling temp file and atomically replace `dest_path`."""
+        r = self._send("GET", path, timeout=timeout, stream=True)
+        dest_dir = os.path.dirname(os.path.abspath(dest_path)) or "."
+        fd = -1
+        tmp = None
+        try:
+            fd, tmp = tempfile.mkstemp(prefix=".radiance-dl-", suffix=".tmp", dir=dest_dir)
+            f = os.fdopen(fd, "wb")
+            fd = -1
+            with f:
+                for chunk in r.iter_content(chunk_size=1024 * 1024):
+                    if chunk:
+                        f.write(chunk)
+            os.replace(tmp, dest_path)
+            tmp = None
+        except BaseException:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+            raise
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            r.close()
+
     def post_json(self, path, body):
-        return self._send("POST", path, json=body).json()
+        return self._decode_json(self._send("POST", path, json=body), path)
 
     def post_form(self, path, fields, files):
-        return self._send("POST", path, data=fields, files=files).json()
+        return self._decode_json(self._send("POST", path, data=fields, files=files), path)
 
     def post_json_bytes(self, path, body):
         """POST JSON, return the raw body (speech answers with audio bytes)."""
@@ -438,9 +557,28 @@ class Client:
         """Poll a {status, progress} job until it is done. `fetch` is injectable for tests;
         `on_progress(progress, job)` may raise to stop (the node cancels the job then)."""
         limit = float(timeout) if timeout else self.timeout
-        deadline = time.time() + limit
+        deadline = time.monotonic() + limit
+        transient = 0
         while True:
-            job = fetch() if fetch else self.get_json(path, timeout=60)
+            remaining = deadline - time.monotonic()
+            try:
+                if fetch:
+                    job = fetch()
+                else:
+                    job = self.get_json(path, timeout=min(60.0, max(1.0, remaining)))
+                transient = 0
+            except TimeoutError:
+                transient += 1
+                if transient >= 3 or time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+                continue
+            except RadianceError as e:
+                if e.status in (0, 502, 503, 504) and transient < 2 and time.monotonic() < deadline:
+                    transient += 1
+                    time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
+                    continue
+                raise
             status = job.get("status")
             prog = job.get("progress")
             if on_progress:
@@ -451,10 +589,10 @@ class Client:
                 err = job.get("error")
                 msg = err.get("message", "") if isinstance(err, dict) else str(err or "")
                 raise RadianceError(f"the job {status}: {msg or 'no reason given'}",
-                                    param=job.get("err_code"))
-            if time.time() > deadline:
+                                    param=job.get("err_code"), job_terminal=True)
+            if time.monotonic() > deadline:
                 raise TimeoutError(f"the job is still {status} after {int(limit)} s")
-            time.sleep(interval)
+            time.sleep(min(interval, max(0.0, deadline - time.monotonic())))
 
 
 # ---------------------------------------------------------------- job progress
@@ -549,8 +687,9 @@ def png_from_image_tensor(image) -> bytes:
     arr = _as_numpy(image)
     if arr.ndim == 4:
         arr = arr[0]
-    if arr.ndim != 3:
-        raise ValueError(f"expected an IMAGE [B, H, W, C], got shape {tuple(arr.shape)}")
+    if arr.ndim != 3 or arr.shape[-1] not in (1, 3, 4):
+        raise ValueError(f"expected an IMAGE [B, H, W, C] with 1, 3, or 4 channels, "
+                         f"got shape {tuple(arr.shape)}")
     if arr.shape[-1] == 1:
         arr = np.repeat(arr, 3, axis=-1)
     arr = (np.clip(arr[..., :3], 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
@@ -594,32 +733,38 @@ def mask_png(mask, size=None) -> bytes:
 
 def rgba_png(image, mask=None) -> bytes:
     """The first frame of a ComfyUI IMAGE [B, H, W, C] (0..1) as an RGBA PNG for the shape
-    routes. A fourth channel is the alpha; otherwise an optional MASK (1 = cut away, as
-    LoadImage outputs it) becomes alpha = 1 - mask, resized to the picture when their sizes
-    differ; with neither, the PNG is opaque."""
+    routes. A fourth channel supplies base alpha; an optional MASK (1 = cut away, as LoadImage
+    outputs it) multiplies into alpha (resized to the picture when their sizes differ); with
+    neither, the PNG is opaque."""
     arr = _as_numpy(image)
     if arr.ndim == 4:
         arr = arr[0]
-    if arr.ndim != 3 or arr.shape[-1] not in (3, 4):
-        raise ValueError(f"expected an IMAGE [B, H, W, C] with 3 or 4 channels, "
+    if arr.ndim != 3 or arr.shape[-1] not in (1, 3, 4):
+        raise ValueError(f"expected an IMAGE [B, H, W, C] with 1, 3, or 4 channels, "
                          f"got shape {tuple(arr.shape)}")
-    rgb = (np.clip(arr[..., :3], 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    if arr.shape[-1] == 1:
+        rgb_f = np.repeat(arr, 3, axis=-1)
+    else:
+        rgb_f = arr[..., :3]
+    rgb = (np.clip(rgb_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
     if arr.shape[-1] == 4:
-        alpha = (np.clip(arr[..., 3], 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
-    elif mask is not None:
+        alpha_f = np.clip(arr[..., 3], 0.0, 1.0)
+    else:
+        alpha_f = np.ones(rgb.shape[:2], dtype=np.float32)
+    if mask is not None:
         m = _as_numpy(mask)
         if m.ndim == 3:
             m = m[0]
         if m.ndim != 2:
             raise ValueError(f"expected a MASK [B, H, W], got shape {tuple(m.shape)}")
-        alpha = ((1.0 - np.clip(m, 0.0, 1.0)) * 255.0 + 0.5).astype(np.uint8)
-        if alpha.shape != (rgb.shape[0], rgb.shape[1]):
-            a = Image.fromarray(alpha, "L").resize((rgb.shape[1], rgb.shape[0]), Image.NEAREST)
-            alpha = np.asarray(a)
-    else:
-        alpha = np.full(rgb.shape[:2], 255, dtype=np.uint8)
-    im = Image.fromarray(rgb, "RGB").convert("RGBA")
-    im.putalpha(Image.fromarray(alpha, "L"))
+        mask_a = 1.0 - np.clip(m, 0.0, 1.0)
+        if mask_a.shape != rgb.shape[:2]:
+            mask_u8 = (mask_a * 255.0 + 0.5).astype(np.uint8)
+            a_img = Image.fromarray(mask_u8, "L").resize((rgb.shape[1], rgb.shape[0]), Image.NEAREST)
+            mask_a = np.asarray(a_img, dtype=np.float32) / 255.0
+        alpha_f = alpha_f * mask_a
+    alpha = (np.clip(alpha_f, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    im = Image.fromarray(np.dstack((rgb, alpha)), "RGBA")
     buf = io.BytesIO()
     im.save(buf, format="PNG")
     return buf.getvalue()

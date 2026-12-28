@@ -67,7 +67,8 @@ int main(int argc, char** argv) {
      * engine to its end and serves nothing; every other configuration is served by the fleet. */
     bool offline = false;
     for (const rad::fleet::ModelEntry& m : fleet.models)
-        offline |= m.cfg.kld() || m.cfg.calib() || m.cfg.diagnose_mode() || m.cfg.debug_graph;
+        offline |= m.cfg.kld() || m.cfg.calib() || m.cfg.diagnose_mode() ||
+                   m.cfg.autodiagnose_mode() || m.cfg.debug_graph;
     if (!offline) {
         const int rc = rad::fleet::run(fleet);
         /* See the note at the end of main: leave the device runtime no exit to enter. */

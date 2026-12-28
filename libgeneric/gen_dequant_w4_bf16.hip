@@ -47,19 +47,30 @@ __global__ __launch_bounds__(GEN_DQ_THREADS) void gen_dequant_w4_bf16_kernel(
     const unsigned w = Wq[idx];
 
     const int kbase = kb * GEN_DQ_KPB + s * 16 + 4 * lh;
-    const unsigned sz = Ws[(size_t)(t * ng + kbase / group) * 16 + r];
-    const float sc = __half2float(__ushort_as_half((unsigned short)(sz & 0xFFFFu)));
-    const float nz = __half2float(__ushort_as_half((unsigned short)(sz >> 16)));
-    const float zero = -nz - 1024.f;                  // exact for zero in 0..15
-
+    if (group >= 16) {
+      const unsigned sz = Ws[(size_t)(t * ng + kbase / group) * 16 + r];
+      const float sc = __half2float(__ushort_as_half((unsigned short)(sz & 0xFFFFu)));
+      const float nz = __half2float(__ushort_as_half((unsigned short)(sz >> 16)));
+      const float zero = -nz - 1024.f;                // exact for zero in 0..15
 #pragma unroll
-    for (int i = 0; i < 8; i++) {
-      const int n = (int)((w >> (4 * i)) & 0xF);
-      const float q = twos ? (float)((n ^ 8) - 8) : (float)n;
-      // Position (lh, i) holds kk = 4*lh + _KOFF[i]: lh=0 covers {0,8,1,9,2,10,3,11}, lh=1
-      // the other eight.
-      const int k = kbase + gen_dq_koff[i];
-      Out[(size_t)row_n * K + k] = __float2bfloat16((q - (twos ? 0.f : zero)) * sc);
+      for (int i = 0; i < 8; i++) {
+        const int n = (int)((w >> (4 * i)) & 0xF);
+        const float q = twos ? (float)((n ^ 8) - 8) : (float)n;
+        const int k = kbase + gen_dq_koff[i];
+        Out[(size_t)row_n * K + k] = __float2bfloat16((q - (twos ? 0.f : zero)) * sc);
+      }
+    } else {
+#pragma unroll
+      for (int i = 0; i < 8; i++) {
+        const int n = (int)((w >> (4 * i)) & 0xF);
+        const float q = twos ? (float)((n ^ 8) - 8) : (float)n;
+        const int k = kbase + gen_dq_koff[i];
+        const unsigned sz = Ws[(size_t)(t * ng + k / group) * 16 + r];
+        const float sc = __half2float(__ushort_as_half((unsigned short)(sz & 0xFFFFu)));
+        const float nz = __half2float(__ushort_as_half((unsigned short)(sz >> 16)));
+        const float zero = -nz - 1024.f;
+        Out[(size_t)row_n * K + k] = __float2bfloat16((q - (twos ? 0.f : zero)) * sc);
+      }
     }
   }
 }
@@ -88,16 +99,22 @@ extern "C" int gen_rad_dequant_w4(const RadArgs* a, RadStream s) {
     const RadTensor* wq = gen_opt(a, D_WQ);
     const RadTensor* ws = gen_opt(a, D_WS);
     const RadTensor* y  = gen_opt(a, D_Y);
-    if (!wq || !ws || !y) return GEN_NO(RAD_E_INVAL);
-    if (y->rank != 2 || !gen_contig(y)) return GEN_NO(RAD_E_STRIDE);
+    if (!wq || !ws || !y || !wq->data || !ws->data || !y->data) return GEN_NO(RAD_E_INVAL);
+    if (y->dtype != RAD_BF16) return GEN_NO(RAD_E_DTYPE);
+    if (y->rank != 2 || !gen_contig(y) || !gen_contig(wq) || !gen_contig(ws)) return GEN_NO(RAD_E_STRIDE);
 
     const long long N = y->shape[0];
     const long long K = y->shape[1];
     const long long group = gen_geti_or(a, "group", GEN_W4_GROUP);
     const long long twos  = gen_geti_or(a, "twos", 1);
-    if (N % 16 || K % 64) return GEN_NO(RAD_E_SHAPE);
+    if (N <= 0 || K <= 0 || N > INT_MAX || K > INT_MAX || N % 16 || K % 64) return GEN_NO(RAD_E_SHAPE);
     if (group < 1 || K % group) return GEN_NO(RAD_E_SHAPE);
     if (twos != 0 && twos != 1) return GEN_NO(RAD_E_INVAL);
+    if (rad_dtype_bits(wq->dtype) > 0 && rad_dtype_bytes(wq->dtype, gen_numel(wq)) < N * K / 2)
+        return GEN_NO(RAD_E_SHAPE);
+    if (rad_dtype_bits(ws->dtype) > 0 &&
+        rad_dtype_bytes(ws->dtype, gen_numel(ws)) < N * (K / group) * 4)
+        return GEN_NO(RAD_E_SHAPE);
 
     GEN_TRY("dequant_w4_bf16",
         gen_dequant_w4_bf16(gen_addr(wq), gen_addr(ws), gen_addr(y),

@@ -100,8 +100,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         fprintf(stderr, "radiance: modernbert runs on one card (--tp 1)\n");
         return RAD_E_UNSUPPORTED;
     }
-    RadArchProbe pr{};
-    RAD_ARCH_TRY(probe(meta, &pr));
 
     Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};

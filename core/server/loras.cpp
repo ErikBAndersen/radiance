@@ -61,6 +61,10 @@ int parse_loras(const Json& body, std::string* prompt,
                 }
         } else if (v.is_object() && !v.contains("name")) {
             for (auto it = v.begin(); it != v.end(); ++it) {
+                if (it.key().empty()) {
+                    *why = "a {name: strength} object's names cannot be empty";
+                    return RAD_E_INVAL;
+                }
                 if (!it.value().is_number() || !std::isfinite(it.value().get<double>())) {
                     *why = "a {name: strength} object's strengths are numbers";
                     return RAD_E_INVAL;

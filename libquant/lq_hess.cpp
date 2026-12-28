@@ -8,8 +8,15 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
+
+#ifdef RAD_LQ_LAPACK
+extern "C" void ssyrk_(const char* uplo, const char* trans, const int* n, const int* k,
+                       const float* alpha, const float* a, const int* lda, const float* beta, float* c,
+                       const int* ldc);
+#endif
 
 namespace lq {
 
@@ -31,12 +38,10 @@ void fwht_row(double* v, int64_t k, int64_t n) {
     for (int64_t b0 = 0; b0 < k; b0 += n) fwht_inplace(v + b0, n);
 }
 
-/* H -> F H F for the block-diagonal Hadamard F of width `n`: every row, then every column. F is
- * symmetric, so the column pass is the row pass over the transpose; the result stays bit-exactly
- * symmetric only because both passes run the same butterflies in the same order. The column pass
- * runs fwht_inplace's butterflies on whole rows of a block of `n` rows, so each column sees the
- * same operations in the same order as the transform of that column alone; rows, and blocks of
- * rows, are independent, so threads change nothing. */
+/* H -> F H F for the block-diagonal Hadamard F of width `n`: every row, then every column.
+ * Rounded FP addition is non-associative, so the upper and lower triangles can differ by 1 ULP;
+ * mirror the lower triangle (which OpenBLAS dpotrf_("L") reads in column-major layout) onto the
+ * upper triangle so both LAPACK and fallback Cholesky see identical symmetric inputs. */
 void rotate_gram(std::vector<double>& h, int64_t k, int64_t n) {
     double* d = h.data();
 #ifdef _OPENMP
@@ -58,6 +63,11 @@ void rotate_gram(std::vector<double>& h, int64_t k, int64_t n) {
                         y[c] = a - b;
                     }
                 }
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (int64_t r = 0; r < k; ++r)
+        for (int64_t c = r + 1; c < k; ++c) d[r * k + c] = d[c * k + r];
 }
 
 bool read_gram(const std::string& path, int64_t k, int64_t domain, std::vector<double>* acc) {
@@ -114,21 +124,47 @@ bool read_gram(const std::string& path, int64_t k, int64_t domain, std::vector<d
     return true;
 }
 
-/* The total rows summed by every rank's file for `stem`, or -1 when `dir` holds none. */
-int64_t calib_rows(const char* dir, const std::string& stem) {
+/* The total rows summed by every rank's file for `stem` of width `K`, or -1 when `dir` holds none
+ * usable. Checks monolithic `gram.r<r>.<stem>.bin` files first (requiring kk == K), then TP-split
+ * `gram.r<r>.<stem>.part.bin` files (requiring domain 0 and total column width == K; all ranks see
+ * the same rows, so the minimum part row count is returned). */
+int64_t calib_rows(const char* dir, const std::string& stem, int64_t K) {
     int64_t total = -1;
     for (int r = 0; r < kMaxRanks; ++r) {
         FILE* f = std::fopen(gram_path(dir, r, stem).c_str(), "rb");
         if (!f) continue;
         char hdr[kHdr];
         if (std::fread(hdr, 1, kHdr, f) == (size_t)kHdr && std::memcmp(hdr, "RADGRAM2", 8) == 0) {
+            uint32_t kk = 0;
             uint64_t n = 0;
+            std::memcpy(&kk, hdr + 8, 4);
             std::memcpy(&n, hdr + 16, 8);
-            total = (total < 0 ? 0 : total) + (int64_t)n;
+            if ((int64_t)kk == K) total = (total < 0 ? 0 : total) + (int64_t)n;
         }
         std::fclose(f);
     }
-    return total;
+    if (total >= 0) return total;
+
+    int64_t col_sum = 0, part_rows = -1;
+    bool ok = true;
+    for (int r = 0; r < kMaxRanks; ++r) {
+        FILE* f = std::fopen(gram_path(dir, r, stem + ".part").c_str(), "rb");
+        if (!f) break;
+        char hdr[kHdr];
+        uint32_t kk = 0, dom = 0;
+        uint64_t n = 0;
+        const bool good = std::fread(hdr, 1, kHdr, f) == (size_t)kHdr &&
+                          std::memcmp(hdr, "RADGRAM2", 8) == 0;
+        std::fclose(f);
+        if (!good) { ok = false; break; }
+        std::memcpy(&kk, hdr + 8, 4);
+        std::memcpy(&n, hdr + 16, 8);
+        std::memcpy(&dom, hdr + 24, 4);
+        if (dom != 0 || kk == 0 || col_sum + (int64_t)kk > K) { ok = false; break; }
+        col_sum += (int64_t)kk;
+        part_rows = part_rows < 0 ? (int64_t)n : std::min(part_rows, (int64_t)n);
+    }
+    return (ok && col_sum == K) ? part_rows : -1;
 }
 
 /* The name less a `.weight` or `.scale` tail. */
@@ -143,13 +179,21 @@ std::string own_stem(const char* name) {
 }
 
 /* A few layers' Grams, the oldest dropped first: a MoE layer's experts read their layer's again
- * and again, a dense model reads each once, and every layer's kept at once outgrows the host
- * (Qwen3.8-27B's are ~100 GB; a GPTQ convert with descent was OOM-killed at layer 50). */
+ * and again, a dense model reads each once, and keeping every layer's at once outgrows host RAM
+ * (all layers of a large dense model total ~100 GB). */
 constexpr size_t kGrams = 4;
 
-struct GramCache {
+/* One cached layer Gram: built by the first caller under its own lock so concurrent workers
+ * loading different layers run disk I/O and Hadamard rotation in parallel. */
+struct GramSlot {
     std::mutex mu;
-    std::map<std::string, Gram> g;   /* null = looked and found nothing */
+    bool done = false;
+    Gram g;                          /* null = looked and found nothing */
+};
+
+struct GramCache {
+    std::mutex mu;                   /* the map, held only to find or add a slot */
+    std::map<std::string, std::shared_ptr<GramSlot>> g;
     std::deque<std::string> order;   /* g's keys, oldest first */
 };
 
@@ -174,10 +218,62 @@ MissRecord& misses() {
 }
 
 void note_miss(const char* name) {
+    const char* key = name ? name : "";
     MissRecord& m = misses();
     std::lock_guard<std::mutex> lk(m.mu);
-    if (!m.seen.insert(name).second) return;
-    m.names.emplace_back(name);
+    if (!m.seen.insert(key).second) return;
+    m.names.emplace_back(key);
+}
+
+/* The Grams calib_put_rows made, by the weight's own stem. */
+struct RowGrams {
+    std::mutex mu;
+    std::map<std::string, Gram> g;
+};
+
+RowGrams& row_grams() {
+    static RowGrams r;
+    return r;
+}
+
+Gram row_gram(const std::string& stem) {
+    RowGrams& r = row_grams();
+    std::lock_guard<std::mutex> lk(r.mu);
+    const auto it = r.g.find(stem);
+    return it == r.g.end() ? nullptr : it->second;
+}
+
+/* S = X^T X / n, both triangles. */
+void mean_gram(const float* x, int64_t n, int64_t K, float* s) {
+    std::memset(s, 0, (size_t)(K * K) * sizeof(float));
+    const float inv = 1.0f / (float)n;
+#ifdef RAD_LQ_LAPACK
+    /* Column-major X^T: its column i is row i of x, so "N" forms X^T X; the upper triangle of the
+     * row-major result is LAPACK's lower. */
+    const int k = (int)K, m = (int)n;
+    const float zero = 0.0f;
+    ssyrk_("L", "N", &k, &m, &inv, x, &k, &zero, s, &k);
+#else
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 16)
+#endif
+    for (int64_t i = 0; i < K; ++i)
+        for (int64_t r = 0; r < n; ++r) {
+            const float a = x[r * K + i] * inv;
+            const float* xr = x + r * K;
+            float* si = s + i * K;
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+            for (int64_t j = i; j < K; ++j) si[j] += a * xr[j];
+        }
+#endif
+    constexpr int64_t B = 64;
+    for (int64_t i0 = 0; i0 < K; i0 += B)
+        for (int64_t j0 = i0; j0 < K; j0 += B)
+            for (int64_t i = i0; i < std::min(K, i0 + B); ++i)
+                for (int64_t j = std::max(j0, i + 1); j < std::min(K, j0 + B); ++j)
+                    s[j * K + i] = s[i * K + j];
 }
 
 /* A panel is CB columns of H over all K rows, packed into a K x CB buffer so each k step reads one
@@ -348,8 +444,91 @@ int calib_sum_parts(const char* dir, const std::string& stem, int64_t K, int64_t
     return (int)parts.size();
 }
 
+double gram_shrinkage(const float* x, int64_t n, int64_t K, const float* s) {
+    if (n < 2) return 1.0;
+    /* Sum over all (i, j) of sum_r (x_ri x_rj)^2 is sum_r |x_r|^4, and the diagonal's part
+     * sum_r sum_i x_ri^4, so the off-diagonal variances need no K x K pass over the rows. */
+    double quad = 0, quad_d = 0;
+    for (int64_t r = 0; r < n; ++r) {
+        double q = 0, d = 0;
+        const float* xr = x + r * K;
+#ifdef _OPENMP
+#pragma omp simd reduction(+ : q, d)
+#endif
+        for (int64_t i = 0; i < K; ++i) {
+            const double v = (double)xr[i] * xr[i];
+            q += v;
+            d += v * v;
+        }
+        quad += q * q;
+        quad_d += d;
+    }
+    double sq = 0;
+    for (int64_t i = 0; i < K; ++i) {
+        double q = 0;
+        const float* si = s + i * K;
+#ifdef _OPENMP
+#pragma omp simd reduction(+ : q)
+#endif
+        for (int64_t j = 0; j < K; ++j) q += (double)si[j] * si[j];
+        sq += q - (double)si[i] * si[i];
+    }
+    if (!(sq > 0)) return 1.0;
+    const double var = ((quad - quad_d) / (double)n - sq) / (double)(n - 1);
+    return std::min(1.0, std::max(0.0, var / sq));
+}
+
+bool calib_has_rows(const char* name) { return name && *name && row_gram(own_stem(name)); }
+
+int calib_put_rows(const char* name, int64_t K, int64_t n, const float* rows) {
+    if (!name || !*name || n < 0) return RAD_E_INVAL;
+    const std::string stem = own_stem(name);
+    RowGrams& r = row_grams();
+    if (n == 0) {                        /* a release, whatever K it names */
+        std::lock_guard<std::mutex> lk(r.mu);
+        r.g.erase(stem);
+        return RAD_OK;
+    }
+    if (K <= 0 || !rows || K > INT32_MAX || n > INT32_MAX) return RAD_E_INVAL;
+    auto h = std::make_shared<std::vector<float>>((size_t)(K * K));
+    float* s = h->data();
+    mean_gram(rows, n, K, s);
+    const float keep = (float)(1.0 - gram_shrinkage(rows, n, K, s));
+    double trace = 0;
+    for (int64_t i = 0; i < K; ++i) trace += s[i * K + i];
+    if (!std::isfinite(trace) || !(trace > 0)) return RAD_E_INVAL;
+    for (int64_t i = 0; i < K; ++i) {
+        const float d = s[i * K + i];
+#ifdef _OPENMP
+#pragma omp simd
+#endif
+        for (int64_t j = 0; j < K; ++j) s[i * K + j] *= keep;
+        s[i * K + i] = d;
+    }
+    std::lock_guard<std::mutex> lk(r.mu);
+    r.g[stem] = std::move(h);
+    return RAD_OK;
+}
+
 int calib_sum(const char* dir, const std::string& stem, int64_t K, int64_t domain,
               std::vector<double>* acc) {
+    if (const Gram own = row_gram(stem)) {
+        const bool tiles = domain == 0 ||
+                           (domain >= 2 && (domain & (domain - 1)) == 0 && K % domain == 0);
+        if ((int64_t)own->size() != K * K || !tiles) {
+            std::fprintf(stderr, "libquant: the calibration rows given for '%s' do not fit K=%lld in "
+                                 "domain %lld\n", stem.c_str(), (long long)K, (long long)domain);
+            return 0;
+        }
+        std::vector<double> h(own->begin(), own->end());
+        if (domain != 0) {
+            rotate_gram(h, K, domain);
+            for (double& x : h) x = (double)(float)x;
+        }
+        if (acc->empty()) acc->swap(h);
+        else for (size_t i = 0; i < h.size(); ++i) (*acc)[i] += h[i];
+        return 1;
+    }
     /* Sum every rank's file. Under expert parallelism a rank's `down` Hessian covers only tokens
      * routed to its own experts, so no single file holds the layer's distribution. The gate_up
      * files are duplicated across ranks; summing them scales H by the rank count, which every
@@ -365,8 +544,9 @@ int calib_sum(const char* dir, const std::string& stem, int64_t K, int64_t domai
 std::string calib_resolve(const char* dir, const char* name, int64_t K) {
     const std::string pooled = calib_stem(name);
     const std::string own = own_stem(name);
+    if (own != pooled && row_gram(own)) return own;
     if (!dir || !*dir || own == pooled) return pooled;
-    const int64_t rows = calib_rows(dir, own);
+    const int64_t rows = calib_rows(dir, own, K);
     if (rows >= kOwnRowsPerK * K) return own;
     if (rows >= 0)
         std::fprintf(stderr, "libquant: '%s' was routed %lld calibration rows, fewer than %lld; it "
@@ -376,7 +556,9 @@ std::string calib_resolve(const char* dir, const char* name, int64_t K) {
 }
 
 Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, const char* who) {
-    if (!dir || !*dir || !name || !*name || K <= 0) return nullptr;
+    if (!name || !*name || K <= 0) return nullptr;
+    if (!dir) dir = "";
+    if (!*dir && !row_gram(own_stem(name))) return nullptr;
     const std::string stem = calib_resolve(dir, name, K);
     int found = 0;
     auto read = [&]() -> Gram {
@@ -393,28 +575,37 @@ Gram calib_gram(const char* dir, const char* name, int64_t K, int64_t domain, co
         for (size_t i = 0; i < acc.size(); ++i) (*h)[i] = (float)acc[i];
         return h;
     };
-    if (stem != calib_stem(name)) return read();
+    if (stem != calib_stem(name) || row_gram(own_stem(name))) return read();
 
     const std::string key = std::string(dir) + "|" + stem + "|" + std::to_string(K) + "|" +
                             std::to_string(domain);
     GramCache& c = gram_cache();
-    std::lock_guard<std::mutex> lk(c.mu);
-    auto it = c.g.find(key);
-    if (it != c.g.end()) {
-        if (!it->second) note_miss(name);   /* the stderr line was written once per stem; this
-                                               weight's fit is missing too, per weight */
-        return it->second;
+    std::shared_ptr<GramSlot> slot;
+    {
+        std::lock_guard<std::mutex> lk(c.mu);
+        auto it = c.g.find(key);
+        if (it == c.g.end()) {
+            while (c.order.size() >= kGrams) {
+                c.g.erase(c.order.front());
+                c.order.pop_front();
+            }
+            it = c.g.emplace(key, std::make_shared<GramSlot>()).first;
+            c.order.push_back(key);
+        }
+        slot = it->second;
+    }
+    std::lock_guard<std::mutex> slk(slot->mu);
+    if (slot->done) {
+        if (!slot->g) note_miss(name);   /* the stderr line was written once per stem; this
+                                            weight's fit is missing too, per weight */
+        return slot->g;
     }
     Gram h = read();
     if (h)
         std::fprintf(stderr, "libquant: %s reads '%s' against %d calibration file(s), K=%lld\n",
                      who, stem.c_str(), found, (long long)K);
-    while (c.order.size() >= kGrams) {
-        c.g.erase(c.order.front());
-        c.order.pop_front();
-    }
-    c.g.emplace(key, h);
-    c.order.push_back(key);
+    slot->g = h;
+    slot->done = true;
     return h;
 }
 

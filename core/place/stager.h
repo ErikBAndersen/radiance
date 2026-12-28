@@ -6,10 +6,8 @@
  * An expert the slab has no room for lives in the pinned host pool, and a GEMM that routes to it
  * reads it across the link in place (Site::DeviceZeroCopy). That suits decode, which reads a few
  * experts per step from the host. A prefill chunk routes to nearly every expert of every layer, so
- * each layer's whole pooled part (~85 MB per card on Qwen3.8-Flash-Next) crosses the link inside
- * its two GEMMs, on the critical path, while the rest of the layer leaves the link idle. With
- * r4d_selftest --perfmoe, a 2048-token gate_up GEMM takes 1.53 ms with every expert on the card
- * and 4.34 ms with the coldest 13% in host memory.
+ * each layer's entire pooled share crosses the link inside its MoE GEMMs on the critical path while
+ * the rest of the layer leaves the link idle.
  *
  * So for large enough steps the stager copies the pooled experts of the layers ahead into a VRAM
  * ring while earlier layers run, publishes the copies for each layer's ops, and publishes the host
@@ -32,12 +30,12 @@
  *
  * ---- why a ring, not two buffers ---------------------------------------------------------------
  *
- * Layers leave unequal parts off the card: at depth, with the KV cache's loan taken back, the last
- * third of a Qwen3.8-Flash-Next stack pools about twice the median layer. With two fixed buffers,
- * a light layer's copy finishes early and the engine idles, and a heavy layer's copy delays every
- * layer after it. The ring packs each layer at its own size, so copies run ahead through light
- * layers and heavy ones start early. A layer staged beyond the next one takes at most half the
- * ring, so the next layer always has the room two buffers would give it.
+ * Layers leave unequal parts off the card: as KV usage grows and reclaims lent slots, late
+ * layers can pool roughly twice the median layer's share. With two fixed buffers, a light layer's
+ * copy finishes early and the link idles, while a heavy layer's copy delays every layer after it.
+ * The ring packs each layer at its own size, so copies run ahead through light layers and heavy
+ * ones start early. A layer staged beyond the next one takes at most half the ring, so the next
+ * layer always has the room two buffers would give it.
  *
  * ---- order and safety --------------------------------------------------------------------------
  *
@@ -62,9 +60,8 @@
  *
  * A layer's copies are released once the compute stream reaches the MoE of the layer kLead before
  * it (an event recorded at that layer's first op), not as soon as the ring has room: copies that
- * land long before use slow the layers they overlap. On Qwen3.8-Flash-Next TP2, unpaced copies
- * cost a 26K-token prompt 0.6% and one layer ahead cost a 160K-token prompt 2.4% (its heavy late
- * layers waited); three ahead covered the late layers at the least cost to short prompts.
+ * land long before use contend with the layers they overlap, while too short a lead stalls heavy
+ * late layers. A lead of three layers covers uneven late layers without excessive early link load.
  *
  * ---- the next step's first layers --------------------------------------------------------------
  *
@@ -338,11 +335,22 @@ private:
     int32_t  cur_ = -1;                          /* the layer whose ops are being issued */
     rad_op   cur_entry_ = RAD_NULL_HANDLE;       /* first op that entered cur_ */
 
+    struct PassKind {
+        int32_t draft = 0;
+        int32_t gen = 0;
+        int32_t enc = 0;
+        bool operator<(const PassKind& o) const {
+            if (draft != o.draft) return draft < o.draft;
+            if (gen != o.gen) return gen < o.gen;
+            return enc < o.enc;
+        }
+    };
+
     bool     armed_ = false;
     bool     first_op_ = false;
-    int32_t  pass_kind_ = 0;
+    PassKind pass_kind_{};
     int32_t  last_issued_ = -1;
-    std::map<int32_t, int32_t> pass_last_;   /* by draft_pass: the last op such a pass issued */
+    std::map<PassKind, int32_t> pass_last_;   /* by pass kind: the last op such a pass issued */
     int64_t  whole_rows_ = 0;
     bool     whole_ = false;                 /* this pass reads every layer whole (whole_rows) */
     bool     deposit_ = true;                /* false during pure prefill to avoid pool churn */
@@ -380,9 +388,20 @@ public:
 
 private:
     using Layer = StagedLayer;
+    struct PassKey {
+        int32_t draft = 0;
+        int32_t gen = 0;
+        int32_t enc = 0;
+        bool operator<(const PassKey& o) const {
+            if (draft != o.draft) return draft < o.draft;
+            if (gen != o.gen) return gen < o.gen;
+            return enc < o.enc;
+        }
+    };
     std::vector<Layer>   layers_;
     std::vector<int32_t> first_of_;
     std::vector<int32_t> last_of_;
+    std::vector<int32_t> span_of_;
 
     Mover*   mover_ = nullptr;
     RadEvent done_[2] = { nullptr, nullptr };
@@ -398,8 +417,8 @@ private:
     bool     first_op_ = false;
     bool     hit_ = false;
     bool     may_use_ = true;
-    uint64_t pass_key_ = 0;
-    std::map<uint64_t, bool> pass_uses_;
+    PassKey  pass_key_{};
+    std::map<PassKey, bool> pass_uses_;
 
     int start(int32_t li, bool* resync);
     int release_slot(int b, RadStream s, bool* resync);

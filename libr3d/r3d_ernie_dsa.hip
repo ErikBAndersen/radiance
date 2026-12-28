@@ -23,7 +23,8 @@
  *     fallback at every other geometry and serves all of them here, at the row's band: same
  *     online softmax, same f32 partials and split merge, same arithmetic the oracle checks.
  *
- * dsa_index_store, dsa_token_select (the radix top-k, pure integer) and the sparse wave kernels
+ * dsa_index_store, dsa_token_select (single-block radix top-k plus the split long-context path)
+ * and the sparse wave kernels
  * port verbatim but for the launch path (r4d_emit -> DSA_EMIT), the helper renames (r4d_wave_sum
  * -> wave_sum, r4d_wave_prefix_u32 -> wave_prefix_u32) and the wave suffix scan, which libr3d
  * keeps in its halo header and is restated here as a local helper (the same DPP butterflies).
@@ -391,6 +392,252 @@ __device__ __forceinline__ void sel_counts_before(const uint32_t* wsum, int lane
     const int w        = __builtin_amdgcn_readfirstlane(wave);
     *before = (uint32_t)__builtin_amdgcn_readlane((int)(inc - c), w);
     *total  = (uint32_t)__builtin_amdgcn_readlane((int)inc, kSelWaves - 1);
+}
+
+/* Long-context split radix selection (4096-token chunks).
+ * Each row's workspace holds pass state, one 256-bin histogram per chunk,
+ * then counts above and at the threshold. Scanning the counts in chunk
+ * order keeps the same causal tie break as the single-block path. */
+constexpr int kSpThreads = 256;
+constexpr int kSpChunk   = 4096;
+constexpr int kSpItems   = kSpChunk / kSpThreads;
+constexpr int kSpState   = 8;
+constexpr int kSpGroup   = 64;
+constexpr long kSpMaxChunks = (1l << 20) / kSpChunk;
+
+static inline long sp_stride(long cmax) { return kSpState + 256 * cmax + 2 * cmax; }
+static inline long sp_cmax(long nb, long bs) { return (nb * bs + kSpChunk - 1) / kSpChunk; }
+static inline bool sel_split(long M, long nb, long bs, long win) {
+    return win == 0 && M <= kSpGroup && sp_cmax(nb, bs) >= 4;
+}
+
+__device__ __forceinline__ uint32_t sp_key(const float* sc, const int32_t* tb, int bs, long bt_cs,
+                                           int tok) {
+    const int32_t pg = tb[(long)(tok / bs) * bt_cs];
+    const int32_t slot = (pg >= 0) ? (int32_t)((long)pg * bs + (tok % bs)) : -1;
+    return dsa_keyof(sc ? sc[tok] : 0.0f, slot);
+}
+
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_init_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ pos,
+    const int32_t* __restrict__ cu, uint32_t* __restrict__ ws, long stride,
+    int nb, int bs, int topk, int win, int nseq, int s_cols, long pos_s, long cu_s) {
+    const int m  = (int)blockIdx.x;
+    if (threadIdx.x != 0) return;
+    uint32_t* st = ws + (long)m * stride;
+    int seq = -1;
+    for (int i = 0; i < nseq; ++i)
+        if (m >= cu[(long)i * cu_s] && m < cu[(long)(i + 1) * cu_s]) seq = i;
+    const int p = (seq >= 0) ? pos[(long)m * pos_s] : -1;
+    int rem = 0;
+    if (seq >= 0 && p >= 0) {
+        const long max_tok = (long)nb * bs;
+        const long win_lo  = max(0L, (long)p - win + 1);
+        const long sc_lim  = scores ? min((long)s_cols, max_tok) : max_tok;
+        rem = (int)min(min(win_lo, sc_lim), (long)INT_MAX);
+    }
+    st[0] = (uint32_t)seq;
+    st[1] = (uint32_t)rem;
+    st[2] = 0u;
+    st[3] = (uint32_t)topk;
+    st[6] = (rem <= topk) ? 1u : 0u;
+    st[7] = 0u;
+}
+
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_hist_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
+    long stride, long cmax, int bs, long bt_rs, long bt_cs, long s_ld, int sh) {
+    __shared__ uint32_t h[256];
+    const int c = (int)blockIdx.x, m = (int)blockIdx.y, t = (int)threadIdx.x;
+    uint32_t* st = ws + (long)m * stride;
+    const int rem = (int)st[1];
+    if (st[6] || c * kSpChunk >= rem) return;
+    const int seq = (int)st[0];
+    const uint32_t fixed = st[2];
+    const uint32_t mask  = (sh == 24) ? 0u : (0xFFFFFFFFu << (sh + 8));
+    const float* sc = scores ? scores + (long)m * s_ld : nullptr;
+    const int32_t* tb = bt + (long)seq * bt_rs;
+    const int b_lo = c * kSpChunk, b_hi = min(rem, b_lo + kSpChunk);
+
+    h[t] = 0u;
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < kSpItems; ++u) {
+        const int b = b_lo + u * kSpThreads + t;
+        if (b < b_hi) {
+            const uint32_t k = sp_key(sc, tb, bs, bt_cs, b);
+            if (k != 0u && (k & mask) == (fixed & mask)) atomicAdd(&h[(k >> sh) & 255u], 1u);
+        }
+    }
+    __syncthreads();
+    ws[(long)m * stride + kSpState + (long)c * 256 + t] = h[t];
+}
+
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
+    uint32_t* __restrict__ ws, long stride, int sh) {
+    __shared__ uint32_t tot[256], suf[256], wsum[kSelWaves];
+    const int m = (int)blockIdx.x, t = (int)threadIdx.x;
+    uint32_t* st = ws + (long)m * stride;
+    // Only lane zero reads the mutable pass state. Publish a snapshot in
+    // LDS before any wave can win and replace the global state for the next byte.
+    __shared__ uint32_t want, fixed, done;
+    if (t == 0) {
+        fixed = st[2];
+        want = st[3];
+        done = st[6];
+    }
+    __syncthreads();
+    if (done) return;
+    const int nch = ((int)st[1] + kSpChunk - 1) / kSpChunk;
+    uint32_t s = 0;
+    for (int c = 0; c < nch; ++c) s += ws[(long)m * stride + kSpState + (long)c * 256 + t];
+    tot[t] = s;
+    __syncthreads();
+    sel_bin_suffix(tot, suf, wsum);
+    if (sh == 24 && suf[0] <= want) {
+        if (t == 0) { st[2] = 0u; st[6] = 1u; }
+        return;
+    }
+    const uint32_t after = (t + 1 < 256) ? suf[t + 1] : 0u;
+    if (suf[t] >= want && after < want) {
+        st[2] = fixed | ((uint32_t)t << sh);
+        st[3] = want - after;
+    }
+}
+
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_cnt_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
+    long stride, long cmax, int topk, int bs, long bt_rs, long bt_cs, long s_ld) {
+    __shared__ uint32_t ch_h, ch_e;
+    const int c = (int)blockIdx.x, m = (int)blockIdx.y, t = (int)threadIdx.x;
+    uint32_t* st = ws + (long)m * stride;
+    uint32_t* cnt_h = st + kSpState + 256 * cmax;
+    uint32_t* cnt_e = cnt_h + cmax;
+    const int rem = (int)st[1];
+    if (c * kSpChunk >= rem) {
+        if (t == 0) { cnt_h[c] = 0u; cnt_e[c] = 0u; }
+        return;
+    }
+    const int seq = (int)st[0];
+    const uint32_t T = st[2];
+    const float* sc = scores ? scores + (long)m * s_ld : nullptr;
+    const int32_t* tb = bt + (long)seq * bt_rs;
+    const int b_lo = c * kSpChunk, b_hi = min(rem, b_lo + kSpChunk);
+    const bool all = rem <= topk;
+    if (t == 0) { ch_h = 0u; ch_e = 0u; }
+    __syncthreads();
+    uint32_t lh = 0, le = 0;
+#pragma unroll
+    for (int u = 0; u < kSpItems; ++u) {
+        const int b = b_lo + u * kSpThreads + t;
+        if (b < b_hi) {
+            const uint32_t k = sp_key(sc, tb, bs, bt_cs, b);
+            lh += (k != 0u && (all || k > T)) ? 1u : 0u;
+            le += (k != 0u && !all && k == T) ? 1u : 0u;
+        }
+    }
+    atomicAdd(&ch_h, lh);
+    atomicAdd(&ch_e, le);
+    __syncthreads();
+    if (t == 0) { cnt_h[c] = ch_h; cnt_e[c] = ch_e; }
+}
+
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_scan_kernel(
+    uint32_t* __restrict__ ws, long stride, long cmax) {
+    const int m = (int)blockIdx.x;
+    if (threadIdx.x != 0) return;
+    uint32_t* st = ws + (long)m * stride;
+    uint32_t* cnt_h = st + kSpState + 256 * cmax;
+    uint32_t* cnt_e = cnt_h + cmax;
+    uint32_t ah = 0, ae = 0;
+    for (long c = 0; c < cmax; ++c) {
+        const uint32_t h = cnt_h[c], e = cnt_e[c];
+        cnt_h[c] = ah;
+        cnt_e[c] = ae;
+        ah += h;
+        ae += e;
+    }
+    st[7] = ah;
+}
+
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_write_kernel(
+    const float* __restrict__ scores, const int32_t* __restrict__ bt, uint32_t* __restrict__ ws,
+    long stride, long cmax, int topk, int bs, long bt_rs, long bt_cs, long s_ld,
+    int32_t* __restrict__ slots, long o_ld) {
+    __shared__ uint32_t wh[kSpItems * kSelWaves], we[kSpItems * kSelWaves];
+    const int c = (int)blockIdx.x, m = (int)blockIdx.y, t = (int)threadIdx.x;
+    const int lane = t & 31, wave = t >> 5;
+    uint32_t* st = ws + (long)m * stride;
+    const int rem = (int)st[1];
+    if (c * kSpChunk >= rem) return;
+    uint32_t* cnt_h = st + kSpState + 256 * cmax;
+    uint32_t* cnt_e = cnt_h + cmax;
+    const int seq = (int)st[0];
+    const uint32_t T = st[2], need = st[3];
+    const bool all = rem <= topk;
+    const float* sc = scores ? scores + (long)m * s_ld : nullptr;
+    const int32_t* ptb = bt + (long)seq * bt_rs;
+    int32_t* ou = slots + (long)m * o_ld;
+    const int b_lo = c * kSpChunk, b_hi = min(rem, b_lo + kSpChunk);
+
+    uint32_t mh[kSpItems], me[kSpItems];
+#pragma unroll
+    for (int u = 0; u < kSpItems; ++u) {
+        const int b = b_lo + u * kSpThreads + t;
+        uint32_t k = 0u;
+        if (b < b_hi) k = sp_key(sc, ptb, bs, bt_cs, b);
+        const bool hi = (k != 0u) && (all || k > T);
+        const bool eq = (k != 0u) && !all && (k == T);
+        mh[u] = (uint32_t)__ballot(hi);
+        me[u] = (uint32_t)__ballot(eq);
+        if (lane == 0) {
+            wh[u * kSelWaves + wave] = (uint32_t)__popc(mh[u]);
+            we[u * kSelWaves + wave] = (uint32_t)__popc(me[u]);
+        }
+    }
+    __syncthreads();
+    uint32_t run_h = cnt_h[c], run_e = cnt_e[c];
+    const uint32_t below = (1u << lane) - 1u;
+#pragma unroll
+    for (int u = 0; u < kSpItems; ++u) {
+        uint32_t off_h = 0, off_e = 0, tot_h = 0, tot_e = 0;
+        for (int w = 0; w < kSelWaves; ++w) {
+            const uint32_t ch = wh[u * kSelWaves + w], ce = we[u * kSelWaves + w];
+            if (w < wave) { off_h += ch; off_e += ce; }
+            tot_h += ch;
+            tot_e += ce;
+        }
+        const int b = b_lo + u * kSpThreads + t;
+        if (b < b_hi) {
+            const bool hi = (mh[u] >> lane) & 1u;
+            const bool eq = (me[u] >> lane) & 1u;
+            const uint32_t rh = run_h + off_h + (uint32_t)__popc(mh[u] & below);
+            const uint32_t re = run_e + off_e + (uint32_t)__popc(me[u] & below);
+            if (hi && rh < (uint32_t)topk) {
+                const int32_t pg = ptb[(long)(b / bs) * bt_cs];
+                ou[rh] = (pg >= 0) ? (int32_t)((long)pg * bs + (b % bs)) : -1;
+            }
+            if (eq && re < need) {
+                const int32_t pg = ptb[(long)(b / bs) * bt_cs];
+                ou[(uint32_t)topk - need + re] = (pg >= 0) ? (int32_t)((long)pg * bs + (b % bs)) : -1;
+            }
+        }
+        run_h += tot_h;
+        run_e += tot_e;
+    }
+}
+
+__global__ __launch_bounds__(kSpThreads) void dsa_sel_fin_kernel(
+    uint32_t* __restrict__ ws, long stride, int topk, int32_t* __restrict__ slots,
+    int32_t* __restrict__ length, long o_ld, long len_s) {
+    const int m = (int)blockIdx.x, t = (int)threadIdx.x;
+    uint32_t* st = ws + (long)m * stride;
+    const int rem = (int)st[1];
+    const uint32_t T = st[2];
+    const uint32_t total = (rem > topk && T != 0u) ? (uint32_t)topk : st[7];
+    int32_t* ou = slots + (long)m * o_ld;
+    for (long i = (long)total + t; i < (long)topk; i += kSpThreads) ou[i] = -1;
+    if (t == 0) length[(long)m * len_s] = (int32_t)total;
 }
 
 __global__ __launch_bounds__(kSelThreads) void dsa_token_select_kernel(
@@ -990,6 +1237,15 @@ extern "C" int r3d_rad_dsa_token_score(const RadArgs* a, RadStream s) {
 #undef TOKEN_SCORE_LAUNCH
 }
 
+extern "C" int64_t r3d_rad_dsa_token_select_scratch(const RadArgs* a) {
+    const long M   = (long)r3d_geti_or(a, "M", 0);
+    const long win = (long)r3d_geti_or(a, "window", -1);
+    // The engine sizes at the prefill bound (e.g. 256 rows at 262K), while
+    // individual decode launches use the split path for at most kSpGroup rows.
+    if (win != 0 || M < 1) return 0;
+    return (int64_t)std::min<long>(M, kSpGroup) * sp_stride(kSpMaxChunks) * 4;
+}
+
 extern "C" int r3d_rad_dsa_token_select(const RadArgs* a, RadStream s) {
     if (!a || !a->t || a->n_t < 6) return RAD_E_INVAL;
     const RadTensor* scores = r3d_opt(a, 0);
@@ -1011,7 +1267,7 @@ extern "C" int r3d_rad_dsa_token_select(const RadArgs* a, RadStream s) {
     const long win    = (long)r3d_geti_or(a, "window", -1);
     const long bs     = (long)r3d_geti_or(a, "block_size", 0);
     const long seqs_p = (long)r3d_geti_or(a, "seqs", 0);
-    if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || topk < 1 || win < 0 || bs < 1 || seqs_p < 1)
+    if (M_t < 1 || M_p < 1 || M < 1 || M > 65535 || topk < 1 || topk > INT_MAX || win < 0 || bs < 1 || seqs_p < 1)
         return RAD_E_SHAPE;
 
     if (bt->rank != 2 || bt->shape[0] < 1 || bt->shape[0] > INT_MAX || bt->shape[1] < 1 ||
@@ -1041,10 +1297,40 @@ extern "C" int r3d_rad_dsa_token_select(const RadArgs* a, RadStream s) {
                    scores->stride[1] != 1 || scores->stride[0] < scores->shape[1]))
         return RAD_E_SHAPE;
 
+    if (bt->shape[1] > INT_MAX / bs) return RAD_E_SHAPE;
     const long max_tok = bt->shape[1] * bs;
     const long sc_lim  = scores ? std::min<long>(scores->shape[1], max_tok) : max_tok;
     int cap = (M <= kSelMaxM) ? select_lds_cap() : 0;
     if ((long)cap > sc_lim) cap = (int)sc_lim;
+
+    const long nb = (long)bt->shape[1];
+    const long chunks = sp_cmax(nb, bs);
+    const long stride = sp_stride(chunks);
+    if (sel_split(M, nb, bs, win) && chunks <= kSpMaxChunks && a->scratch &&
+        a->scratch_bytes >= M * stride * 4) {
+        auto* ws = (uint32_t*)a->scratch;
+        const auto* sc = scores ? (const float*)scores->data : nullptr;
+        const long ld = scores ? (long)scores->stride[0] : 0;
+        const auto* table = (const int32_t*)bt->data;
+        const long rs = bt->stride[0], cs = bt->stride[1];
+        const dim3 rows((unsigned)M), grid((unsigned)chunks, (unsigned)M), block(kSpThreads);
+        DSA_EMIT(s, dsa_sel_init_kernel, rows, block, sc, (const int32_t*)pos->data,
+                 (const int32_t*)cu->data, ws, stride, (int)nb, (int)bs, (int)topk, (int)win,
+                 (int)bt->shape[0], (int)sc_lim, pos->stride[0], cu->stride[0]);
+        for (int sh = 24; sh >= 0; sh -= 8) {
+            DSA_EMIT(s, dsa_sel_hist_kernel, grid, block, sc, table, ws, stride, chunks,
+                     (int)bs, rs, cs, ld, sh);
+            DSA_EMIT(s, dsa_sel_choose_kernel, rows, block, ws, stride, sh);
+        }
+        DSA_EMIT(s, dsa_sel_cnt_kernel, grid, block, sc, table, ws, stride, chunks,
+                 (int)topk, (int)bs, rs, cs, ld);
+        DSA_EMIT(s, dsa_sel_scan_kernel, rows, block, ws, stride, chunks);
+        DSA_EMIT(s, dsa_sel_write_kernel, grid, block, sc, table, ws, stride, chunks,
+                 (int)topk, (int)bs, rs, cs, ld, (int32_t*)slots->data, slots->stride[0]);
+        DSA_EMIT(s, dsa_sel_fin_kernel, rows, block, ws, stride, (int)topk,
+                 (int32_t*)slots->data, (int32_t*)length->data, slots->stride[0], length->stride[0]);
+        return RAD_OK;
+    }
 
     DSA_EMIT_S(s, dsa_token_select_kernel, dim3((unsigned)M), dim3(kSelThreads),
                (size_t)cap * sizeof(uint32_t),

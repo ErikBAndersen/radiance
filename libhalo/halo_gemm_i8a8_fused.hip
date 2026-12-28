@@ -354,9 +354,14 @@ __device__ __forceinline__ void i8_wmma_fused_body(
 #pragma unroll
     for (int t = 0; t < MT; ++t) tmp[t] = (v8i_)0;
 
+    /* Flip adjacent 128-K (2,048 B = 8-channel) groups per ((tile) ^ ks) parity so waves
+     * spread across all 16 LPDDR5X channels when K % 256 == 0 while keeping activation L2
+     * locality tight and zero modulo/branch overhead. */
+    const int half128 = (ngroups & 1) == 0 ? (((ns >> 4) ^ ks) & 1) : 0;
     for (int g = 0; g < ngroups; ++g) {
-        const int k0 = g * 128;
-        const int gabs = (kbase >> 7) + g;
+        const int gp = g ^ half128;
+        const int k0 = gp * 128;
+        const int gabs = (kbase >> 7) + gp;
         uint4 lo2[4], hi2[4];
 #pragma unroll
         for (int c2 = 0; c2 < 2; ++c2) {

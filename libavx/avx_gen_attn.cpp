@@ -50,7 +50,7 @@ struct Geo {
     const RadTensor *q, *k, *v, *kv, *bt, *su, *cu, *o, *kdes, *vdes, *k8, *ks;
     bool i8;
     int causal;
-    int64_t hd, gqa, kvh, qh, n_seq, bs, max_blocks, bt_rs, bt_cs;
+    int64_t hd, gqa, kvh, qh, n_seq, bs, max_blocks, bt_rs, bt_cs, n_blocks;
     int64_t q_rs, k_rs, v_rs, o_rs, k8_rs, ks_rs, sb, sh, so;
     int64_t rows_total;    /* the fp8 P.V form's rows */
     float scale;
@@ -75,23 +75,32 @@ struct Seq {
 /* libref's per-row int8 rule: codes into `code` (may be `x`), the scale returned. */
 inline float q8_row(const float* x, int64_t n, float* code) {
     const float am = row_amax(x, n);
-    const float sc = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
-    const float inv = 1.0f / sc;
+    float sc = am > 0.0f ? am * (1.0f / 127.0f) : 1.0f;
+    float inv = (sc > 0.0f && std::isfinite(sc)) ? 1.0f / sc : 0.0f;
+    if (!std::isfinite(inv)) { sc = 1.0f; inv = 0.0f; }
     const vf vi = vf_set1(inv), lo = vf_set1(-127.0f), hi = vf_set1(127.0f);
     int64_t d = 0;
 #if AVX_LEVEL >= 1
     for (; d + VF_N <= n; d += VF_N) {
-        const vf c = vf_min(vf_max(vf_mul(vf_loadu(x + d), vi), lo), hi);
+        const vf c = vf_min(hi, vf_max(lo, vf_mul(vf_loadu(x + d), vi)));
 #if AVX_LEVEL == 3
-        vf_storeu(code + d, _mm512_roundscale_ps(c, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __mmask16 ord = _mm512_cmp_ps_mask(c, c, _CMP_ORD_Q);
+        vf_storeu(code + d,
+                  _mm512_maskz_roundscale_ps(ord, c, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 #else
-        vf_storeu(code + d, _mm256_round_ps(c, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+        const __m256 ord = _mm256_cmp_ps(c, c, _CMP_ORD_Q);
+        vf_storeu(code + d,
+                  _mm256_and_ps(_mm256_round_ps(c, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                                ord));
 #endif
     }
 #else
     (void)vi; (void)lo; (void)hi;
 #endif
-    for (; d < n; ++d) code[d] = std::rint(std::min(std::max(x[d] * inv, -127.0f), 127.0f));
+    for (; d < n; ++d) {
+        const float v = x[d] * inv;
+        code[d] = std::isnan(v) ? 0.0f : std::rint(std::min(std::max(v, -127.0f), 127.0f));
+    }
     return sc;
 }
 
@@ -101,7 +110,7 @@ void key_f32(const Geo& g, const Seq& q, int64_t j, bool val, float* out) {
     const int64_t hd = g.hd;
     if (j < q.P) {
         const int64_t blk = ldi(g.bt, q.s * g.bt_rs + (j / g.bs) * g.bt_cs);
-        if (blk < 0) {
+        if (blk < 0 || (g.n_blocks > 0 && blk >= g.n_blocks)) {
             for (int64_t d = 0; d < hd; ++d) out[d] = 0.0f;
             return;
         }
@@ -374,7 +383,7 @@ float key_bf16(const Geo& g, const Seq& q, int64_t j, bool val, uint16_t* out, f
     const uint16_t* src = nullptr;
     if (j < q.P) {
         const int64_t blk = ldi(g.bt, q.s * g.bt_rs + (j / g.bs) * g.bt_cs);
-        if (blk >= 0)
+        if (blk >= 0 && (g.n_blocks <= 0 || blk < g.n_blocks))
             src = (const uint16_t*)g.kv->data + blk * g.sb + q.kh * g.sh + (j % g.bs) * g.so +
                   (val ? hd : 0);
     } else {
@@ -541,14 +550,12 @@ PS_BF16 void task_bf16(const Geo& g, const Seq& q, const uint8_t* pack, int64_t 
 }
 #endif
 
-}  /* namespace */
-
 /* ------------------------------------------------------------------ attn_prefix_self, fp8 P.V */
 /* libref's fp8 P.V form, prefix-free, row by row: every score (bf16 or int8 form, libref's
  * order), the max, then p = exp(s - max) in f64 rounded to f32, w = e4m3(448 p), and
  * o = (sum w v) v_scale / (448 sum p), sums in key order. Two passes, as libref's, because the
  * weights are rounded against the row's final max. */
-static int ps_pv8(const Geo& g, const RadTensor* vsc) {
+int ps_pv8(const Geo& g, const RadTensor* vsc) {
     const int64_t hd = g.hd, qh = g.qh;
     AVX_PARALLEL_FOR_IF(g.rows_total * qh * hd >= AVX_PAR_MIN)
     for (int64_t idx = 0; idx < g.rows_total * qh; ++idx) {
@@ -557,6 +564,10 @@ static int ps_pv8(const Geo& g, const RadTensor* vsc) {
         while (s + 1 < g.n_seq && r >= cu_at(g.cu, s + 1)) ++s;
         const int64_t b0 = cu_at(g.cu, s), b1 = cu_at(g.cu, s + 1), i = r - b0;
         const int64_t nk = g.causal ? i + 1 : b1 - b0;
+        if (nk <= 0) {
+            for (int64_t d = 0; d < hd; ++d) stt(g.o, r * g.o_rs + h * hd + d, 0.0f);
+            continue;
+        }
         float* qf = scratch_f32((size_t)(3 * hd + nk));
         float* kf = qf + hd;
         float* acc = kf + hd;
@@ -587,10 +598,14 @@ static int ps_pv8(const Geo& g, const RadTensor* vsc) {
             sc[j] = dot;
             mx = std::max(mx, dot);
         }
+        if (mx == -INFINITY) {
+            for (int64_t d = 0; d < hd; ++d) stt(g.o, r * g.o_rs + h * hd + d, 0.0f);
+            continue;
+        }
         for (int64_t d = 0; d < hd; ++d) acc[d] = 0.0f;
         float sum = 0.0f;
         for (int64_t j = 0; j < nk; ++j) {
-            const float p = (float)std::exp((double)(sc[j] - mx));
+            const float p = sc[j] == -INFINITY ? 0.0f : (float)std::exp((double)(sc[j] - mx));
             sum += p;
             const float w = e4m3_round(448.0f * p);
             const int64_t vb = (b0 + j) * g.v_rs + kh * hd;
@@ -603,11 +618,14 @@ static int ps_pv8(const Geo& g, const RadTensor* vsc) {
     return RAD_OK;
 }
 
+}  /* namespace */
+
 /* ------------------------------------------------------------------ attn_prefix_self */
 AVX_KERNEL(attn_prefix_self) {
-    if (a->n_t < 12) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 12) return RAD_E_INVAL;
     Geo g{};
     g.q = &a->t[0]; g.k = &a->t[1]; g.v = &a->t[2]; g.cu = &a->t[6]; g.o = &a->t[11];
+    if (!g.q->data || !g.k->data || !g.v->data || !g.cu->data || !g.o->data) return RAD_E_INVAL;
     /* The paged prefix, all three operands or none (every prefix empty). */
     g.kv = rad_arg_in(a, 3);
     g.bt = rad_arg_in(a, 4);
@@ -635,12 +653,31 @@ AVX_KERNEL(attn_prefix_self) {
     g.qh = g.kvh * g.gqa;
     g.n_seq = numel(g.cu) - 1;
     if (g.n_seq <= 0 || (g.su && numel(g.su) < g.n_seq)) return RAD_E_SHAPE;
-    if (cu_at(g.cu, g.n_seq) - cu_at(g.cu, 0) <= 0) return RAD_E_SHAPE;
+    if ((g.kdes && numel(g.kdes) < g.n_seq * g.kvh) ||
+        (g.vdes && numel(g.vdes) < g.n_seq * g.kvh))
+        return RAD_E_SHAPE;
+    const int64_t r_first = cu_at(g.cu, 0), r_end = cu_at(g.cu, g.n_seq);
+    if (r_first < 0 || r_end - r_first <= 0) return RAD_E_SHAPE;
+    for (int64_t s = 0; s < g.n_seq; ++s)
+        if (cu_at(g.cu, s) < 0 || cu_at(g.cu, s + 1) < cu_at(g.cu, s)) return RAD_E_SHAPE;
+    if (rows_of(g.q, g.qh * g.hd) < r_end || rows_of(g.o, g.qh * g.hd) < r_end ||
+        rows_of(g.v, g.kvh * g.hd) < r_end || (!g.i8 && rows_of(g.k, g.kvh * g.hd) < r_end) ||
+        (g.i8 && (rows_of(g.k8, g.kvh * g.hd) < r_end || rows_of(g.ks, g.kvh) < r_end)))
+        return RAD_E_SHAPE;
     g.max_blocks = !g.bt ? 0 : g.bt->rank >= 2 ? g.bt->shape[1] : numel(g.bt) / g.n_seq;
+    if (g.bt && g.bt->rank >= 2 && g.bt->shape[0] < g.n_seq) return RAD_E_SHAPE;
     g.bt_rs = g.bt && g.bt->rank >= 2 ? g.bt->stride[0] : g.max_blocks;
     g.bt_cs = g.bt && g.bt->rank >= 2 ? g.bt->stride[1] : 1;
-    for (int64_t s = 0; g.su && s < g.n_seq; ++s)
-        if (ldi(g.su, offlin(g.su, s)) > g.max_blocks * g.bs) return RAD_E_SHAPE;
+    g.n_blocks = g.kv && g.kv->rank == 4 ? g.kv->shape[0] : 0;
+    for (int64_t s = 0; g.su && s < g.n_seq; ++s) {
+        const int64_t P = ldi(g.su, offlin(g.su, s));
+        if (P < 0 || P > g.max_blocks * g.bs) return RAD_E_SHAPE;
+        const int64_t need_blk = (P + g.bs - 1) / g.bs;
+        for (int64_t bi = 0; bi < need_blk; ++bi) {
+            const int64_t blk = ldi(g.bt, s * g.bt_rs + bi * g.bt_cs);
+            if (blk >= g.n_blocks) return RAD_E_SHAPE;
+        }
+    }
     g.q_rs = row_stride(g.q, g.qh * g.hd);
     g.k_rs = row_stride(g.k, g.kvh * g.hd);
     g.v_rs = row_stride(g.v, g.kvh * g.hd);
@@ -651,13 +688,14 @@ AVX_KERNEL(attn_prefix_self) {
     g.scale = p_f32(a, "scale", 1.0f / std::sqrt((float)g.hd));
     /* The fp8 P.V form (libref's ref_attn_prefix_self): prefix-free, its own two-pass loop. */
     {
-        const RadTensor* vsc = a->n_t > 12 ? rad_arg_in(a, 12) : nullptr;
+        const RadTensor* vsc = rad_arg_in(a, 12);
         const char* pv = p_str(a, "pv", "bf16");
         const bool pv8 = std::strcmp(pv, "fp8") == 0;
         if ((!pv8 && std::strcmp(pv, "bf16") != 0) || pv8 != (vsc != nullptr)) return RAD_E_INVAL;
         if (pv8) {
             if (g.kv || g.kdes || g.vdes) return RAD_E_UNSUPPORTED;
-            g.rows_total = cu_at(g.cu, g.n_seq) - cu_at(g.cu, 0);
+            if (numel(vsc) < g.kvh * g.hd) return RAD_E_SHAPE;
+            g.rows_total = r_end - r_first;
             return ps_pv8(g, vsc);
         }
     }

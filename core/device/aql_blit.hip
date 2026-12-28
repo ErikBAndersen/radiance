@@ -109,12 +109,13 @@ __global__ __launch_bounds__(kThreads) void aql_copy1(const unsigned char* __res
 __global__ __launch_bounds__(kThreads) void aql_copy2d16(const u32x4* __restrict__ src,
                                                          u32x4* __restrict__ dst, uint64_t spitch16,
                                                          uint64_t dpitch16, uint64_t w16,
-                                                         uint64_t height) {
-    const uint64_t cstride = (uint64_t)gridDim.x * kThreads;
-    for (uint64_t r = blockIdx.y; r < height; r += gridDim.y) {
+                                                         uint64_t height, unsigned gx, unsigned gy) {
+    const uint64_t bx = blockIdx.x % gx, by = blockIdx.x / gx;
+    const uint64_t cstride = (uint64_t)gx * kThreads;
+    for (uint64_t r = by; r < height; r += gy) {
         const u32x4* s = src + r * spitch16;
         u32x4* d = dst + r * dpitch16;
-        for (uint64_t c = (uint64_t)blockIdx.x * kThreads + threadIdx.x; c < w16; c += cstride)
+        for (uint64_t c = bx * kThreads + threadIdx.x; c < w16; c += cstride)
             d[c] = s[c];
     }
 }
@@ -122,13 +123,15 @@ __global__ __launch_bounds__(kThreads) void aql_copy2d16(const u32x4* __restrict
 __global__ __launch_bounds__(kThreads) void r4dchain_copy2d16(const u32x4* __restrict__ src,
                                                               u32x4* __restrict__ dst,
                                                               uint64_t spitch16, uint64_t dpitch16,
-                                                              uint64_t w16, uint64_t height) {
+                                                              uint64_t w16, uint64_t height,
+                                                              unsigned gx, unsigned gy) {
     rad_chain_wait_vec();
-    const uint64_t cstride = (uint64_t)gridDim.x * kThreads;
-    for (uint64_t r = blockIdx.y; r < height; r += gridDim.y) {
+    const uint64_t bx = blockIdx.x % gx, by = blockIdx.x / gx;
+    const uint64_t cstride = (uint64_t)gx * kThreads;
+    for (uint64_t r = by; r < height; r += gy) {
         const u32x4* s = src + r * spitch16;
         u32x4* d = dst + r * dpitch16;
-        for (uint64_t c = (uint64_t)blockIdx.x * kThreads + threadIdx.x; c < w16; c += cstride)
+        for (uint64_t c = bx * kThreads + threadIdx.x; c < w16; c += cstride)
             d[c] = s[c];
     }
     rad_chain_done();
@@ -137,12 +140,14 @@ __global__ __launch_bounds__(kThreads) void r4dchain_copy2d16(const u32x4* __res
 __global__ __launch_bounds__(kThreads) void aql_copy2d1(const unsigned char* __restrict__ src,
                                                         unsigned char* __restrict__ dst,
                                                         uint64_t spitch, uint64_t dpitch,
-                                                        uint64_t width, uint64_t height) {
-    const uint64_t cstride = (uint64_t)gridDim.x * kThreads;
-    for (uint64_t r = blockIdx.y; r < height; r += gridDim.y) {
+                                                        uint64_t width, uint64_t height,
+                                                        unsigned gx, unsigned gy) {
+    const uint64_t bx = blockIdx.x % gx, by = blockIdx.x / gx;
+    const uint64_t cstride = (uint64_t)gx * kThreads;
+    for (uint64_t r = by; r < height; r += gy) {
         const unsigned char* s = src + r * spitch;
         unsigned char* d = dst + r * dpitch;
-        for (uint64_t c = (uint64_t)blockIdx.x * kThreads + threadIdx.x; c < width; c += cstride)
+        for (uint64_t c = bx * kThreads + threadIdx.x; c < width; c += cstride)
             d[c] = s[c];
     }
 }
@@ -232,12 +237,14 @@ template <bool F16>
 __global__ __launch_bounds__(kThreads) void aql_narrow2d8(const u32x4* __restrict__ src,
                                                           u32x4* __restrict__ dst,
                                                           uint64_t spitch16, uint64_t dpitch16,
-                                                          uint64_t n8, uint64_t height) {
-    const uint64_t cstride = (uint64_t)gridDim.x * kThreads;
-    for (uint64_t r = blockIdx.y; r < height; r += gridDim.y) {
+                                                          uint64_t n8, uint64_t height,
+                                                          unsigned gx, unsigned gy) {
+    const uint64_t bx = blockIdx.x % gx, by = blockIdx.x / gx;
+    const uint64_t cstride = (uint64_t)gx * kThreads;
+    for (uint64_t r = by; r < height; r += gy) {
         const u32x4* s = src + r * spitch16;
         u32x4* d = dst + r * dpitch16;
-        for (uint64_t c = (uint64_t)blockIdx.x * kThreads + threadIdx.x; c < n8; c += cstride) {
+        for (uint64_t c = bx * kThreads + threadIdx.x; c < n8; c += cstride) {
             const u32x4 a = s[2 * c], b = s[2 * c + 1];
             u32x4 o;
             o.x = cvt_narrow<F16>(a.x) | cvt_narrow<F16>(a.y) << 16;
@@ -253,12 +260,14 @@ template <bool F16>
 __global__ __launch_bounds__(kThreads) void aql_widen2d8(const u32x4* __restrict__ src,
                                                          u32x4* __restrict__ dst, uint64_t spitch16,
                                                          uint64_t dpitch16, uint64_t n8,
-                                                         uint64_t height) {
-    const uint64_t cstride = (uint64_t)gridDim.x * kThreads;
-    for (uint64_t r = blockIdx.y; r < height; r += gridDim.y) {
+                                                         uint64_t height, unsigned gx,
+                                                         unsigned gy) {
+    const uint64_t bx = blockIdx.x % gx, by = blockIdx.x / gx;
+    const uint64_t cstride = (uint64_t)gx * kThreads;
+    for (uint64_t r = by; r < height; r += gy) {
         const u32x4* s = src + r * spitch16;
         u32x4* d = dst + r * dpitch16;
-        for (uint64_t c = (uint64_t)blockIdx.x * kThreads + threadIdx.x; c < n8; c += cstride) {
+        for (uint64_t c = bx * kThreads + threadIdx.x; c < n8; c += cstride) {
             const u32x4 v = s[c];
             u32x4 a, b;
             a.x = cvt_widen<F16>(v.x & 0xffffu); a.y = cvt_widen<F16>(v.x >> 16);
@@ -275,12 +284,13 @@ template <bool NARROW, bool F16>
 __global__ __launch_bounds__(kThreads) void aql_cvt2d1(const unsigned char* __restrict__ src,
                                                        unsigned char* __restrict__ dst,
                                                        uint64_t spitch, uint64_t dpitch, uint64_t n,
-                                                       uint64_t height) {
-    const uint64_t cstride = (uint64_t)gridDim.x * kThreads;
-    for (uint64_t r = blockIdx.y; r < height; r += gridDim.y) {
+                                                       uint64_t height, unsigned gx, unsigned gy) {
+    const uint64_t bx = blockIdx.x % gx, by = blockIdx.x / gx;
+    const uint64_t cstride = (uint64_t)gx * kThreads;
+    for (uint64_t r = by; r < height; r += gy) {
         const unsigned char* s = src + r * spitch;
         unsigned char* d = dst + r * dpitch;
-        for (uint64_t c = (uint64_t)blockIdx.x * kThreads + threadIdx.x; c < n; c += cstride) {
+        for (uint64_t c = bx * kThreads + threadIdx.x; c < n; c += cstride) {
             if (NARROW) ((uint16_t*)d)[c] = (uint16_t)cvt_narrow<F16>(((const unsigned*)s)[c]);
             else        ((unsigned*)d)[c] = cvt_widen<F16>(((const uint16_t*)s)[c]);
         }
@@ -332,18 +342,21 @@ extern "C" int rad_aql_blit_copy2d(void* dst, uint64_t dpitch, const void* src, 
     const unsigned by = (unsigned)(height < 65535 ? height : 65535);
     if (aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | dpitch | spitch | width)) {
         const uint64_t w16 = width / 16;
-        if (rad_dev_chain_enabled() && height <= 64)
-            hipLaunchKernelGGL(r4dchain_copy2d16, dim3(blocks_for(w16, kThreads), by),
-                               dim3(kThreads), 0, s, (const u32x4*)src, (u32x4*)dst, spitch / 16,
-                               dpitch / 16, w16, height);
+        const unsigned gx = blocks_for(w16, kThreads);
+        const uint64_t total = (uint64_t)gx * by;
+        if (rad_dev_chain_enabled() && height <= 64 && total <= 256)
+            hipLaunchKernelGGL(r4dchain_copy2d16, dim3((unsigned)total), dim3(kThreads), 0, s,
+                               (const u32x4*)src, (u32x4*)dst, spitch / 16, dpitch / 16, w16,
+                               height, gx, by);
         else
-            hipLaunchKernelGGL(aql_copy2d16, dim3(blocks_for(w16, kThreads), by), dim3(kThreads),
-                               0, s, (const u32x4*)src, (u32x4*)dst, spitch / 16, dpitch / 16, w16,
-                               height);
+            hipLaunchKernelGGL(aql_copy2d16, dim3((unsigned)total), dim3(kThreads), 0, s,
+                               (const u32x4*)src, (u32x4*)dst, spitch / 16, dpitch / 16, w16,
+                               height, gx, by);
     } else {
-        hipLaunchKernelGGL(aql_copy2d1, dim3(blocks_for(width, kThreads), by), dim3(kThreads), 0, s,
+        const unsigned gx = blocks_for(width, kThreads);
+        hipLaunchKernelGGL(aql_copy2d1, dim3(gx * by), dim3(kThreads), 0, s,
                            (const unsigned char*)src, (unsigned char*)dst, spitch, dpitch, width,
-                           height);
+                           height, gx, by);
     }
     return launched();
 }
@@ -356,17 +369,19 @@ void launch_cvt2d(void* dst, uint64_t dpitch, const void* src, uint64_t spitch, 
     if (n % 8 == 0 &&
         aligned16((uint64_t)(uintptr_t)dst | (uint64_t)(uintptr_t)src | dpitch | spitch)) {
         const uint64_t n8 = n / 8;
-        const dim3 grid(blocks_for(n8, kThreads), by);
+        const unsigned gx = blocks_for(n8, kThreads);
+        const dim3 grid(gx * by);
         if (NARROW)
             hipLaunchKernelGGL(aql_narrow2d8<F16>, grid, dim3(kThreads), 0, s, (const u32x4*)src,
-                               (u32x4*)dst, spitch / 16, dpitch / 16, n8, height);
+                               (u32x4*)dst, spitch / 16, dpitch / 16, n8, height, gx, by);
         else
             hipLaunchKernelGGL(aql_widen2d8<F16>, grid, dim3(kThreads), 0, s, (const u32x4*)src,
-                               (u32x4*)dst, spitch / 16, dpitch / 16, n8, height);
+                               (u32x4*)dst, spitch / 16, dpitch / 16, n8, height, gx, by);
     } else {
-        hipLaunchKernelGGL((aql_cvt2d1<NARROW, F16>), dim3(blocks_for(n, kThreads), by),
-                           dim3(kThreads), 0, s, (const unsigned char*)src, (unsigned char*)dst,
-                           spitch, dpitch, n, height);
+        const unsigned gx = blocks_for(n, kThreads);
+        hipLaunchKernelGGL((aql_cvt2d1<NARROW, F16>), dim3(gx * by), dim3(kThreads), 0, s,
+                           (const unsigned char*)src, (unsigned char*)dst, spitch, dpitch, n,
+                           height, gx, by);
     }
 }
 }  // namespace

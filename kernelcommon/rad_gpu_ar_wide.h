@@ -57,8 +57,10 @@ __device__ __forceinline__ void RAD_ARW_F(from_f)(float v, __hip_bfloat16& o) { 
 // inside the handshake), 3 s_wait_storecnt 0.
 __device__ __forceinline__ void RAD_ARW_F(drain)(int drain) {
   if (drain == 1) __threadfence_system();
-  #if defined(__GFX12__)
+#if defined(__GFX12__)
   else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#elif defined(__GFX10__) || defined(__GFX11__)
+  else if (drain == 3) asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");
 #else
   else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
 #endif

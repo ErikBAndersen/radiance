@@ -167,6 +167,11 @@ __device__ __forceinline__ float halo_xor_lane(float v) {
     return __uint_as_float(halo_xor_lane_u32<N>(__float_as_uint(v)));
 }
 
+__device__ __forceinline__ float swap16_fi(float v) {
+    const int x = __float_as_int(v);
+    return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xFEDCBA98u, true, false));
+}
+
 // A 64-bit value's partner: the halves exchanged separately, as a 64-bit `__shfl_xor` does.
 template <int N>
 __device__ __forceinline__ unsigned long long halo_xor_lane_u64(unsigned long long v) {

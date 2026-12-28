@@ -161,6 +161,56 @@ void run_step(Built& x, const std::vector<int>& dq, const std::vector<int>& pq, 
     if (ops_out) *ops_out = issued_ops(x.b, c);
 }
 
+/* Replay the recorded bound updates and check every score's shift against its absolute row. */
+int64_t tp4_multi_cu_adds(int64_t T, int rank, bool mixed = false) {
+    const Geom g = sdsa_geom(false, 4, rank, T, 131072);
+    auto x = build(g, false);
+    if (!x) return -1;
+    Built& B = *x;
+    const int prefill = (int)T - (mixed ? 1 : 0);
+    const std::vector<int> pq = { prefill / 2, prefill - prefill / 2 };
+    auto k = kit(B.b, mixed ? std::vector<int>{ 1 } : std::vector<int>{}, pq,
+                 (int32_t)(131072 - pq[1]));
+    std::vector<std::vector<int32_t>> tables;
+    set_group_pitches(B, k.get(), tables);
+    RadCtx c;
+    c.b = &B.b;
+    c.batch = &k->b;
+    B.in.issue(&c, T);
+    B.blk[0].step(&c, &k->b);
+    if (!c.step_fail.empty()) return -1;
+    int64_t adds = 0, shift = 0, step = 0;
+    for (const RecIssue& is : c.issues) {
+        const RecOp* op = B.b.op_of(is.op);
+        if (op->op == "fill" && !is.opd.empty() && is.opd.back().kind == RAD_OPK_BUF &&
+            is.opd.back().handle == B.w.cu_step)
+            step = (int64_t)pflt(op, "value");
+        if (op->op == "add" && is.opd.size() == 3 && is.opd[2].kind == RAD_OPK_BUF &&
+            is.opd[2].handle == B.w.cu_part) {
+            ++adds;
+            if (is.opd[0].kind == RAD_OPK_RAW) {
+                CHECK(is.opd[0].raw == (const void*)k->b.cu_seqlens);
+                shift = step;
+            } else {
+                CHECK(is.opd[0].kind == RAD_OPK_BUF && is.opd[0].handle == B.w.cu_part);
+                shift += step;
+            }
+        }
+        if (op->op != "dsa_token_score") continue;
+        const int64_t r0 = (const int32_t*)is.opd[5].raw - k->b.positions;
+        const RadOperand& cu = is.opd[6];
+        if (r0 == 0) {
+            CHECK(cu.kind == RAD_OPK_RAW);
+        } else {
+            CHECK(cu.kind == RAD_OPK_BUF && cu.handle == B.w.cu_part);
+            CHECK_EQ(shift, -r0);
+        }
+    }
+    CHECK_LINT(B.b, &c);
+    check_schemas(B.b, c);
+    return adds;
+}
+
 }  // namespace
 
 /* The bf16 model at TP1: names, caches, the indexer's parameters, the attention's. */
@@ -347,6 +397,51 @@ TEST(sdsa_slices_scoring_past_the_plane) {
     int n_score = 0;
     for (const auto& o : ops) n_score += o == "dsa_token_score";
     CHECK_EQ(n_score, 2 * 1);
+}
+
+TEST(sdsa_tp4_multi_respects_score_plane_capacity) {
+    const Geom g = sdsa_geom(false, 4, 0, 4096, 2097152);
+    auto x = build(g, false);
+    REQUIRE(x);
+    Built& B = *x;
+    auto k = kit(B.b, {}, { 512, 512 }, 2097152 - 512);
+    std::vector<std::vector<int32_t>> tables;
+    set_group_pitches(B, k.get(), tables);
+    RadCtx c;
+    c.b = &B.b;
+    c.batch = &k->b;
+    B.in.issue(&c, 1024);
+    B.blk[0].step(&c, &k->b);
+    REQUIRE(c.step_fail.empty());
+
+    const int64_t score_elems = find_b(B.b, "sdsa.scores")->d.shape[0];
+    int n_score = 0;
+    for (const RecIssue& is : c.issues) {
+        const RecOp* op = B.b.op_of(is.op);
+        if (op->op == "dsa_token_score") {
+            ++n_score;
+            CHECK(is.opd[7].rows <= score_elems);
+        } else if (op->op == "dsa_token_select" && is.opd[0].kind == RAD_OPK_BUF &&
+                   is.opd[0].handle == B.w.scores) {
+            CHECK(is.opd[0].rows <= score_elems);
+        }
+    }
+    CHECK(n_score > 0);
+    CHECK_LINT(B.b, &c);
+    check_schemas(B.b, c);
+}
+
+TEST(sdsa_tp4_multi_cu_shifts_stay_exact_and_linear) {
+    for (int rank = 0; rank < 4; ++rank) {
+        const int64_t small = tp4_multi_cu_adds(16384, rank);
+        const int64_t large = tp4_multi_cu_adds(131072, rank);
+        CHECK(small > 0);
+        CHECK(large > 0);
+        /* Eight times the rows allows fixed tail work, but not quadratic bound rebuilds. */
+        CHECK(large <= small * 16);
+        CHECK(tp4_multi_cu_adds(4099, rank) > 0);
+        CHECK(tp4_multi_cu_adds(4099, rank, true) > 0);
+    }
 }
 
 /* A world that does not divide the 16 heads, or attention-zero ranks, is refused by name. */

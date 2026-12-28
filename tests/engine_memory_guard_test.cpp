@@ -4,9 +4,13 @@
 #include "engine_priv.h"
 #include "place/expert_memory.h"
 #include "gen/pass.h"
+#include "rad_plugin.h"
+#include "util/rowpool.h"
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -192,6 +196,50 @@ struct EngineMemoryTestAccess {
     }
     static int save_checkpoints(Engine& e) { return e.save_checkpoints(); }
     static int sync_rank0(Engine& e) { return rad_stream_sync(e.ranks_[0]->ctx.stream()); }
+
+    static int setup_asymmetric_flex_ranks(Engine& e, int64_t r0_mib, int64_t r1_mib) {
+        RAD_TRY(init(e, 2));
+        auto& alloc = rad::rad_malloc_allocator();
+        for (int i = 0; i < 2; ++i) {
+            auto& rk = *e.ranks_[(size_t)i];
+            rad::Config cfg;
+            cfg.vram_weights_mib = 1;
+            cfg.vram_kv_mib = i == 0 ? r0_mib : r1_mib;
+            cfg.max_ctx = 64;
+            cfg.max_seqs = 1;
+            cfg.checkpoint_slots = 0;
+            RAD_TRY(rk.pools.configure(cfg, 0, &alloc, &alloc));
+            const int64_t kv_bytes = (i == 0 ? r0_mib : r1_mib) << 20;
+            RAD_TRY(rk.pools.kv().commit(0, kv_bytes));
+            std::vector<KVGroupInfo> groups(2);
+            groups[1].name = "full";
+            groups[1].decl.kind = RAD_KV_FULL;
+            groups[1].decl.dtype = RAD_BF16;
+            groups[1].decl.n_head_kv = 1;
+            groups[1].decl.head_dim = 8;
+            groups[1].block_size = 16;
+            groups[1].layers = {0};
+            RAD_TRY(rk.kv.plan_groups(groups, cfg));
+            rk.kv.set_flex(kv_bytes);
+        }
+        e.flex_floor_bytes_ = r0_mib << 20;
+        return RAD_OK;
+    }
+
+    static void setup_merged_gen_lora(Engine& e, const std::string& active_key, int holds) {
+        e.lora_gen_ = true;
+        e.lora_lib_["a"] = { "/tmp/a.safetensors", {}, nullptr, 1 };
+        e.lora_lib_["b"] = { "/tmp/b.safetensors", {}, nullptr, 2 };
+        e.merge_ = std::make_unique<Engine::MergeState>();
+        e.merge_->key = active_key;
+        e.merge_->holds = holds;
+        e.merge_->cache.emplace_back("a*0x1p+0@1|b*0x1p-1@2", std::shared_ptr<const Engine::MergePlan>{});
+        e.merge_->cache.emplace_back("b*0x1p-1@2", std::shared_ptr<const Engine::MergePlan>{});
+        e.merge_->heavy["a@1|b@2"] = true;
+        e.merge_->heavy["b@2"] = false;
+    }
+    static size_t merge_cache_size(const Engine& e) { return e.merge_ ? e.merge_->cache.size() : 0; }
+    static size_t merge_heavy_size(const Engine& e) { return e.merge_ ? e.merge_->heavy.size() : 0; }
 };
 }
 using rad::Engine;
@@ -562,5 +610,179 @@ TEST(save_checkpoints_skips_cancelled_request_and_preserves_existing_slot) {
     for (int64_t i = 0; i < ck_bytes; ++i)
         if (slot0[i] != 0xA5) ++corrupted;
     CHECK_EQ(corrupted, 0);
+}
+
+TEST(pcbinding_incremental_prefix_hash_matches_fresh_chain) {
+    rad::Config cfg;
+    cfg.vram_weights_mib = 1;
+    cfg.vram_kv_mib = 4;
+    cfg.max_ctx = 512;
+    cfg.max_seqs = 4;
+    cfg.max_tok = 64;
+    cfg.n_spec = 0;
+    cfg.checkpoint_interval = 64;
+    cfg.checkpoint_slots = 8;
+    cfg.prefix_cache = true;
+
+    rad::Pools pools;
+    auto& alloc = rad::rad_malloc_allocator();
+    REQUIRE_EQ(pools.configure(cfg, 0, &alloc, &alloc), RAD_OK);
+
+    std::vector<rad::KVGroupInfo> groups(3);
+    groups[1].name = "full";
+    groups[1].decl.kind = RAD_KV_FULL;
+    groups[1].decl.dtype = RAD_BF16;
+    groups[1].decl.n_head_kv = 1;
+    groups[1].decl.head_dim = 8;
+    groups[1].block_size = 16;
+    groups[1].layers = {0};
+
+    groups[2].name = "gdn";
+    groups[2].decl.kind = RAD_KV_LINEAR;
+    groups[2].decl.dtype = RAD_F32;
+    groups[2].decl.n_head_kv = 1;
+    groups[2].decl.state_dim[0] = 8;
+    groups[2].decl.state_dim[1] = 8;
+    groups[2].block_size = 0;
+    groups[2].layers = {1};
+
+    rad::KVManager kv;
+    REQUIRE_EQ(kv.configure(groups, cfg, pools.kv()), RAD_OK);
+    const int64_t ck_bytes = kv.checkpoint_bytes();
+    REQUIRE(ck_bytes > 0);
+    rad::CheckpointStore ck_store;
+    REQUIRE_EQ(ck_store.open(ck_bytes, ck_bytes * 8), RAD_OK);
+    kv.set_checkpoint_store(&ck_store, 0);
+    rad::PrefixCache pc;
+    REQUIRE_EQ(pc.configure(cfg, &kv, 64), RAD_OK);
+
+    rad::PCBinding<rad::PrefixCache> bind(&pc);
+    rad::Request r;
+    r.id = 100;
+    r.prompt.resize(256);
+    for (size_t i = 0; i < r.prompt.size(); ++i) r.prompt[i] = 1000 + (int32_t)i;
+    REQUIRE_EQ(kv.add_sequence(r.id), RAD_OK);
+    REQUIRE_EQ(kv.ensure(r.id, 320), RAD_OK);
+
+    /* Multiple increasing checkpoints on the same request exercise incremental chaining and
+     * O(1) reserve -> commit/abort cache hits. */
+    int32_t s64 = -1, s128 = -1, s192 = -1, s256 = -1, s320 = -1;
+    REQUIRE_EQ(bind.reserve_checkpoint(r, 64, &s64), RAD_OK);
+    bind.commit_checkpoint(r, 64);
+    REQUIRE_EQ(bind.reserve_checkpoint(r, 128, &s128), RAD_OK);
+    bind.abort_checkpoint(r, 128);
+    REQUIRE_EQ(bind.reserve_checkpoint(r, 192, &s192), RAD_OK);
+    bind.commit_checkpoint(r, 192);
+    REQUIRE_EQ(bind.reserve_checkpoint(r, 256, &s256), RAD_OK);
+    bind.commit_checkpoint(r, 256);
+
+    /* Extend into decode output tokens and checkpoint at 320. */
+    r.output.resize(64);
+    for (size_t i = 0; i < r.output.size(); ++i) r.output[i] = 5000 + (int32_t)i;
+    REQUIRE_EQ(bind.reserve_checkpoint(r, 320, &s320), RAD_OK);
+    bind.commit_checkpoint(r, 320);
+
+    std::vector<std::vector<int32_t>> bt;
+    for (int32_t g : pc.cached_groups()) bt.push_back(kv.block_table(r.id, g));
+    REQUIRE_EQ(bind.insert(r, bt, 320), RAD_OK);
+    kv.free_sequence(r.id);
+
+    /* Fresh uncached binding looking up prompt ++ output must match the exact checkpoint chain
+     * at 320, 256, 192, and 64 (and NOT 128 which was aborted). */
+    rad::PCBinding<rad::PrefixCache> fresh(&pc);
+    rad::Request q;
+    q.id = 200;
+    q.prompt = r.prompt;
+    q.prompt.insert(q.prompt.end(), r.output.begin(), r.output.end());
+    q.prompt.push_back(9999);
+    const rad::CacheHit h320 = fresh.lookup(q, nullptr, nullptr);
+    CHECK_EQ(h320.n_linear_tokens, 320);
+    CHECK_EQ(h320.checkpoint_slot, s320);
+
+    q.prompt[260] = 77777;
+    const rad::CacheHit h256 = fresh.lookup(q, nullptr, nullptr);
+    CHECK_EQ(h256.n_linear_tokens, 256);
+    CHECK_EQ(h256.checkpoint_slot, s256);
+
+    q.prompt[130] = 77778;
+    const rad::CacheHit h64 = fresh.lookup(q, nullptr, nullptr);
+    CHECK_EQ(h64.n_linear_tokens, 64);
+    CHECK_EQ(h64.checkpoint_slot, s64);
+
+    /* Changing lora_uid must invalidate the hash cache and produce a distinct key. */
+    bind.release(r);
+    r.lora_uid = 9;
+    r.lora_slot = 0;
+    int32_t s_lora = -1;
+    REQUIRE_EQ(bind.reserve_checkpoint(r, 64, &s_lora), RAD_OK);
+    bind.commit_checkpoint(r, 64);
+    CHECK(s_lora != s64);
+}
+
+TEST(flex_bytes_tracks_maximum_committed_across_all_ranks) {
+    Engine e(rad::Config{});
+    REQUIRE_EQ(Access::setup_asymmetric_flex_ranks(e, 2, 6), RAD_OK);
+    CHECK_EQ(e.flex_bytes(), (int64_t)4 << 20);
+}
+
+TEST(generator_lora_unload_counts_merge_holds_and_purges_merge_caches) {
+    Engine e(rad::Config{});
+    Access::setup_merged_gen_lora(e, "a*0x1p+0@1|b*0x1p-1@2", /*holds=*/3);
+    CHECK_EQ(Access::merge_cache_size(e), (size_t)2);
+    CHECK_EQ(Access::merge_heavy_size(e), (size_t)2);
+
+    std::string err;
+    int in_flight = -1;
+    REQUIRE_EQ(e.lora_unload("a", &err, &in_flight), RAD_OK);
+    CHECK_EQ(in_flight, 3);
+    CHECK_EQ(Access::merge_cache_size(e), (size_t)1);
+    CHECK_EQ(Access::merge_heavy_size(e), (size_t)1);
+}
+
+TEST(bf16_f32_specialized_relayout_matches_generic_bit_for_bit) {
+    /* Exhaustive BF16 -> F32 equivalence over all 65536 bit patterns. */
+    std::vector<uint16_t> bf_in(65536);
+    for (uint32_t i = 0; i < 65536; ++i) bf_in[i] = (uint16_t)i;
+    std::vector<float> fast_f32(65536), ref_f32(65536);
+    for (int64_t i = 0; i < 65536; ++i) {
+        fast_f32[(size_t)i] = rad_bf16_to_f32(bf_in[(size_t)i]);
+        rad_store_f32(ref_f32.data(), RAD_F32, i, rad_load_f32(bf_in.data(), RAD_BF16, i));
+    }
+    CHECK_EQ(std::memcmp(fast_f32.data(), ref_f32.data(), fast_f32.size() * sizeof(float)), 0);
+
+    /* F32 -> BF16 equivalence across normal, subnormal, ties-to-even, inf, and NaN patterns. */
+    std::vector<float> f32_in = {
+        0.0f, -0.0f, 1.0f, -1.0f, 1.5f, -3.25f,
+        std::numeric_limits<float>::min(), std::numeric_limits<float>::denorm_min(),
+        std::numeric_limits<float>::max(), -std::numeric_limits<float>::max(),
+        std::numeric_limits<float>::infinity(), -std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::signaling_NaN()
+    };
+    for (uint32_t bits : { 0x3f808000u, 0x3f818000u, 0x3f807fffu, 0x3f808001u, 0x7f7fffffu, 0x7f800001u }) {
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        f32_in.push_back(f);
+    }
+    std::vector<uint16_t> fast_bf(f32_in.size()), ref_bf(f32_in.size());
+    for (int64_t i = 0; i < (int64_t)f32_in.size(); ++i) {
+        fast_bf[(size_t)i] = rad_f32_to_bf16(f32_in[(size_t)i]);
+        rad_store_f32(ref_bf.data(), RAD_BF16, i, rad_load_f32(f32_in.data(), RAD_F32, i));
+    }
+    CHECK_EQ(std::memcmp(fast_bf.data(), ref_bf.data(), fast_bf.size() * sizeof(uint16_t)), 0);
+}
+
+TEST(row_pool_chunked_copy_matches_memcpy_for_odd_sizes) {
+    const size_t n = 100003;
+    std::vector<uint8_t> src(n), dst(n, 0);
+    for (size_t i = 0; i < n; ++i) src[i] = (uint8_t)((i * 131 + 17) & 0xffu);
+    const size_t want = 7;
+    const size_t each = n / want;
+    rad::row_pool_run((int64_t)want, (int)want, [&](int64_t i) {
+        const size_t idx = (size_t)i;
+        const size_t off = idx * each;
+        const size_t len = idx + 1 == want ? n - off : each;
+        std::memcpy(dst.data() + off, src.data() + off, len);
+    });
+    CHECK_EQ(std::memcmp(dst.data(), src.data(), n), 0);
 }
 RAD_TEST_MAIN()

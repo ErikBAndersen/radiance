@@ -42,7 +42,6 @@
 #include <deque>
 #include <map>
 #include <mutex>
-#include <thread>
 
 namespace rad {
 namespace server {
@@ -51,7 +50,6 @@ namespace {
 
 using ojson = Json;
 
-/* The client messages a session may have queued and not yet taken in. */
 /* Frame queue caps are shared in ws_pump.h (kWsMaxQueuedMessages, kWsMaxQueuedBytes). */
 /* An utterance's text not yet spoken: a client that never ends a sentence is refused past it. */
 constexpr size_t kMaxPendingBytes = 128u << 10;
@@ -89,6 +87,7 @@ struct Server::SpeechSession {
     /* Everything below is the session thread's alone. */
     bool      configured = false;
     json      fields = json::object();   /* every sentence's request, but its input */
+    std::vector<SpeechRef> refs;         /* decoded once at session.config */
     bool      stream_audio = false;
     bool      wav = false;
     TextSplit split = TextSplit::Sentence;
@@ -171,7 +170,13 @@ void Server::speech_stream_run(SpeechSession& s, WsConn& ws) {
 
 bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
     const AudioGenInfo& info = deps_.audio->info();
-    auto send = [&](const ojson& o) { ws.send(json_dump(o)); };
+    bool send_failed = false;
+    auto send = [&](const ojson& o) {
+        if (!send_failed && !ws.send(json_dump(o))) {
+            send_failed = true;
+            ws.close(1011, "write failed");
+        }
+    };
     auto error = [&](const std::string& why, const std::string& param = std::string()) {
         ojson o = event("error");
         o["message"] = why;
@@ -180,7 +185,12 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
     };
     auto binary = [&](const std::string& bytes) {
         if (bytes.empty()) return;
-        ws.send_binary(bytes);
+        if (send_failed) return;
+        if (!ws.send_binary(bytes)) {
+            send_failed = true;
+            ws.close(1011, "write failed");
+            return;
+        }
         s.cur.bytes += (int64_t)bytes.size();
     };
 
@@ -190,8 +200,8 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
             return error("session.config applies between utterances; this one is still being "
                          "spoken");
         static const char* kFields[] = {
-            "type", "model", "instructions", "voice", "response_format", "speed", "seed",
-            "max_new_tokens", "duration", "num_inference_steps", "guidance_scale", "user",
+            "type", "model", "instructions", "voice", "language", "response_format", "speed",
+            "seed", "max_new_tokens", "duration", "num_inference_steps", "guidance_scale", "user",
             "references", "stream_audio", "split_granularity", "text_input_mode",
         };
         json fields = json::object();
@@ -234,11 +244,24 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
                 return error("response_format is pcm or wav", "response_format");
             wav = f == "wav";
         }
-        /* The request fields as every sentence will be made with them, tried on a stand-in. */
+        /* Decode any references or library voice once for the configured session, then probe
+         * the full request fields on a stand-in sentence. */
+        std::vector<SpeechRef> loaded_refs;
         std::unique_ptr<gen::AudioRequest> probe;
         ApiError err;
-        if (speech_request(fields, "a", &probe, &err) < 0) return error(err.message, err.param);
+        if (speech_load_refs(fields, &loaded_refs, &err) < 0) return error(err.message, err.param);
+        if (!loaded_refs.empty()) {
+            const bool had_refs = fields.contains("references") && fields["references"].is_array() &&
+                                  !fields["references"].empty();
+            fields.erase("references");
+            if (!had_refs) fields.erase("voice");
+        }
+        if (speech_request(fields, "a", &probe, &err,
+                           loaded_refs.empty() ? nullptr : loaded_refs.data(),
+                           loaded_refs.size()) < 0)
+            return error(err.message, err.param);
         s.fields = std::move(fields);
+        s.refs = std::move(loaded_refs);
         s.split = split;
         s.stream_audio = stream_audio;
         s.wav = wav;
@@ -295,8 +318,16 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
             return false;
         }
         if (type == "input.done") {
+            if (s.done_asked) {
+                error("input.done was already sent for this utterance");
+                return false;
+            }
             if (take(true)) return true;
             s.done_asked = true;
+            return false;
+        }
+        if (s.done_asked) {
+            error("input.text cannot follow input.done until session.done");
             return false;
         }
         if (!j.contains("text") || !j["text"].is_string()) {
@@ -340,7 +371,8 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
         send(o);
         std::unique_ptr<gen::AudioRequest> r;
         ApiError err;
-        if (speech_request(s.fields, text, &r, &err) < 0) {
+        if (speech_request(s.fields, text, &r, &err,
+                           s.refs.empty() ? nullptr : s.refs.data(), s.refs.size()) < 0) {
             error(err.message, err.param);
             return done(true);
         }
@@ -411,15 +443,20 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
             ws.close(1008, "buffer overflow");
             return true;
         }
-        for (const auto& m : got)
+        for (const auto& m : got) {
             if (handle(m.first, m.second)) return true;
-        if (gone) return false;
+            if (send_failed) return false;
+        }
+        if (gone || send_failed) return false;
         if (stopping_.load()) {
             error("the server is shutting down");
             ws.close(1001, "closing");
             return true;
         }
-        if (!s.cur.active && !s.sentences.empty()) begin();
+        if (!s.cur.active && !s.sentences.empty()) {
+            begin();
+            if (send_failed) return false;
+        }
         if (s.cur.active) {
             bool idle;
             {
@@ -427,12 +464,14 @@ bool Server::speech_stream_loop(SpeechSession& s, WsConn& ws) {
                 idle = s.inbox.empty() && !s.peer_gone;
             }
             poll(idle ? 10 : 0);
+            if (send_failed) return false;
         }
         if (!s.cur.active && s.sentences.empty() && s.done_asked) {
             ojson o = event("session.done");
             o["utterance_index"] = s.utterance;
             o["total_sentences"] = s.sentence;
             send(o);
+            if (send_failed) return false;
             ++s.utterance;
             s.sentence = 0;
             s.done_asked = false;

@@ -31,9 +31,9 @@
  *
  * One plugin serves bf16, block-fp8 and rotated int8 (IQ8R) containers: every linear of the
  * language model and of the DiT's blocks is a LinearQ, which reads whatever the container holds
- * (rad_linear.h), and the model is bf16 throughout when the first DiT projection is plain. That
- * projection also says whether the linears are rotated int8, and then the activations they read
- * carry int8 codes in place of the E4M3 pair (declare_act). The small linears around them
+ * (rad_linear.h). Each network's first projection says what its own linears are, so a bf16 DiT runs
+ * beside an IQ8R language model (qwen-image-2.1-bf16dit.recipe): plain is bf16, and rotated int8
+ * makes the activations they read carry int8 codes in place of the E4M3 pair (declare_act). The small linears around them
  * (txt_in, img_in, the timestep MLP, the shared modulation, norm_out, proj_out), the vision tower
  * and the VAE stay bf16 in both, since they are read once per pass or less.
  *
@@ -146,34 +146,35 @@ struct Model {
 
     /* ---- the DiT's input */
     rad_weight w_imgin = 0;
-    rad_op  op_gather = 0, op_imgin = 0, op_randn = 0, op_lgather = 0;
-    rad_buf b_lat = 0;
+    rad_op  op_gather = 0, op_imgin = 0, op_randn = 0, op_lgather = 0, op_lcast = 0;
+    rad_buf b_lat = 0, b_lat_f = 0;
     /* ---- the DiT */
     rad_buf b_h = 0, b_qkv = 0, b_ao = 0, b_gu = 0;
     rad_buf b_k8 = 0, b_ks = 0;   /* the keys at int8 codes and their per-head scales */
     ActQ  a_hm{}, a_attn{}, a_ffn{};
     std::vector<DitLayer> dit;
-    LinearQ qkv0{};          /* layer 0's qkv, as the probe that chose bf16 or fp8 mapped it */
-    /* The linears of both networks are rotated int8 (IQ8R, or the 128-group int8 before it), read
-     * off that same probe: the activations then carry int8 code pairs with one scale per (token,
-     * `g8` columns) in place of the E4M3 pair. */
-    bool      i8 = false;
-    int64_t   g8 = RAD_SCALE_GROUP;
+    LinearQ qkv0{}, te_gu0{};   /* layer 0 probes that choose bf16, fp8 or rotated int8 per network */
+    /* Whether the DiT (`i8`, `g8`) and text encoder (`i8t`, `g8t`) linears are rotated int8
+     * (IQ8R, or the 128-group int8 before it), probed separately so the DiT can stay bf16 beside
+     * an IQ8R text encoder. */
+    bool      i8 = false, i8t = false;
+    int64_t   g8 = RAD_SCALE_GROUP, g8t = RAD_SCALE_GROUP;
     int64_t   C = 64;          /* latent channels */
     rad_weight w_pout = 0;
-    rad_op  op_nout_ln = 0, op_pout = 0, op_euler = 0;
+    rad_op  op_nout_ln = 0, op_pout = 0, op_sampler = 0;
     rad_buf b_v = 0;
 
     /* ---- the per-image state (PERSIST) and what crosses passes */
-    rad_buf b_state = 0, b_prev = 0, b_inp = 0, b_mask = 0, b_img = 0, b_reflat = 0;
-    rad_op  op_lstore_lat = 0, op_lstore_mask = 0, op_enc_aff = 0, op_dec_aff = 0, op_rgba = 0;
+    rad_buf b_state = 0, b_prev = 0, b_hist = 0, b_inp = 0, b_mask = 0, b_img = 0, b_reflat = 0;
+    rad_op  op_lstore_lat = 0, op_lstore_mask = 0, op_enc_aff = 0, op_dec_aff = 0, op_dec_cast = 0,
+            op_rgba = 0;
     /* More than one rank: the decoder's bands gathered, and the bytes made from the gather. */
     rad_op  op_bands = 0, op_rgba_bands = 0;
 
     /* ---- the VAE */
     Vae     enc{}, dec{};
     VImg    enc_in{}, enc_q{}, dec_z{}, dec_out{};
-    rad_buf b_encz = 0, b_decin = 0, b_rgbaf = 0;
+    rad_buf b_encz = 0, b_dlf = 0, b_decin = 0, b_rgbaf = 0;
     std::string lat_mean, lat_std;
 };
 
@@ -227,8 +228,8 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     cfg.use_cross_attn = false;
     cfg.shard_tp       = true;
     cfg.use_pair       = true;
-    cfg.i8             = m.i8;
-    cfg.g8             = m.g8;
+    cfg.i8             = m.i8t;
+    cfg.g8             = m.g8t;
     RAD_ARCH_TRY(m.te_buf.declare(b, nm, g, cfg));
     if (m.media) {
         m.op_mm = rows_op(b, "scatter_rows", T, g.n_embd, { m.vit.b_out, m.te_buf.b_tx },
@@ -238,8 +239,10 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                  { m.vit.b_ds[t], m.te_buf.b_tx }, { m.te_buf.b_tx });
     }
     m.te.resize((size_t)g.n_layer);
-    for (int64_t l = 0; l < g.n_layer; ++l)
+    for (int64_t l = 0; l < g.n_layer; ++l) {
+        if (l == 0) m.te[0].gate_up = m.te_gu0;
         RAD_ARCH_TRY(m.te[(size_t)l].declare(b, nm, g, m.te_buf, cfg, (int)l));
+    }
 
     /* ---- txt_in, over every prompt row. Its output must survive across the conditioning's
      * segments, each of which runs the DiT's blocks over the same buffers, so it is PERSIST. */
@@ -345,14 +348,18 @@ static int declare_decoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     for (int i = 4; i >= 0; --i) dims.push_back(base * (int64_t)mult[(size_t)i]);
     std::vector<double> tu(td.rbegin(), td.rend());
     Names& nm = m.nm;
+    m.b_dlf   = decl_b(b, nm.f("vdec.lat_f32"), RAD_F32, { v.base_px, zd });
     m.b_decin = decl_b(b, nm.f("vdec.lat"), RAD_BF16, { v.base_px, zd });
     m.op_dec_aff = rw(b, RAD_OP(b, "chan_affine",
                                 RAD_PARAMS(RAD_RANGE("M", 1, v.base_px), RAD_INT("n", zd),
                                            RAD_STR("mul", m.lat_std.c_str()),
                                            RAD_STR("add", m.lat_mean.c_str()),
-                                           RAD_STR("mode", "fma"), RAD_STR("dtype", "bf16")),
+                                           RAD_STR("mode", "fma"), RAD_STR("dtype", "f32"),
+                                           RAD_INT("round", 0)),
                                 RAD_NOWEIGHTS),
-                      { m.b_state, m.b_prev }, { m.b_decin });
+                      { m.b_state, m.b_prev }, { m.b_dlf });
+    m.op_dec_cast = cast_op(b, v.base_px, zd, "f32", "bf16", m.b_dlf, m.b_decin);
+    if (!m.b_dlf || !m.op_dec_aff || !m.op_dec_cast) return RAD_E_INVAL;
     m.dec_z = VImg{ m.b_decin, zd, 0 };
     VImg x = v.conv(m.dec_z, zd, 1, 1, 1, "same", "vae.post_quant_conv");
     x = v.conv(x, dims[0], 3, 1, 1, "same", "vae.decoder.conv_in");
@@ -443,14 +450,17 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 
     /* ---- the input rows: a text segment gathered out of txt_in's output, a picture's latents
      * (or the image's own, a lane at a time) through img_in. */
-    m.b_h   = decl_b(b, nm.f("dit.h"), RAD_BF16, { T, D });
-    m.b_lat = decl_b(b, nm.f("dit.lat"), RAD_BF16, { T, C });
+    m.b_h     = decl_b(b, nm.f("dit.h"), RAD_BF16, { T, D });
+    m.b_lat_f = decl_b(b, nm.f("dit.lat_f32"), RAD_F32, { T, C });
+    m.b_lat   = decl_b(b, nm.f("dit.lat"), RAD_BF16, { T, C });
     m.op_gather  = rows_op(b, "gather_rows", T, D, { m.b_txt }, { m.b_h });
-    m.op_randn   = dit_randn_lanes(b, T, C, m.max_image_tokens, m.b_state, m.b_inp);
-    m.op_lgather = dit_lane_gather(b, T, C, m.max_image_tokens, m.b_state, m.b_lat);
+    m.op_randn   = dit_randn_lanes(b, T, C, m.max_image_tokens, m.b_state, m.b_inp, "f32");
+    m.op_lgather = dit_lane_gather(b, T, C, m.max_image_tokens, m.b_state, m.b_lat_f, "f32");
+    m.op_lcast   = cast_op(b, T, C, "f32", "bf16", m.b_lat_f, m.b_lat);
     m.op_imgin = dit_dense(b, nm, "dit.img_in", "transformer.img_in", D, C, T, m.b_lat, m.b_h,
                            &m.w_imgin, RAD_ACCESS_PER_TOKEN, gx);
-    if (!m.op_gather || !m.op_randn || !m.op_lgather || !m.op_imgin) return RAD_E_INVAL;
+    if (!m.b_lat_f || !m.op_gather || !m.op_randn || !m.op_lgather || !m.op_lcast || !m.op_imgin)
+        return RAD_E_INVAL;
     /* The reference pictures' latents go through img_in where they lie. */
     rw(b, m.op_imgin, { m.b_reflat }, {});
 
@@ -619,9 +629,16 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_v = decl_b(b, nm.f("dit.v"), RAD_BF16, { T, C });
     m.op_pout = dit_dense(b, nm, "dit.proj_out", "transformer.proj_out", C, D, T, m.a_hm.x, m.b_v,
                           &m.w_pout, RAD_ACCESS_PER_TOKEN, gx);
-    m.op_euler = dit_flow_euler(b, T, C, m.max_image_tokens, m.b_v, m.b_state, m.b_prev,
-                                m.b_inp, m.b_mask);
-    return m.op_pout && m.op_euler ? RAD_OK : RAD_E_INVAL;
+    /* The unified flow sampler: the request's sampler per entry (euler, euler_ancestral, er_sde)
+     * over f32 latents with bf16 model velocities, and repaint support through inp and mask. */
+    m.op_sampler = rw(b, RAD_OP(b, "flow_sampler",
+                                RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("n", C),
+                                           RAD_INT("stride", m.max_image_tokens),
+                                           RAD_STR("dtype", "f32")),
+                                RAD_NOWEIGHTS),
+                      { m.b_v, m.b_state, m.b_hist, m.b_prev, m.b_inp, m.b_mask },
+                      { m.b_state, m.b_hist, m.b_prev });
+    return m.op_pout && m.op_sampler ? RAD_OK : RAD_E_INVAL;
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
@@ -671,17 +688,17 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         return RAD_E_INVAL;
     }
 
-    /* ---- bf16 or block fp8: what the container holds for the first DiT projection decides it
-     * for every linear of both networks (rad_linear.h, Geom::w_bf16). */
-    {
-        bool plain = false;
-        RAD_ARCH_TRY(dit_probe_quant(b, nm, gd, m.qkv0, "dit.blk.0.attn_qkv",
-                                     { "transformer.transformer_blocks.0.attn.to_q.weight",
-                                       "transformer.transformer_blocks.0.attn.to_k.weight",
-                                       "transformer.transformer_blocks.0.attn.to_v.weight" },
-                                     &plain, &m.i8, &m.g8));
-        gd.w_bf16 = m.gt.w_bf16 = plain;
-    }
+    /* ---- bf16, block fp8 or rotated int8: probed separately on layer 0 of the DiT and of the
+     * text encoder, so the DiT can stay bf16 beside an IQ8R text encoder (rad_linear.h). */
+    RAD_ARCH_TRY(dit_probe_quant(b, nm, gd, m.qkv0, "dit.blk.0.attn_qkv",
+                                 { "transformer.transformer_blocks.0.attn.to_q.weight",
+                                   "transformer.transformer_blocks.0.attn.to_k.weight",
+                                   "transformer.transformer_blocks.0.attn.to_v.weight" },
+                                 &gd.w_bf16, &m.i8, &m.g8));
+    RAD_ARCH_TRY(dit_probe_quant(b, nm, m.gt, m.te_gu0, "te.blk.0.ffn_gate_up",
+                                 { "model.language_model.layers.0.mlp.gate_proj.weight",
+                                   "model.language_model.layers.0.mlp.up_proj.weight" },
+                                 &m.gt.w_bf16, &m.i8t, &m.g8t));
 
     /* ---- the latent's normalisation, rounded to bf16 by the ops that read it */
     {
@@ -716,8 +733,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     /* ---- the per-image state, a lane an image, and what the passes hand each other */
     const int64_t C = rad_meta_geti(meta, "transformer.in_channels", 64);
     const int64_t lane_rows = (int64_t)kMaxLanes * m.max_image_tokens;
-    m.b_state = decl_b(b, nm.f("lat_state"), RAD_BF16, { lane_rows, C }, RAD_BUF_PERSIST);
-    m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { lane_rows, C }, RAD_BUF_PERSIST);
+    m.b_state = decl_b(b, nm.f("lat_state"), RAD_F32, { lane_rows, C }, RAD_BUF_PERSIST);
+    m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_F32, { lane_rows, C }, RAD_BUF_PERSIST);
+    m.b_hist  = decl_b(b, nm.f("sampler_hist"), RAD_F32, { 2 * lane_rows, C }, RAD_BUF_PERSIST);
     m.b_inp   = decl_b(b, nm.f("lat_repaint"), RAD_BF16, { lane_rows, C }, RAD_BUF_PERSIST);
     m.b_mask  = decl_b(b, nm.f("lat_mask"), RAD_F32, { lane_rows, 1 }, RAD_BUF_PERSIST);
     m.max_ref_rows = m.max_refs * ref_tokens_max();
@@ -783,7 +801,16 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.n_sigmas = (int32_t)sig.size();
         d.sigmas = sig.empty() ? nullptr : sig.data();
         dit_fill_scheduler(d, meta, 1.0, 0, 0.5, 1.15, 256, 4096);
+        if (sig.empty()) {
+            d.samplers = (1u << RAD_GEN_SAMPLER_EULER) | (1u << RAD_GEN_SAMPLER_EULER_ANCESTRAL) |
+                         (1u << RAD_GEN_SAMPLER_ER_SDE);
+            d.default_sampler = RAD_GEN_SAMPLER_EULER;
+            d.default_scheduler = RAD_GEN_SCHED_NORMAL;
+        }
         d.default_cfg = 1.0;
+        /* A guided request that names no negative prompt gets the empty one, as ComfyUI's
+         * workflows and Qwen-Image Edit Plus run it (an empty prompt is " "), not a refusal. */
+        d.default_negative = " ";
         d.max_lanes = kMaxLanes;
         d.image_out = m.b_img;
         RAD_ARCH_TRY(rad_declare_generator(b, &d));
@@ -794,11 +821,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     }
 
     rad_note(b, "rank %d/%d: Qwen-Image 2.1%s -- text encoder %lld layers (%lld heads, %lld KV "
-                "heads a rank), DiT %lld blocks (%lld heads a rank, ff %lld), %s linears%s",
+                "heads a rank), DiT %lld blocks (%lld heads a rank, ff %lld), DiT %s / text "
+                "encoder %s linears%s",
              m.gt.rank, m.gt.world, meta_list(meta, "pipeline.sample_sigmas").empty() ? "" : " Turbo",
              (long long)m.gt.n_layer, (long long)m.gt.n_head, (long long)m.gt.n_head_kv,
              (long long)gd.n_layer, (long long)gd.n_head, (long long)gd.n_ff,
              gd.w_bf16 ? "bf16" : m.i8 ? "rotated int8" : "block-fp8",
+             m.gt.w_bf16 ? "bf16" : m.i8t ? "rotated int8" : "block-fp8",
              m.media ? ", vision tower with deepstack" : "");
     return RAD_OK;
 }
@@ -923,15 +952,15 @@ static void step_blocks(RadCtx* c, const Model& m, int64_t R, int64_t S, const R
         if (!slot && L.op_attn_q) {
             RAD_ISSUE_N(c, L.op_kq, R, bcol(m.b_qkv, qd, qd, R), brows(m.b_k8, R),
                         brows(m.b_ks, R));
-            RAD_ISSUE(c, L.op_attn_q, bcol(m.b_qkv, 0, qd, R), bcol(m.b_qkv, qd, qd, R),
-                      bcol(m.b_qkv, 2 * qd, qd, R), kv_cache(m.kv, (int)l), bt, used, cu, RAD_NONE,
-                      RAD_NONE, brows(m.b_k8, R), brows(m.b_ks, R), brows(m.a_attn.x, R),
-                      RAD_NONE);
+            RAD_ISSUE_N(c, L.op_attn_q, R, bcol(m.b_qkv, 0, qd, R), bcol(m.b_qkv, qd, qd, R),
+                        bcol(m.b_qkv, 2 * qd, qd, R), kv_cache(m.kv, (int)l), bt, used, cu,
+                        RAD_NONE, RAD_NONE, brows(m.b_k8, R), brows(m.b_ks, R),
+                        brows(m.a_attn.x, R), RAD_NONE);
         } else {
-            RAD_ISSUE(c, causal ? L.op_attn_c : L.op_attn_b, bcol(m.b_qkv, 0, qd, R),
-                      bcol(m.b_qkv, qd, qd, R), bcol(m.b_qkv, 2 * qd, qd, R),
-                      kv_cache(m.kv, (int)l), bt, used, cu, RAD_NONE, RAD_NONE, RAD_NONE, RAD_NONE,
-                      brows(m.a_attn.x, R), RAD_NONE);
+            RAD_ISSUE_N(c, causal ? L.op_attn_c : L.op_attn_b, R, bcol(m.b_qkv, 0, qd, R),
+                        bcol(m.b_qkv, qd, qd, R), bcol(m.b_qkv, 2 * qd, qd, R),
+                        kv_cache(m.kv, (int)l), bt, used, cu, RAD_NONE, RAD_NONE, RAD_NONE,
+                        RAD_NONE, brows(m.a_attn.x, R), RAD_NONE);
         }
         /* Each wait below is for the all-reduce lane 1 holds last, which is the one lane 0 reads
          * next: the second half's projection runs under the first half's reduction, the first
@@ -1039,22 +1068,29 @@ static void step(RadCtx* c, const RadBatch* batch) {
         const int64_t L = (int64_t)kMaxLanes * m.max_image_tokens;
         step_temb(c, m, G->sigma, S);
         dit_issue_randn_gather(c, m.op_randn, m.op_lgather, N, S, G, lanes, cu, m.b_state, L,
-                               m.b_lat, m.b_inp);
+                               m.b_lat_f, m.b_inp);
+        RAD_ISSUE_N(c, m.op_lcast, N, brows(m.b_lat_f, N), brows(m.b_lat, N));
         RAD_ISSUE_N(c, m.op_imgin, N, brows(m.b_lat, N), RAD_W(m.w_imgin), brows(m.b_h, N));
         step_blocks(c, m, N, S, cu, praw2(G->rope, RAD_I32, 3, N),
                     praw2(kvb->block_table, RAD_I32, S, kvb->block_table_pitch),
                     praw(kvb->seqused, RAD_I32, S), nullptr, false);
         RAD_ISSUE_N(c, m.op_nout_ln, N, brows(m.b_h, N), brows(m.b_modo, S), cu, brows(m.a_hm.x, N));
         RAD_ISSUE_N(c, m.op_pout, N, brows(m.a_hm.x, N), RAD_W(m.w_pout), brows(m.b_v, N));
-        dit_issue_flow_euler(c, m.op_euler, N, S, G, lanes, cu, m.b_v, m.b_state, m.b_prev, L,
-                             m.b_inp, m.b_mask);
+        RAD_ISSUE_N(c, m.op_sampler, N, brows(m.b_v, N), praw(G->sigma, RAD_F32, S),
+                    praw(G->sigma_next, RAD_F32, S), praw(G->sigma_prev, RAD_F32, S),
+                    praw(G->sigma_prev2, RAD_F32, S), praw(G->cfg, RAD_F32, S),
+                    praw(G->pair, RAD_I32, S), lanes, praw(G->flags, RAD_I32, S),
+                    praw(G->seed, RAD_U32, 2 * S), praw(G->sampler, RAD_I32, S),
+                    praw(G->step, RAD_I32, S), cu, brows(m.b_state, L), brows(m.b_hist, 2 * L),
+                    brows(m.b_prev, L), brows(m.b_inp, L), brows(m.b_mask, L));
         return;
     }
     case RAD_GEN_PASS_DECODE: {
         const int64_t H = G->dec_height / 16, W = G->dec_width / 16, n = H * W;
         const rad_buf src = G->dec_preview ? m.b_prev : m.b_state;
         RAD_ISSUE_N(c, m.op_dec_aff, n, brow_slice(src, (int64_t)G->dec_lane * m.max_image_tokens, n, C),
-                    brows(m.b_decin, n));
+                    brows(m.b_dlf, n));
+        RAD_ISSUE_N(c, m.op_dec_cast, n, brows(m.b_dlf, n), brows(m.b_decin, n));
         const RadOperand cu = praw(batch->cu_seqlens, RAD_I32, 2);
         const int64_t npx = (int64_t)G->dec_height * G->dec_width, ch = m.dec_out.ch;
         const int world = m.gt.world, rank = m.gt.rank;

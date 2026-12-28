@@ -27,16 +27,20 @@ endif()
 if(NOT RAD_HIP_FOUND OR NOT GLM_GPU_TARGETS)
   message(STATUS "glm: no device build for gfx12 here -- only the host reference is built")
   rad_add_plugin(glm kernels SOURCES ${GLM_COMMON})
+  target_compile_definitions(glm PRIVATE RAD_GLM_BUILD_TARGET="host")
 else()
   get_property(glm_langs GLOBAL PROPERTY ENABLED_LANGUAGES)
   if(NOT "HIP" IN_LIST glm_langs)
     message(FATAL_ERROR "glm: HIP_SOURCES need `enable_language(HIP)` in this project (set "
                         "-DRAD_WITH_HIP=ON, or enable it after project()).")
   endif()
+  string(JOIN "," GLM_BUILD_TARGET ${GLM_GPU_TARGETS})
   rad_add_plugin(glm kernels SOURCES ${GLM_COMMON}
                  HIP_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/glm.hip ${CMAKE_CURRENT_SOURCE_DIR}/glm_mla.hip
                  GPU_TARGETS ${GLM_GPU_TARGETS})
-  target_compile_definitions(glm PRIVATE RAD_GLM_WITH_DEVICE=1)
+  target_compile_definitions(glm PRIVATE
+    RAD_GLM_WITH_DEVICE=1
+    RAD_GLM_BUILD_TARGET="${GLM_BUILD_TARGET}")
 endif()
 
 # The host reference rounds as the device does: no FMA contraction.

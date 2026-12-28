@@ -71,8 +71,8 @@ int row_gather(const RowGather& g, RowDecode decode);
 extern "C" int avx_layout_ngram(const RadParam*, int, int, const RadEncoding*, const int*,
                                 const RadTensor*, int, RadLayout*);
 
-/* Refuses, with the reason on stderr, when this process may not create an io_uring ring and so
- * cannot read the table's rows (avx_ngram.cpp). */
+/* Allocates the per-instance ngram state; logs once to stderr and falls back to synchronous pread
+ * when this process cannot create an io_uring ring (avx_ngram.cpp). */
 extern "C" int  avx_init_ngram(const RadParam*, int, int, int, void**);
 extern "C" void avx_fini_ngram(void*);
 

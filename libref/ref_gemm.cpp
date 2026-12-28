@@ -538,26 +538,38 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
         const int64_t parts = e2 < N ? 3 : (e1 < N ? 2 : 1);
         if (acols != parts * K || (e1 % 16) || (e2 % 16)) return RAD_E_SHAPE;
         const bool sa_row = as_ && as_->data && as_->rank >= 2;
-        if (!sa_row) return RAD_E_INVAL;
+        if (!sa_row || !bs_ || !bs_->data || bs_->rank < 1) return RAD_E_INVAL;
+        if (as_->shape[as_->rank - 2] < M) return RAD_E_SHAPE;
+        const bool bs1 = bs_->rank == 1;
+        if (bs1 ? bs_->shape[0] < N : bs_->shape[bs_->rank - 2] < N) return RAD_E_SHAPE;
         const int64_t sa_cols = as_->shape[as_->rank - 1];
         if (sa_cols % parts) return RAD_E_SHAPE;
         const int64_t sa_part = sa_cols / parts;                 /* K / 128 */
+        const int64_t bs_cols = bs1 ? 1 : bs_->shape[bs_->rank - 1];
+        if (laststride(A) != 1 || laststride(as_) != 1 || laststride(B) != 1 ||
+            laststride(bs_) != 1 || laststride(Y) != 1)
+            return RAD_E_STRIDE;
+        const int64_t a_rs = row_stride(A, acols);
+        const int64_t sa_rs = row_stride(as_, sa_cols);
+        const int64_t b_rs = row_stride(B, K);
+        const int64_t bs_rs = bs1 ? 1 : row_stride(bs_, bs_cols);
+        const int64_t ys = row_stride(Y, N);
+        if ((b_rs & 1) != 0) return RAD_E_STRIDE;
         for (int p = 0; p < 3; ++p) {
             const int64_t n0 = bound[p], n1 = bound[p + 1];
             if (n1 <= n0) continue;
             RadTensor Ap = *A, Sp = *as_, Bp = *B, Bsp = *bs_, Yp = *Y;
             Ap.data = (uint8_t*)A->data + rad_dtype_bytes(A->dtype, p * K);
             Ap.rank = 2; Ap.shape[0] = M; Ap.shape[1] = K;
-            Ap.stride[0] = row_stride(A, acols); Ap.stride[1] = 1;
+            Ap.stride[0] = a_rs; Ap.stride[1] = 1;
             Sp.data = (uint8_t*)as_->data + rad_dtype_bytes(as_->dtype, p * sa_part);
-            Sp.shape[Sp.rank - 1] = sa_part;
-            Bp.data = (uint8_t*)B->data + rad_dtype_bytes(B->dtype, n0 * K);
-            Bp.rank = 2; Bp.shape[0] = n1 - n0; Bp.shape[1] = K; Bp.stride[0] = K; Bp.stride[1] = 1;
-            const int64_t bs_cols = bs_->shape[bs_->rank - 1];
-            Bsp.data = (uint8_t*)bs_->data + rad_dtype_bytes(bs_->dtype, n0 * bs_cols);
+            Sp.rank = 2; Sp.shape[0] = M; Sp.shape[1] = sa_part;
+            Sp.stride[0] = sa_rs; Sp.stride[1] = 1;
+            Bp.data = (uint8_t*)B->data + rad_dtype_bytes(B->dtype, n0 * b_rs);
+            Bp.rank = 2; Bp.shape[0] = n1 - n0; Bp.shape[1] = K; Bp.stride[0] = b_rs; Bp.stride[1] = 1;
+            Bsp.data = (uint8_t*)bs_->data + rad_dtype_bytes(bs_->dtype, n0 * bs_rs);
             Bsp.rank = 2; Bsp.shape[0] = n1 - n0; Bsp.shape[1] = bs_cols;
-            Bsp.stride[0] = bs_cols; Bsp.stride[1] = 1;
-            const int64_t ys = row_stride(Y, N);
+            Bsp.stride[0] = bs_rs; Bsp.stride[1] = 1;
             Yp.data = (uint8_t*)Y->data + rad_dtype_bytes(Y->dtype, n0);
             Yp.rank = 2; Yp.shape[0] = M; Yp.shape[1] = n1 - n0; Yp.stride[0] = ys; Yp.stride[1] = 1;
             Scales SAp = make_scales(&Sp, M, K, false), SBp = make_scales(&Bsp, n1 - n0, K, true);
@@ -573,7 +585,10 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     /* `group` is what the selector matches on; the loop uses the group the scale stream implies,
      * which describes the bytes. A disagreement is refused. */
     const int64_t gp = p_int(a, "group", 0);
-    if (gp > 0 && SB.p && SB.group != gp) return RAD_E_SHAPE;
+    if (gp > 0 && SB.p) {
+        const int64_t sg = SB.group > 0 ? SB.group : K;
+        if ((K + sg - 1) / sg != (K + gp - 1) / gp) return RAD_E_SHAPE;
+    }
 
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
     pick_quant(A->dtype, B->dtype)(ma, mb, SA, SB, Y, bias, M, N, K);

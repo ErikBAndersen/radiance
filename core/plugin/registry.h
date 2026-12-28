@@ -338,7 +338,7 @@ public:
      * geometry (the query plus the winner's derived keys, so rad_kv_block_size() and RadArgs.p
      * both see them). Does not call init(); see init_instance(). */
     Resolved resolve(std::string_view op, const Geometry& g, int domain, SelectionTrace* why = nullptr,
-                     const RowFilter* accept = nullptr);
+                     const RowFilter* accept = nullptr, bool record = true);
 
     /* ---------------------------------------------------------- bucket tables (§2.2) */
     /* Resolve a ranged parameter into a bucket table: one resolution per band per domain, built
@@ -487,5 +487,11 @@ const char* param_kind_name(int kind);
 std::string weight_refusal(const RadKernelInfo* ki, const Geometry& g, int operand,
                            const RadEncoding& enc, const int* sel, const RadTensor* planes,
                            int n_sel, std::string_view name);
+
+/* Why a trellis weight of `rows` rows, `parts` equal parts of them, does not divide into the runs
+ * of rows its encoding states: "its 384 rows are not whole trellis runs of 256 (tcq_rows); 128
+ * fits". "" when it does, or `enc` is no trellis. The card kernels read whole runs only (the last
+ * run's first codes take their state from its end); the host's also read a short last one. */
+std::string trellis_run_refusal(const RadEncoding& enc, int64_t rows, int64_t parts);
 
 }  /* namespace rad */
