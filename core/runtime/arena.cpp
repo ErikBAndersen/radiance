@@ -49,8 +49,21 @@ void Arena::release() {
     scratch_off_   = 0;
     scratch_bytes_ = 0;
     scratch_pitch_ = 0;
+    scratch_bytes1_ = 0;
+    scratch_pitch1_ = 0;
     scratch_regions_ = 1;
 }
+
+namespace {
+
+int64_t buffer_bytes(const BufferInfo& bi) {
+    if (bi.bytes > 0) return bi.bytes;
+    int64_t n = 1;
+    for (uint32_t d = 0; d < bi.decl.rank; ++d) n *= bi.decl.shape[d];
+    return rad_dtype_bytes(bi.decl.dtype, n);
+}
+
+}  /* namespace */
 
 
 int64_t arena_host_bytes(const Program& P) {
@@ -58,13 +71,7 @@ int64_t arena_host_bytes(const Program& P) {
     for (size_t i = 1; i < P.buffers.size(); ++i) {
         const BufferInfo& bi = P.buffers[i];
         if (bi.arena_offset < 0 || bi.decl.domain != RAD_DOMAIN_HOST) continue;
-        int64_t bytes = bi.bytes;
-        if (bytes <= 0) {
-            int64_t n = 1;
-            for (uint32_t d = 0; d < bi.decl.rank; ++d) n *= bi.decl.shape[d];
-            bytes = rad_dtype_bytes(bi.decl.dtype, n);
-        }
-        host_hw = std::max(host_hw, bi.arena_offset + bytes);
+        host_hw = std::max(host_hw, bi.arena_offset + buffer_bytes(bi));
     }
     return host_hw;
 }
@@ -77,14 +84,8 @@ int64_t arena_plan_bytes(const Program& P, int64_t* dev_out, int64_t* total_out)
     for (size_t i = 1; i < P.buffers.size(); ++i) {
         const BufferInfo& bi = P.buffers[i];
         if (bi.arena_offset < 0) continue;      /* the plan did not run; bind_arena refuses by name */
-        int64_t bytes = bi.bytes;
-        if (bytes <= 0) {
-            int64_t n = 1;
-            for (uint32_t d = 0; d < bi.decl.rank; ++d) n *= bi.decl.shape[d];
-            bytes = rad_dtype_bytes(bi.decl.dtype, n);
-        }
         int64_t& hw = (bi.decl.domain == RAD_DOMAIN_HOST) ? host_hw : dev_hw;
-        hw = std::max(hw, bi.arena_offset + bytes);
+        hw = std::max(hw, bi.arena_offset + buffer_bytes(bi));
     }
     /* With no host-domain buffers the plan's own total is authoritative: it may carry alignment
      * slack the high-water mark does not see. */

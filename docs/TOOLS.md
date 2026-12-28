@@ -45,14 +45,21 @@ rad-convert <input> -o <model.rad> [options]
 
 A GGUF split (`<name>-00001-of-0000N.gguf` .. `<name>-0000N-of-0000N.gguf`, as `gguf-split` writes it) is given by its first part: the other parts are read from beside it and the split converts as one checkpoint. A missing part, a part whose `split.*` keys disagree with the first's, a tensor in two parts, or naming a part other than the first stops the conversion.
 
+A dense Qwen3.5 / 3.6 / 3.8 GGUF (`general.architecture` `qwen35`) is read under the release's tensor names, its norms and value heads as the release has them, and its MTP block kept. Give `data/recipes/qwen35-gguf.recipe` before the recipe you would use on the safetensors: it decodes the few weights those recipes leave as they are, which a GGUF holds in ggml's block types. Prism's Ternary Bonsai 2 and 2.5 (`Q2_0`) need no requantising: their two-bit codes become the container's (`data/recipes/bonsai-ternary.recipe`). A file whose weights are Hadamard-folded (`prism.hadamard.*`) in any other way than these, or whose attention is not causal, is refused.
+
+A `llama` or `gemma3` GGUF in llama.cpp's tensor names (llama.cpp's converter writes Llama 3.x, Mistral 7B v0.3 and Gemma 3 this way) is read for the stock `llama_fp8` and `gemma3` plugins, under the names of the release they were converted from. The converter's changes are undone: a llama file's q and k rows go back to the release's rotary order, the 1 added to every Gemma 3 norm is taken off, and Llama 3's `rope_freqs.weight` becomes `rope_scaling` (`llama3`). What llama.cpp's graph takes as defaults (Gemma 3's layer schedule, local rotary base and query scale) is written as the config keys the plugin reads. The plugins do not serve GGUF blocks, so give a rule for them: `--quant '*=cast:dtype=bf16'`, or a recipe that re-quantises. A file that llama.cpp would run differently from the plugin is refused, naming the cause: biases, a fused `attn_qkv` (`--fuse-qkv`), routed experts, Hadamard-folded weights, attention that is not causal, a Gemma 3 file with no sliding window, or a tensor of a name the reader does not know. A `llama` GGUF does not carry a release's `sliding_window` (Mistral 7B v0.1's 4096), so such a file converts without it.
+
 The checkpoint's own sampling travels with it: a Hugging Face directory's `generation_config.json`, or a GGUF's `general.sampling.*` (temp, top_k, top_p and min_p; any other key is named as not applied), becomes the container's `generation.*` metadata, the default for a request that sends no sampler fields. The server's `--generation-config`, a `<model>.generation.json` beside the container, and `--temp` / `--top-k` / `--top-p` / `--min-p` override it.
 
 **Common flags:**
 - `--recipe FILE` — Quantisation recipe file (see syntax below).
 - `--quant 'PATTERN=QUANTISER:k=v,...'` — Inline rule prepended ahead of `--recipe` (repeatable).
 - `--expert-stats FILE` — Ranks the model's experts for `rank:` recipe rules (below) from a `radiance-expert-stats` JSON (the file `--expert-stats` serves at runtime): its `decode` counts summed per expert over layers, rank 1 the busiest. Required when any rule names a rank.
+- `--expert-widths FILE` — Stores each expert it lists without hidden units that do nothing (an all-zero column of its `ffn_down_exps` matrix). Lines are `<layer prefix> <expert> <width>` (`blk.16 3 2048`); a width is the live units rounded up to what the kernels read (512 for a trellis), filled with zero units. Both matrices need a quantiser rule. One layer's widths are served as separate launches, so give each an even count and use few. The zero units a rounded-up width leaves are spread evenly among the live ones, where a trellis can use their bits; an expert at its full width keeps every unit in its place.
+- `--calib-rows DIR` — Fits each expert's matrices to its own input, from the row samples of a calibration run with `RADIANCE_CALIB_ROWS_EXPERT` (`rows.r*.bin`), with the off-diagonal of the Gram shrunk by its sampling noise. The second matrix's input is made from the first's, so `RADIANCE_CALIB_ROWS_DOWN=0` leaves its much larger samples out of the run. For experts with an ungated tanh-clamped squared ReLU; an expert with under 512 rows of its own is topped up with its layer's (`RADIANCE_CALIB_ROWS`). With `--expert-widths` a `calib=` rule needs these rows: the layer's Gram is in the checkpoint's order of units. Do not `--reuse` a container made with other widths.
 - `--list-quantizers` — Print all loaded quantisers and their options.
-- `--draft-model DIR` — Bundle a separate drafter repo (e.g. DFlash2) under `draft.`.
+- `--draft-model DIR` — Bundle a separate drafter repo (e.g. DFlash2) under `draft.`. The model may be a safetensors release or a GGUF, the drafter is safetensors. A drafter that the model's plugin declares nothing of stops the conversion.
+- `--both-drafters` — With `--draft-model`, also declare and write the checkpoint's built-in MTP drafter alongside the bundled drafter so one container carries both (for architectures that support choosing between them at serve time, e.g. `mistrallarge5` with plugin option `drafter: dflash2 | mtp`).
 - `--add FILE` — Merge additional `.safetensors` or torch.save (`.pt`, `.pth`) files (e.g. separate VAE / text encoder).
 - `--tokenizer F` / `--tokenizer2 F` / `--chat-template F` — Bake tokenizer(s) or override chat template.
 - `--imatrix F` — Apply llama.cpp importance matrix for weighting and expert popularity profile.
@@ -188,10 +195,29 @@ The report, on the log and as JSON in `--kld-out` (every position's numbers in `
 kld: cand-i4.rad against ref-bf16.rad, 120000 positions over 240 documents
 kld: KLD mean 0.012000  median 0.003000  p99 0.0900  p99.9 0.5000  p99.99 2.0000  max 6.0000
 kld: top-1 agreement 94.000%   PPL 5.1000 vs reference 5.0000 (x1.0200)
-kld:   code                      60000 pos  mean 0.01100  median 0.002500  p99 0.0800  p99.9 0.4000  top-1 95.00%
+kld: sure positions (reference top token >= 99%): 41000; the candidate's top token differs at 12 (0.029%), largest KL there 6.0000
+kld:   code                      60000 pos  mean 0.01100  median 0.002500  p99 0.0800  p99.9 0.4000  top-1 95.00%  sure 20000, differs 5
 ```
 
 (The numbers above only show the layout.) Read the tail as well as the mean: a small mean can hide confidently wrong positions, which is why p99.9, p99.99 and the maximum are printed. Give different kinds of text different `source` values and compare the lines; a conversion that damages code or non-English text shows there first. `--kld-lora NAME` scores a runtime adapter named by `--lora` through the same steps.
+
+**Sure positions.** The `sure positions` line counts the positions where the reference gives its most likely token 99% or more, and how many of those the candidate answers with another token (`"sure"` in the JSON, overall and per source; each per-source line ends with the two counts). Text with a fixed form (a tool call, JSON, code syntax) is made of such positions. A tool call has many of them, so the share of broken calls can be well above the share of overturned positions.
+
+What the count means depends on the reference:
+
+- The model the weights were made from: conversion damage.
+- Another model, such as the bf16 sibling of a release trained separately for 4-bit weights, or the base model of an adapter (`--kld-lora`): the distance between the two, which is no damage.
+- The container itself: how far its prefill and decode kernels disagree on the same weights. Record it with `--kld-record` at `max-num-batched-tokens: 1024` and score it against that recording at `max-num-batched-tokens: 16`; no second model is needed.
+
+The report warns when at least 10 sure positions are overturned and they are more than 0.25% of all. That threshold rests on one model family, three 4-bit conversions of a 30B model:
+
+| | against the model its weights came from, 1,531 to 1,642 sure positions of ordinary text | the same, 8,822 of coding sessions | against itself, coding sessions |
+|---|---|---|---|
+| garbled some tool calls | 7 (0.43%) | not measured | 305 of 12,509 (2.4%) |
+| sound | 2 (0.13%) | 17 (0.19%) | 10 of 8,406 (0.12%) |
+| sound | 1 (0.07%) | 15 (0.17%) | 1 of 8,563 (0.01%) |
+
+So a corpus with a thousand or two sure positions is too small to tell them apart, and there only the self-check warns of the first. Use documents as long as the intended requests: on 900-token documents the first overturned 2 of 1,492 of its own sure positions, on documents of 3K to 18K tokens 305 of 12,509. Positions of one document are not independent, so a sound container can still pass 0.25% by chance.
 
 `--kld-record` and `--kld-ref` exclude each other; `--kld-corpus` belongs to `--kld-record` alone. With `--calib-dir`, a `--kld-record` run also records the calibration statistics over the same corpus (see [`docs/IQR.md`](IQR.md)).
 

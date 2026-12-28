@@ -50,7 +50,8 @@ int accept_greedy(const int32_t* draft, int n_draft, const int32_t* target,
  * (sched/advance_impl.h, ADV_ACCEPT) walks the same way. */
 inline int accept_tree(const int32_t* draft, const int32_t* parent, int n_draft,
                        const int32_t* target, int32_t* out, int32_t* path, int32_t* n_accepted) {
-    if (!draft || !target || !out || !path || !n_accepted || n_draft < 0) return RAD_E_INVAL;
+    if (!target || !out || !n_accepted || n_draft < 0) return RAD_E_INVAL;
+    if (n_draft > 0 && (!draft || !path)) return RAD_E_INVAL;
     int32_t cur = 0, acc = 0;
     for (;;) {
         int32_t nxt = -1;

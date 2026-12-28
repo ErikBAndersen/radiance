@@ -147,21 +147,29 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_w8a8_wmma_m64
                     "global_load_u16 v20, %[ga], off\n\t"
                     "s_waitcnt vmcnt(0)\n\t"
                     "v_cvt_f32_f16_e32 v20, v20.l\n\t"
-                    "v_fmac_f32_e32 %[a0], %[t0], v20\n\t"
-                    "v_fmac_f32_e32 %[a1], %[t1], v20\n\t"
-                    "v_fmac_f32_e32 %[a2], %[t2], v20\n\t"
-                    "v_fmac_f32_e32 %[a3], %[t3], v20\n\t"
-                    "v_fmac_f32_e32 %[a4], %[t4], v20\n\t"
-                    "v_fmac_f32_e32 %[a5], %[t5], v20\n\t"
-                    "v_fmac_f32_e32 %[a6], %[t6], v20\n\t"
-                    "v_fmac_f32_e32 %[a7], %[t7], v20"
+                    "v_mul_f32_e32 v21, %[t0], v20\n\t"
+                    "v_add_f32_e32 %[a0], %[a0], v21\n\t"
+                    "v_mul_f32_e32 v21, %[t1], v20\n\t"
+                    "v_add_f32_e32 %[a1], %[a1], v21\n\t"
+                    "v_mul_f32_e32 v21, %[t2], v20\n\t"
+                    "v_add_f32_e32 %[a2], %[a2], v21\n\t"
+                    "v_mul_f32_e32 v21, %[t3], v20\n\t"
+                    "v_add_f32_e32 %[a3], %[a3], v21\n\t"
+                    "v_mul_f32_e32 v21, %[t4], v20\n\t"
+                    "v_add_f32_e32 %[a4], %[a4], v21\n\t"
+                    "v_mul_f32_e32 v21, %[t5], v20\n\t"
+                    "v_add_f32_e32 %[a5], %[a5], v21\n\t"
+                    "v_mul_f32_e32 v21, %[t6], v20\n\t"
+                    "v_add_f32_e32 %[a6], %[a6], v21\n\t"
+                    "v_mul_f32_e32 v21, %[t7], v20\n\t"
+                    "v_add_f32_e32 %[a7], %[a7], v21"
                     : [a0] "+v"(acc[i][0]), [a1] "+v"(acc[i][1]), [a2] "+v"(acc[i][2]),
                       [a3] "+v"(acc[i][3]), [a4] "+v"(acc[i][4]), [a5] "+v"(acc[i][5]),
                       [a6] "+v"(acc[i][6]), [a7] "+v"(acc[i][7])
                     : [ga] "v"(ga),
                       [t0] "v"(t[0]), [t1] "v"(t[1]), [t2] "v"(t[2]), [t3] "v"(t[3]),
                       [t4] "v"(t[4]), [t5] "v"(t[5]), [t6] "v"(t[6]), [t7] "v"(t[7])
-                    : "v20");
+                    : "v20", "v21", "memory");
             }
         }
         group_barrier();                      // the next tile's stage must not race this one's reads

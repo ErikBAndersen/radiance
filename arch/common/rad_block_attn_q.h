@@ -270,7 +270,7 @@ inline int AttnQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, rad
         !g.rope_mc && g.yarn.factor == 0.0f && g.llama3.factor == 0.0f &&
         rad_op_declared(b, "qkv_norm_rope_kv_store")) {
         qkr_rows = qk_fuse_rows(g);
-        op_qkr_store = RAD_OP(b, "qkv_norm_rope_kv_store",
+        op_qkr_store = RAD_OP_OPT(b, "qkv_norm_rope_kv_store",
                          RAD_PARAMS(RAD_RANGE("M", 1, qkr_rows), RAD_INT("head_dim", g.head_dim),
                                     RAD_INT("n_head", g.n_head), RAD_INT("n_head_kv", g.n_head_kv),
                                     RAD_F64("theta", g.theta), RAD_F64("eps", g.eps),

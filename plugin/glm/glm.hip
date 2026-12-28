@@ -66,9 +66,11 @@ __device__ __forceinline__ void swiglu_clamped_had_quant_body(
             m = fmaxf(m, fmaxf(fmaxf(fabsf(v[b][0]), fabsf(v[b][1])),
                                fmaxf(fabsf(v[b][2]), fabsf(v[b][3]))));
         m = r4d_wave_max(m);
-        const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        float inv = 0.0f;
+        if (!(sc > 0.0f) || !isfinite(sc)) { sc = 1.0f; inv = 0.0f; }
+        else { inv = 1.0f / sc; }
         if (lane == 0) s[(size_t)row * s_ld + kb] = sc;
-        const float inv = 1.0f / sc;
 #pragma unroll
         for (uint32_t b = 0; b < SUB; ++b)
             *(uint32_t*)(qr + c0[b]) = q8_pack4<true>(v[b][0], v[b][1], v[b][2], v[b][3], inv);
@@ -105,8 +107,9 @@ extern "C" int rad_glm_swiglu_quant_launch(const RadArgs* a, RadStream stream) {
     /* A wave a group, at most eight a block: the width does not change the bits (no cross-wave
      * reduction, and the rotation is wave-local). */
     const uint32_t thr = (ngrp < 8u ? ngrp : 8u) * kWave;
-    /* Chained at the decode width (including routed MoE rows M * top_k up to 1024). */
-    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && c.M <= 1024;
+    const uint32_t waves_per_blk = thr / kWave;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 &&
+                       (uint64_t)c.M * (uint64_t)waves_per_blk <= 384u;
 #define GLM_SQ(SUB_)                                                                               \
     R4D_EMIT(stream, (chain ? r4dchain_glm_swiglu_clamped_had_quant<SUB_>                          \
                             : swiglu_clamped_had_quant_kernel<SUB_>), dim3((uint32_t)c.M), dim3(thr), 0, \

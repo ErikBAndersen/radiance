@@ -90,6 +90,18 @@ struct KldShard {
 
 /* The exact head kept beside every f16 row. */
 static constexpr int kKldTop = 16;
+/* A position is one the reference is sure of when its most likely token has this probability or
+ * more. A candidate whose own top token differs there has overturned a decision the reference did
+ * not hedge: the count of such positions is reported beside the KL statistics, because text with a
+ * fixed form (a tool call, JSON, code syntax) is made of them, and no mean says how many moved. */
+static constexpr double kKldSure = 0.99;
+/* Whether the report warns: at least kKldSureWarnMin of them overturned and more than kKldSureWarn
+ * of them. */
+static constexpr double kKldSureWarn = 0.0025;
+static constexpr int64_t kKldSureWarnMin = 10;
+inline bool kld_sure_warns(int64_t overturned, int64_t sure) {
+    return overturned >= kKldSureWarnMin && (double)overturned > kKldSureWarn * (double)sure;
+}
 /* The largest --kld-top: a row of the sparse form is 8 bytes a token. */
 static constexpr int kKldTopMax = 8192;
 
@@ -162,8 +174,11 @@ private:
     KldMediaPrep media_prep_;
     void size_rows();
     /* A worker's row-sized scratch: the f16 row (full form), the head and the head's marks
-     * (sparse form). */
+     * (sparse form), and the persistent worker pool shared across score() calls. */
     struct Scratch;
+    struct Pool;
+    void run_worker_jobs(const std::vector<Job>& jobs, const std::vector<KldShard>& shards,
+                         std::atomic<size_t>& next, Scratch& w);
     void record_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w);
     void score_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w);
     void score_row_top(const Job& j, const std::vector<KldShard>& sh, Scratch& w);
@@ -193,8 +208,12 @@ private:
     std::atomic<int64_t> done_n_{0};
     std::vector<float>   kl_, nll_q_, nll_p_;
     std::vector<uint8_t> top1_;
+    std::vector<uint8_t> sure_;     /* the reference gives its top token kKldSure or more */
     std::atomic<int>     io_err_{0};
-    float f16_lut_[65536];
+    float  f16_lut_[65536];
+    double f16_exp_lut_[65536];
+    std::unique_ptr<Scratch> inline_scratch_;
+    std::unique_ptr<Pool>    pool_;
 };
 
 }  /* namespace rad */

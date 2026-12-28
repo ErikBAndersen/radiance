@@ -126,7 +126,7 @@ inline int InkDflash2::declare(RadBuilder* b, Names& nm, const RadModelMeta* met
 
     Dflash2::Config dc{};
     dc.short_block = 1;
-    dc.prefetch    = kInkDf2Prefetch;
+    dc.prefetch    = ctx->weight_prefetch_off ? 0 : kInkDf2Prefetch;
     dc.n_taps      = n_taps;
     dc.block       = ctx->max_spec + 1;
     dc.taps        = rad_meta_geti(meta, "draft.dflash_config.conv_kernel_size", 2);

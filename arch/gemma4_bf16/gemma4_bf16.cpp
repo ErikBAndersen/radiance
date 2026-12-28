@@ -50,9 +50,10 @@ using namespace rad::arch;
  *
  * The linears on quant_act_i8g's grid (i8a8, a4 and its five-bit form) take the `_i8g` twins of the
  * three: the same junctions with a scale per (row, 128) instead of per row. An a4 linear reads no
- * int8 pair up to its decode band (G4Linear::kA4Split rows) but an f16 copy of the bf16 norm output
- * (`cast`, then w4a16_asym or w5a16), so there its junction also writes that norm output where the
- * unfused norm would, into the linear's input row, and the cast and the skinny GEMM run as before. */
+ * int8 pair up to its decode band (G4Linear::kA4Split rows) but the bf16 norm output (w4a16_asym
+ * over it or over an f16 `cast` of it, w5a16 over the cast), so there its junction also writes that
+ * norm output where the unfused norm would, into the linear's input row, and the skinny GEMM runs
+ * as before. */
 
 
 /* A linear's weight is its checkpoint's `X.weight`. Google's CT-INT4 (QAT) release ships
@@ -145,8 +146,8 @@ struct Gemma4Attn {
     /* `kv_src` < 0: the layer keeps its own cache; else the layer whose cache it reads. */
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const ClassGeom& cgeo,
                  rad_kvgroup group, const Wire& wire, const char* pre, rad_buf* qkv_slot,
-                 int kv_src = -1);
-    int  declare_shared(RadBuilder* b, Names& nm, const char* pre);
+                 int kv_src = -1, G4ActPool* pool = nullptr);
+    int  declare_shared(RadBuilder* b, Names& nm, const char* pre, G4ActPool* pool = nullptr);
     /* `entry_done`: a junction op already wrote this block's quantised input (ln_q's pair).
      * `tail_fused`: the caller issues the post-norm and the add as a junction op. */
     void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false,
@@ -171,11 +172,11 @@ struct Gemma4Attn {
 
 int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const ClassGeom& cgeo,
                         rad_kvgroup group, const Wire& wire, const char* pre, rad_buf* qkv_slot,
-                        int kv_src) {
+                        int kv_src, G4ActPool* pool) {
     g = geom; cls = cgeo; layer = l; kv = group; w = wire;
     shared = kv_src >= 0;
     kv_layer = shared ? kv_src : l;
-    if (shared) return declare_shared(b, nm, pre);
+    if (shared) return declare_shared(b, nm, pre, pool);
     const int64_t qd = cls.q_dim(), kvd = cls.kv_dim();
     const int64_t qkvd = qd + kvd + (cls.has_v ? kvd : 0);
 
@@ -232,19 +233,24 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
         w.qkv = *qkv_slot;
         if (cls.has_v)
             RAD_ARCH_TRY(ln_qkv.declare(b, nm, g, nm.f("blk.%d.attn_qkv", l), {}, qkvd, g.n_embd,
-                                        RAD_SHARD_ROW, grp_layer(l), w.h, w.qkv, {qd, kvd, kvd}));
+                                        RAD_SHARD_ROW, grp_layer(l), w.h, w.qkv, {qd, kvd, kvd},
+                                        nullptr, pool));
         else
             RAD_ARCH_TRY(ln_qkv.declare(b, nm, g, nm.f("blk.%d.attn_qkv", l), {}, qkvd, g.n_embd,
-                                        RAD_SHARD_ROW, grp_layer(l), w.h, w.qkv, {qd, kvd}));
+                                        RAD_SHARD_ROW, grp_layer(l), w.h, w.qkv, {qd, kvd},
+                                        nullptr, pool));
     } else {
         RAD_ARCH_TRY(ln_q.declare(b, nm, g, nm.f("blk.%d.attn_q", l), { q_src },
-                                  qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q));
+                                  qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q, {},
+                                  nullptr, pool));
         const G4Linear* qin = &ln_q;   /* k and v read q's int8 pair */
         RAD_ARCH_TRY(ln_k.declare(b, nm, g, nm.f("blk.%d.attn_k", l), { k_src },
-                                  kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.k, {}, qin));
+                                  kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.k, {}, qin,
+                                  pool));
         if (cls.has_v)
             RAD_ARCH_TRY(ln_v.declare(b, nm, g, nm.f("blk.%d.attn_v", l), { v_src },
-                                      kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.v, {}, qin));
+                                      kvd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.v, {}, qin,
+                                      pool));
     }
     RAD_ARCH_TRY(ln_o.declare(b, nm, g, nm.f("blk.%d.attn_o", l),
                               { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
@@ -507,7 +513,7 @@ int Gemma4Attn::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const
  * No k or v projection, no k or v norm and no cache store: the source layer, earlier in the same
  * step, wrote the keys and values these queries read. The checkpoint's k_proj / v_proj / k_norm of
  * these layers (the "frozen shared kv" file) are unused, as in the reference. */
-int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
+int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre, G4ActPool* pool) {
     const int l = layer;
     const int64_t qd = cls.q_dim();
     fused = false;
@@ -522,7 +528,8 @@ int Gemma4Attn::declare_shared(RadBuilder* b, Names& nm, const char* pre) {
                      RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE, grp_layer(l));
     RAD_ARCH_TRY(ln_q.declare(b, nm, g, nm.f("blk.%d.attn_q", l),
                               { nm.ckpt("%s.%lld.self_attn.q_proj.weight", pre, (long long)l) },
-                              qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q));
+                              qd, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.q, {},
+                              nullptr, pool));
     RAD_ARCH_TRY(ln_o.declare(b, nm, g, nm.f("blk.%d.attn_o", l),
                               { nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l) },
                               g.n_embd, qd, RAD_SHARD_COL, grp_layer(l), w.attn, w.h));
@@ -847,8 +854,8 @@ bool Gemma4Attn::attend_rows(RadCtx* c, const RadBatch* batch, int64_t r0, int64
     const RadOperand K = row ? bcol_at(w.qkv, r0, qkvd, qd, kvd, n) : brow_slice(w.k, r0, n, kvd);
     const RadOperand V = row && cls.has_v ? bcol_at(w.qkv, r0, qkvd, qd + kvd, kvd, n)
                                           : brow_slice(w.v, r0, n, kvd);
-    RAD_ISSUE_N(c, op_qnr_kv, n, Q, K, V, praw(batch->positions + r0, RAD_I32, n), RAD_W(w_qn),
-                RAD_W(w_kn), praw(slot ? slot + r0 : nullptr, RAD_I32, n), kv_cache(kv, layer));
+    RAD_ISSUE_N(c, op_qnr_kv, n, Q, K, V, praw(batch->positions ? batch->positions + r0 : nullptr, RAD_I32, n),
+                RAD_W(w_qn), RAD_W(w_kn), praw(slot ? slot + r0 : nullptr, RAD_I32, n), kv_cache(kv, layer));
     if (op_attn_q8) {
         RAD_ISSUE_N(c, op_attn_q8, n, brow_slice(w.q, r0, n, qd), kv_cache(kv, layer),
                     praw2(table, RAD_I32, 1, kvb ? kvb->block_table_pitch : 0), used,
@@ -893,7 +900,7 @@ struct Gemma4Mlp {
     rad_weight pf_w  = 0;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire, const char* pre,
-                 int64_t n_ff);
+                 int64_t n_ff, G4ActPool* pool = nullptr);
     void step(RadCtx* c, const RadBatch* batch, bool entry_done = false, bool tail_fused = false,
               bool ar_fused = false) const;
     /* For the prefill overlap, over rows [r0, r0 + n): the arm from the pair a junction wrote to
@@ -923,7 +930,7 @@ void Gemma4Mlp::tail(RadCtx* c, int64_t r0, int64_t n) const {
 }
 
 int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const Wire& wire,
-                       const char* pre, int64_t n_ff) {
+                       const char* pre, int64_t n_ff, G4ActPool* pool) {
     g = geom; layer = l; w = wire; g.n_ff = n_ff;
 
     /* The norms: always bf16 (no rule matches them), name map first. */
@@ -941,7 +948,7 @@ int Gemma4Mlp::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, const 
                                { nm.ckpt("%s.%lld.mlp.gate_proj.weight", pre, (long long)l),
                                  nm.ckpt("%s.%lld.mlp.up_proj.weight", pre, (long long)l) },
                                2 * g.n_ff, g.n_embd, RAD_SHARD_ROW, grp_layer(l), w.h, w.gu,
-                               { g.n_ff, g.n_ff }));
+                               { g.n_ff, g.n_ff }, nullptr, pool));
     RAD_ARCH_TRY(ln_down.declare(b, nm, g, nm.f("blk.%d.ffn_down", l),
                                  { nm.ckpt("%s.%lld.mlp.down_proj.weight", pre, (long long)l) },
                                  g.n_embd, g.n_ff, RAD_SHARD_COL, grp_layer(l), w.ffn, w.h));
@@ -1337,7 +1344,8 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
 
     Model& m = g_model[rad_build_slot(ctx)];
@@ -1579,6 +1587,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_NOWEIGHTS),
                      {m.b_x}, {m.b_x});
 
+    G4ActPool pool_embd{};
+    pool_embd.K = g.n_embd;
+
     /* ---- per-layer embeddings (transformers' get_per_layer_inputs / project_per_layer_inputs):
      *   tok = embed_tokens_per_layer[id] * sqrt(n_ple)                      (bf16, sqrt(256) = 16)
      *   ctx = rmsnorm( (e @ W_proj^T) * n_embd^-0.5 ) per (token, layer)   over n_ple, gain w_norm
@@ -1616,7 +1627,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
         RAD_ARCH_TRY(m.ln_ple_proj.declare(b, nm, g, nm.f("ple_model_proj"),
                                            { nm.ckpt("model.language_model.per_layer_model_projection.weight") },
-                                           P, g.n_embd, RAD_SHARD_NONE, grp_model(), m.b_x, m.b_ple));
+                                           P, g.n_embd, RAD_SHARD_NONE, grp_model(), m.b_x, m.b_ple,
+                                           {}, nullptr, &pool_embd));
         m.op_ple_norm = rw(b, RAD_OP(b, "rmsnorm",
                            RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_layer), RAD_INT("n", m.n_ple),
                                       RAD_F64("eps", (double)g.eps * (double)g.n_embd),
@@ -1689,13 +1701,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (kv_src[(size_t)l] < 0) RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, kg));
         lay.attn.tree = tree_want;
         RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, cgeo, kg, aw, pre,
-                                      lay.global ? &m.b_qkvg : &m.b_qkvs, kv_src[(size_t)l]));
+                                      lay.global ? &m.b_qkvg : &m.b_qkvs, kv_src[(size_t)l],
+                                      &pool_embd));
         if (tree_want && !lay.attn.op_attn_tree) tree_all = false;
         /* The double-wide layers write their own pair of buffers (see b_gu_w). */
         Gemma4Mlp::Wire lw = mw;
         const bool wide = wide_mlp && l >= first_shared;
         if (wide) { lw.gu = m.b_gu_w; lw.ffn = m.b_ffn_w; }
-        RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, lw, pre, wide ? 2 * g.n_ff : g.n_ff));
+        RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, lw, pre, wide ? 2 * g.n_ff : g.n_ff,
+                                     &pool_embd));
 
         /* The per-layer scalar: `cur = cur * scalar`, a [1] bf16 over the residual stream. */
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.layer_scalar", (int)l),
@@ -1716,7 +1730,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(lay.ln_pg.declare(b, nm, g, nm.f("blk.%d.ple_gate", (int)l),
                                            { nm.ckpt("%s.%lld.per_layer_input_gate.weight", pre, (long long)l) },
                                            m.n_ple, g.n_embd, RAD_SHARD_NONE, grp_layer((int)l),
-                                           m.b_x, m.b_pg));
+                                           m.b_x, m.b_pg, {}, nullptr, &pool_embd));
             RAD_ARCH_TRY(lay.ln_pp.declare(b, nm, g, nm.f("blk.%d.ple_proj", (int)l),
                                            { nm.ckpt("%s.%lld.per_layer_projection.weight", pre, (long long)l) },
                                            g.n_embd, m.n_ple, RAD_SHARD_NONE, grp_layer((int)l),
@@ -2167,7 +2181,8 @@ static void trunk_overlap(RadCtx* c, const Model& m, const RadBatch* batch, int6
             /* the trim is `tail`'s extent, slice B's rows: a launch reads its ranged parameter
              * as the band's upper bound, not as bn */
             RAD_ISSUE_N(c, m.trim[i].op, bn, praw(kvb ? kvb->seqused : nullptr, RAD_I32, 1),
-                        praw(batch->positions + b0, RAD_I32, bn), brows(m.trim[i].used, 1));
+                        praw(batch->positions ? batch->positions + b0 : nullptr, RAD_I32, bn),
+                        brows(m.trim[i].used, 1));
         }
         for (size_t li = 0; li < L; ++li) {
             const Layer& y = m.layers[li];

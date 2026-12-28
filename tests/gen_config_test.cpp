@@ -364,4 +364,36 @@ TEST(gen_config_names_the_container_fields_it_does_not_read) {
     CHECK_EQ(count_of(quiet, "not read"), 0);
 }
 
+TEST(gen_config_ngram_whitelist_fallback_and_input_validation) {
+    /* Fallback to "ngram_whitelist" must work when "no_repeat_ngram_whitelist" is absent. */
+    GenSampling fb;
+    CHECK(gen_sampling_parse(R"({"ngram_whitelist": [12, 34, 56]})", "test", &fb));
+    REQUIRE_EQ((int)fb.ngram_whitelist.size(), 3);
+    CHECK_EQ(fb.ngram_whitelist[0], 12);
+    CHECK_EQ(fb.ngram_whitelist[2], 56);
+
+    /* UINT64_MAX for ngram size / window must not wrap to -1 / 0. */
+    GenSampling big;
+    CHECK(!gen_sampling_parse(
+        R"({"no_repeat_ngram_size": 18446744073709551615,
+            "no_repeat_ngram_window_size": 18446744073709551615})",
+        "test", &big));
+    CHECK_EQ(big.ngram_ban_n, -1);
+    CHECK_EQ(big.ngram_window, -1);
+
+    /* Container KV do_sample="false" must be parsed as greedy (temp=0), not truthy. */
+    GenSampling kv_greedy;
+    CHECK(gen_sampling_from_kv(kv_of({ { "do_sample", "false" }, { "temperature", "0.8" } }),
+                               &kv_greedy));
+    CHECK_NEAR(kv_greedy.temp, 0.0f, 1e-6);
+
+    /* Container KV suppress_tokens rejects ERANGE overflow and trailing junk without dropping valid ids. */
+    GenSampling kv_sup;
+    CHECK(gen_sampling_from_kv(
+        kv_of({ { "suppress_tokens", "10 99999999999999999999999999 42abc 20" } }), &kv_sup));
+    REQUIRE_EQ((int)kv_sup.suppress.size(), 2);
+    CHECK_EQ(kv_sup.suppress[0], 10);
+    CHECK_EQ(kv_sup.suppress[1], 20);
+}
+
 RAD_TEST_MAIN()

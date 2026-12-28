@@ -234,7 +234,7 @@ AVX_KERNEL(qsa_score) {
     const int64_t n_seq = numel(cu) - 1, pages = bk->shape[0];
     if (M <= 0 || nb <= 0 || n_seq <= 0 || pages <= 0) return RAD_E_SHAPE;
     if (bt->shape[0] < n_seq || numel(nc) < n_seq || rows_of(q, heads * n) < M) return RAD_E_SHAPE;
-    if (numel(bk) / pages != n) return RAD_E_SHAPE;
+    if (numel(bk) % pages != 0 || numel(bk) / pages != n) return RAD_E_SHAPE;
     if (!rows_dense(bk)) return RAD_E_STRIDE;
     const int64_t bt_rs = bt->stride[0], bt_cs = bt->stride[1];
     /* Every page id the launch will read must name a page of `bk`. */
@@ -411,16 +411,18 @@ static uint32_t threshold(const uint32_t* key, int64_t n, int64_t topk, bool sgn
         nc += __builtin_popcount((unsigned)in);
     }
 #elif AVX_LEVEL == 2
-    /* Keys are below 2^31, so the signed compares order them; signed-order keys take the scalar
-     * loop. */
-    const __m256i vlo = _mm256_set1_epi32((int)lo - 1), vhi = _mm256_set1_epi32((int)hi + 1);
-    for (; !sgn && b + 8 <= n; b += 8) {
-        const __m256i k = _mm256_loadu_si256((const __m256i*)(key + b));
-        const __m256i in = _mm256_and_si256(_mm256_cmpgt_epi32(k, vlo), _mm256_cmpgt_epi32(vhi, k));
-        unsigned hit = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(in));
-        while (hit) {
-            cand[nc++] = key[b + __builtin_ctz(hit)];
-            hit &= hit - 1;
+    /* Keys are below 2^31, so the signed compares order them; signed-order keys and bin hi ==
+     * INT32_MAX (where hi + 1 overflows signed int32) take the scalar loop. */
+    if (!sgn && hi < 0x7fffffffu) {
+        const __m256i vlo = _mm256_set1_epi32((int)lo - 1), vhi = _mm256_set1_epi32((int)hi + 1);
+        for (; b + 8 <= n; b += 8) {
+            const __m256i k = _mm256_loadu_si256((const __m256i*)(key + b));
+            const __m256i in = _mm256_and_si256(_mm256_cmpgt_epi32(k, vlo), _mm256_cmpgt_epi32(vhi, k));
+            unsigned hit = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(in));
+            while (hit) {
+                cand[nc++] = key[b + __builtin_ctz(hit)];
+                hit &= hit - 1;
+            }
         }
     }
 #endif
@@ -459,14 +461,17 @@ static void emit(const SelJob& j, const uint32_t* key, int64_t n, int64_t s, uin
     }
 #elif AVX_LEVEL == 2
     /* Keys are below 2^31, so the signed compare orders them; signed-order keys take the scalar
-     * loop. */
-    const __m256i vt = _mm256_set1_epi32((int)thr - 1);
-    for (; !j.sgn && b + 8 <= n && (og < gt || ot < ties); b += 8) {
-        const __m256i k = _mm256_loadu_si256((const __m256i*)(key + b));
-        unsigned hit = (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(k, vt)));
-        while (hit) {
-            one(b + __builtin_ctz(hit));
-            hit &= hit - 1;
+     * loop. Guard vt inside !j.sgn so thr == 0x80000000u cannot overflow signed int. */
+    if (!j.sgn) {
+        const __m256i vt = _mm256_set1_epi32((int)(thr - 1u));
+        for (; b + 8 <= n && (og < gt || ot < ties); b += 8) {
+            const __m256i k = _mm256_loadu_si256((const __m256i*)(key + b));
+            unsigned hit =
+                (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(k, vt)));
+            while (hit) {
+                one(b + __builtin_ctz(hit));
+                hit &= hit - 1;
+            }
         }
     }
 #endif
@@ -605,7 +610,7 @@ AVX_KERNEL(qsa_tail_store) {
  * page -1 and position 0 and leave `stage` alone. nc[s] = (last position + 1) / ratio. Items are
  * independent, so they are split across threads. */
 AVX_KERNEL(qsa_work) {
-    if (a->n_t < 11) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 11) return RAD_E_INVAL;
     const RadTensor *k = rad_arg_in(a, 0), *po = rad_arg_in(a, 1), *cu = rad_arg_in(a, 2);
     const RadTensor *tl = rad_arg_in(a, 3), *sx = rad_arg_in(a, 4), *bt = rad_arg_in(a, 5);
     const RadTensor *rp = rad_arg_in(a, 6), *stg = rad_arg_in(a, 7), *pg = rad_arg_in(a, 8);
@@ -649,9 +654,10 @@ AVX_KERNEL(qsa_work) {
             if (b >= bt->shape[1]) return RAD_E_SHAPE;
             const int64_t si = ldi(sx, col0(sx, s));
             if (si >= slots) return RAD_E_INVAL;
+            if (rp && b * ratio >= p0 && t0 + (b * ratio - p0) >= t1) return RAD_E_SHAPE;
             for (int64_t i = 0; si >= 0 && i < ratio; ++i) {
                 const int64_t q = b * ratio + i;
-                if (q >= p0 && t0 + (q - p0) >= T) return RAD_E_SHAPE;
+                if (q >= p0 && t0 + (q - p0) >= t1) return RAD_E_SHAPE;
             }
             items[2 * ni] = s;
             items[2 * ni + 1] = b;
@@ -848,10 +854,33 @@ AVX_KERNEL(dflash_conv) {
     const int64_t taps = p_int(a, "taps", 0), group = p_int(a, "group_size", 0);
     const int64_t NG = p_int(a, "NG", 0), bsz = p_int(a, "block_size", 0);
     if (taps <= 0 || group <= 0 || NG <= 0 || bsz <= 0) return RAD_E_INVAL;
-    if (x->data == o->data) return RAD_E_INVAL;
     if (x->rank != 2 || o->rank != 2) return RAD_E_SHAPE;
     const int64_t T = x->shape[0], H = x->shape[1];
     if (T <= 0 || o->shape[0] != T || o->shape[1] != H || H != NG * group) return RAD_E_SHAPE;
+    if (x->data == o->data) return RAD_E_INVAL;
+    if (x->stride[0] > 0 && x->stride[1] > 0 && o->stride[0] > 0 && o->stride[1] > 0) {
+        const uintptr_t xb = (uintptr_t)x->data, ob = (uintptr_t)o->data;
+        const uint64_t xeb = (uint64_t)(rad_dtype_bits(x->dtype) + 7) / 8;
+        const uint64_t oeb = (uint64_t)(rad_dtype_bits(o->dtype) + 7) / 8;
+        const uint64_t xend = ((uint64_t)(T - 1) * (uint64_t)x->stride[0] +
+                               (uint64_t)(H - 1) * (uint64_t)x->stride[1] + 1) * xeb;
+        const uint64_t oend = ((uint64_t)(T - 1) * (uint64_t)o->stride[0] +
+                               (uint64_t)(H - 1) * (uint64_t)o->stride[1] + 1) * oeb;
+        if (xb < ob + oend && ob < xb + xend) {
+            const uint64_t xrb = (uint64_t)x->stride[0] * xeb;
+            const uint64_t orb = (uint64_t)o->stride[0] * oeb;
+            const uint64_t xspan = ((uint64_t)(H - 1) * (uint64_t)x->stride[1] + 1) * xeb;
+            const uint64_t ospan = ((uint64_t)(H - 1) * (uint64_t)o->stride[1] + 1) * oeb;
+            bool disjoint = false;
+            if (xrb == orb && xrb > 0) {
+                const uint64_t diff = (xb < ob ? ob - xb : xb - ob) % xrb;
+                const uint64_t first_span = xb < ob ? xspan : ospan;
+                const uint64_t second_span = xb < ob ? ospan : xspan;
+                disjoint = (diff >= first_span && xrb - diff >= second_span);
+            }
+            if (!disjoint) return RAD_E_INVAL;
+        }
+    }
     if (numel(bs) < taps * H) return RAD_E_SHAPE;
     ConvJob j{};
     j.x = x; j.dl = dl; j.bs = bs; j.o = o;

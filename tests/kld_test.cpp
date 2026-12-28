@@ -18,6 +18,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -575,6 +576,174 @@ TEST(a_sparse_head_must_fit_the_vocabulary) {
     CHECK_OK(k.add_doc("a", kDocA, 8));
     CHECK_EQ(k.record_into(t.path + "/a", V, "x", (int)V + 1), RAD_E_INVAL);
     CHECK_EQ(k.record_into(t.path + "/b", V, "x", -1), RAD_E_INVAL);
+}
+
+TEST(kld_handles_nan_logits_overflow_guards_and_persistent_pool_equivalence) {
+    /* 1. Overflow in record_into byte sizing is rejected with RAD_E_INVAL. */
+    {
+        TmpDir t;
+        Kld k;
+        CHECK_OK(k.add_doc("a", kDocA, 8));
+        CHECK_EQ(k.record_into(t.path + "/ov", INT64_MAX / 2, "x", 0), RAD_E_INVAL);
+    }
+
+    /* 2. NaN logits in sparse mode must not trigger signed-int UB in exp_le0 and must propagate
+     * NaN to the corrupted row's metrics instead of silently zeroing probabilities. */
+    {
+        TmpDir t;
+        std::vector<float> ra = make_logits(40, 31), rb = make_logits(25, 32);
+        record_top(t.path + "/ref", ra, rb, 32);
+
+        std::vector<float> ca = ra;
+        ca[8 * V + 17] = std::numeric_limits<float>::quiet_NaN();
+        Kld k;
+        CHECK_OK(k.score_against(t.path + "/ref", t.path + "/nan_rep.json", V, "nan_cand"));
+        feed(k, 1, 40, ca);
+        feed(k, 2, 25, rb);
+        CHECK_OK(k.finish());
+        const std::vector<float> rows = read_rows(t.path + "/nan_rep.json.rows");
+        REQUIRE_EQ(rows.size(), (size_t)(55 * 4));
+        CHECK(std::isnan(rows[0]));   /* row 0 (pos 8) has NaN logit -> KL is NaN */
+        CHECK(std::isnan(rows[1]));   /* candidate NLL is NaN */
+        CHECK(std::isfinite(rows[4])); /* row 1 (pos 9) is unaffected */
+    }
+
+    /* 3. Persistent worker pool + f16_exp_lut + AVX2 row_sums across many small and large batches
+     * matches direct double KL identically. */
+    {
+        TmpDir t;
+        const std::vector<float> ra = make_logits(40, 41), rb = make_logits(25, 42);
+        record(t.path + "/ref", ra, rb);
+
+        std::vector<float> ca = ra, cb = rb;
+        std::mt19937 g(43);
+        std::normal_distribution<float> n(0.0f, 0.5f);
+        for (float& v : ca) v += n(g);
+        for (float& v : cb) v += n(g);
+
+        Kld k;
+        CHECK_OK(k.score_against(t.path + "/ref", t.path + "/pool_rep.json", V, "cand"));
+        /* Mix single-row (inline) and multi-row (pool) batches to exercise both paths. */
+        for (int64_t p = 0; p < 40; ) {
+            const int64_t step = (p % 3 == 0) ? 1 : std::min<int64_t>(7, 40 - p);
+            std::vector<float> part(ca.begin() + p * V, ca.begin() + (p + step) * V);
+            Shards sh(part, step);
+            CHECK_OK(k.score({ { 1, p, step, 0 } }, sh.s));
+            p += step;
+        }
+        feed(k, 2, 25, cb);
+        CHECK_OK(k.finish());
+
+        const std::vector<float> rows = read_rows(t.path + "/pool_rep.json.rows");
+        REQUIRE_EQ(rows.size(), (size_t)(55 * 4));
+        for (int64_t p = 8; p < 39; ++p) {
+            const double want = kl_direct(ra.data() + p * V, ca.data() + p * V);
+            CHECK_NEAR(rows[(size_t)((p - 8) * 4 + 0)], want, 2e-5 + 1e-3 * want);
+        }
+    }
+}
+
+/* Positions the reference is sure of (its top token at kKldSure or more) and the candidate
+ * overturns are counted, overall and per source, in the full and the sparse form. This is the
+ * number that catches a conversion whose mean KL looks ordinary while it breaks text with a fixed
+ * form: a candidate equal to the reference but for three sure positions and one unsure one reports
+ * three, not four, and the largest KL among the three. */
+TEST(sure_positions_the_candidate_overturns_are_counted) {
+    for (int top : { 0, 64 }) {
+        TmpDir t;
+        std::vector<float> ra = make_logits(40, 21), rb = make_logits(25, 22);
+        /* Every second position gets a token the reference is sure of. */
+        for (int64_t r = 0; r < 40; r += 2) ra[(size_t)(r * V + (r * 131 + 7) % V)] += 30.0f;
+        for (int64_t r = 0; r < 25; r += 2) rb[(size_t)(r * V + (r * 131 + 7) % V)] += 30.0f;
+        if (top) record_top(t.path + "/ref", ra, rb, top);
+        else     record(t.path + "/ref", ra, rb);
+        std::vector<float> ca = ra, cb = rb;
+        auto overturn = [](std::vector<float>& c, int64_t r) {
+            c[(size_t)(r * V + (argmax(c.data() + r * V) + 1) % V)] += 70.0f;
+        };
+        overturn(ca, 10); overturn(ca, 20); overturn(cb, 4);   /* sure positions */
+        overturn(ca, 11);                                       /* an unsure one */
+        Kld k;
+        CHECK_OK(k.score_against(t.path + "/ref", t.path + "/rep.json", V, "candidate"));
+        feed(k, 1, 40, ca);
+        feed(k, 2, 25, cb);
+        CHECK_OK(k.finish());
+        const std::vector<float> rows = read_rows(t.path + "/rep.json.rows");
+        REQUIRE_EQ(rows.size(), (size_t)(55 * 4));
+        std::ifstream in(t.path + "/rep.json");
+        const Json rep = Json::parse(in, nullptr, false);
+        REQUIRE(!rep.is_discarded());
+
+        /* A direct count over the scored positions: a from 8 to 38 (rows 0..30), b from 0 to 23. */
+        struct Want { int64_t sure = 0, off = 0; double kl_max = 0; };
+        auto count = [&](Want& w, const std::vector<float>& ref, const std::vector<float>& cand,
+                         int64_t p0, int64_t p1, size_t row0) {
+            for (int64_t p = p0; p <= p1; ++p) {
+                const float* l = ref.data() + p * V;
+                const int64_t a = argmax(l);
+                if (std::exp((double)l[a] - lse(l)) < kKldSure) continue;
+                ++w.sure;
+                if (argmax(cand.data() + p * V) == a) continue;
+                ++w.off;
+                w.kl_max = std::max(w.kl_max, (double)rows[(row0 + (size_t)(p - p0)) * 4]);
+            }
+        };
+        Want wa, wb, all;
+        count(wa, ra, ca, 8, 38, 0);
+        count(wb, rb, cb, 0, 23, 31);
+        count(all, ra, ca, 8, 38, 0);
+        count(all, rb, cb, 0, 23, 31);
+        CHECK_EQ(wa.off, (int64_t)2);
+        CHECK_EQ(wb.off, (int64_t)1);
+        CHECK(wa.sure >= 16 && wb.sure >= 12);
+        auto same = [&](const Json& j, const Want& w) {
+            CHECK_NEAR(j["sure"]["threshold"].get<double>(), kKldSure, 1e-12);
+            CHECK_EQ(j["sure"]["positions"].get<int64_t>(), w.sure);
+            CHECK_EQ(j["sure"]["top1_differs"].get<int64_t>(), w.off);
+            CHECK_NEAR(j["sure"]["share"].get<double>(), (double)w.off / (double)w.sure, 1e-12);
+            CHECK_NEAR(j["sure"]["kld_max"].get<double>(), w.kl_max, 1e-6);
+        };
+        same(rep["all"], all);
+        same(rep["by_source"]["a"], wa);
+        same(rep["by_source"]["b"], wb);
+        /* The unsure position that moved counts against top-1 agreement only. */
+        double t1 = 0;
+        for (size_t r = 0; r < 55; ++r) t1 += rows[r * 4 + 3];
+        CHECK_EQ((int64_t)t1, (int64_t)(55 - 4));
+    }
+}
+
+/* The warning needs both a count and a share: three overturned positions of a thousand are chance,
+ * and 17 of 8,822 is what a sound 4-bit container does. */
+TEST(the_sure_warning_needs_a_count_and_a_share) {
+    CHECK(kld_sure_warns(305, 12509));
+    CHECK(kld_sure_warns(10, 3999));
+    CHECK(!kld_sure_warns(9, 1000));
+    CHECK(!kld_sure_warns(3, 1000));
+    CHECK(!kld_sure_warns(10, 4000));
+    CHECK(!kld_sure_warns(17, 8822));
+    CHECK(!kld_sure_warns(0, 0));
+}
+
+/* A candidate row of NaN is overturned, and its KL is not hidden behind the finite ones. */
+TEST(a_nan_row_is_the_largest_kl_of_the_sure_positions) {
+    TmpDir t;
+    std::vector<float> ra = make_logits(40, 21), rb = make_logits(25, 22);
+    for (int64_t r = 0; r < 40; r += 2) ra[(size_t)(r * V + (r * 131 + 7) % V)] += 30.0f;
+    record(t.path + "/ref", ra, rb);
+    std::vector<float> ca = ra;
+    for (int64_t i = 0; i < V; ++i) ca[(size_t)(10 * V + i)] = NAN;
+    ca[(size_t)(20 * V + (argmax(ca.data() + 20 * V) + 1) % V)] += 70.0f;
+    Kld k;
+    CHECK_OK(k.score_against(t.path + "/ref", t.path + "/rep.json", V, "candidate"));
+    feed(k, 1, 40, ca);
+    feed(k, 2, 25, rb);
+    CHECK_OK(k.finish());
+    std::ifstream in(t.path + "/rep.json");
+    const Json rep = Json::parse(in, nullptr, false);
+    REQUIRE(!rep.is_discarded());
+    CHECK_EQ(rep["all"]["sure"]["top1_differs"].get<int64_t>(), (int64_t)2);
+    CHECK(rep["all"]["sure"]["kld_max"].is_null());   /* JSON's NaN */
 }
 
 RAD_TEST_MAIN()

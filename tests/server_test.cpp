@@ -8,14 +8,17 @@
 #include "cpp-httplib/httplib.h"
 #include "rad_plugin.h"
 
+#include "rad_format.h"
 #include "lora/slots.h"
 #include "server/liveview.h"
+#include "server/loras.h"
 #include "server/metrics.h"
+#include "server/oai_priv.h"
+#include "server/request_scope.h"
 #include "text/chat.h"
 
 #include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <limits>
 #include <random>
 #include <thread>
@@ -1225,6 +1228,11 @@ TEST(none_reaches_a_template_that_has_it_as_a_level) {
     chat_with(f, lim, "");
     CHECK(!f.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
 
+    /* The switch, which this template does not read, asks for the same thing as "none". */
+    lim.off_switch = f.srv->off_switch();
+    chat_with(f, lim, R"("enable_thinking":false)");
+    CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"none\""));
+
     /* An explicit chat_template_kwargs entry wins over the top-level word. */
     chat_with(f, lim, R"("reasoning_effort":"none","chat_template_kwargs":{"reasoning_effort":"low"})");
     CHECK_EQ(f.tmpl.last_opt.template_kwargs.at("reasoning_effort"), std::string("\"low\""));
@@ -1344,7 +1352,8 @@ TEST(none_stays_the_thinking_switch_where_the_template_reads_it) {
     one.srv->probe_reasoning_efforts();
     REQUIRE_EQ(one.srv->template_off_efforts().size(), 1u);
     CHECK_EQ(one.srv->template_off_efforts()[0], std::string("none"));
-    CHECK(has(off_efforts_note(one.srv->template_off_efforts()), "does not read"));
+    CHECK(has(off_efforts_note(one.srv->template_off_efforts(), one.srv->off_switch()),
+              "does not read"));
 
     /* No switch, and "none" is the level a silent request already gets: nothing to pass. */
     Fixture dflt;
@@ -1353,6 +1362,122 @@ TEST(none_stays_the_thinking_switch_where_the_template_reads_it) {
     dflt.tmpl.reads_enable_thinking = false;
     dflt.srv->probe_reasoning_efforts();
     CHECK(dflt.srv->template_off_efforts().empty());
+
+    /* No switch, and "no_think" is the template's off level (Hy4-style): "none", "minimal",
+     * "off", and enable_thinking=false all map to "no_think" (even when a deployment default
+     * reasoning_effort is set), while explicit "high" wins. */
+    for (const char* def : { "", "high" }) {
+        Fixture nt(Fixture::Tweak{ [&](ServerOptions& o, Deps&) {
+            o.default_reasoning_effort = def;
+        } });
+        nt.tmpl.efforts = { "\"no_think\"", "\"high\"" };
+        nt.tmpl.default_effort = "\"high\"";
+        nt.tmpl.reads_enable_thinking = false;
+        nt.srv->probe_reasoning_efforts();
+        REQUIRE_EQ(nt.srv->template_off_efforts().size(), 1u);
+        CHECK_EQ(nt.srv->template_off_efforts()[0], std::string("no_think"));
+        CHECK(has(off_efforts_note(nt.srv->template_off_efforts(), nt.srv->off_switch()),
+                  "map to 'no_think'"));
+        OaiLimits nt_lim = nt.limits();
+        nt_lim.default_reasoning_effort = def;
+        nt_lim.template_off_efforts = nt.srv->template_off_efforts();
+        nt_lim.off_switch = nt.srv->off_switch();
+        for (const char* body : { R"("reasoning_effort":"none")", R"("reasoning_effort":"minimal")",
+                                  R"("reasoning_effort":"off")", R"("enable_thinking":false)",
+                                  R"("chat_template_kwargs":{"enable_thinking":false})",
+                                  R"("thinking":{"type":"disabled"})",
+                                  R"("reasoning":{"enabled":false})" }) {
+            chat_with(nt, nt_lim, body);
+            REQUIRE(nt.tmpl.last_opt.template_kwargs.count("reasoning_effort"));
+            CHECK_EQ(nt.tmpl.last_opt.template_kwargs["reasoning_effort"],
+                     std::string("\"no_think\""));
+        }
+        chat_with(nt, nt_lim, R"("enable_thinking":false,"reasoning_effort":"high")");
+        CHECK_EQ(nt.tmpl.last_opt.template_kwargs["reasoning_effort"], std::string("\"high\""));
+    }
+}
+
+/* Muse Glimmer's template: low to xhigh, xhigh for a silent request, any other word refused, and
+ * enable_thinking never read. "none" set the switch, so it rendered xhigh, the most thinking, while
+ * the 400 and the startup log said that it turns thinking off. Asked through the HTTP route, so
+ * the server's own probe results are the ones used. */
+static std::string prompt_of(Fixture& f, const std::string& extra) {
+    const HttpResponse r = f.post("/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":1)" +
+        (extra.empty() ? "" : "," + extra) + "}");
+    CHECK_EQ(r.status, 200);
+    std::lock_guard<std::mutex> lk(f.tmpl.spy_mu);
+    return f.tmpl.last_prompt;
+}
+
+static std::string refused_effort(Fixture& f) {
+    const HttpResponse r = f.post("/v1/chat/completions",
+        R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"ultra"})");
+    CHECK_EQ(r.status, 400);
+    return json::parse(r.body)["error"].value("message", std::string());
+}
+
+static const char* const kOffSpellings[] = {
+    R"("reasoning_effort":"none")", R"("reasoning_effort":"minimal")", R"("reasoning_effort":"off")",
+    R"("reasoning":{"effort":"none"})", R"("reasoning":{"enabled":false})",
+    R"("enable_thinking":false)", R"("chat_template_kwargs":{"enable_thinking":false})",
+    R"("thinking":{"type":"disabled"})" };
+
+TEST(off_is_the_lowest_level_where_the_template_cannot_turn_thinking_off) {
+    for (const char* dflt : { "", "high" }) {
+        Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps&) {
+            o.default_reasoning_effort = dflt;
+        } });
+        f.tmpl.efforts = { "\"low\"", "\"medium\"", "\"high\"", "\"xhigh\"" };
+        f.tmpl.default_effort = "\"xhigh\"";
+        f.tmpl.reads_enable_thinking = false;
+        f.srv->probe_reasoning_efforts();
+        for (const char* off : kOffSpellings)
+            CHECK(has(prompt_of(f, off), "[reasoning_effort=\"low\"]"));
+        /* A level beside the switch is the caller's word on how much, and a silent request keeps
+         * the deployment's default, or the template's. */
+        CHECK(has(prompt_of(f, R"("enable_thinking":false,"reasoning_effort":"medium")"),
+                  "[reasoning_effort=\"medium\"]"));
+        CHECK(has(prompt_of(f, ""), *dflt ? "[reasoning_effort=\"high\"]"
+                                          : "[reasoning_effort=\"xhigh\"]"));
+        const std::string note = refused_effort(f);
+        CHECK(has(note, "do not turn thinking off"));
+        CHECK(has(note, "sent as 'low'"));
+    }
+}
+
+/* A default outside the known words may be the template's own "off": no level takes its place. */
+TEST(off_leaves_a_default_of_an_unknown_level_alone) {
+    Fixture f;
+    f.tmpl.efforts = { "\"no_think\"", "\"low\"", "\"high\"" };
+    f.tmpl.default_effort = "\"no_think\"";
+    f.tmpl.reads_enable_thinking = false;
+    f.srv->probe_reasoning_efforts();
+    for (const char* off : kOffSpellings)
+        CHECK(has(prompt_of(f, off), "[reasoning_effort=\"no_think\"]"));
+    CHECK(has(refused_effort(f), "'none' and 'minimal' change nothing"));
+}
+
+/* A template that reads the switch but writes its lowest level for it (NemoChonk's): the prompt
+ * was right and only the sentence was wrong. */
+TEST(a_switch_that_renders_as_a_level_is_not_said_to_turn_thinking_off) {
+    Fixture f;
+    f.tmpl.efforts = { "\"low\"", "\"high\"", "\"max\"" };
+    f.tmpl.default_effort = "\"high\"";
+    f.tmpl.nothink_effort = "\"low\"";
+    f.srv->probe_reasoning_efforts();
+    for (const char* off : kOffSpellings) {
+        CHECK(has(prompt_of(f, off), "[reasoning_effort=\"low\"]"));
+        CHECK(!f.tmpl.last_opt.enable_thinking);
+    }
+    const std::string note = refused_effort(f);
+    CHECK(has(note, "do not turn thinking off"));
+    CHECK(has(note, "as 'low'"));
+
+    /* And one that does turn it off is still said to. */
+    f.tmpl.nothink_effort.clear();
+    f.srv->probe_reasoning_efforts();
+    CHECK(has(refused_effort(f), "'none' and 'minimal' turn thinking off"));
 }
 
 /* --reasoning-effort-map: the deployment's word replaces the request's before the template sees
@@ -2871,6 +2996,7 @@ TEST(metrics_is_valid_prometheus_text_with_vllm_names) {
 /* The decode floor reaches /metrics in seconds; the scheduler keeps nanoseconds. */
 TEST(metrics_carries_the_decode_floor_in_seconds) {
     Fixture f;
+    f.sched.m.step_ns_mixed = 1250000000;
     f.sched.m.step_ns_decode_best   = 14708911;   /* 14.71 ms a step */
     f.sched.m.step_ns_decode_recent = 16428860;   /* 16.43 ms a step */
 
@@ -2886,6 +3012,7 @@ TEST(metrics_carries_the_decode_floor_in_seconds) {
             if (kv.first.rfind(prefix, 0) == 0) return kv.second;
         return -12345.0;
     };
+    CHECK_NEAR(find_one("radiance:engine_step_seconds_mixed_total{"), 1.25, 1e-12);
     CHECK_NEAR(find_one("radiance:decode_step_seconds_best{"), 0.014708911, 1e-12);
     CHECK_NEAR(find_one("radiance:decode_step_seconds_recent{"), 0.016428860, 1e-12);
 
@@ -7324,7 +7451,7 @@ TEST(rerank_returns_raw_logits_stable_indices_top_n_and_all_pair_token_usage) {
 TEST(rerank_refuses_invalid_pairs_unsupported_options_and_nonfinite_scores) {
     RerankInfo info;
     Fixture f(Fixture::Tweak{[&](ServerOptions&, Deps& d) { d.embed = &info; }});
-    for (const std::string& body :
+    for (const char* body :
          {R"({"query":"q","documents":[]})", R"({"query":1,"documents":["d"]})",
           R"({"query":"q","documents":[1]})", R"({"query":"q","documents":["d"],"top_n":-1})",
           R"({"query":"q","documents":["d"],"top_n":1.5})",
@@ -7450,7 +7577,7 @@ TEST(a_modernbert_classifier_without_the_rerank_declaration_is_not_a_reranker) {
         d.embed = &info;
         o.max_ctx = 32768;
     }});
-    for (const std::string& body :
+    for (const char* body :
          {R"({"query":"q","documents":[1]})",
           R"({"query":"q","documents":[{"content":[{"type":"text","text":"d"}]}]})"}) {
         const auto r = f.post("/rerank", body);
@@ -8450,6 +8577,546 @@ TEST(assistant_message_accepts_null_or_omitted_content) {
             }) },
         };
         CHECK_EQ(f.post("/v1/chat/completions", body.dump()).status, 400);
+    }
+}
+
+TEST(stats_requests_redact_session_id_for_remote_keyless_callers) {
+    struct LabelSched : FakeScheduler {
+        int requests(std::vector<RequestStat>* out) const override {
+            RequestStat a;
+            a.id = 42;
+            a.state = "decode";
+            a.prompt_tokens = 64;
+            a.computed_tokens = 64;
+            a.output_tokens = 8;
+            a.session_id = "secret-conv-99";
+            out->assign(1, std::move(a));
+            return 1;
+        }
+    };
+    LabelSched sched;
+    {
+        Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { d.sched = &sched; } });
+        HttpRequest remote;
+        remote.method = "GET";
+        remote.path = "/stats";
+        remote.raw_peer = "192.0.2.10:50000";
+        remote.peer = remote.raw_peer;
+        remote.headers["Host"] = "10.0.0.5:8000";
+        const HttpResponse r = f.srv->router().dispatch(remote);
+        REQUIRE_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        REQUIRE_EQ(j["requests"].size(), 1u);
+        CHECK(!j["requests"][0].contains("session_id"));
+
+        HttpRequest local;
+        local.method = "GET";
+        local.path = "/stats";
+        local.raw_peer = "127.0.0.1:50000";
+        local.peer = local.raw_peer;
+        local.headers["Host"] = "127.0.0.1:8000";
+        const HttpResponse rl = f.srv->router().dispatch(local);
+        REQUIRE_EQ(rl.status, 200);
+        const json jl = json::parse(rl.body);
+        REQUIRE_EQ(jl["requests"].size(), 1u);
+        CHECK_EQ(jl["requests"][0].value("session_id", ""), "secret-conv-99");
+    }
+    {
+        Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            o.api_key = "k";
+            d.sched = &sched;
+        } });
+        HttpRequest remote;
+        remote.method = "GET";
+        remote.path = "/stats";
+        remote.raw_peer = "192.0.2.10:50000";
+        remote.peer = remote.raw_peer;
+        remote.headers["Host"] = "10.0.0.5:8000";
+        const HttpResponse r = f.srv->router().dispatch(remote);
+        REQUIRE_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        REQUIRE_EQ(j["requests"].size(), 1u);
+        CHECK_EQ(j["requests"][0].value("session_id", ""), "secret-conv-99");
+    }
+}
+
+TEST(stream_usage_chunk_emits_after_midstream_failure_but_not_after_zero_token_failure) {
+    {
+        Fixture f;
+        f.sched.reply = "hello";
+        f.sched.fail_status = RAD_E_IO;
+        f.sched.fail_why = "midstream fault";
+        HttpResponse r = chat_post(f,
+            R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}})");
+        REQUIRE_EQ(r.status, 200);
+        const std::vector<std::string> evs = drain_sse(r);
+        f.sched.join_all();
+        bool saw_usage = false, saw_error = false;
+        for (const std::string& p : evs) {
+            if (p == "[DONE]") continue;
+            const json j = json::parse(p);
+            if (j.contains("usage") && j["usage"].is_object()) {
+                saw_usage = true;
+                CHECK_EQ(j["usage"]["completion_tokens"].get<int>(), 5);
+            }
+            if (j.contains("error")) saw_error = true;
+        }
+        CHECK(saw_usage);
+        CHECK(saw_error);
+    }
+    {
+        Fixture f;
+        f.sched.reply = "";
+        f.sched.fail_status = RAD_E_IO;
+        f.sched.fail_why = "prefill fault";
+        HttpResponse r = chat_post(f,
+            R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}})");
+        REQUIRE_EQ(r.status, 200);
+        const std::vector<std::string> evs = drain_sse(r);
+        f.sched.join_all();
+        bool saw_usage = false, saw_error = false;
+        for (const std::string& p : evs) {
+            if (p == "[DONE]") continue;
+            const json j = json::parse(p);
+            if (j.contains("usage") && j["usage"].is_object()) saw_usage = true;
+            if (j.contains("error")) saw_error = true;
+        }
+        CHECK(!saw_usage);
+        CHECK(saw_error);
+    }
+}
+
+TEST(empty_tool_choice_name_rejected_across_chat_messages_and_responses) {
+    Fixture f(true, 0, "", false);
+    const std::string tool =
+        R"("tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]})";
+    for (const char* tc : {
+             R"({"type":"function","function":{"name":""}})",
+             R"({"type":"function","name":""})",
+         }) {
+        const std::string body = std::string(R"({"messages":[{"role":"user","content":"hi"}],"tool_choice":)") +
+                                 tc + "," + tool;
+        CHECK_EQ(chat_post(f, body).status, 400);
+    }
+    CHECK_EQ(chat_post(f,
+        R"({"messages":[{"role":"user","content":"hi"}],"functions":[{"name":"f","parameters":{"type":"object"}}],"function_call":{"name":""}})")
+                 .status,
+             400);
+
+    for (const char* tc : { R"({"type":"tool","name":""})", R"({"type":"tool"})" }) {
+        const std::string body =
+            std::string(R"({"max_tokens":16,"messages":[{"role":"user","content":"hi"}],)"
+                        R"("tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":)") +
+            tc + "}";
+        CHECK_EQ(messages_post(f, body).status, 400);
+    }
+
+    for (const char* tc : { R"({"type":"function","name":""})", R"({"type":"function"})",
+                            R"({"type":"function","namespace":"ns","name":""})" }) {
+        const std::string body =
+            std::string(R"({"input":"hi","tools":[{"type":"function","name":"f","parameters":{"type":"object"}}],"tool_choice":)") +
+            tc + "}";
+        CHECK_EQ(f.post("/v1/responses", body).status, 400);
+    }
+}
+
+TEST(json_complete_rejects_invalid_escapes_control_chars_and_leading_zeros) {
+    CHECK(!json_complete(R"({"a":"\x41"})"));
+    CHECK(!json_complete(R"({"a":"\ "})"));
+    CHECK(!json_complete(R"({"a":"\u123g"})"));
+    CHECK(!json_complete(R"({"a":"\u123"})"));
+    CHECK(!json_complete("{\"a\":\"hi\nthere\"}"));
+    CHECK(!json_complete(std::string("{\"a\":\"a\x01" "b\"}")));
+    CHECK(!json_complete(R"({"n":01})"));
+    CHECK(!json_complete(R"({"n":-00})"));
+    CHECK(!json_complete("[00]"));
+
+    CHECK(json_complete(R"({"a":"\"\\\/\b\f\n\r\t\u0041\u00e9"})"));
+    CHECK(json_complete(R"({"a":0,"b":-0,"c":0.5,"d":-0.25,"e":0e10,"f":10})"));
+}
+
+TEST(responses_api_validates_unsupported_fields_options_and_merges_reasoning) {
+    Fixture f(true, 0, "", true);
+    for (const char* bad : {
+             R"({"input":"hi","background":true})",
+             R"({"input":"hi","conversation":"conv_123"})",
+             R"({"input":"hi","prompt":{"id":"pmpt_1"}})",
+             R"({"input":"hi","truncation":"auto"})",
+             R"({"input":"hi","text":"plain"})",
+             R"({"input":"hi","text":{"format":"json"}})",
+             R"({"input":"hi","text":{"format":{"type":"xml"}}})",
+             R"({"input":"hi","reasoning":"high"})",
+             R"({"input":"hi","reasoning":{"effort":3}})",
+         }) {
+        const HttpResponse r = f.post("/v1/responses", bad);
+        CHECK_EQ(r.status, 400);
+    }
+    CHECK_EQ(f.post("/v1/responses",
+                    R"({"input":"hi","background":false,"conversation":null,"prompt":null,"truncation":"disabled"})")
+                 .status,
+             200);
+    f.sched.join_all();
+
+    /* Adjacent reasoning items merge into one assistant turn rather than emitting two consecutive
+     * assistant messages. */
+    json raw = json::parse(R"({"input":[
+        {"role":"user","content":"hi"},
+        {"type":"reasoning","content":[{"type":"reasoning_text","text":"step one"}]},
+        {"type":"reasoning","summary":[{"type":"summary_text","text":"step two"}]},
+        {"role":"user","content":"next"}
+    ]})");
+    json chat;
+    std::string echo;
+    ApiError err;
+    REQUIRE_EQ(responses_to_chat_json(raw, f.limits(), &chat, &echo, &err), RAD_OK);
+    REQUIRE_EQ(chat["messages"].size(), 3u);
+    CHECK_EQ(chat["messages"][0]["role"].get<std::string>(), "user");
+    CHECK_EQ(chat["messages"][1]["role"].get<std::string>(), "assistant");
+    CHECK_EQ(chat["messages"][1]["reasoning_content"].get<std::string>(), "step one\nstep two");
+    CHECK_EQ(chat["messages"][2]["role"].get<std::string>(), "user");
+}
+
+TEST(stop_string_completed_during_detokenizer_flush_cuts_reply_and_sets_stop) {
+    struct FlushDetok final : IDetokenizer {
+        std::string held;
+        std::string push(int32_t t) override {
+            if (t <= 0) return "";
+            std::string out = std::move(held);
+            held.assign(1, (char)t);
+            return out;
+        }
+        std::string flush() override {
+            std::string out = std::move(held);
+            held.clear();
+            return out;
+        }
+    };
+    struct FlushTok final : FakeTokenizer {
+        std::unique_ptr<IDetokenizer> detokenizer(const std::vector<std::string>&,
+                                                  const std::vector<std::string>&) const override {
+            return std::make_unique<FlushDetok>();
+        }
+    };
+    FlushTok tok;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { d.tok = &tok; } });
+    f.sched.reply = "helloEND";
+
+    /* Blocking completion. */
+    {
+        const HttpResponse r = f.post("/v1/completions", R"({"prompt":"p","stop":["END"]})");
+        f.sched.join_all();
+        REQUIRE_EQ(r.status, 200);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["choices"][0]["text"].get<std::string>(), "hello");
+        CHECK_EQ(j["choices"][0]["finish_reason"].get<std::string>(), "stop");
+    }
+    /* Streaming completion. */
+    {
+        HttpResponse r = f.post("/v1/completions", R"({"prompt":"p","stop":["END"],"stream":true})");
+        REQUIRE_EQ(r.status, 200);
+        const std::vector<std::string> evs = drain_sse(r);
+        f.sched.join_all();
+        std::string text, fin;
+        for (const std::string& p : evs) {
+            if (p == "[DONE]") continue;
+            const json j = json::parse(p);
+            text += j["choices"][0]["text"].get<std::string>();
+            if (!j["choices"][0]["finish_reason"].is_null())
+                fin = j["choices"][0]["finish_reason"].get<std::string>();
+        }
+        CHECK_EQ(text, "hello");
+        CHECK_EQ(fin, "stop");
+    }
+    /* Engine error at end of stream must not be masked by stop-on-flush. */
+    {
+        f.sched.fail_status = RAD_E_IO;
+        f.sched.fail_why = "io err";
+        const HttpResponse r = f.post("/v1/completions", R"({"prompt":"p","stop":["END"]})");
+        f.sched.join_all();
+        CHECK_EQ(r.status, 500);
+    }
+}
+
+TEST(out_of_vocab_prompt_token_id_returns_400_on_completions_and_embeddings) {
+    struct VocabSched final : FakeScheduler {
+        int64_t n_vocab() const override { return 1200; }
+    };
+    {
+        VocabSched sched;
+        Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { d.sched = &sched; } });
+        const HttpResponse r = f.post("/v1/completions", R"({"prompt":[104,2147483647]})");
+        CHECK_EQ(r.status, 400);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["error"]["type"].get<std::string>(), "invalid_request_error");
+        CHECK(j["error"]["message"].get<std::string>().find("outside the vocabulary") !=
+              std::string::npos);
+        CHECK(sched.submitted.empty());
+        CHECK_EQ(f.srv->in_flight(), 0);
+
+        /* Padded-vocab token id (>= tok.n_tokens=1006, < model n_vocab=1200) is accepted. */
+        const HttpResponse ok = f.post("/v1/completions", R"({"prompt":[104,1100]})");
+        sched.join_all();
+        CHECK_EQ(ok.status, 200);
+    }
+    {
+        struct VocabEmbedder final : IEmbedder {
+            RadModelMeta m{};
+            VocabEmbedder() { m.n_vocab = 1200; }
+            int64_t dim() const override { return 768; }
+            int64_t max_input() const override { return 8192; }
+            const RadModelMeta* metadata() const override { return &m; }
+        } emb;
+        Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) { d.embed = &emb; } });
+        const HttpResponse r = f.post("/v1/embeddings", R"({"input":[104,2147483647]})");
+        CHECK_EQ(r.status, 400);
+        const json j = json::parse(r.body);
+        CHECK_EQ(j["error"]["type"].get<std::string>(), "invalid_request_error");
+        CHECK(j["error"]["message"].get<std::string>().find("outside the vocabulary") !=
+              std::string::npos);
+        CHECK(f.sched.submitted.empty());
+        CHECK_EQ(f.srv->in_flight(), 0);
+    }
+}
+
+TEST(sink_wait_wakes_on_prompt_progress_without_spinning) {
+    Sink sink(16);
+    std::thread producer([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        sink.set_prompt_progress(32, 128, 0);
+    });
+    const uint64_t t0 = rad_mono_ns();
+    CHECK(sink.wait(500));
+    const uint64_t wake_ms = (rad_mono_ns() - t0) / 1000000ull;
+    producer.join();
+    CHECK(wake_ms < 300ull);
+    CHECK_EQ(sink.progress_processed(), 32);
+
+    /* Progress notification is acknowledged once so a second wait does not busy-spin. */
+    const uint64_t t1 = rad_mono_ns();
+    CHECK(!sink.wait(30));
+    const uint64_t sleep_ms = (rad_mono_ns() - t1) / 1000000ull;
+    CHECK(sleep_ms >= 15ull);
+}
+
+TEST(parse_loras_rejects_empty_adapter_name_in_object_form) {
+    std::string prompt = "a cat", field, why;
+    std::vector<std::pair<std::string, double>> out;
+    CHECK_EQ(parse_loras(json::parse(R"({"loras":{"":1.0}})"), &prompt, &out, &field, &why),
+             RAD_E_INVAL);
+    CHECK(out.empty());
+    CHECK_EQ(parse_loras(json::parse(R"({"loras":{"style":0.75}})"), &prompt, &out, &field, &why),
+             RAD_OK);
+    REQUIRE_EQ(out.size(), 1u);
+    CHECK_EQ(out[0].first, "style");
+    CHECK_NEAR(out[0].second, 0.75, 1e-12);
+}
+
+TEST(continue_final_message_reads_output_text_and_min_tokens_accounts_for_multitoken_delimiters) {
+    {
+        Fixture f;
+        OaiRequest r;
+        ApiError err;
+        REQUIRE_EQ(parse_chat_request(
+                       R"({"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"output_text","text":"prefill "},{"type":"input_text","text":"tail"}]}],"continue_final_message":true})",
+                       f.odeps(), f.limits(), &r, &err),
+                   RAD_OK);
+        CHECK_EQ(r.continued, "prefill tail");
+    }
+    {
+        Fixture f;
+        f.tmpl.think_open = "<T>";     /* 3 tokens in FakeTokenizer */
+        f.tmpl.think_close = "</T>";   /* 4 tokens in FakeTokenizer */
+        f.tmpl.think_starts_open = false;
+        /* Need = min_tokens(10) + n_open(3) + n_close(4) + answer(1) = 18. */
+        CHECK_EQ(chat_post(f,
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":17,"reasoning":{"min_tokens":10}})")
+                     .status,
+                 400);
+        CHECK_EQ(chat_post(f,
+            R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":18,"reasoning":{"min_tokens":10}})")
+                     .status,
+                 200);
+        f.sched.join_all();
+    }
+}
+
+TEST(perf_dom_translation_ds41vision_tokenizer_bridge_and_streaming_logprobs_equivalence) {
+    /* 1. ds41vision::identity_from_body matches identity() on the same request. */
+    {
+        HttpRequest req;
+        req.raw_peer = "127.0.0.1:4242";
+        req.peer = req.raw_peer;
+        req.headers["Authorization"] = "Bearer secret-key";
+        req.body =
+            R"({"model":"m","messages":[{"role":"assistant","tool_calls":[{"id":"call_abcdefghijklmnopqrstuvwxyz0123","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_abcdefghijklmnopqrstuvwxyz0123","content":"ok"}]})";
+        const json parsed = json::parse(req.body);
+        CHECK(ds41vision::identity(req) == ds41vision::identity_from_body(req, parsed));
+    }
+    /* 2. DOM-based Anthropic and Responses translators match their string wrappers. */
+    {
+        OaiLimits lim;
+        const std::string abody =
+            R"({"max_tokens":16,"system":"be brief","messages":[{"role":"user","content":"hi"}]})";
+        std::string a_str, a_lbl1, a_lbl2;
+        json a_dom;
+        ApiError e1, e2;
+        REQUIRE_EQ(anthropic_to_chat(abody, lim, &a_str, &a_lbl1, &e1), RAD_OK);
+        REQUIRE_EQ(anthropic_to_chat_json(json::parse(abody), lim, &a_dom, &a_lbl2, &e2), RAD_OK);
+        CHECK_EQ(json::parse(a_str), a_dom);
+        CHECK_EQ(a_lbl1, a_lbl2);
+
+        const std::string rbody =
+            R"({"instructions":"be brief","input":"hi","text":{"format":{"type":"json_object"}}})";
+        std::string r_str, r_ec1, r_ec2;
+        json r_dom;
+        REQUIRE_EQ(responses_to_chat(rbody, lim, &r_str, &r_ec1, &e1), RAD_OK);
+        REQUIRE_EQ(responses_to_chat_json(json::parse(rbody), lim, &r_dom, &r_ec2, &e2), RAD_OK);
+        CHECK_EQ(json::parse(r_str), r_dom);
+        CHECK_EQ(r_ec1, r_ec2);
+    }
+    /* 3. Streaming logprobs and token_ids on chat, completions, and native endpoints. */
+    {
+        Fixture f(true, 0, "", true);
+        f.sched.reply = "ab";
+        HttpResponse rc = chat_post(
+            f, R"({"messages":[{"role":"user","content":"hi"}],"stream":true,"logprobs":true,"top_logprobs":2,"return_tokens":true})");
+        REQUIRE_EQ(rc.status, 200);
+        const std::vector<std::string> evs = drain_sse(rc);
+        f.sched.join_all();
+        size_t lp_count = 0, id_count = 0;
+        for (const std::string& p : evs) {
+            if (p == "[DONE]") continue;
+            const json j = json::parse(p);
+            const json& ch = j["choices"][0];
+            if (ch.contains("logprobs") && ch["logprobs"].is_object())
+                lp_count += ch["logprobs"]["content"].size();
+            if (ch.contains("token_ids") && ch["token_ids"].is_array())
+                id_count += ch["token_ids"].size();
+        }
+        CHECK_EQ(lp_count, 2u);
+        CHECK_EQ(id_count, 2u);
+
+        HttpResponse rn = f.post("/completion", R"({"prompt":"hi","n_probs":2,"stream":false})");
+        f.sched.join_all();
+        REQUIRE_EQ(rn.status, 200);
+        const json jn = json::parse(rn.body);
+        CHECK_EQ(jn["completion_probabilities"].size(), 2u);
+    }
+#ifdef RAD_SERVER_HAVE_ENGINE_BRIDGE
+    /* 4. TokenizerBridge::token_bytes / reply_bytes match Tokenizer::decode({id}) with post-Fuse Strip. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.tokens = { " hello", "<|eos|>", "  world" };
+        vb.types = { RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_NORMAL };
+        vb.eos = 1;
+        VocabStep fuse;
+        fuse.kind = RAD_DEC_FUSE;
+        VocabStep strip;
+        strip.kind = RAD_DEC_STRIP;
+        strip.arg0 = " ";
+        strip.iarg = 1;
+        vb.steps = { fuse, strip };
+        auto vocab = std::make_shared<Vocab>();
+        REQUIRE_EQ(vocab->load(std::move(vb)), RAD_OK);
+        Tokenizer raw;
+        REQUIRE_EQ(raw.init(vocab), RAD_OK);
+        TokenizerBridge bridge(vocab);
+        for (int32_t id = -1; id <= 3; ++id) {
+            const std::string want_tok =
+                (id >= 0 && id < vocab->n_tokens()) ? raw.decode({ id }, true) : std::string();
+            const std::string want_rep =
+                (id >= 0 && id < vocab->n_tokens()) ? raw.decode({ id }, false) : std::string();
+            CHECK_EQ(bridge.token_bytes(id), want_tok);
+            CHECK_EQ(bridge.reply_bytes(id), want_rep);
+        }
+        CHECK_EQ(bridge.token_bytes(0), "hello");
+        CHECK_EQ(bridge.token_bytes(1), "<|eos|>");
+        CHECK_EQ(bridge.reply_bytes(1), "");
+        CHECK_EQ(bridge.token_bytes(2), " world");
+    }
+#endif
+}
+
+TEST(stop_mid_multitoken_drain_truncates_tokens_and_preserves_sink_error) {
+    struct StopDetok final : IDetokenizer {
+        bool hit = false;
+        std::string push(int32_t t) override {
+            if (hit) return "";
+            if (t == 'X') {
+                hit = true;
+                return "";
+            }
+            return t > 0 ? std::string(1, (char)t) : std::string();
+        }
+        std::string flush() override { return ""; }
+        bool stopped() const override { return hit; }
+        std::string stop_hit() const override { return hit ? "X" : ""; }
+    };
+    struct StopTok final : FakeTokenizer {
+        std::unique_ptr<IDetokenizer> detokenizer(const std::vector<std::string>&,
+                                                  const std::vector<std::string>&) const override {
+            return std::make_unique<StopDetok>();
+        }
+    };
+    struct SyncBatchSched final : FakeScheduler {
+        uint64_t submit(Request&& r) override {
+            manual = true;
+            void* sink = r.sink;
+            const std::string text = reply;
+            const int fst = fail_status;
+            const char* fwhy = fail_why;
+            const uint64_t id = FakeScheduler::submit(std::move(r));
+            if (id > 0) {
+                sink_admitted(sink);
+                sink_prompt_stats(sink, 8, 4);
+                for (char c : text) sink_push(sink, (int32_t)(unsigned char)c, nullptr);
+                if (fst) sink_fail(sink, fst, fwhy);
+                else sink_finish(sink, Finish::Stop);
+            }
+            return id;
+        }
+    };
+    StopTok tok;
+    SyncBatchSched sched;
+    Fixture f(Fixture::Tweak{ [&](ServerOptions&, Deps& d) {
+        d.tok = &tok;
+        d.sched = &sched;
+    } });
+
+    /* Trailing tokens after a mid-batch detokenizer stop must not leak into token_ids. */
+    {
+        sched.reply = "abXcd";
+        sched.fail_status = 0;
+        HttpResponse r = f.post("/v1/completions",
+                                R"({"prompt":"p","stop":["X"],"stream":true,"return_tokens":true})");
+        REQUIRE_EQ(r.status, 200);
+        const std::vector<std::string> evs = drain_sse(r);
+        sched.join_all();
+        std::string text, fin;
+        size_t id_count = 0;
+        for (const std::string& p : evs) {
+            if (p == "[DONE]") continue;
+            const json j = json::parse(p);
+            const json& ch = j["choices"][0];
+            text += ch["text"].get<std::string>();
+            if (!ch["finish_reason"].is_null()) fin = ch["finish_reason"].get<std::string>();
+            if (ch.contains("token_ids") && ch["token_ids"].is_array())
+                id_count += ch["token_ids"].size();
+        }
+        CHECK_EQ(text, "ab");
+        CHECK_EQ(fin, "stop");
+        CHECK(id_count <= 3u);
+    }
+
+    /* Sink error arriving on the same drain cycle as detok->stopped() must not be masked. */
+    {
+        sched.reply = "abX";
+        sched.fail_status = RAD_E_IO;
+        sched.fail_why = "io err";
+        const HttpResponse r = f.post("/v1/completions", R"({"prompt":"p","stop":["X"]})");
+        sched.join_all();
+        CHECK_EQ(r.status, 500);
     }
 }
 

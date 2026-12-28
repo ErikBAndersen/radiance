@@ -91,7 +91,8 @@ void autoround_rows(const Grid& g, const float* w, int64_t N, int64_t K, const f
     const size_t NK = (size_t)(N * K), NB = (size_t)(N * nc);
     std::vector<float> V(NK, 0.0f), bestV(NK, 0.0f), D(NK), G(NK);
     std::vector<float> A(NB, 1.0f), B(NB, 1.0f), bestA(NB, 1.0f), bestB(NB, 1.0f);
-    std::vector<double> loss((size_t)N), best((size_t)N, -1.0);
+    std::vector<double> loss((size_t)N), best((size_t)N, 0.0);
+    std::vector<uint8_t> has_best((size_t)N, 0);
     std::vector<RowState> rs((size_t)N);
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static)
@@ -141,7 +142,9 @@ void autoround_rows(const Grid& g, const float* w, int64_t N, int64_t K, const f
 #pragma omp parallel for schedule(static)
 #endif
         for (int64_t r = 0; r < N; ++r) {
-            if (best[(size_t)r] >= 0.0 && !(loss[(size_t)r] < best[(size_t)r])) continue;
+            if (!std::isfinite(loss[(size_t)r])) continue;
+            if (has_best[(size_t)r] && !(loss[(size_t)r] < best[(size_t)r])) continue;
+            has_best[(size_t)r] = 1;
             best[(size_t)r] = loss[(size_t)r];
             std::memcpy(&bestV[(size_t)(r * K)], &V[(size_t)(r * K)], (size_t)K * sizeof(float));
             std::memcpy(&bestA[(size_t)(r * nc)], &A[(size_t)(r * nc)], (size_t)nc * sizeof(float));
@@ -234,6 +237,8 @@ int ar_grid(const RadParam* o, int n_o, const RadQuantWeight* w, Grid* g) {
     const std::string no = autoround_refusal(*g);
     if (!no.empty()) return refuse(w, ("autoround: " + no).c_str());
     if (rad_param_geti(o, n_o, "iters", 200) < 0) return refuse(w, "iters= must be >= 0");
+    const double lr = rad_param_getf(o, n_o, "lr", 0.0);
+    if (!(lr >= 0.0) || !std::isfinite(lr)) return refuse(w, "lr= must be >= 0 and finite");
     return RAD_OK;
 }
 
@@ -255,6 +260,8 @@ int ar_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src,
     Grid g;
     const int st = ar_grid(o, n_o, w, &g);
     if (st != RAD_OK) return st;
+    if (row0 < 0 || rows < 0 || row0 > w->rows || rows > w->rows - row0) return RAD_E_SHAPE;
+    if (rows == 0) return RAD_OK;
     const int64_t K = w->cols;
     grid_transform_rows(g, src, rows, K);
     const char* dir = rad_param_gets(o, n_o, "calib", nullptr);
@@ -271,7 +278,7 @@ int ar_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src,
     }
     if (!H)
         std::fprintf(stderr, "libquant: autoround: '%s' has no Hessian; the imatrix's diagonal "
-                             "stands in for it\n", w->name);
+                             "stands in for it\n", w->name ? w->name : "?");
     autoround_rows(g, src, rows, K, H, diag, iters, lr, p);
     return RAD_OK;
 }

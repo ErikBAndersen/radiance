@@ -279,6 +279,7 @@ int64_t Recipe::set_ranks_from_traffic(const std::vector<RadFileProfile>& traffi
     for (const RadFileProfile& p : traffic) {
         if (p.expert < 0 || (size_t)p.expert >= wide || (n_trunk > 0 && p.layer >= n_trunk))
             continue;
+        if (!std::isfinite(p.share) || p.share < 0.0f) continue;
         heat[(size_t)p.expert] += p.share;
         if (p.share > 0.0f) any = true;
     }

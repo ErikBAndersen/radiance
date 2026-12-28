@@ -271,7 +271,7 @@ __global__ __launch_bounds__(256) void vsa_select_kernel(
         sQ[wave * 32 + lane] = i < g.N ? qp[((long)gh * tiles_cap + i) * 32 + lane]
                                        : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
-    __syncthreads();
+    lds_barrier();
 
     // 2. the scores
     const float4* kb = kpT + (long)gh * 32 * tiles_cap;
@@ -305,7 +305,7 @@ __global__ __launch_bounds__(256) void vsa_select_kernel(
             for (int q = 0; q < QT; ++q) sS[q * NMAX + j] = vsa_key(acc[q] * scale);
         }
     }
-    __syncthreads();
+    lds_barrier();
 
     // 3. the selection
     const int i = i0 + wave;
@@ -356,7 +356,7 @@ __global__ __launch_bounds__(256) void vsa_select_kernel(
         for (int j = lane; j < g.N; j += 32)
             row[j] = __float_as_uint(__uint_as_float(row[j]) / sum);
     }
-    __syncthreads();
+    lds_barrier();
     // A thread a dim and every query tile of the group over half the tiles, so each v load feeds
     // QT products; the second half's sums meet the first's through LDS (sQ is free once the
     // scores are done).
@@ -389,7 +389,7 @@ __global__ __launch_bounds__(256) void vsa_select_kernel(
         #pragma unroll
         for (int q = 0; q < QT; ++q) part[q * kHd + dim] = acc[q];
     }
-    __syncthreads();
+    lds_barrier();
     if (half) return;
     #pragma unroll
     for (int q = 0; q < QT; ++q) {
@@ -1048,7 +1048,7 @@ __global__ __launch_bounds__(256) void vsa_cdf_select_kernel(
     if (i >= g.N || V > NMAX) return;
 
     for (int d = tid; d < HD; d += 256) sQ[d] = qm[((long)gh * tiles_cap + i) * HD + d];
-    __syncthreads();
+    lds_barrier();
     const float* kb = kmT + (long)gh * HD * tiles_cap + g.P;
     float mx = -INFINITY;
     for (int v = tid; v < V; v += 256) {
@@ -1060,17 +1060,17 @@ __global__ __launch_bounds__(256) void vsa_cdf_select_kernel(
     }
     mx = r4d_wave_max(mx);
     if (lane == 0) sRed[wave] = mx;
-    __syncthreads();
+    lds_barrier();
     mx = sRed[0];
     for (int w = 1; w < 8; ++w) mx = fmaxf(mx, sRed[w]);
     for (int v = tid; v < V; v += 256) sP[v] = (float)exp((double)(sP[v] - mx));
-    __syncthreads();
+    lds_barrier();
     if (tid == 0) {
         float sum = 0.0f;
         for (int v = 0; v < V; ++v) sum = sum + sP[v];
         sRed[0] = sum;
     }
-    __syncthreads();
+    lds_barrier();
     const float sum = sRed[0];
     int np = 1;
     while (np < V) np <<= 1;
@@ -1083,7 +1083,7 @@ __global__ __launch_bounds__(256) void vsa_cdf_select_kernel(
             sKey[v] = 0xffffffffu;
         }
     }
-    __syncthreads();
+    lds_barrier();
     for (int size = 2; size <= np; size <<= 1)
         for (int stride = size >> 1; stride > 0; stride >>= 1) {
             for (int t = tid; t < np / 2; t += 256) {
@@ -1091,7 +1091,7 @@ __global__ __launch_bounds__(256) void vsa_cdf_select_kernel(
                 const uint32_t a = sKey[lo], b = sKey[hi];
                 if ((a > b) == ((lo & size) == 0)) { sKey[lo] = b; sKey[hi] = a; }
             }
-            __syncthreads();
+            lds_barrier();
         }
     if (tid == 0) {
         uint32_t first = 0xffffffffu;
@@ -1103,7 +1103,7 @@ __global__ __launch_bounds__(256) void vsa_cdf_select_kernel(
         }
         sFirst = first;
     }
-    __syncthreads();
+    lds_barrier();
     const uint32_t first = sFirst;
 
     const int bi = i - g.P, nbc = g.nb * g.nc;
@@ -1126,7 +1126,7 @@ __global__ __launch_bounds__(256) void vsa_cdf_select_kernel(
         }
         const uint32_t m = (uint32_t)__builtin_amdgcn_ballot_w32(keep);
         if (lane == 0) sCount[wave] = (int)__popc(m);
-        __syncthreads();
+        lds_barrier();
         int base = written, total = 0;
         for (int w = 0; w < 8; ++w) {
             if (w < wave) base += sCount[w];
@@ -1135,7 +1135,7 @@ __global__ __launch_bounds__(256) void vsa_cdf_select_kernel(
         const int pos = base + (int)__popc(m & below);
         if (keep && pos < k_cap) out[pos] = g.P + v;
         written += total;
-        __syncthreads();
+        lds_barrier();
     }
     for (int s = written + tid; s < k_cap; s += 256) out[s] = -1;
 }

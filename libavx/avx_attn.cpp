@@ -108,7 +108,7 @@ static inline void kv_i8_put(void* cache, int64_t row, int64_t head_dim, int hal
     int8_t* const c = (int8_t*)cache + row + half * head_dim;
     for (int64_t d = 0; d < head_dim; ++d) {
         const float r = sc > 0.0f ? std::nearbyint(x[d] / sc) : 0.0f;
-        c[d] = (int8_t)std::fmin(std::fmax(r, -127.0f), 127.0f);
+        c[d] = std::isnan(r) ? (int8_t)0 : (int8_t)std::fmin(std::fmax(r, -127.0f), 127.0f);
     }
     std::memcpy((uint8_t*)cache + row + 2 * head_dim + 2 * half, &h, sizeof h);
 }
@@ -202,7 +202,7 @@ static inline void attn_store_row(const RadTensor* o, int64_t ob, int64_t o_ds,
         for (int64_t d = 0; d < head_dim; ++d) stt(o, ob + d * o_ds, 0.0f);
         return;
     }
-    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+    const float inv = (l == 0.0f) ? 0.0f : 1.0f / l;
     if (o_ds == 1) {
         scale_vec(acc, head_dim, inv);
         out_row(o, ob, head_dim, acc);
@@ -253,15 +253,32 @@ static int attn_paged_prefill(const PagedCtx& p) {
     const HeadStrides qs = p.qs, os = p.os;
     const float scale = p.scale;
     const bool i8 = p.i8;
+    const int64_t n_blocks = kv->rank == 4 ? kv->shape[0] : 0;
 
-    enum { QB = 64 };
+    /* Fixed tile sizes independent of thread count so results are bit-identical across reruns,
+     * bounding per-thread scratch to <= ~2.5 MiB regardless of context length. */
+    const int64_t QB = head_dim <= 256 ? 64 : 16;
+    const int64_t KT = head_dim <= 256 ? 256 : 64;
+    const int64_t GB = head_dim <= 256 ? 8 : 4;
     const int64_t nqb = (q_len + QB - 1) / QB;
-    AVX_PARALLEL_FOR_IF(n_seq * kv_heads * nqb >= 4)
+    const int64_t jcap = bts.max_blocks * block_size;
+    AVX_PARALLEL_FOR_IF(n_seq * kv_heads * nqb >= 2)
     for (int64_t u = 0; u < n_seq * kv_heads * nqb; ++u) {
         const int64_t qb = u % nqb, kh = (u / nqb) % kv_heads, s = u / (nqb * kv_heads);
         const int64_t ctx = ldi(su, offlin(su, s));
         const int64_t i0 = qb * QB, i1 = (i0 + QB < q_len) ? i0 + QB : q_len;
-        if (ctx <= 0) {
+        const int64_t nb = i1 - i0;
+        const int64_t pos_first = ctx - q_len + i0;
+        const int64_t pos_last = ctx - q_len + i1 - 1;
+        int64_t jlo = 0;
+        int64_t jhi = std::min(ctx, jcap);
+        if (causal) {
+            jhi = std::min(jhi, pos_last + 1);
+        } else if (window > 0) {
+            jhi = std::min(jhi, pos_last + window);
+        }
+        if (window > 0) jlo = std::max<int64_t>(0, pos_first - window + 1);
+        if (ctx <= 0 || jlo >= jhi) {
             for (int64_t g = 0; g < gqa; ++g) {
                 const int64_t h = kh * gqa + g;
                 for (int64_t i = i0; i < i1; ++i) {
@@ -273,77 +290,102 @@ static int attn_paged_prefill(const PagedCtx& p) {
         }
         const float kds = kdes ? ldt(kdes, s * kv_heads + kh) : 1.0f;
         const float vds = vdes ? ldt(vdes, s * kv_heads + kh) : 1.0f;
-        /* K/V panels plus one row frame, from a single scratch call. */
-        float* mem = scratch_f32((size_t)2 * (size_t)ctx * (size_t)head_dim +
-                                 (size_t)(3 * head_dim + AVX_KV_TILE) + 16);
-        float* Kp = mem;
-        float* Vp = mem + (size_t)ctx * (size_t)head_dim;
-        float* frame = Vp + (size_t)ctx * (size_t)head_dim;
-        float* qbuf = frame;
-        float* kbuf = frame + head_dim;
-        float* acc = frame + 2 * head_dim;
-        float* sbuf = frame + 3 * head_dim;
-        int64_t* kbv = (int64_t*)scratch_raw((size_t)ctx * sizeof(int64_t) + 64);
-        /* Widen the context once. Keys past max_blocks are excluded, as the decode form's
-         * break does. */
-        int64_t nkeys = 0;
-        for (int64_t j = 0; j < ctx; ++j) {
-            if (j / block_size >= bts.max_blocks) break;
-            const int64_t blk = ldi(bt, s * bts.rs + (j / block_size) * bts.cs);
-            if (blk < 0) {
-                kbv[j] = -1;
-                continue;
-            }
-            kbv[j] = blk * kvv.sb + kh * kvv.sh + (j % block_size) * kvv.so;
-            const float km = i8 ? kv_i8_scale(kv->data, kbv[j], head_dim, 0) : kds;
-            const float vm = i8 ? kv_i8_scale(kv->data, kbv[j], head_dim, 1) : vds;
-            const float* kr = head_f32(kv, kbv[j], kvv.sd, head_dim, km, kbuf);
-            for (int64_t d = 0; d < head_dim; ++d) Kp[(size_t)j * head_dim + d] = kr[d];
-            const float* vr = head_f32(kv, kbv[j] + head_dim * kvv.sd, kvv.sd, head_dim,
-                                       vm, kbuf);
-            for (int64_t d = 0; d < head_dim; ++d) Vp[(size_t)j * head_dim + d] = vr[d];
-            nkeys = j + 1;
-        }
-        /* One gqa row at a time. Loading each key row once for all gqa dots measured no faster
-         * on long queries: the nest is compute-bound, not bound by panel traffic. */
-        for (int64_t g = 0; g < gqa; ++g) {
-            const int64_t h = kh * gqa + g;
-            for (int64_t i = i0; i < i1; ++i) {
-                const int64_t tok = s * q_len + i;
-                const int64_t pos = ctx - q_len + i;
-                const int64_t qb2 = tok * qs.rs + h * qs.hs;
-                const int64_t ob = tok * os.rs + h * os.hs;
-                const float* qv = head_f32(q, qb2, qs.ds, head_dim, 1.0f, qbuf);
-                for (int64_t d = 0; d < head_dim; ++d) acc[d] = 0.0f;
-                float m = -INFINITY, l = 0.0f;
-                int ntile = 0;
-                int64_t kbase[AVX_KV_TILE];
-                auto flush = [&]() {
-                    if (ntile == 0) return;
-                    tile_rescale(sbuf, ntile, acc, head_dim, &m, &l);
-                    /* Scalar exps: vf_exp (as in the decode flush) measured neutral to slower
-                     * here. */
-                    for (int t = 0; t < ntile; ++t) {
-                        const float w = sc_exp(sbuf[t] - m);
-                        l += w;
-                        axpy(acc, Vp + (size_t)kbase[t] * head_dim, w, head_dim);
-                    }
-                    ntile = 0;
-                };
-                for (int64_t j = 0; j < nkeys; ++j) {
-                    if (causal ? (j > pos) : (j >= ctx)) continue;
-                    if (window > 0) {
-                        const int64_t d = pos - j;
-                        if (causal ? (d >= window) : (d >= window || d <= -window)) continue;
-                    }
-                    if (kbv[j] < 0) continue;
-                    sbuf[ntile] = dotf(qv, Kp + (size_t)j * head_dim, head_dim) * scale;
-                    kbase[ntile] = j;
-                    if (++ntile == AVX_KV_TILE) flush();
+        int64_t jidx[256];
+        int vidx[AVX_KV_TILE];
+        for (int64_t g0 = 0; g0 < gqa; g0 += GB) {
+            const int64_t gb = std::min(GB, gqa - g0);
+            const int64_t R = gb * nb;
+            float* mem = scratch_f32((size_t)(2 * KT + 2 * R + 1) * (size_t)head_dim +
+                                     (size_t)(2 * R + AVX_KV_TILE) + 16);
+            float* Kp = mem;
+            float* Vp = Kp + (size_t)KT * (size_t)head_dim;
+            float* qpan = Vp + (size_t)KT * (size_t)head_dim;
+            float* acc = qpan + (size_t)R * (size_t)head_dim;
+            float* kbuf = acc + (size_t)R * (size_t)head_dim;
+            float* mv = kbuf + head_dim;
+            float* lv = mv + R;
+            float* sbuf = lv + R;
+
+            for (int64_t g = 0; g < gb; ++g) {
+                const int64_t h = kh * gqa + g0 + g;
+                for (int64_t ii = 0; ii < nb; ++ii) {
+                    const int64_t r = g * nb + ii;
+                    const int64_t tok = s * q_len + i0 + ii;
+                    float* qd = qpan + (size_t)r * (size_t)head_dim;
+                    const float* qr = head_f32(q, tok * qs.rs + h * qs.hs, qs.ds, head_dim,
+                                               1.0f, qd);
+                    if (qr != qd) std::memcpy(qd, qr, (size_t)head_dim * sizeof(float));
+                    mv[r] = -INFINITY;
+                    lv[r] = 0.0f;
                 }
-                flush();
-                if (sinks) sink_fold(ldt(sinks, h), acc, head_dim, &m, &l);
-                attn_store_row(o, ob, os.ds, acc, head_dim, m, l);
+            }
+            std::memset(acc, 0, (size_t)R * (size_t)head_dim * sizeof(float));
+
+            for (int64_t j0 = jlo; j0 < jhi; j0 += KT) {
+                const int64_t j1 = std::min(j0 + KT, jhi);
+                int64_t nk = 0;
+                for (int64_t j = j0; j < j1; ++j) {
+                    const int64_t blk = ldi(bt, s * bts.rs + (j / block_size) * bts.cs);
+                    if (blk < 0 || (n_blocks > 0 && blk >= n_blocks)) continue;
+                    const int64_t kb = blk * kvv.sb + kh * kvv.sh + (j % block_size) * kvv.so;
+                    const float km = i8 ? kv_i8_scale(kv->data, kb, head_dim, 0) : kds;
+                    const float vm = i8 ? kv_i8_scale(kv->data, kb, head_dim, 1) : vds;
+                    float* kd = Kp + (size_t)nk * (size_t)head_dim;
+                    float* vd = Vp + (size_t)nk * (size_t)head_dim;
+                    const float* kr = head_f32(kv, kb, kvv.sd, head_dim, km, kbuf);
+                    std::memcpy(kd, kr, (size_t)head_dim * sizeof(float));
+                    const float* vr = head_f32(kv, kb + head_dim * kvv.sd, kvv.sd, head_dim,
+                                               vm, kbuf);
+                    std::memcpy(vd, vr, (size_t)head_dim * sizeof(float));
+                    jidx[nk++] = j;
+                }
+                if (nk == 0) continue;
+                for (int64_t r = 0; r < R; ++r) {
+                    const int64_t ii = r % nb;
+                    const int64_t pos = ctx - q_len + i0 + ii;
+                    const float* qv = qpan + (size_t)r * (size_t)head_dim;
+                    float* ar = acc + (size_t)r * (size_t)head_dim;
+                    float m = mv[r], l = lv[r];
+                    int ntile = 0;
+                    auto flush = [&]() {
+                        if (ntile == 0) return;
+                        tile_rescale(sbuf, ntile, ar, head_dim, &m, &l);
+                        if (m != -INFINITY) {
+                            for (int t = 0; t < ntile; ++t) {
+                                const float w = sbuf[t] == -INFINITY ? 0.0f : sc_exp(sbuf[t] - m);
+                                l += w;
+                                axpy(ar, Vp + (size_t)vidx[t] * (size_t)head_dim, w, head_dim);
+                            }
+                        }
+                        ntile = 0;
+                    };
+                    for (int64_t t = 0; t < nk; ++t) {
+                        const int64_t j = jidx[t];
+                        if (causal && j > pos) break;
+                        if (window > 0) {
+                            const int64_t d = pos - j;
+                            if (causal ? (d >= window) : (d >= window || d <= -window)) continue;
+                        }
+                        sbuf[ntile] = dotf(qv, Kp + (size_t)t * (size_t)head_dim, head_dim) * scale;
+                        vidx[ntile] = (int)t;
+                        if (++ntile == AVX_KV_TILE) flush();
+                    }
+                    flush();
+                    mv[r] = m;
+                    lv[r] = l;
+                }
+            }
+
+            for (int64_t g = 0; g < gb; ++g) {
+                const int64_t h = kh * gqa + g0 + g;
+                const float sk = sinks ? ldt(sinks, h) : 0.0f;
+                for (int64_t ii = 0; ii < nb; ++ii) {
+                    const int64_t r = g * nb + ii;
+                    const int64_t ob = (s * q_len + i0 + ii) * os.rs + h * os.hs;
+                    float* ar = acc + (size_t)r * (size_t)head_dim;
+                    if (sinks) sink_fold(sk, ar, head_dim, &mv[r], &lv[r]);
+                    attn_store_row(o, ob, os.ds, ar, head_dim, mv[r], lv[r]);
+                }
             }
         }
     }
@@ -390,9 +432,25 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
     const int64_t rows = numel(q) / (q_heads * head_dim);
     if (n_seq <= 0 || rows <= 0) return RAD_E_SHAPE;
     if (!cus && rows % n_seq != 0) return RAD_E_SHAPE;
-    if (cus && numel(cus) != n_seq + 1) return RAD_E_SHAPE;
+    if (cus) {
+        if (numel(cus) != n_seq + 1) return RAD_E_SHAPE;
+        for (int64_t s = 0; s < n_seq; ++s) {
+            const int64_t b0 = ldi(cus, offlin(cus, s)), b1 = ldi(cus, offlin(cus, s + 1));
+            if (b0 < 0 || b1 < b0 || b1 > rows) return RAD_E_SHAPE;
+        }
+    }
     const int64_t q_len = cus ? 0 : rows / n_seq;
+    if (tpar) {
+        if (numel(tpar) < rows) return RAD_E_SHAPE;
+        for (int64_t s = 0; s < n_seq; ++s) {
+            const int64_t b0 = cus ? ldi(cus, offlin(cus, s)) : s * q_len;
+            const int64_t b1 = cus ? ldi(cus, offlin(cus, s + 1)) : b0 + q_len;
+            for (int64_t i = 64; b0 + i < b1; ++i)
+                if (ldi(tpar, offlin(tpar, b0 + i)) != -2) return RAD_E_UNSUPPORTED;
+        }
+    }
     if (numel(o) < rows * q_heads * head_dim) return RAD_E_SHAPE;
+    if (bt->rank >= 2 && bt->shape[0] < n_seq) return RAD_E_SHAPE;
     if (kv->rank == 4 && kv->shape[2] != block_size) return RAD_E_SHAPE;
     const int rbits = rad_kvr_bits(kv->dtype);   /* the rotated int4 / int6 caches */
     const bool i4r = rbits != 0;
@@ -402,6 +460,7 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
     const bool i8 = kv->dtype == RAD_I8;
     if (i8 && !kv_i8_shape(kv, head_dim)) return RAD_E_SHAPE;
     const uint8_t* const kvb = (const uint8_t*)kv->data;
+    const int64_t n_blocks = kv->rank == 4 ? kv->shape[0] : 0;
 
     const BtStrides bts = bt_strides(bt, n_seq);
     const KVView kvv = kv_view(kv, head_dim, block_size, kv_heads);
@@ -485,7 +544,8 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
             for (int64_t g = 0; g < gqa; ++g) {
                 float* sb = sbufs + g * AVX_KV_TILE;
                 tile_rescale(sb, ntile, accs + g * head_dim, head_dim, &mm[g], &ll[g]);
-                tile_exp_vec(sb, ntile, mm[g]);
+                if (mm[g] != -INFINITY) tile_exp_vec(sb, ntile, mm[g]);
+                else std::memset(sb, 0, (size_t)ntile * sizeof(float));
             }
             for (int t = 0; t < ntile; ++t) {
                 /* One widening per key, then gqa axpys. */
@@ -516,7 +576,7 @@ static int attn_paged_rows(const RadArgs* a, RadStream stream, const RadTensor* 
             }
             if (j / block_size >= bts.max_blocks) break;   /* past the block table's width */
             const int64_t blk = ldi(bt, s * bts.rs + (j / block_size) * bts.cs);
-            if (blk < 0) continue;
+            if (blk < 0 || (n_blocks > 0 && blk >= n_blocks)) continue;
             const int64_t kb = blk * kvv.sb + kh * kvv.sh + (j % block_size) * kvv.so;
             /* One widening per key, then gqa dots. */
             const float* kvrow = krow;
@@ -594,9 +654,16 @@ AVX_KERNEL(attn_paged_rel) {
     const int64_t rows  = numel(q) / (q_heads * head_dim);
     if (n_seq <= 0 || rows <= 0) return RAD_E_SHAPE;
     if (!cus && rows % n_seq != 0) return RAD_E_SHAPE;
-    if (cus && numel(cus) != n_seq + 1) return RAD_E_SHAPE;
+    if (cus) {
+        if (numel(cus) != n_seq + 1) return RAD_E_SHAPE;
+        for (int64_t s = 0; s < n_seq; ++s) {
+            const int64_t b0 = ldi(cus, offlin(cus, s)), b1 = ldi(cus, offlin(cus, s + 1));
+            if (b0 < 0 || b1 < b0 || b1 > rows) return RAD_E_SHAPE;
+        }
+    }
     const int64_t q_len = cus ? 0 : rows / n_seq;
     if (numel(o) < rows * q_heads * head_dim) return RAD_E_SHAPE;
+    if (bt->rank >= 2 && bt->shape[0] < n_seq) return RAD_E_SHAPE;
     if (numel(rr) < rows * q_heads * d_rel || rr->rank < 2) return RAD_E_SHAPE;
     if (rp->rank != 2 || rp->shape[0] != d_rel || rp->shape[1] != extent) return RAD_E_SHAPE;
     if (sk->rank < 2 || numel(sk) < rows * q_heads) return RAD_E_SHAPE;
@@ -604,6 +671,7 @@ AVX_KERNEL(attn_paged_rel) {
     if (kv->rank == 4 && kv->shape[3] < 2 * head_dim) return RAD_E_SHAPE;
     const bool i8 = kv->dtype == RAD_I8;
     if (i8 && !kv_i8_shape(kv, head_dim)) return RAD_E_SHAPE;
+    const int64_t n_blocks = kv->rank == 4 ? kv->shape[0] : 0;
 
     const BtStrides bts = bt_strides(bt, n_seq);
     const KVView kvv = kv_view(kv, head_dim, block_size, kv_heads);
@@ -652,7 +720,7 @@ AVX_KERNEL(attn_paged_rel) {
                 if (causal ? dd >= window : (dd >= window || dd <= -window)) continue;
             }
             const int64_t blk = ldi(bt, s * bts.rs + (j / block_size) * bts.cs);
-            if (blk < 0) continue;
+            if (blk < 0 || (n_blocks > 0 && blk >= n_blocks)) continue;
             const int64_t kb = blk * kvv.sb + kh * kvv.sh + (j % block_size) * kvv.so;
 
             const float km = i8 ? kv_i8_scale(kv->data, kb, head_dim, 0) : kds;
@@ -664,11 +732,12 @@ AVX_KERNEL(attn_paged_rel) {
             if (dist >= 0 && dist < extent)
                 for (int64_t c = 0; c < d_rel; ++c) bias += rv[c] * ldt(rp, c * rp_c + dist * rp_d);
             const float sc = dot * scale + bias;
+            if (sc == -INFINITY) continue;
 
             /* Online: the running maximum moves to a larger score and the sum and accumulator
              * are rescaled by exp(old max - new max). */
             if (sc > m) {
-                const float r = sc_exp(m - sc);
+                const float r = (m == -INFINITY) ? 0.0f : sc_exp(m - sc);
                 for (int64_t d = 0; d < head_dim; ++d) acc[d] *= r;
                 l *= r;
                 m = sc;
@@ -822,7 +891,7 @@ AVX_BF16_TARGET static bool attn_dense_bf16(const RadTensor* q, const RadTensor*
     const int64_t R_MAX = QB * gqa;
 
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1) num_threads(avx_team_size())
+#pragma omp parallel for schedule(dynamic, 1) if(n_task > 1 || avx_par_forced()) num_threads(avx_team_size())
 #endif
     for (int64_t t = 0; t < n_task; ++t) {
         int64_t s = (int64_t)(std::upper_bound(first.begin(), first.end(), t) - first.begin()) - 1;
@@ -1119,6 +1188,7 @@ static int attn_dense_body(const RadArgs* a, bool reference) {
             auto flush = [&]() {
                 if (ntile == 0) return;
                 tile_rescale(sbuf, ntile, acc, head_dim, &m, &l);
+                if (m == -INFINITY) { ntile = 0; return; }
                 tile_exp_vec(sbuf, ntile, m);
                 for (int t = 0; t < ntile; ++t) {
                     const float w = sbuf[t];
@@ -1326,13 +1396,16 @@ static inline void kv_row_i8_put(uint8_t* dst, const RadTensor* k, int64_t kx, i
         }
         float m = 0.0f;
         for (int64_t i = 0; i < kBlk; ++i) m = std::fmax(m, std::fabs(x[i]));
-        const bool live = m > 0.0f && m < 3.402823466e38f;
         const float qsc = m * (1.0f / 127.0f);
+        const float inv = (m > 0.0f && std::isfinite(m) && qsc > 0.0f) ? (1.0f / qsc) : 0.0f;
+        const bool live = std::isfinite(inv) && inv > 0.0f;
         const float sc = live ? qsc * kRotScale : 1.0f;
         std::memcpy(scales + 4 * b, &sc, 4);
-        const float inv = live ? (1.0f / qsc) : 0.0f;
         for (int64_t i = 0; i < kBlk; ++i) {
-            const int q = live ? (int)std::rintf(std::fminf(std::fmaxf(x[i] * inv, -127.0f), 127.0f)) : 0;
+            const float qv = live ? x[i] * inv : 0.0f;
+            const int q = (live && !std::isnan(qv))
+                              ? (int)std::rintf(std::fminf(std::fmaxf(qv, -127.0f), 127.0f))
+                              : 0;
             codes[b * kBlk + i] = (uint8_t)(int8_t)q;
         }
     }
@@ -1492,8 +1565,7 @@ AVX_KERNEL(kv_store_streamed) {
     if (!rad_args_have(a, 6)) return RAD_E_INVAL;
     const RadTensor *k = &a->t[0], *v = &a->t[1], *sm = &a->t[2], *kv = &a->t[3];
     const RadTensor *res = &a->t[4], *host = &a->t[5];
-    const RadTensor* sb = rad_args_have(a, 7) ? &a->t[6] : nullptr;
-    if (sb && !sb->data) sb = nullptr;
+    const RadTensor* sb = rad_arg_in(a, 6);
 
     const int64_t head_dim = p_int(a, "head_dim", k->rank >= 3 ? k->shape[k->rank - 1] : 0);
     const int64_t block_size = p_int(a, "block_size", 0);
@@ -1602,10 +1674,11 @@ AVX_KERNEL(kv_store_streamed) {
                 }
                 for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(k, kx + d * ks_.ds);
                 kv_i8_put(hkv.data, hb + h * hv.sh, head_dim, 0, buf);
-                if (cb >= 0) kv_i8_put(kv->data, cb + h * kvv.sh, head_dim, 0, buf);
                 for (int64_t d = 0; d < head_dim; ++d) buf[d] = ldt(v, vx + d * vs_.ds);
                 kv_i8_put(hkv.data, hb + h * hv.sh, head_dim, 1, buf);
-                if (cb >= 0) kv_i8_put(kv->data, cb + h * kvv.sh, head_dim, 1, buf);
+                if (cb >= 0)
+                    std::memcpy((uint8_t*)kv->data + cb + h * kvv.sh,
+                                (const uint8_t*)hkv.data + hb + h * hv.sh, (size_t)rowe);
                 continue;
             }
             for (int64_t d = 0; d < head_dim; ++d) {
@@ -1754,7 +1827,8 @@ AVX_KERNEL(rope) {
     const int mode = p_enum(a, "mode", kModes, 5, -1);
     if (mode < 0) return RAD_E_UNSUPPORTED;
     int64_t rot = p_int(a, "rotary_dim", head_dim);
-    if (head_dim <= 0 || n_head <= 0 || rot <= 0 || rot > head_dim || (rot & 1)) return RAD_E_SHAPE;
+    if (head_dim <= 0 || n_head <= 0 || n_head_kv < 0 || rot <= 0 || rot > head_dim || (rot & 1))
+        return RAD_E_SHAPE;
     int64_t den;
     const int lrc = rope_ladder(a, rot, head_dim, &den);
     if (lrc != RAD_OK) return lrc;
@@ -1882,7 +1956,8 @@ AVX_KERNEL(qk_norm_rope) {
     const bool im = mode == 4;
     const bool axial = mode == 5;
     const int64_t rot = p_int(a, "rotary_dim", head_dim);
-    if (head_dim <= 0 || n_head <= 0 || rot < 0 || rot > head_dim || (rot & 1)) return RAD_E_SHAPE;
+    if (head_dim <= 0 || n_head <= 0 || n_head_kv < 0 || rot < 0 || rot > head_dim || (rot & 1))
+        return RAD_E_SHAPE;
     if ((qw && numel(qw) < head_dim) || (kw && numel(kw) < head_dim)) return RAD_E_SHAPE;
     const bool turn = rot > 0;
     if (turn && !pos) return RAD_E_INVAL;
@@ -1910,10 +1985,11 @@ AVX_KERNEL(qk_norm_rope) {
     const int64_t stride_row = (n_head + 2 * n_head_kv) * head_dim;
     if (turn) {
         if (multi && !blocks && !im && !axial) return RAD_E_SHAPE;
+        if (multi && n_comp > 8) return RAD_E_SHAPE;
         if (multi && im && n_comp < 3) return RAD_E_SHAPE;
         if (multi && axial && n_comp < n_sec) return RAD_E_SHAPE;
         for (int c = 0; blocks && c < n_sec; ++c)
-            if (comp[c] < 0 || comp[c] >= n_comp || n_comp > 8) return RAD_E_SHAPE;
+            if (comp[c] < 0 || comp[c] >= n_comp || comp[c] >= 8) return RAD_E_SHAPE;
     }
     /* The component axis at the operand's own pitch: a [C, M] view of a wider plane. */
     const int64_t pcs = multi ? pos->stride[0] : 0, pms = multi ? pos->stride[1] : 0;
@@ -2088,7 +2164,6 @@ AVX_KERNEL(rope_table) {
     if (yarn.factor != 0.0f)
         for (int64_t i = 0; i < half; ++i) invf[i] = yarn.frequency(invf[i], (int)i);
 
-
     AVX_PARALLEL_FOR_IF(M * rot >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         const int64_t pp = ldi(pos, offlin(pos, m));
@@ -2125,7 +2200,7 @@ AVX_KERNEL(rope_rows) {
     if (nh < 1 || hd < 2 || rot < 2 || (rot & 1) || off < 0 || off + rot > hd ||
         (inv != 0 && inv != 1))
         return RAD_E_SHAPE;
-    if (!x.data || !cs.data || !pos.data || x.rank != 2 || x.shape[0] < 1 ||
+    if (x.rank != 2 || x.shape[0] < 1 ||
         x.shape[1] != nh * hd || cs.rank != 2 || cs.shape[1] != rot || numel(&pos) != x.shape[0])
         return RAD_E_SHAPE;
     const int64_t M = x.shape[0], rows = cs.shape[0], half = rot / 2, n = nh * hd;
@@ -2160,7 +2235,7 @@ AVX_KERNEL(rope_rows) {
 /* libref's definition: rope_rows (off 0, forward) over copies of q and k, then attn_dense
  * bidirectional at gqa 1. */
 AVX_KERNEL(attn_dense_rope) {
-    if (!a || a->n_t < 7) return RAD_E_INVAL;
+    if (!rad_args_have(a, 7)) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &k = a->t[1];
     const int64_t nh = p_int(a, "n_head", 0), hd = p_int(a, "head_dim", 0);
     const int64_t msl = p_int(a, "max_seqlen", 0);
@@ -2168,8 +2243,8 @@ AVX_KERNEL(attn_dense_rope) {
         q.shape[1] != nh * hd || k.shape[1] != nh * hd || k.shape[0] < q.shape[0] ||
         q.stride[1] != 1 || k.stride[1] != 1 || q.shape[0] < 1)
         return RAD_E_SHAPE;
-    if (!rad_args_have(a, 7)) return RAD_E_INVAL;
     const int64_t M = q.shape[0], w = nh * hd, row = rad_dtype_bytes(q.dtype, w);
+    if (row <= 0) return RAD_E_DTYPE;
     std::vector<uint8_t> buf((size_t)(2 * M * row));
     RadTensor qr = q, kr = k;
     qr.data = buf.data();
@@ -2274,13 +2349,24 @@ AVX_KERNEL(qsa_block_key) {
         }
     }
     for (int64_t i = 0; i < half; ++i) invf[i] = yarn.frequency(invf[i], (int)i);
+    bool dup_page = false;
+    if (page) {
+        std::vector<int64_t> seen;
+        seen.reserve((size_t)M);
+        for (int64_t b = 0; b < M; ++b) {
+            const int64_t orow = ldi(page, offlin(page, b));
+            if (orow >= out->shape[0]) return RAD_E_SHAPE;
+            if (orow >= 0) seen.push_back(orow);
+        }
+        std::sort(seen.begin(), seen.end());
+        dup_page = std::adjacent_find(seen.begin(), seen.end()) != seen.end();
+    }
     float* gain = (float*)scratch_f32_c((size_t)n);
     for (int64_t t = 0; t < n; ++t) gain[t] = wadd + ldt(w, offlin(w, t));
 
-    AVX_PARALLEL_FOR_IF(M * ratio * n >= AVX_PAR_MIN)
-    for (int64_t b = 0; b < M; ++b) {
+    auto run_row = [&](int64_t b) {
         const int64_t orow = page ? ldi(page, offlin(page, b)) : b;
-        if (orow < 0) continue;
+        if (orow < 0) return;
         float* y = scratch_f32((size_t)n);
         float* cs = scratch_f32_b((size_t)(rot > 0 ? rot : 1));
         double ss = 0.0;
@@ -2308,6 +2394,12 @@ AVX_KERNEL(qsa_block_key) {
             y[half + i] = x0 * sn + x1 * c;
         }
         for (int64_t t = 0; t < n; ++t) stt(out, offlin(out, orow * n + t), y[t]);
+    };
+    if (dup_page) {
+        for (int64_t b = 0; b < M; ++b) run_row(b);
+    } else {
+        AVX_PARALLEL_FOR_IF(M * ratio * n >= AVX_PAR_MIN)
+        for (int64_t b = 0; b < M; ++b) run_row(b);
     }
     return RAD_OK;
 }
@@ -2370,6 +2462,7 @@ AVX_KERNEL(attn_cross) {
             auto flush = [&]() {
                 if (ntile == 0) return;
                 tile_rescale(sbuf, ntile, acc, head_dim, &m, &l);
+                if (m == -INFINITY) { ntile = 0; return; }
                 for (int t = 0; t < ntile; ++t) {
                     const float w = sc_exp(sbuf[t] - m);
                     l += w;
@@ -2440,6 +2533,7 @@ AVX_KERNEL(attn_na3d) {
         auto flush = [&]() {
             if (ntile == 0) return;
             tile_rescale(sbuf, ntile, acc, head_dim, &m, &l);
+            if (m == -INFINITY) { ntile = 0; return; }
             for (int u = 0; u < ntile; ++u) {
                 const float w = sc_exp(sbuf[u] - m);
                 l += w;

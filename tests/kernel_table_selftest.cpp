@@ -199,8 +199,8 @@ int main(int argc, char** argv) {
         fails += audit_plugin(pv, ref);
         ++checked;
     }
+    if (fails) return 1;
     if (checked == 0) return 77;
-    if (fails == 0)
-        std::printf("kernel_table_selftest: %d kernel plugin(s) passed table & schema invariants\n", checked);
-    return fails ? 1 : 0;
+    std::printf("kernel_table_selftest: %d kernel plugin(s) passed table & schema invariants\n", checked);
+    return 0;
 }

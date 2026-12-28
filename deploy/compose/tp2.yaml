@@ -1,4 +1,4 @@
-# A fleet for two cards: eleven models behind one port, each brought onto its cards when a
+# A fleet for two cards: twelve models behind one port, each brought onto its cards when a
 # request names it (docs/MULTIMODEL.md). The entry's name is the model id a request gives.
 #
 #   docker compose -f tp2.yaml up -d        start (it comes back after a reboot)

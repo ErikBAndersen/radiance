@@ -120,7 +120,7 @@ models:
     max-num-seqs: 64
     max-model-len: 8192
     max-num-batched-tokens: 8192
-  # Qwen 3 Embeddding 0.6B, 4B, or 8B (BF16), the checkpoint directory as Qwen ships it: /v1/embeddings
+  # Qwen 3 Embedding 0.6B, 4B, or 8B (BF16), the checkpoint directory as Qwen ships it: /v1/embeddings
   qwen3-embedding:
     model: /models/Qwen3-Embedding-0.6B # or /models/Qwen3-Embedding-4B or /models/Qwen3-Embedding-8B
     tp: 1

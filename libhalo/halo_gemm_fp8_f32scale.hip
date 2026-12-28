@@ -107,7 +107,18 @@ __global__ __launch_bounds__(F8S_NTHR) void halo_fp8_f32scale_dense(
 #pragma unroll
         for (int j = 0; j < F8S_TN; ++j) acc[i][j] = (v8f)(0.f);
 
-    for (int k0 = 0; k0 < m.K; k0 += F8S_KB) {
+    /* Small-window channel XOR across 128-B K-blocks (up to 32 blocks = 4 KiB = all 16 DRAM
+     * channels). Keyed only on blockIdx.x so M-bands sharing a column slice read the same K-block
+     * in lockstep (preserving L2 weight reuse). Stepping bit-shifted by 1 maps consecutive blocks
+     * to distinct 256-B channels immediately. */
+    const int nkb = m.K / F8S_KB;
+    const int kbmask = ((nkb & -nkb) - 1) & 31;
+    const int bx = (int)blockIdx.x;
+    const int kbswz = (((bx & 15) << 1) | ((bx >> 4) & 1)) & kbmask;
+
+    for (int kb = 0; kb < nkb; ++kb) {
+        const int kbp = kb ^ kbswz;
+        const int k0 = kbp * F8S_KB;
         // The weight slab, dequantised to exact bf16 on the way into LDS.
 #pragma unroll
         for (int t = 0; t < WPT; ++t) {
@@ -123,8 +134,8 @@ __global__ __launch_bounds__(F8S_NTHR) void halo_fp8_f32scale_dense(
         }
         // Every row's activation scale for this block, then the block's one weight scale.
         const int trow = m0 + tid;
-        sR[tid] = trow < m.T ? as[(size_t)trow * m.asr + k0 / F8S_KB] : 0.f;
-        const float wsc = ws[(size_t)(n0 / F8S_KB) * m.sr + k0 / F8S_KB];
+        sR[tid] = trow < m.T ? as[(size_t)trow * m.asr + kbp] : 0.f;
+        const float wsc = ws[(size_t)(n0 / F8S_KB) * m.sr + kbp];
         lds_barrier();
 
         // The wave's activation fragments: lane holds row (lane & 15) of the fragment, k = e.
@@ -230,6 +241,13 @@ __global__ __launch_bounds__(F8G_NTHR) void halo_fp8_f32scale_experts(
     const uint8_t* wrow = w + (size_t)cc * m.wr;
     const float* wsr = ws + (size_t)(cc / F8S_KB) * m.sr;
     const int rowbase = halo::a_row(lane);
+    /* Small-window channel XOR across 128-B K-blocks (up to 32 blocks = 4 KiB = all 16 DRAM
+     * channels), staggered per (expert, column-block, wave) so concurrent waves spread across
+     * all channels while keeping the 16-row activation tile L1/L2-local. */
+    const int nkb = m.K / F8S_KB;
+    const int kbmask = ((nkb & -nkb) - 1) & 31;
+    const int wid = (e * (int)gridDim.x + (int)blockIdx.x) * F8G_NW + wave;
+    const int kbswz = (((wid & 15) << 1) | ((wid >> 4) & 1)) & kbmask;
 
     for (int r0 = lo; r0 < hi; r0 += 16) {
         // Each slot e of the accumulator is output row 2e + (lane >> 4) of the tile, and its
@@ -255,7 +273,9 @@ __global__ __launch_bounds__(F8G_NTHR) void halo_fp8_f32scale_experts(
         float acc[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) acc[j] = 0.f;
-        for (int k0 = 0; k0 < m.K; k0 += F8S_KB) {
+        for (int kb = 0; kb < nkb; ++kb) {
+            const int kbp = kb ^ kbswz;
+            const int k0 = kbp * F8S_KB;
             v8f raw = (v8f)(0.f);
 #pragma unroll
             for (int step = 0; step < F8S_NS; ++step) {
@@ -264,11 +284,10 @@ __global__ __launch_bounds__(F8G_NTHR) void halo_fp8_f32scale_experts(
                 if (step == 0) __builtin_amdgcn_sched_barrier(0);
                 raw = halo::mma(af, wf, raw);
             }
-            const int kb = k0 / F8S_KB;
-            const float sw = live_col ? wsr[kb] : 0.f;
+            const float sw = live_col ? wsr[kbp] : 0.f;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const float sa = src[j] >= 0 ? as[(size_t)src[j] * m.asr + kb] : 0.f;
+                const float sa = src[j] >= 0 ? as[(size_t)src[j] * m.asr + kbp] : 0.f;
                 acc[j] += raw[j] * (sa * sw);
             }
         }

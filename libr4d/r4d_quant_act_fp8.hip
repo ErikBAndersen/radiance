@@ -135,11 +135,17 @@ __device__ __forceinline__ void quant_act_fp8_body(
             }
             m = r4d_wave_max(m);
             constexpr float kTop = I8 ? 127.0f : 448.0f;
-            const float sc = m > 0.0f
+            float sc = m > 0.0f
                 ? (UE8M0 ? ue8m0_ceil(m * (1.0f / kTop)) : m * (1.0f / kTop))
                 : 1.0f;
+            float inv = 0.0f;
+            if (!(sc > 0.0f) || !isfinite(sc)) {
+                sc = 1.0f;
+                inv = 0.0f;
+            } else {
+                inv = UE8M0 ? ue8m0_inv(sc) : (1.0f / sc);
+            }
             if (lane == 0) s[(size_t)row * s_ld + kb] = sc;
-            const float inv = UE8M0 ? ue8m0_inv(sc) : (1.0f / sc);
 #pragma unroll
             for (uint32_t h = 0; h < SUB; ++h) {
                 const uint32_t c0 = (kb * SUB + h) * kGroup + lane * 4u;

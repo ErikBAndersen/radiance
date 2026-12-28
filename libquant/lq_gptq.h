@@ -53,8 +53,6 @@ std::vector<int32_t> gptq_act_order(const char* dir, const char* name, int64_t K
  * with one level (gptq_dynamic_ok). */
 int gptq_quantise(const Grid& g, float* w, int32_t* codes, Scales& scales, int64_t N,
                   int64_t K, const float* u, bool dynamic = false, std::string* why = nullptr);
-/* tcq_colf: the blocks' shared factors into scales.colf and each row's scale against them, from
- * the weight `w` [N, K] as it stands (Grid::tcq_colf). */
 
 bool gptq_dynamic_ok(const Grid& g, const Scales& s);
 

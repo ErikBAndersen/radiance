@@ -16,6 +16,7 @@
 #include <rad_d1set.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -92,22 +93,6 @@ std::vector<std::string> option_codes(const std::vector<std::string>& labels, in
     return out;
 }
 
-/* prompt.py _FALLBACK_POOL. */
-const std::vector<std::string>& fallback_pool() {
-    static const std::vector<std::string> pool = [] {
-        std::vector<std::string> v;
-        char b[16];
-        for (char c = 'A'; c <= 'Z'; ++c) v.emplace_back(1, c);
-        for (int i = 0; i < 100; ++i) { std::snprintf(b, sizeof b, "%02d", i); v.push_back(b); }
-        for (char c = 'a'; c <= 'z'; ++c) v.emplace_back(1, c);
-        for (int i = 0; i < 200; ++i) v.push_back("#" + std::to_string(i));
-        for (char a = 'A'; a <= 'Z'; ++a)
-            for (char c = 'A'; c <= 'Z'; ++c) v.push_back(std::string{ a, c });
-        return v;
-    }();
-    return pool;
-}
-
 /* prompt.py aliases: every label's distinct single-token code, (code, id). Empty when the pool
  * runs out. */
 std::vector<std::pair<std::string, int32_t>> aliases(const ITokenizer& tok,
@@ -125,7 +110,7 @@ std::vector<std::pair<std::string, int32_t>> aliases(const ITokenizer& tok,
     for (const std::string& code : option_codes(labels, scheme)) {
         if (take(code)) continue;
         bool got = false;
-        for (const std::string& raw : fallback_pool())
+        for (const std::string& raw : d1_fallback_pool())
             if (take(raw)) { got = true; break; }
         if (!got) return {};
     }
@@ -298,6 +283,11 @@ int build_question(const std::string& name, const json& q, const ITokenizer& tok
 
     const json unit = q.contains("unit") ? q.at("unit") : json();
     out->multiple = multiple;
+    auto check_temp = [&](double temp) -> bool {
+        if (temp > 0.0 && std::isfinite(temp)) return true;
+        *err = err_internal("d1set: calibration temperature must be positive and finite");
+        return false;
+    };
     std::string block;
     std::vector<std::string> marks;   /* marked slots' names, in order */
     if (t == "number") {                                    /* an estimate (as_question) */
@@ -361,6 +351,9 @@ int build_question(const std::string& name, const json& q, const ITokenizer& tok
     } else if (t == "choice") {
         for (const auto& kv : criteria.items()) out->names.push_back(kv.key());
         if (multiple) {
+            if ((int64_t)criteria.size() > RAD_D1SET_MAX_SLOTS)
+                return bad("a multiple-choice question has at most " +
+                           std::to_string(RAD_D1SET_MAX_SLOTS) + " options");
             std::string lines;
             std::vector<std::vector<int32_t>> yn;
             if (!noul_groups(tok, &yn))
@@ -396,7 +389,9 @@ int build_question(const std::string& name, const json& q, const ITokenizer& tok
                 groups.push_back(std::move(g));
             }
             block = instr + "\n\nOptions:\n" + lines + "\n\nReply with the option code only.";
-            out->slots.push_back(code_slot(groups, temperature_of(s, "choice", groups.size())));
+            const double temp = temperature_of(s, "choice", groups.size());
+            if (!check_temp(temp)) return RAD_E_STATE;
+            out->slots.push_back(code_slot(groups, temp));
         }
     } else if (t == "noul") {
         block = instr;
@@ -408,7 +403,9 @@ int build_question(const std::string& name, const json& q, const ITokenizer& tok
         if (!noul_groups(tok, &yn))
             return *err = err_not_implemented("this vocabulary has no single-token yes or no"),
                    RAD_E_UNSUPPORTED;
-        out->slots.push_back(code_slot(yn, temperature_of(s, "noul", 2)));
+        const double temp = temperature_of(s, "noul", 2);
+        if (!check_temp(temp)) return RAD_E_STATE;
+        out->slots.push_back(code_slot(yn, temp));
     } else {                                                            /* score */
         std::string legend;
         std::vector<std::vector<int32_t>> groups;
@@ -421,7 +418,9 @@ int build_question(const std::string& name, const json& q, const ITokenizer& tok
         }
         block = instr + "\n\n" + legend + "\n\nReply with a single digit 0-" +
                 std::to_string(criteria.size() - 1) + " only.";
-        out->slots.push_back(code_slot(groups, temperature_of(s, "score", groups.size())));
+        const double temp = temperature_of(s, "score", groups.size());
+        if (!check_temp(temp)) return RAD_E_STATE;
+        out->slots.push_back(code_slot(groups, temp));
     }
 
     /* suffix_layout / marked_suffix */
@@ -446,8 +445,8 @@ int build_question(const std::string& name, const json& q, const ITokenizer& tok
     if (joined != text)
         return *err = err_internal("d1set: the tokenizer's pieces do not spell the question"),
                RAD_E_STATE;
+    size_t k = 0;
     for (size_t e : ends) {
-        size_t k = 0;
         while (k < ids.size() && !(at[k] <= e - 1 && e - 1 < at[k + 1])) ++k;
         if (k == ids.size()) return *err = err_internal("d1set: a slot marker has no token"), RAD_E_STATE;
         for (size_t b = e; b < at[k + 1]; ++b)
@@ -494,24 +493,55 @@ size_t argmax(const std::vector<double>& p) {
 }  /* namespace */
 
 std::string d1set_plain(const std::vector<std::string>& specials, const std::string& text) {
+    const size_t klen = std::strlen(kBreak);
+    std::array<std::vector<std::pair<const std::string*, size_t>>, 256> by_first;
+    bool any = false;
+    for (const std::string& sp : specials) {
+        if (sp.empty()) continue;
+        size_t first = 1;                                   /* the first code point */
+        while (first < sp.size() && ((unsigned char)sp[first] & 0xC0) == 0x80) ++first;
+        /* A single-code-point special, a special starting with kBreak, or one whose remainder is
+         * solely kBreak copies would re-match itself after inserting kBreak. */
+        if (first >= sp.size()) continue;
+        if (first == klen && sp.compare(0, klen, kBreak) == 0) continue;
+        size_t rest = first;
+        while (rest + klen <= sp.size() && sp.compare(rest, klen, kBreak) == 0) rest += klen;
+        if (rest == sp.size()) continue;
+        by_first[(unsigned char)sp[0]].emplace_back(&sp, first);
+        any = true;
+    }
+    if (!any) return text;
     std::string s = text;
-    for (;;) {
+    const size_t max_passes = std::max<size_t>(64, specials.size() + 1);
+    for (size_t pass = 0; pass < max_passes; ++pass) {
         std::string o;
-        size_t n = 0;
+        size_t copied = 0, n = 0;
         for (size_t i = 0; i < s.size();) {
+            const auto& cand = by_first[(unsigned char)s[i]];
             const std::string* hit = nullptr;
-            for (const std::string& sp : specials)
-                if (sp.size() > 0 && s.compare(i, sp.size(), sp) == 0) { hit = &sp; break; }
-            if (!hit) { o += s[i++]; continue; }
-            size_t first = 1;                                   /* the first code point */
-            while (first < hit->size() && ((unsigned char)(*hit)[first] & 0xC0) == 0x80) ++first;
-            o += hit->substr(0, first) + kBreak + hit->substr(first);
+            size_t hit_first = 0;
+            for (const auto& [sp, first] : cand) {
+                if (s.compare(i, sp->size(), *sp) == 0) {
+                    hit = sp;
+                    hit_first = first;
+                    break;
+                }
+            }
+            if (!hit) { ++i; continue; }
+            if (o.empty()) o.reserve(s.size() + klen * 4);
+            o.append(s, copied, i - copied);
+            o.append(*hit, 0, hit_first);
+            o.append(kBreak, klen);
+            o.append(*hit, hit_first, std::string::npos);
             i += hit->size();
+            copied = i;
             ++n;
         }
-        s = std::move(o);
         if (!n) return s;
+        o.append(s, copied, std::string::npos);
+        s = std::move(o);
     }
+    return s;
 }
 
 std::string d1set_fmt_g(double x) {
@@ -525,6 +555,10 @@ std::string d1set_fmt_g(double x) {
 int parse_d1set_request(const std::string& body, const ITokenizer& tok, const OaiLimits& lim,
                         const D1SetSettings& s, D1SetRequest* out, ApiError* err) {
     *out = D1SetRequest{};
+    if (!s.ok()) {
+        *err = err_internal("d1set: container calibration settings are incomplete");
+        return RAD_E_STATE;
+    }
     json b;
     if (parse_request_object(body, lim, &b, err) < 0) return RAD_E_INVAL;
     if (!only_keys(b, { "model", "state", "questions", "score_readout", "media", "images" }, "", err))
@@ -552,6 +586,11 @@ int parse_d1set_request(const std::string& body, const ITokenizer& tok, const Oa
     if (!qs || !qs->is_object() || qs->empty()) {
         *err = err_bad("questions", "questions are an object of name to question, {\"refund\": "
                                     "{\"type\": \"noul\", \"instructions\": \"Is it a refund request?\"}}");
+        return RAD_E_INVAL;
+    }
+    if (qs->size() > kMaxDecisionQuestions) {
+        *err = err_bad("questions", "at most " + std::to_string(kMaxDecisionQuestions) +
+                                    " questions a request");
         return RAD_E_INVAL;
     }
     for (const auto& kv : qs->items()) {
@@ -668,6 +707,15 @@ int d1set_answers(const D1SetRequest& r, const std::vector<std::vector<float>>& 
     for (const D1Question& q : r.questions) {
         std::vector<std::vector<double>> ps;
         for (const D1Slot& sl : q.slots) {
+            if (!(sl.temperature > 0.0) || !std::isfinite(sl.temperature)) {
+                *err = err_internal("d1set: non-positive or non-finite temperature at question " +
+                                    q.name);
+                return RAD_E_STATE;
+            }
+            if (sl.seq < 0 || (size_t)sl.seq >= pooled.size() || sl.col < 0) {
+                *err = err_internal("d1set: a slot references an out-of-range pooled row");
+                return RAD_E_STATE;
+            }
             const std::vector<float>& row = pooled[(size_t)sl.seq];
             if ((size_t)sl.col + sl.cands.size() > row.size()) {
                 *err = err_internal("d1set: a pooled row is shorter than its slots");

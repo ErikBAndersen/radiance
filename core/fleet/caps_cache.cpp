@@ -6,10 +6,6 @@
 
 #include <sys/stat.h>
 
-#include <cstdio>
-#include <fstream>
-#include <sstream>
-
 namespace rad {
 namespace fleet {
 
@@ -61,6 +57,8 @@ std::string CapsCache::recall(const ModelEntry& e) {
 
 void CapsCache::remember(const std::string& name, const std::string& caps) {
     if (path_.empty()) return;
+    const Json parsed = Json::parse(caps, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) return;
     std::lock_guard<std::mutex> lk(mu_);
     const auto id = current_.find(name);
     if (id == current_.end() || id->second.empty()) return;
@@ -72,8 +70,11 @@ void CapsCache::remember(const std::string& name, const std::string& caps) {
 
 void CapsCache::write_locked() const {
     Json j = Json::object();
-    for (const auto& [name, row] : rows_)
-        j[name] = Json{ { "identity", row.identity }, { "caps", Json::parse(row.caps, nullptr, false) } };
+    for (const auto& [name, row] : rows_) {
+        Json parsed = Json::parse(row.caps, nullptr, false);
+        if (parsed.is_discarded() || !parsed.is_object()) continue;
+        j[name] = Json{ { "identity", row.identity }, { "caps", std::move(parsed) } };
+    }
     /* Written aside and renamed, so a crash leaves the old file or the new one. */
     if (write_file_atomic(path_, j.dump()) != RAD_OK)
         RAD_WARN("%s: could not write the capabilities cache", path_.c_str());

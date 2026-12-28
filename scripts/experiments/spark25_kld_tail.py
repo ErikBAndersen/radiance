@@ -86,7 +86,8 @@ def candidate_server(run, candidate, common, log_path):
         port = sock.getsockname()[1]
     model = "spark-tail-" + uuid.uuid4().hex
     url = f"http://127.0.0.1:{port}"
-    command = [run["radiance"], "--model", candidate["model"], *common,
+    flags_wrapper = str(Path(__file__).resolve().parents[1] / "radiance-flags")
+    command = [flags_wrapper, run["radiance"], "--model", candidate["model"], *common,
                "--host", "127.0.0.1", "--port", str(port), "--served-model-name", model]
     # Never truncate a prior artifact or follow a symlink to a model/input.
     with log_path.open("x") as log:

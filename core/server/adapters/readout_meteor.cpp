@@ -76,18 +76,26 @@ int meteor_options(const std::string& path, const std::string& type, const json&
 }
 
 /* user_text in chat_prompt's chat template (a system turn, the user turn, the empty thought). */
-std::vector<std::string> meteor_chunks(const json& state, const json& q, const ReadoutOptions& o,
-                                       const std::vector<std::string>& codes, size_t) {
+std::vector<ReadoutChunk> meteor_chunks(const json& state, const json& q, const ReadoutOptions& o,
+                                        const std::vector<std::string>& codes, size_t) {
     const json ins = q.contains("instructions") ? q["instructions"] : json();
     const bool empty = state.is_null() || (state.is_string() && state.get<std::string>().empty());
-    std::string u = "State:\n" + (empty ? std::string("(empty)") : meteor_as_text(state)) +
-                    "\n\nQuestion:\n" +
-                    (py_truthy(ins) ? meteor_as_text(ins) : std::string("Choose the best matching option.")) +
-                    "\n\nOptions:";
-    for (size_t i = 0; i < o.keys.size(); ++i) u += "\n" + codes[i] + ": " + o.descs[i];
-    u += "\n\nReply with only the code of the best option.";
-    return { std::string("<|im_start|>system\n") + kMeteorSystem + "<|im_end|>\n<|im_start|>user\n" + u +
-             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" };
+    ReadoutChunk c;
+    c.append(std::string("<|im_start|>system\n") + kMeteorSystem +
+             "<|im_end|>\n<|im_start|>user\nState:\n");
+    if (empty) c.append("(empty)");
+    else c.append_user(meteor_as_text(state));
+    c.append("\n\nQuestion:\n");
+    if (py_truthy(ins)) c.append_user(meteor_as_text(ins));
+    else c.append("Choose the best matching option.");
+    c.append("\n\nOptions:");
+    for (size_t i = 0; i < o.keys.size(); ++i) {
+        c.append("\n" + codes[i] + ": ");
+        c.append_user(o.descs[i]);
+    }
+    c.append("\n\nReply with only the code of the best option.<|im_end|>\n"
+             "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    return { std::move(c) };
 }
 
 /* One minus the distribution's normalised entropy (_certainty). */

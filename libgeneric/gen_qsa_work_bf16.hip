@@ -40,7 +40,7 @@ constexpr int kMaxSeq  = 256;
     E* __restrict__ stage, int32_t* __restrict__ page, int32_t* __restrict__ bpos,              \
     int32_t* __restrict__ nc, int n, int ratio, int ring, int seqs, int max_work, int k_ld,     \
     int s_slot, int s_row, int sidx_ld, int bt_ld, int g_ld,                                    \
-    const int32_t* __restrict__ rope, int rplane, int bstep
+    const int32_t* __restrict__ rope, int rplane, int bstep, int T, int bt_cols, int n_slots
 template <typename E>
 __device__ __forceinline__ void qsa_work_body(QSA_WORK_PARAMS) {
 
@@ -48,8 +48,8 @@ __device__ __forceinline__ void qsa_work_body(QSA_WORK_PARAMS) {
     /* Complete blocks per sequence (needed by the scorer and the selection), written by the first
      * `seqs` workgroups instead of a separate launch. */
     if (w < seqs && threadIdx.x == 0) {
-        const int t1 = cu[w + 1];
-        nc[w] = t1 > cu[w] ? (pos[t1 - 1] + 1) / ratio : 0;
+        const int t0 = cu[w], t1 = cu[w + 1];
+        nc[w] = (t0 >= 0 && t1 > t0 && t1 <= T && pos[t1 - 1] >= 0) ? (pos[t1 - 1] + 1) / ratio : 0;
     }
     if (w >= max_work) return;
 
@@ -59,8 +59,9 @@ __device__ __forceinline__ void qsa_work_body(QSA_WORK_PARAMS) {
     int run = 0;
     for (int i = 0; i < seqs && i < kMaxSeq; ++i) {
         const int t0 = cu[i], t1 = cu[i + 1];
-        if (t1 <= t0) continue;
+        if (t0 < 0 || t1 <= t0 || t1 > T) continue;
         const int p0 = pos[t0], p1 = pos[t1 - 1];
+        if (p0 < 0 || p1 < p0) continue;
         /* A block completes this step when its last token, b * ratio + ratio - 1, is in [p0, p1].
          * Both bounds use non-negative numerators: C division truncates toward zero, so
          * (p1 - (ratio - 1)) / ratio would be 0, not -1, for p1 < ratio - 1. */
@@ -85,9 +86,10 @@ __device__ __forceinline__ void qsa_work_body(QSA_WORK_PARAMS) {
     /* Column 0 is the committed slot; -1 marks a sequence with no state, whose blocks cannot be
      * built (page -1, no gather). */
     const int si = sidx[(size_t)s * sidx_ld];
+    const bool valid = (si >= 0 && si < n_slots && b >= 0 && b < bt_cols);
 
     if (threadIdx.x == 0) {
-        page[w] = si < 0 ? -1 : bt[(size_t)s * bt_ld + b];
+        page[w] = valid ? bt[(size_t)s * bt_ld + b] : -1;
         if (!rope) {
             bpos[(size_t)w * bstep] = b * ratio;
         } else {
@@ -97,19 +99,27 @@ __device__ __forceinline__ void qsa_work_body(QSA_WORK_PARAMS) {
              * and a prompt ends in text), so it rotates at its index plus the shift carried by
              * this step's first row of the sequence. */
             const int f = b * ratio;
+            const int ridx = t0 + (f - p0);
             for (int c = 0; c < 3; ++c)
                 bpos[(size_t)w * bstep + c] =
-                    f >= p0 ? rope[(size_t)c * rplane + t0 + (f - p0)] : f + (rope[t0] - p0);
+                    (f >= p0 && ridx >= 0 && ridx < rplane)
+                        ? rope[(size_t)c * rplane + ridx]
+                        : f + (rope[t0] - p0);
         }
     }
-    if (si < 0) return;
+    if (!valid) return;
 
     /* The block's raw keys, each from this step or from the tail. */
     for (int i = 0; i < ratio; ++i) {
         const int q = b * ratio + i;                 /* this key's position */
         const E* src;
-        if (q >= p0) src = k + (size_t)(t0 + (q - p0)) * k_ld;
-        else         src = state + (size_t)si * s_slot + (size_t)(q % ring) * s_row;
+        if (q >= p0) {
+            const int krow = t0 + (q - p0);
+            if (krow < 0 || krow >= T) continue;
+            src = k + (size_t)krow * k_ld;
+        } else {
+            src = state + (size_t)si * s_slot + (size_t)(q % ring) * s_row;
+        }
         E* dst = stage + (size_t)(w * ratio + i) * g_ld;
         for (int d = (int)threadIdx.x; d < n; d += kThreads) dst[d] = src[d];
     }
@@ -122,7 +132,8 @@ __global__ __launch_bounds__(kThreads)
 void qsa_work_kernel(QSA_WORK_PARAMS) {
     if (CH::on) gen_chain_wait();
     qsa_work_body<E>(k, pos, cu, state, sidx, bt, stage, page, bpos, nc, n, ratio, ring, seqs,
-                     max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, rope, rplane, bstep);
+                     max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, rope, rplane, bstep,
+                     T, bt_cols, n_slots);
     if (CH::on) gen_chain_done();
 }
 #undef QSA_WORK_PARAMS
@@ -145,7 +156,8 @@ static int gen_qsa_work_bf16_emit(long k, long pos, long cu, long state, long si
                                  long stage, long page, long bpos, long nc, int n, int ratio,
                                  int ring, int seqs, int max_work, int k_ld, int s_slot,
                                  int s_row, int sidx_ld, int bt_ld, int g_ld, long rope,
-                                 int rplane, int bstep, bool wide, RadStream stream, bool chain) {
+                                 int rplane, int bstep, int T, int bt_cols, int n_slots,
+                                 bool wide, RadStream stream, bool chain) {
     if (!k || !pos || !cu || !state || !sidx || !bt || !stage || !page || !bpos || !nc)
         return GEN_NO(RAD_E_INVAL);
     if (n <= 0 || ratio <= 0 || ring < ratio || seqs <= 0 || max_work <= 0 || seqs > kMaxSeq)
@@ -154,6 +166,7 @@ static int gen_qsa_work_bf16_emit(long k, long pos, long cu, long state, long si
     if (!s_row) s_row = n;
     if (!g_ld) g_ld = n;
     if (!sidx_ld) sidx_ld = 1;
+    chain = chain && max_work <= 96;
     /* Each form named at its own launch: a test reads the kernel a launch site names. */
 #define GEN_QWORK(CH_, E_)                                                                    \
     GEN_EMIT(stream, (qsa_work_kernel<CH_, E_>), dim3((unsigned)max_work), dim3(kThreads), 0, \
@@ -161,7 +174,7 @@ static int gen_qsa_work_bf16_emit(long k, long pos, long cu, long state, long si
              (const E_*)state, (const int32_t*)sidx, (const int32_t*)bt,                      \
              (E_*)stage, (int32_t*)page, (int32_t*)bpos, (int32_t*)nc, n, ratio, ring,        \
              seqs, max_work, k_ld, s_slot, s_row, sidx_ld, bt_ld, g_ld, (const int32_t*)rope, \
-             rplane, bstep)
+             rplane, bstep, T, bt_cols, n_slots)
     const int rc = wide ? (chain ? GEN_QWORK(r4dchain, uint32_t) : GEN_QWORK(GenUnchained, uint32_t))
                         : (chain ? GEN_QWORK(r4dchain, uint16_t) : GEN_QWORK(GenUnchained, uint16_t));
 #undef GEN_QWORK
@@ -233,7 +246,9 @@ extern "C" int gen_rad_qsa_work(const RadArgs* a, RadStream stream) {
     /* Keys, tail and staging plane share one element type: bf16, or f32 (a compressor that stages
      * its windows at full precision). */
     if ((k->dtype != RAD_BF16 && k->dtype != RAD_F32) || tl->dtype != k->dtype ||
-        st->dtype != k->dtype)
+        st->dtype != k->dtype || po->dtype != RAD_I32 || cu->dtype != RAD_I32 ||
+        sx->dtype != RAD_I32 || bt->dtype != RAD_I32 || pg->dtype != RAD_I32 ||
+        bp->dtype != RAD_I32 || nc->dtype != RAD_I32)
         return GEN_NO(RAD_E_DTYPE);
     return gen_qsa_work_bf16_emit(gen_addr(k), gen_addr(po), gen_addr(cu), gen_addr(tl),
                                   gen_addr(sx), gen_addr(bt), gen_addr(st), gen_addr(pg),
@@ -241,6 +256,7 @@ extern "C" int gen_rad_qsa_work(const RadArgs* a, RadStream stream) {
                                   (int)seqs, (int)mw, (int)kp, (int)tl->stride[0],
                                   (int)tl->stride[2], (int)sxp, (int)bp2, (int)sp,
                                   gen_addr(rp), rp ? (int)rp->shape[1] : 0, (int)bstep,
+                                  (int)T, (int)bt->shape[1], (int)tl->shape[0],
                                   k->dtype == RAD_F32, stream, gen_geti_or(a, "chain", 0) != 0);
 }
 

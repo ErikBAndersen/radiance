@@ -27,7 +27,7 @@ namespace {
 
 std::vector<std::string> convert_env(const std::vector<std::string>& more = {}) {
     std::vector<std::string> e = { "ROCR_VISIBLE_DEVICES=99", "OMP_WAIT_POLICY=passive",
-                                   "OMP_NUM_THREADS=2",
+                                   radtest::capped_omp_env(2),
                                    std::string("RADIANCE_HOME=") + RAD_E2E_HOME };
     e.insert(e.end(), more.begin(), more.end());
     return e;
@@ -1147,6 +1147,57 @@ TEST(a_checkpoint_tensor_no_weight_reads_is_named) {
     CHECK(log.find("down_proj.weight_scale") == std::string::npos);
 }
 
+/* A bias beside a weight the plugin reads is a weight of its own: it is named like any other tensor
+ * left out, and the quantisation tensors beside the same weight are not. */
+TEST(a_bias_beside_a_read_weight_is_named) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_b");
+    const std::string ck = d / "llama";
+    REQUIRE(mkdir(ck.c_str(), 0755) == 0);
+    for (const char* f : { "config.json", "tokenizer.json" })
+        REQUIRE(copy_file(w.ckpt + "/" + f, ck + "/" + f));
+    std::vector<tiny::Tensor> ts = tiny::read_safetensors(w.ckpt + "/model.safetensors");
+    const std::string p = "model.layers.0.mlp.down_proj.";
+    for (const char* leaf : { "bias", "scale", "weight_scale", "weight_zero_point", "weight_shape",
+                              "input_scale", "output_scale", "qzeros", "g_idx" })
+        ts.push_back({ p + leaf, "BF16", { 1 }, std::vector<uint8_t>(2, 0) });
+    REQUIRE(tiny::write_safetensors(ck + "/model.safetensors", ts));
+    std::string log;
+    REQUIRE_EQ(convert(ck, { "-o", d / "b.rad", "--recipe", w.recipe }, &log), 0);
+    const std::string want = "2 of " + std::to_string(ts.size()) + " checkpoint tensors are read by "
+                             "no declared weight and are not written: " + p + "bias, " + p + "scale\n";
+    if (log.find(want) == std::string::npos) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    CHECK(log.find(want) != std::string::npos);
+}
+
+/* A quantised weight with a NaN in it has no error figure, so the run names it instead of leaving
+ * it out of the report. */
+TEST(a_quantised_weight_with_a_nan_is_named) {
+    World& w = world();
+    REQUIRE(w.ok);
+    CHECK(w.log.find("NaN or infinite") == std::string::npos);
+    tiny::TempDir d("convert_nan");
+    const std::string ck = d / "llama";
+    REQUIRE(mkdir(ck.c_str(), 0755) == 0);
+    for (const char* f : { "config.json", "tokenizer.json" })
+        REQUIRE(copy_file(w.ckpt + "/" + f, ck + "/" + f));
+    std::vector<tiny::Tensor> ts = tiny::read_safetensors(w.ckpt + "/model.safetensors");
+    for (tiny::Tensor& t : ts)
+        if (t.name == "model.layers.0.mlp.down_proj.weight") {
+            REQUIRE_EQ(t.dtype, std::string("BF16"));
+            t.bytes[0] = 0xc0;   /* bf16 0x7fc0, a quiet NaN */
+            t.bytes[1] = 0x7f;
+        }
+    REQUIRE(tiny::write_safetensors(ck + "/model.safetensors", ts));
+    std::string log;
+    REQUIRE_EQ(convert(ck, { "-o", d / "n.rad", "--recipe", w.recipe }, &log), 0);
+    const std::string want = "1 weight(s) hold values that are NaN or infinite and have no "
+                             "quantisation error below: blk.0.ffn_down.weight (1 in the checkpoint, ";
+    if (log.find(want) == std::string::npos) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    CHECK(log.find(want) != std::string::npos);
+}
+
 /* ================================================================== --in-place */
 
 /* Extending a container with nothing new keeps every weight at its offset, and the .pre-append
@@ -1475,6 +1526,36 @@ TEST(an_inkling2_nvfp4_expert_checkpoint_converts_to_the_bf16_calibration_form) 
     CHECK(exists(d / "bf.rad"));
 }
 
+/* A trellis run (tcq_rows) that leaves a short last one is read by the host kernels and by no
+ * card's, so the plan says so before anything is quantised, with a run that fits; one that divides
+ * the rows is not named. */
+TEST(a_trellis_run_no_card_reads_is_named_at_planning) {
+    if (!exists(std::string(RAD_E2E_HOME) + "/kernels/libr4d.so"))
+        SKIP("no card kernel library in %s/kernels", RAD_E2E_HOME);
+    tiny::TempDir d("convert_run");
+    const std::string ck = d / "llama", recipe = d / "t.recipe";
+    tiny::Llama s;
+    s.hidden = 256;
+    s.ffn = 384;   /* gate and up in one weight: 768 rows */
+    REQUIRE(mkdir(ck.c_str(), 0755) == 0);
+    REQUIRE(tiny::write_llama(ck, s));
+    auto plan = [&](const char* rows) {
+        std::string r = tiny::kLlamaI8Recipe, log;
+        const std::string rule = std::string("blk.*.ffn_gate_up.weight gptq codes=u4 tcq=16 "
+            "tcq_code=mad tcq_rows=") + rows + " block=1x* scale=f32 transform=fwht128\n";
+        CHECK(tiny::write_text(recipe, rule + r));   /* the first match wins */
+        CHECK_EQ(convert(ck, { "-o", d / "t.rad", "--recipe", recipe, "--plan-only" }, &log), 0);
+        return log;
+    };
+    const std::string log = plan("512");
+    const std::string want = "reads 2 weight(s) as this recipe stores them, only the host's do: "
+                             "'blk.0.ffn_gate_up.weight': its 768 rows are not whole trellis runs of "
+                             "512 (tcq_rows); 256 fits";
+    if (!has(log, want)) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    CHECK(has(log, want));
+    CHECK(!has(plan("256"), "trellis runs"));
+}
+
 /* A recipe or flag that cannot be honoured stops the run with status 2 before any file exists:
  * an unknown quantiser, option, or non-integer value, a recipe that cannot be read, an unset
  * $VARIABLE, a --set without `=`, and a KV dtype that is not bf16 or fp8. */
@@ -1556,6 +1637,105 @@ TEST(a_rule_that_declines_a_gguf_block_tensor_is_an_error) {
     CHECK(!exists(d / "g.rad"));
 }
 
+/* The tiny LLaMA as llama.cpp's converter writes it (conversion/llama.py): llama.cpp's tensor
+ * names, q's and k's rows permuted by LlamaModel.permute for llama.cpp's interleaved rotary, the
+ * norms widened to F32 and the rest kept bf16. Read for arch/llama_fp8 under the release's names,
+ * it converts with the same recipe to the same weights as the safetensors, byte for byte, except
+ * the norms: each is kept as its checkpoint stores it (F32 here, bf16 in the release), so their
+ * planes differ and their values do not. */
+TEST(a_llama_gguf_in_llama_cpp_layout_converts_as_its_safetensors) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_llama_cpp");
+    const tiny::Llama s;
+    const std::vector<ggufw::GKv> kvs = {
+        { "general.architecture", 8, 0, { "llama" } },
+        { "general.file_type", 4, 32, {} },
+        { "llama.block_count", 4, (double)s.layers, {} },
+        { "llama.embedding_length", 4, (double)s.hidden, {} },
+        { "llama.attention.head_count", 4, (double)s.heads, {} },
+        { "llama.attention.head_count_kv", 4, (double)s.kv_heads, {} },
+        { "llama.attention.key_length", 4, (double)s.head_dim, {} },
+        { "llama.attention.value_length", 4, (double)s.head_dim, {} },
+        { "llama.rope.dimension_count", 4, (double)s.head_dim, {} },
+        { "llama.feed_forward_length", 4, (double)s.ffn, {} },
+        { "llama.context_length", 4, (double)s.ctx, {} },
+        { "llama.vocab_size", 4, (double)s.vocab, {} },
+        { "llama.rope.freq_base", 6, 10000.0, {} },
+        { "llama.attention.layer_norm_rms_epsilon", 6, 1e-5, {} },
+    };
+    /* LlamaModel.permute: reshape(heads, 2, hd/2, K).swapaxes(1, 2), so row h*hd + 2j + i of
+     * the file is row h*hd + i*hd/2 + j of the release. */
+    auto permute = [&](const tiny::Tensor& t, int64_t heads) {
+        const int64_t rows = t.shape[0], rb = (int64_t)t.bytes.size() / rows, hd = rows / heads;
+        std::vector<uint8_t> out(t.bytes.size());
+        for (int64_t h = 0; h < heads; ++h)
+            for (int64_t i = 0; i < 2; ++i)
+                for (int64_t j = 0; j < hd / 2; ++j)
+                    std::memcpy(out.data() + (h * hd + 2 * j + i) * rb,
+                                t.bytes.data() + (h * hd + i * hd / 2 + j) * rb, (size_t)rb);
+        return out;
+    };
+    auto widen = [](const tiny::Tensor& t) {
+        std::vector<uint8_t> out(t.bytes.size() * 2);
+        for (size_t i = 0; i < t.bytes.size() / 2; ++i) {
+            const uint32_t u = (uint32_t)(t.bytes[2 * i] | t.bytes[2 * i + 1] << 8) << 16;
+            std::memcpy(out.data() + 4 * i, &u, 4);
+        }
+        return out;
+    };
+    static const std::pair<const char*, const char*> kLayer[] = {
+        { "input_layernorm.weight", "attn_norm.weight" },
+        { "self_attn.q_proj.weight", "attn_q.weight" },
+        { "self_attn.k_proj.weight", "attn_k.weight" },
+        { "self_attn.v_proj.weight", "attn_v.weight" },
+        { "self_attn.o_proj.weight", "attn_output.weight" },
+        { "post_attention_layernorm.weight", "ffn_norm.weight" },
+        { "mlp.gate_proj.weight", "ffn_gate.weight" },
+        { "mlp.up_proj.weight", "ffn_up.weight" },
+        { "mlp.down_proj.weight", "ffn_down.weight" } };
+    std::vector<ggufw::GTensor> ts;
+    for (const auto& [name, t] : w.src) {
+        std::string to;
+        if (name == "model.embed_tokens.weight") to = "token_embd.weight";
+        else if (name == "model.norm.weight") to = "output_norm.weight";
+        else if (name == "lm_head.weight") to = "output.weight";
+        for (int64_t l = 0; l < s.layers; ++l)
+            for (const auto& [rel, cpp] : kLayer)
+                if (name == "model.layers." + std::to_string(l) + "." + rel)
+                    to = "blk." + std::to_string(l) + "." + cpp;
+        REQUIRE(!to.empty());
+        ggufw::GTensor g{ to, 30u, {}, t.bytes };
+        g.ne.assign(t.shape.rbegin(), t.shape.rend());
+        if (t.shape.size() == 1) { g.type = 0; g.bytes = widen(t); }
+        if (to.ends_with("attn_q.weight")) g.bytes = permute(t, s.heads);
+        if (to.ends_with("attn_k.weight")) g.bytes = permute(t, s.kv_heads);
+        ts.push_back(std::move(g));
+    }
+    REQUIRE(ggufw::write_gguf(d / "llama.gguf", kvs, ts));
+    std::string log;
+    REQUIRE_EQ(convert(d / "llama.gguf", { "-o", d / "g.rad", "--recipe", w.recipe, "--tokenizer",
+                                           w.ckpt + "/tokenizer.json" }, &log), 0);
+    CHECK(log.find("q and k projections back in its rotary order") != std::string::npos);
+    RadFile a, b;
+    REQUIRE_EQ(a.open(w.base.c_str()), RAD_OK);
+    REQUIRE_EQ(b.open((d / "g.rad").c_str()), RAD_OK);
+    CHECK_EQ(a.entry_count(), b.entry_count());
+    const std::vector<std::string> diff = differing_weights(a, b);
+    CHECK_EQ(diff.size(), (size_t)(2 * s.layers + 1));
+    for (const std::string& n : diff) {
+        const RadFileEntry* ea = a.find(n);
+        const RadFileEntry* eb = b.find(n);
+        REQUIRE(ea && eb);
+        const bool norm = n.ends_with("_norm.weight");
+        if (!norm) fprintf(stderr, "    differs: %s\n", n.c_str());
+        CHECK(norm);
+        const std::vector<float> va = decode(a, *ea);
+        CHECK(!va.empty());
+        CHECK(va == decode(b, *eb));
+    }
+}
+
 /* ================================================================== an int4 release */
 
 namespace {
@@ -1608,6 +1788,8 @@ TEST(an_int4_release_imports_exactly_through_the_import_rule) {
         if (st != 0) fprintf(stderr, "%s\n", log.c_str());
         REQUIRE_EQ(st, 0);
         CHECK(has(log, "every shipped value exact"));
+        /* The scales, zero points and shapes beside the codes are read with them. */
+        CHECK(!has(log, "read by no declared weight"));
         RadFile f;
         REQUIRE_EQ(f.open(out.c_str()), RAD_OK);
         const struct { const char* weight; std::vector<std::string> parts; } kJoins[] = {
@@ -1770,6 +1952,86 @@ TEST(a_checkpointed_write_resumes_and_keeps_its_finished_weights) {
     const std::vector<std::string> diff = differing_weights(a, b);
     CHECK(diff.empty());
     if (!diff.empty()) fprintf(stderr, "    resumed differs at %s\n", diff[0].c_str());
+}
+
+/* rad-convert under a file size limit of `bytes`, whose writes past it fail as those to a full disk
+ * do (EFBIG for ENOSPC). */
+int convert_limited(const std::string& ckpt, int64_t bytes, const std::vector<std::string>& args,
+                    std::string* log) {
+    std::string cmd = "trap '' XFSZ; ulimit -f " + std::to_string(bytes / 512) + "; exec \"$@\"";
+    std::vector<std::string> a = { "/bin/sh", "-c", cmd, "sh", RAD_E2E_CONVERT, ckpt };
+    a.insert(a.end(), args.begin(), args.end());
+    return tiny::run(a, convert_env(), log);
+}
+
+/* A write that fails part way keeps the output and its journal once the journal names a finished
+ * weight, names the file, and the same command then finishes the container an unlimited run writes.
+ * One that fails before the first finished weight leaves nothing behind. */
+TEST(a_write_that_runs_out_of_room_is_kept_and_resumes) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_full");
+    /* A rule for every weight and --large-f32-bytes 1: all are journaled, in directory order. */
+    const std::string recipe = d / "all.recipe", whole = d / "whole.rad", part = d / "part.rad";
+    REQUIRE(tiny::write_text(recipe, "* cast dtype=bf16\n"));
+    const std::vector<std::string> opt = { "--recipe", recipe, "--large-f32-bytes", "1" };
+    auto to = [&](const std::string& out) {
+        std::vector<std::string> a = { "-o", out };
+        a.insert(a.end(), opt.begin(), opt.end());
+        return a;
+    };
+    std::string log;
+    REQUIRE_EQ(convert(w.ckpt, to(whole), &log), 0);
+    RadFile a;
+    REQUIRE_EQ(a.open(whole.c_str()), RAD_OK);
+    REQUIRE(a.entry_count() > 6);
+
+    REQUIRE_EQ(convert_limited(w.ckpt, 4096, to(part), &log), 1);
+    CHECK(!exists(part));
+    CHECK(!exists(part + ".journal"));
+
+    REQUIRE_EQ(convert_limited(w.ckpt, (int64_t)a.entry(5).offset, to(part), &log), 1);
+    if (!has(log, part + ": File too large")) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    CHECK(has(log, part + ": File too large"));
+    CHECK(has(log, "are kept"));
+    CHECK(exists(part));
+    CHECK(exists(part + ".journal"));
+
+    REQUIRE_EQ(convert(w.ckpt, to(part), &log), 0);
+    CHECK(has(log, "5 weight(s) kept from the journal"));
+    CHECK(!exists(part + ".journal"));
+    CHECK(tiny::read_text(part) == tiny::read_text(whole));
+}
+
+/* The weights one thread quantises alone are journaled as well: an expert layer is thousands of
+ * them, and a kill used to repeat every one. */
+TEST(a_resume_keeps_the_small_weights_too) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_s");
+    const std::string part = d / "s.rad";
+    int64_t done = 0, at = 0;
+    /* A size with several weights under it and one over: that one stops the write. */
+    for (int64_t bytes = 1024; bytes <= (int64_t)1 << 26; bytes *= 2) {
+        const std::string lim = std::to_string(bytes);
+        if (convert(w.ckpt, { "-o", part, "--recipe", w.recipe, "--large-f32-bytes", lim,
+                              "--checkpoint-at", "1", "--no-resume" }, nullptr) != 3) break;
+        const std::string j = tiny::read_text(part + ".journal");
+        int64_t n = 0;
+        for (size_t i = j.find("DONE "); i != std::string::npos; i = j.find("DONE ", i + 1)) ++n;
+        done = n; at = bytes;
+        if (n >= 3) break;
+    }
+    REQUIRE(done >= 3);
+    std::string log;
+    REQUIRE_EQ(convert(w.ckpt, { "-o", part, "--recipe", w.recipe, "--large-f32-bytes",
+                                 std::to_string(at), "--resume" }, &log), 0);
+    CHECK(log.find(std::to_string(done) + " weight(s) kept from the journal") != std::string::npos);
+    CHECK(!exists(part + ".journal"));
+    RadFile a, b;
+    REQUIRE_EQ(a.open(w.base.c_str()), RAD_OK);
+    REQUIRE_EQ(b.open(part.c_str()), RAD_OK);
+    CHECK(differing_weights(a, b).empty());
 }
 
 /* RAD_MAP_PAD weights resolve as trivial+padded and write cleanly through RadFileWriter via
@@ -2080,6 +2342,104 @@ TEST(flux2_klein_diffusers_plan_resolves_bf16_and_iq8r_recipes) {
         if (rc != 0) fprintf(stderr, "%s:\n%s\n", recipe_name, log.c_str());
         CHECK_EQ(rc, 0);
     }
+}
+
+/* --in-place preserves integer radiance.* header metadata types rather than stringifying them. */
+TEST(in_place_preserves_typed_radiance_metadata) {
+    const World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_ip_meta");
+    REQUIRE(d.ok());
+    const std::string ip = d / "typed.rad";
+    REQUIRE(copy_file(w.base, ip));
+    {
+        RadFile f;
+        REQUIRE_EQ(f.open(ip.c_str()), RAD_OK);
+        int64_t iv = -1;
+        CHECK(f.get_i("radiance.rtn-without-calib", &iv));
+        CHECK_EQ(iv, (int64_t)0);
+    }
+    std::string log;
+    REQUIRE_EQ(convert(w.ckpt, { "--recipe", w.recipe, "--reuse", ip, "--in-place" }, &log), 0);
+    {
+        RadFile f;
+        REQUIRE_EQ(f.open(ip.c_str()), RAD_OK);
+        int64_t iv = -1;
+        CHECK(f.get_i("radiance.rtn-without-calib", &iv));
+        CHECK_EQ(iv, (int64_t)0);
+    }
+}
+
+/* A malformed JSON field type in decision.json fails cleanly (no uncaught exception abort). */
+TEST(decision_type_hsdecide_refuses_malformed_field_type_cleanly) {
+    tiny::TempDir d("convert_hsd_type");
+    const std::string ck = d / "qwen35";
+    REQUIRE_EQ(mkdir(ck.c_str(), 0755), 0);
+    REQUIRE(tiny::write_qwen35(ck, tiny::Qwen35{}));
+    REQUIRE(tiny::write_text(
+        ck + "/decision.json",
+        R"({"prompt_version": "two", "typed": {"codes": "pairs", "question_labels": "positions",)"
+        R"( "truncate": false, "plain_text": true, "max_request_tokens": 131072}})"));
+    std::string log;
+    const int st = convert(ck, { "-o", d / "bad.rad", "--set", "decision.type=hsdecide" }, &log);
+    CHECK(st != 0);
+    CHECK(st < 128);
+    CHECK(!exists(d / "bad.rad"));
+}
+
+/* rad-sidecar --no-error writes identical bytes to the default error-checked run, and duplicate
+ * --copy destinations are refused. */
+TEST(rad_sidecar_no_error_matches_default_and_refuses_duplicate_copy_dst) {
+    const World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_sidecar");
+    REQUIRE(d.ok());
+    const std::string sc1 = d / "sc1.rad", sc2 = d / "sc2.rad";
+    const std::string rule = "draft.output.weight=rtn:codes=i8,group=128,scale=bf16,clamp=sym";
+    std::string log1, log2, log3;
+    const int rc1 = tiny::run({ RAD_E2E_SIDECAR, w.base, "-o", sc1,
+                                "--copy", "output.weight=draft.output.weight",
+                                "--quant", rule }, convert_env(), &log1);
+    if (rc1 != 0) fprintf(stderr, "    rad-sidecar default exited %d:\n%s\n", rc1, log1.c_str());
+    REQUIRE_EQ(rc1, 0);
+
+    const int rc2 = tiny::run({ RAD_E2E_SIDECAR, w.base, "-o", sc2, "--no-error",
+                                "--copy", "output.weight=draft.output.weight",
+                                "--quant", rule }, convert_env(), &log2);
+    if (rc2 != 0) fprintf(stderr, "    rad-sidecar --no-error exited %d:\n%s\n", rc2, log2.c_str());
+    REQUIRE_EQ(rc2, 0);
+
+    RadFile f1, f2;
+    REQUIRE_EQ(f1.open(sc1.c_str()), RAD_OK);
+    REQUIRE_EQ(f2.open(sc2.c_str()), RAD_OK);
+    const RadFileEntry* e1 = f1.find("draft.output.weight");
+    const RadFileEntry* e2 = f2.find("draft.output.weight");
+    REQUIRE(e1 != nullptr && e2 != nullptr);
+    CHECK_EQ(entry_bytes(f1, *e1), entry_bytes(f2, *e2));
+
+    const int rc3 = tiny::run({ RAD_E2E_SIDECAR, w.base, "-o", d / "dup.rad",
+                                "--copy", "output.weight=draft.output.weight",
+                                "--copy", "output.weight=draft.output.weight",
+                                "--quant", rule }, convert_env(), &log3);
+    CHECK(rc3 != 0);
+}
+
+/* --draft-model with a drafter the model's plugin declares nothing of stops, rather than writing the
+ * container without the drafter that was asked for. */
+TEST(a_drafter_the_plugin_does_not_take_stops_the_conversion) {
+    World& w = world();
+    REQUIRE(w.ok);
+    const std::string draft = w.dir / "no-such-drafter", out = w.dir / "no-such-drafter.rad";
+    REQUIRE_EQ(mkdir(draft.c_str(), 0755), 0);
+    tiny::Rng r(7);
+    REQUIRE(tiny::write_checkpoint(draft, { { "architectures", { "NoSuchDraftModel" } },
+                                            { "num_hidden_layers", 1 } },
+                                   { tiny::noise("fc.weight", { 16, 16 }, r, 0.25f) }));
+    std::string log;
+    CHECK(convert(w.ckpt, { "-o", out, "--recipe", w.recipe, "--draft-model", draft }, &log) != 0);
+    CHECK(log.find("declares nothing of the drafter " + draft + " (NoSuchDraftModel)") !=
+          std::string::npos);
+    CHECK(!exists(out));
 }
 
 RAD_TEST_MAIN()

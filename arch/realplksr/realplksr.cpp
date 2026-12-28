@@ -75,30 +75,43 @@ static Model g_model[RAD_MAX_SLOTS];
 /* A k x k convolution, `cin` -> `cout`, at the tile's pixels: its im2col into `col` and a GEMM
  * over its cin k^2 columns, `act` in the epilogue. */
 static int conv(RadBuilder* b, Model& m, Conv& c, const char* src, int64_t cin, int64_t cout,
-                int64_t k, rad_buf x, rad_buf col, const char* act, rad_buf y) {
-    return sr_decl_conv(b, m.nm, c, src, cin, cout, k, kTile, 1, x, col, act, y);
+                int64_t k, rad_buf x, rad_buf col, const char* act, rad_buf y, rad_buf res = 0) {
+    return sr_decl_conv(b, m.nm, c, src, cin, cout, k, kTile, 1, x, col, act, y, res);
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    if (!b || !meta || !ctx || ctx->rank < 0 || rad_build_slot(ctx) >= RAD_MAX_SLOTS)
+    if (!b || !meta || !ctx || ctx->world_size < 1 || ctx->rank < 0 ||
+        ctx->rank >= ctx->world_size)
         return RAD_E_INVAL;
-    Model& m = g_model[rad_build_slot(ctx)];
-    m = Model{};
-    m.nm = Names(ctx->scope);
+    const int slot = rad_build_slot(ctx);
+    if (slot < 0 || slot >= RAD_MAX_SLOTS) return RAD_E_INVAL;
     if (ctx->world_size > 1) {
         fprintf(stderr, "radiance: realplksr runs on one card (--tp 1)\n");
         return RAD_E_UNSUPPORTED;
     }
+    Model& m = g_model[slot];
+    m = Model{};
+    m.nm = Names(ctx->scope);
     m.scale = rad_meta_geti(meta, "plk.scale", 4);
     m.blocks = rad_meta_geti(meta, "plk.blocks", 28);
     m.dim = rad_meta_geti(meta, "plk.dim", 64);
     m.mlp = rad_meta_geti(meta, "plk.mlp", 128);
     m.pdim = rad_meta_geti(meta, "plk.pdim", 16);
     m.kern = rad_meta_geti(meta, "plk.kernel", 17);
+    if (m.blocks < 1 || m.blocks > 4096) {
+        fprintf(stderr, "radiance: realplksr: the container's geometry is not a RealPLKSR this "
+                        "plugin serves; convert the checkpoint with rad-convert\n");
+        return RAD_E_UNSUPPORTED;
+    }
     m.last = rad_meta_geti(meta, "plk.last", m.blocks + 2);
     m.layer = std::strcmp(rad_meta_gets(meta, "plk.norm", "group"), "layer") == 0;
-    if (m.scale < 1 || m.scale > 8 || m.blocks < 1 || m.dim < 8 || m.dim % kGroups || m.pdim < 1 ||
-        m.pdim > m.dim || m.kern < 1 || m.kern % 2 == 0 || m.last != m.blocks + 2) {
+    const bool scale_ok = m.scale == 1 || m.scale == 2 || m.scale == 4 || m.scale == 8;
+    const bool dim_ok = m.dim >= 8 && m.dim % kGroups == 0 && m.mlp >= 1 &&
+                        std::max(m.dim, m.mlp) <= INT64_MAX / kTile;
+    const bool kern_ok = m.kern >= 1 && (m.kern % 2) != 0 && m.kern <= INT64_MAX / m.kern &&
+                         m.pdim >= 1 && m.pdim <= m.dim &&
+                         m.pdim <= INT64_MAX / (m.kern * m.kern);
+    if (!scale_ok || !dim_ok || !kern_ok || m.last != m.blocks + 2) {
         fprintf(stderr, "radiance: realplksr: the container's geometry is not a RealPLKSR this "
                         "plugin serves; convert the checkpoint with rad-convert\n");
         return RAD_E_UNSUPPORTED;
@@ -116,6 +129,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.layer) m.b_stats = decl_b(b, nm.f("gn_stats"), RAD_F32, { 1, kGnStats });
     else          m.b_n = decl_b(b, nm.f("ln"), RAD_BF16, { P, dim });
     m.b_out = decl_b(b, nm.f("image_out"), RAD_F32, { P * s * s, 3 }, RAD_BUF_PERSIST);
+    if (!m.b_x || !m.b_h || !m.b_a || !m.b_g || !m.b_lk || !m.b_col || !m.b_colk || !m.b_o ||
+        !(m.layer ? m.b_n : m.b_stats) || !m.b_out)
+        return RAD_E_INVAL;
 
     RAD_ARCH_TRY(conv(b, m, m.first, "plk.feats.0", 3, dim, 3, 0, m.b_col, "none", m.b_x));
     m.blk.resize((size_t)m.blocks);
@@ -138,14 +154,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_WEIGHTS(B.nw, B.nb));
             if (!B.op_norm) return RAD_E_INVAL;
             rw(b, B.op_norm, { m.b_x }, { m.b_n });
-        } else {
-            B.op_norm = RAD_OP(b, "group_norm",
-                               RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", dim),
-                                          RAD_INT("groups", kGroups), RAD_F64("eps", 1e-5),
-                                          RAD_STR("act", "none"), RAD_STR("dtype", "bf16")),
-                               RAD_WEIGHTS(B.nw, B.nb));
-            if (!B.op_norm) return RAD_E_INVAL;
-            rw(b, B.op_norm, { m.b_g, m.b_stats }, { m.b_a, m.b_stats });
         }
         RAD_ARCH_TRY(conv(b, m, B.mix0, nm.ckpt("plk.feats.%lld.channel_mixer.0", l), dim, m.mlp, 3,
                           m.layer ? m.b_n : m.b_x, m.b_col, "mish", m.b_h));
@@ -168,14 +176,27 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                            RAD_NOWEIGHTS);
         if (!B.op_gate) return RAD_E_INVAL;
         rw(b, B.op_gate, { m.b_a, m.b_g }, { m.b_a });
-        RAD_ARCH_TRY(conv(b, m, B.refine, nm.ckpt("plk.feats.%lld.refine", l), dim, dim, 1, m.b_a,
-                          0, "none", m.b_g));
-        B.op_add = RAD_OP(b, "add",
-                          RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", dim),
-                                     RAD_STR("dtype", "bf16")),
-                          RAD_NOWEIGHTS);
-        if (!B.op_add) return RAD_E_INVAL;
-        rw(b, B.op_add, { m.layer ? m.b_g : m.b_a, m.b_x }, { m.b_x });
+        if (m.layer) {
+            /* LayerNorm blocks have no post-refine norm, so fold the residual add into refine. */
+            RAD_ARCH_TRY(conv(b, m, B.refine, nm.ckpt("plk.feats.%lld.refine", l), dim, dim, 1, m.b_a,
+                              0, "none", m.b_x, m.b_x));
+        } else {
+            RAD_ARCH_TRY(conv(b, m, B.refine, nm.ckpt("plk.feats.%lld.refine", l), dim, dim, 1, m.b_a,
+                              0, "none", m.b_g));
+            B.op_norm = RAD_OP(b, "group_norm",
+                               RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", dim),
+                                          RAD_INT("groups", kGroups), RAD_F64("eps", 1e-5),
+                                          RAD_STR("act", "none"), RAD_STR("dtype", "bf16")),
+                               RAD_WEIGHTS(B.nw, B.nb));
+            if (!B.op_norm) return RAD_E_INVAL;
+            rw(b, B.op_norm, { m.b_g, m.b_stats }, { m.b_a, m.b_stats });
+            B.op_add = RAD_OP(b, "add",
+                              RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("n", dim),
+                                         RAD_STR("dtype", "bf16")),
+                              RAD_NOWEIGHTS);
+            if (!B.op_add) return RAD_E_INVAL;
+            rw(b, B.op_add, { m.b_a, m.b_x }, { m.b_x });
+        }
     }
     RAD_ARCH_TRY(conv(b, m, m.out, nm.ckpt("plk.feats.%lld", (long long)m.last), dim, 3 * s * s, 3,
                       m.b_x, m.b_col, "none", m.b_o));
@@ -209,14 +230,14 @@ static RadOperand img(RadCtx* c, rad_buf h, int64_t ch) {
 
 /* A convolution from image `x` (`cin` channels; a plain [P, cin] for 1x1) into rows `y`. */
 static void conv_issue(RadCtx* c, const Model& m, const Conv& v, RadOperand x, rad_buf col,
-                       RadOperand y) {
+                       RadOperand y, RadOperand res = RAD_NONE) {
     const int64_t P = m.P, K = v.cin * v.k * v.k;
     if (v.k > 1) {
         /* The first K columns of `col`, at its declared pitch. */
         RAD_ISSUE_N(c, v.col, P, x, bcol(col, 0, K, P));
-        RAD_ISSUE_N(c, v.gemm, P, bcol(col, 0, K, P), RAD_W(v.w), RAD_W(v.b), RAD_NONE, y);
+        RAD_ISSUE_N(c, v.gemm, P, bcol(col, 0, K, P), RAD_W(v.w), RAD_W(v.b), res, y);
     } else {
-        RAD_ISSUE_N(c, v.gemm, P, x, RAD_W(v.w), RAD_W(v.b), RAD_NONE, y);
+        RAD_ISSUE_N(c, v.gemm, P, x, RAD_W(v.w), RAD_W(v.b), res, y);
     }
 }
 
@@ -240,16 +261,19 @@ static void step(RadCtx* c, const RadBatch* batch) {
         conv_issue(c, m, B.mix0, img(c, m.layer ? m.b_n : m.b_x, dim), m.b_col, brows(m.b_h, P));
         conv_issue(c, m, B.mix2, img(c, m.b_h, m.mlp), m.b_col, brows(m.b_a, P));
         RAD_ISSUE_N(c, B.op_lkin, P, bcol(m.b_a, 0, m.pdim, P), brows(m.b_lk, P));
-        conv_issue(c, m, B.lk, img(c, m.b_lk, m.pdim), m.b_colk, bcol(m.b_a, 0, m.pdim, P));
+        conv_issue(c, m, B.lk, m.kern > 1 ? img(c, m.b_lk, m.pdim) : brows(m.b_lk, P),
+                   m.b_colk, bcol(m.b_a, 0, m.pdim, P));
         conv_issue(c, m, B.attn, img(c, m.b_a, dim), m.b_col, brows(m.b_g, P));
         RAD_ISSUE_N(c, B.op_gate, P, brows(m.b_a, P), brows(m.b_g, P), brows(m.b_a, P));
-        conv_issue(c, m, B.refine, brows(m.b_a, P), 0, brows(m.b_g, P));
-        if (!m.layer)
+        if (m.layer) {
+            conv_issue(c, m, B.refine, brows(m.b_a, P), 0, brows(m.b_x, P), brows(m.b_x, P));
+        } else {
+            conv_issue(c, m, B.refine, brows(m.b_a, P), 0, brows(m.b_g, P));
             RAD_ISSUE_N(c, B.op_norm, P, brows(m.b_g, P), RAD_W(B.nw), RAD_W(B.nb), RAD_NONE,
                         RAD_P_T2(rad_buf_ptr(c, m.b_stats), RAD_F32, 1, kGnStats),
                         brows(m.b_a, P));
-        RAD_ISSUE_N(c, B.op_add, P, brows(m.layer ? m.b_g : m.b_a, P), brows(m.b_x, P),
-                    brows(m.b_x, P));
+            RAD_ISSUE_N(c, B.op_add, P, brows(m.b_a, P), brows(m.b_x, P), brows(m.b_x, P));
+        }
     }
     conv_issue(c, m, m.out, img(c, m.b_x, dim), m.b_col, brows(m.b_o, P));
     const int64_t s = m.scale;

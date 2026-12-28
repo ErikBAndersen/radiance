@@ -157,7 +157,7 @@ __global__ __launch_bounds__(kThreads) void temp_kernel(
     if constexpr (CH::on) gen_chain_wait();
     const uint32_t m = blockIdx.x;
     const float t = sp[m].temp;
-    if (t > 0.0f && t != 1.0f) {
+    if (isfinite(t) && t > 0.0f && t != 1.0f) {
         const float inv = 1.0f / t;
         float* __restrict__ row = lg + (size_t)m * lg_ld;
         for (uint32_t i = threadIdx.x + blockIdx.y * kThreads; i < n_vocab; i += kThreads * gridDim.y)
@@ -261,7 +261,7 @@ __global__ __launch_bounds__(kThreads) void penalties_kernel(
         }
         if (!first) continue;
         float v = row[col];
-        v = v > 0.0f ? v / rep : v * rep;
+        if (rep > 0.0f && rep != 1.0f) v = v > 0.0f ? v / rep : v * rep;
         v -= (float)count * freq;
         v -= pres;
         row[col] = v;
@@ -666,14 +666,18 @@ __global__ __launch_bounds__(kTopkThreads) void logprobs_kernel(
     const uint32_t got = got_raw < kk ? got_raw : kk;
 
     const float mx = got ? row[~(uint32_t)(cand[0] & 0xffffffffull)] : -INFINITY;
+    auto exp_w = [mx](float v) -> float {
+        if (isinf(mx)) return (mx > 0.0f && v == mx) ? 1.0f : 0.0f;
+        return expf(v - mx);
+    };
     const bool v4 = ((uintptr_t)row & 15u) == 0 && (n_vocab & 3u) == 0;
     float s = 0.0f;
     if (v4) {
         scan_row4((const float4*)row, n_vocab >> 2, [&](const float4 f, uint32_t) {
-            s += expf(f.x - mx) + expf(f.y - mx) + expf(f.z - mx) + expf(f.w - mx);
+            s += exp_w(f.x) + exp_w(f.y) + exp_w(f.z) + exp_w(f.w);
         });
     } else {
-        for (uint32_t i = threadIdx.x; i < n_vocab; i += kTopkThreads) s += expf(row[i] - mx);
+        for (uint32_t i = threadIdx.x; i < n_vocab; i += kTopkThreads) s += exp_w(row[i]);
     }
     s = gen_wave_sum32(s);
     const uint32_t lane = threadIdx.x & (kWave - 1), wave = threadIdx.x / kWave;
@@ -1011,7 +1015,7 @@ __device__ __forceinline__ void pick_body(
         for (uint32_t i = threadIdx.x; i < n_cand; i += kThreads) {
             const int32_t id = oi[i];
             const float v = ov[i];
-            const float e = id >= 0 ? expf(v - mx) : -1.0f;
+            const float e = id >= 0 ? (isinf(mx) ? ((mx > 0.0f && v == mx) ? 1.0f : 0.0f) : expf(v - mx)) : -1.0f;
             sh_e[i] = (e >= 0.0f) ? e : -1.0f;
             sh_w[i] = (uint32_t)id | (v > -INFINITY ? 0u : 0x80000000u);
         }

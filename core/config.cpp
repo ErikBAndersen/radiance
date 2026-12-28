@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
-#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -138,8 +137,10 @@ bool parse_template_kwargs(const char* v, std::map<std::string, std::string>* ou
             return false;
         }
         const std::string path = text.substr(1);
-        if (!read_file_bytes(path, &text)) {
-            RAD_ERR("--chat-template-kwargs %s: cannot read %s", v, path.c_str());
+        constexpr size_t kMaxTemplateKwargsBytes = (size_t)1 << 20;
+        if (read_text_file(path, text, kMaxTemplateKwargsBytes) != RAD_OK) {
+            RAD_ERR("--chat-template-kwargs %s: cannot read %s (must be a regular file <= 1 MiB)",
+                    v, path.c_str());
             return false;
         }
         src += " " + path;
@@ -197,6 +198,7 @@ std::string joined_ints(const std::vector<int>& v) {
 struct ParseCtx {
     bool pool_all = false;   /* --host-pool-mib was given: split among the ranks at the end */
     bool dry_run  = false;   /* untrusted validation: skip host @FILE reads, stat() and getenv() */
+    int  verbose  = 0;       /* 1 for -v (Debug), 2 for -vv (Trace); applied on !dry_run success */
 };
 
 using ParseFn = std::function<bool(const char* flag, const char* v, Config* c, ParseCtx* ctx)>;
@@ -701,6 +703,11 @@ const std::vector<ConfigOpt>& config_opts() {
                 "heads of its rows, a faster prefill for the projections at\n"
                 "full width on every card; not bit-identical to heads",
                 &Config::tp_attn_rows, "heads", "rows"),
+        opt_bool("--prefill-staging", "MODE",
+                "on (default) | off -- copy a prefill step's pooled experts onto the card into\n"
+                "the arena's ring before the GEMMs that read them; off reads them in place over\n"
+                "the link instead, which is faster where the link has the room",
+                &Config::prefill_staging, "on", "off"),
         opt_bool("--weight-prefetch", "MODE",
                 "on (default) | off -- read a GEMM's weight into the cache\n"
                 "beside the collective before it; off for an engine that\n"
@@ -754,7 +761,7 @@ const std::vector<ConfigOpt>& config_opts() {
                 "every request of its priority (default 120000)",
                 &Config::sched_max_wait_ms, 1, INT64_MAX),
         opt_int("--max-num-seqs", "N", "the largest number of sequences one step may carry",
-                &Config::max_seqs, 1, INT64_MAX),
+                &Config::max_seqs, 1, 1 << 20),
         opt_int_z("--max-model-len", "N", "context bound; 0 takes the model's training context",
                 &Config::max_ctx, 0, INT64_MAX, "0 (the model's training context)"),
         opt_custom("--rope-scaling", "SPEC",
@@ -843,14 +850,18 @@ const std::vector<ConfigOpt>& config_opts() {
                 parse_embedding_placement,
                 [](const Config& c) { return std::string(table_placement_name(c.embedding_placement)); }),
         opt_custom("--vision-tower-placement", "WHERE",
-                "vram (default) | ram: where the encoder towers live (the\n"
-                "                                    vision tower; the audio encoder too). ram pins them in host\n"
-                "                                    memory beside --host-pool-mib, read over the link once an\n"
-                "                                    image, and gives their VRAM to the KV cache",
+                "vram (default) | ram | disk: where the encoder towers live\n"
+                "                                    (the vision tower; the audio encoder too). ram pins them in\n"
+                "                                    host memory beside --host-pool-mib, read over the link once\n"
+                "                                    an image, and gives their VRAM to the KV cache. disk keeps\n"
+                "                                    them in the container and reads them into host memory for\n"
+                "                                    each encode, then releases it: no VRAM and no host memory\n"
+                "                                    between images, at the cost of the read on the first one",
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     TablePlacement p;
-                    if (!parse_table_placement(v, &p) || (p != TablePlacement::Ram && p != TablePlacement::Vram)) {
-                        RAD_ERR("--vision-tower-placement takes vram or ram, not '%s'", v); return false;
+                    if (!parse_table_placement(v, &p) ||
+                        (p != TablePlacement::Ram && p != TablePlacement::Vram && p != TablePlacement::Disk)) {
+                        RAD_ERR("--vision-tower-placement takes vram, ram or disk, not '%s'", v); return false;
                     }
                     c->tower_placement = p; return true;
                 },
@@ -1100,7 +1111,9 @@ const std::vector<ConfigOpt>& config_opts() {
         opt_flag("--prefill-tail-64",
                  "leave 64 to 79 trailing tokens after a linear checkpoint\n"
                  "                                    on 16-token nearest-resume grids. May add one prefill\n"
-                 "                                    step. Off by default", &Config::prefill_tail_64),
+                 "                                    step. Needs --prefix-resume nearest and a\n"
+                 "                                    --checkpoint-interval of at least 8192. Off by default",
+                 &Config::prefill_tail_64),
         opt_bool("--prefill-span-first", "MODE",
                 "on (default) | off -- whether a lone prefill may span from\n"
                 "                                    its first token; on: the first interval rides the span (its\n"
@@ -1159,6 +1172,12 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    nearest at the deepest snapshot, up to a chunk less to\n"
                 "                                    re-prefill",
                 &Config::prefix_exact, "exact", "nearest"),
+        opt_bool("--reply-snapshot", "MODE",
+                "off (default) | on -- on a model with sliding-window attention, also\n"
+                "                                    snapshot the window where a reply ends, so a next turn that\n"
+                "                                    carries the reply resumes there instead of computing the\n"
+                "                                    reply again. Needs --prefix-resume nearest; one GPU",
+                &Config::reply_snapshot, "on", "off", "off or on"),
         opt_str_enum("--checkpoint-policy", "NAME",
                 "which snapshots a session retains: geometric-backoff (default), tip-only, keep-all",
                 &Config::checkpoint_policy, { "geometric-backoff", "tip-only", "keep-all" },
@@ -1181,6 +1200,14 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::spec_ngram_min, 1, 15),
         opt_int("--spec-ngram-max", "N", "longest pattern prompt lookup matches, tried first\n(default 4, at most 15)",
                 &Config::spec_ngram_max, 1, 15),
+        opt_int_z("--spec-ngram-cost", "PCT",
+                "what each draft row adds to a step, in percent of a plain step, for\n"
+                "                                    the rule that verifies a lookup proposal only when it pays.\n"
+                "                                    0 (default) measures it online, so which steps carry drafts\n"
+                "                                    follows the clock; where a kernel rounds a row differently at\n"
+                "                                    another row count, a greedy near-tie then does too. Given,\n"
+                "                                    no step is timed. --deterministic without it uses 6",
+                &Config::spec_ngram_cost, 0, 400, "0 (measured)"),
         opt_custom("--draft-window", "MODE", kDraftWindowHelp.c_str(),
                 [](const char*, const char* v, Config* c, ParseCtx*) {
                     if      (!std::strcmp(v, "fixed"))    c->draft_window = DraftWindow::Fixed;
@@ -1419,6 +1446,23 @@ const std::vector<ConfigOpt>& config_opts() {
                 "the reference pictures an image generator takes a request. Default: the\n"
                 "                              model's; its conditioning buffers are sized for them",
                 &Config::image_gen_max_refs, 1, INT64_MAX, "the model's"),
+        /* The bound quoted below is the arch plugin's own: kMaxChunks (21) chunks of 17 frames
+         * after a 5-frame tail, 21 * 17 + 5 = 362 (arch/minimaxh3/minimaxh3.cpp). The option table
+         * cannot reach the plugin's constants, so the figure is spelled out here -- keep the two in
+         * step when kMaxChunks moves. */
+        opt_int_z("--video-gen-max-frames", "N",
+                "a video generator's longest video, in frames. Default: the model's.\n"
+                "                              Its step-sized activation buffers, and the activation arena with them, are\n"
+                "                              sized for it; a longer request is refused. Frames run in chunks of 17\n"
+                "                              after a 5-frame tail; the model's own bound is 362 (15.08 s at 24 fps)",
+                &Config::video_gen_max_frames, 1, INT64_MAX, "the model's"),
+        opt_int_z("--video-gen-max-steps", "N",
+                "a video generator's longest schedule, in denoising steps. Default: the\n"
+                "                              model's (its trained schedule, else the plugin's maximum). Its\n"
+                "                              precomputed modulation table and the other step-sized buffers,\n"
+                "                              and the activation arena with them, are sized for it; a longer\n"
+                "                              request is refused",
+                &Config::video_gen_max_steps, 1, INT64_MAX, "the model's"),
         opt_str("--generation-config", "PATH",
                 "a generation_config.json whose sampler settings become the default\n"
                 "                                    for requests that send none. Without it a <model>.generation.json\n"
@@ -1551,6 +1595,13 @@ const std::vector<ConfigOpt>& config_opts() {
                     return parse_template_kwargs(v, &c->chat_template_kwargs, ctx && ctx->dry_run);
                 },
                 [](const Config& c) { return joined(c.chat_template_kwargs, "="); }),
+        opt_int("--grammar-mask-mib", "N",
+                "the most host memory one grammar's precomputed token masks may take (default 64).\n"
+                "                                    A grammar or JSON schema that needs more is refused with a 400\n"
+                "                                    naming this option; long bounded strings on a large vocabulary\n"
+                "                                    are what need it. The work one compile may do rises with it, and\n"
+                "                                    the cache keeps four grammars of this size",
+                &Config::grammar_mask_mib, 1, (int64_t)1 << 16),
         opt_custom("--keep-token", "TOKEN",
                 "a control token chat replies keep as text instead of dropping (as\n"
                 "                                    skip_special_tokens=False would, for this token only); repeatable",
@@ -1606,8 +1657,8 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::video_max_frame_tokens, 0, INT32_MAX, "the container's"),
         opt_opt_i("--image-tokens", "N",
                 "a token-budget processor's image budget (Gemma 4: 70, 140, 280, 560, 1120,\n"
-                "                                    which a request's `image_tokens` overrides; GLM-5.3: the most tokens an\n"
-                "                                    image becomes, at most --mm-max-patches / 4; default the container's)",
+                "                                    which a request's `image_tokens` overrides; GLM-5.3 and Muse Glimmer: the\n"
+                "                                    most tokens an image becomes, at most --mm-max-patches / 4; default the container's)",
                 &Config::image_tokens, 1, INT32_MAX, "the container's"),
         opt_opt_i("--max-source-pixels", "N",
                 "the largest image or video frame the decoder accepts, before any resize\n"
@@ -1649,8 +1700,10 @@ const std::vector<ConfigOpt>& config_opts() {
                 &Config::kld_record, "none"),
         opt_str("--kld-ref", "DIR",
                 "instead of serving, score this model against the reference in DIR:\n"
-                "                                    mean, median, 99/99.9/99.99th percentile KL divergence and top-1\n"
-                "                                    agreement, over the positions and tokens DIR was recorded at",
+                "                                    mean, median, 99/99.9/99.99th percentile KL divergence, top-1\n"
+                "                                    agreement and the positions the reference is sure of that this\n"
+                "                                    model answers otherwise, over the positions and tokens DIR was\n"
+                "                                    recorded at",
                 &Config::kld_ref, "none"),
         opt_str("--kld-corpus", "FILE", "JSONL, one {\"prompt\", \"score_from\"?, \"source\"?} a line; --kld-record only",
                 &Config::kld_corpus, "none"),
@@ -1800,10 +1853,16 @@ const std::vector<ConfigOpt>& config_opts() {
                 "                                    Redirected it prints one greppable key=value line instead",
                 &Config::live_view),
         opt_custom("-v", nullptr, "verbose",
-                [](const char*, const char*, Config*, ParseCtx*) { log_set_level(Log::Debug); return true; },
+                [](const char*, const char*, Config*, ParseCtx* ctx) {
+                    if (ctx && ctx->verbose < 1) ctx->verbose = 1;
+                    return true;
+                },
                 [](const Config& c) { return onoff(c.given.count("-v") > 0); }),
         opt_custom("-vv", nullptr, "very verbose",
-                [](const char*, const char*, Config*, ParseCtx*) { log_set_level(Log::Trace); return true; },
+                [](const char*, const char*, Config*, ParseCtx* ctx) {
+                    if (ctx) ctx->verbose = 2;
+                    return true;
+                },
                 [](const Config& c) { return onoff(c.given.count("-vv") > 0); }),
         opt_custom("--help", nullptr, "this", nullptr, nullptr),
     };
@@ -1949,7 +2008,7 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
 
     /* The keyless remote switch exists for a server with no key; with one, the guards it relaxes
      * are not in play and the combination is a misunderstanding, so say so and stop. */
-    if (c->keyless_remote_access && !c->api_key.empty()) {
+    if (c->keyless_remote_access && (!c->api_key.empty() || !c->api_key_env.empty())) {
         RAD_ERR("%s and --api-key (server.api-key / server.api-key-env) are both set: the "
                 "first opens every keyless loopback-only route to remote clients and only makes "
                 "sense with no API key; remove one of them", g_keyless_remote_flag);
@@ -2194,7 +2253,6 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
             return RAD_E_INVAL;
         }
         c->draft_coupling = true;
-        if (!c->given.count("--draft-verify")) c->draft_verify_traversal = true;
     }
     if (c->draft_verify_traversal) {
         if (c->given.count("--draft-coupling") && !c->draft_coupling) {
@@ -2207,6 +2265,9 @@ int config_parse(int argc, char** argv, Config* c, bool dry_run) {
     /* --host-pool-mib is what the model pins for its weights in all; Config::host_pool_mib is a
      * rank's share of it, whichever of the two options came first. */
     if (ctx.pool_all) c->host_pool_mib /= std::max(c->tp, 1);
+
+    if (!dry_run && ctx.verbose > 0)
+        log_set_level(ctx.verbose >= 2 ? Log::Trace : Log::Debug);
 
     return RAD_OK;
 }

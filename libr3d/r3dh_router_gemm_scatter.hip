@@ -163,7 +163,11 @@ __device__ __forceinline__ v8f rg_item(const uint16_t* __restrict__ A,
  * row's data (no read past A) and dropped, and a narrower MT is what keeps M = 1 from paying for
  * sixteen rows. One item is one (column, split); its partials land in MT floats of LDS, not 256.
  */
+#if defined(RAD_HIP_STRICT_BUILTINS)
+typedef short  rg_bf162 __attribute__((ext_vector_type(2)));   /* v_dot2_f32_bf16 operand */
+#else
 typedef __bf16 rg_bf162 __attribute__((ext_vector_type(2)));   /* v_dot2_f32_bf16 operand */
+#endif
 
 template <int MT>
 __device__ __forceinline__ void rg_m16_phase(const uint16_t* __restrict__ A,

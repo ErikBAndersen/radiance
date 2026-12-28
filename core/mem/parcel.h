@@ -215,9 +215,6 @@ public:
     bool    snaps_enabled() const { return cap_snaps_ > 0 && !snap_ranks_.empty(); }
     int64_t capacity_snaps() const { return cap_snaps_; }
     int64_t snap_bytes_per_card() const { return snap_bytes_per_card_; }
-    int64_t rank_snap_bytes(int r) const {
-        return (r >= 0 && r < (int)snap_ranks_.size()) ? snap_ranks_[(size_t)r].entry_bytes : 0;
-    }
     void*   snap_at(int r, int32_t slot) const {
         if (r < 0 || r >= (int)snap_ranks_.size() || slot < 0 || slot >= cap_snaps_) return nullptr;
         const RankSlab& rk = snap_ranks_[(size_t)r];

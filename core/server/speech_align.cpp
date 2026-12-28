@@ -22,10 +22,12 @@
 
 #include "server.h"
 #include "server_priv.h"
+#include "trace_context.h"
 
 #include "mm/processor.h"
 #include "rad_align.h"
 #include "rad_internal.h"
+#include "text/tokenizer.h"
 #include "text/utf8_unicode.h"
 
 #include "util/json.h"
@@ -133,6 +135,9 @@ std::vector<int64_t> align_fix_times(const std::vector<int64_t>& raw_ms) {
 int align_prompt(const SpeechFormat& f, ITokenizer& tok, const std::shared_ptr<mm::Item>& item,
                  const std::vector<std::string>& words, PromptInput* out,
                  std::vector<int32_t>* markers) {
+    *out = PromptInput{};
+    markers->clear();
+    if (!item) return RAD_E_INVAL;
     auto pm = std::make_shared<mm::PromptMedia>();
     const std::string& t = f.align_prompt;
     auto add = [&](const std::string& text, bool special) {
@@ -142,22 +147,23 @@ int align_prompt(const SpeechFormat& f, ITokenizer& tok, const std::shared_ptr<m
         out->text += text;
     };
     size_t pos = 0;
-    bool placed = false;
+    int audio_slots = 0, words_slots = 0;
     while (pos < t.size()) {
         size_t at = t.find('{', pos);
         if (at == std::string::npos) at = t.size();
         add(t.substr(pos, at - pos), true);
         if (at == t.size()) break;
         if (!t.compare(at, 7, "{audio}")) {
+            if (++audio_slots > 1) return RAD_E_INVAL;
             mm::Placed pl;
             pl.item = item;
             pl.tok = (int32_t)out->tokens.size();
             out->tokens.insert(out->tokens.end(), item->expand.begin(), item->expand.end());
             out->text += RAD_MEDIA_MARKER;
             pm->items.push_back(std::move(pl));
-            placed = true;
             pos = at + 7;
         } else if (!t.compare(at, 7, "{words}")) {
+            if (++words_slots > 1) return RAD_E_INVAL;
             /* A word is tokenised alone, as the reference's are: its template joins them with
              * the markers, special tokens, which the tokenizer splits at before anything else. */
             for (const std::string& w : words) {
@@ -173,7 +179,8 @@ int align_prompt(const SpeechFormat& f, ITokenizer& tok, const std::shared_ptr<m
             pos = at + 1;
         }
     }
-    if (!placed) return RAD_E_INVAL;
+    if (audio_slots != 1 || words_slots != 1 || markers->size() != 2 * words.size())
+        return RAD_E_INVAL;
     pm->layout();
     out->media = std::move(pm);
     return RAD_OK;
@@ -208,14 +215,18 @@ HttpResponse Server::handle_align(const HttpRequest& req) {
     const std::string text = field("text");
     if (text.empty())
         return error_response(err_bad("text", "the transcript to align is required"), req.peer);
+    if (utf8_valid_prefix(text) != text.size())
+        return error_response(err_bad("text", "expected valid UTF-8 text"), req.peer);
     std::string lang;
-    if (!field("language").empty()) {
-        lang = f.language_name(field("language"));
+    if (const std::string raw_lang = field("language"); !raw_lang.empty()) {
+        if (utf8_valid_prefix(raw_lang) != raw_lang.size())
+            return error_response(err_bad("language", "expected valid UTF-8 text"), req.peer);
+        lang = f.language_name(raw_lang);
         if (lang.empty()) {
             std::string known;
             for (const auto& l : f.languages) known += (known.empty() ? "" : ", ") + l.first;
             return error_response(err_bad("language", "this model aligns no language '" +
-                                                          field("language") + "'; it knows " +
+                                                          raw_lang + "'; it knows " +
                                                           known),
                                   req.peer);
         }
@@ -264,8 +275,11 @@ HttpResponse Server::handle_align(const HttpRequest& req) {
     PromptInput p;
     std::vector<int32_t> markers;
     if (align_prompt(f, *deps_.tok, item, words, &p, &markers) < 0)
-        return error_response(err_not_implemented("the model's alignment template has no {audio} "
-                                                  "slot"), req.peer);
+        return error_response(err_not_implemented("the model's alignment template must carry "
+                                                  "exactly one {audio} and one {words} slot"),
+                              req.peer);
+    if (markers.size() != 2 * words.size())
+        return error_response(err_internal("alignment prompt marker count mismatch"), req.peer);
     if ((int64_t)p.tokens.size() > deps_.embed->max_input())
         return error_response(err_bad("text", "the clip and its words are " +
                                               std::to_string(p.tokens.size()) + " tokens; this "
@@ -274,8 +288,10 @@ HttpResponse Server::handle_align(const HttpRequest& req) {
                                               " a step (--max-num-batched-tokens)"), req.peer);
 
     if (auto no = admit(1, req.peer)) return *no;
-    RAD_INFO("align admitted words=%zu audio=%.2fs prompt=%zu tok", words.size(),
-             (double)samples.size() / rate, p.tokens.size());
+    const std::string trace = request_trace(req);
+    const std::string trace_s = trace.empty() ? std::string() : " trace=" + trace;
+    RAD_INFO("align admitted words=%zu audio=%.2fs prompt=%zu tok%s", words.size(),
+             (double)samples.size() / rate, p.tokens.size(), trace_s.c_str());
     std::vector<Request> rqs(1);
     rqs[0].prompt = p.tokens;
     rqs[0].media = p.media;
@@ -305,6 +321,8 @@ HttpResponse Server::handle_align(const HttpRequest& req) {
         raw[i] = (int64_t)cls * f.align_unit_ms;
     }
     const std::vector<int64_t> ms = align_fix_times(raw);
+    if (ms.size() != 2 * words.size())
+        return error_response(err_internal("alignment timestamp count mismatch"), req.peer);
     /* Seconds rounded to the millisecond, as the reference rounds them. */
     auto sec = [](int64_t v) { return std::round((double)v) / 1000.0; };
     json out_words = json::array();

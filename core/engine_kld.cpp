@@ -9,17 +9,50 @@
 #include "server/sink.h"
 #include "text/tokenizer.h"
 
+#include <sys/stat.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <iterator>
 #include <memory>
-#include <thread>
+#include <string>
 #include <vector>
 
 namespace rad {
+
+/* mkdir -p for a run's output directory. The calibration tap opens <dir>/gram.r<rank>.<what>.bin
+ * with fopen and creates nothing, and Kld::record_into creates only one level, so nested
+ * --calib-dir and --kld-record paths are created up front and verified to be directories. */
+static bool make_dirs(const std::string& dir) {
+    if (dir.empty()) return true;
+    std::string cur;
+    size_t i = 0;
+    if (dir[0] == '/') { cur = "/"; i = 1; }
+    while (i < dir.size()) {
+        size_t j = dir.find('/', i);
+        if (j == std::string::npos) j = dir.size();
+        if (j > i) {
+            if (!cur.empty() && cur.back() != '/') cur += '/';
+            cur.append(dir, i, j - i);
+            if (::mkdir(cur.c_str(), 0755) != 0) {
+                if (errno != EEXIST) return false;
+                struct stat st{};
+                if (::stat(cur.c_str(), &st) != 0) return false;
+                if (!S_ISDIR(st.st_mode)) {
+                    errno = ENOTDIR;
+                    return false;
+                }
+            }
+        }
+        i = j + 1;
+    }
+    return true;
+}
 
 /* Every request of a corpus run through the scheduler, each reaped once its sink is done; the
  * documents that ended in an error go to *bad. With `fit_pool`, a request is submitted only while
@@ -116,6 +149,14 @@ int Engine::run_docs(std::vector<std::unique_ptr<Request>>& reqs,
 }
 
 int Engine::run_kld() {
+    if (!make_dirs(cfg_.calib_dir)) {
+        RAD_ERR("calib: cannot create %s: %s", cfg_.calib_dir.c_str(), std::strerror(errno));
+        return RAD_E_IO;
+    }
+    if (!make_dirs(cfg_.kld_record)) {
+        RAD_ERR("kld: cannot create %s: %s", cfg_.kld_record.c_str(), std::strerror(errno));
+        return RAD_E_IO;
+    }
     /* Each rank's logits buffer must hold a step's tokens after the sampler's rows
      * (RadBuildCtx::max_out_rows); a plugin that ignored the field is refused here rather than
      * overrun. */
@@ -217,10 +258,23 @@ int Engine::run_kld() {
             [this](const std::string& t) { return vocab_->find(t); }));
         const mm::Processor* proc = mm_proc.get();
         kld->set_media([proc](const std::string& path, std::shared_ptr<mm::Item>* out, std::string* why) {
+            constexpr int64_t kMaxImageBytes = 64ll << 20;
+            struct stat st{};
+            if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                *why = "cannot read regular image file";
+                return (int)RAD_E_IO;
+            }
+            if (st.st_size > kMaxImageBytes) {
+                *why = "image file exceeds 64 MiB cap";
+                return (int)RAD_E_INVAL;
+            }
             std::ifstream in(path, std::ios::binary);
             if (!in) { *why = "cannot read the file"; return (int)RAD_E_IO; }
-            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)),
-                                             std::istreambuf_iterator<char>());
+            std::vector<uint8_t> bytes((size_t)st.st_size);
+            if (st.st_size > 0 && !in.read(reinterpret_cast<char*>(bytes.data()), st.st_size)) {
+                *why = "failed reading image file";
+                return (int)RAD_E_IO;
+            }
             return proc->image(bytes.data(), bytes.size(), 0, out, why);
         });
         RAD_INFO("kld: pictures through '%s', resized to %lld..%lld pixels",
@@ -245,12 +299,14 @@ int Engine::run_kld() {
                 pool = std::min<int64_t>(pool, p->n_blocks * p->block_size);
         }
         int too_long = 0;
+        const std::string pool_str = pool == INT64_MAX ? std::string("a window/linear-only limit")
+                                                       : fmt("%lld", (long long)pool);
         for (size_t d = 0; d < n; ++d) {
             const int64_t len = (int64_t)kld_->tokens(d).size();
             if (kv.can_ever_fit(len)) continue;
-            RAD_ERR("kld: document %zu is %lld tokens and the KV pool holds %lld, so it can never "
+            RAD_ERR("kld: document %zu is %lld tokens and the KV pool holds %s, so it can never "
                     "be scored; give the cache more room or shorten the document", d,
-                    (long long)len, (long long)pool);
+                    (long long)len, pool_str.c_str());
             ++too_long;
         }
         if (too_long) return RAD_E_FULL;
@@ -337,6 +393,10 @@ int Engine::run_kld() {
  * preempts all the same is reported as failed. */
 int Engine::run_calib() {
     if (!calib_) return RAD_E_STATE;
+    if (!make_dirs(cfg_.calib_dir)) {
+        RAD_ERR("calib: cannot create %s: %s", cfg_.calib_dir.c_str(), std::strerror(errno));
+        return RAD_E_IO;
+    }
     const size_t n = calib_->n_docs();
     {
         const KVManager& kv = ranks_[0]->kv;
