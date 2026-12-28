@@ -396,7 +396,7 @@ struct Gemma4HeadT {
             const bool qnr_hd_ok = L.cls.head_dim == 128 || L.cls.head_dim == 256 || L.cls.head_dim == 512;
             if (!g.rope_mc && g.yarn.factor == 0.0f && std::strcmp(g.dtype, "bf16") == 0 && qnr_hd_ok &&
                 rad_op_declared(b, "q_norm_rope")) {
-                L.op_qnr = rw(b, RAD_OP(b, "q_norm_rope",
+                L.op_qnr = rw(b, RAD_OP_OPT(b, "q_norm_rope",
                                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("head_dim", L.cls.head_dim),
                                            RAD_INT("n_head", L.cls.n_head), RAD_F64("theta", L.cls.theta),
                                            RAD_F64("eps", eps), RAD_F64("scale", L.cls.scale),

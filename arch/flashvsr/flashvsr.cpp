@@ -121,8 +121,8 @@ static Size size_of(int64_t H, int64_t W, bool still) {
  *   [0, 2) {0, N}, the transformer's sequence    [2, 5) {22, Hp, Wp}, the staged frames
  *   [5, 8) {4, hl, wl}, the latent               [8, 11) {4, h + 2, w + 2}, the padded LQ cells
  *   [11, 14) {4, Hp, Wp}, a decoder frame's      [14] 1, [15] 0, [16, 18) {0, 4 hl wl}: the
- *   staged frames                                noise's flag, lane and rows; [18, 20) seed 0,
- *                                                a still's */
+ *   staged frames                                noise's flag, lane and rows; [18, 21) vsa_select
+ *                                                {h/8, w/8, topk}; [22, 24) seed {0, 0}, a still's */
 struct Tables {
     int64_t pix = 0, cell = 0, repad = 0, crop = 0, perm = 0, unpatch = 0, out = 0, total = 0;
 };
@@ -144,7 +144,6 @@ static Tables tables_of(const Size& s) {
 
 struct Layer {
     int        keep = 1, radius = 1;
-    int64_t    topk_scale = 0;
     rad_weight mod = 0, q = 0, qb = 0, kv = 0, kvb = 0, o = 0, ob = 0, nq = 0, nk = 0;
     rad_weight n3w = 0, n3b = 0, cq = 0, cqb = 0, ck = 0, ckb = 0, cv = 0, cvb = 0, co = 0;
     rad_weight cob = 0, cnq = 0, cnk = 0, up = 0, upb = 0, down = 0, downb = 0;
@@ -927,7 +926,7 @@ static void noise(const Pass& p, const uint32_t* seed) {
     const Model& m = p.m;
     /* The lane's rows from 0 of the whole buffer, whose rows the op's stride is. */
     const int64_t rows = kLatFrames * p.s.hl * p.s.wl;
-    RAD_ISSUE_N(p.c, m.op_noise, rows, p.table(14, 1), seed ? praw(seed, RAD_U32, 2) : p.table(18, 2),
+    RAD_ISSUE_N(p.c, m.op_noise, rows, p.table(14, 1), seed ? praw(seed, RAD_U32, 2) : p.table(22, 2),
                 p.table(15, 1), p.table(16, 2), brows(m.b_lat, kLatFrames * m.max.hl * m.max.wl));
 }
 

@@ -1,4 +1,4 @@
-# A fleet for one unified-memory system: eleven models behind one port, each brought into memory
+# A fleet for one unified-memory system: twelve models behind one port, each brought into memory
 # when a request names it (docs/MULTIMODEL.md). The entry's name is the model id a request gives.
 #
 #   docker compose -f unified-128.yaml up -d        start (it comes back after a reboot)

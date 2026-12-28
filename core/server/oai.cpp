@@ -14,12 +14,10 @@
 #include <array>
 #include <climits>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <limits>
 #include <random>
-#include <set>
 #include <type_traits>
 
 namespace rad {
@@ -594,7 +592,7 @@ const SamplerRange kSamplerRanges[] = {
  * fails every row. */
 bool sampler_value_ok(const char* field, double v, std::string* why) {
     for (const SamplerRange& r : kSamplerRanges) {
-        if (std::strcmp(r.field, field)) continue;
+        if (std::strcmp(r.field, field) != 0) continue;
         const bool in = (r.lo_open ? v > r.lo : v >= r.lo) && v <= r.hi;
         if (in) return true;
         if (why) {
@@ -1069,12 +1067,14 @@ static int parse_sampling(const json& b, const OaiLimits& lim, OaiRequest* r, Ap
  * "minimal" turn thinking off.
  *
  * "Off" is enable_thinking = false for a template that reads it. One that does not, and has the
- * two words on its own effort ladder, gets the word as its `reasoning_effort` instead
- * (probe_off_efforts, apply_off_effort).
+ * off words (or "no_think") on its own effort ladder, gets the word as its `reasoning_effort`
+ * instead (probe_off_efforts, apply_off_effort). One that has neither gets its lowest level, in
+ * every spelling of "off" (probe_off_switch): it cannot stop thinking, and its default may be
+ * the most.
  *
- * The kwarg alone is not enough: the vendored llama.cpp chat layer copies chat_template_kwargs
- * into the template context and then overwrites `enable_thinking` with its own boolean field
- * (chat-auto-parser-helpers.cpp). The kwarg is therefore lifted into that field.
+ * The kwarg alone is not enough: the chat template layer copies chat_template_kwargs into the
+ * template context and then overwrites `enable_thinking` with its own boolean field. The kwarg
+ * is therefore lifted into that field.
  *
  * Deployment defaults go in first and the request overwrites them key by key, but a default in
  * one spelling must not survive a request using another. A request that says anything about
@@ -1133,48 +1133,84 @@ void map_reasoning_effort(const OaiLimits& lim, ChatRenderOptions* opt) {
         /* By value: the entry is erased or rewritten under it. */
         const std::string word = m->second;
         opt->template_kwargs.erase(it);
-        apply_off_effort(lim.template_off_efforts, word, /*replace=*/true, opt);
+        apply_off_effort(lim.template_off_efforts, lim.off_switch, word, /*replace=*/true, opt);
     } else {
         it->second = json(m->second).dump();
     }
 }
 
+/* One startup probe: a one-message chat, with the switch and an effort word or none. */
+static bool probe_render(const IChatTemplate& chat, bool think, const char* effort,
+                         ChatRender* out) {
+    ChatRenderOptions opt;
+    opt.quiet = true;
+    opt.enable_thinking = think;
+    if (effort) opt.template_kwargs["reasoning_effort"] = json(effort).dump();
+    std::string why;
+    return chat.apply(json::array({ json{ { "role", "user" }, { "content", "Hello" } } }),
+                      json::array(), opt, out, &why) >= 0;
+}
+
+/* The prompt, and the reasoning block the reply is read with: the chat layer may act on the
+ * switch there for a template whose text never names it, and that template reads it too. */
+static bool same_render(const ChatRender& a, const ChatRender& b) {
+    return a.prompt == b.prompt && a.think_starts_open == b.think_starts_open &&
+           a.think_open == b.think_open && a.think_close == b.think_close;
+}
+
 std::vector<std::string> probe_off_efforts(const IChatTemplate& chat) {
-    const json messages = json::array({ json{ { "role", "user" }, { "content", "Hello" } } });
-    auto render = [&](bool think, const char* effort, ChatRender* out) {
-        ChatRenderOptions opt;
-        opt.quiet = true;
-        opt.enable_thinking = think;
-        if (effort) opt.template_kwargs["reasoning_effort"] = json(effort).dump();
-        std::string why;
-        return chat.apply(messages, json::array(), opt, out, &why) >= 0;
-    };
-    /* The prompt, and the reasoning block the reply is read with: the chat layer may act on the
-     * switch there for a template whose text never names it, and that template reads it too. */
-    auto same = [](const ChatRender& a, const ChatRender& b) {
-        return a.prompt == b.prompt && a.think_starts_open == b.think_starts_open &&
-               a.think_open == b.think_open && a.think_close == b.think_close;
-    };
     ChatRender plain, off;
-    if (!render(true, nullptr, &plain) || !render(false, nullptr, &off) || !same(plain, off))
+    if (!probe_render(chat, true, nullptr, &plain) || !probe_render(chat, false, nullptr, &off) ||
+        !same_render(plain, off))
         return {};
     std::vector<std::string> out;
-    for (const char* w : { "none", "minimal" }) {
+    for (const char* w : { "none", "minimal", "no_think" }) {
         ChatRender r;
         /* A word that renders as no word does is not shown to mean anything to the template. */
-        if (render(true, w, &r) && r.prompt != plain.prompt) out.push_back(w);
+        if (probe_render(chat, true, w, &r) && r.prompt != plain.prompt) out.push_back(w);
     }
     return out;
 }
 
-void apply_off_effort(const std::vector<std::string>& template_off, const std::string& word,
-                      bool replace, ChatRenderOptions* opt) {
+OffSwitch probe_off_switch(const IChatTemplate& chat) {
+    OffSwitch sw;
+    ChatRender plain, off, r;
+    if (!probe_render(chat, true, nullptr, &plain) || !probe_render(chat, false, nullptr, &off))
+        return sw;
+    sw.read = !same_render(plain, off);
+    if (probe_render(chat, true, "radiance-probe-not-a-level", &r)) return sw;
+    /* Lowest first. A switch that renders as "none" or "minimal" does what it says. A default that
+     * is none of these words may be an "off" under another name, which no level may replace. */
+    std::string lowest;
+    bool default_known = false;
+    for (const char* w : { "none", "minimal", "low", "medium", "high", "xhigh", "max" }) {
+        if (!probe_render(chat, true, w, &r)) continue;
+        if (sw.read && !is_off_effort(w) && r.prompt == off.prompt) {
+            sw.level = w;
+            return sw;
+        }
+        if (lowest.empty()) lowest = w;
+        default_known |= r.prompt == plain.prompt;
+    }
+    if (!sw.read && default_known) sw.level = lowest;
+    return sw;
+}
+
+void apply_off_effort(const std::vector<std::string>& template_off, const OffSwitch& sw,
+                      const std::string& word, bool replace, ChatRenderOptions* opt) {
     /* "off" is a client alias of "none", so it follows "none" on templates whose own ladder names
-     * "none" rather than reading enable_thinking. */
-    const std::string eff = word == "off" ? std::string("none") : word;
+     * "none" rather than reading enable_thinking. Templates that use "no_think" instead of
+     * "none"/"minimal" get "no_think" for those off words. */
+    std::string eff = word == "off" ? std::string("none") : word;
     if (std::find(template_off.begin(), template_off.end(), eff) == template_off.end()) {
-        opt->enable_thinking = false;
-        return;
+        if (std::find(template_off.begin(), template_off.end(), "no_think") != template_off.end()) {
+            eff = "no_think";
+        } else if (sw.read || sw.level.empty()) {
+            opt->enable_thinking = false;
+            return;
+        } else {
+            eff = sw.level;
+        }
     }
     /* enable_thinking is left alone: the template does not read it, and a level such as
      * "minimal" may still reason, which the reply parser must go on expecting. */
@@ -1182,20 +1218,40 @@ void apply_off_effort(const std::vector<std::string>& template_off, const std::s
     else opt->template_kwargs.emplace("reasoning_effort", json(eff).dump());
 }
 
-std::string off_efforts_note(const std::vector<std::string>& template_off) {
+std::string off_efforts_note(const std::vector<std::string>& template_off, const OffSwitch& sw) {
     auto has = [&](const char* w) {
         return std::find(template_off.begin(), template_off.end(), w) != template_off.end();
     };
-    const bool none = has("none"), minimal = has("minimal");
+    const bool none = has("none"), minimal = has("minimal"), no_think = has("no_think");
     if (none && minimal) return "'none' and 'minimal' are passed to it as levels of its own";
-    if (!none && !minimal) return "'none' and 'minimal' turn thinking off";
-    /* One word on the template's ladder and one not: the other can only set enable_thinking,
-     * which this template was probed not to read. Say so instead of promising it turns thinking
-     * off. */
+    if (!none && !minimal) {
+        if (no_think) return "'none' and 'minimal' map to 'no_think'";
+        if (sw.read)
+            return sw.level.empty()
+                       ? "'none' and 'minimal' turn thinking off"
+                       : "'none' and 'minimal' do not turn thinking off: this template renders "
+                         "enable_thinking false as '" + sw.level + "'";
+        if (sw.level.empty())
+            return "'none' and 'minimal' change nothing: this template does not read "
+                   "enable_thinking";
+        /* The level a silent request gets too, or it would be in `template_off`. */
+        if (is_off_effort(sw.level))
+            return "'none' and 'minimal' are sent as '" + sw.level + "', its default";
+        return "'none' and 'minimal' do not turn thinking off: this template does not read "
+               "enable_thinking, so they are sent as '" + sw.level + "', the lowest of these";
+    }
+    /* One word on the template's ladder and one not: map the other to 'no_think' if present,
+     * else the lowest level, or enable_thinking which this template was probed not to read. */
     const char* in = none ? "none" : "minimal";
     const char* outw = none ? "minimal" : "none";
+    if (no_think)
+        return std::string("'") + in + "' is passed to it as a level of its own; '" + outw +
+               "' maps to 'no_think'";
     return std::string("'") + in + "' is passed to it as a level of its own; '" + outw +
-           "' sets enable_thinking false, which this template does not read";
+           (sw.level.empty()
+                ? "' sets enable_thinking false, which this template does not read"
+                : "' is sent as '" + sw.level +
+                      "', since this template does not read enable_thinking");
 }
 
 ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, int rs,
@@ -1219,7 +1275,7 @@ ApiError template_refusal(const ChatRenderOptions& opt, const OaiLimits& lim, in
             ApiError e = err_bad("reasoning_effort",
                                  "'" + v.get<std::string>() + "' is not a level this model's chat "
                                  "template takes. It takes " + list + "; " +
-                                 off_efforts_note(lim.template_off_efforts));
+                                 off_efforts_note(lim.template_off_efforts, lim.off_switch));
             e.code = "unsupported_value";
             e.supported = { "none", "minimal" };
             e.supported.insert(e.supported.end(), set.begin(), set.end());
@@ -1331,11 +1387,11 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
      * raises on anything else.
      *
      * The server owns one mapping: "none" and "minimal" mean enable_thinking = false, except on
-     * a template probed to take the word as a level of its own and to ignore enable_thinking
-     * (OaiLimits::template_off_efforts), which gets the word. Every other word is passed as
-     * template context; a template that refuses it says so through ChatPrompt::error
-     * (core/text/chat.h). An explicit chat_template_kwargs entry wins, since emplace does not
-     * overwrite. */
+     * a template probed to ignore enable_thinking, which gets the word (or "no_think") where it
+     * is a level of its own (OaiLimits::template_off_efforts) and its lowest level where it is
+     * not (OaiLimits::off_switch). Every other word is passed as template context; a template
+     * that refuses it says so through ChatPrompt::error (core/text/chat.h). An explicit
+     * chat_template_kwargs entry wins, since emplace does not overwrite. */
     std::string effort;
     if (!opt_str(b, "reasoning_effort", &effort, err)) return RAD_E_INVAL;
     if (effort.empty()) effort = grouped_effort;
@@ -1343,6 +1399,13 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     if (auto m = lim.reasoning_effort_map.find(effort);
         !effort.empty() && m != lim.reasoning_effort_map.end())
         effort = m->second;
+    /* enable_thinking = false with no effort beside it, on a template that does not read it: the
+     * same as "none". Before the deployment's default, which the switch overrules wherever it is
+     * read. */
+    if (!opt->enable_thinking && !says.effort &&
+        ((!lim.off_switch.read && !lim.off_switch.level.empty()) ||
+         !lim.template_off_efforts.empty()))
+        apply_off_effort(lim.template_off_efforts, lim.off_switch, "none", /*replace=*/true, opt);
     /* The deployment's default, where the request is silent. "none" and "minimal" act as an
      * enable_thinking default, dropped by any word about thinking; a level is an effort default,
      * dropped by an effort. The two words keep that rule on a template that takes them as
@@ -1355,7 +1418,8 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
     }
     if (!effort.empty()) {
         if (is_off_effort(effort))
-            apply_off_effort(lim.template_off_efforts, effort, /*replace=*/false, opt);
+            apply_off_effort(lim.template_off_efforts, lim.off_switch, effort, /*replace=*/false,
+                             opt);
         else opt->template_kwargs.emplace("reasoning_effort", json(effort).dump());
     }
     effective_effort->clear();
@@ -1371,9 +1435,8 @@ static int parse_thinking(const json& b, const OaiLimits& lim, ChatRenderOptions
 
 /* A non-null `schema_json` returns the schema instead of compiling it, for the chat endpoint:
  * the chat layer builds the grammar from the schema and its tool-call syntax together, and keys
- * `has_response_format` off `inputs.json_schema` (chat-auto-parser-generator.cpp). A precompiled
- * GBNF would be overwritten by its empty result. /v1/completions has no template, passes null,
- * and the schema is compiled here. */
+ * response-format handling off `opt.json_schema`. A precompiled GBNF would be overwritten by its
+ * empty result. /v1/completions has no template, passes null, and the schema is compiled here. */
 static int parse_output_format(const json& b, const OaiDeps& d, OaiRequest* r, ApiError* err,
                                std::string* schema_json = nullptr) {
     std::string gram;
@@ -2331,10 +2394,8 @@ int64_t chat_history_end(const ITokenizer& tok, const std::string& rendered,
     return end;
 }
 
-int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
-                       OaiRequest* out, ApiError* err) {
-    json b;
-    RAD_TRY(parse_request_object(body, lim, &b, err));
+int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
+                            OaiRequest* out, ApiError* err) {
     RAD_TRY(vet_keys(b, Endpoint::Chat, err));
     if (!read_return_tokens(b, false, out, err)) return RAD_E_INVAL;
 
@@ -2410,6 +2471,9 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * `function_call` is `tool_choice` ("none", "auto" or {"name": ...}). Rewritten into the
      * current fields and refused alongside them. The old API returns at most one call, so the
      * grammar admits one. */
+    json legacy_tools, legacy_tc;
+    const json* tools_src = nullptr;
+    const json* tc_src = nullptr;
     auto fns = b.find("functions");
     if (fns != b.end() && !fns->is_null()) {
         if (b.contains("tools") && !b.at("tools").is_null()) {
@@ -2417,11 +2481,12 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
             return RAD_E_INVAL;
         }
         if (!fns->is_array()) { *err = err_bad("functions", "expected an array"); return RAD_E_INVAL; }
-        json t = json::array();
-        for (const json& f : *fns) t.push_back(json{ { "type", "function" }, { "function", f } });
-        b["tools"] = std::move(t);
-        b["parallel_tool_calls"] = false;
+        legacy_tools = json::array();
+        for (const json& f : *fns) legacy_tools.push_back(json{ { "type", "function" }, { "function", f } });
+        tools_src = &legacy_tools;
         out->legacy_functions = true;
+    } else if (auto tit = b.find("tools"); tit != b.end() && !tit->is_null()) {
+        tools_src = &*tit;
     }
     auto fcall = b.find("function_call");
     if (fcall != b.end() && !fcall->is_null()) {
@@ -2431,17 +2496,17 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
             return RAD_E_INVAL;
         }
         if (fcall->is_string()) {
-            /* By value first: inserting "tool_choice" can reallocate b's member vector,
-             * which fcall points into. */
-            const json choice = *fcall;
-            b["tool_choice"] = choice;
+            legacy_tc = *fcall;
         } else if (fcall->is_object() && fcall->contains("name") && fcall->at("name").is_string()) {
-            b["tool_choice"] = json{ { "type", "function" },
-                                     { "function", { { "name", fcall->at("name") } } } };
+            legacy_tc = json{ { "type", "function" },
+                              { "function", { { "name", fcall->at("name") } } } };
         } else {
             *err = err_bad("function_call", "expected \"none\", \"auto\" or {\"name\": ...}");
             return RAD_E_INVAL;
         }
+        tc_src = &legacy_tc;
+    } else if (auto tcit = b.find("tool_choice"); tcit != b.end() && !tcit->is_null()) {
+        tc_src = &*tcit;
     }
 
     /* tools and tool_choice. The Responses API spells a function tool flat
@@ -2449,10 +2514,9 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * `function`; unified SDKs send the flat form to both, so it is folded into the
      * nested one here, as the deprecated `functions` list is above. */
     json tools = json::array();
-    auto tit = b.find("tools");
-    if (tit != b.end() && !tit->is_null()) {
-        if (!tit->is_array()) { *err = err_bad("tools", "expected an array"); return RAD_E_INVAL; }
-        for (const auto& t : *tit) {
+    if (tools_src) {
+        if (!tools_src->is_array()) { *err = err_bad("tools", "expected an array"); return RAD_E_INVAL; }
+        for (const auto& t : *tools_src) {
             json tool = t;
             if (tool.is_object() && tool.contains("type") && tool.at("type") == "function" &&
                 !tool.contains("function") && tool.contains("name") &&
@@ -2479,25 +2543,28 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
      * whole reply instead of a lazy one: reasoning, then the calls (one when
      * `parallel_tool_calls` is false), then the end. A named function narrows the calls to it. */
     std::string tool_choice = "auto", named;
-    auto tcit = b.find("tool_choice");
-    if (tcit != b.end() && !tcit->is_null()) {
-        if (tcit->is_string()) {
-            tool_choice = tcit->get<std::string>();
-        } else if (tcit->is_object()) {
-            auto f = tcit->find("function");
-            if ((f == tcit->end() || !f->is_object()) && tcit->contains("name") &&
-                tcit->at("name").is_string()) {
+    if (tc_src) {
+        if (tc_src->is_string()) {
+            tool_choice = tc_src->get<std::string>();
+        } else if (tc_src->is_object()) {
+            auto f = tc_src->find("function");
+            if ((f == tc_src->end() || !f->is_object()) && tc_src->contains("name") &&
+                tc_src->at("name").is_string()) {
                 /* The flat Responses spelling: {"type":"function","name":...}. */
-                named = tcit->at("name").get<std::string>();
-                tool_choice = "required";
-            } else if (f == tcit->end() || !f->is_object() || !f->contains("name") ||
+                named = tc_src->at("name").get<std::string>();
+            } else if (f == tc_src->end() || !f->is_object() || !f->contains("name") ||
                 !f->at("name").is_string()) {
                 *err = err_bad("tool_choice",
                                "an object tool_choice must be {\"type\":\"function\","
                                "\"function\":{\"name\":...}}");
                 return RAD_E_INVAL;
-            } else
-            named = f->at("name").get<std::string>();
+            } else {
+                named = f->at("name").get<std::string>();
+            }
+            if (named.empty()) {
+                *err = err_bad("tool_choice", "tool name must not be empty");
+                return RAD_E_INVAL;
+            }
             tool_choice = "required";
         } else {
             *err = err_bad("tool_choice", "expected a string or an object");
@@ -2528,10 +2595,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
         return RAD_E_INVAL;
     }
 
-    /* Enforced by the grammar: the auto-parser emits a repeatable call section only when this is
-     * true (chat-auto-parser-generator.cpp). */
+    /* Enforced by the grammar: the reply grammar emits a repeatable call section only when this
+     * is true. */
     bool parallel = true;
-    if (!get_bool(b, "parallel_tool_calls", &parallel, err)) return RAD_E_INVAL;
+    if (out->legacy_functions) parallel = false;
+    else if (!get_bool(b, "parallel_tool_calls", &parallel, err)) return RAD_E_INVAL;
 
     if (!tools.empty() && !d.chat->supports_tools()) {
         /* A probe that threw says so: the template may declare tools and call something the
@@ -2624,8 +2692,11 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
             const json& c = last->contains("content") ? last->at("content") : json();
             if (c.is_string()) out->continued = c.get<std::string>();
             else if (c.is_array())
-                for (const json& p : c)
-                    if (str_or(p, "type") == "text") out->continued += str_or(p, "text");
+                for (const json& p : c) {
+                    const std::string pt = str_or(p, "type");
+                    if (pt == "text" || pt == "input_text" || pt == "output_text")
+                        out->continued += str_or(p, "text");
+                }
         }
     }
 
@@ -2637,13 +2708,6 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     std::string effective_effort;
     RAD_TRY(parse_thinking(b, lim, &opt, &effective_effort, err));
     out->reasoning_effort = effective_effort;
-    if (out->reasoning_effort.empty()) {
-        if (auto it = opt.template_kwargs.find("reasoning_effort"); it != opt.template_kwargs.end()) {
-            bool over = false, deep = false;
-            const json v = parse_json_bounded(it->second, 0, &over, &deep);
-            if (!over && !deep && v.is_string()) out->reasoning_effort = v.get<std::string>();
-        }
-    }
     /* The request's reasoning_format overrides the deployment's (--reasoning-format), applied by
      * parse_thinking's template defaults. */
     if (!rfmt.empty()) opt.reasoning_format = rfmt;
@@ -2763,8 +2827,10 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     if (out->sp.thinking_min_tokens > 0) {
         /* The body minimum still needs its closer and at least one answer token. A reply that has
          * to open its own block also spends the opener (and, on Inkling, its frame) here. */
-        int64_t need = (int64_t)out->sp.thinking_min_tokens + 2;
-        if (!out->sp.reasoning.starts_open && out->sp.reasoning.open >= 0) ++need;
+        const int64_t n_close = std::max<int64_t>(out->sp.reasoning.n_close, 1);
+        const int64_t n_open  = std::max<int64_t>(out->sp.reasoning.n_open, 1);
+        int64_t need = (int64_t)out->sp.thinking_min_tokens + n_close + 1;
+        if (!out->sp.reasoning.starts_open && out->sp.reasoning.open >= 0) need += n_open;
         if (!out->sp.reasoning.starts_open && out->sp.reasoning.frame >= 0) ++need;
         if (out->max_tokens < need) {
             *err = err_bad("reasoning.min_tokens",
@@ -2776,6 +2842,13 @@ int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimit
     }
     out->prompts.push_back(std::move(p));
     return RAD_OK;
+}
+
+int parse_chat_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+                       OaiRequest* out, ApiError* err) {
+    json b;
+    RAD_TRY(parse_request_object(body, lim, &b, err));
+    return parse_chat_request_json(b, d, lim, out, err);
 }
 
 /* ================================================================== completions */
@@ -2795,10 +2868,8 @@ int precheck_request(const std::string& body, Endpoint ep, bool native, ApiError
     return parse_sampling(b, lim, &r, err);
 }
 
-int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
-                             OaiRequest* out, ApiError* err, bool native) {
-    json b;
-    RAD_TRY(parse_request_object(body, lim, &b, err));
+int parse_completion_request_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
+                                  OaiRequest* out, ApiError* err, bool native) {
     RAD_TRY(vet_keys(b, Endpoint::Completion, err, native));
     if (!read_return_tokens(b, native, out, err)) return RAD_E_INVAL;
 
@@ -2936,6 +3007,13 @@ int parse_completion_request(const std::string& body, const OaiDeps& d, const Oa
     }
     RAD_TRY(clamp_max_tokens(longest, lim, "prompt", out, err));
     return RAD_OK;
+}
+
+int parse_completion_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
+                             OaiRequest* out, ApiError* err, bool native) {
+    json b;
+    RAD_TRY(parse_request_object(body, lim, &b, err));
+    return parse_completion_request_json(b, d, lim, out, err, native);
 }
 
 /* ================================================================== embeddings */
@@ -3545,7 +3623,7 @@ static json lp_entry(const LogprobEntry& e) {
                  { "logprob", e.logprob }, { "top_logprobs", std::move(top) } };
 }
 
-static json lp_content(const LogprobEntry* e, size_t n) {
+json logprobs_content_json(const LogprobEntry* e, size_t n) {
     json a = json::array();
     for (size_t i = 0; i < n; ++i) a.push_back(lp_entry(e[i]));
     return a;
@@ -3563,7 +3641,7 @@ std::string logprobs_content(const LogprobEntry* e, size_t n) {
 /* OpenAI's legacy shape: parallel arrays, and the alternatives as one {text: logprob} object per
  * token. Alternatives with the same text (distinct ids that decode alike) collapse to the
  * likelier. */
-static json lp_legacy(const LogprobEntry* e, size_t n, size_t offset) {
+json logprobs_legacy_json(const LogprobEntry* e, size_t n, size_t offset) {
     json toks = json::array(), lps = json::array(), tops = json::array(), offs = json::array();
     for (size_t i = 0; i < n; ++i) {
         toks.push_back(e[i].text);
@@ -3579,16 +3657,16 @@ static json lp_legacy(const LogprobEntry* e, size_t n, size_t offset) {
     }
     return json{ { "tokens", std::move(toks) }, { "token_logprobs", std::move(lps) },
                  { "top_logprobs", std::move(tops) }, { "text_offset", std::move(offs) },
-                 { "content", lp_content(e, n) } };
+                 { "content", logprobs_content_json(e, n) } };
 }
 
 std::string logprobs_legacy(const LogprobEntry* e, size_t n, size_t offset) {
-    return lp_legacy(e, n, offset).dump();
+    return logprobs_legacy_json(e, n, offset).dump();
 }
 
 static json chat_logprobs_json(const std::vector<LogprobEntry>& lp) {
     json o;
-    o["content"] = lp_content(lp.data(), lp.size());
+    o["content"] = logprobs_content_json(lp.data(), lp.size());
     return o;
 }
 
@@ -3634,7 +3712,7 @@ std::string text_completion_body(const OaiRequest& r, const std::vector<ChoiceOu
         ch["text"] = c.text;
         ch["index"] = c.index;
         if (r.want_logprobs) {
-            ch["logprobs"] = lp_legacy(c.logprobs.data(), c.logprobs.size(), 0);
+            ch["logprobs"] = logprobs_legacy_json(c.logprobs.data(), c.logprobs.size(), 0);
         } else {
             ch["logprobs"] = nullptr;
         }
@@ -3647,9 +3725,9 @@ std::string text_completion_body(const OaiRequest& r, const std::vector<ChoiceOu
 
 std::string embeddings_body(const OaiRequest& r, const std::vector<std::vector<float>>& vecs,
                             const UsageOut& u) {
-    /* Written, not built: a batch is hundreds of thousands of floats, and a DOM node plus a
-     * dump per float cost about twice the direct write (measured in hostbench's embeddings
-     * bench). The object shape and key order are the DOM's. */
+    /* Written directly rather than via a DOM: a batch carries hundreds of thousands of floats,
+     * where allocating and dumping a DOM node per float roughly doubles serialization cost. The
+     * object shape and key order match the DOM output. */
     std::string out;
     size_t est = 128 + r.model.size();
     int64_t floats = 0;
@@ -4033,28 +4111,31 @@ Finish ReplyStream::adjusted_finish(Finish f) const {
 /* ------------------------------------------------------------------ OpenAI's chunks */
 
 std::string ChatDeltaStream::chunk(json delta, const char* finish_reason, const TimingsOut* t) {
-    json ch;
-    ch["index"] = index_;
-    ch["delta"] = std::move(delta);
+    std::string out;
+    delta_open(out);
+    out += delta.dump();
     if (!lp_.empty()) {
-        ch["logprobs"] = json{ { "content", json::parse("[" + lp_ + "]") } };
+        out += ",\"logprobs\":{\"content\":[";
+        out += lp_;
+        out += "]}";
         lp_.clear();
     }
     if (!ids_.empty()) {
-        ch["token_ids"] = json::parse("[" + ids_ + "]");
+        out += ",\"token_ids\":[";
+        out += ids_;
+        out += "]";
         ids_.clear();
     }
-    if (finish_reason) ch["finish_reason"] = finish_reason;
-    else ch["finish_reason"] = nullptr;
-    json o;
-    o["id"] = id_;
-    o["object"] = "chat.completion.chunk";
-    o["created"] = created_;
-    o["model"] = model_;
-    if (!fingerprint_.empty()) o["system_fingerprint"] = fingerprint_;
-    o["choices"] = json::array({ch});
-    if (t && t->valid) o["timings"] = timings_json(*t);
-    return sse_event(o.dump());
+    out += ",\"finish_reason\":";
+    if (finish_reason) quote(out, finish_reason);
+    else out += "null";
+    out += "}]";
+    if (t && t->valid) {
+        out += ",\"timings\":";
+        out += timings_json(*t).dump();
+    }
+    out += "}\n\n";
+    return out;
 }
 
 void ChatDeltaStream::delta_open(std::string& out) {

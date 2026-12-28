@@ -16,7 +16,7 @@
 #   docker run --rm --security-opt seccomp=unconfined -e HOME=/tmp \
 #     --device /dev/kfd --device /dev/dri --group-add 990 --group-add 44 \
 #     -v "$PWD":/src -v /path/to/models:/models -w /src rad-toolchain:latest \
-#     bash -lc 'bash scripts/kv-union.sh'
+#     bash -lc 'bash scripts/experiments/kv-union.sh'
 #
 # Paths are in-container: MODEL=/models/... and BUILD (default the tree's build/). Exit status: 0 if
 # every arm reported, 1 if the stale arm's texts differ, 2 if an arm did not serve or answer.
@@ -24,7 +24,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD="${BUILD:-$ROOT/build}"
-MODEL="${MODEL:-/models/qwen3.8-next-flash-fp8-iq4r-moe.rad}"
+MODEL="${MODEL:-/models/qwen3.8-next-flash-iqr-v4.rad}"
 PORT="${PORT:-8124}"
 OUT="${OUT:-/tmp/radiance-kv-union}"
 # The measurement arms climb 32768 -> 131072 tokens (8 192 -> 32 768 blocks of 4), starting at the
@@ -118,8 +118,12 @@ run_arm stale-on  "$OUT/stale.prompt.txt" 45056 512 \
 if [ -s "$OUT/stale-off.txt" ] && [ -s "$OUT/stale-on.txt" ]; then
   # The comparison is only evidence of the copy path if the ring actually evicted: a miss count above
   # the peak union can only be a block copied more than once, i.e. evicted and needed again.
-  read -r _ _ smiss _ sunion _ _ < "$OUT/stale-on.stream" || true
-  if [ "${smiss:--}" != "-" ] && [ "${smiss:-0}" -le "${sunion:-0}" ]; then
+  # stream_line format: resolves lookups misses union maxmisses overflow
+  read -r _ _ smiss sunion _ _ < "$OUT/stale-on.stream" || true
+  if [ "${smiss:--}" = "-" ] || [ "${sunion:--}" = "-" ]; then
+    echo "FAIL: the stale arm logged no kv streaming counters (misses=${smiss:--} union=${sunion:--})" >&2
+    FAILED=1
+  elif [ "${smiss:-0}" -le "${sunion:-0}" ]; then
     echo "FAIL: the stale arm made $smiss misses against a union of $sunion: nothing was evicted," >&2
     echo "      so the run says nothing about a miss copying a block the store wrote" >&2
     FAILED=1

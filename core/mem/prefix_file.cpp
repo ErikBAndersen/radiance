@@ -95,7 +95,96 @@ std::string file_id(const std::string& identity, int64_t slot, int64_t ck, int64
                           (long long)block);
 }
 
-}  // namespace
+uint64_t remap_saved_sid(std::unordered_map<uint64_t, uint64_t>* sid_map, uint64_t* next_sid,
+                         uint64_t id) {
+    auto [it, inserted] = sid_map->emplace(id, kRestoredId | *next_sid);
+    if (inserted) ++(*next_sid);
+    return it->second;
+}
+
+}  /* namespace */
+
+void PrefixCache::collect_save_entries_locked(uint64_t now, SaveSnapshot* out,
+                                              std::unordered_set<BlockHash, BlockHashHash>* want,
+                                              std::unordered_map<uint64_t, uint64_t>* sid_map,
+                                              uint64_t* next_sid) const {
+    IdleTiers& T = *tiers_;
+    /* Rows, minus the adapter ones: an adapter's load uid is in every block's key, and the next
+     * process loads it under a new one. Their blocks and snapshots stay out with them. */
+    struct RowRef { uint64_t id; const IdleTiers::Session* s; };
+    std::vector<RowRef> rows;
+    for (const auto& [id, s] : T.sessions_) {
+        if (s.last_lora_slot >= 0 || s.chain.empty()) continue;
+        rows.push_back({ id, &s });
+        want->insert(s.chain.begin(), s.chain.end());
+    }
+
+    struct EntRef { const BlockHash* key; const Entry* e; const IdleTiers::Rec* r; };
+    std::vector<EntRef> ents;
+    for (const BlockHash& h : *want) {
+        auto e = map_.find(h);
+        auto r = T.recs_.find(h);
+        if (e == map_.end() || r == T.recs_.end()) continue;
+        const IdleTiers::Rec& rec = r->second;
+        if (rec.host_slot < 0 || rec.pending || rec.doomed) continue;
+        ents.push_back({ &e->first, &e->second, &rec });
+    }
+    std::sort(ents.begin(), ents.end(), [](const EntRef& a, const EntRef& b) {
+        return a.e->used_ns != b.e->used_ns ? a.e->used_ns > b.e->used_ns : a.r->depth < b.r->depth;
+    });
+
+    out->slot_bytes = T.arena_.slot_bytes();
+    out->ents.reserve(ents.size());
+    for (const EntRef& x : ents) {
+        const void* ptr = T.arena_.at(x.r->host_slot);
+        if (!ptr) continue;
+        SaveSnapshot::Ent e;
+        e.key = *x.key;
+        e.age_ns = age_of(now, x.e->used_ns);
+        e.depth = x.r->depth;
+        e.n_children = x.e->n_children;
+        e.tokens = x.e->tokens;
+        e.host_slot = x.r->host_slot;
+        e.data = ptr;
+        out->ents.push_back(std::move(e));
+    }
+    out->rows.reserve(rows.size());
+    for (const RowRef& r : rows) {
+        const IdleTiers::Session& s = *r.s;
+        SaveSnapshot::Row row;
+        row.id = remap_saved_sid(sid_map, next_sid, r.id);
+        row.n_tokens = s.n_tokens;
+        row.first_age_ns = age_of(now, s.first_seen_ns);
+        row.last_age_ns = age_of(now, s.last_used_ns);
+        row.label = s.label;
+        row.chain = s.chain;
+        out->rows.push_back(std::move(row));
+    }
+}
+
+void PrefixCache::collect_save_ckpts(uint64_t now, const HostArena* ck_store,
+                                     const std::unordered_set<BlockHash, BlockHashHash>& want,
+                                     bool skip_reserved,
+                                     const std::unordered_set<int32_t>* skip_ck_slots,
+                                     std::unordered_map<uint64_t, uint64_t>* sid_map,
+                                     uint64_t* next_sid,
+                                     std::vector<SaveSnapshot::Ck>* out) const {
+    for (const auto& [h, c] : ck_by_prefix_) {
+        if (!c.valid || c.slot < 0 || !want.count(h)) continue;
+        if (skip_reserved && reserved(h)) continue;
+        if (skip_ck_slots && skip_ck_slots->count(c.slot)) continue;
+        const void* ptr = ck_store->at(c.slot);
+        if (!ptr) continue;
+        SaveSnapshot::Ck ck;
+        ck.prefix = c.prefix;
+        ck.session = remap_saved_sid(sid_map, next_sid, c.session);
+        ck.pos = c.pos;
+        ck.age_ns = age_of(now, c.used_ns);
+        ck.ck_slot = c.slot;
+        ck.data = ptr;
+        out->push_back(std::move(ck));
+    }
+}
 
 int PrefixCache::prepare_save(const std::string& identity, HostArena* ck_store, SaveSnapshot* out,
                               const std::unordered_set<int32_t>* skip_ck_slots) const {
@@ -105,70 +194,12 @@ int PrefixCache::prepare_save(const std::string& identity, HostArena* ck_store, 
     IdleTiers& T = *tiers_;
     const uint64_t now = rad_mono_ns();
     std::unordered_set<BlockHash, BlockHashHash> want;
-    int64_t slot_bytes = 0;
-
     std::unordered_map<uint64_t, uint64_t> sid_map;
     uint64_t next_sid = 1;
-    auto remap_sid = [&](uint64_t id) -> uint64_t {
-        auto [it, inserted] = sid_map.emplace(id, kRestoredId | next_sid);
-        if (inserted) ++next_sid;
-        return it->second;
-    };
     {
         std::lock_guard lk(T.mu_);
-        /* Rows, minus the adapter ones: an adapter's load uid is in every block's key, and the next
-         * process loads it under a new one. Their blocks and snapshots stay out with them. */
-        struct RowRef { uint64_t id; const IdleTiers::Session* s; };
-        std::vector<RowRef> rows;
-        for (const auto& [id, s] : T.sessions_) {
-            if (s.last_lora_slot >= 0 || s.chain.empty()) continue;
-            rows.push_back({ id, &s });
-            want.insert(s.chain.begin(), s.chain.end());
-        }
-
-        struct EntRef { const BlockHash* key; const Entry* e; const IdleTiers::Rec* r; };
-        std::vector<EntRef> ents;
-        for (const BlockHash& h : want) {
-            auto e = map_.find(h);
-            auto r = T.recs_.find(h);
-            if (e == map_.end() || r == T.recs_.end()) continue;
-            const IdleTiers::Rec& rec = r->second;
-            if (rec.host_slot < 0 || rec.pending || rec.doomed) continue;
-            ents.push_back({ &e->first, &e->second, &rec });
-        }
-        std::sort(ents.begin(), ents.end(), [](const EntRef& a, const EntRef& b) {
-            return a.e->used_ns != b.e->used_ns ? a.e->used_ns > b.e->used_ns
-                                                : a.r->depth < b.r->depth;
-        });
-
-        slot_bytes = T.arena_.slot_bytes();
         /* Build metadata copies before pinning so a vector allocation failure cannot leak pins. */
-        out->ents.reserve(ents.size());
-        for (const EntRef& x : ents) {
-            SaveSnapshot::Ent e;
-            e.key = *x.key;
-            e.age_ns = age_of(now, x.e->used_ns);
-            e.depth = x.r->depth;
-            e.n_children = x.e->n_children;
-            e.tokens = x.e->tokens;
-            e.host_slot = x.r->host_slot;
-            e.data = T.arena_.at(x.r->host_slot);
-            if (!e.data) continue;
-            out->ents.push_back(std::move(e));
-        }
-        out->rows.reserve(rows.size());
-        for (const RowRef& r : rows) {
-            const IdleTiers::Session& s = *r.s;
-            SaveSnapshot::Row row;
-            row.id = remap_sid(r.id);
-            row.n_tokens = s.n_tokens;
-            row.first_age_ns = age_of(now, s.first_seen_ns);
-            row.last_age_ns = age_of(now, s.last_used_ns);
-            row.label = s.label;
-            row.chain = s.chain;
-            out->rows.push_back(std::move(row));
-        }
-
+        collect_save_entries_locked(now, out, &want, &sid_map, &next_sid);
         /* Pin host slots after all allocations under T.mu_ have succeeded. */
         size_t kept = 0;
         for (size_t i = 0; i < out->ents.size(); ++i) {
@@ -182,27 +213,13 @@ int PrefixCache::prepare_save(const std::string& identity, HostArena* ck_store, 
     /* Checkpoint arena is governed by the caller's scheduler lock (not T.mu_), matching
      * finish_save(). Build metadata first, then pin. */
     const int64_t ck_bytes = slot_bytes_of(ck_store);
-    out->id = file_id(identity, slot_bytes, ck_bytes, block_size_);
+    out->id = file_id(identity, out->slot_bytes, ck_bytes, block_size_);
     out->block_size = block_size_;
-    out->slot_bytes = slot_bytes;
     out->ck_bytes = ck_bytes;
     if (ck_bytes > 0 && ck_store) {
         std::vector<SaveSnapshot::Ck> cks;
-        for (const auto& [h, c] : ck_by_prefix_) {
-            if (!c.valid || c.slot < 0 || !want.count(h)) continue;
-            if (reserved(h)) continue;
-            if (skip_ck_slots && skip_ck_slots->count(c.slot)) continue;
-            const void* ptr = ck_store->at(c.slot);
-            if (!ptr) continue;
-            SaveSnapshot::Ck ck;
-            ck.prefix = c.prefix;
-            ck.session = remap_sid(c.session);
-            ck.pos = c.pos;
-            ck.age_ns = age_of(now, c.used_ns);
-            ck.ck_slot = c.slot;
-            ck.data = ptr;
-            cks.push_back(std::move(ck));
-        }
+        collect_save_ckpts(now, ck_store, want, /*skip_reserved=*/true, skip_ck_slots,
+                           &sid_map, &next_sid, &cks);
         size_t kept = 0;
         for (size_t i = 0; i < cks.size(); ++i) {
             if (!ck_store->pin(cks[i].ck_slot)) continue;
@@ -316,84 +333,18 @@ int PrefixCache::save(const std::string& path, const std::string& identity,
     std::lock_guard lk(T.mu_);
     const uint64_t now = rad_mono_ns();
 
-    struct RowRef { uint64_t id; const IdleTiers::Session* s; };
-    std::vector<RowRef> rows;
     std::unordered_set<BlockHash, BlockHashHash> want;
-    for (const auto& [id, s] : T.sessions_) {
-        if (s.last_lora_slot >= 0 || s.chain.empty()) continue;
-        rows.push_back({ id, &s });
-        want.insert(s.chain.begin(), s.chain.end());
-    }
-
-    struct EntRef { const BlockHash* key; const Entry* e; const IdleTiers::Rec* r; };
-    std::vector<EntRef> ents;
-    for (const BlockHash& h : want) {
-        auto e = map_.find(h);
-        auto r = T.recs_.find(h);
-        if (e == map_.end() || r == T.recs_.end()) continue;
-        const IdleTiers::Rec& rec = r->second;
-        if (rec.host_slot < 0 || rec.pending || rec.doomed) continue;
-        ents.push_back({ &e->first, &e->second, &rec });
-    }
-    std::sort(ents.begin(), ents.end(), [](const EntRef& a, const EntRef& b) {
-        return a.e->used_ns != b.e->used_ns ? a.e->used_ns > b.e->used_ns : a.r->depth < b.r->depth;
-    });
-
-    const int64_t slot_bytes = T.arena_.slot_bytes();
-    const int64_t ck_bytes = slot_bytes_of(ck_store);
-    SaveSnapshot snap;
-    snap.id = file_id(identity, slot_bytes, ck_bytes, block_size_);
-    snap.block_size = block_size_;
-    snap.slot_bytes = slot_bytes;
-    snap.ck_bytes = ck_bytes;
-    snap.ents.reserve(ents.size());
-    for (const EntRef& x : ents) {
-        const void* ptr = T.arena_.at(x.r->host_slot);
-        if (!ptr) continue;
-        SaveSnapshot::Ent e;
-        e.key = *x.key;
-        e.age_ns = age_of(now, x.e->used_ns);
-        e.depth = x.r->depth;
-        e.n_children = x.e->n_children;
-        e.tokens = x.e->tokens;
-        e.host_slot = x.r->host_slot;
-        e.data = ptr;
-        snap.ents.push_back(std::move(e));
-    }
     std::unordered_map<uint64_t, uint64_t> sid_map;
     uint64_t next_sid = 1;
-    auto remap_sid = [&](uint64_t id) -> uint64_t {
-        auto [it, inserted] = sid_map.emplace(id, kRestoredId | next_sid);
-        if (inserted) ++next_sid;
-        return it->second;
-    };
-    if (ck_bytes > 0 && ck_store) {
-        for (const auto& [h, c] : ck_by_prefix_) {
-            if (!c.valid || c.slot < 0 || !want.count(h)) continue;
-            const void* ptr = ck_store->at(c.slot);
-            if (!ptr) continue;
-            SaveSnapshot::Ck ck;
-            ck.prefix = c.prefix;
-            ck.session = remap_sid(c.session);
-            ck.pos = c.pos;
-            ck.age_ns = age_of(now, c.used_ns);
-            ck.ck_slot = c.slot;
-            ck.data = ptr;
-            snap.cks.push_back(std::move(ck));
-        }
-    }
-    snap.rows.reserve(rows.size());
-    for (const RowRef& r : rows) {
-        const IdleTiers::Session& s = *r.s;
-        SaveSnapshot::Row row;
-        row.id = remap_sid(r.id);
-        row.n_tokens = s.n_tokens;
-        row.first_age_ns = age_of(now, s.first_seen_ns);
-        row.last_age_ns = age_of(now, s.last_used_ns);
-        row.label = s.label;
-        row.chain = s.chain;
-        snap.rows.push_back(std::move(row));
-    }
+    SaveSnapshot snap;
+    collect_save_entries_locked(now, &snap, &want, &sid_map, &next_sid);
+    const int64_t ck_bytes = slot_bytes_of(ck_store);
+    snap.id = file_id(identity, snap.slot_bytes, ck_bytes, block_size_);
+    snap.block_size = block_size_;
+    snap.ck_bytes = ck_bytes;
+    if (ck_bytes > 0 && ck_store)
+        collect_save_ckpts(now, ck_store, want, /*skip_reserved=*/false, nullptr,
+                           &sid_map, &next_sid, &snap.cks);
     return write_save(path, snap, out);
 }
 
@@ -545,6 +496,16 @@ int PrefixCache::load(const std::string& path, const std::string& identity, Host
             s.chain.resize((size_t)n_chain);
             in.get(s.chain.data(), s.chain.size() * sizeof(BlockHash));
             if (!in.ok || s.chain.empty() || T.sessions_.count(sid)) continue;
+            /* Trim chains at the first block that was not loaded (e.g. smaller host arena than the
+             * saved file) and drop sessions whose root was not loaded so non-hybrid models do not
+             * keep phantom session rows. */
+            size_t loaded = 0;
+            while (loaded < s.chain.size() && map_.count(s.chain[loaded])) ++loaded;
+            if (loaded == 0) continue;
+            if (loaded < s.chain.size()) {
+                s.chain.resize(loaded);
+                s.n_tokens = std::min<int64_t>(s.n_tokens, (int64_t)loaded * block_size_);
+            }
             s.first_seen_ns = stamp_of(now, first);
             s.last_used_ns = stamp_of(now, last);
             T.roots_[s.chain[0]].push_back(sid);

@@ -179,7 +179,7 @@ __device__ __forceinline__ void dflash_conv_add_rmsnorm_body(
             if (pos_in_blk >= (uint32_t)tap) {
                 const float bt = bf16_to_f32(base[(size_t)tap * H + i]);
                 const float dt = bf16_to_f32(drow[(size_t)tap * NG + g]);
-                const float xs = bf16_to_f32(srow[(size_t)i - (size_t)tap * s_ld]);
+                const float xs = bf16_to_f32((srow - (size_t)tap * s_ld)[i]);
                 acc += (bt + dt) * xs;
             }
         }

@@ -36,6 +36,7 @@ router_sigmoid_w64_kernel(const float* __restrict__ logits, const float* __restr
 extern "C" int cdna_rad_router_sigmoid_topk(const RadArgs* a, RadStream stream)
 {
     if (!a || a->n_t < 4) return CDNA_NO(RAD_E_INVAL);
+    if (cdna_geti_or(a, "logit_bias", 0) != 0) return CDNA_NO(RAD_E_UNSUPPORTED);
     const RadTensor &lg = a->t[0], &bias = a->t[1], &ids = a->t[2], &w = a->t[3];
     const long long ne = cdna_geti_or(a, "n_expert", 0), k = cdna_geti_or(a, "top_k", 0);
     const float factor = (float)cdna_getf_or(a, "route_scale", 0);

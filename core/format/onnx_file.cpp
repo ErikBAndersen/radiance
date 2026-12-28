@@ -76,8 +76,9 @@ struct RawTensor {
     uint64_t             type = 0;
     std::vector<int64_t> dims;
     Pb                   raw{nullptr, nullptr};     /* raw_data */
-    Pb                   packed{nullptr, nullptr};  /* float_data, int32_data or int64_data */
-    uint32_t             packed_field = 0;
+    std::vector<Pb>      float_chunks;              /* field 4: float_data (packed or unpacked) */
+    std::vector<Pb>      i32_chunks;                /* field 5: int32_data (packed or unpacked) */
+    std::vector<Pb>      i64_chunks;                /* field 7: int64_data (packed or unpacked) */
     bool                 external = false;
 };
 
@@ -108,9 +109,27 @@ bool parse_tensor(Pb t, RawTensor* o) {
             o->name.assign((const char*)s.p, (size_t)(s.e - s.p));
         } else if (f == 9 && w == 2) {
             if (!t.bytes(&o->raw)) return false;
-        } else if ((f == 4 || f == 5 || f == 7) && w == 2) {
-            if (!t.bytes(&o->packed)) return false;
-            o->packed_field = f;
+        } else if (f == 4 && w == 2) {
+            if (!t.bytes(&s) || ((s.e - s.p) % 4) != 0) return false;
+            o->float_chunks.push_back(s);
+        } else if (f == 4 && w == 5) {
+            if (t.e - t.p < 4) return false;
+            o->float_chunks.push_back(Pb{ t.p, t.p + 4 });
+            t.p += 4;
+        } else if (f == 5 && w == 2) {
+            if (!t.bytes(&s)) return false;
+            o->i32_chunks.push_back(s);
+        } else if (f == 5 && w == 0) {
+            const uint8_t* start = t.p;
+            if (!t.varint(&v)) return false;
+            o->i32_chunks.push_back(Pb{ start, t.p });
+        } else if (f == 7 && w == 2) {
+            if (!t.bytes(&s)) return false;
+            o->i64_chunks.push_back(s);
+        } else if (f == 7 && w == 0) {
+            const uint8_t* start = t.p;
+            if (!t.varint(&v)) return false;
+            o->i64_chunks.push_back(Pb{ start, t.p });
         } else if (f == 14 && w == 0) {               /* data_location: 1 is EXTERNAL */
             if (!t.varint(&v)) return false;
             o->external = v == 1;
@@ -295,35 +314,101 @@ int OnnxFile::parse(std::string* why) {
                 std::memcpy(owned_.back().get(), t.raw.p, (size_t)o.bytes);
                 o.data = owned_.back().get();
             }
-        } else if (t.packed.p) {
-            /* float_data (4) is fixed 32-bit; int32_data (5) and int64_data (7) are varints. */
-            const uint64_t avail = (uint64_t)(t.packed.e - t.packed.p);
-            if ((t.packed_field == 4 && (size != 4 || avail != o.bytes)) ||
-                (t.packed_field != 4 && n > avail)) {
-                *why = what + "'s values do not fill its shape";
+        } else if (!t.float_chunks.empty() || !t.i32_chunks.empty() || !t.i64_chunks.empty()) {
+            const int n_fields = (!t.float_chunks.empty() ? 1 : 0) +
+                                 (!t.i32_chunks.empty() ? 1 : 0) +
+                                 (!t.i64_chunks.empty() ? 1 : 0);
+            if (n_fields != 1) {
+                *why = what + " populates multiple typed value fields";
                 return RAD_E_FORMAT;
             }
-            owned_.emplace_back(new uint8_t[o.bytes ? o.bytes : 1]);
-            uint8_t* dst = owned_.back().get();
-            uint64_t k = 0;
-            Pb s = t.packed;
-            if (t.packed_field == 4) {
-                if (size != 4 || (uint64_t)(s.e - s.p) != o.bytes) k = ~0ull;
-                else { std::memcpy(dst, s.p, (size_t)o.bytes); k = n; }
-            } else {
-                const bool wide = t.packed_field == 7;
-                for (uint64_t v = 0; k < n && s.varint(&v); ++k) {
-                    if (wide && size == 8) { const int64_t x = (int64_t)v; std::memcpy(dst + 8 * k, &x, 8); }
-                    else if (!wide && size == 4) { const int32_t x = (int32_t)v; std::memcpy(dst + 4 * k, &x, 4); }
-                    else { k = ~0ull; break; }
+            if (!t.float_chunks.empty()) {
+                if (o.dtype != RAD_F32) {
+                    *why = what + " stores float_data for a non-F32 tensor";
+                    return RAD_E_FORMAT;
                 }
-                if (s.p != s.e) k = ~0ull;
+                uint64_t avail = 0;
+                for (const Pb& c : t.float_chunks) {
+                    const uint64_t len = (uint64_t)(c.e - c.p);
+                    if (len > UINT64_MAX - avail) { avail = UINT64_MAX; break; }
+                    avail += len;
+                }
+                if (avail != o.bytes) {
+                    *why = what + "'s values do not fill its shape";
+                    return RAD_E_FORMAT;
+                }
+                owned_.emplace_back(new uint8_t[o.bytes ? o.bytes : 1]);
+                uint8_t* dst = owned_.back().get();
+                uint64_t off = 0;
+                for (const Pb& c : t.float_chunks) {
+                    const uint64_t len = (uint64_t)(c.e - c.p);
+                    if (len) std::memcpy(dst + off, c.p, (size_t)len);
+                    off += len;
+                }
+                o.data = dst;
+            } else if (!t.i32_chunks.empty()) {
+                if (o.dtype != RAD_I32 && o.dtype != RAD_F16 && o.dtype != RAD_BF16 &&
+                    o.dtype != RAD_U8 && o.dtype != RAD_I8) {
+                    *why = what + " stores int32_data for an incompatible tensor dtype";
+                    return RAD_E_FORMAT;
+                }
+                uint64_t avail = 0;
+                for (const Pb& c : t.i32_chunks) avail += (uint64_t)(c.e - c.p);
+                if (n > avail) {
+                    *why = what + "'s values do not fill its shape";
+                    return RAD_E_FORMAT;
+                }
+                owned_.emplace_back(new uint8_t[o.bytes ? o.bytes : 1]);
+                uint8_t* dst = owned_.back().get();
+                uint64_t k = 0;
+                bool ok = true;
+                for (Pb s : t.i32_chunks) {
+                    while (s.p < s.e) {
+                        uint64_t v = 0;
+                        if (k >= n || !s.varint(&v)) { ok = false; break; }
+                        if (size == 4) { const int32_t x = (int32_t)v; std::memcpy(dst + 4 * k, &x, 4); }
+                        else if (size == 2) { const uint16_t x = (uint16_t)v; std::memcpy(dst + 2 * k, &x, 2); }
+                        else { dst[k] = (uint8_t)v; }
+                        ++k;
+                    }
+                    if (!ok) break;
+                }
+                if (!ok || k != n) {
+                    *why = what + "'s values do not fill its shape";
+                    return RAD_E_FORMAT;
+                }
+                o.data = dst;
+            } else {
+                if (o.dtype != RAD_I64) {
+                    *why = what + " stores int64_data for a non-I64 tensor";
+                    return RAD_E_FORMAT;
+                }
+                uint64_t avail = 0;
+                for (const Pb& c : t.i64_chunks) avail += (uint64_t)(c.e - c.p);
+                if (n > avail) {
+                    *why = what + "'s values do not fill its shape";
+                    return RAD_E_FORMAT;
+                }
+                owned_.emplace_back(new uint8_t[o.bytes ? o.bytes : 1]);
+                uint8_t* dst = owned_.back().get();
+                uint64_t k = 0;
+                bool ok = true;
+                for (Pb s : t.i64_chunks) {
+                    while (s.p < s.e) {
+                        uint64_t v = 0;
+                        if (k >= n || !s.varint(&v)) { ok = false; break; }
+                        const int64_t x = (int64_t)v;
+                        std::memcpy(dst + 8 * k, &x, 8);
+                        ++k;
+                    }
+                    if (!ok) break;
+                }
+                if (!ok || k != n) {
+                    *why = what + "'s values do not fill its shape";
+                    return RAD_E_FORMAT;
+                }
+                o.data = dst;
             }
-            if (k != n) {
-                *why = what + "'s values do not fill its shape";
-                return RAD_E_FORMAT;
-            }
-            o.data = dst;
         } else if (o.bytes) {
             *why = what + " holds no values";
             return RAD_E_FORMAT;

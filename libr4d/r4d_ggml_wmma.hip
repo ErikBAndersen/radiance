@@ -27,6 +27,12 @@
 
 namespace {
 typedef float v4f __attribute__((ext_vector_type(4)));
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h: the builtin names its bf16 operands short
+typedef short v8s __attribute__((ext_vector_type(8)));
+#define R4D_WMMA_A(x) __builtin_bit_cast(v8s, x)   // the same 16 bytes, read as an A fragment
+#else
+#define R4D_WMMA_A(x) (x)
+#endif
 typedef float v8f __attribute__((ext_vector_type(8)));
 typedef unsigned u4 __attribute__((ext_vector_type(4)));
 typedef unsigned u2 __attribute__((ext_vector_type(2)));
@@ -206,7 +212,7 @@ __device__ __forceinline__ v8f iq2w_tile(const uint8_t* __restrict__ row,
                     a = *(const v4f*)(xr + b * 256 + u * 32 + s * 16 + h * 8);
                     if (dead) a = v4f{0.f, 0.f, 0.f, 0.f};
                 } else if (xr) a = *(const v4f*)(xr + b * 256 + u * 32 + s * 16 + h * 8);
-                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
+                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(R4D_WMMA_A(a), R4D_WMMA_A(bf), s ? dd : zero);
             }
 #pragma unroll
             for (int j = 0; j < MR; ++j) acc[j] = __builtin_fmaf(dd[j], db, acc[j]);
@@ -529,7 +535,7 @@ __global__ __launch_bounds__(kGwDxMaxNb * 32) void iq2w_moe_dx_kernel(const uint
                 const v4f bf = __builtin_bit_cast(v4f, bw);
                 v4f a = *(const v4f*)(xr + wave * 256 + u * 32 + s * 16 + h * 8);
                 if (dead) a = v4f{0.f, 0.f, 0.f, 0.f};
-                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
+                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(R4D_WMMA_A(a), R4D_WMMA_A(bf), s ? dd : zero);
             }
             /* Store unconditionally across all 32 lanes (reduction reads lanes 0..15) so the
              * compiler cannot sink the WMMA above into a half-wave branch. */
@@ -624,7 +630,7 @@ __device__ __forceinline__ v8f iq2w_tile_lds(const uint8_t* __restrict__ row, co
                 const v4f bf = __builtin_bit_cast(v4f, bw);
                 v4f a = *(const v4f*)(xr + b * 256 + u * 32 + s * 16 + h * 8);
                 if constexpr (DK) { if (dead) a = v4f{0.f, 0.f, 0.f, 0.f}; }
-                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd : zero);
+                dd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(R4D_WMMA_A(a), R4D_WMMA_A(bf), s ? dd : zero);
             }
 #pragma unroll
             for (int j = 0; j < MR; ++j) acc[j] = __builtin_fmaf(dd[j], db, acc[j]);
@@ -817,7 +823,7 @@ __global__ __launch_bounds__(KW * 32) void q8w_kernel(const uint8_t* __restrict_
                     const int m = t * 16 + c;
                     v4f a = {0.f, 0.f, 0.f, 0.f};
                     if (m < M) a = *(const v4f*)(x + (size_t)m * x_ld + k0);
-                    dd[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, bf, s ? dd[t] : zero);
+                    dd[t] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(R4D_WMMA_A(a), R4D_WMMA_A(bf), s ? dd[t] : zero);
                 }
             }
 #pragma unroll
@@ -906,8 +912,13 @@ extern "C" int r4d_ggml_wmma_moe(const void* W, const void* const* Wtab, long lo
      * quarter of the launch's time), so the rows of blocks walk the experts that have rows
      * instead: the same tiles of the same experts, the same bits. The grid keeps 256 blocks where
      * it had them, so a short N still fills the card. T >= ne keeps a slot a block. */
+    /* With T >= ne the slots still outnumber the experts with rows when most slots are other ranks'
+     * (whole experts dealt over the ranks: DeepSeek-V4.1 on four, 96 experts and a quarter of
+     * T = 6 rows live, 14 to 26 of the 96 at 12 to 30 rows), and a slot a block took 1.45x the
+     * walking grid's time at 18 to 30 rows. The host does not know the live count, so the walk serves
+     * the whole band its list holds; a launch it cannot hold keeps a slot a block. */
     unsigned gy = (unsigned)L;
-    if (T < ne) {
+    if (T < ne || sa) {
         gy = (gx + 255u) / gx;
         if (gy > (unsigned)L) gy = (unsigned)L;
     }

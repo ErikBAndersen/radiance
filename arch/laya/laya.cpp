@@ -419,6 +419,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     /* Each sequence's first row from the words: an embedding input runs whole in one step, so
      * the sequences' token counts add up to the step's. */
     std::vector<int64_t> first((size_t)S + 1, 0);
+    int64_t total_markers = 0;
     for (int64_t s = 0; s < S; ++s) {
         const int32_t w0 = batch->plugin_cu_h[s], w1 = batch->plugin_cu_h[s + 1];
         const int32_t* hw = batch->plugin_words_h + w0;
@@ -436,9 +437,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
             return;
         }
         first[(size_t)s + 1] = first[(size_t)s] + n;
+        total_markers += k;
     }
     if (first[(size_t)S] != T) {
         rad_step_fail(c, "laya: the words' token counts do not add up to the step's tokens");
+        return;
+    }
+    if (total_markers <= 0 || total_markers > T) {
+        rad_step_fail(c, "laya: total marker count exceeds the declared step token bound");
         return;
     }
     const RadOperand cu  = praw(batch->cu_seqlens, RAD_I32, S + 1);

@@ -28,8 +28,8 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -65,14 +65,6 @@ struct MetaKV {
         return &m;
     }
 };
-
-std::string read_file_text(const std::string& path) {
-    std::ifstream in(path);
-    if (!in) return {};
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
-}
 
 std::vector<std::string> discover_gpu_libs(std::string* kdir_out) {
     const char* env_dir = std::getenv("RAD_DECLARE_MATRIX_KERNELS_DIR");
@@ -137,6 +129,20 @@ struct BackendEnv {
     }
 };
 
+/* Registry is read-only during declare/finish; load each (kdir, gpu_lib) once per process instead
+ * of repeating ~40 plugin dlopen/dlclose cycles in every test case. */
+BackendEnv* cached_backend_env(const std::string& kdir, const std::string& stem) {
+    static std::map<std::string, std::unique_ptr<BackendEnv>> cache;
+    const std::string key = kdir + "|" + stem;
+    auto it = cache.find(key);
+    if (it != cache.end()) return it->second->ok ? it->second.get() : nullptr;
+    auto env = std::make_unique<BackendEnv>();
+    env->init(kdir, stem);
+    BackendEnv* p = env->ok ? env.get() : nullptr;
+    cache.emplace(key, std::move(env));
+    return p;
+}
+
 struct CompiledRecipe {
     Recipe recipe;
     std::deque<CompiledRule> rules;
@@ -155,7 +161,7 @@ struct CompiledRecipe {
 
     bool load_file(const std::string& rel_name, const Registry& reg, std::string* why) {
         const std::string full = std::string(RAD_MATRIX_RECIPES) + "/" + rel_name;
-        const std::string txt = read_file_text(full);
+        const std::string txt = ::read_file(full);
         if (txt.empty()) {
             if (why) *why = "could not read recipe " + full;
             return false;
@@ -202,10 +208,12 @@ struct ShapeInfo {
     int64_t shape[RAD_MAX_RANK] = { 2048, 2048, 0, 0 };
 };
 
-/* Run real Builder + arch_declare with authentic recipe encodings and check zero device misses. */
+/* Run real Builder + arch_declare with authentic recipe encodings and check zero device misses,
+ * or with `want_miss`, that there are some and each one's line holds that text. */
 void check_declare_case(BackendEnv& env, const std::string& case_name,
                         const std::string& arch_stem, MetaKV mk, const CompiledRecipe& cr,
-                        uint32_t kv_dtype, int tp, int max_spec = 0, int64_t max_tok = 2048) {
+                        uint32_t kv_dtype, int tp, int max_spec = 0, int64_t max_tok = 2048,
+                        const char* want_miss = nullptr) {
     const Plugin* ap = env.arch_plugin(arch_stem);
     if (!ap || !ap->arch_declare) {
         ::radtest::fail(__FILE__, __LINE__,
@@ -239,6 +247,18 @@ void check_declare_case(BackendEnv& env, const std::string& case_name,
     const int rc = ap->arch_declare(&b2, meta, &c2);
     const int frc = rc == RAD_OK ? b2.finish() : rc;
     const auto misses = b2.program().device_holes(/*host_backend=*/false);
+
+    if (want_miss) {
+        bool named = !misses.empty();
+        for (const auto* m : misses) named = named && m->line().find(want_miss) != std::string::npos;
+        if (!named)
+            ::radtest::fail(__FILE__, __LINE__,
+                            "[" + env.lib_stem + "] " + case_name + ": " +
+                                std::to_string(misses.size()) + " device miss(es), first '" +
+                                (misses.empty() ? std::string() : misses.front()->line()) +
+                                "', want '" + want_miss + "'");
+        return;
+    }
 
     if (rc != RAD_OK || frc != RAD_OK || !b2.errors().empty() || !misses.empty()) {
         std::ostringstream os;
@@ -336,7 +356,7 @@ MetaKV qwen4_35b_a3b_meta(bool with_df2) {
     return kv;
 }
 
-MetaKV qwen35_27b_meta(bool with_df2, const char* quant = "fp8_e4m3") {
+MetaKV qwen35_27b_meta(bool with_df2, const char* quant = "fp8_e4m3", int value_heads = 48) {
     RadModelMeta m{};
     m.arch_id     = "qwen35";
     m.name        = "matrix-qwen35-27b";
@@ -357,8 +377,8 @@ MetaKV qwen35_27b_meta(bool with_df2, const char* quant = "fp8_e4m3") {
       .set("qwen35.rope.dimension_count", "64")
       .set("qwen35.ssm.state_size", "128")
       .set("qwen35.ssm.group_count", "16")
-      .set("qwen35.ssm.time_step_rank", "48")
-      .set("qwen35.ssm.inner_size", "6144")
+      .set("qwen35.ssm.time_step_rank", std::to_string(value_heads).c_str())
+      .set("qwen35.ssm.inner_size", std::to_string(value_heads * 128).c_str())
       .set("qwen35.ssm.conv_kernel", "4");
     if (std::strcmp(quant, "w8a8_fwht128") == 0) {
         kv.set("quantization_config.quant_method", "w8a8")
@@ -384,6 +404,47 @@ MetaKV qwen35_27b_meta(bool with_df2, const char* quant = "fp8_e4m3") {
     }
     return kv;
 }
+
+/* prism-ml's Ternary Bonsai: the 2B (tied head, Hv = Hk, 512-wide basis) and 2.5 27B (the 27B's
+ * geometry, 1024-wide, an MTP block). */
+MetaKV bonsai_meta(bool big) {
+    MetaKV kv = qwen35_27b_meta(false, "w2a8_hadamard");
+    kv.set("quantization_config.quant_method", "w2a8")
+      .set("quantization_config.fmt", "hadamard")
+      .set("quantization_config.hadamard_block", big ? "1024" : "512");
+    if (big) {
+        kv.set("qwen35.nextn_predict_layers", "1");
+        return kv;
+    }
+    kv.m.name      = "matrix-bonsai-2b";
+    kv.m.n_embd    = 2048;
+    kv.m.n_head    = 8;
+    kv.m.n_head_kv = 2;
+    kv.m.n_ff      = 6144;
+    kv.set("qwen35.ssm.time_step_rank", "16").set("qwen35.ssm.inner_size", "2048");
+    return kv;
+}
+
+/* The Q2_0 import's encoding, and the shipped recipe's MTP block, here after four layers. */
+const char* kBonsaiRecipe =
+    "blk.4.attn_qg.weight       rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "blk.4.attn_k.weight        rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "blk.4.attn_v.weight        rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "blk.4.attn_output.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "blk.4.ffn_gate_up.weight   rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "blk.4.ffn_down.weight      rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "mtp.fc.weight              rtn codes=i8 group=128 scale=bf16 transform=fwht128 clamp=sym\n"
+    "mtp.draft_head.weight      rtn codes=u2 zero=u8 group=128 scale=f16\n"
+    "blk.*.attn_qg.weight       rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.attn_k.weight        rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.attn_v.weight        rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.attn_output.weight   rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.ssm_inz.weight       rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.ssm_out.weight       rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.ffn_gate_up.weight   rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "blk.*.ffn_down.weight      rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "token_embd.weight          rtn table=-1;0;1;2 group=128 scale=bf16\n"
+    "output.weight              rtn table=-1;0;1;2 group=128 scale=bf16\n";
 
 MetaKV qwen35_35b_moe_meta(const char* quant = "fp8_e4m3") {
     RadModelMeta m{};
@@ -634,8 +695,9 @@ TEST(declare_matrix_qwen4_35b_a3b) {
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     for (const std::string& lib : libs) {
-        BackendEnv env;
-        REQUIRE(env.init(kdir, lib));
+        BackendEnv* envp = cached_backend_env(kdir, lib);
+        REQUIRE(envp != nullptr);
+        BackendEnv& env = *envp;
         std::string why;
         CompiledRecipe iqr_v4, iq5r, iq8r;
         REQUIRE(iqr_v4.load_file("qwen4-35b-a3b-df2.recipe", env.reg, &why));
@@ -668,8 +730,9 @@ TEST(declare_matrix_qwen35_dense_and_moe) {
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
 
     for (const std::string& lib : libs) {
-        BackendEnv env;
-        REQUIRE(env.init(kdir, lib));
+        BackendEnv* envp = cached_backend_env(kdir, lib);
+        REQUIRE(envp != nullptr);
+        BackendEnv& env = *envp;
         std::string why;
         CompiledRecipe iq8r, iqr_dense, iqr_moe;
         REQUIRE(iq8r.load_text(kQwen35Iq8rRecipe, "inline:q35-iq8r", env.reg, &why));
@@ -695,7 +758,9 @@ TEST(declare_matrix_qwen35_dense_and_moe) {
     }
 }
 
-TEST(declare_matrix_gemma4) {
+/* The delta net's chunk solve is compiled per number of value heads a key head. A model with another
+ * ratio is refused here, by that name, and not by the launch of its first prefill. */
+TEST(declare_matrix_names_a_delta_net_head_ratio_without_a_kernel) {
     std::string kdir;
     const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
@@ -703,6 +768,50 @@ TEST(declare_matrix_gemma4) {
     for (const std::string& lib : libs) {
         BackendEnv env;
         REQUIRE(env.init(kdir, lib));
+        std::string why;
+        CompiledRecipe iq8r;
+        REQUIRE(iq8r.load_text(kQwen35Iq8rRecipe, "inline:q35-iq8r", env.reg, &why));
+        for (int ratio : { 1, 2, 3, 4, 5, 6, 7, 8 })
+            check_declare_case(env, "head ratio " + std::to_string(ratio), "qwen35_fp8",
+                               qwen35_27b_meta(false, "w8a8_fwht128", 16 * ratio), iq8r, RAD_I8, 1,
+                               0, 2048, ratio == 5 || ratio == 7 ? "head_ratio in {" : nullptr);
+    }
+}
+
+/* A trunk in a Hadamard basis wider than fwht128's, one card (the plugin refuses more). */
+TEST(declare_matrix_qwen35_ternary_in_a_hadamard_basis) {
+    std::string kdir;
+    const auto libs = discover_gpu_libs(&kdir);
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    int tested = 0;
+    for (const std::string& lib : libs) {
+        if (lib != "libr4d") continue;
+        ++tested;
+        BackendEnv env;
+        REQUIRE(env.init(kdir, lib));
+        std::string why;
+        CompiledRecipe r;
+        REQUIRE(r.load_text(kBonsaiRecipe, "inline:bonsai", env.reg, &why));
+        for (uint32_t kv : { (uint32_t)RAD_BF16, (uint32_t)RAD_I8 }) {
+            check_declare_case(env, "bonsai-2b", "qwen35_fp8", bonsai_meta(false), r, kv, 1);
+            check_declare_case(env, "bonsai-27b", "qwen35_fp8", bonsai_meta(true), r, kv, 1);
+            check_declare_case(env, "bonsai-27b-mtp", "qwen35_fp8", bonsai_meta(true), r, kv, 1,
+                               /*max_spec=*/3);
+        }
+    }
+    if (tested == 0) SKIP("the two-bit table form's device kernels are libr4d's");
+}
+
+TEST(declare_matrix_gemma4) {
+    std::string kdir;
+    const auto libs = discover_gpu_libs(&kdir);
+    if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
+
+    for (const std::string& lib : libs) {
+        BackendEnv* envp = cached_backend_env(kdir, lib);
+        REQUIRE(envp != nullptr);
+        BackendEnv& env = *envp;
         std::string why;
         CompiledRecipe empty_r, gem4_i8g, gem4_moe_iq8r;
         REQUIRE(gem4_i8g.load_file("gemma4-12b-i8g.recipe", env.reg, &why));
@@ -729,8 +838,9 @@ TEST(declare_matrix_ernie55_and_nemochonk) {
     for (const std::string& lib : libs) {
         if (lib != "libr4d" && !audit_all) continue;
         ++tested;
-        BackendEnv env;
-        REQUIRE(env.init(kdir, lib));
+        BackendEnv* envp = cached_backend_env(kdir, lib);
+        REQUIRE(envp != nullptr);
+        BackendEnv& env = *envp;
         std::string why;
         CompiledRecipe ernie_iq8r, ernie_iqr, chonk_native, chonk_iq8r, chonk_iq8r_head;
         REQUIRE(ernie_iq8r.load_file("ernie55-iq8r.recipe", env.reg, &why));
@@ -874,8 +984,9 @@ TEST(declare_matrix_runtime_lora_on_rotated_int8_trunks) {
     const auto libs = discover_gpu_libs(&kdir);
     if (libs.empty()) SKIP("no GPU kernel library found in %s", kdir.c_str());
     for (const std::string& lib : libs) {
-        BackendEnv env;
-        REQUIRE(env.init(kdir, lib));
+        BackendEnv* envp = cached_backend_env(kdir, lib);
+        REQUIRE(envp != nullptr);
+        BackendEnv& env = *envp;
         std::string why;
         CompiledRecipe q4, q35, q35moe;
         REQUIRE(q4.load_file("qwen4-35b-a3b-df2.recipe", env.reg, &why));
@@ -894,6 +1005,208 @@ TEST(declare_matrix_runtime_lora_on_rotated_int8_trunks) {
         check_lora_case(env, "qwen35-35b-moe-iqr-v4", "qwen35_fp8",
                         qwen35_35b_moe_meta("w8a8_fwht128"), q35moe, 1, 0,
                         { "attn_output", "ssm_out", "ffn_down_shexp" });
+    }
+}
+
+/* CPU-only real Builder + real plugin .so + real plan_buffers() checks for u2net (arena/col
+ * sizing), realplksr (LayerNorm fused residual & GroupNorm op order), and gptoss (shape_probe
+ * isolation, odd-vocab TP shard spans, and sparse tail gather-before-rmsnorm). */
+TEST(declare_matrix_cpu_u2net_realplksr_and_gptoss_invariants) {
+    const std::string home = RAD_MATRIX_HOME;
+    const std::string ref_so = home + "/kernels/libref.so";
+    const std::string gen_so = home + "/kernels/libgeneric.so";
+    if (!fs::exists(ref_so)) {
+        ARTIFACT_MISSING("libref.so under RAD_MATRIX_HOME/kernels");
+        return;
+    }
+    Registry reg;
+    reg.set_skip_open(true);
+    int ord = 0;
+    if (fs::exists(gen_so)) REQUIRE_EQ(reg.load_plugin(gen_so, ord++), RAD_OK);
+    REQUIRE_EQ(reg.load_plugin(ref_so, ord++), RAD_OK);
+    const fs::path adir = fs::path(home) / "architectures";
+    for (const char* stem : { "u2net", "realplksr", "gptoss" }) {
+        const fs::path so = adir / (std::string(stem) + ".so");
+        REQUIRE(fs::exists(so));
+        REQUIRE_EQ(reg.load_plugin(so.string(), ord++), RAD_OK);
+    }
+    REQUIRE(reg.check_complete() >= 0);
+
+    auto find_arch = [&](const char* stem) -> const Plugin* {
+        for (const Plugin& p : reg.plugins())
+            if (p.kind == RAD_PLUGIN_ARCH && (p.file == stem || p.name == stem)) return &p;
+        return nullptr;
+    };
+
+    /* 1. u2net (IS-Net 1024): per-conv col buffer and per-level feature maps keep max buffer
+     *    <= 650 MiB and packed arena < 1.6 GiB (down from 4.83 GiB b_col alone), and negative
+     *    slot_base is rejected. */
+    if (const Plugin* ap = find_arch("u2net")) {
+        REQUIRE(ap->arch_declare != nullptr);
+        RadModelMeta base{};
+        base.arch_id = "u2net";
+        base.name = "test-isnet-1024";
+        MetaKV mk(base);
+        mk.set("u2net.side", "1024").set("u2net.in", "3").set("u2net.conv_in", "64")
+          .set("u2net.stage1.mid", "32").set("u2net.stage1.out", "64")
+          .set("u2net.stage2.mid", "32").set("u2net.stage2.out", "128")
+          .set("u2net.stage3.mid", "64").set("u2net.stage3.out", "256")
+          .set("u2net.stage4.mid", "128").set("u2net.stage4.out", "512")
+          .set("u2net.stage5.mid", "256").set("u2net.stage5.out", "512")
+          .set("u2net.stage6.mid", "256").set("u2net.stage6.out", "512")
+          .set("u2net.stage5d.mid", "256").set("u2net.stage5d.out", "512")
+          .set("u2net.stage4d.mid", "128").set("u2net.stage4d.out", "256")
+          .set("u2net.stage3d.mid", "64").set("u2net.stage3d.out", "128")
+          .set("u2net.stage2d.mid", "32").set("u2net.stage2d.out", "64")
+          .set("u2net.stage1d.mid", "16").set("u2net.stage1d.out", "64");
+        RadBuildCtx ctx{};
+        ctx.world_size = 1;
+        ctx.max_tok = 1024 * 1024;
+        ctx.max_seqs = 1;
+        ctx.max_ctx = 1024 * 1024;
+        Builder b(reg, *mk.meta(), ctx);
+        b.set_instances(false);
+        REQUIRE_EQ(ap->arch_declare(&b, mk.meta(), &ctx), RAD_OK);
+        REQUIRE_EQ(b.finish(), RAD_OK);
+        const Program& P = b.program();
+        int64_t max_buf = 0;
+        for (const BufferInfo& bi : P.buffers) max_buf = std::max(max_buf, bi.bytes);
+        CHECK(max_buf > 0 && max_buf <= 650LL * 1024 * 1024);
+        CHECK(P.arena_bytes > 0 && P.arena_bytes < 1600LL * 1024 * 1024);
+
+        RadBuildCtx bad = ctx;
+        bad.slot_base = -4;
+        Builder b_bad(reg, *mk.meta(), bad);
+        b_bad.set_instances(false);
+        CHECK_EQ(ap->arch_declare(&b_bad, mk.meta(), &bad), RAD_E_INVAL);
+    }
+
+    /* 2. realplksr: LayerNorm blocks fuse residual add into refine (0 add ops); GroupNorm blocks
+     *    declare group_norm after refine and before add; negative slot_base is rejected. */
+    if (const Plugin* ap = find_arch("realplksr")) {
+        REQUIRE(ap->arch_declare != nullptr);
+        for (bool layer : { true, false }) {
+            RadModelMeta base{};
+            base.arch_id = "realplksr";
+            base.name = "test-realplksr";
+            MetaKV mk(base);
+            mk.set("plk.scale", "4").set("plk.blocks", "2").set("plk.dim", "64")
+              .set("plk.mlp", "128").set("plk.pdim", "16").set("plk.kernel", "17")
+              .set("plk.last", "4").set("plk.norm", layer ? "layer" : "group");
+            RadBuildCtx ctx{};
+            ctx.world_size = 1;
+            ctx.max_tok = 256 * 256;
+            ctx.max_seqs = 1;
+            ctx.max_ctx = 256 * 256;
+            Builder b(reg, *mk.meta(), ctx);
+            b.set_instances(false);
+            REQUIRE_EQ(ap->arch_declare(&b, mk.meta(), &ctx), RAD_OK);
+            REQUIRE_EQ(b.finish(), RAD_OK);
+            const Program& P = b.program();
+            int n_add = 0, n_gn = 0;
+            for (size_t i = 0; i < P.ops.size(); ++i) {
+                if (P.ops[i].op == "add") ++n_add;
+                if (P.ops[i].op == "group_norm") {
+                    ++n_gn;
+                    REQUIRE(i > 0 && i + 1 < P.ops.size());
+                    CHECK_EQ(P.ops[i - 1].op, std::string("gemm_nt_bias"));
+                    CHECK_EQ(P.ops[i + 1].op, std::string("add"));
+                }
+            }
+            CHECK_EQ(n_add, layer ? 0 : 2);
+            CHECK_EQ(n_gn, layer ? 0 : 2);
+        }
+        RadModelMeta base{};
+        base.arch_id = "realplksr";
+        RadBuildCtx bad{};
+        bad.world_size = 1;
+        bad.slot_base = -4;
+        Builder b_bad(reg, base, bad);
+        b_bad.set_instances(false);
+        CHECK_EQ(ap->arch_declare(&b_bad, &base, &bad), RAD_E_INVAL);
+    }
+
+    /* 3. gptoss: probe reports shape_probe_ok=1, TP2 non-divisible vocab sets explicit shard
+     *    spans, sparse tail gathers before final rmsnorm, and negative slot_base is rejected. */
+    if (const Plugin* ap = find_arch("gptoss")) {
+        REQUIRE(ap->arch_declare != nullptr && ap->arch_probe != nullptr);
+        RadModelMeta base{};
+        base.arch_id = "gptoss";
+        base.name = "test-gptoss";
+        base.n_layers = 2;
+        base.n_embd = 2880;
+        base.n_ff = 2880;
+        base.n_head = 64;
+        base.n_head_kv = 8;
+        base.head_dim = 64;
+        base.n_vocab = 201089;
+        base.n_ctx_train = 4096;
+        base.n_expert = 4;
+        base.n_expert_used = 2;
+        base.rms_eps = 1e-5f;
+        base.rope_theta = 150000.0f;
+        base.rope_scale = 1.0f;
+        MetaKV mk(base);
+
+        RadArchProbe pr{};
+        REQUIRE_EQ(ap->arch_probe(mk.meta(), &pr), RAD_OK);
+        CHECK_EQ(pr.shape_probe_ok, 1);
+
+        RadBuildCtx ctx{};
+        ctx.rank = 0;
+        ctx.world_size = 2;
+        ctx.max_tok = 64;
+        ctx.max_seqs = 4;
+        ctx.max_ctx = 512;
+        auto plain_bf16 = [](const std::string&, const Program&, WeightSource* out) -> int {
+            out->enc = rad_enc_plain(RAD_BF16);
+            out->rank = 0;
+            return RAD_OK;
+        };
+        Builder b(reg, *mk.meta(), ctx);
+        b.set_instances(false);
+        b.set_allow_unsized_sources(true);
+        b.set_sources(plain_bf16);
+        REQUIRE_EQ(ap->arch_declare(&b, mk.meta(), &ctx), RAD_OK);
+        REQUIRE_EQ(b.finish(), RAD_OK);
+        const Program& P = b.program();
+
+        bool saw_tok_span = false, saw_lm_span = false;
+        for (const WeightInfo& wi : P.weights) {
+            if (wi.name == "token_embd.weight") {
+                saw_tok_span = true;
+                CHECK(wi.shard_hi > wi.shard_lo);
+            }
+            if (wi.name == "output.weight") {
+                saw_lm_span = true;
+                CHECK(wi.shard_hi > wi.shard_lo);
+            }
+        }
+        CHECK(saw_tok_span && saw_lm_span);
+
+        int gather_idx = -1, last_rms_idx = -1, logits_idx = -1;
+        for (size_t i = 0; i < P.ops.size(); ++i) {
+            if (P.ops[i].op == "gather_rows") gather_idx = (int)i;
+            if (P.ops[i].op == "rmsnorm") last_rms_idx = (int)i;
+            if (P.ops[i].op == "logits_gemm") logits_idx = (int)i;
+        }
+        REQUIRE(gather_idx >= 0 && last_rms_idx >= 0 && logits_idx >= 0);
+        CHECK(gather_idx < last_rms_idx);
+        CHECK(last_rms_idx < logits_idx);
+
+        RadBuildCtx pctx = ctx;
+        pctx.shape_probe = 1;
+        Builder bp(reg, *mk.meta(), pctx);
+        bp.set_instances(false);
+        bp.set_allow_unsized_sources(true);
+        bp.set_sources(plain_bf16);
+        CHECK_EQ(ap->arch_declare(&bp, mk.meta(), &pctx), RAD_OK);
+
+        RadBuildCtx bad = ctx;
+        bad.slot_base = -4;
+        Builder b_bad(reg, *mk.meta(), bad);
+        b_bad.set_instances(false);
+        CHECK_EQ(ap->arch_declare(&b_bad, mk.meta(), &bad), RAD_E_INVAL);
     }
 }
 

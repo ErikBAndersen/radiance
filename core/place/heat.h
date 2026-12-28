@@ -19,13 +19,12 @@
  *
  * ---- why LFU with decay ------------------------------------------------------------------------
  *
- * In routing-trace replays, runtime placement beats static profile placement by a wide margin, and
- * the move rate bounds it, not the ranking: at the same swaps a step, an oracle that knows every
- * future routing scores no better (78.0% vs 78.4% at 64 swaps a step, Qwen3.8-Flash-Next TP1, 40%
- * of experts resident). Unrestricted Belady reaches 92% only by admitting every miss at once, which
- * here would copy again bytes the GEMM just streamed. The levers are the move budget
- * (RAD_PLACE_MOVES_PER_STEP), the slots behind it, and keeping a prompt's routing from swamping the
- * answer's (HeatParams::credit_cap), not the decay constant or the guards.
+ * Runtime placement beats static profile placement by a wide margin, and at a fixed per-step move
+ * budget the move rate bounds hit rate rather than the ranking heuristic itself. Unrestricted
+ * offline-optimal caching only wins further by admitting every miss immediately, which here would
+ * copy bytes the GEMM just streamed. The primary levers are the move budget
+ * (RAD_PLACE_MOVES_PER_STEP), the free slots behind it, and keeping a prompt's routing from
+ * swamping the decode working set (HeatParams::credit_cap).
  */
 #pragma once
 #include "planner.h"
@@ -40,9 +39,8 @@ namespace rad {
 struct HeatParams {
     /* Applied to a layer's whole plane each time its histogram is credited. Every layer is
      * credited once a step, so planes decay in lockstep and heats stay comparable across layers,
-     * which the global ranking needs. 0.95 is a half-life of about 14 steps; 0.985 is ~46 steps,
-     * which cuts ERNIE-5.5 warm decode readmit thrash (67% -> 58%, -33% H2D/D2H) with no warm
-     * decode regression while staying responsive across prompts. */
+     * which the global ranking needs. 0.985 is a half-life of ~46 steps, curbing warm-decode
+     * readmit churn while remaining responsive across prompt shifts. */
     float decay = 0.985f;
 
     /* Promote only when the candidate beats the victim by this ratio, so the two ends of the
@@ -72,23 +70,20 @@ struct HeatParams {
     /* The most one histogram credits, in selections; a larger histogram is scaled to this total.
      * Decode routes a few rows a sequence and stays under it. A prefill chunk routes thousands
      * and would otherwise make the resident set the prompt's for dozens of steps, while prefill
-     * gains little from residency (a chunk reads nearly every expert; the stager copies the rest).
-     * Mixed-workload replay, Qwen3.8-Flash-Next TP1: decode hit rate 77.3% uncapped, 78.9% at
-     * 1024, 79.0% at 512 or 256. */
+     * gains little from residency (a chunk reads nearly every expert; the stager copies the rest). */
     float credit_cap = 512.0f;
 
     /* Dispatches to watch before moving anything. 0, because min_gain already requires
-     * `hot >= cold*hysteresis + 1.5`, which against a zero-heat victim is two tokens agreeing in
-     * one dispatch; a warmup only delays convergence. */
+     * `hot >= cold*hysteresis + min_gain`, which against a zero-heat victim requires multiple
+     * agreeing selections; an additional warmup only delays convergence. */
     int warmup_dispatches = 0;
 
-    /* The hot VRAM cache's admission bar: the heat at which the file stager
-     * may read a routed expert into a slab slot permanently instead of its per-pass buffer.
-     * Absolute, not relative to a victim: admission happens when the unit is read anyway, and the
-     * shadow slots are the budget. A value near min_gain (1.5) admits anything routed twice
-     * lately and churns; 8 is roughly two consistently-routed steps of the verify union at
-     * MTP-d3, well above an occasional expert's credit of one or two. Eviction is free (the
-     * container is ground truth), so the cost of an admission mistake is one future re-read. */
+    /* The hot VRAM cache's admission bar: the heat at which the file stager may read a routed
+     * expert into a slab slot permanently instead of its per-pass buffer. Absolute, not relative
+     * to a victim: admission happens when the unit is read anyway, and the shadow slots are the
+     * budget. A value near min_gain (2.5) admits transient experts and churns; 8 corresponds to
+     * repeated routing across consecutive steps. Eviction is free (the container is ground truth),
+     * so the cost of an admission mistake is one future re-read. */
     float admit_heat = 8.0f;
 };
 
@@ -360,14 +355,19 @@ private:
     std::vector<int32_t> cls_layer_busy_res_;
     std::vector<int32_t> cls_total_res_;
     std::vector<int32_t> cls_active_layers_;
+    std::vector<int32_t> cls_floor_seen_;
+    int32_t cls_layer_floor(int32_t c) const {
+        if (c < 0 || params_.layer_floor_frac <= 0.0f) return 0;
+        const int32_t active = cls_active_layers_[(size_t)c];
+        if (active < 2) return 0;
+        return (int32_t)((float)cls_total_res_[(size_t)c] *
+                         params_.layer_floor_frac / (float)active);
+    }
     bool layer_can_demote(int32_t c, int32_t l) const {
         if (c < 0 || l < 0 || l >= n_layer_ || params_.layer_floor_frac <= 0.0f) return true;
-        const int32_t active = cls_active_layers_[(size_t)c];
-        if (active < 2) return true;
-        const int32_t floor = (int32_t)((float)cls_total_res_[(size_t)c] *
-                                        params_.layer_floor_frac / (float)active);
+        if (cls_active_layers_[(size_t)c] < 2) return true;
         const size_t idx = (size_t)c * (size_t)n_layer_ + (size_t)l;
-        return (cls_layer_res_[idx] - cls_layer_busy_res_[idx]) > floor;
+        return (cls_layer_res_[idx] - cls_layer_busy_res_[idx]) > cls_layer_floor(c);
     }
     /* A swap stays inside one slab class: each half uses a slot of its own class, so a pair across
      * classes would drain one class's spare slots into the other's until promotions starve. A rank
@@ -378,8 +378,8 @@ private:
     int32_t              n_cls_ = 1;
     /* step()'s two ends of the ranking, `moves_per_step` entries a class, kept between calls so a
      * step allocates nothing. */
-    std::vector<HeatRanked> rank_hot_, rank_cold_;
-    std::vector<int32_t>    n_hot_, n_cold_, m_of_;
+    std::vector<HeatRanked> rank_hot_, rank_cold_, layer_cold_;
+    std::vector<int32_t>    n_hot_, n_cold_, m_of_, mc_of_, n_lc_, cap_lc_;
     /* Per slot, its lowest movable unit index: the bound step()'s layer screen needs on a tie. */
     std::vector<int32_t> min_unit_;
 

@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -295,6 +296,270 @@ TEST(planner_host_runs_are_contiguous) {
     }
 }
 
+TEST(layer_offload_h3_full_chain_from_budget_to_stager) {
+    /* End-to-end layer_offload path: a synthetic H3-shaped program where statics + activation
+     * arena overrun a 32 GiB card (19.9 GiB arena, 14.30 GiB statics, no KV groups). The budget
+     * clamps the statics to the claimable and hands the planner the resolved pool; the planner
+     * keeps the DiT trunk resident and streams the once-per-request VAE/audio tail into the host
+     * pool; the LayerStager binds over the spilled layers. */
+    constexpr int64_t MiB = 1 << 20;
+    constexpr int64_t GiB = 1024 * MiB;
+    constexpr int kDiT = 50, kVAE = 12, kAud = 3;
+
+    Config c = base_config();
+    c.placement = "layer_offload";
+    c.gpu_headroom_mib = 96;
+    c.host_pool_mib = 16384;
+
+    VramFacts f{};
+    f.capacity    = 32 * GiB;
+    f.free        = f.capacity - 700 * MiB;
+    f.arena       = (int64_t)(19.9 * (double)GiB);
+    f.staging     = 64 * MiB;
+    f.n_queues    = 2;
+    f.queue_bytes = 33 * MiB;
+    f.kv_ceiling  = 0;
+    f.kv_one      = 0;
+    f.statics     = (int64_t)(14.30 * (double)GiB);
+    f.experts     = 0;
+    VramBudget b;
+    CHECK_EQ(vram_budget_resolve(c, { f }, &b), (int)RAD_OK);
+    /* The pool is sized for the SPILLED footprint: the whole claimable, not the full statics,
+     * and the cache keeps its one-MiB floor (no dead pool). */
+    CHECK(b.statics < (int64_t)(14.30 * (double)GiB));
+    CHECK_EQ(c.vram_kv_mib, 1ll);
+    CHECK_EQ(c.vram_weights_mib, (b.claimable + MiB - 1) / MiB);
+
+    Fixture fx;
+    fx.prog.generator.layout = 1;
+    const rad_weight patch = fx.weight("patch_embed.weight", 64 * MiB, RAD_ACCESS_PER_TOKEN, -1, -1);
+    fx.op("patch_embed", {patch}, false);
+    for (int l = 0; l < kDiT; ++l) {
+        const rad_weight w =
+            fx.weight("dit." + std::to_string(l) + ".weight", 192 * MiB, RAD_ACCESS_PER_TOKEN, l, -1);
+        fx.op("dit" + std::to_string(l), {w}, false);
+    }
+    for (int l = 0; l < kVAE; ++l) {
+        const rad_weight w = fx.weight("vae." + std::to_string(l) + ".weight",
+                                      384 * MiB, RAD_ACCESS_RARE, kDiT + l, -1);
+        fx.op("vae" + std::to_string(l), {w}, false);
+    }
+    for (int l = 0; l < kAud; ++l) {
+        const rad_weight w = fx.weight("aud." + std::to_string(l) + ".weight",
+                                      100 * MiB, RAD_ACCESS_RARE, 200 + l, -1);
+        fx.op("aud" + std::to_string(l), {w}, false);
+    }
+
+    /* The planner runs against the pool the budget resolved -- not a hand-picked number. */
+    PlannerInput pin{&fx.prog, &c, 0, 1, nullptr, 0};
+    Planner planner(pin);
+    Plan p;
+    CHECK_OK(planner.plan(&p));
+    CHECK_EQ((int)p.strategy, (int)Strategy::LayerOffload);
+    int dit_hosted = 0, vae_hosted = 0, aud_hosted = 0;
+    for (size_t w = 1; w < fx.prog.weights.size(); ++w) {
+        const int32_t u = p.unit_of_weight[w];
+        if (u < 0 || p.units[(size_t)u].tier != Tier::HostPinned) continue;
+        const std::string n = fx.prog.weights[w].name;
+        if (n.rfind("dit.", 0) == 0) ++dit_hosted;
+        if (n.rfind("vae.", 0) == 0) ++vae_hosted;
+        if (n.rfind("aud.", 0) == 0) ++aud_hosted;
+    }
+    /* The DiT trunk -- what runs every step -- stays resident; the once-per-request tail
+     * streams. At this geometry the pool holds all of it; a larger arena (21 chunks) shrinks the
+     * pool until DiT layers themselves join the spill. */
+    CHECK_EQ(dit_hosted, 0);
+    CHECK_EQ(aud_hosted, kAud);
+    CHECK_EQ(vae_hosted, kVAE - 2);
+    CHECK(p.totals.bytes[(int)Tier::HostPinned] <= (int64_t)16384 * MiB);
+
+    MoverRig rig;
+    CHECK_OK(rig.init(fx.prog, p));
+    LayerStager lst;
+    CHECK_OK(lst.init(fx.prog, p, &rig.m));
+    CHECK(lst.enabled());
+    CHECK_EQ(lst.n_layers(), (size_t)(kVAE - 2 + kAud));
+}
+
+TEST(h3_host_pinned_decoders_fit_the_992_14ch_arena) {
+    /* End-to-end host-pinned decoder placement. The video VAE and the audio codec declare every
+     * weight RAD_ACCESS_PER_REQUEST, so --vision-tower-placement ram pins them in the host pool
+     * and the card's statics are the DiT alone. At 992^2@14ch@24-step (17.89 GiB arena on a
+     * 31.86 GiB card, no KV groups), the DiT statics fit the claimable with room to spare: no
+     * clamp, no layer_offload cut, zero staged layers. The budget's statics lose the tower bytes
+     * exactly as Engine::plan does (it subtracts tower_pin_bytes from the facts when the towers
+     * resolve Ram). */
+    constexpr int64_t GiB = 1024 * MiB;
+    constexpr int kDiT = 50;
+    /* Representative per-group sizes: the DiT trunk + model-level weights (PER_TOKEN statics)
+     * sum to ~9.45 GiB, the video VAE is ~4.52 GiB, and the audio codec ~0.24 GiB. */
+    constexpr int64_t kPatch = 64 * MiB;        /* the model-level unit */
+    constexpr int64_t kLayer = 192 * MiB;       /* 50 DiT blocks x 192 MiB */
+    constexpr int64_t kVAE = 4625 * MiB;        /* video VAE decoder unit */
+    constexpr int64_t kAud = 248 * MiB;         /* audio codec decoder unit */
+
+    Fixture fx;
+    fx.prog.generator.layout = 1;
+    const rad_weight patch =
+        fx.weight("dit.patch_embed.weight", kPatch, RAD_ACCESS_PER_TOKEN, -1, -1);
+    fx.op("patch_embed", {patch}, false);
+    for (int l = 0; l < kDiT; ++l) {
+        const rad_weight w =
+            fx.weight("dit." + std::to_string(l) + ".weight", kLayer, RAD_ACCESS_PER_TOKEN, l, -1);
+        fx.op("dit" + std::to_string(l), {w}, false);
+    }
+    /* The decoders: one unit each, read once per chunk at the end of the decode. */
+    const rad_weight vae = fx.weight("vae.decoder.weight", kVAE, RAD_ACCESS_PER_REQUEST, 3000, -1);
+    fx.op("vae_decode", {vae}, false);
+    const rad_weight aud = fx.weight("aud.codec.weight", kAud, RAD_ACCESS_PER_REQUEST, 3100, -1);
+    fx.op("aud_decode", {aud}, false);
+
+    /* The footprint splits the way the engine reads it: the decoders are tower bytes, and the
+     * budget's statics -- the DiT -- are what is left after tower_pin_bytes comes off. */
+    WeightFootprint wf;
+    weight_footprint(fx.prog, &wf, TablePlacement::Vram, TablePlacement::Disk, false, true);
+    CHECK_EQ(wf.tower, kVAE + kAud);
+    const int64_t statics = wf.statics - tower_pin_bytes(wf, TablePlacement::Ram);
+    CHECK_EQ(statics, kPatch + (int64_t)kDiT * kLayer);
+
+    /* The budget at the real geometry: nothing clamped (the statics fit the claimable), the
+     * weights pool holds the DiT with the elastic to spare, and no W-style warning fires. */
+    Config c = base_config();
+    c.gpu_headroom_mib = 96;
+    c.host_pool_mib = 16384;
+    c.tower_placement = TablePlacement::Ram;
+    c.tower_resolved = TablePlacement::Ram;
+    c.tower_host_mib = (kVAE + kAud) / MiB;     /* the resolver's room beside the pool */
+    VramFacts f{};
+    f.capacity    = (int64_t)(31.86 * (double)GiB);
+    f.free        = f.capacity - 700 * MiB;
+    f.arena       = (int64_t)(17.89 * (double)GiB);
+    f.staging     = 64 * MiB;
+    f.n_queues    = 2;
+    f.queue_bytes = 33 * MiB;
+    f.kv_ceiling  = 0;
+    f.kv_one      = 0;
+    f.statics     = statics;
+    f.experts     = 0;
+    VramBudget b;
+    CHECK_EQ(vram_budget_resolve(c, { f }, &b), (int)RAD_OK);
+    CHECK_EQ(b.statics, statics);               /* nothing clamped */
+    CHECK(b.weights >= statics);
+    /* Statics + fixed terms + arena fit the card with headroom to spare: exact remainder for a
+     * 31.86 GiB card, 700 MiB held, 16 MiB drift, 96 MiB headroom, 64 MiB staging, 2 x 33 MiB
+     * queues, 17.89 GiB arena, and 9664 MiB DiT is 3878976225 bytes (~3.61 GiB). */
+    const int64_t fixed = b.already_held + b.drift + b.headroom + b.staging + b.queues;
+    CHECK(fixed + f.arena + statics <= f.capacity);
+    CHECK_EQ(f.capacity - fixed - f.arena - statics, (int64_t)3878976225);
+
+    /* The plan at the target arena: the DiT resident, the decoders pinned, nothing staged --
+     * under auto placement and equally under layer_offload (its early return when the unpinned
+     * total fits the pool). */
+    for (const char* placement : { "auto", "layer_offload" }) {
+        c.placement = placement;
+        Plan p;
+        CHECK_OK(run_plan(fx.prog, c, &p));
+        CHECK_EQ((int)p.strategy,
+                 placement[0] == 'a' ? (int)Strategy::AllVram : (int)Strategy::LayerOffload);
+        int dit = 0, pinned = 0, staged = 0;
+        for (size_t w = 1; w < fx.prog.weights.size(); ++w) {
+            const int32_t u = p.unit_of_weight[w];
+            REQUIRE(u >= 0);
+            const MoveUnit& mu = p.units[(size_t)u];
+            const std::string n = fx.prog.weights[w].name;
+            if (mu.site == Site::DeviceStaged) ++staged;
+            if (n.rfind("dit.", 0) == 0) {
+                CHECK_EQ((int)mu.tier, (int)Tier::VRAM);
+                ++dit;
+            }
+            if (n.rfind("vae.", 0) == 0 || n.rfind("aud.", 0) == 0) {
+                CHECK_EQ((int)mu.tier, (int)Tier::HostPinned);
+                CHECK_EQ((int)mu.site, (int)Site::DeviceZeroCopy);
+                ++pinned;
+            }
+        }
+        CHECK_EQ(dit, kDiT + 1);
+        CHECK_EQ(pinned, 2);
+        CHECK_EQ(staged, 0);
+        CHECK_EQ(p.tower_host_bytes, kVAE + kAud);
+        CHECK_EQ(p.forced_host_used, kVAE + kAud);
+        CHECK(p.totals.bytes[(int)Tier::HostPinned] <= (int64_t)16384 * MiB);
+
+        MoverRig rig;
+        CHECK_OK(rig.init(fx.prog, p));
+        LayerStager lst;
+        CHECK_OK(lst.init(fx.prog, p, &rig.m));
+        CHECK(!lst.enabled());
+        CHECK_EQ(lst.n_layers(), (size_t)0);
+    }
+}
+
+TEST(layer_offload_spills_an_h3_shaped_kvless_generator) {
+    /* An H3-shaped program: a dense DiT trunk with no KV and no experts -- model-level units, 50
+     * DiT layers, then VAE layers, then audio layers, all run once each in that order. The budget
+     * clamps statics to claimable (11449 MiB pool for a 19.9 GiB arena on a 32 GiB card with
+     * 14.30 GiB of statics); this is what the planner must spill against, and the LayerStager
+     * must stage the spill. */
+    constexpr int kDiT = 50, kVAE = 12, kAud = 3;
+    Fixture f;
+    f.prog.generator.layout = 1;
+    const rad_weight patch = f.weight("patch_embed.weight", 64 * MiB, RAD_ACCESS_PER_TOKEN, -1, -1);
+    f.op("patch_embed", {patch}, false);
+    for (int l = 0; l < kDiT; ++l) {
+        const rad_weight w =
+            f.weight("dit." + std::to_string(l) + ".weight", 192 * MiB, RAD_ACCESS_PER_TOKEN, l, -1);
+        f.op("dit" + std::to_string(l), {w}, false);
+    }
+    for (int l = 0; l < kVAE; ++l) {
+        const rad_weight w = f.weight("vae." + std::to_string(l) + ".weight",
+                                      384 * MiB, RAD_ACCESS_RARE, kDiT + l, -1);
+        f.op("vae" + std::to_string(l), {w}, false);
+    }
+    for (int l = 0; l < kAud; ++l) {
+        const rad_weight w = f.weight("aud." + std::to_string(l) + ".weight",
+                                      100 * MiB, RAD_ACCESS_RARE, 200 + l, -1);
+        f.op("aud" + std::to_string(l), {w}, false);
+    }
+
+    /* The on-card minimum for a fleet to grant: the model-level unit plus the two-slot staging
+     * ring of the three layer slab classes (192, 384 and 100 MiB a unit). */
+    WeightFootprint wf;
+    weight_footprint(f.prog, &wf, TablePlacement::Vram, TablePlacement::Disk, false, true);
+    CHECK_EQ(wf.spill_floor,
+             (int64_t)(64 * MiB) + (int64_t)RAD_PLACE_STAGE_RING * (192 + 384 + 100) * MiB +
+                 3 * RAD_ALIGN_UNIT);
+
+    Config cfg = make_config("layer_offload", 11449, 8192);
+    Plan p;
+    CHECK_OK(run_plan(f.prog, cfg, &p));
+    const int64_t vramb = p.totals.bytes[(int)Tier::VRAM] + p.slab_overhead;
+    CHECK_EQ((int)p.strategy, (int)Strategy::LayerOffload);
+    /* The DiT trunk stays resident (it is what runs every step); the once-per-request VAE and
+     * audio tails spill. The spilled set is the execution-order suffix, and the cut lands inside
+     * the VAE because the ring reserve makes the pool keep the first VAE layer. */
+    int dit_hosted = 0, vae_hosted = 0, aud_hosted = 0;
+    for (size_t w = 1; w < f.prog.weights.size(); ++w) {
+        const int32_t u = p.unit_of_weight[w];
+        if (u < 0 || p.units[(size_t)u].tier != Tier::HostPinned) continue;
+        const std::string n = f.prog.weights[w].name;
+        if (n.rfind("dit.", 0) == 0) ++dit_hosted;
+        if (n.rfind("vae.", 0) == 0) ++vae_hosted;
+        if (n.rfind("aud.", 0) == 0) ++aud_hosted;
+    }
+    CHECK_EQ(dit_hosted, 0);
+    CHECK_EQ(aud_hosted, kAud);
+    CHECK_EQ(vae_hosted, kVAE - 2);
+    CHECK(vramb <= (int64_t)11449 * MiB);
+
+    /* The LayerStager binds over the same plan: the spilled layers prefetch two at a time. */
+    MoverRig rig;
+    CHECK_OK(rig.init(f.prog, p));
+    LayerStager lst;
+    CHECK_OK(lst.init(f.prog, p, &rig.m));
+    CHECK(lst.enabled());
+    CHECK_EQ(lst.n_layers(), (size_t)(kVAE - 2 + kAud));
+}
+
 TEST(planner_stages_when_no_host_kernel_resolved) {
     /* As above but with no RAD_DOMAIN_HOST kernel resolved, so the host site is unavailable and
      * the spilled bytes get a different site: tier and site are independent. */
@@ -324,6 +589,84 @@ TEST(planner_stages_when_no_host_kernel_resolved) {
     for (size_t i = 1; i < p.prefetch.size(); ++i)
         CHECK(p.prefetch[i - 1].at_op <= p.prefetch[i].at_op);
     CHECK(p.prefetch[0].at_op > 0);
+}
+
+/* Probe a dense placement floor quietly; returns the floor bytes and the call status. */
+static int64_t floor_probe(const Program& prog, const Config& c, int* rc, std::string* why) {
+    PlannerInput in{&prog, &c, 0, 1, nullptr, 0};
+    in.quiet = true;
+    int64_t floor = 0;
+    *rc = Planner(in).placement_vram_floor(c, &floor, why);
+    return floor;
+}
+
+/* The fleet grant asks for the placement floor, not the pre-placement static bytes: with a
+ * host pool able to hold five of eight spilled layers, the least weights budget is four MiB. */
+TEST(placement_floor_subtracts_host_offloaded_static_layers) {
+    Fixture f;
+    build_dense(f, 8, 1 * MiB, /*host_kernel=*/true);
+    for (const char* pl : { "auto", "layer_offload" }) {
+        Config c = make_config(pl, 0, 5);            /* 9 MiB static, host pool 5 MiB */
+        int rc; std::string why;
+        const int64_t floor = floor_probe(f.prog, c, &rc, &why);
+        CHECK_OK(rc);
+        CHECK_EQ(floor, 4 * MiB);
+        CHECK(floor < 9 * MiB);
+    }
+
+    Config at = make_config("auto", 4, 5);
+    Plan p;
+    CHECK_OK(run_plan(f.prog, at, &p));
+    CHECK(p.strategy == Strategy::LayerOffload);
+    CHECK(p.fits());
+    CHECK_EQ(p.totals.bytes[(int)Tier::VRAM], 4 * MiB);
+    CHECK_EQ(p.totals.bytes[(int)Tier::HostPageable], 5 * MiB);
+    CHECK_EQ(p.slab_overhead, (int64_t)0);
+    CHECK(p.totals.bytes[(int)Tier::VRAM] + p.slab_overhead <= p.vram_budget);
+
+    /* One MiB below the floor spills six layers into a five-MiB host pool: DID NOT FIT. */
+    Config below = make_config("auto", 3, 5);
+    Plan q;
+    CHECK_EQ(run_plan(f.prog, below, &q), (int)RAD_E_NOMEM);
+    CHECK(!q.fits());
+}
+
+/* Without host kernels the spilled layers need the staging ring, so the floor includes it:
+ * true bytes 6 MiB + 4096; whole-MiB budget => 7 MiB. */
+TEST(placement_floor_counts_the_staging_ring_for_hostless_layers) {
+    Fixture f;
+    build_dense(f, 8, 1 * MiB, /*host_kernel=*/false);
+    Config c = make_config("auto", 0, 5);
+    int rc; std::string why;
+    CHECK_EQ(floor_probe(f.prog, c, &rc, &why), 7 * MiB);
+    CHECK_OK(rc);
+
+    Config at = make_config("auto", 7, 5);
+    Plan p;
+    CHECK_OK(run_plan(f.prog, at, &p));
+    CHECK(p.strategy == Strategy::LayerOffload);
+    CHECK(p.fits());
+    CHECK_EQ(p.totals.bytes[(int)Tier::VRAM], 4 * MiB);
+    CHECK_EQ(p.totals.bytes[(int)Tier::HostPinned], 5 * MiB);
+    CHECK_EQ(p.slab_overhead, (int64_t)RAD_PLACE_STAGE_RING * MiB + RAD_ALIGN_UNIT);
+    CHECK(p.totals.bytes[(int)Tier::VRAM] + p.slab_overhead <= p.vram_budget);
+
+    Config below = make_config("auto", 6, 5);
+    Plan q;
+    CHECK_EQ(run_plan(f.prog, below, &q), (int)RAD_E_NOMEM);
+}
+
+/* Routed experts are priced by the expert floor/kv-one terms, not a dense layer floor. */
+TEST(placement_floor_refuses_routed_expert_models) {
+    Fixture f;
+    std::vector<rad_weight> ex;
+    build_moe(f, 4, 1 * MiB, &ex);
+    Config c = make_config("auto", 64, 64);
+    int rc; std::string why;
+    const int64_t floor = floor_probe(f.prog, c, &rc, &why);
+    CHECK_EQ(rc, (int)RAD_E_INVAL);
+    CHECK_EQ(floor, (int64_t)0);
+    CHECK(!why.empty());
 }
 
 TEST(planner_shards_under_world_size_2) {
@@ -2132,9 +2475,9 @@ struct Loan {
     static constexpr int64_t kUnitTokens = 16;
     void* mem = nullptr;
     std::vector<LoanStrip> strips;
-    Loan() {
-        mem = rad_dev_alloc(2 * kStrip, RAD_MEM_DEVICE);
-        for (int k = 0; k < 2; ++k) {
+    explicit Loan(int n_strips = 2) {
+        mem = rad_dev_alloc(n_strips * kStrip, RAD_MEM_DEVICE);
+        for (int k = 0; k < n_strips; ++k) {
             LoanStrip st;
             st.top = (char*)mem + (k + 1) * kStrip;
             st.bytes = kStrip;
@@ -2145,7 +2488,8 @@ struct Loan {
     }
     ~Loan() { if (mem) rad_dev_free(mem, RAD_MEM_DEVICE); }
     bool inside(const void* p) const {
-        return (const char*)p >= (const char*)mem && (const char*)p < (const char*)mem + 2 * kStrip;
+        return (const char*)p >= (const char*)mem &&
+               (const char*)p < (const char*)mem + (int64_t)strips.size() * kStrip;
     }
     /* Everything the stretches can hold. */
     static constexpr int64_t kAll = kStrip / kUnitBytes * kUnitTokens;
@@ -2207,6 +2551,63 @@ struct LoanRig {
         return m.residency()->lookup(hf.plan.units[(size_t)u].weights.front())->ptr;
     }
 };
+
+int expert_class_with_stride(const Plan& plan, int64_t stride) {
+    for (size_t c = 0; c < plan.classes.size(); ++c)
+        if (plan.classes[c].kind == 2 && plan.classes[c].stride == stride) return (int)c;
+    return -1;
+}
+
+std::vector<Swap> demand_for_class(const Plan& plan, int klass, int n) {
+    std::vector<int32_t> promote, demote;
+    for (int32_t u = 0; u < (int32_t)plan.units.size(); ++u) {
+        const MoveUnit& mu = plan.units[(size_t)u];
+        if (mu.slab_class != klass || !mu.movable) continue;
+        if (mu.tier == Tier::HostPinned) promote.push_back(u);
+        else if (mu.tier == Tier::VRAM) demote.push_back(u);
+    }
+    if (n < 0 || promote.empty() || demote.empty()) return {};
+    std::vector<Swap> out;
+    for (int i = 0; i < n; ++i)
+        out.push_back({promote[(size_t)i % promote.size()], demote[(size_t)i % demote.size()]});
+    return out;
+}
+
+void run_demand(Fixture& f, Plan plan, const std::vector<Swap>& demand, int64_t* turnover,
+                std::vector<int64_t>* used) {
+    for (SlabClass& sc : plan.classes) {
+        sc.pooled = false;
+        if (sc.kind == 2) sc.n_shadow = 2;
+    }
+    Loan loan(16);
+    Mover m;
+    MoverConfig mc;
+    mc.turnover_slots = 9;
+    mc.turnover_adaptive = true;
+    mc.turnover_floor = 0;
+    REQUIRE_OK(m.init(f.prog, plan, mc));
+    RadStream compute = nullptr;
+    REQUIRE_OK(rad_stream_create(&compute, 0));
+    REQUIRE_OK(m.bind_compute_stream(compute, 0));
+    REQUIRE_OK(m.lend_from(Mover::kLendKV, loan.strips));
+    REQUIRE_OK(m.set_loan(Mover::kLendKV, Loan::kAll));
+    ComputeWork work;
+    for (int step = 0; step < 604; ++step) {
+        REQUIRE_OK(m.begin_dispatch(step, nullptr));
+        work.run(compute);
+        if (step < 600) m.swap_demand(demand);
+        REQUIRE_OK(m.balance(nullptr));
+    }
+    *turnover = m.turnover_now();
+    used->assign(plan.classes.size(), 0);
+    for (const MoveUnit& mu : plan.units) {
+        if (mu.slab_class < 0 || mu.weights.empty()) continue;
+        const WeightSlot* slot = m.residency()->lookup(mu.weights.front());
+        if (slot && slot->ptr && loan.inside(slot->ptr)) ++(*used)[(size_t)mu.slab_class];
+    }
+    REQUIRE_OK(m.detach_compute());
+    rad_stream_destroy(compute);
+}
 }  /* namespace */
 
 TEST(the_lent_slots_hold_nothing_until_a_loan_covers_them) {
@@ -2294,7 +2695,12 @@ TEST(an_adaptive_turnover_follows_the_swaps_asked_for) {
     CHECK(r.pooled() > slots);
     REQUIRE(slots > 4);
 
-    auto settle = [&](int64_t proposed, int steps) {
+    int klass = -1;
+    for (size_t c = 0; c < r.hf.plan.classes.size(); ++c)
+        if (r.hf.plan.classes[c].kind == 2) { klass = (int)c; break; }
+    REQUIRE(klass >= 0);
+    auto demand = [&](int n) { return demand_for_class(r.hf.plan, klass, n); };
+    auto settle = [&](const std::vector<Swap>& proposed, int steps) {
         for (int k = 0; k < steps; ++k) {
             r.m.swap_demand(proposed);
             CHECK_OK(r.dispatch());
@@ -2305,7 +2711,7 @@ TEST(an_adaptive_turnover_follows_the_swaps_asked_for) {
 
     CHECK_OK(r.m.set_loan(Mover::kLendKV, Loan::kAll));
     for (Deadline dl; (r.m.flex_used_bytes() == 0 || any_busy(r.h, r.hf.plan)) && !dl.passed();) {
-        r.m.swap_demand(0);
+        r.m.swap_demand({});
         CHECK_OK(r.dispatch());
     }
     CHECK_EQ(r.m.turnover_now(), (int64_t)1);
@@ -2313,12 +2719,12 @@ TEST(an_adaptive_turnover_follows_the_swaps_asked_for) {
 
     /* One swap a step, step after step: the mean reaches one, and three steps of it are three. */
     const uint64_t d2h = r.m.stats().d2h_bytes, h2d = r.m.stats().h2d_bytes;
-    settle(1, 600);
+    settle(demand(1), 600);
     CHECK_EQ(r.m.turnover_now(), (int64_t)3);
     CHECK_EQ(r.m.flex_used_bytes(), (slots - 3) * stride);
     CHECK_EQ(r.m.stats().dropped, (uint64_t)2);
     /* Two a step would ask for six: the configured count bounds it. */
-    settle(2, 600);
+    settle(demand(2), 600);
     CHECK_EQ(r.m.turnover_now(), (int64_t)4);
     CHECK_EQ(r.m.flex_used_bytes(), (slots - 4) * stride);
     CHECK_EQ(r.m.stats().dropped, (uint64_t)3);
@@ -2326,7 +2732,7 @@ TEST(an_adaptive_turnover_follows_the_swaps_asked_for) {
     CHECK_EQ(r.m.stats().h2d_bytes, h2d);
 
     /* Quiet again: back to the floor, and the three slots are filled again. */
-    settle(0, 800);
+    settle({}, 800);
     CHECK_EQ(r.m.turnover_now(), (int64_t)1);
     CHECK_EQ(r.m.flex_used_bytes(), (slots - 1) * stride);
     CHECK(r.m.stats().h2d_bytes > h2d);
@@ -2335,9 +2741,77 @@ TEST(an_adaptive_turnover_follows_the_swaps_asked_for) {
     LoanRig s(24);
     s.turnover = 4;
     CHECK_OK(s.build());
-    s.m.swap_demand(0);
+    s.m.swap_demand({});
     CHECK_OK(s.dispatch());
     CHECK_EQ(s.m.turnover_now(), (int64_t)4);
+}
+
+TEST(adaptive_turnover_ignores_classes_without_loan_slots) {
+    Fixture f;
+    const rad_weight embed = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", {embed}, false);
+    const int64_t sizes[] = {1 * MiB, 2 * MiB, 8 * MiB};
+    for (int e = 0; e < 36; ++e) {
+        const rad_weight w = f.weight("blk.0.ffn_gate_exps." + std::to_string(e) + ".weight",
+                                      sizes[e % 3], RAD_ACCESS_CONDITIONAL, 0, e);
+        f.op("moe_gemm", {w}, false);
+    }
+    Config cfg = make_config("expert_tiered", 24, 128);
+    Plan plan;
+    REQUIRE_OK(run_plan(f.prog, cfg, &plan));
+    const int a = expert_class_with_stride(plan, 1 * MiB);
+    const int b = expert_class_with_stride(plan, 2 * MiB);
+    const int wide = expert_class_with_stride(plan, 8 * MiB);
+    REQUIRE(a >= 0 && b >= 0 && wide >= 0);
+
+    std::vector<Swap> demand = demand_for_class(plan, a, 1);
+    const std::vector<Swap> other = demand_for_class(plan, b, 1);
+    REQUIRE_EQ(demand.size(), (size_t)1);
+    REQUIRE_EQ(other.size(), (size_t)1);
+    demand.insert(demand.end(), other.begin(), other.end());
+    int64_t turnover = -1;
+    std::vector<int64_t> full, used;
+    run_demand(f, plan, {}, &turnover, &full);
+    CHECK_EQ(turnover, (int64_t)0);
+    REQUIRE_EQ(full.size(), plan.classes.size());
+    REQUIRE(full[a] >= 3);
+    REQUIRE(full[b] >= 3);
+    CHECK_EQ(full[wide], (int64_t)0);
+
+    run_demand(f, plan, demand, &turnover, &used);
+
+    /* One swap a step in each loaned class keeps three slots in each. The 8 MiB class is wider
+     * than either 4 MiB loan strip, so it has its own slab class but no loan and must not affect
+     * the loaned classes. */
+    CHECK_EQ(turnover, (int64_t)6);
+    CHECK_EQ(used[a], full[a] - 3);
+    CHECK_EQ(used[b], full[b] - 3);
+    CHECK_EQ(used[wide], (int64_t)0);
+}
+
+TEST(adaptive_turnover_keeps_skewed_demand_in_its_own_class) {
+    Fixture f;
+    Plan plan = expert_plan(f, [](int e) { return (e % 2 ? 2 : 1) * MiB; }, 24, 128);
+    const int hot = expert_class_with_stride(plan, 1 * MiB);
+    const int cold = expert_class_with_stride(plan, 2 * MiB);
+    REQUIRE(hot >= 0 && cold >= 0);
+    const std::vector<Swap> demand = demand_for_class(plan, hot, 3);
+    REQUIRE_EQ(demand.size(), (size_t)3);
+    int64_t turnover = -1;
+    std::vector<int64_t> full, used;
+    run_demand(f, plan, {}, &turnover, &full);
+    CHECK_EQ(turnover, (int64_t)0);
+    REQUIRE_EQ(full.size(), plan.classes.size());
+    REQUIRE(full[hot] >= 9);
+    REQUIRE(full[cold] > 0);
+
+    run_demand(f, plan, demand, &turnover, &used);
+
+    /* Three swaps a step in the 1 MiB class need its full nine-slot reserve. The idle 2 MiB
+     * class keeps zero; splitting the global mean would reserve slots in both classes. */
+    CHECK_EQ(turnover, (int64_t)9);
+    CHECK_EQ(used[hot], full[hot] - 9);
+    CHECK_EQ(used[cold], full[cold]);
 }
 
 /* The turnover slots stay free, and a shrinking loan does not take them for good. The fill stops
@@ -4319,6 +4793,57 @@ TEST(tower_ram_pins_every_tower_unit_in_the_pool_and_costs_no_vram) {
     CHECK_EQ(plan2.tower_host_bytes, 0ll);
 }
 
+/* --vision-tower-placement disk: the tower units are preplaced and off the card like ram's, but
+ * no rank charges the host pool for them (they are read into a buffer for each encode), and the
+ * report says so instead of counting them as pinned. */
+TEST(tower_disk_keeps_every_tower_unit_off_the_card_and_out_of_the_pool) {
+    Fixture f;
+    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
+    const size_t first_tower = f.prog.weights.size();
+    add_tower(f, /*first_layer=*/2, /*blocks=*/3, /*per_block=*/2 * MiB);
+    Config cfg = make_config("all_vram", 10);          /* exactly the text model */
+    cfg.host_pool_mib = 0;
+    cfg.tower_resolved = TablePlacement::Disk;
+    cfg.tower_disk_mib = 8;
+    Plan plan;
+    CHECK_OK(run_plan(f.prog, cfg, &plan));
+    int64_t off_card = 0;
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        if ((size_t)w < first_tower) {
+            CHECK(plan.weight[w].tier == Tier::VRAM);
+            continue;
+        }
+        CHECK(plan.weight[w].tier == Tier::HostPinned);
+        CHECK(plan.weight[w].site == Site::DeviceZeroCopy);
+        const MoveUnit& mu = plan.units[(size_t)plan.weight[w].unit];
+        CHECK(mu.tower_disk);
+        CHECK(!mu.movable);
+        CHECK(mu.preplaced());
+        off_card += plan.weight[w].bytes;
+    }
+    CHECK(off_card > 0);
+    CHECK_EQ(plan.tower_disk_bytes, off_card);
+    CHECK_EQ(plan.tower_host_bytes, 0ll);
+    CHECK_EQ(plan.forced_host_used, 0ll);
+    CHECK_EQ(plan.host_budget, 0ll);
+    const std::string r = plan.report(f.prog);
+    CHECK(r.find("--vision-tower-placement disk") != std::string::npos);
+    const size_t at = r.find("host pinned");
+    CHECK(at != std::string::npos);
+    if (at != std::string::npos) {
+        const std::string line = r.substr(at, r.find('\n', at) - at);
+        CHECK(line.find('-') == std::string::npos);           /* nothing pinned, nothing negative */
+    }
+
+    /* The text model's VRAM is the same as with the towers on disk and with them in RAM. */
+    Config ram = cfg;
+    ram.tower_resolved = TablePlacement::Ram;
+    ram.tower_host_mib = 8;
+    Plan plan3;
+    CHECK_OK(run_plan(f.prog, ram, &plan3));
+    CHECK_EQ(plan.totals.bytes[(int)Tier::VRAM], plan3.totals.bytes[(int)Tier::VRAM]);
+}
+
 /* A tower too large for its room is refused, and so is ram for a program with no tower (the
  * resolver only picks Ram when the footprint found one, so that is a wiring fault). */
 TEST(tower_ram_refuses_a_pool_too_small_and_a_program_with_no_tower) {
@@ -4337,6 +4862,41 @@ TEST(tower_ram_refuses_a_pool_too_small_and_a_program_with_no_tower) {
     Plan plan2;
     PlannerInput tin{&t.prog, &cfg, 0, 1, nullptr, 0};
     CHECK_EQ(Planner(tin).plan(&plan2), RAD_E_STATE);
+}
+
+/* Under tensor parallel rank 0 pins a replicated tower unit once for every rank, but each rank
+ * pins its own shard of a sharded one (an image decoder's blocks). A later rank's pool keeps room
+ * for those shards; sized for the shared copy alone it refuses the model. */
+TEST(tower_ram_keeps_room_on_every_rank_for_its_shard_of_a_sharded_tower) {
+    Fixture f;
+    f.prog.ctx.world_size = 2;
+    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/4 * MiB);
+    add_tower(f, /*first_layer=*/2, /*blocks=*/1, /*per_block=*/2 * MiB);   /* replicated */
+    for (int b = 0; b < 2; ++b) {
+        const rad_weight w = f.weight("dec.blk." + std::to_string(b) + ".attn_qkv.weight",
+                                      2 * MiB, RAD_ACCESS_PER_REQUEST, 3 + b, -1, RAD_SHARD_ROW);
+        f.op("vit_gemm", {w}, false);
+    }
+    WeightFootprint fp;
+    weight_footprint(f.prog, &fp, TablePlacement::Vram, TablePlacement::Disk, false, true);
+    CHECK_EQ(fp.tower, 1 * MiB + 2 * MiB + 1 * MiB + 2 * 2 * MiB);
+    CHECK_EQ(fp.tower_shared, 1 * MiB + 2 * MiB + 1 * MiB);
+
+    Config cfg = make_config("all_vram", 10, 0);
+    cfg.tp = 2;
+    cfg.tower_resolved = TablePlacement::Ram;
+    cfg.tower_host_mib = fp.tower / MiB;
+    cfg.tower_shared_mib = fp.tower_shared / MiB;
+    CHECK_EQ(cfg.host_pool_total_mib_for_rank(0), 8ll);
+    CHECK_EQ(cfg.host_pool_total_mib_for_rank(1), 4ll);
+    CHECK_EQ(cfg.tower_host_mib_all(), 12ll);
+    Plan p0, p1;
+    CHECK_OK(run_plan(f.prog, cfg, &p0, nullptr, 0, 0, 2));
+    CHECK_EQ(p0.tower_host_bytes, 8 * MiB);
+    CHECK_EQ(p0.host_budget, 0ll);
+    CHECK_OK(run_plan(f.prog, cfg, &p1, nullptr, 0, 1, 2));
+    CHECK_EQ(p1.tower_host_bytes, 4 * MiB);
+    CHECK_EQ(p1.host_budget, 0ll);
 }
 
 /* A table that is not a whole number of pages still leaves the report's pinned total consistent:
@@ -6153,12 +6713,12 @@ TEST(weight_alias_uses_no_extra_footprint_and_tracks_base_residency) {
 
     Residency res;
     res.init(f.prog);
-    char dummy_buf[64] = {};
-    res.publish(base, dummy_buf);
+    std::vector<char> dummy_buf((size_t)(2 * MiB), 0);
+    res.publish(base, dummy_buf.data());
     const WeightSlot* bs = res.lookup(base);
     const WeightSlot* as = res.lookup(alias);
     REQUIRE(bs && as);
-    CHECK_EQ(as->ptr, (void*)(dummy_buf + 1 * MiB));
+    CHECK_EQ(as->ptr, (void*)(dummy_buf.data() + 1 * MiB));
     CHECK_EQ(as->generation, bs->generation);
 }
 
@@ -6630,7 +7190,7 @@ TEST(expert_pooled_preserves_mid_shadow_across_kv_lending_and_recall) {
         h.observe(0, counts.data(), (int32_t)counts.size());
         std::vector<Swap> sw;
         CHECK_OK(h.step(&sw));
-        m.swap_demand((int64_t)sw.size());
+        m.swap_demand(sw);
         for (const Swap& s : sw)
             if (m.issue(s, &h) < 0) h.abandon(s);
         CHECK_OK(m.balance(&h));
@@ -6653,7 +7213,7 @@ TEST(expert_pooled_preserves_mid_shadow_across_kv_lending_and_recall) {
         h.observe(0, counts.data(), (int32_t)counts.size());
         std::vector<Swap> sw;
         CHECK_OK(h.step(&sw));
-        m.swap_demand((int64_t)sw.size());
+        m.swap_demand(sw);
         for (const Swap& s : sw)
             if (m.issue(s, &h) < 0) h.abandon(s);
         CHECK_OK(m.balance(&h));
@@ -6779,6 +7339,545 @@ TEST(pure_prefill_preserves_decode_heat_and_skips_file_pool_eviction) {
     (void)m.detach_compute();
     rad_stream_destroy(s);
     std::remove(path.c_str());
+}
+
+TEST(file_tier_read_unaligned_subweight_and_eof_truncation) {
+    const std::string path = own_file("place_test_subweight_eof.rad");
+    const size_t total = 8192 + 512;
+    std::vector<uint8_t> img(total);
+    for (size_t i = 0; i < total; ++i) img[i] = container_byte((int64_t)i);
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    REQUIRE(fp != nullptr);
+    REQUIRE_EQ(std::fwrite(img.data(), 1, img.size(), fp), img.size());
+    std::fclose(fp);
+
+    FileTier ft;
+    if (ft.open(path) < 0) {
+        std::remove(path.c_str());
+        SKIP("the working directory has no O_DIRECT");
+    }
+
+    /* Non-4096 sub-weight offset inside a 4096-byte staging slot must succeed via bounce path
+     * instead of failing with RAD_E_SCRATCH. */
+    std::vector<uint8_t> slot(4096, 0xA5);
+    CHECK_OK(ft.read(3840, 256, slot.data() + 3840, 256));
+    CHECK_EQ(std::memcmp(slot.data() + 3840, img.data() + 3840, 256), 0);
+
+    /* Unaligned tail read within EOF must succeed with exact bytes. */
+    std::vector<uint8_t> tail(512, 0);
+    CHECK_OK(ft.read(8192, 512, tail.data(), 512));
+    CHECK_EQ(std::memcmp(tail.data(), img.data() + 8192, 512), 0);
+
+    /* Truncated read past EOF must return RAD_E_IO rather than silently clamping. */
+    std::vector<uint8_t> over(4096, 0);
+    CHECK_EQ(ft.read(8192, 1024, over.data(), 4096), RAD_E_IO);
+    CHECK_EQ(ft.read(total, 16, over.data(), 4096), RAD_E_IO);
+
+    ft.close();
+    std::remove(path.c_str());
+}
+
+TEST(layer_stager_span_fallback_and_enc_pass_key_isolation) {
+    /* Six dense layers, each declaring two ops so the run can skip the declared first_op and enter
+     * through the second op inside the layer's span. With 5 MiB VRAM (1 MiB embed + 2 MiB staging
+     * slots + 2 MiB resident layers), layers 2..5 spill to DeviceStaged. */
+    Fixture f;
+    const rad_weight emb = f.weight("token_embd.weight", 1 * MiB, RAD_ACCESS_VOCAB, -1, -1);
+    f.op("embed", { emb }, false);
+    std::vector<rad_op> alt_ops(6, RAD_NULL_HANDLE);
+    for (int l = 0; l < 6; ++l) {
+        const rad_weight w = f.weight("blk." + std::to_string(l) + ".ffn.weight", 1 * MiB,
+                                      RAD_ACCESS_PER_TOKEN, l, -1);
+        f.op("gemm_a", { w }, false);
+        f.op("gemm_b", { w }, false);
+        alt_ops[(size_t)l] = (rad_op)(f.prog.ops.size() - 1);
+    }
+
+    Config c = make_config("layer_offload", 5, 64);
+    Plan p;
+    CHECK_OK(run_plan(f.prog, c, &p));
+
+    Mover m;
+    CHECK_OK(m.init(f.prog, p, MoverConfig{}));
+    RadStream s = nullptr;
+    CHECK_OK(rad_stream_create(&s, 0));
+    CHECK_OK(m.bind_compute_stream(s, 0));
+
+    LayerStager ls;
+    CHECK_OK(ls.init(f.prog, p, &m));
+    REQUIRE(ls.enabled());
+    /* Re-init must reset cleanly without leaking events. */
+    CHECK_OK(ls.init(f.prog, p, &m));
+    REQUIRE(ls.enabled());
+
+    /* Two encoder passes (b.enc != 0) touching no dense layers: the first records enc=1 as unused
+     * so the second skips speculative read-ahead, without poisoning trunk pass_uses_ (b.enc == 0). */
+    RadBatch enc_b{};
+    enc_b.enc = 1;
+    bool resync = false;
+    CHECK(ls.begin_pass(&enc_b));
+    CHECK_OK(ls.before_op(0, s, &resync));
+    CHECK_OK(ls.end_pass(s));
+    const uint64_t staged_after_enc1 = m.stats().staged_units;
+    CHECK(ls.begin_pass(&enc_b));
+    resync = false;
+    CHECK_OK(ls.before_op(0, s, &resync));
+    CHECK(!resync);
+    CHECK_EQ(m.stats().staged_units, staged_after_enc1);
+    CHECK_OK(ls.end_pass(s));
+
+    /* Find the first two DeviceStaged layers and enter them via alt_ops (skipping first_op). */
+    std::vector<int> staged_layers;
+    for (const MoveUnit& mu : p.units)
+        if (mu.site == Site::DeviceStaged && mu.layer >= 0) staged_layers.push_back(mu.layer);
+    std::sort(staged_layers.begin(), staged_layers.end());
+    REQUIRE(staged_layers.size() >= 3);
+
+    RadBatch trunk_b{};
+    trunk_b.enc = 0;
+    CHECK(ls.begin_pass(&trunk_b));
+    resync = false;
+    CHECK_OK(ls.before_op(0, s, &resync));
+    CHECK(resync);  /* read-ahead of first staged layer stayed active despite prior encoder passes */
+    const uint64_t staged_after_op0 = m.stats().staged_units;
+    CHECK(staged_after_op0 > staged_after_enc1);
+
+    resync = false;
+    CHECK_OK(ls.before_op(alt_ops[(size_t)staged_layers[0]], s, &resync));
+    CHECK(m.stats().staged_units > staged_after_op0);  /* next staged layer prefetched on span_of_ entry */
+    const uint64_t staged_after_l0 = m.stats().staged_units;
+    resync = false;
+    CHECK_OK(ls.before_op(alt_ops[(size_t)staged_layers[1]], s, &resync));
+    CHECK(resync);
+    CHECK(m.stats().staged_units > staged_after_l0);
+    CHECK_OK(ls.end_pass(s));
+
+    /* PrefillStager::init with tiny region (< 2 * RAD_ALIGN_UNIT) disables cleanly without SIGFPE. */
+    PrefillStager ps;
+    char tiny[RAD_ALIGN_UNIT] = {};
+    CHECK_OK(ps.init(f.prog, p, &m, tiny, tiny, RAD_ALIGN_UNIT, 1));
+    CHECK(!ps.enabled());
+
+    CHECK_OK(rad_stream_sync(s));
+    (void)m.detach_compute();
+    rad_stream_destroy(s);
+}
+
+TEST(prefill_stager_retires_earlier_layer_when_last_op_skipped) {
+    Fixture f;
+    build_moe_layers(f, 6, 2, 1 * MiB, 0);
+    Config c = make_config("expert_tiered", 4, 64);
+    Plan p;
+    CHECK_OK(run_plan(f.prog, c, &p));
+
+    Mover m;
+    CHECK_OK(m.init(f.prog, p, MoverConfig{}));
+    RadStream s = nullptr;
+    CHECK_OK(rad_stream_create(&s, 0));
+    CHECK_OK(m.bind_compute_stream(s, 0));
+
+    /* Ring big enough for ~2 layers: without auto-retiring earlier layers whose last_of_ op was
+     * skipped, the ring would fill after layer 1 and never stage later layers. */
+    const int64_t ring_bytes = 4 * MiB;
+    char* ring = (char*)rad_dev_alloc(ring_bytes, RAD_MEM_DEVICE);
+    REQUIRE(ring != nullptr);
+    PrefillStager ps;
+    CHECK_OK(ps.init(f.prog, p, &m, ring, ring, ring_bytes, 1));
+    REQUIRE(ps.enabled());
+    ps.set_ring(ring);
+
+    RadBatch b{};
+    b.n_tok = 8;
+    CHECK(ps.begin_pass(&b));
+    bool resync = false;
+    /* Call only the first op of each layer (skipping after_op on the second/last op). */
+    for (int l = 0; l < 6; ++l) {
+        const rad_op first_op = (rad_op)(1 + 2 * l);
+        CHECK_OK(ps.before_op(first_op, s, &resync));
+    }
+    CHECK_OK(ps.end_pass(s));
+    CHECK(m.stats().stage_layers >= 4);
+
+    CHECK_OK(rad_stream_sync(s));
+    (void)m.detach_compute();
+    rad_stream_destroy(s);
+    rad_dev_free(ring, RAD_MEM_DEVICE);
+}
+
+TEST(heat_min_unit_updates_on_evictable_and_step_matches_pick_under_layer_floor) {
+    /* Part 1: step() must match repeated pick() across single-class and 2-class plans when
+     * layer_floor_frac saturates cold layers. */
+    for (int n_classes : { 1, 2 }) {
+        Fixture f;
+        const int n_layers = 6, n_exp = 16;
+        for (int l = 0; l < n_layers; ++l)
+            for (int e = 0; e < n_exp; ++e) {
+                const int64_t sz = (n_classes == 2 && e >= n_exp / 2) ? (2 * MiB) : (1 * MiB);
+                const rad_weight w = f.weight("blk." + std::to_string(l) + ".exp." +
+                                                  std::to_string(e) + ".weight",
+                                              sz, RAD_ACCESS_CONDITIONAL, l, e);
+                f.op("moe", { w }, false);
+            }
+        Config cfg = make_config("expert_tiered", n_classes == 1 ? 60 : 90, 256);
+        Plan p;
+        REQUIRE_EQ(run_plan(f.prog, cfg, &p), RAD_OK);
+
+        HeatParams hp;
+        hp.warmup_dispatches = 0;
+        hp.moves_per_step = 16;
+        hp.layer_floor_frac = 0.75f;
+        hp.min_gain = 1.0f;
+        hp.hysteresis = 1.1f;
+
+        HeatEngine h_step, h_pick;
+        REQUIRE_EQ(h_step.init(p, hp), RAD_OK);
+        REQUIRE_EQ(h_pick.init(p, hp), RAD_OK);
+
+        /* Skew routing so layers 0..1 stay cold (hitting floor quickly) while layers 2..5 hold
+         * hot off-device units and warmer resident victims. */
+        uint32_t rng = 0x12345678u + (uint32_t)n_classes * 97u;
+        auto next_u32 = [&]() {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            return rng;
+        };
+        for (int round = 0; round < 6; ++round) {
+            for (int l = 0; l < n_layers; ++l) {
+                std::vector<int32_t> cnt((size_t)n_exp, 0);
+                for (int e = 0; e < n_exp; ++e) {
+                    if (l < 2 && e < 4) cnt[(size_t)e] = 0;
+                    else cnt[(size_t)e] = (int32_t)(next_u32() % 12u);
+                }
+                h_step.observe(l, cnt.data(), n_exp);
+                h_pick.observe(l, cnt.data(), n_exp);
+            }
+            std::vector<Swap> got_step, got_pick;
+            CHECK_OK(h_step.step(&got_step));
+            for (int m = 0; m < hp.moves_per_step * n_classes; ++m) {
+                Swap sw{};
+                if (!h_pick.pick(&sw)) break;
+                h_pick.set_busy(sw.promote, true);
+                h_pick.set_busy(sw.demote, true);
+                got_pick.push_back(sw);
+            }
+            REQUIRE_EQ(got_step.size(), got_pick.size());
+            for (size_t i = 0; i < got_step.size(); ++i) {
+                CHECK_EQ(got_step[i].promote, got_pick[i].promote);
+                CHECK_EQ(got_step[i].demote, got_pick[i].demote);
+            }
+            for (const Swap& sw : got_step) {
+                h_step.set_tier(sw.promote, Tier::VRAM);
+                h_step.set_tier(sw.demote, Tier::HostPinned);
+                h_step.abandon(sw);
+                h_pick.set_tier(sw.promote, Tier::VRAM);
+                h_pick.set_tier(sw.demote, Tier::HostPinned);
+                h_pick.abandon(sw);
+            }
+        }
+    }
+
+    /* Part 2: set_evictable(u, true) on a unit with lower index than any initially movable unit
+     * must refresh min_unit_ so step() breaks (heat, res_count) ties identically to pick(). */
+    Fixture f;
+    build_moe_layers(f, 2, 4, 1 * MiB, 0);
+    Config cfg = make_config("expert_tiered", 5, 32);
+    Plan p;
+    REQUIRE_EQ(run_plan(f.prog, cfg, &p), RAD_OK);
+    int32_t u_low = -1;
+    int32_t e_off = -1;
+    for (int32_t u = 0; u < (int32_t)p.units.size(); ++u) {
+        const MoveUnit& mu = p.units[(size_t)u];
+        if (mu.layer == 0 && mu.expert == 0) {
+            u_low = u;
+            p.units[(size_t)u].tier = Tier::SSD;
+            p.units[(size_t)u].movable = false;
+        }
+        if (mu.layer == 1 && mu.expert >= 0 && mu.tier != Tier::VRAM && mu.movable && e_off < 0)
+            e_off = mu.expert;
+    }
+    REQUIRE(u_low >= 0);
+    REQUIRE(e_off >= 0);
+    HeatParams hp;
+    hp.warmup_dispatches = 0;
+    hp.moves_per_step = 1;
+    hp.layer_floor_frac = 0.0f;
+    hp.min_gain = 1.0f;
+    HeatEngine hs, hp2;
+    REQUIRE_EQ(hs.init(p, hp), RAD_OK);
+    REQUIRE_EQ(hp2.init(p, hp), RAD_OK);
+    /* Admit u_low into VRAM as evictable (matches hot-cache admission); heat layer 1 off-device
+     * expert so a 1-swap step breaks the exact heat=0 tie using u_low. */
+    hs.set_evictable(u_low, true);
+    hs.set_tier(u_low, Tier::VRAM);
+    hp2.set_evictable(u_low, true);
+    hp2.set_tier(u_low, Tier::VRAM);
+    int32_t cnt1[4] = { 0, 0, 0, 0 };
+    cnt1[e_off] = 20;
+    hs.observe(1, cnt1, 4);
+    hp2.observe(1, cnt1, 4);
+    std::vector<Swap> sws;
+    CHECK_OK(hs.step(&sws));
+    Swap swp{};
+    REQUIRE(hp2.pick(&swp));
+    REQUIRE_EQ(sws.size(), (size_t)1);
+    CHECK_EQ(sws[0].promote, swp.promote);
+    CHECK_EQ(sws[0].demote, swp.demote);
+    CHECK_EQ(sws[0].demote, u_low);
+}
+
+TEST(slot_pool_take_and_take_where_sift_equivalence) {
+    SlotPool sp;
+    sp.init(32, 4096);
+    std::set<int64_t> ref;
+    for (int64_t s = 0; s < 32; ++s) {
+        sp.add_free(s);
+        ref.insert(s);
+    }
+    uint32_t rng = 0xDEADBEEFu;
+    auto next_u32 = [&]() {
+        rng = rng * 1664525u + 1013904223u;
+        return rng;
+    };
+    for (int iter = 0; iter < 400; ++iter) {
+        const uint32_t op = next_u32() % 3u;
+        if (op == 0) {
+            const int64_t got = sp.take();
+            const int64_t want = ref.empty() ? -1 : *ref.begin();
+            CHECK_EQ(got, want);
+            if (want >= 0) ref.erase(want);
+        } else if (op == 1) {
+            const int64_t mod = (int64_t)(next_u32() % 3u);
+            const int64_t got = sp.take_where([&](int64_t s) { return (s % 3) == mod; });
+            int64_t want = -1;
+            for (int64_t s : ref) {
+                if ((s % 3) == mod) { want = s; break; }
+            }
+            CHECK_EQ(got, want);
+            if (want >= 0) ref.erase(want);
+        } else {
+            const int64_t s = (int64_t)(next_u32() % 32u);
+            sp.add_free(s);
+            ref.insert(s);
+        }
+        CHECK_EQ(sp.n_free(), (int64_t)ref.size());
+    }
+}
+
+TEST(mover_set_loan_regrow_reopens_draining_strip) {
+    Fixture f;
+    for (int e = 0; e < 32; ++e) {
+        const rad_weight ew = f.weight("blk.0.exp." + std::to_string(e) + ".weight",
+                                       (e < 16 ? 1 : 2) * MiB, RAD_ACCESS_CONDITIONAL, 0, e);
+        f.op("moe", { ew }, false);
+    }
+    Config cfg = base_config();
+    cfg.placement = "expert_tiered";
+    cfg.vram_weights_mib = 20;
+    cfg.host_pool_mib = 128;
+    Plan plan;
+    REQUIRE_EQ(Planner(PlannerInput{&f.prog, &cfg, 0, 1, nullptr, 0}).plan(&plan), RAD_OK);
+
+    MoverConfig mc{};
+    mc.turnover_slots = 0;
+    Mover m;
+    REQUIRE_EQ(m.init(f.prog, plan, mc), RAD_OK);
+    HeatEngine h;
+    REQUIRE_EQ(h.init(plan, HeatParams{}), RAD_OK);
+    RadStream compute = nullptr;
+    REQUIRE_EQ(rad_stream_create(&compute, 0), RAD_OK);
+    REQUIRE_EQ(m.bind_compute_stream(compute, 0), RAD_OK);
+
+    const int64_t lend_bytes = 24 * MiB;
+    char* backing = (char*)rad_dev_alloc(lend_bytes, RAD_MEM_DEVICE);
+    REQUIRE(backing != nullptr);
+    LoanStrip strip{ backing + lend_bytes, lend_bytes, 1 * MiB, 1 };
+    CHECK_OK(m.lend_from(Mover::kLendArena, { strip }));
+    CHECK_OK(m.set_loan(Mover::kLendArena, 24));
+    CHECK_OK(m.begin_dispatch(0, &h));
+    CHECK_OK(m.balance(&h));
+    for (int d = 1; d < 6; ++d) {
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(m.begin_dispatch(d, &h));
+    }
+    /* Settle reserve bookkeeping before testing shrink+regrow so Step 4 has zero deficit. */
+    CHECK_OK(m.balance(&h));
+    for (int d = 6; d < 10; ++d) {
+        CHECK_OK(rad_stream_sync(compute));
+        CHECK_OK(rad_stream_sync(m.transfer_stream()));
+        CHECK_OK(m.begin_dispatch(d, &h));
+    }
+    const int64_t used_before = m.flex_used_bytes();
+    REQUIRE(used_before > 0);
+    const uint64_t dropped_before = m.stats().dropped;
+
+    /* Shrink loan (closing occupied strip targets without draining yet), then regrow before
+     * balance() runs: targets must re-open so occupied strips are retained without dropping. */
+    CHECK_OK(m.set_loan(Mover::kLendArena, 0));
+    CHECK_OK(m.set_loan(Mover::kLendArena, 24));
+    CHECK_OK(m.balance(&h));
+    CHECK_EQ(m.stats().dropped, dropped_before);
+    CHECK(m.flex_used_bytes() >= used_before);
+
+    CHECK_OK(m.reclaim(Mover::kLendArena, 0, &h));
+    (void)m.detach_compute();
+    rad_stream_destroy(compute);
+    rad_dev_free(backing, RAD_MEM_DEVICE);
+}
+
+TEST(planner_pin_hot_copyless_exact_fit_mixed_site_and_uniform_cap) {
+    /* 1. pin_hot + copyless_residents must not spend host copies on pinned VRAM experts. */
+    {
+        Fixture f;
+        build_moe_layers(f, 1, 4, 1 * MiB, 0);
+        std::vector<RadFileProfile> prof;
+        for (int e = 0; e < 4; ++e) prof.push_back(RadFileProfile{ 0, e, (float)(e + 1), 0.0f });
+        Config c = make_config("expert_tiered", 64, 3);
+        c.copyless_residents = true;
+        c.expert_pin_top = 0.5f;   /* pins experts 2 and 3; leaves 2 movable residents */
+        PlannerInput in{ &f.prog, &c, 0, 1, prof.data(), (int64_t)prof.size() };
+        Plan p;
+        CHECK_OK(Planner(in).plan(&p));
+        int pinned_with_copy = 0, movable_with_copy = 0;
+        for (const MoveUnit& mu : p.units) {
+            if (mu.expert < 0) continue;
+            if (mu.pinned && mu.copy) ++pinned_with_copy;
+            if (!mu.pinned && mu.movable && mu.copy) ++movable_with_copy;
+        }
+        CHECK_EQ(pinned_with_copy, 0);
+        CHECK_EQ(movable_with_copy, 2);
+    }
+
+    /* 3. Exact-fit file_stage_reserve succeeds; under-fit populates notes and weight table. */
+    {
+        Fixture f;
+        build_moe_layers(f, 2, 4, 1 * MiB, 0);
+        const int64_t reserve = file_stage_reserve(1 * MiB, true);
+        Config c = base_config();
+        c.placement = "expert_tiered";
+        c.vram_weights_mib = 32;
+        c.host_pool_mib = reserve / MiB;
+        c.weights_disk_tier = true;
+        Plan p_exact;
+        CHECK_OK(Planner(PlannerInput{ &f.prog, &c, 0, 1, nullptr, 0, true }).plan(&p_exact));
+        CHECK_EQ(p_exact.host_budget, (int64_t)0);
+
+        c.host_pool_mib = reserve / MiB - 1;
+        Plan p_short;
+        CHECK_EQ(Planner(PlannerInput{ &f.prog, &c, 0, 1, nullptr, 0, true }).plan(&p_short),
+                 RAD_E_NOMEM);
+        CHECK(!p_short.notes.empty());
+        CHECK_EQ(p_short.weight.size(), f.prog.weights.size());
+    }
+
+    /* 4. Mixed host/device op in layer_offload stays within vram_budget and pins staged tier. */
+    {
+        Fixture f;
+        build_dense(f, 8, 1 * MiB, /*host_kernel=*/true);
+        f.op("mix", { (rad_weight)9, (rad_weight)2 }, true);
+        Config c = make_config("layer_offload", 5, 64);
+        Plan p;
+        CHECK_OK(run_plan(f.prog, c, &p));
+        CHECK(p.totals.bytes[(int)Tier::VRAM] + p.slab_overhead <= p.vram_budget);
+        for (const MoveUnit& mu : p.units)
+            if (mu.layer == 7) {
+                CHECK(mu.site == Site::DeviceStaged);
+                CHECK(mu.tier == Tier::HostPinned);
+            }
+    }
+
+    /* 5. Uniform-stride file-tier cap step-down keeps residents + spares + buffers within budget. */
+    {
+        Fixture f;
+        build_moe_layers(f, 4, 8, 1 * MiB, 0);
+        const int64_t reserve = file_stage_reserve(1 * MiB, true);
+        Config c = base_config();
+        c.placement = "expert_tiered";
+        c.vram_weights_mib = 20;
+        c.host_pool_mib = (reserve + 4 * MiB) / MiB;
+        c.weights_disk_tier = true;
+        Plan p;
+        CHECK_OK(Planner(PlannerInput{ &f.prog, &c, 0, 1, nullptr, 0, true }).plan(&p));
+        CHECK(p.file_stage_vram > 0);
+        CHECK(p.totals.bytes[(int)Tier::VRAM] + p.slab_overhead + p.file_stage_vram <= p.vram_budget);
+    }
+}
+
+TEST(layer_offload_does_not_reserve_staging_rings_for_preplaced_towers_or_unspilled_classes) {
+    /* Multi-network generators with preplaced RAM towers and several dense classes: preplaced
+     * tower classes and unspilled dense classes have zero staged units and must not carve staging
+     * rings; a preplaced encoder declared after the denoiser or decoder must not count toward
+     * freed VRAM when spilling the execution-order suffix. */
+    Fixture f;
+    for (int l = 0; l < 4; ++l) {
+        const rad_weight tw = f.weight("te.blk." + std::to_string(l) + ".w", 4 * MiB,
+                                       RAD_ACCESS_PER_REQUEST, l, -1);
+        f.op("gemm_te", {tw}, false);
+    }
+    for (int l = 0; l < 6; ++l) {
+        const rad_weight dw = f.weight("dit.blk." + std::to_string(l) + ".w", 1 * MiB,
+                                       RAD_ACCESS_PER_TOKEN, 10 + l, -1);
+        f.op("gemm_dit", {dw}, false);
+    }
+    for (int l = 0; l < 4; ++l) {
+        const rad_weight vw = f.weight("vae.blk." + std::to_string(l) + ".w", 512 * 1024,
+                                       RAD_ACCESS_PER_TOKEN, 20 + l, -1);
+        f.op("gemm_vae", {vw}, false);
+    }
+    /* Preplaced encoder declared at the tail of execution order (after vae.blk). */
+    for (int l = 0; l < 2; ++l) {
+        const rad_weight ew = f.weight("venc.blk." + std::to_string(l) + ".w", 3 * MiB,
+                                       RAD_ACCESS_PER_REQUEST, 30 + l, -1);
+        f.op("conv_venc", {ew}, false);
+    }
+
+    Config c = base_config();
+    /* Force the layer-offload strategy: at an exact 8 MiB budget `auto` would keep everything
+     * on the card, so it would not exercise the staging-ring reservation this case guards. */
+    c.placement = "layer_offload";
+    c.tower_resolved = TablePlacement::Ram;
+    /* 6 MiB DiT + 1 MiB (2 * 512 KiB) VAE staging ring + 64 B align fits inside 7.5 MiB -> 8 MiB
+     * whole-MiB budget keeps all 6 DiT blocks (6 MiB) + 1 MiB VAE ring = 7 MiB + 64 B. */
+    c.vram_weights_mib = 8;
+    c.host_pool_mib = 128;
+
+    PlannerInput in{&f.prog, &c, 0, 1, nullptr, 0};
+    in.host_backend = false;
+    Plan p;
+    CHECK_OK(Planner(in).plan(&p));
+    CHECK(p.fits());
+    CHECK_EQ((int)p.strategy, (int)Strategy::LayerOffload);
+    CHECK(p.totals.bytes[(int)Tier::VRAM] + p.slab_overhead <= c.vram_weights_mib * MiB);
+
+    int dit_vram = 0;
+    for (const MoveUnit& mu : p.units)
+        if (mu.layer >= 10 && mu.layer < 16 && mu.tier == Tier::VRAM) ++dit_vram;
+    CHECK_EQ(dit_vram, 6);
+}
+
+TEST(layer_offload_returns_nomem_when_model_level_weights_exceed_vram_budget) {
+    /* When spilling every transformer layer still leaves model-level weights exceeding the VRAM
+     * budget, Planner::plan() must fail immediately with RAD_E_NOMEM rather than returning RAD_OK
+     * and letting Mover::init() fail later. */
+    Fixture f;
+    const rad_weight emb = f.weight("embed.weight", 6 * MiB, RAD_ACCESS_PER_TOKEN, -1, -1);
+    f.op("embed_dense", {emb}, /*host_kernel=*/false);
+    for (int l = 0; l < 4; ++l) {
+        const rad_weight w = f.weight("blk." + std::to_string(l) + ".w", 1 * MiB,
+                                      RAD_ACCESS_PER_TOKEN, l, -1);
+        f.op("gemm", {w}, /*host_kernel=*/true);
+    }
+
+    Config c = make_config("layer_offload", /*vram_mib=*/4, /*host_mib=*/64);
+    Plan p;
+    CHECK_EQ(run_plan(f.prog, c, &p), (int)RAD_E_NOMEM);
+    bool noted = false;
+    for (const std::string& n : p.notes)
+        if (n.find("layer_offload cannot fit") != std::string::npos &&
+            n.find("model-level weights alone exceed the budget") != std::string::npos)
+            noted = true;
+    CHECK(noted);
 }
 
 RAD_TEST_MAIN()

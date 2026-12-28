@@ -76,7 +76,7 @@ static std::vector<float> table_rows(const RadTensor* t, int64_t hd, int64_t wan
 /* See the file header for the semantics. `cu_seqlens` absent is one segment of every row: the
  * reference's single-view form. */
 int ref_sam_attn(const RadArgs* a, RadStream) {
-    if (!have(a, 7)) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 7) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *cu = &a->t[3];
     const RadTensor *o = &a->t[4], *th_tab = &a->t[5], *tw_tab = &a->t[6];
 
@@ -134,26 +134,30 @@ int ref_sam_attn(const RadArgs* a, RadStream) {
         const int64_t base = cu->data ? cu_at(cu, s) : 0;
         const int64_t out_row = base + r;
 
-        /* logits[keys], qt[hd], acc[hd]. */
-        float* buf = ws_get(keys + 2 * hd);
+        /* logits[keys], qt[hd], acc[hd], wr[tw]. */
+        float* buf = ws_get((size_t)(keys + 2 * hd + tw));
         float* logits = buf;
         float* qt = buf + keys;
         float* acc = qt + hd;
+        float* wr = acc + hd;
 
+        const int64_t qst = laststride(q), ks = laststride(k), vs = laststride(v);
+        const int64_t os = laststride(o);
         for (int64_t h = 0; h < nh; ++h) {
-            const int64_t qbase = rowoff(q, out_row, W) + h * hd;
-            const int64_t qst = laststride(q);
+            const int64_t qbase = rowoff(q, out_row, W) + h * hd * qst;
             for (int64_t c = 0; c < hd; ++c) qt[c] = ldt(q, qbase + c * qst);
+
+            for (int64_t jw = 0; jw < tw; ++jw)
+                wr[jw] = dot(qt, &Rw[(size_t)((lw - jw + tw - 1) * hd)]);
 
             for (int64_t jh = 0; jh < th; ++jh) {
                 const float hr = dot(qt, &Rh[(size_t)((lh - jh + th - 1) * hd)]);
                 for (int64_t jw = 0; jw < tw; ++jw) {
-                    float lgt = hr + dot(qt, &Rw[(size_t)((lw - jw + tw - 1) * hd)]);
+                    float lgt = hr + wr[jw];
                     const int64_t kh = ty * th + jh, kw = tx * tw + jw;
                     if (kh < gh && kw < gw) {
                         const int64_t krow = base + kh * gw + kw;
-                        const int64_t kb = rowoff(k, krow, W) + h * hd;
-                        const int64_t ks = laststride(k);
+                        const int64_t kb = rowoff(k, krow, W) + h * hd * ks;
                         float s_ = 0.0f;
                         for (int64_t c = 0; c < hd; ++c) s_ += qt[c] * ldt(k, kb + c * ks);
                         lgt += scale * s_;
@@ -166,12 +170,16 @@ int ref_sam_attn(const RadArgs* a, RadStream) {
             float m = -INFINITY;
             for (int64_t j = 0; j < keys; ++j) m = logits[j] > m ? logits[j] : m;
             float sum = 0.0f;
-            for (int64_t j = 0; j < keys; ++j) {
-                logits[j] = ref_exp(logits[j] - m);
-                sum += logits[j];
+            if (m > -INFINITY) {
+                for (int64_t j = 0; j < keys; ++j) {
+                    logits[j] = ref_exp(logits[j] - m);
+                    sum += logits[j];
+                }
+            } else {
+                for (int64_t j = 0; j < keys; ++j) logits[j] = 0.0f;
             }
             for (int64_t c = 0; c < hd; ++c) acc[c] = 0.0f;
-            const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+            const float inv = sum == 0.0f ? 0.0f : 1.0f / sum;
             for (int64_t jh = 0; jh < th; ++jh) {
                 const int64_t kh = ty * th + jh;
                 if (kh >= gh) continue;                      /* pad rows carry v = 0 */
@@ -181,14 +189,12 @@ int ref_sam_attn(const RadArgs* a, RadStream) {
                     const float p = logits[jh * tw + jw] * inv;
                     if (p == 0.0f) continue;
                     const int64_t krow = base + kh * gw + kw;
-                    const int64_t vb = rowoff(v, krow, W) + h * hd;
-                    const int64_t vs = laststride(v);
+                    const int64_t vb = rowoff(v, krow, W) + h * hd * vs;
                     for (int64_t c = 0; c < hd; ++c) acc[c] += p * ldt(v, vb + c * vs);
                 }
             }
 
-            const int64_t ob = rowoff(o, out_row, W) + h * hd;
-            const int64_t os = laststride(o);
+            const int64_t ob = rowoff(o, out_row, W) + h * hd * os;
             for (int64_t c = 0; c < hd; ++c) stt(o, ob + c * os, acc[c]);
         }
     }

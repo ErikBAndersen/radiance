@@ -36,7 +36,9 @@ const RadOpSchema kSchemas[RAD_GLM_N_OPS] = {
 
 /* n a multiple of 128 so a rotation block never straddles a row; group 128 or 256. */
 const RadConstraint kSwigluQuantC[] = {
-    RAD_CDIV("n", 128), RAD_CDIV("group", 128), RAD_CGE("group", 128), RAD_CLE("group", 256),
+    RAD_CGE("M", 1), RAD_CLE("M", INT32_MAX),
+    RAD_CGE("n", 128), RAD_CDIV("n", 128), RAD_CDIV("group", 128),
+    RAD_CGE("group", 128), RAD_CLE("group", 256),
     RAD_CIN("dtype", "bf16"),
 };
 
@@ -153,8 +155,9 @@ int rad_glm_swiglu_quant_args(const RadArgs* a, RadGlmSwigluQuantCall* out) {
     if (gu->dtype != RAD_BF16 || q->dtype != RAD_I8 || s->dtype != RAD_F32 ||
         (y && y->dtype != RAD_BF16))
         return RAD_E_DTYPE;
-    if ((group != 128 && group != 256) || n <= 0 || n % group || !std::isfinite(limit) ||
-        limit <= 0)
+    const float flim = (float)limit;
+    if ((group != 128 && group != 256) || n <= 0 || n > INT64_MAX / 2 || n % group ||
+        !std::isfinite(limit) || limit <= 0 || !std::isfinite(flim) || flim <= 0.0f)
         return RAD_E_SHAPE;
     const int64_t M = gu->rank == 2 ? gu->shape[0] : 0;
     if (M < 1 || M > INT32_MAX || !mat(gu, RAD_BF16, M, 2 * n) || !mat(q, RAD_I8, M, n) ||
@@ -172,7 +175,7 @@ int rad_glm_swiglu_quant_args(const RadArgs* a, RadGlmSwigluQuantCall* out) {
     c.q_ld = q->stride[0];
     c.s_ld = s->stride[0];
     c.y_ld = y ? y->stride[0] : 0;
-    c.limit = (float)limit;
+    c.limit = flim;
     *out = c;
     return RAD_OK;
 }

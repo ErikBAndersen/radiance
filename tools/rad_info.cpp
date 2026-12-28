@@ -12,13 +12,13 @@
 #include "format/recipe.h"
 
 #include <algorithm>
-#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
 #include <set>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -374,7 +374,7 @@ void print_vocab(const RadFile& f) {
     }
 
     const uint32_t show = std::min<uint32_t>(v.h->n_tokens, 8);
-    if (show) {
+    if (show && v.tok_text) {
         std::printf("  first %u       ", show);
         for (uint32_t i = 0; i < show; ++i)
             std::printf("%s\"%s\"", i ? " " : "", vis(f.str(v.tok_text[i]), 16).c_str());
@@ -542,11 +542,17 @@ int dump_weights(const RadFile& f, const std::string& out, const std::set<std::s
             line += std::string(" ") + enc.plane[k].role + ":" + std::to_string(f.plane(e, (int)k).bytes);
         line += "\n";
         ok = std::fwrite(line.data(), 1, line.size(), o) == line.size();
+        constexpr int64_t kDumpChunk = 16 << 20;
         for (uint32_t k = 0; k < e.n_planes && ok; ++k) {
             const RadFilePlane& p = f.plane(e, (int)k);
-            buf.resize((size_t)p.bytes);
-            ok = f.read_at(buf.data(), (int64_t)p.bytes, (int64_t)p.offset) >= 0 &&
-                 std::fwrite(buf.data(), 1, buf.size(), o) == buf.size();
+            for (uint64_t off = 0; off < p.bytes && ok; ) {
+                const int64_t n = (int64_t)std::min<uint64_t>((uint64_t)kDumpChunk, p.bytes - off);
+                buf.resize((size_t)n);
+                ok = f.read_at(buf.data(), n, (int64_t)(p.offset + off)) >= 0 &&
+                     std::fwrite(buf.data(), 1, (size_t)n, o) == (size_t)n;
+                off += (uint64_t)n;
+            }
+            f.drop_range((int64_t)p.offset, (int64_t)p.bytes);
         }
     }
     if (std::fclose(o) != 0) ok = false;
@@ -579,8 +585,14 @@ int main(int argc, char** argv) {
         else if (a == "--recipe") only_recipe = true;
         else if (a == "--unreferenced") {
             unref_min = 1 << 20;
-            if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9')
-                unref_min = rad_flag_int("rad-info", "--unreferenced", argv[++i], 1, INT64_MAX);
+            if (i + 1 < argc) {
+                const char* nxt = argv[i + 1];
+                bool all_digits = nxt[0] != '\0';
+                for (const char* q = nxt; *q && all_digits; ++q)
+                    if (*q < '0' || *q > '9') all_digits = false;
+                if (all_digits && ::access(nxt, F_OK) != 0)
+                    unref_min = rad_flag_int("rad-info", "--unreferenced", argv[++i], 1, INT64_MAX);
+            }
         }
         else if (a == "--planes") planes_glob = next("--planes");
         else if (a == "--weights-dump") weights_dump = next("--weights-dump");

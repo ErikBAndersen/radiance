@@ -11,8 +11,8 @@ This guide covers installing, configuring, tuning, querying and operating Radian
 ```sh
 docker pull stilldeadcode/radiance
 git clone https://codeberg.org/StillDeadcode/radiance.git
-cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
-cp .env.example .env
+cp -r radiance/deploy ~/radiance-deploy && cd ~/radiance-deploy/compose
+cp .env.example .env                 # then fill it in: the API key, models directory and device groups are required
 docker compose -f tp2.yaml up -d
 ```
 
@@ -20,7 +20,7 @@ See [`docs/DOCKER.md`](DOCKER.md) for standalone `docker run` flags, seccomp pro
 
 ### From Source
 
-Requires Linux, git, CMake 3.21+, Ninja, C++20 (tested with ROCm 10.1's `clang`), and ROCm 10.1 or 7.2 for GPU kernels.
+Requires Linux, git, CMake 3.21+ (3.25+ for `ctest --preset`), Ninja, C++20 (tested with ROCm 10.1's `clang`), and ROCm 10.1 or 7.2 for GPU kernels.
 
 ```sh
 ./build.sh                                                # attached GPUs + fast tests
@@ -41,7 +41,7 @@ When running directly from a build directory, point `RADIANCE_HOME` at the plugi
 export RADIANCE_HOME=$PWD/build/radiance_home
 ```
 
-> **ROCm 10.1 note:** LLVM 24's VOPD pairing is disabled by default for build determinism; the Docker image patches LLVM and enables `-DRAD_HIP_VOPD_REPEATABLE=ON`.
+> **ROCm 10.1 note:** stock LLVM 24 does not pair VOPD instructions the same way on every compile, so a source build turns the pairing off, which costs 1.4 to 3.5% on the fp8 prefill tiles. The Docker image patches LLVM (`docker/llvm-vopd-pairing.patch`) and enables `-DRAD_HIP_VOPD_REPEATABLE=ON`, so kernel timings from a source build do not compare directly with the image's. Passing that option with an unpatched LLVM 24 turns pairing back on, but two builds of the same source may then hold different device code and run at different speeds.
 
 ---
 
@@ -50,7 +50,7 @@ export RADIANCE_HOME=$PWD/build/radiance_home
 Radiance takes a single YAML file:
 
 ```sh
-radiance --config radiance.yaml --check   # validate and print resolved config
+radiance --config radiance.yaml --check   # validate the file and list its models (opens no model file)
 radiance --config radiance.yaml           # serve
 ```
 
@@ -76,6 +76,8 @@ models:
     kv-cache-dtype: i8
 ```
 
+`api-key-env` names an environment variable: export `RADIANCE_API_KEY` first, since `--check` and the server both refuse the file while it is unset or empty.
+
 `model` accepts a local `.rad` container, an unquantised Hugging Face checkpoint directory, or a Hugging Face repo ID (fetched via `scripts/hfget.sh` into `server.download-dir`, defaulting to `~/.cache/radiance/hf`).
 
 ### Key Reference
@@ -85,7 +87,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 #### `server:`
 | Key | Default | Purpose |
 |---|---|---|
-| `host`, `port` | `127.0.0.1`, `8000` | Listen address and port |
+| `host`, `port` | `0.0.0.0`, `8000` | Listen address and port (set `127.0.0.1` or `api-key`/`api-key-env` if not on a trusted network) |
 | `api-key` / `api-key-env` | none | Require `Authorization: Bearer` or `X-Api-Key` (except `/health`, `/ping`, `/`) |
 | `radiance-home` | install prefix | Colon-separated plugin search paths (`kernels/`, `architectures/`, `quantizers/`) |
 | `kernels` | all found | Comma/colon-separated kernel library load order (first wins) |
@@ -131,16 +133,19 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `tp-wire` | `exact` | `exact` or `wht6` (lossy int8/WHT6 all-reduce above `tp-wire-min-kb`) |
 | `max-model-len` | model max | Maximum context length in tokens |
 | `max-num-seqs` | `32` | Maximum concurrent sequences (reduce to `4`–`8` on large hybrid/MoE models) |
-| `max-num-batched-tokens` | `8192` | Prefill chunk budget per step (`2048`–`4096` typical for large models) |
+| `max-num-batched-tokens` | `2048` | Prefill chunk budget per step; with linear-attention state a chunk also ends at each `checkpoint-interval` (see Prefill Chunking in section 3) |
+| `prefill-span` / `prefill-span-min` | `1` / `auto` | Checkpoint intervals one step may carry when a single prompt prefills alone, and the shortest prompt that uses them; needs a `max-num-batched-tokens` of that many intervals |
 | `kv-cache-dtype` | `bf16` | `bf16`, `i8`, `i6r` (rotated 6-bit), `i4r` (rotated 4-bit), or `fp8` |
 | `state-cache-dtype` | `f32` | `f32` or `f16` for linear-attention / delta-net recurrent state |
 | `checkpoint-dtype` | `f32` | `f32`, `bf16` or `f16` for recurrent-state snapshots (the live state stays f32) |
-| `placement` | `auto` | `auto`, `vram`, or `expert_tiered` (heat-driven MoE expert offload) |
+| `placement` | `auto` | `all_vram`, `layer_offload`, `expert_tiered` (heat-driven MoE expert offload), or `auto` |
+| `prefill-staging` | `on` | `on` stages host-pooled experts into the VRAM staging ring during prefill; `off` reads them in place over the link and returns the ring VRAM to resident experts |
 | `host-pool-mib` | auto | Total pinned host RAM for tiered weights (split evenly across ranks) |
 | `weights-disk-tier` | `false` | Stream cold weights from disk (for models larger than VRAM + RAM) |
-| `vision-tower-placement` | `auto` | Set `ram` to keep vision/audio encoders in host RAM and free VRAM for KV |
+| `vision-tower-placement` | `auto` | Set `ram` to keep vision/audio encoders in host RAM and free VRAM for KV (one copy shared across TP ranks), or `disk` to leave them in the container until a picture arrives: each encode then reads them into host memory (about 1 s for 3 GiB on NVMe), holds them for the next turn (`RADIANCE_TOWER_DISK_HOLD_MS`, 30000) and releases them, so they cost no VRAM and no host RAM between pictures |
 | `num-speculative-tokens` | `auto` | Draft depth (`0` disables drafter; `auto` uses container's drafter) |
 | `draft-window` | `fixed` | `fixed` (deterministic) or `adaptive` speculative window (nondeterministic even at temperature 0 because verify width varies across steps) |
+| `reply-snapshot` | `off` | On a model with sliding-window attention, also snapshot the window where a reply ends, so the next turn does not compute the reply again. Needs `prefix-resume: nearest` and one GPU |
 | `checkpoint-draft-window` | `false` | Include a block drafter's sliding-window KV in linear-state checkpoints so prefix hits restore it instead of re-prefilling it |
 | `draft-coupling` | off / implied | Maximal-coupling verification; `draft-depth: adaptive` and `draft-verify: traversal|block` switch it on automatically |
 | `draft-verify` | token | `token`, `block`, or `traversal`; `draft-depth: adaptive` defaults to traversal unless token/block is explicit |
@@ -148,13 +153,12 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `draft-depth` | fixed | `fixed` or `adaptive`; adaptive switches coupling+traversal on and cuts the chain at `draft-depth-stop` |
 | `draft-depth-lawless` | `0` (off) | Cap per-row verify depth on a coupled block drafter with no draft tree (`1..16`) |
 | `spec-ngram` / `spec-ngram-max` | `0` | Prompt-lookup n-gram drafting |
+| `spec-ngram-cost` | `0` (measured) | Cost of a lookup draft row in percent of a plain step. Measured, the drafted rows follow the clock; given (or `6` under `deterministic`), a repeated run drafts the same rows |
 | `prefix-cache-mib` | auto | Host RAM budget for evicted prefix-cache blocks & checkpoints |
 | `prefix-cache-ttl` | `3600` | Seconds a cached conversation no request uses is kept, in VRAM or host memory (`0` keeps it until the memory is wanted) |
 | `prefix-cache-save` | off | File the host tier and checkpoints are written to on a graceful stop and loaded from (then deleted) at the next start; raise the stop timeout to cover the write |
 | `prefix-cache-ttl-stop` | off | With `prefix-cache-save`: unload an idle model gracefully at `prefix-cache-ttl` (drain, then save the cache) instead of expiring its cached conversations; the next request loads it again. A one-model process exits after the unload; a pinned or held model is not unloaded |
 | `checkpoint-interval` | `2048` | Token interval between linear-attention state checkpoints |
-| `checkpoint-dir` / `checkpoint-io` | off / `direct` | Back linear-attention checkpoints on a sparse file in `checkpoint-dir` (`direct` or `buffered` I/O) instead of pinned host RAM |
-| `checkpoint-staging-slots` | `2` | Pinned staging ring depth (`2..32`) for `checkpoint-dir`; raise to prevent dropped checkpoints under fast prefill or concurrent requests |
 | `sched-max-wait-ms` | `120000` | Maximum wait before aging ahead of its priority; admission is throughput-first (least remaining prefill after the prefix-cache hit) |
 | `kv-resident` / `kv-host-tokens` | off | Host-authoritative KV streaming bounds ([`docs/KV-STREAMING.md`](KV-STREAMING.md)) |
 | `prefill-model` | none | Offload prompt prefill to another model of the same container on disjoint cards ([`docs/DISAGG.md`](DISAGG.md)) |
@@ -168,6 +172,7 @@ Run `radiance --help` for the complete schema. Most commonly used keys:
 | `voice-dir` | none | A speech model's voice library: `<name>.wav` clips and a `prompt_text` file of `<name>\|<transcript>` lines (audio.cpp's layout); see "Voice library" below |
 | `aligner` | none | A speech model's aligner: the fleet model (one serving `/v1/audio/align`) that times its words when a request sets `timestamp_granularities`; see "Word times" below |
 | `chat-template-kwargs` | `{}` | Default template kwargs (e.g. `{"enable_thinking": false}`) |
+| `grammar-mask-mib` | `64` | The most host memory one grammar's precomputed token masks may take. A grammar or JSON schema that needs more is refused with a 400 naming this option and its value; several long bounded strings (`maxLength`, `{0,1000}`) on a 262k-piece vocabulary can need over 100. The work one compile may do rises in proportion, and the compiled-grammar cache holds at least four of this size |
 | `keep-token` | none | Control tokens chat replies keep as text instead of dropping, e.g. `["<td>", "</td>", "<tr>", "</tr>"]` for Unlimited-OCR's tables (its reference code decodes with `skip_special_tokens=False`) |
 | `documents` | `false` | Read PDF and text files sent in a chat message (see "Files" below); needs `rad-pdf`, built with `-DRAD_PDFIUM_DIR` |
 | `document-layers` | `both` | What a PDF page becomes: `both` (its picture and its text), `image` or `text`; a model without vision always gets the text |
@@ -250,7 +255,8 @@ option reads no plugin.
 - **Large MoE Models (`placement: expert_tiered`):** Routed experts spill into `host-pool-mib` (pinned RAM) and hot experts migrate into VRAM dynamically. Note that the `amdgpu` driver limits total pinned memory to roughly `RAM - RAM/64 - 1.5 GiB`. Use `expert-profile` + `expert-pin-top` to keep decode-hot experts resident.
 - **Long Context & Prefix Caching:** Full-attention blocks are content-hashed for prefix reuse; linear-attention states are checkpointed every `checkpoint-interval` tokens. The auto `checkpoint-slots` count pins host memory for those states; if it is large (e.g. 320 slots, 19.8 GiB on Qwen4-35B-A3B at tp 2) KFD can keep evicting the process's GPU queues and decode steps stall for tens of seconds, so cap it there. A small count such as `checkpoint-slots: 32` (1.97 GiB on Qwen4-35B-A3B at tp 1) is the better default: at `0` the linear-attention layers have nothing to resume from, so a repeated prefix is prefilled in full (a 29K-token prefix took 3.4 s to first token at 0 versus 0.07 s at 32 on one R9700). Use `0` only if pinned memory itself causes stalls. For contexts exceeding VRAM KV capacity, configure `kv-resident` / `kv-host-tokens` ([`docs/KV-STREAMING.md`](KV-STREAMING.md)). A chat template that writes the date (Muse Glimmer's does) gets the date the chat started on for all its turns, so a running chat stays cached past midnight; a chat not used for a day gets a new one. To set the date yourself, give the template's variable in `chat-template-kwargs`, for Glimmer `{"current_date": "2026-12-28"}` (an empty string leaves the line out).
 - **Many Long Sessions:** Admission is throughput-first by default: within a request priority it takes the request with the least prefill left after its prefix-cache hit, so cached sessions keep decoding instead of being evicted by cold ones. `sched-max-wait-ms` (default `120000`) bounds any request's wait; keep it below client timeouts. Pair it with `scheduler.swap-hold` on a fleet that switches models.
-- **Prefill Chunking:** `max-num-batched-tokens` caps tokens per step. Larger chunks (`2048`–`4096`) amortize host-tiered expert transfers during prefill; smaller chunks reduce inter-token latency for concurrent decode streams.
+- **Prefill Chunking:** `max-num-batched-tokens` caps tokens per step. Larger chunks (`2048`–`4096`) amortize host-tiered expert transfers during prefill; smaller chunks reduce inter-token latency for concurrent decode streams. On a model with linear-attention state a chunk stops at the next `checkpoint-interval` (`2048`), so a larger budget alone does not lengthen it: set `prefill-span` too, as [`deploy/compose/tp1.radiance.yaml`](../deploy/compose/tp1.radiance.yaml) does for NemoChonk-Nano. The `chunk geometry` line at startup prints the chunk length in effect.
+  Example: NemoChonk-Nano-95B-A7B-Preview (IQ8R) on one R9700 with a 64 GiB host pool, one request at a time. `max-num-batched-tokens: 8192`, `prefill-span: 4` and `prefill-span-min: 0` took a 31K-token source-code prompt from about 1,000 to 3,300 tok/s and a 4K-token one from about 1,000 to 1,800; the budget alone gave 1,150 and 1,040. The cost: 2.8 GiB less VRAM for weights, decode after the prompt 5 to 10% slower, and a prefix hit that resumes every 8192 tokens instead of every 2048. A step shared with decoding requests keeps the 2048-token chunk.
 - **Disaggregated Prefill:** With spare cards, run two engines of the same container inside one fleet — one computing prompts (`handoff-pool-mib`) and one decoding (`prefill-model`), both with `prefix-cache-mib` set — to isolate decode latency from concurrent long-prompt prefills. Set `flex: {kv: {min-tokens: N}}` on both models to pre-back KV capacity and avoid on-demand growth during handoff ([`docs/DISAGG.md`](DISAGG.md)).
 - **Speculative Decoding:** Containers with bundled DFlash2, MTP, DSpark or LiliCorr drafters activate automatically (`num-speculative-tokens: auto`). Set `num-speculative-tokens: 0` to disable, or `draft-window: adaptive` for workloads with variable acceptance rates.
 - **Multi-Card TP:** `tp: 2`, `3`, `4` and `8` are supported (see [`docs/TP3.md`](TP3.md) for arbitrary world sizes). `tp-wire: wht6` reduces all-reduce traffic on PCIe links.
@@ -283,6 +289,8 @@ option reads no plugin.
 
 ### Quick Examples
 
+The examples assume a server without a key. With `api-key` or `api-key-env` set, add `-H "Authorization: Bearer $RADIANCE_API_KEY"` to each.
+
 **Chat with thinking toggle and tool calls:**
 ```sh
 curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -d '{
@@ -292,6 +300,8 @@ curl -s localhost:8000/v1/chat/completions -H 'Content-Type: application/json' -
   "max_tokens": 128
 }'
 ```
+
+Some models cannot turn thinking off. If the chat template ignores `enable_thinking` and has no level for "off" (Muse Glimmer), every request to turn it off is sent as the template's lowest `reasoning_effort`. The startup log line `chat: the template takes reasoning_effort ...` says what `none` and `minimal` do on the loaded model.
 
 **Reasoning effort bounds:**
 ```yaml
@@ -336,9 +346,15 @@ curl -s localhost:8000/v1/images/generations -H 'Content-Type: application/json'
 
 A model that declares samplers also takes `"sampler"` and `"scheduler"` on a generation request,
 by ComfyUI's names: `euler`, `euler_ancestral` (which `euler_a` is also accepted as) and `er_sde`,
-with the sigma schedules `simple` and `beta`. A model that declares none answers either field with an
-error, and so does one that does not serve the name asked for -- the sampler's error lists what it
-does serve.
+with the sigma schedules `simple` and `beta` (and the model's own, which MOSS-Image and
+Qwen-Image 2.1 name `normal` and serve by default). A model that declares none answers either field
+with an error, and so does one that does not serve the name asked for -- the sampler's error lists
+what it does serve.
+
+A flow-matching model whose schedule is shifted also takes `"shift_terminal"`, in `[0, 1)`, in
+place of its own terminal stretch (diffusers' `shift_terminal`; 0 for none): Qwen-Image 2.1
+stretches its schedule to end at 0.02, and its Lightning adapter is distilled without that, so a
+request running the adapter sends 0. A model on a fixed or trained schedule refuses it.
 
 **Video generation (async job):**
 ```sh
@@ -348,25 +364,42 @@ curl -s localhost:8000/v1/videos/$ID
 curl -s localhost:8000/v1/videos/$ID/content -o out.mp4
 ```
 
+A video request may name a `"sampler"` its card lists in `video_samplers`: MiniMax-H3 serves `euler`,
+`res_multistep`, `lcm`, `dpmpp_2m` (the step `res_multistep` takes here too) and `er_sde`. Where the
+card lists `video_schedulers` it may also name a `"scheduler"`: `normal` (the model's own), or
+ComfyUI's `simple`, `beta` and `beta_57` (alpha 0.5, beta 0.7), each at the video's `shift` and the
+soundtrack's `audio_shift`. `num_inference_steps` counts H3's sigma grid points, so an 8-step ComfyUI
+workflow is 9 here. A distilled release with a trained schedule serves `normal` alone.
+
 **Image upscaling:** an image filter (ESRGAN, RealPLKSR, DAT, Kandinsky ImageSR) or a restoration
 model answers `/v1/images/edits` with the picture upscaled by `scale`, resized to `outscale` or
 `size` (WIDTHxHEIGHT at the picture's aspect) when given. Without `scale`, a target runs the
 smallest scale that reaches it. Requests wait for the one before them.
 A restoration model that restores clips takes an MP4 or MOV as `input_reference` on `/v1/videos`,
-with `scale` or `size`, as a video job. Its card states `image_upscale`, and `video_upscale` when
-it restores clips.
+with `scale` or `size`, as a video job; a clip larger than the model's tile runs in overlapping
+tiles, up to `upscale_max_clip_side` a side. The clip, up to `upscale_max_frames` frames, is read,
+restored and encoded a window at a time; a streaming model (FlashVSR+) keeps a tiled clip's frames in
+a temporary file in `TMPDIR`, 3 bytes an upscaled pixel. On a picture or a clip `strength`, 0 to 1
+(the default), is the restored pixels' share over the resized source's: 0.65 blends 35% of the source
+back in, which softens over-sharpened skin. Its card states `image_upscale`, `upscale_strength`, and
+`video_upscale` when it restores clips.
 ```sh
 curl -s localhost:8000/v1/images/edits -F model=imagesr -F image=@in.png -F scale=2 \
   | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
 ```
 
-**Subject masks:** a mask model (U^2-Net or IS-Net) answers `/v1/images/mask` with a grey PNG of the
+**Subject masks:** a mask model (U^2-Net, IS-Net or BEN2) answers `/v1/images/mask` with a grey PNG of the
 picture's size, white where its subject is; `background=transparent` returns the picture with the
 mask as its alpha instead. The picture is sent as for an edit; `output_format` is png (default) or
 webp, and jpeg for a plain mask. Its card states `image_mask`.
 ```sh
 curl -s localhost:8000/v1/images/mask -F model=u2netp -F image=@in.png -F background=transparent \
   | python3 -c 'import sys,json,base64; open("out.png","wb").write(base64.b64decode(json.load(sys.stdin)["data"][0]["b64_json"]))'
+```
+BEN2 keeps hair and fine edges the other two lose. Convert `model.safetensors` of
+https://huggingface.co/PramaLLC/BEN2 (MIT):
+```sh
+rad-convert model.safetensors --recipe data/recipes/ben2-bf16.recipe -o ben2.rad
 ```
 
 **Speech / Music (`/v1/audio/speech`) & ASR (`/v1/audio/transcriptions`):**
@@ -470,7 +503,7 @@ curl -s -X POST localhost:8000/admin/models/qwen3.8-27b/max-in-flight -H 'Conten
 
 ## 5. Operations, Security & Troubleshooting
 
-- **Dashboard & Monitoring:** Open `http://localhost:8000/` for live VRAM, throughput, draft acceptance, queue depth and fleet state. Scrape `/metrics` with Prometheus (a Grafana dashboard is in `deploy/grafana/`).
+- **Dashboard & Monitoring:** Open `http://localhost:8000/` for live VRAM, throughput, draft acceptance, queue depth and fleet state. Scrape `/metrics` with Prometheus (a Grafana dashboard is in `deploy/grafana/`). Request log lines (`req <id> done ...`, the request's admitted line, and `req refused ...`) carry an optional ` trace=<32-hex-id>` field right after ` from <peer>` when the request has a valid W3C Trace Context `traceparent` header; an absent or invalid header leaves the line unchanged.
 - **Security:** Set `server.api-key-env` before exposing the server beyond localhost. Admin routes (`/diagnostics`, `/admin/*`, LoRA load/unload, session delete) require loopback or an authenticated API key. `server.DO_NOT_USE_UNLESS_YOU_KNOW_WHAT_YOU_ARE_DOING_enable_remote_dashboard_access_without_apikey: true` lifts the loopback requirement for read-only dashboard and status routes (`GET`/`HEAD`) on a trusted LAN only — mutating admin routes (`POST`/`DELETE`) still require loopback or an API key, and foreign-`Origin` requests are refused; it must never face the internet.
 - **Environment Variables:**
   - `RADIANCE_HOME`: colon-separated plugin search directories.

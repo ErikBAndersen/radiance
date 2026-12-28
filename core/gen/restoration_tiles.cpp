@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "restoration_tiles.h"
+#include "mm/imaging.h"
+#include "rad_plugin.h"
 
 #include <algorithm>
 #include <cmath>
@@ -44,6 +46,17 @@ float window_weight(const std::vector<float>& window, int p, bool first, bool la
     return (p < static_cast<int>(window.size()) / 2 ? first : last) ? 1.0f : window[p];
 }
 
+std::vector<float> hann(int size) {
+    std::vector<float> window(size);
+    if (size == 1) {
+        window[0] = 1.0f;
+    } else {
+        for (int p = 0; p < size; ++p)
+            window[p] = 0.5f - 0.5f * std::cos(2 * std::numbers::pi_v<float> * p / size);
+    }
+    return window;
+}
+
 } // namespace
 
 size_t RestorationTiles::count(int source_width, int source_height, int factor, int tile_side) {
@@ -65,9 +78,7 @@ RestorationTiles::RestorationTiles(int source_width, int source_height, int fact
                               row == 0, row + 1 == ys.size()});
         }
     }
-    window_.resize(side_);
-    for (int p = 0; p < side_; ++p)
-        window_[p] = 0.5f - 0.5f * std::cos(2 * std::numbers::pi_v<float> * p / side_);
+    window_ = hann(side_);
 
     if (factor_ > 1) {
         cubic_.resize(side_);
@@ -151,6 +162,29 @@ void RestorationTiles::blend(std::span<const float> decoded) {
     ++next_tile_;
 }
 
+void RestorationTiles::blend_bf16(std::span<const uint16_t> decoded) {
+    if (decoded.size() != static_cast<size_t>(side_) * side_ * channels)
+        throw std::invalid_argument("restoration tile size does not match its geometry");
+    const Tile& tile = tiles_.at(next_tile_);
+    const int x0 = tile.x * factor_, y0 = tile.y * factor_;
+    const int rows = std::min(side_, height_ - y0), cols = std::min(side_, width_ - x0);
+    for (int y = 0; y < rows; ++y) {
+        const float wy = window_weight(window_, y, tile.top, tile.bottom);
+        for (int x = 0; x < cols; ++x) {
+            const float w = wy * window_weight(window_, x, tile.left, tile.right);
+            const size_t dst = static_cast<size_t>(y0 + y) * width_ + x0 + x;
+            const size_t src = static_cast<size_t>(y) * side_ + x;
+            weights_[dst] += w;
+            for (int c = 0; c < channels; ++c) {
+                const float v = std::clamp(rad_bf16_to_f32(decoded[src * channels + c]) * 0.5f + 0.5f,
+                                           0.0f, 1.0f);
+                sum_[dst * channels + c] += w * v;
+            }
+        }
+    }
+    ++next_tile_;
+}
+
 std::vector<float> RestorationTiles::finish() && {
     if (next_tile_ != tiles_.size())
         throw std::logic_error("restoration tiles are incomplete");
@@ -160,6 +194,83 @@ std::vector<float> RestorationTiles::finish() && {
             sum_[i * channels + c] /= w;
     }
     return std::move(sum_);
+}
+
+ClipTiles::Axis::Axis(int length, int tile_side, int multiple)
+    : size(std::min(length, tile_side)), window(hann(size)) {
+    if (multiple <= 0 || length <= 0 || length % multiple || size % multiple)
+        throw std::invalid_argument("invalid restoration clip geometry");
+    starts = positions(length / multiple, size / multiple);
+    for (int& p : starts) p *= multiple;
+}
+
+float ClipTiles::Axis::weight(size_t tile, int p) const {
+    return window_weight(window, p - starts[tile], tile == 0, tile + 1 == starts.size());
+}
+
+float ClipTiles::Axis::sum(size_t end, int p) const {
+    float total = 0;
+    for (size_t t = 0; t < end; ++t)
+        if (p >= starts[t] && p < starts[t] + size) total += weight(t, p);
+    return total;
+}
+
+ClipTiles::ClipTiles(int width, int height, int tile_side, int multiple)
+    : columns_(width, tile_side, multiple), rows_(height, tile_side, multiple) {
+    for (const int y : rows_.starts)
+        for (const int x : columns_.starts)
+            tiles_.push_back({x, y, columns_.size, rows_.size});
+}
+
+std::vector<float> ClipTiles::shares(size_t index) const {
+    const size_t row = index / columns_.starts.size(), col = index % columns_.starts.size();
+    const Tile& tile = tiles_.at(index);
+    // A tile's weight is its row's times its column's, so the weights of the tiles before it are
+    // the rows above it over every column plus its own row over the columns left of it.
+    std::vector<float> above(tile.height), own(tile.height), left(tile.width), all(tile.width), mine(tile.width);
+    for (int y = 0; y < tile.height; ++y) {
+        above[y] = rows_.sum(row, tile.y + y);
+        own[y] = rows_.weight(row, tile.y + y);
+    }
+    for (int x = 0; x < tile.width; ++x) {
+        left[x] = columns_.sum(col, tile.x + x);
+        all[x] = columns_.sum(columns_.starts.size(), tile.x + x);
+        mine[x] = columns_.weight(col, tile.x + x);
+    }
+    std::vector<float> shares(static_cast<size_t>(tile.width) * tile.height);
+    for (int y = 0; y < tile.height; ++y) {
+        for (int x = 0; x < tile.width; ++x) {
+            const float weight = own[y] * mine[x], before = above[y] * all[x] + own[y] * left[x];
+            shares[static_cast<size_t>(y) * tile.width + x] = before > 0 ? weight / (before + weight) : 1.0f;
+        }
+    }
+    return shares;
+}
+
+void ClipTiles::stage(std::span<const uint8_t> source, int source_width, int source_height, int factor,
+                      const Tile& tile, float* out) {
+    if (source.size() != static_cast<size_t>(source_width) * source_height * channels || tile.x % factor ||
+        tile.y % factor || tile.width % factor || tile.height % factor ||
+        (tile.x + tile.width) / factor > source_width || (tile.y + tile.height) / factor > source_height)
+        throw std::invalid_argument("restoration clip tile does not match its frame");
+    // Lanczos reads 3 source pixels each side when upscaling, so a crop this much wider resizes
+    // to the same pixels under the tile as the whole frame does.
+    constexpr int margin = 4;
+    const int x0 = std::max(0, tile.x / factor - margin), y0 = std::max(0, tile.y / factor - margin);
+    const int x1 = std::min(source_width, (tile.x + tile.width) / factor + margin);
+    const int y1 = std::min(source_height, (tile.y + tile.height) / factor + margin);
+    mm::Frame crop{x1 - x0, y1 - y0, {}};
+    crop.rgb.resize(static_cast<size_t>(crop.w) * crop.h * channels);
+    for (int y = 0; y < crop.h; ++y)
+        std::copy_n(source.data() + ((static_cast<size_t>(y0 + y) * source_width + x0) * channels),
+                    static_cast<size_t>(crop.w) * channels, crop.rgb.data() + static_cast<size_t>(y) * crop.w * channels);
+    mm::Frame resized;
+    if (factor != 1) mm::resize_lanczos_rgb(crop, crop.w * factor, crop.h * factor, &resized);
+    const mm::Frame& scaled = factor != 1 ? resized : crop;
+    const int dx = tile.x - x0 * factor, dy = tile.y - y0 * factor;
+    for (int y = 0; y < tile.height; ++y)
+        out = std::copy_n(scaled.rgb.data() + ((static_cast<size_t>(dy + y) * scaled.w + dx) * channels),
+                          static_cast<size_t>(tile.width) * channels, out);
 }
 
 } // namespace rad::gen

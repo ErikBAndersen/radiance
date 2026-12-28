@@ -273,6 +273,8 @@ public:
     const CoupleBuild& couple_build() const { return couple_build_; }
     /* The engine step whose build run() last issued the verify op for, or -1. */
     int64_t staged_couple_issued_step() const { return couple_issued_step_; }
+    /* Full model vocabulary width (embedding/logit rows), including any alignment padding. */
+    int64_t n_vocab() const { return cfg_.n_vocab; }
 
 private:
     /* Whether the vocabulary is split, judged by this rank's logit width rather than the rank
@@ -282,11 +284,12 @@ private:
         return cfg_.world_size > 1 && cfg_.n_vocab_local < cfg_.n_vocab;
     }
 
-    /* `dry` holds the resolved sequence breakers, empty when the request sent none. Empty does
-     * not mean DRY is off; DRY runs whenever its multiplier is set. */
+    /* `dry` holds the resolved sequence breakers (shared across requests and ranks via
+     * vocab_->dry_cache), null when the request sent none. Null does not mean DRY is off; DRY
+     * runs whenever its multiplier is set. */
     struct SeqState {
-        std::unique_ptr<GrammarBackend> grammar;
-        DryBreakers                     dry;
+        std::unique_ptr<GrammarBackend>    grammar;
+        std::shared_ptr<const DryBreakers> dry;
         /* Reasoning-block state over `output[0, think_seen)`. build_step advances it over the
          * newly committed tokens only. Read only when the request carries a thinking budget. */
         ReasoningCount                  think;
@@ -446,6 +449,7 @@ private:
         const DryBreakers* dry = nullptr;        /* lives in seqs_ for the request's lifetime */
     };
     std::vector<LpRow> lp_rows_;
+    size_t             lp_count_ = 0;           /* active entries in lp_rows_[0, lp_count_) */
     /* Rank 0's copies, written behind the pick: the summaries ([rows, W * lp_width()], W ranks
      * side by side) and the candidate planes the pick drew from. */
     float*   lp_host_    = nullptr;

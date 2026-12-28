@@ -96,7 +96,7 @@ static int check_format(const RadModelMeta* meta) {
 #endif
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
-        rad_build_slot(ctx) >= MAX_SLOTS)
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
 #if defined(SPARK25_W8A8)
     RAD_ARCH_TRY(check_format(meta));
@@ -229,7 +229,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * runs after the trunk's, on the residual streams the trunk saved here. */
     bool drafter = false;
     RAD_ARCH_TRY(drafter_kind(meta, &drafter));
-    if (drafter && ctx->max_spec > 0) {
+    if (drafter && rad_ctx_draft_head(ctx)) {
         m.taps.read(meta, g.n_layer);
         if (m.taps.n <= 0) {
             fprintf(stderr, "radiance: spark25: the drafter names no trunk layer to read, or names "

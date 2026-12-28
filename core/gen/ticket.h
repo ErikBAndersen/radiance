@@ -7,6 +7,7 @@
 
 #include "rad_abi.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -70,6 +71,13 @@ public:
     std::string why() const {
         std::lock_guard<std::mutex> lk(mu_);
         return why_;
+    }
+
+    /* The items pushed and not yet taken that `pred` holds for. */
+    template <class Pred>
+    int64_t count(Pred pred) const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return std::count_if(q_.begin(), q_.end(), pred);
     }
 
     std::atomic<bool> cancel{false};

@@ -332,6 +332,12 @@ ServerOptions hsdecide_options() {
     return o;
 }
 
+std::string response_header(const HttpResponse& r, const char* name) {
+    for (const auto& [key, value] : r.headers)
+        if (key == name) return value;
+    return {};
+}
+
 }  /* namespace */
 
 /* The one prompt the release renders is cut a question at a time at its colon, and the whole
@@ -365,6 +371,7 @@ TEST(hsdecide_asks_each_question_at_its_colon_over_one_shared_turn) {
         sched.join();
     }
     REQUIRE_EQ(res.status, 200);
+    CHECK_EQ(response_header(res, "x-hindsight-decision-model"), "hs-decide-1-flash");
     std::lock_guard<std::mutex> lk(sched.mu);
     REQUIRE(sched.seen.size() == 3);
     /* The first runs alone and checkpoints at the trunk; the rest follow as one batch. */
@@ -448,6 +455,7 @@ TEST(hsdecide_over_the_admission_places_is_refused_before_anything_is_scored) {
         Server srv(d, o);
         const HttpResponse res = srv.router().call("POST", "/v1/systemone", c["request"].dump());
         CHECK_EQ(res.status, 400);
+        CHECK_EQ(response_header(res, "x-hindsight-decision-model"), "hs-decide-1-flash");
         CHECK(has(res.body, "max_tokens_exceeded"));
         CHECK(has(res.body, "12 questions"));
         CHECK_EQ(srv.in_flight(), (int64_t)0);

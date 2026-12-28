@@ -44,9 +44,18 @@ namespace {
 
 std::string merge_key(const std::vector<Engine::LoraUse>& uses, const std::vector<uint64_t>& versions) {
     std::string k;
-    for (size_t i = 0; i < uses.size(); ++i)
-        k += (k.empty() ? "" : "+") + uses[i].name + fmt(":%g#%llu", uses[i].weight,
+    for (size_t i = 0; i < uses.size(); ++i) {
+        const double w = uses[i].weight == 0.0 ? 0.0 : uses[i].weight;
+        k += (k.empty() ? "" : "|") + uses[i].name + fmt("*%a@%llu", w,
                                                          (unsigned long long)versions[i]);
+    }
+    return k;
+}
+
+std::string heavy_key(const std::vector<Engine::LoraUse>& uses, const std::vector<uint64_t>& versions) {
+    std::string k;
+    for (size_t i = 0; i < uses.size(); ++i)
+        k += (k.empty() ? "" : "|") + uses[i].name + fmt("@%llu", (unsigned long long)versions[i]);
     return k;
 }
 
@@ -76,6 +85,7 @@ int64_t merge_align(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
 void Engine::merge_release() {
     if (!merge_) return;
     EngineScope es(owner_, cfg_.served_model_name.c_str());
+    struct DevRestore { int d; ~DevRestore() { if (d >= 0) (void)rad_dev_set(d); } } dev_guard{dev_current()};
     for (size_t ri = 0; ri < merge_->ranks.size() && ri < ranks_.size(); ++ri) {
         MergeRank& m = merge_->ranks[ri];
         if (rad_dev_set(ranks_[ri]->device) < 0) continue;
@@ -114,13 +124,33 @@ int Engine::merge_before_park(std::string* err) {
         for (auto& [w, p] : m.backup) if (p) rad_dev_free(p, RAD_MEM_HOST_PINNED);
         m.backup.clear();
     }
+    if (!ranks_.empty()) (void)rad_dev_set(ranks_[0]->device);
+    return RAD_OK;
+}
+
+int Engine::gen_adapters_current(const std::vector<LoraUse>& uses,
+                                 const std::vector<uint64_t>& versions, std::string* err) const {
+    const std::lock_guard lock(lora_lib_mu_);
+    for (size_t i = 0; i < uses.size(); ++i) {
+        if (unloaded_gen_adapters_.count(uses[i].name)) {
+            if (err) *err = "adapter '" + uses[i].name + "' was unloaded; load it before using it again";
+            return RAD_E_NOTFOUND;
+        }
+        const auto it = lora_lib_.find(uses[i].name);
+        if (it == lora_lib_.end() || it->second.version != versions[i]) {
+            if (err) *err = "adapter '" + uses[i].name + "' changed or was unloaded while preparing request";
+            return RAD_E_NOTFOUND;
+        }
+    }
     return RAD_OK;
 }
 
 int Engine::merge_gate(const std::string& key, const std::function<int(std::string*)>& swap,
-                       std::shared_ptr<void>* hold, std::string* err) {
+                       std::shared_ptr<void>* hold, std::string* err,
+                       const std::function<int(std::string*)>& validate) {
     MergeState* ms = merge_.get();
     std::lock_guard lk(ms->mu);
+    if (validate) RAD_TRY(validate(err));
     if (ms->key != key) {
         if (ms->holds > 0) {
             *err = "the weights hold another adapter combination for running requests";
@@ -155,6 +185,7 @@ int Engine::merge_gate(const std::string& key, const std::function<int(std::stri
 
 int Engine::merge_restore(std::string* err) {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
+    struct DevRestore { int d; ~DevRestore() { if (d >= 0) (void)rad_dev_set(d); } } dev_guard{dev_current()};
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         Rank& r = *ranks_[ri];
         MergeRank& m = merge_->ranks[ri];
@@ -166,6 +197,7 @@ int Engine::merge_restore(std::string* err) {
         for (rad_weight w : m.dirty) {
             const WeightInfo& wi = r.program.weights[w];
             if (rad_memcpy_async(wi.ptr, m.backup.at(w), wi.stored_bytes, st) < 0) { rc = RAD_E_DEVICE; break; }
+            dev_page_invalidate(wi.ptr, wi.stored_bytes);
         }
         const int sy = rad_stream_sync(st);
         rad_stream_destroy(st);
@@ -233,7 +265,8 @@ int Engine::merge_plan(const std::vector<lora::Strength>& ss, MergePlan* plan, s
         for (const auto& [w, rp] : P.lora_replacements) {
             auto& vals = repl[ri][i++].values;
             const WeightInfo& wi = P.weights[w];
-            if (!wi.ptr || (int64_t)vals.size() * 2 > wi.stored_bytes) {
+            if (wi.tier != Tier::VRAM || wi.site != Site::Device || !wi.identity || !wi.ptr ||
+                wi.stored_dtype != RAD_BF16 || (int64_t)vals.size() * 2 != wi.stored_bytes) {
                 *err = "bias operand " + wi.name + " cannot be merged";
                 return RAD_E_UNSUPPORTED;
             }
@@ -322,6 +355,7 @@ int Engine::merge_plan(const std::vector<lora::Strength>& ss, MergePlan* plan, s
 int Engine::merge_apply(const std::string& key, const std::vector<lora::Strength>& ss,
                         std::string* note, std::string* err) {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
+    struct DevRestore { int d; ~DevRestore() { if (d >= 0) (void)rad_dev_set(d); } } dev_guard{dev_current()};
     RAD_TRY(merge_restore(err));
     using clk = std::chrono::steady_clock;
     std::shared_ptr<const MergePlan> plan;
@@ -396,6 +430,7 @@ int Engine::merge_apply(const std::string& key, const std::vector<lora::Strength
                 *err = "writing the merged " + P.weights[b.w].name + " failed";
                 return RAD_E_DEVICE;
             }
+            dev_page_invalidate(P.weights[b.w].ptr, P.weights[b.w].stored_bytes);
         }
         std::map<std::tuple<int64_t, int64_t, int64_t>, Resolved> kernels;
         for (const auto& it : plan->items[ri]) {
@@ -455,10 +490,13 @@ int Engine::merge_apply(const std::string& key, const std::vector<lora::Strength
             a.instance = rs.instance;
             const int ls = rs.row->info->launch(&a, st);
             /* The scratch is reused by the next weight. */
-            if (ls < 0 || rad_stream_sync(st) < 0) {
-                *err = fmt("merging into %s failed (%s)", wi.name.c_str(), rad_strerror(ls));
-                return ls < 0 ? ls : RAD_E_DEVICE;
+            const int sy = ls < 0 ? RAD_OK : rad_stream_sync(st);
+            if (ls < 0 || sy < 0) {
+                const int rc = ls < 0 ? ls : sy;
+                *err = fmt("merging into %s failed (%s)", wi.name.c_str(), rad_strerror(rc));
+                return rc;
             }
+            dev_page_invalidate(wi.ptr, wi.stored_bytes);
         }
     }
     RAD_INFO("lora merge: %s%s; card %.0f ms%s%s", plan->summary.c_str(), cached ? " (cached)" : "",
@@ -510,20 +548,26 @@ int Engine::gen_lora_request(const std::vector<LoraUse>& uses_in, int32_t* slot,
         }
         ss.push_back({ uses[i].name, src[i].file, uses[i].weight });
     }
+    auto check_current = [&](std::string* e) { return gen_adapters_current(uses, versions, e); };
     if (cfg_.lora.merge == LoraConfig::kMergeAuto) {
+        const std::string hkey = heavy_key(uses, versions);
         std::lock_guard lk(merge_->mu);
-        auto it = merge_->heavy.find(key);
+        RAD_TRY(gen_adapters_current(uses, versions, err));
+        auto it = merge_->heavy.find(hkey);
         if (it == merge_->heavy.end()) {
             bool lr = true;
             const int64_t need = exact_rank(ss, cfg_.lora.rank(true), &lr);
-            it = merge_->heavy.emplace(key, !lr || need > cfg_.lora.rank(true)).first;
-            RAD_INFO("lora merge: %s needs rank %lld%s: %s", key.c_str(), (long long)need,
+            constexpr size_t kHeavyCap = 1024;
+            if (merge_->heavy.size() >= kHeavyCap) merge_->heavy.clear();
+            it = merge_->heavy.emplace(hkey, !lr || need > cfg_.lora.rank(true)).first;
+            RAD_INFO("lora merge: %s needs rank %lld%s: %s", hkey.c_str(), (long long)need,
                      lr ? "" : " and has full-rank modules", it->second ? "merged" : "a slot");
         }
         merged = it->second;
     }
     if (merged)
-        return merge_gate(key, [&](std::string* e) { return merge_apply(key, ss, note, e); }, hold, err);
+        return merge_gate(key, [&](std::string* e) { return merge_apply(key, ss, note, e); }, hold,
+                          err, check_current);
     /* A slot over the base weights. */
     std::shared_ptr<void> base;
     RAD_TRY(merge_gate("", restore, &base, err));

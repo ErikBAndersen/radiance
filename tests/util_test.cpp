@@ -14,6 +14,7 @@
 
 #include "rad_internal.h"
 #include "util/rowpool.h"
+#include "util/simd.h"
 #include "util/stallwatch.h"
 
 #include <algorithm>
@@ -472,13 +473,22 @@ TEST(a_syscall_line_names_the_call_and_a_kfd_ioctl_by_its_name) {
     close(fd);
 }
 
+static std::string self_module_name() {
+    Dl_info di{};
+    if (!dladdr((void*)&stderr_of, &di) || !di.dli_fname) return {};
+    const char* slash = std::strrchr(di.dli_fname, '/');
+    return slash ? std::string(slash + 1) : std::string(di.dli_fname);
+}
+
 /* Offsets are relative to the module's load base, which is what addr2line takes; that differs
  * from the file offset where the linker placed a segment away from its file position. */
 TEST(an_address_is_named_by_its_module_and_its_offset_from_the_load_base) {
     const uintptr_t a = (uintptr_t)&stderr_of;
     Dl_info di{};
     CHECK(dladdr((void*)a, &di) != 0);
-    CHECK_EQ(stall_module_offset(a), fmt("util_test+0x%lx", (unsigned long)(a - (uintptr_t)di.dli_fbase)));
+    const std::string mod = self_module_name();
+    CHECK(!mod.empty());
+    CHECK_EQ(stall_module_offset(a), fmt("%s+0x%lx", mod.c_str(), (unsigned long)(a - (uintptr_t)di.dli_fbase)));
 }
 
 /* A thread that waits on a lock with nothing logged is reported once the quiet has passed: what
@@ -506,10 +516,12 @@ TEST(a_quiet_phase_names_the_wait_and_the_stack_of_the_thread_in_it) {
         }
         watcher.join();
     });
+    const std::string mod = self_module_name();
+    CHECK(!mod.empty());
     CHECK(out.find("probe: nothing has been logged for") != std::string::npos);
     CHECK(out.find("futex") != std::string::npos);
     CHECK(out.find("stack: ") != std::string::npos);
-    CHECK(out.find("util_test+0x") != std::string::npos);
+    CHECK(out.find(mod + "+0x") != std::string::npos);
 }
 
 /* A phase that keeps logging is not quiet, however long it runs: logging every 5 ms for twice the
@@ -625,8 +637,8 @@ TEST(read_text_file_enforces_cap_and_log_sanitize_strips_control_bytes) {
     CHECK_EQ(log_sanitize(raw), std::string("ok\tcaf\xc3\xa9?????"));
 }
 
-/* Regression for 25d8dac6: write_file_atomic must write atomically on success, preserve a real
- * non-zero errno on failure, and leak zero file descriptors. */
+/* write_file_atomic must write atomically on success, preserve a real non-zero errno on failure,
+ * and leak zero file descriptors. */
 TEST(write_file_atomic_preserves_errno_and_leaks_zero_fds_on_failure) {
     auto count_open_fds = []() -> int {
         int n = 0;
@@ -650,6 +662,62 @@ TEST(write_file_atomic_preserves_errno_and_leaks_zero_fds_on_failure) {
     CHECK_EQ(write_file_atomic(bad, payload.data(), payload.size(), 0644), RAD_E_IO);
     CHECK_EQ(errno, ENOENT);
     CHECK_EQ(count_open_fds(), fds_before);
+}
+
+TEST(geometry_self_aliasing_null_constraint_stallwatch_zero_and_simd_ascii_levels) {
+    /* 1. Geometry::set_s / set_i must survive self-aliasing views across vector reallocation. */
+    {
+        Geometry g;
+        g.set_s("k0", "very_long_initial_value_that_avoids_sso_storage");
+        for (int i = 1; i <= 32; ++i) {
+            const std::string nk = "k" + std::to_string(i);
+            g.set_s(nk, g.get_s("k0"));
+        }
+        for (int i = 0; i <= 32; ++i) {
+            const char* v = g.get_s("k" + std::to_string(i));
+            REQUIRE(v != nullptr);
+            CHECK_EQ(std::string(v), std::string("very_long_initial_value_that_avoids_sso_storage"));
+        }
+        g.set_s(g.params()[0].key, g.get_s("k0"));
+        CHECK_EQ(std::string(g.get_s("k0")),
+                 std::string("very_long_initial_value_that_avoids_sso_storage"));
+    }
+
+    /* 2. constraint_holds / constraint_why handle null c.key safely. */
+    {
+        Geometry g;
+        g.set_i("M", 16);
+        RadConstraint bad{};
+        bad.key = nullptr;
+        bad.op = RAD_C_EQ;
+        bad.ival = 16;
+        CHECK(!constraint_holds(bad, g));
+        CHECK(!constraint_why(bad, g).empty());
+    }
+
+    /* 3. StallWatch clamps quiet_ms == 0 to >= 1 ms and shuts down cleanly without spin. */
+    {
+        StallWatch w("zero-quiet", 0);
+        w.progress();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        w.progress();
+    }
+
+    /* 4. simd::first_non_ascii matches scalar across every supported ISA level. */
+    {
+        const int saved = simd::level();
+        const int top = simd::detect_level();
+        std::string ascii(131, 'A');
+        for (size_t pos = 0; pos <= ascii.size(); ++pos) {
+            std::string s = ascii;
+            if (pos < s.size()) s[pos] = (char)0x80;
+            for (int lvl = 0; lvl <= top; ++lvl) {
+                simd::force_level(lvl);
+                CHECK_EQ(simd::first_non_ascii(s.data(), s.size()), pos);
+            }
+        }
+        simd::force_level(saved);
+    }
 }
 
 RAD_TEST_MAIN()

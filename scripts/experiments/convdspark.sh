@@ -1,5 +1,5 @@
 #!/bin/sh
-# Rebuild the DSpark container for MiniCPM5-2B that scripts/mcserve.sh serves
+# Rebuild the DSpark container for MiniCPM5-2B that scripts/experiments/mcserve.sh serves
 # (minicpm5-2b-iq8r.rad): the bf16 checkpoint with the drafter merged in, every linear made
 # rotated int8 by data/recipes/minicpm5-2b-iq8r.recipe, served by arch/llama_dense_fp8. The output
 # is removed before conversion starts, so it is a .new.rad beside the served container.

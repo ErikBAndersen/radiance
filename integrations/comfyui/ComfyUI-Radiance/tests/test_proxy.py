@@ -1,7 +1,8 @@
-import sys, unittest
+import sys, threading, unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from radiance_client import proxy_target
+from radiance_client import proxy_fetch, proxy_target
 
 
 class TestProxyTarget(unittest.TestCase):
@@ -51,6 +52,51 @@ class TestProxyTarget(unittest.TestCase):
         for kind in ("", "chat", "videos", "../models"):
             with self.assertRaises(ValueError, msg=kind):
                 proxy_target(kind, "http://host:8000", "m")
+
+    def test_userinfo_and_metadata_and_bad_port_refused(self):
+        for url in (
+            "http://user:pass@127.0.0.1:8000",
+            "http://169.254.169.254/latest",
+            "http://[fe80::1]:8000",
+            "http://100.100.100.200:80",
+            "http://metadata.google.internal",
+            "http://127.0.0.1:notaport",
+            "http://127.0.0.1:8000\r\nX-Inject: 1",
+        ):
+            with self.assertRaises(ValueError, msg=url):
+                proxy_target("models", url)
+
+    def test_allowlist_restricts_hosts(self):
+        self.assertEqual(
+            proxy_target("models", "http://127.0.0.1:8000", allowed_hosts=["127.0.0.1"]),
+            "http://127.0.0.1:8000/v1/models",
+        )
+        with self.assertRaises(ValueError):
+            proxy_target("models", "http://10.0.0.5:8000", allowed_hosts=["127.0.0.1"])
+
+    def test_proxy_fetch_enforces_byte_cap(self):
+        class BigHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+            def do_GET(self):
+                body = b"x" * 2048
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = HTTPServer(("127.0.0.1", 0), BigHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/v1/models"
+            st, _ct, data = proxy_fetch(url, timeout=5.0, max_bytes=4096)
+            self.assertEqual(st, 200)
+            self.assertEqual(len(data), 2048)
+            with self.assertRaises(ValueError):
+                proxy_fetch(url, timeout=5.0, max_bytes=1024)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

@@ -336,7 +336,11 @@ R3D_HD uint32_t i8x2_to_f16x2(uint32_t w) {
  * hardware's rounding. */
 R3D_HD float dot2_f16x2(uint32_t a, uint32_t b, float acc) {
 #if defined(__HIP_DEVICE_COMPILE__)
+#if defined(RAD_HIP_STRICT_BUILTINS)
+    typedef _Float16 v2h __attribute__((ext_vector_type(2)));
+#else
     typedef __fp16 v2h __attribute__((ext_vector_type(2)));
+#endif
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(v2h, a), __builtin_bit_cast(v2h, b), acc,
                                   false);
 #else

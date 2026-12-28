@@ -12,7 +12,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -52,6 +51,7 @@ struct Fd {
  * as raw pixels: each page's RGB becomes a PNG as soon as it is complete. */
 struct PageStream {
     int64_t page_pixels = 0;
+    int64_t max_pages = 0;
     std::vector<uint8_t> buf;
     size_t off = 0;
     bool head = false;
@@ -68,6 +68,11 @@ struct PageStream {
                 if (have < 12) break;
                 if (std::memcmp(p, "RADPDF1\n", 8) != 0) { why = "bad header"; return false; }
                 n = get_u32(p + 8);
+                if (max_pages >= 0 && (int64_t)n > max_pages) {
+                    why = "page count " + std::to_string(n) + " exceeds limit " +
+                          std::to_string(max_pages);
+                    return false;
+                }
                 off += 12;
                 head = true;
                 continue;
@@ -150,11 +155,9 @@ bool looks_like_pdf(const std::vector<uint8_t>& b) {
     return false;
 }
 
-std::string lower(std::string s) { return ascii_lower(std::move(s)); }
-
 /* The file is text when its declared type or its name says so; then it must also be UTF-8. */
 bool text_type(const std::string& mime, const std::string& name) {
-    const std::string m = lower(mime);
+    const std::string m = ascii_lower(mime);
     if (m.rfind("text/", 0) == 0) return true;
     static const char* const kMimes[] = { "application/json", "application/xml", "application/x-yaml",
                                           "application/yaml", "application/x-sh",
@@ -164,7 +167,7 @@ bool text_type(const std::string& mime, const std::string& name) {
         if (m == k) return true;
     const size_t dot = name.rfind('.');
     if (dot == std::string::npos) return false;
-    const std::string ext = lower(name.substr(dot + 1));
+    const std::string ext = ascii_lower(name.substr(dot + 1));
     static const char* const kExts[] = { "txt", "md", "markdown", "rst", "csv", "tsv", "json",
                                          "jsonl", "xml", "yaml", "yml", "toml", "ini", "cfg",
                                          "conf", "log", "html", "htm", "css", "tex", "sql",
@@ -295,6 +298,22 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
      * has no business in a process that parses strangers' files. */
     char* envp[] = { nullptr };
 
+    /* Move child pipe endpoints above stdio (0..2) so adddup2 onto 0, 1, 2 cannot clobber a
+     * later source FD when the parent had closed stdin/stdout/stderr. */
+    auto above_stdio = [](Fd& f) -> bool {
+        if (f.fd >= 3) return true;
+        const int nfd = fcntl(f.fd, F_DUPFD_CLOEXEC, 3);
+        if (nfd < 0) return false;
+        f.reset();
+        f.fd = nfd;
+        return true;
+    };
+    if (!above_stdio(in_r) || !above_stdio(out_w) || !above_stdio(err_w)) {
+        *e = DocError::Internal;
+        *why = "fcntl(F_DUPFD_CLOEXEC) failed";
+        return RAD_E_IO;
+    }
+
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, in_r.fd, 0);
@@ -322,6 +341,7 @@ int DocReader::run(const std::vector<uint8_t>& pdf, int64_t page_pixels, int64_t
 
     PageStream ps;
     ps.page_pixels = page_pixels;
+    ps.max_pages = max_pages;
     ps.out = out;
     std::string err_text;
     size_t sent = 0;
@@ -457,12 +477,12 @@ int expand_document(const json& part, const std::string& type, const std::string
         !member_str(*f, "text", (at + ".text").c_str(), &inline_text, err) ||
         !member_str(part, "detail", (field + ".detail").c_str(), &detail, err))
         return RAD_E_INVAL;
-    if (f->contains("file_id")) {
+    if (f->contains("file_id") && !f->at("file_id").is_null()) {
         *err = err_unsupported(at + ".file_id", "this server has no Files API; send the file inline "
                                                 "as file_data");
         return RAD_E_UNSUPPORTED;
     }
-    if (f->contains("file_url")) {
+    if (f->contains("file_url") && !f->at("file_url").is_null()) {
         *err = err_unsupported(at + ".file_url", "the server does not fetch URLs on a request's "
                                                  "behalf; send the file inline as file_data");
         return RAD_E_UNSUPPORTED;
@@ -472,7 +492,7 @@ int expand_document(const json& part, const std::string& type, const std::string
     name = without_marker(name);
 
     /* An inline text document (Anthropic's text source) needs no decoding. */
-    if (f->contains("text")) {
+    if (f->contains("text") && !f->at("text").is_null()) {
         if ((int64_t)inline_text.size() > o.max_bytes) {
             *err = err_bad(at + ".text", "the file is over " + std::to_string(o.max_bytes >> 20) +
                                              " MiB, the most this server reads (--document-max-mib)");
@@ -504,7 +524,7 @@ int expand_document(const json& part, const std::string& type, const std::string
         return RAD_E_INVAL;
     }
     const std::string mime = data_url_type(data);
-    const bool explicit_text = text_type(mime, name) && lower(mime) != "application/pdf";
+    const bool explicit_text = text_type(mime, name) && ascii_lower(mime) != "application/pdf";
 
     if (explicit_text || !looks_like_pdf(bytes)) {
         if ((explicit_text || mime.empty()) && valid_utf8_text(bytes)) {

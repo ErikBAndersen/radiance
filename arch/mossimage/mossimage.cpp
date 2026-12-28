@@ -62,10 +62,9 @@
  *
  * ============================== THE SAMPLER ==============================
  *
- * The latents are bf16, unlike the reference's f32: `flow_euler` (the guidance combine and the
- * Euler update in one pass) has a bf16 form only. Measured cost of that arithmetic alone, with the
- * reference's own weights and the same noise: 34.0 dB PSNR against the f32-sampler picture. The
- * int8 linears' contribution rides on top of it.
+ * The denoising latents (`lat_state`, `lat_preview`) and sampler history stay in f32 through
+ * `flow_sampler`, matching ComfyUI and diffusers precision, and cast to bf16 at the DiT's input
+ * and after the VAE's BatchNorm denormalisation.
  *
  * ============================== TENSOR NAMES ==============================
  *
@@ -220,10 +219,14 @@ struct Model {
     rad_weight w_ti = 0, w_ti_b = 0, w_t1 = 0, w_t1_b = 0, w_t2 = 0, w_t2_b = 0, w_mod = 0,
                w_mod_b = 0, w_head = 0, w_head_b = 0, w_fn = 0, w_fl = 0, w_bands = 0;
     rad_op  op_temb = 0, op_t1 = 0, op_ts = 0, op_t2 = 0, op_mod = 0, op_head = 0, op_fin = 0,
-            op_gfin = 0, op_pout = 0, op_euler = 0, op_randn = 0, op_lgather = 0, op_ti = 0;
-    rad_buf b_lat = 0, b_h = 0, b_hm = 0, b_qkv = 0, b_attn = 0, b_ao = 0, b_gu = 0,
+            op_gfin = 0, op_pout = 0, op_sampler = 0, op_randn = 0, op_lgather = 0, op_lcast = 0,
+            op_ti = 0;
+    rad_buf b_lat = 0, b_lat_f = 0, b_h = 0, b_hm = 0, b_qkv = 0, b_attn = 0, b_ao = 0, b_gu = 0,
             b_ff = 0, b_mod = 0, b_head = 0, b_tpr = 0, b_te1 = 0, b_te1s = 0, b_temb = 0,
             b_state = 0, b_prev = 0, b_v = 0, b_hi = 0;
+    /* The sampler's history: the last clean estimate and its first derivative, f32, two rows per
+     * state row (er_sde reads them at stages 2 and 3). */
+    rad_buf b_hist = 0;
     rad_buf b_pos = 0, b_posc = 0;
     /* One branch a rank (`bp`): every rank's velocity rows, rank r's at r times its own count --
      * the pass's entry order, the positive entry first. */
@@ -235,7 +238,6 @@ struct Model {
      * `g8t`): the two are read off the container separately, so a container may keep the DiT
      * bf16 -- the precision runtime LoRA adapters need -- beside an int8 trunk. */
     bool    i8 = false, i8t = false;
-    bool    fuse_norm = false;
     /* Two ranks: one guidance branch a rank. Each rank holds the DiT whole and runs one entry of
      * a guided pass (rank 0 the positive, rank 1 the negative), and the two exchange only the
      * velocity rows, once a step -- in place of two all-reduces a block over every row. */
@@ -345,6 +347,11 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     if (cdim != 8192) {
         fprintf(stderr, "radiance: mossimage: the delta net's convolution covers %lld channels; "
                         "the checkpoint's conv1d is 8192 wide\n", (long long)cdim);
+        return RAD_E_UNSUPPORTED;
+    }
+    if (nh_k < 1 || nh_v < 1 || nh_v % nh_k != 0) {
+        fprintf(stderr, "radiance: mossimage: %lld value heads is not a multiple of %lld key heads\n",
+                (long long)nh_v, (long long)nh_k);
         return RAD_E_UNSUPPORTED;
     }
     m.nh_k = nh_k; m.nh_v = nh_v; m.hk = hk; m.hv = hv; m.cw = cw;
@@ -500,7 +507,8 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                      RAD_WEIGHTS(L.w_conv, L.w_a_log, L.w_dt_bias)),
                            { m.b_tin }, { m.b_tgq, m.b_tgk, m.b_tgv, m.b_tg, m.b_tbeta });
             L.op_kkt = rw(b, RAD_OP(b, "gdn_kkt_solve",
-                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_k", hk)),
+                                    RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_k", hk),
+                                               RAD_INT("head_ratio", nh_v / nh_k)),
                                     RAD_NOWEIGHTS),
                           { m.b_tgk, m.b_tbeta, m.b_tg }, { m.b_tkkt });
             L.op_scan = rw(b, RAD_OP(b, "gdn_chunk_scan",
@@ -663,34 +671,11 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_temb = decl_b(b, nm.f("dit.temb"), RAD_BF16, { S, D });
     m.b_mod  = decl_b(b, nm.f("dit.mod"), RAD_BF16, { S, 6 * D });
     m.b_head = decl_b(b, nm.f("dit.head"), RAD_BF16, { S, 2 * D });
-    /* The reference's own embedding: `cat((cos, sin))` of the DIFFUSERS TIMESTEP of sigma --
-     * t' = 1000 * sigma, the value `scheduler.timesteps` hands the transformer (FlowMatchEuler's
-     * explicit-sigma convention: timesteps = sigmas * num_train_timesteps), and the transformer
-     * computes the sinusoid of it as it stands -- over 10000^-i/128, in f64 on the host side and
-     * rounded once to bf16. A scale of 1 would feed raw sigma and the modulation would be
-     * noise. */
-    m.op_temb = rw(b, RAD_OP(b, "timestep_embed",
-                             RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", fd),
-                                        RAD_F64("scale", 1000.0), RAD_F64("max_period", 10000.0),
-                                        RAD_INT("round", 0), RAD_STR("dtype", "bf16")),
-                             RAD_NOWEIGHTS),
-                   {}, { m.b_tpr });
-    m.op_t1 = dit_dense_bias(b, nm, "dit.t1", "transformer.time_embedding.0", D, fd, S, m.b_tpr,
-                             m.b_te1, &m.w_t1, &m.w_t1_b, RAD_ACCESS_PER_REQUEST, gx);
-    m.op_ts = unary(b, "silu", S, D, m.b_te1, m.b_te1s);
-    m.op_t2 = dit_dense_bias(b, nm, "dit.t2", "transformer.time_embedding.2", D, D, S, m.b_te1s,
-                             m.b_temb, &m.w_t2, &m.w_t2_b, RAD_ACCESS_PER_REQUEST, gx);
-    m.op_mod = dit_dense_bias(b, nm, "dit.mod", "transformer.shared_block_modulation", 6 * D, D, S,
-                              m.b_temb, m.b_mod, &m.w_mod, &m.w_mod_b, RAD_ACCESS_PER_REQUEST, gx);
-    m.op_head = dit_dense_bias(b, nm, "dit.head", "transformer.video_head_modulation", 2 * D, D, S,
-                               m.b_temb, m.b_head, &m.w_head, &m.w_head_b, RAD_ACCESS_PER_REQUEST,
-                               gx);
     /* `rope.bands`, kept so the container is self-describing: it is the derived ladder
      * (10000^-i/16, bit for bit), which the rope op computes from `theta`. */
     m.w_bands = wcopy(b, nm.f("dit.rope.bands"), nm.ckpt("transformer.rope.bands"), RAD_F32,
                       { 16 }, RAD_ACCESS_RARE, gx);
-    if (!m.op_temb || !m.op_t1 || !m.op_ts || !m.op_t2 || !m.op_mod || !m.op_head || !m.w_bands)
-        return RAD_E_INVAL;
+    if (!m.w_bands) return RAD_E_INVAL;
 
     /* ---- the rows */
     m.b_h    = decl_b(b, nm.f("dit.h"), RAD_BF16, { R, D });
@@ -718,6 +703,26 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.b_store = decl_b(b, nm.f("dit.store"), RAD_BF16, { 2 * kMaxLanes * 2 * m.cond_rows, D },
                        RAD_BUF_PERSIST);
     m.op_rows = rows_op(b, "gather_rows2", R, D, { m.b_store, m.b_ao }, { m.b_h });
+    /* Declare timestep/modulation ops after op_rows so b_h, b_ao, and b_lat live ranges overlap
+     * b_tpr..b_head (step_refs writes b_h before running op_temb..op_mod). */
+    m.op_temb = rw(b, RAD_OP(b, "timestep_embed",
+                             RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", fd),
+                                        RAD_F64("scale", 1000.0), RAD_F64("max_period", 10000.0),
+                                        RAD_INT("round", 0), RAD_STR("dtype", "bf16")),
+                             RAD_NOWEIGHTS),
+                   {}, { m.b_tpr });
+    m.op_t1 = dit_dense_bias(b, nm, "dit.t1", "transformer.time_embedding.0", D, fd, S, m.b_tpr,
+                             m.b_te1, &m.w_t1, &m.w_t1_b, RAD_ACCESS_PER_REQUEST, gx);
+    m.op_ts = unary(b, "silu", S, D, m.b_te1, m.b_te1s);
+    m.op_t2 = dit_dense_bias(b, nm, "dit.t2", "transformer.time_embedding.2", D, D, S, m.b_te1s,
+                             m.b_temb, &m.w_t2, &m.w_t2_b, RAD_ACCESS_PER_REQUEST, gx);
+    m.op_mod = dit_dense_bias(b, nm, "dit.mod", "transformer.shared_block_modulation", 6 * D, D, S,
+                              m.b_temb, m.b_mod, &m.w_mod, &m.w_mod_b, RAD_ACCESS_PER_REQUEST, gx);
+    m.op_head = dit_dense_bias(b, nm, "dit.head", "transformer.video_head_modulation", 2 * D, D, S,
+                               m.b_temb, m.b_head, &m.w_head, &m.w_head_b, RAD_ACCESS_PER_REQUEST,
+                               gx);
+    if (!m.op_temb || !m.op_t1 || !m.op_ts || !m.op_t2 || !m.op_mod || !m.op_head)
+        return RAD_E_INVAL;
     /* `lane_store`: one conditioning's rows into every lane's cell of the store at this branch, at
      * `(2 * lane + branch) * cond_rows` (a `stride` of 2 * cond_rows from the branch's offset). */
     m.op_store_t = dit_lane_store(b, m.cond_rows, D, 2 * m.cond_rows, "bf16", m.b_xt, m.b_store);
@@ -858,21 +863,21 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.op_pout = gemm_op(b, R, C, D, m.w_fl, m.b_hm, m.b_v);
     if (!m.w_fn || !m.w_fl || !m.op_fin || !m.op_gfin || !m.op_pout) return RAD_E_INVAL;
 
-    /* ---- the sampler: the latents in bf16, as every sibling image plugin keeps them. libr4d's
-     * `flow_euler` -- the opacity compositing, the guidance combine and the preview in one pass --
-     * has a bf16 form only; the reference keeps f32 throughout (see THE SAMPLER above for the
-     * measured cost, 34.0 dB PSNR, and for what an f32 sampler would need: the combine and the step
-     * composed by hand). */
+    /* ---- the sampler: f32 latent state and preview through flow_sampler (matching diffusers /
+     * ComfyUI precision), cast to bf16 at video_embedder's input. */
     const int64_t LR = (int64_t)kMaxLanes * m.max_tok;
-    m.b_state = decl_b(b, nm.f("lat_state"), RAD_BF16, { LR, C }, RAD_BUF_PERSIST);
-    m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_BF16, { LR, C }, RAD_BUF_PERSIST);
+    m.b_state = decl_b(b, nm.f("lat_state"), RAD_F32, { LR, C }, RAD_BUF_PERSIST);
+    m.b_prev  = decl_b(b, nm.f("lat_preview"), RAD_F32, { LR, C }, RAD_BUF_PERSIST);
+    m.b_hist  = decl_b(b, nm.f("sampler_hist"), RAD_F32, { 2 * LR, C }, RAD_BUF_PERSIST);
+    m.b_lat_f = decl_b(b, nm.f("dit.lat_f32"), RAD_F32, { R, C });
     m.b_pos   = decl_b(b, nm.f("dit.posf"), RAD_F32, { 4, R }, RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
     /* The first entry's positions alone, plane-pitched by its own rows, for the skip layer's
      * sliced issue: the negative branch skips block 22, so that block runs over the positive
      * entry's rows only (the reference's default `uncond_skip_layers=(22,)`). */
     m.b_posc  = decl_b(b, nm.f("dit.posfc"), RAD_F32, { 4, R }, RAD_BUF_PERSIST, RAD_DOMAIN_HOST);
-    m.op_randn   = dit_randn_lanes(b, R, C, m.max_tok, m.b_state);
-    m.op_lgather = dit_lane_gather(b, R, C, m.max_tok, m.b_state, m.b_lat);
+    m.op_randn   = dit_randn_lanes(b, R, C, m.max_tok, m.b_state, 0, "f32");
+    m.op_lgather = dit_lane_gather(b, R, C, m.max_tok, m.b_state, m.b_lat_f, "f32");
+    m.op_lcast   = cast_op(b, R, C, "f32", "bf16", m.b_lat_f, m.b_lat);
     if (m.bp) {
         /* The one collective of a denoising step: each rank's velocity rows to the other, so both
          * take the same Euler step. A rank contributes one entry's image rows of a guided pass, or
@@ -886,9 +891,17 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                           { m.b_v }, { m.b_vall });
         if (!m.b_vall || !m.op_vgather) return RAD_E_INVAL;
     }
-    m.op_euler   = dit_flow_euler(b, R, C, m.max_tok, m.bp ? m.b_vall : m.b_v, m.b_state,
-                                  m.b_prev);
-    if (!m.op_randn || !m.op_lgather || !m.op_euler) return RAD_E_INVAL;
+    /* The unified flow sampler: the request's sampler per entry (euler, euler_ancestral, er_sde)
+     * over f32 latents with bf16 model velocities. */
+    m.op_sampler = rw(b, RAD_OP(b, "flow_sampler",
+                                RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", C),
+                                           RAD_INT("stride", m.max_tok),
+                                           RAD_STR("dtype", "f32")),
+                                RAD_NOWEIGHTS),
+                      { m.bp ? m.b_vall : m.b_v, m.b_state, m.b_hist, m.b_prev },
+                      { m.b_state, m.b_hist, m.b_prev });
+    if (!m.b_hist || !m.b_lat_f || !m.op_randn || !m.op_lgather || !m.op_lcast || !m.op_sampler)
+        return RAD_E_INVAL;
     return RAD_OK;
 }
 
@@ -1060,7 +1073,7 @@ static int declare_vae(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.vin.w_mean = m.venc.w_mean;
     m.vin.w_std  = m.venc.w_std;
     RAD_ARCH_TRY(flux2_vae_declare_in(b, m.nm, &m.vin, NT, m.C, zc, bn_eps, m.b_state, m.b_prev,
-                                      &m.b_dl, &m.b_din, &m.b_cu4));
+                                      &m.b_dl, &m.b_din, &m.b_cu4, true));
     m.zc = zc;
     return flux2_vae_declare_dec(b, meta, m.nm, m.dec, &m.vdec, NT * 256, NT, zc, 3, &m.b_din,
                                  m.b_cu4, kGrpVae);
@@ -1253,6 +1266,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         d.max_seq = 4096;
         d.shift_terminal = 0.0;
         d.sigma_lower = 5.0 / 1004.0;
+        /* That schedule is ComfyUI's `normal` over this shift (its timesteps evenly spaced from
+         * sigma_max's to sigma_min's, 5/1004), the default; a request may ask for `simple` or
+         * `beta` instead, which few-step fine-tunes distilled on ComfyUI's are run with, and
+         * `euler_ancestral` or `er_sde` in place of Euler. */
+        d.samplers = (1u << RAD_GEN_SAMPLER_EULER) | (1u << RAD_GEN_SAMPLER_EULER_ANCESTRAL) |
+                     (1u << RAD_GEN_SAMPLER_ER_SDE);
+        d.default_sampler = RAD_GEN_SAMPLER_EULER;
+        d.default_scheduler = RAD_GEN_SCHED_NORMAL;
         /* `uncond + s * (cond - uncond)`, so a scale of 1 is off (cfg_original 0). */
         d.default_cfg = 3.0;
         d.cfg_original = 0;
@@ -1415,8 +1436,7 @@ static bool upload(RadCtx* c, rad_buf buf, const std::vector<T>& v) {
 }
 
 /* The trunk over the prompt: Qwen3.5's 32 layers, 8 full attention and 24 gated delta nets, from a
- * zero state. Only the last hidden state is read -- no pooling and no final norm, as transformers'
- * `last_hidden_state` is the last layer's output before `language_model.norm`. */
+ * zero state, followed by the final RMSNorm (`op_tnorm`, `language_model.norm`). */
 static void step_te(RadCtx* c, const RadBatch* batch, const Model& m) {
     const Geom& g = m.gt;
     const int64_t T = batch->n_tok;
@@ -1727,7 +1747,7 @@ static void step_entry(RadCtx* c, const Model& m, int64_t N, int64_t r0, int64_t
 
 /* The denoiser: the timestep's Fourier embedding (in f64 on the host side, cos first), the six-row
  * modulation, the joint sequence `[conditioning | image]` an entry, the blocks, and the head on the
- * image rows. The Euler step is `flow_euler`'s and runs in bf16 (THE SAMPLER above). */
+ * image rows. The step is `flow_sampler`'s and runs in f32 (THE SAMPLER above). */
 static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadGenBatch* G = batch->gen_b;
     const int64_t S = batch->n_seq, NI = G->n_img;
@@ -1790,9 +1810,10 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_head, S, brows(m.b_temb, S), RAD_W(m.w_head), RAD_W(m.w_head_b), RAD_NONE,
                 brows(m.b_head, S));
 
-    /* ---- the image's latent rows, compact, through video_embedder */
+    /* ---- the image's latent rows, compact, cast from f32 to bf16, through video_embedder */
     dit_issue_randn_gather(c, m.op_randn, m.op_lgather, NI, S, G, lanes, icu, m.b_state, LR,
-                           m.b_lat);
+                           m.b_lat_f);
+    RAD_ISSUE_N(c, m.op_lcast, NI, brows(m.b_lat_f, NI), brows(m.b_lat, NI));
     RAD_ISSUE_N(c, m.op_ti, NI, brows(m.b_lat, NI), RAD_W(m.w_ti), RAD_W(m.w_ti_b), RAD_NONE,
                 brows(m.b_ao, NI));
     /* ---- the joint rows: a conditioning row from the store, or an image row (`src` signed) */
@@ -1815,8 +1836,8 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     const int64_t NIe = split ? NI / 2 : NI;
     const int64_t D = m.gd.n_embd;
     write_positions(c, batch, m, N, r0, split ? n : n_pos, nr);
-    RAD_ISSUE(c, m.op_rows, brows(m.b_store, 2 * kMaxLanes * m.cond_rows), brows(m.b_ao, NI),
-              praw(src_d, RAD_I32, N), brows(m.b_h, N));
+    RAD_ISSUE_N(c, m.op_rows, N, brows(m.b_store, 2 * kMaxLanes * m.cond_rows), brows(m.b_ao, NI),
+                praw(src_d, RAD_I32, N), brows(m.b_h, N));
     if (split) {
         step_entry(c, m, N, r0, n, e, cu_d, RAD_P_T2(rad_buf_ptr(c, m.b_posc), RAD_F32, 4, n),
                    rr);
@@ -1851,8 +1872,14 @@ static void step_denoise(RadCtx* c, const RadBatch* batch, const Model& m) {
     /* The ranks' velocity rows side by side, in entry order (rank r's at r * NIe). */
     if (m.bp)
         RAD_ISSUE_N(c, m.op_vgather, NIe * m.C, brows(m.b_v, NIe), brows(m.b_vall, 2 * NIe));
-    dit_issue_flow_euler(c, m.op_euler, NI, S, G, lanes, icu, m.bp ? m.b_vall : m.b_v, m.b_state,
-                         m.b_prev, LR);
+    /* er_sde reads sigma_prev and sigma_prev2 and its f32 history; the Euler path ignores them. */
+    RAD_ISSUE_N(c, m.op_sampler, NI, brows(m.bp ? m.b_vall : m.b_v, NI),
+                praw(G->sigma, RAD_F32, S), praw(G->sigma_next, RAD_F32, S),
+                praw(G->sigma_prev, RAD_F32, S), praw(G->sigma_prev2, RAD_F32, S),
+                praw(G->cfg, RAD_F32, S), praw(G->pair, RAD_I32, S), lanes,
+                praw(G->flags, RAD_I32, S), praw(G->seed, RAD_U32, 2 * S),
+                praw(G->sampler, RAD_I32, S), praw(G->step, RAD_I32, S), icu,
+                brows(m.b_state, LR), brows(m.b_hist, 2 * LR), brows(m.b_prev, LR));
 }
 
 /* One picture through the decoder: the BatchNorm's denormalisation, the 2x2 unpack and the FLUX.2

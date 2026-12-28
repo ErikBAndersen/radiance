@@ -13,19 +13,14 @@ argument segment (s[0:1]), behind its in-kernel acquire (`global_inv` at device 
 A unit's assembly is kept in OUT_DIR and compiled again only when the build's own object for that unit is newer
 (the build rebuilds the object whenever the source, a header or the command changes), or when AUDIT_FLAGS is set.
 --reuse keeps any assembly already there; --fresh compiles every unit."""
-import json, sys, os, re, shlex, subprocess, multiprocessing, concurrent.futures as cf
+import hashlib, json, sys, os, re, shlex, shutil, subprocess, tempfile, multiprocessing, concurrent.futures as cf
 
-args = [a for a in sys.argv[1:] if not a.startswith("--")]
-bd, out = os.path.abspath(args[0]), os.path.abspath(args[1])
-check = "--check" in sys.argv
-os.makedirs(out, exist_ok=True)
-# Compile and walk J units at a time: the cores this process may use, at most 24 (CMake passes the
-# same figure as J and as the test's PROCESSORS). Each compile is a whole libr4d unit, minutes for
-# the largest, so a fixed 24 would overload a smaller machine.
-J = int(os.environ.get("J") or min(24, len(os.sched_getaffinity(0))))
-cc = json.load(open(bd + "/compile_commands.json"))
-units = [e for e in cc if e["file"].endswith(".hip") and
-         ("/libr4d/" in e["file"] or "/core/device/" in e["file"] or "/core/sched/" in e["file"])]
+LABEL = re.compile(r"^(\.LBB\w+):")
+FALL = re.compile(r"^; %bb\.\d+:")
+BRANCH = re.compile(r"^s_(c?branch)\w*\s+(\.LBB\w+)")
+OBJ_FUNC = re.compile(r"^([0-9a-fA-F]+)\s+<([^>]+)>:\s*$")
+OBJ_INSN = re.compile(r"^\s*(.*?)\s*//\s*([0-9a-fA-F]+):\s*([0-9a-fA-F ]+?)(?:\s+<([^>]+)>)?\s*$")
+OBJ_BRANCH = re.compile(r"^s_(c?branch)\w*\b")
 
 
 def sregs(t):
@@ -49,7 +44,13 @@ def fresh(e, s):
         return False
 
 
-def run(e):
+def asm_path(out_dir, src_file):
+    """Unique assembly path for `src_file` so units with identical basenames never collide."""
+    tag = hashlib.sha1(src_file.encode()).hexdigest()[:8]
+    return os.path.join(out_dir, f"{os.path.basename(src_file)}.{tag}.s")
+
+
+def run(e, out_dir, argv):
     a = shlex.split(e["command"])
     o = []
     i = 0
@@ -63,25 +64,18 @@ def run(e):
         if a[i] == "--no-offload-compress":
             i += 1; continue
         o.append(a[i]); i += 1
-    s = out + "/" + os.path.basename(e["file"]) + ".s"
+    s = asm_path(out_dir, e["file"])
     o += shlex.split(os.environ.get("AUDIT_FLAGS", ""))
-    if "--reuse" in sys.argv and os.path.exists(s):
-        return s
-    if "--fresh" not in sys.argv and not os.environ.get("AUDIT_FLAGS") and fresh(e, s):
-        return s
+    if "--reuse" in argv and os.path.exists(s):
+        return (e["file"], s)
+    if "--fresh" not in argv and not os.environ.get("AUDIT_FLAGS") and fresh(e, s):
+        return (e["file"], s)
     o = [x for x in o if x != e["file"]] + ["--offload-device-only", "-S", "-o", s, e["file"]]
     r = subprocess.run(o, cwd=e["directory"], capture_output=True, text=True)
     if r.returncode:
-        print("FAIL", e["file"], r.stderr[-400:])
-        return None
-    return s
-
-
-with cf.ThreadPoolExecutor(J) as ex:
-    sfs = [s for s in ex.map(run, units) if s]
-LABEL = re.compile(r"^(\.LBB\w+):")
-FALL = re.compile(r"^; %bb\.\d+:")
-BRANCH = re.compile(r"^s_(c?branch)\w*\s+(\.LBB\w+)")
+        print("FAIL", e["file"], r.stderr[-400:], file=sys.stderr)
+        return (e["file"], None)
+    return (e["file"], s)
 
 
 def vregs(t):
@@ -179,10 +173,65 @@ def step(st, s, row):
     return k, lanes, acq
 
 
-def audit(row, lines):
-    """Forward dataflow over the kernel's blocks: a register is known at a block's entry only when it is known on
-    every path into it, and the block is behind the acquire when any path into it is."""
-    bs = blocks(lines)
+def find_llvm_bin(cc):
+    """Locate llvm-objcopy / clang-offload-bundler / llvm-objdump beside the build's HIP compiler."""
+    dirs = []
+    for e in cc:
+        if e["file"].endswith(".hip"):
+            cmd = shlex.split(e["command"])
+            if cmd:
+                d = os.path.dirname(os.path.realpath(cmd[0]))
+                if d and d not in dirs:
+                    dirs.append(d)
+                d2 = os.path.dirname(cmd[0])
+                if d2 and d2 not in dirs:
+                    dirs.append(d2)
+            break
+    dirs.extend(["/opt/rocm/lib/llvm/bin", "/opt/rocm/llvm/bin"])
+    for d in dirs:
+        tools = [os.path.join(d, t) for t in ("llvm-objcopy", "clang-offload-bundler", "llvm-objdump")]
+        if all(os.path.isfile(t) and os.access(t, os.X_OK) for t in tools):
+            return tuple(tools)
+    return None
+
+
+def obj_blocks(insns, func_base):
+    """Split disassembled (addr, text, target_addr_or_None) instructions into basic blocks matching
+    the assembly CFG representation."""
+    if not insns:
+        return []
+    addr_to_idx = {a: i for i, (a, _, _) in enumerate(insns)}
+    leaders = {0}
+    for i, (_a, text, tgt) in enumerate(insns):
+        op = text.split()[0]
+        if tgt is not None and tgt in addr_to_idx:
+            leaders.add(addr_to_idx[tgt])
+        if OBJ_BRANCH.match(text) or op in ("s_endpgm", "s_setpc_b64"):
+            if i + 1 < len(insns):
+                leaders.add(i + 1)
+    sorted_leaders = sorted(leaders)
+    idx_to_blk = {idx: bi for bi, idx in enumerate(sorted_leaders)}
+    out = []
+    for bi, start in enumerate(sorted_leaders):
+        end = sorted_leaders[bi + 1] if bi + 1 < len(sorted_leaders) else len(insns)
+        body = [insns[k][1] for k in range(start, end)]
+        succs = []
+        last_addr, last_text, last_tgt = insns[end - 1]
+        op = last_text.split()[0]
+        bm = OBJ_BRANCH.match(last_text)
+        if bm:
+            if last_tgt is not None and last_tgt in addr_to_idx:
+                succs.append(idx_to_blk[addr_to_idx[last_tgt]])
+            if bm.group(1) == "cbranch" and bi + 1 < len(sorted_leaders):
+                succs.append(bi + 1)
+        elif op not in ("s_endpgm", "s_setpc_b64") and bi + 1 < len(sorted_leaders):
+            succs.append(bi + 1)
+        out.append([None, body, succs])
+    return out
+
+
+def audit_blocks(row, bs):
+    """Forward dataflow over pre-built basic blocks."""
     at = {b[0]: i for i, b in enumerate(bs) if b[0]}
     entry = [None] * len(bs)
     entry[0] = (frozenset({0, 1}), frozenset(), False)
@@ -204,11 +253,104 @@ def audit(row, lines):
                 entry[j] = new
                 work.append(j)
     for i, b in enumerate(bs):
-        # A block no edge reaches is checked as if behind the acquire with nothing known: the
-        # audit may only miss a load by proving it safe.
         st = (set(entry[i][0]), set(entry[i][1]), entry[i][2]) if entry[i] is not None else (set(), set(), True)
         for s in b[1]:
             st = step(st, s, row)
+
+
+def audit(row, lines):
+    """Forward dataflow over the kernel's blocks: a register is known at a block's entry only when it is known on
+    every path into it, and the block is behind the acquire when any path into it is."""
+    bs = blocks(lines)
+    if bs:
+        audit_blocks(row, bs)
+
+
+def audit_obj_unit(task):
+    """Disassemble a built .hip.o's gfx1201 code object directly and audit every r4dchain kernel.
+    Returns (ok, rows) or None if the object cannot be inspected directly and needs clang -S."""
+    obj_path, llvm_tools = task
+    if not obj_path or not os.path.isfile(obj_path):
+        return None
+    try:
+        with open(obj_path, "rb") as fp:
+            if b"r4dchain" not in fp.read():
+                return (True, [])
+    except OSError:
+        return None
+    objcopy, bundler, objdump = llvm_tools
+    tmp = tempfile.mkdtemp(prefix="rad_csa_")
+    try:
+        fb = os.path.join(tmp, "fb")
+        co = os.path.join(tmp, "co")
+        r = subprocess.run([objcopy, "--dump-section", f".hip_fatbin={fb}", obj_path, "/dev/null"],
+                           capture_output=True, text=True)
+        if r.returncode != 0 or not os.path.isfile(fb):
+            return (True, [])
+        r = subprocess.run([bundler, "--type=o", f"--input={fb}", "--list"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            return None
+        tgt = None
+        for line in r.stdout.splitlines():
+            t = line.strip()
+            if t.endswith("--gfx1201"):
+                tgt = t
+                break
+        if not tgt:
+            return (True, [])
+        r = subprocess.run([bundler, "--type=o", f"--input={fb}", "--unbundle",
+                            f"--targets={tgt}", f"--output={co}"],
+                           capture_output=True, text=True)
+        if r.returncode != 0 or not os.path.isfile(co):
+            return None
+        r = subprocess.run([objdump, "-d", "--mcpu=gfx1201", co],
+                           capture_output=True, text=True, errors="replace")
+        if r.returncode != 0:
+            return None
+        rows = []
+        cur = None
+        cur_base = 0
+        insns = []
+        for line in r.stdout.splitlines():
+            fm = OBJ_FUNC.match(line)
+            if fm:
+                if cur is not None:
+                    audit_blocks(cur, obj_blocks(insns, cur_base))
+                cur = None
+                insns = []
+                sym = fm.group(2)
+                if "r4dchain" in sym and sym.startswith("_Z"):
+                    cur = {"name": sym, "dc": 0, "after": 0, "ex": []}
+                    cur_base = int(fm.group(1), 16)
+                    rows.append(cur)
+                continue
+            if cur is None:
+                continue
+            im = OBJ_INSN.match(line)
+            if not im:
+                continue
+            text = im.group(1).strip()
+            if not text:
+                continue
+            addr = int(im.group(2), 16)
+            tgt_addr = None
+            sym_ref = im.group(4)
+            if sym_ref:
+                if "+0x" in sym_ref:
+                    base_sym, off_hex = sym_ref.rsplit("+0x", 1)
+                    if base_sym == cur["name"]:
+                        tgt_addr = cur_base + int(off_hex, 16)
+                elif sym_ref == cur["name"]:
+                    tgt_addr = cur_base
+            if text.startswith("s_dcache_inv"):
+                cur["dc"] += 1
+            insns.append((addr, text, tgt_addr))
+        if cur is not None:
+            audit_blocks(cur, obj_blocks(insns, cur_base))
+        return (True, rows)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def audit_file(fn):
@@ -244,26 +386,86 @@ def audit_file(fn):
     return rows
 
 
-bad = nk = skip = keep = 0
-# One process a unit: the walk is pure Python, and the units are independent. Forked, not the
-# default forkserver (Python 3.14): this script is top-level code that a fresh interpreter would rerun.
-with cf.ProcessPoolExecutor(J, mp_context=multiprocessing.get_context("fork")) as ex:
-    per_file = list(ex.map(audit_file, sorted(sfs)))
-for rows in per_file:
-    for r in rows:
-        if "r4dchain" not in r["name"]:
-            continue
-        nk += 1
-        if r["dc"]:
-            keep += 1
-            if "--list" in sys.argv:
-                print("keeps s_dcache_inv: %-90s scalar loads behind the acquire: %d" % (r["name"][:90], r["after"]))
-            continue
-        skip += 1
-        if r["after"]:
-            bad += 1
-        print("%s skips s_dcache_inv: %-90s scalar loads behind the acquire: %d %s" %
-              ("BAD" if r["after"] else "ok ", r["name"][:90], r["after"], r["ex"]))
-print("chained kernels %d: keep s_dcache_inv %d, skip it %d, of those with a scalar load behind the acquire %d" %
-      (nk, keep, skip, bad))
-sys.exit(1 if (check and bad) else 0)
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    args = [a for a in argv if not a.startswith("--")]
+    if len(args) < 2:
+        print("usage: chain_scalar_audit.py BUILD_DIR OUT_DIR [--check] [--list] [--reuse] [--fresh]",
+              file=sys.stderr)
+        return 2
+    bd, out_dir = os.path.abspath(args[0]), os.path.abspath(args[1])
+    check = "--check" in argv
+    os.makedirs(out_dir, exist_ok=True)
+    # Compile and walk J units at a time: the cores this process may use, at most 24 (CMake passes
+    # the same figure as J and as the test's PROCESSORS). Each compile is a whole libr4d unit,
+    # minutes for the largest, so a fixed 24 would overload a smaller machine.
+    J = max(1, int(os.environ.get("J") or min(24, len(os.sched_getaffinity(0)))))
+    with open(os.path.join(bd, "compile_commands.json")) as fp:
+        cc = json.load(fp)
+    units = [e for e in cc if e["file"].endswith(".hip") and
+             ("/libr4d/" in e["file"] or "/core/device/" in e["file"] or "/core/sched/" in e["file"])]
+
+    sfs = []
+    compile_fails = 0
+    per_file = []
+    use_obj = ("--fresh" not in argv and "--reuse" not in argv and not os.environ.get("AUDIT_FLAGS"))
+    llvm_tools = find_llvm_bin(cc) if use_obj else None
+    fallback_units = []
+    if units and llvm_tools is not None:
+        tasks = [(os.path.join(e["directory"], e["output"]) if e.get("output") else "", llvm_tools)
+                 for e in units]
+        with cf.ProcessPoolExecutor(J, mp_context=multiprocessing.get_context("fork")) as ex:
+            obj_res = list(ex.map(audit_obj_unit, tasks))
+        for e, res in zip(units, obj_res):
+            if res is None:
+                fallback_units.append(e)
+            else:
+                per_file.append(res[1])
+    else:
+        fallback_units = units
+
+    if fallback_units:
+        with cf.ThreadPoolExecutor(J) as ex:
+            results = list(ex.map(lambda e: run(e, out_dir, argv), fallback_units))
+        for _src, s in results:
+            if s is None:
+                compile_fails += 1
+            else:
+                sfs.append(s)
+
+    bad = nk = skip = keep = 0
+    if sfs:
+        # One process a unit: the walk is pure Python, and the units are independent.
+        with cf.ProcessPoolExecutor(J, mp_context=multiprocessing.get_context("fork")) as ex:
+            per_file.extend(ex.map(audit_file, sorted(sfs)))
+    for rows in per_file:
+        for r in rows:
+            if "r4dchain" not in r["name"]:
+                continue
+            nk += 1
+            if r["dc"]:
+                keep += 1
+                if "--list" in argv:
+                    print("keeps s_dcache_inv: %-90s scalar loads behind the acquire: %d" %
+                          (r["name"][:90], r["after"]))
+                continue
+            skip += 1
+            if r["after"]:
+                bad += 1
+            print("%s skips s_dcache_inv: %-90s scalar loads behind the acquire: %d %s" %
+                  ("BAD" if r["after"] else "ok ", r["name"][:90], r["after"], r["ex"]))
+    print("chained kernels %d: keep s_dcache_inv %d, skip it %d, of those with a scalar load behind the acquire %d" %
+          (nk, keep, skip, bad))
+    if compile_fails:
+        print(f"chain_scalar_audit: {compile_fails} unit(s) failed to compile", file=sys.stderr)
+    has_r4d = any("/libr4d/" in e["file"] for e in units)
+    if check and has_r4d and nk == 0:
+        print("chain_scalar_audit: 0 chained kernels audited across libr4d units", file=sys.stderr)
+    if check and (bad or compile_fails or (has_r4d and nk == 0)):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

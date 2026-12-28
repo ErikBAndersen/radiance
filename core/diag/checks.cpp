@@ -14,6 +14,7 @@
 #include "rad_internal.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <map>
@@ -24,7 +25,6 @@ namespace diag {
 namespace {
 
 constexpr int64_t kGiB = (int64_t)1 << 30;
-/* kMiB is shared in core/rad_internal.h. */
 
 void add(std::vector<Finding>* out, Finding::Level lv, const char* id, std::string what,
          std::string why, std::string fix) {
@@ -199,6 +199,7 @@ void check_power_cap(const Facts& f, std::vector<Finding>* out) {
 
 void check_small_bar(const Facts& f, std::vector<Finding>* out) {
     for (const CardFacts* c : served(f)) {
+        if (c->integrated) continue;
         if (c->vram_visible <= 0 || c->vram_total <= 0) continue;
         if (c->vram_visible * 10 >= c->vram_total * 9) continue;
         add(out, Finding::Warn, "small-bar",

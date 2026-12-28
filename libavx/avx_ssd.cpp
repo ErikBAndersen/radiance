@@ -59,7 +59,7 @@ float row_update(float* s, const float* b, const float* c, float decay, float u,
 }  // namespace
 
 AVX_KERNEL(ssd_update) {
-    if (!a || a->n_t < 13) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 13) return RAD_E_INVAL;
     for (int i = 0; i < 10; ++i)
         if (!rad_arg_in(a, i)) return RAD_E_INVAL;
     if (!rad_arg_in(a, 12)) return RAD_E_INVAL;
@@ -81,7 +81,7 @@ AVX_KERNEL(ssd_update) {
     const auto* init = rad_arg_in(a, 11);
     if (x.rank < 2 || cu.rank != 1 || cu.dtype != RAD_I32 || cu.shape[0] < 2) return RAD_E_SHAPE;
     const int64_t T = x.shape[0], N = cu.shape[0] - 1, slots = s.shape[0];
-    if (T < 1) return RAD_E_SHAPE;
+    if (T < 1 || slots < 1) return RAD_E_SHAPE;
     if (!headed(x, T, H, P) || !headed(B, T, G, Nst) || !headed(C, T, G, Nst) ||
         !headed(dt, T, H, 1) || !headed(out, T, H, P) || numel(&al) != H || numel(&dtb) != H ||
         numel(&dskip) != H || s.rank != 4 || s.dtype != RAD_F32 || s.shape[1] != H ||
@@ -115,6 +115,8 @@ AVX_KERNEL(ssd_update) {
         }
     }
     const int64_t per_group = H / G;
+    const bool s_dense = s.stride[3] == 1;
+    const bool b_dense = laststride(&B) == 1, c_dense = laststride(&C) == 1;
     AVX_PARALLEL_FOR_IF(N * H * P * Nst >= AVX_PAR_MIN)
     for (int64_t sh = 0; sh < N * H; ++sh) {
         const int64_t seq = sh / H, head = sh % H, grp = head / per_group;
@@ -130,11 +132,22 @@ AVX_KERNEL(ssd_update) {
             continue;
         }
         const bool initialized = !init || ldi(init, offlin(init, seq)) != 0;
-        std::vector<float> S((size_t)(P * Nst)), b((size_t)Nst), c((size_t)Nst);
+        float* const ws = scratch_f32((size_t)(P * Nst + 2 * Nst + 16));
+        float* const S = ws;
+        float* const b = S + P * Nst;
+        float* const c = b + Nst;
         const int64_t sb = read * s.stride[0] + head * s.stride[1];
-        for (int64_t e = 0; e < P; ++e)
-            for (int64_t d = 0; d < Nst; ++d)
-                S[e * Nst + d] = initialized ? ldt(&s, sb + e * s.stride[2] + d * s.stride[3]) : 0;
+        if (!initialized) {
+            std::memset(S, 0, (size_t)(P * Nst) * sizeof(float));
+        } else if (s_dense) {
+            const float* sd = (const float*)s.data + sb;
+            for (int64_t e = 0; e < P; ++e)
+                std::memcpy(S + e * Nst, sd + e * s.stride[2], (size_t)Nst * sizeof(float));
+        } else {
+            for (int64_t e = 0; e < P; ++e)
+                for (int64_t d = 0; d < Nst; ++d)
+                    S[e * Nst + d] = ldt(&s, sb + e * s.stride[2] + d * s.stride[3]);
+        }
         const int64_t scratch =
             anchor ? ldi(&idx, seq * idx.stride[0] + (width / 2) * idx.stride[1]) : 0;
         auto factor_at = [&](int64_t i) {
@@ -147,13 +160,19 @@ AVX_KERNEL(ssd_update) {
             for (int64_t t = 0; t < (replay ? na : 0); ++t) {
                 const int64_t f = 1 + t * rec;
                 const float decay = ldt(&s, factor_at(f));
-                for (int64_t d = 0; d < Nst; ++d) b[(size_t)d] = ldt(&s, factor_at(f + 1 + P + d));
+                for (int64_t d = 0; d < Nst; ++d) b[d] = ldt(&s, factor_at(f + 1 + P + d));
                 for (int64_t e = 0; e < P; ++e)
-                    row_axpy(&S[e * Nst], b.data(), decay, ldt(&s, factor_at(f + 1 + e)), Nst);
+                    row_axpy(&S[e * Nst], b, decay, ldt(&s, factor_at(f + 1 + e)), Nst);
             }
-            for (int64_t e = 0; e < P; ++e)
-                for (int64_t d = 0; d < Nst; ++d)
-                    stt(&s, sb + e * s.stride[2] + d * s.stride[3], S[e * Nst + d]);
+            if (s_dense) {
+                float* sd = (float*)s.data + sb;
+                for (int64_t e = 0; e < P; ++e)
+                    std::memcpy(sd + e * s.stride[2], S + e * Nst, (size_t)Nst * sizeof(float));
+            } else {
+                for (int64_t e = 0; e < P; ++e)
+                    for (int64_t d = 0; d < Nst; ++d)
+                        stt(&s, sb + e * s.stride[2] + d * s.stride[3], S[e * Nst + d]);
+            }
         }
         const float A = -std::exp(ldt(&al, head * laststride(&al)));
         const float bias = ldt(&dtb, head * laststride(&dtb));
@@ -161,10 +180,14 @@ AVX_KERNEL(ssd_update) {
         for (int64_t t = begin; t < end; ++t) {
             const float step = softplus(ldt(&dt, off(dt, t, head, 0, 1)) + bias);
             const float decay = std::exp(step * A);
-            for (int64_t d = 0; d < Nst; ++d) {
-                b[d] = ldt(&B, off(B, t, grp, d, Nst));
-                c[d] = ldt(&C, off(C, t, grp, d, Nst));
-            }
+            if (b_dense)
+                row_to_f32(B.dtype, byte_at(B.data, B.dtype, off(B, t, grp, 0, Nst)), b, Nst);
+            else
+                for (int64_t d = 0; d < Nst; ++d) b[d] = ldt(&B, off(B, t, grp, d, Nst));
+            if (c_dense)
+                row_to_f32(C.dtype, byte_at(C.data, C.dtype, off(C, t, grp, 0, Nst)), c, Nst);
+            else
+                for (int64_t d = 0; d < Nst; ++d) c[d] = ldt(&C, off(C, t, grp, d, Nst));
             const int64_t f = 1 + (t - begin) * rec;
             if (anchor && verify) {
                 stt(&s, factor_at(f), decay);
@@ -174,18 +197,25 @@ AVX_KERNEL(ssd_update) {
                 const float xe = ldt(&x, off(x, t, head, e, P));
                 const float u = step * xe;
                 if (anchor && verify) stt(&s, factor_at(f + 1 + e), u);
-                const float r = row_update(&S[e * Nst], b.data(), c.data(), decay, u, Nst);
+                const float r = row_update(&S[e * Nst], b, c, decay, u, Nst);
                 stt(&out, off(out, t, head, e, P), r + skip * xe);
             }
             if ((verify && !anchor) || (!verify && t + 1 == end)) {
                 const int64_t write =
                     ldi(&idx, seq * idx.stride[0] + (verify ? t - begin : 0) * idx.stride[1]);
-                if (write >= 0)
-                    for (int64_t e = 0; e < P; ++e)
-                        for (int64_t d = 0; d < Nst; ++d)
-                            stt(&s, write * s.stride[0] + head * s.stride[1] + e * s.stride[2] +
-                                        d * s.stride[3],
-                                S[e * Nst + d]);
+                if (write >= 0) {
+                    const int64_t wb = write * s.stride[0] + head * s.stride[1];
+                    if (s_dense) {
+                        float* wd = (float*)s.data + wb;
+                        for (int64_t e = 0; e < P; ++e)
+                            std::memcpy(wd + e * s.stride[2], S + e * Nst,
+                                        (size_t)Nst * sizeof(float));
+                    } else {
+                        for (int64_t e = 0; e < P; ++e)
+                            for (int64_t d = 0; d < Nst; ++d)
+                                stt(&s, wb + e * s.stride[2] + d * s.stride[3], S[e * Nst + d]);
+                    }
+                }
             }
         }
         if (anchor) stt(&s, factor_at(0), verify ? (float)(end - begin) : 0.0f);

@@ -1,6 +1,6 @@
 /* avx_had.h -- Hadamard rotation, fp8 group quantiser and the shared fp8-fusion epilogue, for the
- * kernels that emit a rotated or block-scaled fp8 row: had_quant_act_fp8, the fused quantisers
- * (avx_quant.cpp), gemm_nt_q_gated (avx_gemm.cpp) and hc_read (avx_hc.cpp).
+ * kernels that emit a rotated or block-scaled fp8/int8 row: had_quant_act_i8g, the fused
+ * quantisers (avx_quant.cpp), gemm_nt_q_gated (avx_gemm.cpp) and hc_read (avx_hc.cpp).
  * Compiled per level with its includer; include after avx_vec.h and avx_common.h, with
  * `using namespace avx` in effect. */
 #ifndef RAD_AVX_HAD_H
@@ -99,14 +99,15 @@ static inline float ue8m0_ceil(float raw) {
 static inline void fp8_group(const float* v, float* out, int64_t k0, int64_t k1, float* scale_out,
                              float top = 448.0f, bool ue8m0 = false) {
     const float amax = row_amax(v + k0, k1 - k0);
-    const float sc = amax > 0.0f
+    float sc = amax > 0.0f
         ? (ue8m0 ? ue8m0_ceil(amax * (1.0f / top)) : amax * (1.0f / top))
         : 1.0f;
-    const float inv = 1.0f / sc;
+    float inv = (sc > 0.0f && std::isfinite(sc)) ? 1.0f / sc : 0.0f;
+    if (!std::isfinite(inv)) { sc = 1.0f; inv = 0.0f; }
     const vf vi = vf_set1(inv), hi = vf_set1(top), lo = vf_set1(-top);
     int64_t i = k0;
     for (; i + VF_N <= k1; i += VF_N)
-        vf_storeu(out + i, vf_min(vf_max(vf_mul(vf_loadu(v + i), vi), lo), hi));
+        vf_storeu(out + i, vf_min(hi, vf_max(lo, vf_mul(vf_loadu(v + i), vi))));
     for (; i < k1; ++i) {
         float t = v[i] * inv;
         out[i] = t > top ? top : (t < -top ? -top : t);
@@ -137,7 +138,7 @@ static inline void gate_bf16(const float* gv, const float* uv, float* out, int64
         vf_storeu(out + i, vf_mul(act == 1 ? vf_sigmoid(gt) : vf_silu(gt), vf_loadu(uv + i)));
     }
     for (; i < n; ++i) {
-        const float sg = 1.0f / (1.0f + std::exp(-gv[i]));
+        const float sg = 1.0f / (1.0f + sc_exp(-gv[i]));
         out[i] = (act == 1 ? sg : gv[i] * sg) * uv[i];
     }
     narrow_bf16(out, n, tmp);

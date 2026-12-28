@@ -11,7 +11,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
-#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 
 namespace {
@@ -436,6 +437,307 @@ TEST(session_cap_stopping_and_binary_frames_are_refused) {
     }
     CHECK(c3.closed);
     CHECK_EQ(c3.close_code, 1001);
+}
+
+namespace {
+
+std::string make_mono_wav(const std::vector<int16_t>& x, uint32_t rate) {
+    std::string d;
+    for (int16_t v : x) {
+        d.push_back((char)(v & 0xff));
+        d.push_back((char)((v >> 8) & 0xff));
+    }
+    auto u32 = [](uint32_t v) {
+        std::string b;
+        for (int i = 0; i < 4; ++i) b.push_back((char)((v >> (8 * i)) & 0xff));
+        return b;
+    };
+    auto u16 = [](uint16_t v) { return std::string{ (char)(v & 0xff), (char)(v >> 8) }; };
+    return "RIFF" + u32((uint32_t)(36 + d.size())) + "WAVEfmt " + u32(16) + u16(1) + u16(1) +
+           u32(rate) + u32(rate * 2) + u16(2) + u16(16) + "data" + u32((uint32_t)d.size()) + d;
+}
+
+struct FailingSendWs : Conn {
+    std::atomic<int> fail_after{ 1 };
+    std::atomic<int> sends{ 0 };
+    bool send(const std::string& t) override {
+        if (sends.fetch_add(1) >= fail_after.load()) return false;
+        return Conn::send(t);
+    }
+    bool send_binary(const std::string& b) override {
+        if (sends.fetch_add(1) >= fail_after.load()) return false;
+        return Conn::send_binary(b);
+    }
+};
+
+struct RtSessionRig {
+    FakeScheduler sched;
+    FakeTokenizer tok;
+    FakeAudio     audio;
+    SpeechFormat  fmt;
+    std::unique_ptr<Server> srv;
+    Conn conn;
+    std::thread route;
+    explicit RtSessionRig(bool auto_lang = false) {
+        fmt.transcribe_prompt = "<s>{context}|{audio}|{language}";
+        fmt.language_prompt = "lang {language}<t>";
+        fmt.transcript_open = "<t>";
+        fmt.language_lead = "lang ";
+        if (auto_lang) fmt.language_auto = "auto";
+        fmt.languages = { { "en", "English" }, { "auto", "Auto" } };
+        audio.max_clip = 16000 * 30;
+        audio.per_token = 1600;
+        sched.reply_for = asr_reply;
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        d.mm = &audio;
+        d.speech = &fmt;
+        ServerOptions o;
+        o.model_id = "asr-model";
+        o.max_seqs = 4;
+        srv.reset(new Server(d, o));
+        const SocketHandler* h = srv->router().socket_for("/v1/realtime");
+        REQUIRE(h != nullptr);
+        route = std::thread([this, h] {
+            HttpRequest q;
+            q.method = "GET";
+            q.path = "/v1/realtime";
+            (*h)(q, conn);
+        });
+    }
+    ~RtSessionRig() {
+        conn.hangup();
+        if (route.joinable()) route.join();
+        sched.join_all();
+        srv.reset();
+    }
+    void speak(int rate, int ms, bool is_tone, int64_t* phase) {
+        for (int t = 0; t < ms; t += 100) {
+            conn.client(append_event(pcm16(rate, std::min(100, ms - t), is_tone, phase)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    }
+};
+
+}  /* namespace */
+
+TEST(speech_stream_accepts_language_rejects_post_done_caches_refs_and_stops_on_send_fail) {
+    /* 1. session.config accepts language and rejects input.text / duplicate input.done while
+     * finishing an utterance. */
+    {
+        Stream s;
+        s.gen.inf.tmpl = "<s>{instructions}|{language}|{input}";
+        s.gen.hold = true;
+        s.config({ { "language", "en" } });
+        s.text("Hello. ");
+        REQUIRE(!s.conn.wait_for("audio.start").is_null());
+        s.done();
+        s.text("Late.");
+        CHECK(!s.conn.wait_for("error", 0).is_null());
+        s.done();
+        CHECK(!s.conn.wait_for("error", 1).is_null());
+        REQUIRE(eventually([&] { return s.gen.n_got() == 1; }, 2000));
+        CHECK_EQ(s.gen.prompt_of(0), std::string("<s>calm|en|Hello."));
+        s.gen.ticket_of(0)->finish(RAD_OK);
+        REQUIRE(!s.conn.wait_for("session.done").is_null());
+    }
+
+    /* 2. Library voice decoded once at session.config: deleting the .wav before sentence 2 still
+     * succeeds with the cached reference PCM. */
+    if (mm::decoder_available()) {
+        radtest::TempDir dir("stream_voices", false, true);
+        REQUIRE(dir.ok());
+        {
+            const std::string w = make_mono_wav({ 1000, -2000, 3000, 4000, 5000 }, 8000);
+            std::ofstream f(dir.path + "/a.wav", std::ios::binary);
+            f.write(w.data(), (std::streamsize)w.size());
+            std::ofstream pt(dir.path + "/prompt_text", std::ios::binary);
+            pt << "a|one\n";
+        }
+        FakeAudioGen gen;
+        gen.inf.tmpl_plain = "<s>{input}|{voice}";
+        gen.inf.tmpl_ref = "<s>R{references}|{input}";
+        gen.inf.ref_item = "[{index}:{text}]{audio}.";
+        gen.inf.ref_rate = 8000;
+        gen.inf.ref_hop = 4;
+        gen.inf.ref_max_samples = 16;
+        gen.inf.ref_max = 1;
+        gen.inf.default_steps = 0;
+        gen.inf.branches = 1;
+        Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            d.audio = &gen;
+            o.audio_model = true;
+            o.voice_dir = dir.path;
+        } });
+        Conn conn;
+        const SocketHandler* h = f.srv->router().socket_for("/v1/audio/speech/stream");
+        REQUIRE(h != nullptr);
+        std::thread route([&] {
+            HttpRequest q; q.method = "GET"; q.path = "/v1/audio/speech/stream";
+            (*h)(q, conn);
+        });
+        conn.client({ { "type", "session.config" }, { "voice", "a" } });
+        conn.client({ { "type", "input.text" }, { "text", "First. " } });
+        REQUIRE(!conn.wait_for("audio.done", 0).is_null());
+        std::filesystem::remove(dir.path + "/a.wav");
+        conn.client({ { "type", "input.text" }, { "text", "Second." } });
+        conn.client({ { "type", "input.done" } });
+        const json end = conn.wait_for("session.done");
+        REQUIRE(!end.is_null());
+        CHECK_EQ(end.value("total_sentences", -1), 2);
+        CHECK_EQ(conn.wait_for("audio.done", 1).value("error", true), false);
+        conn.hangup();
+        route.join();
+        REQUIRE_EQ(gen.n_got(), (size_t)2);
+        CHECK(!gen.got[0]->ref_audio.empty());
+        CHECK(gen.got[0]->ref_audio == gen.got[1]->ref_audio);
+    }
+
+    /* 3. Broken socket (ws.send returns false) terminates the session promptly and releases slots. */
+    {
+        FakeAudioGen gen;
+        Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            d.audio = &gen;
+            o.audio_model = true;
+        } });
+        FailingSendWs ws;
+        ws.fail_after.store(1);   /* allow audio.start, fail on binary audio frame */
+        const SocketHandler* h = f.srv->router().socket_for("/v1/audio/speech/stream");
+        REQUIRE(h != nullptr);
+        std::thread route([&] {
+            HttpRequest q; q.method = "GET"; q.path = "/v1/audio/speech/stream";
+            (*h)(q, ws);
+        });
+        ws.client({ { "type", "session.config" }, { "instructions", "calm" } });
+        ws.client({ { "type", "input.text" }, { "text", "Hello." } });
+        ws.client({ { "type", "input.done" } });
+        route.join();
+        CHECK_EQ(f.srv->in_flight(), (int64_t)0);
+    }
+}
+
+TEST(realtime_handles_language_auto_clear_mid_turn_switch_type_checks_and_send_fail) {
+    /* 1. Wrong-typed nested session.update fields emit WS errors instead of throwing/ignoring. */
+    {
+        RtSessionRig r;
+        REQUIRE(!r.conn.wait_for("session.created").is_null());
+        const json bad_updates[] = {
+            { { "type", "session.update" }, { "session", { { "audio", 123 } } } },
+            { { "type", "session.update" }, { "session", { { "audio", { { "input", {
+                { "format", { { "rate", "fast" } } } } } } } } } },
+            { { "type", "session.update" }, { "session", { { "audio", { { "input", {
+                { "turn_detection", "bad" } } } } } } } },
+            { { "type", "session.update" }, { "session", { { "audio", { { "input", {
+                { "turn_detection", { { "threshold", "high" } } } } } } } } } },
+            { { "type", "session.update" }, { "session", { { "audio", { { "input", {
+                { "transcription", json::array() } } } } } } } },
+            { { "type", "session.update" }, { "session", { { "audio", { { "input", {
+                { "transcription", { { "language", 42 } } } } } } } } } },
+            { { "type", "session.update" }, { "session", { { "audio", { { "input", {
+                { "transcription", { { "prompt", 99 } } } } } } } } } },
+        };
+        size_t err_n = 0;
+        for (const json& u : bad_updates) {
+            r.conn.client(u);
+            CHECK(!r.conn.wait_for("error", err_n++).is_null());
+        }
+    }
+
+    /* 2. language_auto is populated when no forced language is set. */
+    {
+        RtSessionRig r(/*auto_lang=*/true);
+        REQUIRE(!r.conn.wait_for("session.created").is_null());
+        r.conn.client(session_update(16000, nullptr));
+        REQUIRE(!r.conn.wait_for("session.updated").is_null());
+        int64_t ph = 0;
+        r.speak(16000, 600, true, &ph);
+        r.conn.client({ { "type", "input_audio_buffer.commit" } });
+        REQUIRE(!r.conn.wait_for("conversation.item.input_audio_transcription.completed").is_null());
+        std::lock_guard<std::mutex> lk(r.sched.mu);
+        REQUIRE(!r.sched.prompts.empty());
+        CHECK(has(r.tok.decode(r.sched.prompts.back()), "lang auto<t>"));
+    }
+
+    /* 3. input_audio_buffer.clear cancels an in-flight interim pass. */
+    {
+        RtSessionRig r;
+        r.sched.hang = true;
+        REQUIRE(!r.conn.wait_for("session.created").is_null());
+        r.conn.client(session_update(16000, json{
+            { "type", "server_vad" }, { "threshold", 0.05 }, { "prefix_padding_ms", 100 },
+            { "silence_duration_ms", 5000 }
+        }));
+        REQUIRE(!r.conn.wait_for("session.updated").is_null());
+        int64_t ph = 0;
+        r.speak(16000, 100, false, &ph);
+        r.speak(16000, 1200, true, &ph);
+        REQUIRE(eventually([&] {
+            std::lock_guard<std::mutex> lk(r.sched.mu);
+            return !r.sched.submitted.empty();
+        }, 5000));
+        r.conn.client({ { "type", "input_audio_buffer.clear" } });
+        REQUIRE(!r.conn.wait_for("input_audio_buffer.cleared").is_null());
+        CHECK(eventually([&] { return r.sched.saw_cancel(); }, 3000));
+    }
+
+    /* 4. Mid-turn session.update switching language keeps the active turn's header consistent. */
+    {
+        RtSessionRig r;
+        REQUIRE(!r.conn.wait_for("session.created").is_null());
+        r.conn.client(session_update(16000, json{
+            { "type", "server_vad" }, { "threshold", 0.05 }, { "prefix_padding_ms", 100 },
+            { "silence_duration_ms", 500 }
+        }));
+        REQUIRE(!r.conn.wait_for("session.updated").is_null());
+        int64_t ph = 0;
+        r.speak(16000, 100, false, &ph);
+        r.speak(16000, 1500, true, &ph);
+        REQUIRE(!r.conn.wait_for("conversation.item.input_audio_transcription.delta").is_null());
+        /* Switch language mid-turn before finishing the utterance. */
+        r.conn.client(session_update(16000, json{
+            { "type", "server_vad" }, { "threshold", 0.05 }, { "prefix_padding_ms", 100 },
+            { "silence_duration_ms", 500 }
+        }, "en"));
+        REQUIRE(!r.conn.wait_for("session.updated", 1).is_null());
+        r.speak(16000, 800, false, &ph);
+        const json done = r.conn.wait_for("conversation.item.input_audio_transcription.completed");
+        REQUIRE(!done.is_null());
+        const std::string tx = done.value("transcript", "");
+        CHECK(tx.find("lang English") == std::string::npos);
+        CHECK(tx.find("<t>") == std::string::npos);
+    }
+
+    /* 5. Broken socket (ws.send returns false) exits realtime loop cleanly. */
+    {
+        FakeScheduler sched;
+        FakeTokenizer tok;
+        FakeAudio audio;
+        SpeechFormat fmt;
+        fmt.transcribe_prompt = "<s>{context}|{audio}|{language}";
+        fmt.language_prompt = "lang {language}<t>";
+        fmt.transcript_open = "<t>";
+        fmt.language_lead = "lang ";
+        fmt.languages = { { "en", "English" } };
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        d.mm = &audio;
+        d.speech = &fmt;
+        ServerOptions o;
+        o.model_id = "asr-model";
+        o.max_seqs = 4;
+        Server srv(d, o);
+        FailingSendWs ws;
+        ws.fail_after.store(0);   /* fail immediately on session.created */
+        const SocketHandler* h = srv.router().socket_for("/v1/realtime");
+        REQUIRE(h != nullptr);
+        HttpRequest q;
+        q.method = "GET";
+        q.path = "/v1/realtime";
+        (*h)(q, ws);
+        CHECK_EQ(srv.in_flight(), (int64_t)0);
+    }
 }
 
 RAD_TEST_MAIN()

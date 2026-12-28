@@ -5,10 +5,7 @@
 #include "util/json.h"
 
 #include <algorithm>
-#include <climits>
-#include <cstdlib>
 #include <cstring>
-#include <set>
 #include <string>
 
 namespace rad {
@@ -428,10 +425,9 @@ json fold_lowered_system(json msgs) {
 
 }  /* namespace */
 
-int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
-                      std::string* label, ApiError* err, bool* context_management) {
-    json b;
-    RAD_TRY(parse_request_object(body, lim, &b, err));
+int anthropic_to_chat_json(const json& b, const OaiLimits& lim, json* chat,
+                           std::string* label, ApiError* err, bool* context_management) {
+    (void)lim;
     RAD_TRY(vet_anthropic_fields(b, err));
     RAD_TRY(anthropic_thread(b, err));
     RAD_TRY(anthropic_context_management(b, context_management, err));
@@ -676,9 +672,13 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
             return RAD_E_INVAL;
         if (type == "auto" || type == "none") o["tool_choice"] = type;
         else if (type == "any") o["tool_choice"] = "required";
-        else if (type == "tool")
+        else if (type == "tool") {
+            if (name.empty()) {
+                *err = err_bad("tool_choice.name", "is required when tool_choice.type is \"tool\"");
+                return RAD_E_INVAL;
+            }
             o["tool_choice"] = json{ { "type", "function" }, { "function", { { "name", name } } } };
-        else {
+        } else {
             *err = err_bad("tool_choice.type", "must be auto, any, tool or none");
             return RAD_E_INVAL;
         }
@@ -734,6 +734,15 @@ int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string
         if (label && !uid.empty()) *label = session_label_of(uid);
     }
 
+    *chat = std::move(o);
+    return RAD_OK;
+}
+
+int anthropic_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
+                      std::string* label, ApiError* err, bool* context_management) {
+    json b, o;
+    RAD_TRY(parse_request_object(body, lim, &b, err));
+    RAD_TRY(anthropic_to_chat_json(b, lim, &o, label, err, context_management));
     *chat = o.dump();
     return RAD_OK;
 }
@@ -818,8 +827,8 @@ void AnthropicStream::event(std::string& out, const char* type, const json& data
 }
 
 /* The bytes event() writes for a content_block_delta, without the DOM: this is the per-token
- * event, and building and dumping a four-level object for one short string cost an order of
- * magnitude more than the OpenAI chunk's hand-written path (hostbench stream_cost). */
+ * event, and building and dumping a four-level object for one short string costs an order of
+ * magnitude more than the hand-written path. */
 void AnthropicStream::delta(std::string& out, const char* dtype, const char* field,
                              std::string_view text) {
     out += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":";

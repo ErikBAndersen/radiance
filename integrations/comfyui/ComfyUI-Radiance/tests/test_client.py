@@ -104,15 +104,16 @@ class Stub(unittest.TestCase):
         self.assertEqual(self.c.get_bytes("/v1/videos/x/content"), b"MP4BYTES")
 
     def test_poll_until_done(self):
-        REPLY["/v1/videos/j1"] = (200, {"status": "queued"})
         states = [{"status": "queued"}, {"status": "in_progress", "progress": 40},
                   {"status": "completed", "progress": 100}]
 
         def fetch():
             return states.pop(0) if states else {"status": "completed"}
 
-        self.assertTrue(self.c.poll_job("/v1/videos/j1", fetch=fetch, timeout=5,
-                                        interval=0.01).get("status") == "completed")
+        self.assertEqual(
+            self.c.poll_job("/v1/videos/j1", fetch=fetch, timeout=5, interval=0.01).get("status"),
+            "completed",
+        )
 
     def test_poll_fails_forward(self):
         with self.assertRaises(RadianceError):
@@ -147,6 +148,33 @@ class Stub(unittest.TestCase):
         REPLY["/x"] = (200, {"data": [{"b64_json": base64.b64encode(b"img").decode()}]})
         out = self.c.post_json("/x", {})
         self.assertEqual(self.c.images_b64(out), [b"img"])
+
+    def test_poll_tolerates_transient_503_and_invalid_json_is_radiance_error(self):
+        attempts = [0]
+
+        def flaky():
+            attempts[0] += 1
+            if attempts[0] < 3:
+                raise RadianceError("temporarily unavailable", status=503)
+            return {"status": "completed"}
+
+        out = self.c.poll_job("/v1/videos/j4", fetch=flaky, timeout=5, interval=0.01)
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(attempts[0], 3)
+
+        REPLY["/badjson"] = (200, b"not-json")
+        with self.assertRaises(RadianceError):
+            self.c.get_json("/badjson")
+
+    def test_client_context_manager_and_streaming_download(self):
+        import tempfile, os
+        REPLY["/v1/videos/dl/content"] = (200, b"STREAMED-MP4")
+        with tempfile.TemporaryDirectory() as td:
+            dest = os.path.join(td, "clip.mp4")
+            with Client(self.url) as cl:
+                cl.download_to("/v1/videos/dl/content", dest, timeout=5)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), b"STREAMED-MP4")
 
 
 if __name__ == "__main__":

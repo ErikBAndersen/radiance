@@ -50,9 +50,10 @@ int SlotTable::reserve(const std::string& name, int* slot, bool* cooling, std::s
         *slot = (int)i;
         return RAD_OK;
     }
-    *err = *cooling ? std::string("the free slot was unloaded a moment ago and a step on the card may "
-                                  "still read it; retry")
-                    : fmt("all %zu adapter slots are in use (--max-loras)", slots_.size());
+    if (err)
+        *err = *cooling ? std::string("the free slot was unloaded a moment ago and a step on the card may "
+                                      "still read it; retry")
+                        : fmt("all %zu adapter slots are in use (--max-loras)", slots_.size());
     return RAD_E_FULL;
 }
 
@@ -118,7 +119,7 @@ void SlotTable::release(uint64_t uid) {
 
 int SlotTable::unload(const std::string& name, int* in_flight, std::string* err) {
     std::lock_guard<std::mutex> lk(mu_);
-    *in_flight = 0;
+    if (in_flight) *in_flight = 0;
     for (Slot& x : slots_) {
         if (x.uid == 0 || x.name != name) continue;
         const auto it = refs_.find(x.uid);
@@ -128,13 +129,13 @@ int SlotTable::unload(const std::string& name, int* in_flight, std::string* err)
                 RAD_INFO("lora: '%s' draining -- %d request%s still use%s it, new ones are refused",
                          name.c_str(), n, n == 1 ? "" : "s", n == 1 ? "s" : "");
             x.draining = true;
-            *in_flight = n;
+            if (in_flight) *in_flight = n;
             return RAD_OK;
         }
         free_slot(x, "");
         return RAD_OK;
     }
-    *err = "no adapter named '" + name + "' is loaded";
+    if (err) *err = "no adapter named '" + name + "' is loaded";
     return RAD_E_NOTFOUND;
 }
 

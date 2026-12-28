@@ -42,7 +42,10 @@ static_assert(kKvCtlLookups == kKvCtlMisses + 2 && kKvCtlCalls == kKvCtlMisses +
  * block's bytes over its neighbour's. */
 int64_t kv_row_bytes(const RadTensor* t, int64_t* dense) {
     int64_t acc = 1;
-    for (int i = (int)t->rank - 1; i >= 1; --i) acc *= t->shape[i];
+    for (int i = (int)t->rank - 1; i >= 1; --i) {
+        if (t->shape[i] <= 0 || (t->shape[i] != 1 && t->stride[i] != acc)) return -1;
+        acc *= t->shape[i];
+    }
     *dense = acc;
     return t->stride[0] * rad_dtype_bytes(t->dtype, 1);
 }
@@ -139,11 +142,9 @@ AVX_KERNEL(kv_resolve) {
     if (!rad_args_have(a, 8)) return RAD_E_INVAL;
     const RadTensor *sel = &a->t[0], *nsel = &a->t[1], *res = &a->t[2], *sblk = &a->t[3];
     const RadTensor *sst = &a->t[4], *ctl = &a->t[5], *host = &a->t[6], *pool = &a->t[7];
-    const int64_t M = p_int(a, "M", 0), blocks = p_int(a, "blocks", 0);
+    const int64_t blocks = p_int(a, "blocks", 0);
     const int64_t slots_decl = p_int(a, "slots", 0), pitch = p_int(a, "sel_pitch", 0);
     const int64_t bbytes = p_int(a, "block_bytes", 0);
-    /* Zero rows is not a call (docs/OPS.md). */
-    if (M <= 0) return RAD_E_SHAPE;
     if (blocks <= 0 || slots_decl <= 0 || pitch <= 0 || bbytes <= 0) return RAD_E_SHAPE;
 
     /* The maps and counts are one format: i32, dense. */
@@ -151,7 +152,9 @@ AVX_KERNEL(kv_resolve) {
     for (const RadTensor* t : state)
         if (t->dtype != RAD_I32) return RAD_E_DTYPE;
     if (sel->rank != 2 || sst->rank != 2) return RAD_E_SHAPE;
-    if (sel->shape[0] < M || sel->shape[1] < pitch) return RAD_E_SHAPE;
+    /* M is a ranged band ceiling; the call's row count comes from `sel`. */
+    const int64_t M = band_rows(sel->shape[0], p_int(a, "M", 0));
+    if (M <= 0 || sel->shape[1] < pitch) return RAD_E_SHAPE;
     if (sel->stride[1] != 1 || sel->stride[0] != pitch) return RAD_E_STRIDE;
     if (numel(nsel) < M || nsel->stride[0] != 1) return RAD_E_SHAPE;
     if (numel(res) < blocks || res->stride[0] != 1) return RAD_E_SHAPE;
@@ -159,7 +162,8 @@ AVX_KERNEL(kv_resolve) {
      * declare, so a ring --kv-resident sized smaller arrives as a shorter `slot_block`. */
     const int64_t slots = numel(sblk);
     if (slots < 1 || slots > slots_decl || sblk->stride[0] != 1) return RAD_E_SHAPE;
-    if (sst->shape[0] < slots || sst->stride[1] != 1 || sst->stride[0] < 2) return RAD_E_STRIDE;
+    if (sst->shape[0] < slots || sst->shape[1] < 2 || sst->stride[1] != 1 || sst->stride[0] < 2)
+        return RAD_E_STRIDE;
     if (numel(ctl) < kKvCtlInts || ctl->stride[0] != 1) return RAD_E_SHAPE;
     if (host->rank < 2 || pool->rank < 2) return RAD_E_SHAPE;
     if (host->shape[0] < blocks || pool->shape[0] < slots) return RAD_E_SHAPE;
@@ -323,9 +327,11 @@ AVX_KERNEL(kv_resolve) {
     if (uni > C[10]) C[10] = (int32_t)uni;
     if (placed > C[11]) C[11] = (int32_t)placed;
     if (nclaims > C[12]) C[12] = (int32_t)nclaims;
-    uint64_t* const ctr = (uint64_t*)(C + kKvCtlMisses);
+    uint64_t ctr[3];
+    std::memcpy(ctr, C + kKvCtlMisses, sizeof ctr);
     ctr[0] += (uint64_t)placed;
     ctr[1] += (uint64_t)lookups;
     ctr[2] += 1u;
+    std::memcpy(C + kKvCtlMisses, ctr, sizeof ctr);
     return RAD_OK;
 }

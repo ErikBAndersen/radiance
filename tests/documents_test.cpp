@@ -10,7 +10,9 @@
 
 #include <chrono>
 #include <cstdio>
+#include <fstream>
 #include <string>
+#include <sys/stat.h>
 #include <vector>
 
 namespace {
@@ -368,6 +370,54 @@ TEST(the_responses_and_anthropic_file_shapes_become_the_chat_ones) {
          "source":{"type":"base64","media_type":"application/pdf","data":"QQ=="}}]}]})",
                             lim, &chat, &label, &e) < 0);
     CHECK_EQ(e.param, std::string("messages[].content[].citations"));
+}
+
+/* Explicit JSON null in optional file_id, file_url, or text fields must not shadow valid file_data. */
+TEST(explicit_null_file_id_file_url_and_text_do_not_shadow_file_data) {
+    FakeReader rd;
+    json part = {
+        { "type", "file" },
+        { "file", {
+            { "filename", "note.txt" },
+            { "file_id", nullptr },
+            { "file_url", nullptr },
+            { "text", nullptr },
+            { "file_data", "data:text/plain;base64," + b64("hello null fields") },
+        } },
+    };
+    Run t(&rd, json::array({ part }));
+    REQUIRE_EQ(t.rc, (int)RAD_OK);
+    CHECK(t.prompt().find("hello null fields") != std::string::npos);
+}
+
+/* A reader helper whose header declares more pages than max_pages is aborted immediately as a
+ * protocol error without waiting for millions of pages. */
+TEST(doc_reader_rejects_excessive_page_count_header_immediately) {
+    const std::string dir = radtest::make_tmp_dir("doc_proto");
+    const std::string script = dir + "/fake_rad_pdf.sh";
+    {
+        std::ofstream ofs(script);
+        REQUIRE(ofs.is_open());
+        ofs << "#!/bin/sh\nprintf 'RADPDF1\\n\\001\\001\\001\\001'\n";
+    }
+    REQUIRE_EQ(::chmod(script.c_str(), 0755), 0);
+
+    DocOptions o;
+    o.enabled = true;
+    o.reader = script;
+    o.timeout_s = 5;
+    DocReader rd(o);
+    REQUIRE(rd.available());
+
+    std::shared_ptr<const DocPages> pages;
+    DocError err = DocError::None;
+    int64_t n_pages = 0;
+    std::string why;
+    const std::vector<uint8_t> pdf(kPdf.begin(), kPdf.end());
+    const int rc = rd.read(pdf, 0, /*max_pages=*/2, &pages, &err, &n_pages, &why);
+    CHECK(rc < 0);
+    CHECK(err == DocError::Internal);
+    CHECK(why.find("exceeds limit") != std::string::npos);
 }
 
 /* ================================================================== the real rad-pdf */

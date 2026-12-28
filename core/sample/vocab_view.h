@@ -54,6 +54,10 @@ public:
      * compiled grammars. Opaque and mutable: its contents are the backend's business and filling
      * it does not change what the vocabulary says. */
     mutable std::shared_ptr<void> gbnf_cache;
+
+    /* Resolved DRY sequence-breaker sets derived from this vocabulary, held with the view's own
+     * lifetime for the same reason as gbnf_cache. Opaque and mutable. */
+    mutable std::shared_ptr<void> dry_cache;
 };
 
 /* A vocabulary held as a table, for the sampler and grammar tests. */
@@ -66,6 +70,7 @@ public:
         int32_t id = (int32_t)pieces_.size();
         pieces_.push_back(std::move(piece));
         if (eog) eog_.push_back(id);
+        dry_cache.reset();
         return id;
     }
 
