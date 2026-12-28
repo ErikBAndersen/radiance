@@ -26,7 +26,7 @@ Window values are ratios of counters (named here without their `radiance:`/`vllm
 
 | panel | over the window | since start |
 |---|---|---|
-| prompt from attention cache | `attn_cached_tokens` / `prompt_tokens` | `vllm:gpu_prefix_cache_hit_rate` |
+| prompt from attention cache | `attn_cached_tokens` / `prefix_cache_queries` | `vllm:gpu_prefix_cache_hit_rate` |
 | prompt from linear checkpoint | `linear_cached_tokens` / (`linear_cached_tokens` + `prefill_tokens`) | `radiance:linear_prefix_cache_hit_rate` |
 | draft acceptance | `draft_accepted` / `draft_tokens` | `radiance:draft_acceptance_ratio` |
 | conditional acceptance at j | `draft_position_accepted`(j) / `draft_position_reached`(j) | `radiance:draft_position_acceptance_ratio` |

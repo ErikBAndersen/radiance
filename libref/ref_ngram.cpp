@@ -97,7 +97,7 @@ inline int64_t floor_mod(int64_t a, int64_t b) {    /* b > 0 */
 int ref_ngram_ids(const RadArgs* a, RadStream) {
     /* Eleven positions, four optional, so the optionals are tested one by one; `have()` would
      * refuse an absent optional operand. */
-    if (a->n_t < 10) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 10) return RAD_E_INVAL;
     const RadTensor* tok   = t_in(a, 0);
     const RadTensor* st    = t_in(a, 1);
     const RadTensor* cu    = t_in(a, 2);
@@ -128,15 +128,20 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
     if (ngram > 8) return RAD_E_UNSUPPORTED;      /* the shift window lives in a stack frame */
 
     if (numel(mult) < ngram || numel(vsz) < heads || numel(off_) < heads) return RAD_E_SHAPE;
-    if (numel(ids) < M * heads) return RAD_E_SHAPE;
+    if (numel(tok) < M + A || numel(ids) < M * heads) return RAD_E_SHAPE;
     for (int64_t h = 0; h < heads; ++h)
-        if (ld_int(vsz->dtype, vsz->data, h) <= 0 || ld_int(off_->dtype, off_->data, h) < 0)
+        if (ld_int(vsz->dtype, vsz->data, offlin(vsz, h)) <= 0 ||
+            ld_int(off_->dtype, off_->data, offlin(off_, h)) < 0)
             return RAD_E_SHAPE;
 
     const int64_t n_seq = numel(cu) - 1;
     if (n_seq <= 0) return RAD_E_SHAPE;
+    if ((sidx && numel(sidx) < n_seq) || (hini && numel(hini) < n_seq) ||
+        (nacc && numel(nacc) < n_seq))
+        return RAD_E_SHAPE;
     const int64_t W = st->rank >= 2 ? st->shape[st->rank - 1] : ctx;
     if (W < ctx) return RAD_E_SHAPE;
+    const int64_t n_slots = st->rank >= 2 ? st->shape[0] : numel(st) / W;
     /* Check every sequence before writing any state: its rows, the read window, and the window a
      * decode step leaves (`ctx - 1` ids of history plus every id of the step). */
     for (int64_t s = 0; s < n_seq; ++s) {
@@ -145,26 +150,35 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
         if (o + ctx > W) return RAD_E_SHAPE;
         const int64_t bos = cu_at(cu, s), eot = cu_at(cu, s + 1);
         if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
-        if (nacc && eot > bos && ctx - 1 + (eot - bos) > W) return RAD_E_SHAPE;
+        const int64_t T = eot - bos;
+        const int64_t reach = T + (ahead && s + 1 == n_seq ? A : 0);
+        if (nacc && T > 0 && ctx - 1 + T > W) return RAD_E_SHAPE;
+        if (reach > 0) {
+            const int64_t slot = sidx ? ld_int(sidx->dtype, sidx->data, offlin(sidx, s)) : s;
+            if (slot >= n_slots) return RAD_E_SHAPE;
+        }
     }
 
-    const int64_t ids_ld = rowoff(ids, 1, heads);
-    const int64_t ahd_ld = ahead ? rowoff(ahead, 1, heads) : 0;
+    const int64_t ids_cs = laststride(ids);
+    const int64_t ahd_cs = ahead ? laststride(ahead) : 0;
+    const int64_t st_cs = laststride(st);
 
     for (int64_t s = 0; s < n_seq; ++s) {
         const int64_t bos = cu_at(cu, s);
         const int64_t T = cu_at(cu, s + 1) - bos;
-        if (T <= 0) continue;
+        const int64_t reach = T + (ahead && s + 1 == n_seq ? A : 0);
+        if (reach <= 0) continue;
         const int64_t slot = sidx ? ld_int(sidx->dtype, sidx->data, offlin(sidx, s)) : s;
         if (slot < 0) continue;
         const bool warm = !hini || ld_int(hini->dtype, hini->data, offlin(hini, s)) != 0;
         const int64_t o = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) - 1 : 0;
+        const int64_t base = rowoff(st, slot, W);
 
         /* The `ctx` committed ids before this step. A cold slot's window is eos, not a recycled
          * slot's previous contents (and not zero, a real token). */
         int64_t prev[8];
         for (int64_t i = 0; i < ctx; ++i)
-            prev[i] = warm ? ld_int(st->dtype, st->data, rowoff(st, slot, W) + o + i) : eos;
+            prev[i] = warm ? ld_int(st->dtype, st->data, base + (o + i) * st_cs) : eos;
 
         /* The sequence's history: `ctx` predecessors, then its own rows. Row `t` is history
          * position `ctx + t`, so every shift is in range without a bounds test. */
@@ -173,7 +187,6 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
         };
 
         /* The last sequence runs on into the prompt that follows, whose ids land in `ahead`. */
-        const int64_t reach = T + (ahead && s + 1 == n_seq ? A : 0);
         for (int64_t t = 0; t < reach; ++t) {
             const int64_t p = ctx + t;
 
@@ -191,41 +204,42 @@ int ref_ngram_ids(const RadArgs* a, RadStream) {
              * (b+1)-gram's XOR one more term, as in upstream's inner loop. */
             int64_t mixed = 0;
             int64_t blk = -1;
+            const int64_t dst_row = t < T ? rowoff(ids, bos + t, heads) : rowoff(ahead, t - T, heads);
             for (int64_t k = 0; k < ngram; ++k) {
-                const int64_t term = wrap_mul(sh[k], ld_int(mult->dtype, mult->data, k));
+                const int64_t term = wrap_mul(sh[k], ld_int(mult->dtype, mult->data, offlin(mult, k)));
                 mixed = k == 0 ? term : (mixed ^ term);
                 if (k == 0) continue;            /* a 1-gram addresses no head */
                 ++blk;                           /* k = 1 is the 2-gram block, k = 2 the 3-gram */
                 for (int64_t j = 0; j < per; ++j) {
                     const int64_t h = blk * per + j;
-                    const int64_t v = ld_int(vsz->dtype, vsz->data, h);
-                    const int64_t ofh = ld_int(off_->dtype, off_->data, h);
+                    const int64_t v = ld_int(vsz->dtype, vsz->data, offlin(vsz, h));
+                    const int64_t ofh = ld_int(off_->dtype, off_->data, offlin(off_, h));
                     if (t < T)
-                        st_int(ids->dtype, ids->data, (bos + t) * ids_ld + h,
+                        st_int(ids->dtype, ids->data, dst_row + h * ids_cs,
                                floor_mod(mixed, v) + ofh);
                     else
-                        st_int(ahead->dtype, ahead->data, (t - T) * ahd_ld + h,
+                        st_int(ahead->dtype, ahead->data, dst_row + h * ahd_cs,
                                floor_mod(mixed, v) + ofh);
                 }
             }
         }
 
+        if (T <= 0) continue;
         /* Write the window back after all reads, by ple_conv's rule: a decode step (`num_accepted`
          * present) shifts the old ids down by one and appends every id it ran; a step that
          * commits everything leaves its last `ctx` ids at offset zero. */
-        const int64_t base = rowoff(st, slot, W);
         if (nacc) {
             for (int64_t i = 0; i + 1 < ctx; ++i)
-                st_int(st->dtype, st->data, base + i, prev[i + 1]);
+                st_int(st->dtype, st->data, base + i * st_cs, prev[i + 1]);
             for (int64_t t = 0; t < T; ++t)
-                st_int(st->dtype, st->data, base + ctx - 1 + t,
+                st_int(st->dtype, st->data, base + (ctx - 1 + t) * st_cs,
                        ld_int(tok->dtype, tok->data, offlin(tok, bos + t)));
         } else {
             for (int64_t i = 0; i < ctx; ++i) {
                 const int64_t src = T - ctx + i;
                 const int64_t v = src >= 0 ? ld_int(tok->dtype, tok->data, offlin(tok, bos + src))
                                            : prev[src + ctx];
-                st_int(st->dtype, st->data, base + i, v);
+                st_int(st->dtype, st->data, base + i * st_cs, v);
             }
         }
     }

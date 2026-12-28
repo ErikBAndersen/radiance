@@ -3,8 +3,10 @@
  * core/server includes it. */
 #pragma once
 #include "server.h"
+#include "trace_context.h"
 #include "rad_internal.h"
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <string>
@@ -51,10 +53,18 @@ struct Server::StreamState {
     OaiRequest              r;
     std::vector<Generation> gens;
     std::function<bool()>   peer_closed;
+    size_t                  maxstop = 0;
+    std::array<bool, 256>   stop_starts{};
     bool opened = false;
     bool done_sent = false;
     bool released = false;
 };
+
+/* Trace id for a request handler: reads the thread-local TraceScope set by Router::dispatch,
+ * falling back to parsing the header only when a handler is called directly outside dispatch. */
+inline std::string request_trace(const HttpRequest& req) {
+    return trace_scoped() ? current_trace() : parse_traceparent(req.header("traceparent"));
+}
 
 /* The failure message for the client: the failing component's sentence and the status. A failed
  * request always carries a negative status (RAD_E_STATE if none was set), so this never reads
@@ -77,6 +87,8 @@ int speech_prompt(const SpeechFormat& f, ITokenizer& tok, const std::string& con
                   PromptInput* out);
 /* What a forced language puts in the {language} slot: the plugin's language_prompt naming it. */
 std::string speech_language_text(const SpeechFormat& f, const std::string& name);
+/* What an unspecified language puts in the {language} slot: the plugin's language_auto. */
+std::string speech_language_auto(const SpeechFormat& f);
 /* Where the transcript starts in a reply so far: past the transcript's opener, once it has been
  * generated, and past the whitespace after it. npos while a reply that is not `closed` has not
  * named it yet; a closed reply that never named it is all transcript. */

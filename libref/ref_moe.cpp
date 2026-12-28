@@ -17,11 +17,9 @@
 #include "ref_gemm.h"
 #include "ref_ops.h"
 #include "rad_host_planes.h"
-#include <cstdio>
 #include <cstring>
 
 #include <algorithm>
-#include <cstdlib>
 #include <vector>
 
 using namespace ref;
@@ -46,12 +44,18 @@ int ref_router_topk(const RadArgs* a, RadStream) {
         const int64_t lb = rowoff(lg, m, n_expert), ls = laststride(lg);
         float mx = -INFINITY;
         for (int64_t e = 0; e < n_expert; ++e) {
-            float v = ldt(lg, lb + e * ls);
-            if (v > mx) mx = v;
+            const float v = ldt(lg, lb + e * ls);
+            if (std::isnan(v) || v > mx) mx = v;
         }
+        auto wt = [mx](float x) -> float {
+            if (std::isnan(mx)) return mx;
+            if (x == -INFINITY) return 0.0f;
+            if (std::isinf(mx)) return x == mx ? 1.0f : 0.0f;
+            return ref_exp(x - mx);
+        };
         float sum = 0.0f;
-        for (int64_t e = 0; e < n_expert; ++e) sum += ref_exp(ldt(lg, lb + e * ls) - mx);
-        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        for (int64_t e = 0; e < n_expert; ++e) sum += wt(ldt(lg, lb + e * ls));
+        const float inv = sum == 0.0f ? 0.0f : 1.0f / sum;
 
         /* Select on the logits: softmax is monotone, so the order is the same and the comparison
          * avoids an exp. */
@@ -60,13 +64,17 @@ int ref_router_topk(const RadArgs* a, RadStream) {
         float wsum = 0.0f;
         for (int64_t r = 0; r < top_k; ++r) {
             if (!topk_next(lg, lb, ls, n_expert, &pv, &pi)) break;
-            const float p = ref_exp(pv - mx) * inv;
+            const float p = wt(pv) * inv;
             st_int(ids->dtype, ids->data, rowoff(ids, m, top_k) + r * laststride(ids), pi);
             stt(w, rowoff(w, m, top_k) + r * laststride(w), p);
             wsum += p;
             ++kept;
         }
-        if (norm && wsum > 0.0f) {
+        for (int64_t r = kept; r < top_k; ++r) {
+            st_int(ids->dtype, ids->data, rowoff(ids, m, top_k) + r * laststride(ids), -1);
+            stt(w, rowoff(w, m, top_k) + r * laststride(w), 0.0f);
+        }
+        if (norm && wsum != 0.0f) {
             const float n2 = 1.0f / wsum;
             for (int64_t r = 0; r < kept; ++r) {
                 const int64_t off = rowoff(w, m, top_k) + r * laststride(w);
@@ -493,7 +501,7 @@ static TileFn pick_cb_tile(uint32_t da) {
 
 static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
     const int n_opd = quant ? (ncls == 4 ? 13 : ncls == 1 ? 7 : 9) : 5;
-    if (!have(a, n_opd)) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < n_opd) return RAD_E_INVAL;
     const RadTensor* A      = &a->t[0];
     const RadTensor* as_    = quant ? t_in(a, 1) : nullptr;
     const RadTensor* W      = &a->t[quant ? 2 : 1];
@@ -513,6 +521,9 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
                                 quant && nc == 4 ? &a->t[10] : W };
     const RadTensor* wsq[4] = { ws_, ws1_, quant && nc == 4 ? t_in(a, 9) : nullptr,
                                 quant && nc == 4 ? t_in(a, 11) : nullptr };
+    if (!A->data || !W->data || !sorted->data || !off->data || !Y->data) return RAD_E_INVAL;
+    for (int q = 1; q < nc; ++q)
+        if (!Wq[q]->data) return RAD_E_INVAL;
 
     /* "sorted": `a` has one row per (token, slot) in scatter order (the down projection, reading
      * the first projection's output). "token" (default, gate_up): one row per token, gathered
@@ -562,7 +573,10 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
     /* The activation's scales are per `a_group` of K where the caller states one (an int8
      * activation at one scale per 256 against experts scaled per 128), else per `group`. */
     const int64_t gp = p_int(a, "a_group", p_int(a, "group", 0));
-    if (quant && gp > 0 && SA.p && SA.group != gp) return RAD_E_SHAPE;
+    if (quant && gp > 0 && SA.p) {
+        const int64_t sg = SA.group > 0 ? SA.group : K;
+        if ((K + sg - 1) / sg != (K + gp - 1) / gp) return RAD_E_SHAPE;
+    }
 
     const int64_t y_rs = row_stride(Y, N);
     const int64_t y_cs = Y->rank >= 2 ? Y->stride[Y->rank - 1] : 1;
@@ -626,12 +640,14 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
      * `off[0]` belong to an earlier split call (e.g. non-protected experts before a protected
      * bf16 slice) and are left untouched; rows at or past `off[n_expert]` are outside this call's
      * live range and zeroed, matching the device MoE kernels. */
+    const bool no_zero_tail = p_int(a, "no_zero_tail", 0) != 0;
     const int64_t row_lo = ld_int(off->dtype, off->data, offlin(off, 0));
     const int64_t row_hi = ld_int(off->dtype, off->data, offlin(off, n_expert));
+    if (row_lo < 0) return RAD_E_SHAPE;
     std::vector<int64_t> ex((size_t)T, -1), tk((size_t)T, 0);
     REF_PAR_FOR(T * N)
     for (int64_t i = 0; i < T; ++i) {
-        if (i < row_lo) continue;
+        if (i < row_lo || (no_zero_tail && i >= row_hi)) continue;
         const int64_t flat = ld_int(sorted->dtype, sorted->data, offlin(sorted, i));
         int64_t e = -1;
         if (flat >= 0 && i < row_hi) {
@@ -829,24 +845,27 @@ int ref_moe_gemm_q_relu2_fp8(const RadArgs* a, RadStream s) {
     const int64_t row_end = no_zero_tail ? std::min<int64_t>(std::max<int64_t>(row_lo, row_hi), T)
                                          : T;
 
-    REF_PAR_FOR((row_end - row_lo) * N)
-    for (int64_t r = row_lo; r < row_end; ++r) {
-        std::vector<float> v((size_t)N);
-        const uint16_t* yr = y_buf.data() + (size_t)r * (size_t)N;
-        for (int64_t j = 0; j < N; ++j) {
-            const float x = bf16_to_f32(yr[(size_t)j]);
-            float t = limit * std::tanh(x / limit);
-            if (round) t = bf16_to_f32(f32_to_bf16(t));
-            if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
-            v[(size_t)j] = bf16_to_f32(f32_to_bf16(t * t));
-        }
-        const int64_t qb = rowoff(q, r, N), qst = laststride(q);
-        const int64_t sb = rowoff(qs, r, ngrp), sst = laststride(qs);
-        for (int64_t gi = 0; gi < ngrp; ++gi) {
-            const int64_t k0 = gi * og, k1 = (k0 + og < N) ? k0 + og : N;
-            const float sc = q8_group([&](int64_t i) { return v[(size_t)(k0 + i)]; },
-                                      k1 - k0, 448.0f, q, qb + k0 * qst, qst, ue8m0);
-            stt(qs, sb + gi * sst, sc);
+    REF_PAR_REGION((row_end - row_lo) * N)
+    {
+        float* const v = ws_get((size_t)N);
+        REF_FOR
+        for (int64_t r = row_lo; r < row_end; ++r) {
+            const uint16_t* yr = y_buf.data() + (size_t)r * (size_t)N;
+            for (int64_t j = 0; j < N; ++j) {
+                const float x = bf16_to_f32(yr[(size_t)j]);
+                float t = limit * ref_tanh(x / limit);
+                if (round) t = bf16_to_f32(f32_to_bf16(t));
+                if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+                v[j] = bf16_to_f32(f32_to_bf16(t * t));
+            }
+            const int64_t qb = rowoff(q, r, N), qst = laststride(q);
+            const int64_t sb = rowoff(qs, r, ngrp), sst = laststride(qs);
+            for (int64_t gi = 0; gi < ngrp; ++gi) {
+                const int64_t k0 = gi * og, k1 = (k0 + og < N) ? k0 + og : N;
+                const float sc = q8_group([&](int64_t i) { return v[k0 + i]; },
+                                          k1 - k0, 448.0f, q, qb + k0 * qst, qst, ue8m0);
+                stt(qs, sb + gi * sst, sc);
+            }
         }
     }
     return RAD_OK;
@@ -880,7 +899,6 @@ static int moe_gemm_w4_impl(const RadArgs* a, bool w4a4) {
     if (w4a4 ? (A->dtype != RAD_I4) : (A->dtype != RAD_I8 && !e4m3)) return RAD_E_DTYPE;
     if (AS->dtype != RAD_F32 || W->dtype != RAD_I4 || WS->dtype != RAD_BF16 || Y->dtype != RAD_BF16)
         return RAD_E_DTYPE;
-    if ((w4a4 || e4m3) && (WO->dtype != RAD_I4 || WOS->dtype != RAD_BF16)) return RAD_E_DTYPE;
 
     const char* ord = p_str(a, "a_order", "token");
     const bool sorted_a = ord && std::strcmp(ord, "sorted") == 0;
@@ -888,91 +906,145 @@ static int moe_gemm_w4_impl(const RadArgs* a, bool w4a4) {
 
     const int64_t n_expert = p_int(a, "n_expert", W->rank >= 3 ? W->shape[0] * 2 : 0);
     const int64_t top_k    = p_int(a, "top_k", 1);
-    if (n_expert <= 0 || top_k <= 0) return RAD_E_SHAPE;
-    const int64_t N = W->rank >= 3 ? W->shape[1] : 0;
-    const int64_t K = W->rank >= 3 ? W->shape[2] : 0;
-    const int64_t T = Y->rank >= 2 ? Y->shape[0] : 0;
-    if (N <= 0 || K <= 0 || T <= 0 || K % 128) return RAD_E_SHAPE;
-    if (p_int(a, "N", N) != N || p_int(a, "K", K) != K) return RAD_E_SHAPE;
-
+    const int64_t parts    = p_int(a, "parts", 1);
+    const bool no_zero_tail = p_int(a, "no_zero_tail", 0) != 0;
+    if (n_expert <= 0 || top_k <= 0 || parts <= 0) return RAD_E_SHAPE;
     const int64_t n_even = (n_expert + 1) / 2, n_odd = n_expert / 2;
-    if (W->rank < 3 || W->shape[0] < n_even || W->shape[1] < N || W->shape[2] < K)
+    if (n_odd > 0 && (WO->dtype != RAD_I4 || WOS->dtype != RAD_BF16)) return RAD_E_DTYPE;
+
+    const int64_t N0 = p_int(a, "N", W->rank >= 3 ? W->shape[1] : 0);
+    const int64_t K0 = p_int(a, "K", W->rank >= 3 ? W->shape[2] : 0);
+    const int64_t N1 = p_int(a, "N_odd", N0);
+    const int64_t K1 = p_int(a, "K_odd", K0);
+    const int64_t N = std::max(N0, N1);
+    const int64_t K = std::max(K0, K1);
+    if (N0 <= 0 || K0 <= 0 || N1 <= 0 || K1 <= 0 || (K0 % 128) || (K1 % 128) ||
+        (N0 % parts) || (N1 % parts))
         return RAD_E_SHAPE;
-    if (WS->rank < 3 || WS->shape[0] < n_even || WS->shape[1] < N || WS->shape[2] < K / 128)
+    const int64_t T = numel(Y) / N;
+    if (T <= 0 || numel(ST) < T || numel(OF) < n_expert + 1) return RAD_E_SHAPE;
+
+    if (W->rank < 3 || W->shape[0] < n_even || WS->rank < 3 || WS->shape[0] < n_even)
         return RAD_E_SHAPE;
-    if (n_odd > 0) {
-        if (WO->rank < 3 || WO->shape[0] < n_odd || WO->shape[1] < N || WO->shape[2] < K)
-            return RAD_E_SHAPE;
-        if (WOS->rank < 3 || WOS->shape[0] < n_odd || WOS->shape[1] < N || WOS->shape[2] < K / 128)
-            return RAD_E_SHAPE;
-    }
-    const int64_t M = A->rank >= 2 ? A->shape[0] : 0;
-    const int64_t ar = sorted_a ? T : M;
-    if (M <= 0 || numel(AS) < ar * (K / 128) || numel(ST) < T || numel(OF) < n_expert + 1)
+    if (n_odd > 0 &&
+        (WO->rank < 3 || WO->shape[0] < n_odd || WOS->rank < 3 || WOS->shape[0] < n_odd))
         return RAD_E_SHAPE;
 
-    // BYTES per activation row (for w4a4: K int4 = K/2 bytes)
-    const int64_t a_ld  = w4a4 ? (A->rank >= 2 ? A->stride[0] / 2 : K / 2)
-                               : (A->rank >= 2 ? A->stride[0] : K);
-    const int64_t y_ld  = Y->rank >= 2 ? Y->stride[0] : N;
-    const int64_t w_ld  = W->stride[1];                 // nibbles per weight row
-    const int64_t ws_ld = WS->stride[1];                // scales per weight row
+    const int64_t M = T / top_k;
+    const int64_t ar = sorted_a ? T : M;
+    if (M <= 0 || numel(A) < ar * K || numel(AS) < ar * (K / 128)) return RAD_E_SHAPE;
+    if (laststride(A) != 1 || laststride(AS) != 1 || laststride(Y) != 1) return RAD_E_STRIDE;
+    const int64_t a_rs = row_stride(A, K);
+    if (w4a4 && (a_rs & 1)) return RAD_E_STRIDE;
+
+    std::vector<RadTensor> we((size_t)n_expert), wse((size_t)n_expert);
+    std::vector<int64_t> en((size_t)n_expert), ek((size_t)n_expert);
+    for (int64_t e = 0; e < n_expert; ++e) {
+        const bool odd = (e & 1) != 0;
+        const int64_t ne = odd ? N1 : N0, ke = odd ? K1 : K0;
+        en[(size_t)e] = ne;
+        ek[(size_t)e] = ke;
+        we[(size_t)e]  = expert_entry(odd ? WO : W, e >> 1);
+        wse[(size_t)e] = expert_entry(odd ? WOS : WS, e >> 1);
+        if (!we[(size_t)e].data || !wse[(size_t)e].data) return RAD_E_STRIDE;
+        if (we[(size_t)e].rank < 2 || we[(size_t)e].shape[0] < ne ||
+            we[(size_t)e].shape[1] < ke)
+            return RAD_E_SHAPE;
+        if (wse[(size_t)e].rank < 2 || wse[(size_t)e].shape[0] < ne ||
+            wse[(size_t)e].shape[1] < ke / 128)
+            return RAD_E_SHAPE;
+        if (we[(size_t)e].stride[1] != 1 || (we[(size_t)e].stride[0] & 1) ||
+            wse[(size_t)e].stride[1] != 1)
+            return RAD_E_STRIDE;
+    }
+
+    std::vector<int64_t> of_v((size_t)n_expert + 1);
+    for (int64_t e = 0; e <= n_expert; ++e)
+        of_v[(size_t)e] = ld_int(OF->dtype, OF->data, offlin(OF, e));
+    const int64_t row_lo = of_v[0], row_hi = of_v[(size_t)n_expert];
+    if (row_lo < 0) return RAD_E_SHAPE;
+    for (int64_t e = 0; e < n_expert; ++e)
+        if (of_v[(size_t)e] > of_v[(size_t)e + 1]) return RAD_E_SHAPE;
+
+    std::vector<int64_t> ex((size_t)T, -1), tk((size_t)T, -1);
+    {
+        int64_t e = 0;
+        for (int64_t i = row_lo; i < T; ++i) {
+            if (i >= row_hi) break;
+            while (e + 1 < n_expert && of_v[(size_t)e + 1] <= i) ++e;
+            const int64_t f = ld_int(ST->dtype, ST->data, offlin(ST, i));
+            if (f < 0) continue;
+            const int64_t src = sorted_a ? i : f / top_k;
+            if (src < 0 || src >= ar) continue;
+            ex[(size_t)i] = e;
+            tk[(size_t)i] = src;
+        }
+    }
+
+    // Bytes per activation row (for w4a4: K int4 = K / 2 bytes).
+    const int64_t a_ld  = w4a4 ? a_rs / 2 : a_rs;
+    const int64_t as_ld = row_stride(AS, K / 128);
+    const int64_t y_ld  = row_stride(Y, N);
+    const int64_t fy    = N / parts;
     const int8_t*  ap   = (const int8_t*)A->data;
     const uint8_t* ap8  = (const uint8_t*)A->data;
     const float*   asp  = (const float*)AS->data;
-    const int32_t* st   = (const int32_t*)ST->data;
-    const int32_t* of   = (const int32_t*)OF->data;
-    const uint8_t* wp   = (const uint8_t*)W->data;
-    const uint16_t* wsp = (const uint16_t*)WS->data;
-    const uint8_t* wop  = (const uint8_t*)WO->data;
-    const uint16_t* wosp = (const uint16_t*)WOS->data;
-    uint16_t* yp = (uint16_t*)Y->data;
+    uint16_t*      yp   = (uint16_t*)Y->data;
+    const int64_t row_end = no_zero_tail ? std::min<int64_t>(std::max<int64_t>(row_lo, row_hi), T)
+                                         : T;
 
-    for (int64_t i = 0; i < T; ++i) {
-        const int32_t f = st[i];
-        const int64_t src = sorted_a ? i : (f >= 0 ? (int64_t)f / top_k : -1);
-        if (src < 0 || (!sorted_a && (int64_t)f / top_k >= M)) continue;  // a dropped slot
-        int64_t e = 0;
-        while (e + 1 < n_expert && of[e + 1] <= i) ++e;
-        if (i < of[e] || i >= of[e + 1]) continue;        // no expert owns this row
-        const int64_t cls = e & 1, e2 = e >> 1;
-        const uint8_t*  wt  = cls ? wop  : wp;
-        const uint16_t* wst = cls ? wosp : wsp;
-        const int64_t wrow0 = (size_t)e2 * (size_t)N * w_ld / 2;
-        const int64_t wsrow0 = (size_t)e2 * (size_t)N * ws_ld;
-        for (int64_t n = 0; n < N; ++n) {
-            const uint8_t*  wrow = wt  + wrow0 + (size_t)n * w_ld / 2;
-            const uint16_t* wsrow = wst + wsrow0 + (size_t)n * ws_ld;
-            const float* asr = asp + src * (K / 128);
-            float acc = 0.f;
-            for (int64_t b = 0; b < K / 128; ++b) {
-                const int64_t k0 = b * 128;
-                float term;
-                float wscale;
-                const uint32_t ws_bits = (uint32_t)wsrow[b] << 16;   /* bf16 -> f32: high 16 bits */
-                std::memcpy(&wscale, &ws_bits, 4);
-                if (w4a4) {
-                    int32_t sub = 0;
-                    for (int64_t k = 0; k < 128; ++k)
-                        sub += (int32_t)w4_code(ap8 + (size_t)src * a_ld, k0 + k)
-                             * (int32_t)w4_code(wrow, k0 + k);
-                    term = (float)sub * asr[b] * wscale;
-                } else if (e4m3) {
-                    float dot = 0.f;
-                    for (int64_t k = 0; k < 128; ++k)
-                        dot += fp8e4m3_to_f32(ap8[(size_t)src * a_ld + k0 + k]) * w4_code(wrow,
-                            k0 + k);
-                    term = dot * asr[b] * wscale;
-                } else {
-                    int32_t sub = 0;
-                    for (int64_t k = 0; k < 128; ++k)
-                        sub += (int32_t)ap[(size_t)src * a_ld + k0 + k] * (int32_t)w4_code(wrow,
-                            k0 + k);
-                    term = (float)sub * asr[b] * wscale;
+    REF_PAR_FOR((row_end - row_lo) * N * K)
+    for (int64_t i = row_lo; i < row_end; ++i) {
+        const int64_t e = ex[(size_t)i];
+        const int64_t src = tk[(size_t)i];
+        uint16_t* const yrow = yp + i * y_ld;
+        if (e < 0 || src < 0) {
+            for (int64_t n = 0; n < N; ++n) yrow[n] = 0;
+            continue;
+        }
+        const int64_t ne = en[(size_t)e], ke = ek[(size_t)e], fc = ne / parts;
+        const uint8_t*  const wt    = (const uint8_t*)we[(size_t)e].data;
+        const uint16_t* const wst   = (const uint16_t*)wse[(size_t)e].data;
+        const int64_t         w_ld  = we[(size_t)e].stride[0];
+        const int64_t         ws_ld = wse[(size_t)e].stride[0];
+        const float*    const asr   = asp + src * as_ld;
+        const int64_t         nblk  = ke / 128;
+        for (int64_t pp = 0; pp < parts; ++pp) {
+            for (int64_t j = 0; j < fc; ++j) {
+                const int64_t wr = pp * fc + j;
+                const uint8_t*  const wrow  = wt + (size_t)wr * (size_t)(w_ld / 2);
+                const uint16_t* const wsrow = wst + (size_t)wr * (size_t)ws_ld;
+                float acc = 0.f;
+                for (int64_t b = 0; b < nblk; ++b) {
+                    const int64_t k0 = b * 128;
+                    float term;
+                    float wscale;
+                    const uint32_t ws_bits = (uint32_t)wsrow[b] << 16;
+                    std::memcpy(&wscale, &ws_bits, 4);
+                    if (w4a4) {
+                        int32_t sub = 0;
+                        for (int64_t k = 0; k < 128; ++k)
+                            sub += (int32_t)w4_code(ap8 + (size_t)src * (size_t)a_ld, k0 + k)
+                                 * (int32_t)w4_code(wrow, k0 + k);
+                        term = (float)sub * asr[b] * wscale;
+                    } else if (e4m3) {
+                        float dot = 0.f;
+                        const uint8_t* const arow8 = ap8 + (size_t)src * (size_t)a_ld + k0;
+                        for (int64_t k = 0; k < 128; ++k)
+                            dot += fp8e4m3_lut(arow8[k]) * w4_code(wrow, k0 + k);
+                        term = dot * asr[b] * wscale;
+                    } else {
+                        int32_t sub = 0;
+                        const int8_t* const arow8 = ap + (size_t)src * (size_t)a_ld + k0;
+                        for (int64_t k = 0; k < 128; ++k)
+                            sub += (int32_t)arow8[k] * (int32_t)w4_code(wrow, k0 + k);
+                        term = (float)sub * asr[b] * wscale;
+                    }
+                    acc += term;
                 }
-                acc += term;
+                yrow[pp * fy + j] = f32_to_bf16(acc);
             }
-            yp[i * y_ld + n] = f32_to_bf16(acc);
+            for (int64_t j = fc; j < fy; ++j) yrow[pp * fy + j] = 0;
         }
     }
     return RAD_OK;
@@ -992,7 +1064,7 @@ int ref_moe_gemm_w4a4(const RadArgs* a, RadStream) { return moe_gemm_w4_impl(a, 
 int ref_moe_gather(const RadArgs* a, RadStream) {
     /* Operands are positional: an absent shared pair is two null slots, which `have` would
      * refuse. */
-    if (a->n_t < 6) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 6) return RAD_E_INVAL;
     const RadTensor *ye = &a->t[0], *ew = &a->t[1], *sorted = &a->t[2], *Y = &a->t[5];
     if (!ye->data || !ew->data || !sorted->data || !Y->data) return RAD_E_INVAL;
     /* The shared arm, folded: y = bf16(shared * act(gate)) + bf16(gathered). A pair or neither. */
@@ -1007,64 +1079,58 @@ int ref_moe_gather(const RadArgs* a, RadStream) {
     const int64_t M = numel(Y) / n;
     const int64_t T = M * top_k;
     if (M <= 0 || numel(sorted) < T || numel(ew) < T || numel(ye) < T * n) return RAD_E_SHAPE;
+    if (sh && (numel(sh) < M * n || numel(sg) < M)) return RAD_E_SHAPE;
 
-    enum { INV_MAX = 4096 };
-    const int64_t tb = INV_MAX / top_k > 0 ? INV_MAX / top_k : 1;
-    const int64_t nblk = (M + tb - 1) / tb;
+    std::vector<int32_t> inv((size_t)T, -1);
+    for (int64_t i = 0; i < T; ++i) {
+        const int64_t f = ld_int(sorted->dtype, sorted->data, offlin(sorted, i));
+        if (f >= 0 && f < T) inv[(size_t)f] = (int32_t)i;
+    }
 
-    const int64_t ye_rs = ye->rank >= 2 ? ye->stride[ye->rank - 2] : n;
-    const int64_t ye_cs = ye->rank >= 2 ? ye->stride[ye->rank - 1] : 1;
-    const int64_t y_rs  = Y->rank >= 2 ? Y->stride[Y->rank - 2] : n;
-    const int64_t y_cs  = Y->rank >= 2 ? Y->stride[Y->rank - 1] : 1;
+    const int64_t ye_rs = row_stride(ye, n);
+    const int64_t ye_cs = laststride(ye);
+    const int64_t y_rs  = row_stride(Y, n);
+    const int64_t y_cs  = laststride(Y);
 
     REF_PAR_FOR(T * n)
-    for (int64_t b = 0; b < nblk; ++b) {
-        int32_t inv[INV_MAX];
-        const int64_t t0 = b * tb, t1 = (t0 + tb < M) ? t0 + tb : M;
-        const int64_t span = (t1 - t0) * top_k;
-        for (int64_t i = 0; i < span; ++i) inv[i] = -1;
-        for (int64_t i = 0; i < T; ++i) {
-            const int64_t f = ld_int(sorted->dtype, sorted->data, offlin(sorted, i));
-            if (f < t0 * top_k || f >= t1 * top_k) continue;
-            inv[f - t0 * top_k] = (int32_t)i;
+    for (int64_t t = 0; t < M; ++t) {
+        float gate = 0.0f;
+        if (sh) {
+            const float v0 = ldt(sg, offlin(sg, t));
+            gate = sig ? act_sigmoid(v0) : v0;
         }
-        for (int64_t t = t0; t < t1; ++t) {
-            float gate = 0.0f;
-            if (sh) {
-                const float v0 = ldt(sg, rowoff(sg, t, 1));
-                gate = sig ? act_sigmoid(v0) : v0;
+        for (int64_t c = 0; c < n; ++c) {
+            float acc = 0.0f;
+            for (int64_t j = 0; j < top_k; ++j) {
+                const int32_t i = inv[(size_t)(t * top_k + j)];
+                if (i < 0) continue;
+                acc += ldt(ew, rowoff(ew, t, top_k) + j * laststride(ew)) *
+                       ldt(ye, (int64_t)i * ye_rs + c * ye_cs);
             }
-            for (int64_t c = 0; c < n; ++c) {
-                float acc = 0.0f;
-                for (int64_t j = 0; j < top_k; ++j) {
-                    const int32_t i = inv[(t - t0) * top_k + j];
-                    if (i < 0) continue;
-                    acc += ldt(ew, rowoff(ew, t, top_k) + j * laststride(ew)) *
-                           ldt(ye, (int64_t)i * ye_rs + c * ye_cs);
-                }
-                const int64_t yo = t * y_rs + c * y_cs;
-                /* The stores round as the unfused pair does: the gather's result and scale_rows'
-                 * product are each rounded, then their sum. */
-                stt(Y, yo, acc);
-                if (!sh) continue;
-                const float g = ldt(Y, yo);
-                stt(Y, yo, ldt(sh, rowoff(sh, t, n) + c * laststride(sh)) * gate);
-                stt(Y, yo, ldt(Y, yo) + g);
-            }
+            const int64_t yo = t * y_rs + c * y_cs;
+            /* The stores round as the unfused pair does: the gather's result and scale_rows'
+             * product are each rounded, then their sum. */
+            stt(Y, yo, acc);
+            if (!sh) continue;
+            const float g = ldt(Y, yo);
+            stt(Y, yo, ldt(sh, rowoff(sh, t, n) + c * laststride(sh)) * gate);
+            stt(Y, yo, ldt(Y, yo) + g);
         }
     }
     return RAD_OK;
 }
 
 /* One step of a selection sort over `n` candidates: the unused one with the largest value, ties to
- * the lower id, skipping pads (id < 0). Returns its index, or -1 when none is left. */
+ * the lower id, skipping pads (id < 0) and NaNs. Returns its index, or -1 when none is left. */
 template <class Id, class Val>
 static int64_t next_best(int64_t n, const Id& id, const Val& val,
                          const std::vector<unsigned char>& used) {
     int64_t best = -1;
     for (int64_t c = 0; c < n; ++c) {
         if (used[(size_t)c] || id(c) < 0) continue;
-        if (best < 0 || val(c) > val(best) || (val(c) == val(best) && id(c) < id(best))) best = c;
+        const float v = val(c);
+        if (std::isnan(v)) continue;
+        if (best < 0 || v > val(best) || (v == val(best) && id(c) < id(best))) best = c;
     }
     return best;
 }
@@ -1186,6 +1252,7 @@ int ref_pair_argmax(const RadArgs* a, RadStream) {
             std::memcpy(&id, pf + offlin(p, (m * n + j) * 2), sizeof id);
             if (id < 0) continue;                          /* a pad, not a candidate */
             const float v = pf[offlin(p, (m * n + j) * 2 + 1)];
+            if (std::isnan(v)) continue;
             if (bid < 0 || v > bv || (v == bv && id < bid)) { bid = id; bv = v; }
         }
         st_int(idx->dtype, idx->data, offlin(idx, m), bid);

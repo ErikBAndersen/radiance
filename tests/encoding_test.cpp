@@ -869,4 +869,175 @@ TEST(rad_store_f32_rounds_integers_to_nearest_even_and_saturates) {
     CHECK_EQ(bad, 0);
 }
 
+TEST(unterminated_encoding_strings_and_invalid_planes_headers_are_rejected) {
+    /* Unterminated scheme, transform, and plane role must be rejected without reading past
+     * RAD_ENC_STR bytes. */
+    RadEncoding e = rad_enc_plain(RAD_BF16);
+    std::memset(e.scheme, 'a', RAD_ENC_STR);
+    CHECK(!rad_enc_valid(&e));
+    CHECK(!rad_enc_is_simple_affine(&e));
+    char fmt_buf[256] = {};
+    rad_enc_format(&e, fmt_buf, sizeof fmt_buf);
+    CHECK(fmt_buf[0] != '\0');
+
+    e = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    std::memset(e.transform, 'x', RAD_ENC_STR);
+    CHECK(!rad_enc_valid(&e));
+
+    e = rad_enc_affine(RAD_I4, RAD_BF16, 1, 128);
+    std::memset(e.plane[1].role, 's', RAD_ENC_STR);
+    CHECK(!rad_enc_valid(&e));
+    CHECK(!rad_enc_is_simple_affine(&e));
+
+    /* rad_planes_plan overflow and rad_planes_unrelayout invalid-header checks. */
+    const RadEncoding pe = rad_enc_plain(RAD_F32);
+    const int psel[1] = { 0 };
+    RadTensor huge{};
+    huge.dtype = RAD_F32;
+    huge.rank = 2;
+    huge.shape[0] = INT64_MAX / 4;
+    huge.shape[1] = 2;
+    RadPlanesEntry pe_out[1] = {};
+    CHECK_EQ(rad_planes_plan(&pe, psel, &huge, 1, pe_out), (int64_t)-1);
+
+    const RadEncoding u8e = rad_enc_plain(RAD_U8);
+    alignas(8) uint8_t bad_blob[256];
+    std::memset(bad_blob, 0xAA, sizeof bad_blob);
+    uint8_t dst_buf[16] = {};
+    RadTensor out_p{};
+    out_p.data = dst_buf;
+    out_p.dtype = RAD_U8;
+    out_p.rank = 2;
+    out_p.shape[0] = 2;
+    out_p.shape[1] = 8;
+    CHECK_EQ(rad_planes_unrelayout(&u8e, psel, bad_blob, (int64_t)sizeof bad_blob, &out_p, 1),
+             (int)RAD_E_FORMAT);
+}
+
+TEST(enc_selection_logical_packs_odd_width_sub_byte_planes_without_overflow) {
+    /* 2x3 RAD_I4: row-padded storage is 2 rows * 2 bytes = 4 bytes; logical packed output is
+     * rad_dtype_bytes(RAD_I4, 6) = 3 bytes (no padding between rows). */
+    {
+        const RadEncoding e = rad_enc_plain(RAD_I4);
+        const int64_t rows[1] = { 2 }, cols[1] = { 3 };
+        const int sel[1] = { 0 };
+        const uint8_t src[4] = { 0x31, 0x05, 0x97, 0x0B }; /* row0: 1,3,5; row1: 7,9,11 */
+        const void* data[1] = { src };
+        uint8_t buf[3 + 8];
+        std::memset(buf, 0xA5, sizeof buf);
+        std::string why;
+        REQUIRE_EQ(enc_selection_logical(e, sel, 1, rows, cols, data, RAD_I4, 6, buf, &why),
+                   (int)RAD_OK);
+        const uint32_t want[6] = { 1, 3, 5, 7, 9, 11 };
+        for (int i = 0; i < 6; ++i)
+            CHECK_EQ(rad_load_bits(buf, 4, i), want[i]);
+        for (int i = 3; i < (int)sizeof buf; ++i)
+            CHECK_EQ((int)buf[i], 0xA5);
+    }
+    /* 3x5 RAD_U2: row-padded storage is 3 rows * 2 bytes = 6 bytes; logical packed output is
+     * rad_dtype_bytes(RAD_U2, 15) = 4 bytes. */
+    {
+        const RadEncoding e = rad_enc_plain(RAD_U2);
+        const int64_t rows[1] = { 3 }, cols[1] = { 5 };
+        const int sel[1] = { 0 };
+        uint8_t src[6] = {};
+        uint32_t want[15] = {};
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 5; ++c) {
+                const uint32_t v = (uint32_t)((r * 5 + c) & 3);
+                want[r * 5 + c] = v;
+                rad_store_bits(src + r * 2, 2, c, v);
+            }
+        }
+        const void* data[1] = { src };
+        uint8_t buf[4 + 8];
+        std::memset(buf, 0x5A, sizeof buf);
+        std::string why;
+        REQUIRE_EQ(enc_selection_logical(e, sel, 1, rows, cols, data, RAD_U2, 15, buf, &why),
+                   (int)RAD_OK);
+        for (int i = 0; i < 15; ++i)
+            CHECK_EQ(rad_load_bits(buf, 2, i), want[i]);
+        for (int i = 4; i < (int)sizeof buf; ++i)
+            CHECK_EQ((int)buf[i], 0x5A);
+    }
+}
+
+TEST(encoding_guards_selection_bounds_overflow_nan_grid_and_unaligned_abi_io) {
+    /* 1. enc_selection_logical rejects OOB/duplicate sel[k] and signed r*c overflow. */
+    {
+        const RadEncoding e = rad_enc_plain(RAD_F32);
+        const float src[4] = { 1, 2, 3, 4 };
+        const void* data[2] = { src, src };
+        float out[4] = {};
+        std::string why;
+
+        const int bad_neg[1] = { -1 };
+        const int bad_oob[1] = { 9 };
+        const int64_t r1[1] = { 2 }, c1[1] = { 2 };
+        CHECK_EQ(enc_selection_logical(e, bad_neg, 1, r1, c1, data, RAD_F32, 4, out, &why), RAD_E_SHAPE);
+        CHECK_EQ(enc_selection_logical(e, bad_oob, 1, r1, c1, data, RAD_F32, 4, out, &why), RAD_E_SHAPE);
+
+        const int ok_sel[1] = { 0 };
+        const int64_t ov_r[1] = { INT64_MAX / 2 }, ov_c[1] = { 4 };
+        CHECK_EQ(enc_selection_logical(e, ok_sel, 1, ov_r, ov_c, data, RAD_F32, 4, out, &why), RAD_E_SHAPE);
+
+        const RadEncoding e2 = rad_enc_affine(RAD_I8, RAD_F32, 1, 4);
+        const int dup_sel[2] = { 0, 0 };
+        const int64_t r2[2] = { 1, 1 }, c2[2] = { 4, 1 };
+        CHECK_EQ(enc_selection_logical(e2, dup_sel, 2, r2, c2, data, RAD_F32, 4, out, &why), RAD_E_SHAPE);
+    }
+
+    /* 2. enc_decode_rows honors a V == 1 grid plane (does not skip via direct fast path) and
+     * rejects NaN table indices. */
+    {
+        RadEncoding e;
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "affine");
+        rad_enc_add_plane(&e, "codes", RAD_U8, 1, 1);
+        rad_enc_add_table(&e, "grid", RAD_F32, 4, 1);
+        const uint8_t codes[4] = { 0, 2, 1, 3 };
+        const float grid[4] = { 10.0f, 20.0f, 30.0f, 40.0f };
+        const void* planes[2] = { codes, grid };
+        EncodedView v;
+        enc_view(e, 1, 4, planes, &v);
+        float out[4] = {};
+        std::string why;
+        REQUIRE_EQ(enc_decode_rows(v, 0, 1, out, &why), RAD_OK);
+        CHECK_EQ(out[0], 10.0f);
+        CHECK_EQ(out[1], 30.0f);
+        CHECK_EQ(out[2], 20.0f);
+        CHECK_EQ(out[3], 40.0f);
+    }
+    {
+        RadEncoding e;
+        rad_enc_clear(&e);
+        rad_enc_copy_str(e.scheme, "affine");
+        rad_enc_add_plane(&e, "codes", RAD_F32, 1, 1);
+        rad_enc_add_table(&e, "table", RAD_F32, 1, 4);
+        const float codes[2] = { 0.0f, NAN };
+        const float table[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+        const void* planes[2] = { codes, table };
+        EncodedView v;
+        enc_view(e, 1, 2, planes, &v);
+        float out[2] = {};
+        std::string why;
+        CHECK_EQ(enc_decode_rows(v, 0, 1, out, &why), RAD_E_FORMAT);
+    }
+
+    /* 3. Unaligned byte-offset +1 ABI load/store round-trips without alignment UB. */
+    {
+        uint8_t raw[64] = {};
+        uint8_t* const unaligned = raw + 1;
+        const uint32_t dts[] = { RAD_F32, RAD_F16, RAD_BF16, RAD_U16, RAD_I16, RAD_I32, RAD_U32, RAD_I64 };
+        for (uint32_t dt : dts) {
+            rad_store_f32(unaligned, dt, 0, 42.0f);
+            rad_store_f32(unaligned, dt, 1, 7.0f);
+            CHECK_EQ(rad_load_f32(unaligned, dt, 0), 42.0f);
+            CHECK_EQ(rad_load_f32(unaligned, dt, 1), 7.0f);
+        }
+        CHECK_EQ(rad_store_code(unaligned, RAD_U16, 1, 1234), 1);
+        CHECK_EQ(rad_load_f32(unaligned, RAD_U16, 1), 1234.0f);
+    }
+}
+
 RAD_TEST_MAIN()

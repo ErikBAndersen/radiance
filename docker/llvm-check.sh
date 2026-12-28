@@ -8,12 +8,13 @@
 #      object, so pairing is repeatable.
 # A mismatch fails the image build.
 set -euo pipefail
+fail() { echo "llvm-check: $*" >&2; exit 1; }
+[ $# -ge 1 ] || fail "usage: $0 BUILD"
 B=$1
 STOCK=/opt/rocm/lib/llvm/bin/clang++
 IMAGE=/opt/rocm-repeatable/lib/llvm/bin/clang++
 OBJCOPY=/opt/rocm/lib/llvm/bin/llvm-objcopy
 O=libr4d/CMakeFiles/libr4d.dir/r4d_hc_bf16.hip.o
-fail() { echo "llvm-check: $*" >&2; exit 1; }
 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -68,4 +69,4 @@ cmp -s "$T/stock_off.fb" "$T/image_off.fb" \
     || fail "with pairing off the image's clang and ROCm's emit different device code: the llvm stage did not rebuild ROCm's libLLVM"
 cmp -s "$T/build.fb" "$T/image_on1.fb" && cmp -s "$T/build.fb" "$T/image_on2.fb" \
     || fail "with pairing on, three compiles of $O emitted different device code"
-echo "llvm-check: r4d_hc_bf16.hip -- pairing off, ROCm's clang and the image's agree; pairing on, three compiles agree"
+echo "llvm-check: $O -- pairing off, ROCm's clang and the image's agree; pairing on, three compiles agree"

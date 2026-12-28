@@ -613,7 +613,9 @@ int TorchZipFile::open_bytes(const uint8_t* data, uint64_t bytes, std::string* w
     path_ = "(memory)";
     base_ = data;
     bytes_ = bytes;
-    return parse(why);
+    const int s = parse(why);
+    if (s < 0) close();
+    return s;
 }
 
 int TorchZipFile::parse(std::string* why) {
@@ -658,7 +660,12 @@ int TorchZipFile::parse(std::string* why) {
         *why = "the pickle's result is neither a state dict nor a tensor";
         return RAD_E_FORMAT;
     }
+    std::unordered_map<std::string, int> seen_names;
     for (const auto& [name, ti] : found) {
+        if (seen_names[name]++) {
+            *why = "two tensors are named '" + name + "'";
+            return RAD_E_FORMAT;
+        }
         const V& t = m.at(ti);
         const V& s = m.at(t.storage);
         auto it = ent.find(dir + "data/" + s.s);

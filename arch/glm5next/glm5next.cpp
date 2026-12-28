@@ -5,7 +5,8 @@
  * its vision tower is declared when the container carries it and the deployment asks for an
  * encoder. docs/ARCHITECTURES.md describes the model and its traps.
  *
- * The blocks live in arch/common (installed as <arch/...>), one a file:
+ * The shared GLM blocks live in arch/common (`rad_block_glm_{mhc,kda,router,mtp}.h`,
+ * `rad_glm_tp.h`) and the GLM-5-specific blocks live beside this file in arch/glm5next/:
  *
  *   rad_block_glm_mhc.h       ManifoldConn   the four-stream residual read and write
  *   rad_block_glm_kda.h       GlmKda         the 34 linear layers, KdaState their recurrence

@@ -48,7 +48,11 @@ typedef halo_u32x4 dsa_g16 __attribute__((aligned(1)));
 typedef float      dsa_f4  __attribute__((ext_vector_type(4)));
 typedef int        dsa_i4  __attribute__((ext_vector_type(4)));
 typedef uint32_t   dsa_u2  __attribute__((ext_vector_type(2)));
+#if defined(RAD_HIP_STRICT_BUILTINS)
+typedef _Float16   dsa_v2hf __attribute__((ext_vector_type(2)));
+#else
 typedef __fp16     dsa_v2hf __attribute__((ext_vector_type(2)));
+#endif
 
 __device__ __forceinline__ halo_u32x4 dsa_ldg16(const uint8_t* p) {
     return *(const __attribute__((address_space(1))) dsa_g16*)p;
@@ -452,7 +456,7 @@ __global__ __launch_bounds__(HEADS * 2) void dsa_token_score_kernel(
 #pragma unroll
             for (int e = 0; e < 8; ++e)
                 val += dsa_relu(acc[tile][e]) * coeffs[wave * 16 + 2 * e + g];
-            val += swap16(val);
+            val += swap16_fi(val);
             if (lane < 16) partial[wave][tile * 16 + lane] = val;
         }
         __syncthreads();
@@ -4117,13 +4121,13 @@ __global__ __launch_bounds__(kSpThreads) void dsa_sel_choose_kernel(
     uint32_t* st = ws + (long)m * stride;
     const bool done = st[6] != 0u;
     if (done) return;
+    const uint32_t want = st[3], fixed = st[2];
     const int nch = ((int)st[1] + kSpChunk - 1) / kSpChunk;
     uint32_t s = 0;
     for (int c = 0; c < nch; ++c) s += ws[(long)m * stride + kSpState + (long)c * 256 + t];
     tot[t] = s;
     lds_barrier();
     sel_bin_suffix(tot, suf, wsum);
-    const uint32_t want = st[3], fixed = st[2];
     if (sh == 24 && suf[0] <= want) {
         if (t == 0) { st[2] = 0u; st[6] = 1u; }
         return;

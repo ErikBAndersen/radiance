@@ -751,6 +751,21 @@ static int find_prefix(RadBuilder* b, Model& m, const char** marker) {
     return RAD_OK;
 }
 
+/* The DiT's depth: 28 blocks for Anima 2B, 40 for Anima 2.9B (otherwise the same architecture).
+ * A container holds the weights under `dit.blk.N.q_norm.weight`; at convert the checkpoint is
+ * probed through a separate map name so block declaration can register its own copy map. */
+static int64_t dit_depth(RadBuilder* b, Model& m) {
+    auto has_block = [&](int n) -> bool {
+        RadEncoding e{};
+        if (weight_enc(b, m.nm.f("dit.blk.%d.q_norm.weight", n), &e)) return true;
+        const char* probe = m.nm.f("dit.depth.%d", n);
+        return map_copy(b, probe,
+                        m.nm.ckpt("%sblocks.%d.self_attn.q_norm.weight", m.pre.c_str(), n)) >= 0 &&
+               weight_enc(b, probe, &e);
+    };
+    return has_block(28) && has_block(39) ? 40 : 28;
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
@@ -782,7 +797,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     ga.w_bf16 = true;
     Geom& gd = m.gd;
     gd = m.gt;
-    gd.n_layer = 28;
+    gd.n_layer = dit_depth(b, m);
     gd.n_embd = 2048;
     gd.n_head = gd.n_head_all = gd.n_head_kv = gd.n_head_kv_all = 16;
     gd.head_dim = 128;

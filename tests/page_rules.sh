@@ -87,11 +87,16 @@ for f in "$PAGE" "$BITS"; do
   [ -f "$f" ] || continue
   # The tile's title keeps `truncate`: a label ellipsizing is fine. A figure and the detail line
   # under it are not -- those carry the numbers, and an ellipsis in one is a missing measurement.
-  if grep -q 'className="truncate"{' "$f"; then
+  file_bad=0
+  if grep -q 'className="truncate">{' "$f"; then
     bad "${f##*/} truncates the headline figure"
-  elif grep -q 'min-h-4 truncate' "$f"; then
+    file_bad=1
+  fi
+  if grep -q 'min-h-4 truncate' "$f"; then
     bad "${f##*/} truncates its detail line"
-  else
+    file_bad=1
+  fi
+  if [ "$file_bad" -eq 0 ]; then
     good "${f##*/} lets its figure and detail line wrap"
   fi
 done

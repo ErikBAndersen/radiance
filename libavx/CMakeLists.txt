@@ -113,12 +113,16 @@ foreach(lvl RANGE 0 3)
 endforeach()
 
 # Sampler outputs are token ids and thresholded candidate masks, where a 1-ulp FMA contraction
-# in `cum += exp(v - mx) * inv` flips a boundary draw (issue #795).
+# in `cum += exp(v - mx) * inv` flips a boundary draw.
 set_source_files_properties(avx_sample.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 
 # Trellis dots are exact integers. Keep the two scale multiplies and the add in
 # libref's order too, including the scalar tail of a tile.
 set_source_files_properties(avx_trellis.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+
+# randn_lanes, flow_euler, and flow_x0_step are bit-exact with libref (tol=0.0 in avx_check_hand);
+# Clang AVX-512 FMA contraction under -ffp-contract=fast diverges by 1-2 ulp.
+set_source_files_properties(avx_gen.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 
 # The GEMMs over llama.cpp's native blocks dequantise with libquant's one definition of them, its
 # sources compiled once into the plugin as libref compiles them (nothing is linked, so abi/ stays the
@@ -172,7 +176,8 @@ if(RAD_BUILD_TESTS OR CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   # In the source tree the checker also decodes weights with the core's own decoder, an oracle
   # independent of both plugins (avx_check_hand.cpp). One source file, not the core library.
   if(TARGET rad_core)
-    target_sources(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core/format/encoding.cpp)
+    target_sources(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core/format/encoding.cpp
+                                         ${CMAKE_SOURCE_DIR}/core/util/rowpool.cpp)
     target_include_directories(rad-avx-check PRIVATE ${CMAKE_SOURCE_DIR}/core)
     target_compile_definitions(rad-avx-check PRIVATE AVX_CHECK_CORE_DECODER=1)
   endif()

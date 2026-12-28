@@ -1861,4 +1861,120 @@ TEST(per_request_reasoning_effort_and_tools_answer_bypass) {
     CHECK_EQ(rad::adv_cvec_flag(S, 8, 2 /* Done */,  3) & 0xF, 4);
 }
 
+TEST(cast_adv_rc_push_preserves_reasoning_frame_token) {
+    rad::CvecCastState st;
+    rad::cvec_set_cast_mode(&st, true, 2, true, false, false);
+
+    rad::Request r;
+    r.sp.use_control_vector = true;
+    r.sp.reasoning.frame = 50;
+    r.sp.reasoning.open = 100;
+    r.sp.reasoning.close = 101;
+    r.sp.reasoning.starts_open = false;
+    r.prompt = { 1, 2, 3, 4 };
+
+    rad::StepEntry e{};
+    e.req = &r;
+    e.card = 2;
+    e.ctx_len = 4;
+    e.n_tokens = 1;
+
+    rad::AdvCvecInit init{};
+    rad::cvec_fill_init(e, st, &init);
+    CHECK_EQ(init.frame_plus1, 51);
+    CHECK_EQ(init.rc_st, 0); /* Lead */
+    CHECK_EQ(init.rc_body, 0);
+
+    /* Device adv_rc_push with frame_plus1 must match host ReasoningCount::push step-for-step. */
+    rad::ReasoningCount host_rc;
+    host_rc.start(r.sp.reasoning);
+    int32_t dev_st = init.rc_st;
+    int32_t dev_body = init.rc_body;
+
+    for (int32_t tok : { 50 /* frame */, 100 /* open */, 10, 11, 101 /* close */, 20 }) {
+        host_rc.push(r.sp.reasoning, tok);
+        rad::adv_rc_push(init.open, init.close, init.known, tok, dev_st, dev_body,
+                         init.frame_plus1);
+        CHECK_EQ(dev_st, (int32_t)host_rc.st);
+        CHECK_EQ(dev_body, (int32_t)host_rc.body);
+    }
+
+    /* Without frame token (-1), frame_plus1 is 0 and token 0 does not match as frame. */
+    r.sp.reasoning.frame = -1;
+    rad::cvec_fill_init(e, st, &init);
+    CHECK_EQ(init.frame_plus1, 0);
+    int32_t st0 = 0, body0 = 0;
+    rad::adv_rc_push(init.open, init.close, init.known, 0, st0, body0, init.frame_plus1);
+    CHECK_EQ(st0, 2); /* Done, not Lead */
+}
+
+TEST(cvec_companion_fifo_is_rejected_without_blocking_and_strict_parsing_enforced) {
+    /* 1. Companion JSON that is a FIFO must be rejected immediately (no blocking ifstream). */
+    {
+        const std::string dir = radtest::make_tmp_dir("cvec_fifo");
+        const std::string gguf_path = dir + "/vec.gguf";
+        const std::string json_path = dir + "/vec.json";
+
+        GgufWriter w;
+        w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "qwen35" } };
+        w.tensors.push_back({ "direction.1", std::vector<float>(16, 0.25f), 1 });
+        w.write(gguf_path);
+        REQUIRE_EQ(::mkfifo(json_path.c_str(), 0600), 0);
+
+        rad::ControlVector cv;
+        std::string err;
+        const int rc = rad::control_vector_load(gguf_path, "qwen35", 16, 4, &cv, &err);
+        CHECK(rc < 0);
+        CHECK(err.find("regular file") != std::string::npos);
+    }
+
+    /* 2. Strict tensor name parsing rejects trailing junk on uploads and CAST token gates. */
+    {
+        GgufWriter w;
+        w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "qwen35" } };
+        w.tensors.push_back({ "direction.2junk", std::vector<float>(16, 0.25f), 1 });
+        const std::string up_path = radtest::tmp_path("bad-upload-name.gguf");
+        w.write(up_path);
+        rad::ControlVector cv;
+        std::string why;
+        CHECK(rad::control_vector_load_upload(up_path, "qwen35", 16, 4, &cv, &why) < 0);
+    }
+    {
+        GgufWriter w;
+        w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "qwen35" } };
+        w.ints = { { "controlvector.per_stream", 1 } };
+        w.tensors.push_back({ "tgate.mu", std::vector<float>(16, 0.0f), 1 });
+        w.tensors.push_back({ "tgate.c", std::vector<float>(16, 1.0f), 1 });
+        w.tensors.push_back({ "tgate.dir.g0.2junk", std::vector<float>(16, 0.5f), 1 });
+        const char* cast_json = R"({
+            "mode": "cast", "scale": 1.0,
+            "token_gates": {
+                "gate_layer": 2, "layer_range": [2, 2], "scale": 1.0,
+                "gates": [ { "name": "g0", "tau_lo": 0.1, "tau_hi": 0.5, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+            }
+        })";
+        const Loaded bad = load(w, 16, 4, "bad-tgate-name.gguf", cast_json, "qwen35");
+        CHECK(bad.rc < 0);
+    }
+
+    /* 3. token_gates.layer_range values outside int32 range are rejected rather than truncated. */
+    {
+        GgufWriter w;
+        w.strs = { { "general.architecture", "controlvector" }, { "controlvector.model_hint", "qwen35" } };
+        w.ints = { { "controlvector.per_stream", 1 } };
+        w.tensors.push_back({ "tgate.mu", std::vector<float>(16, 0.0f), 1 });
+        w.tensors.push_back({ "tgate.c", std::vector<float>(16, 1.0f), 1 });
+        w.tensors.push_back({ "tgate.dir.g0.2", std::vector<float>(16, 0.5f), 1 });
+        const char* bad_lr = R"({
+            "mode": "cast", "scale": 1.0,
+            "token_gates": {
+                "gate_layer": 2, "layer_range": [2, 999999999999], "scale": 1.0,
+                "gates": [ { "name": "g0", "tau_lo": 0.1, "tau_hi": 0.5, "scale": 1.0, "sign": 1.0, "phase_mask": 7 } ]
+            }
+        })";
+        const Loaded bad = load(w, 16, 4, "bad-tgate-lr.gguf", bad_lr, "qwen35");
+        CHECK(bad.rc < 0);
+    }
+}
+
 RAD_TEST_MAIN()

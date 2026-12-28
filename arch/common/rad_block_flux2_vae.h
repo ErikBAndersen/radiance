@@ -139,12 +139,14 @@ inline int64_t flux2_vae_issue_enc(RadCtx* c, const Vae& v, const Flux2VaeEnc& e
  * latent channel count, and `cu` a 2-row i32 that `cu_repeat` fills with {0, 4 * pixels}. */
 struct Flux2VaeIn {
     rad_weight w_mean = 0, w_std = 0;
-    rad_op     op_bn = 0, op_zero = 0, op_unpack = 0, op_cu4 = 0;
+    rad_buf    b_dlf = 0;
+    rad_op     op_bn = 0, op_cast = 0, op_zero = 0, op_unpack = 0, op_cu4 = 0;
 };
 
 inline int flux2_vae_declare_in(RadBuilder* b, Names& nm, Flux2VaeIn* in, int64_t NT, int64_t C,
                                 int64_t zc, double bn_eps, rad_buf state, rad_buf preview,
-                                rad_buf* b_dl, rad_buf* b_din, rad_buf* b_cu) {
+                                rad_buf* b_dl, rad_buf* b_din, rad_buf* b_cu,
+                                bool f32_state = false) {
     *b_dl  = decl_b(b, nm.f("vdec.lat"), RAD_BF16, { NT, C });
     *b_din = decl_b(b, nm.f("vdec.in"), RAD_BF16, { 4 * NT, zc });
     *b_cu  = decl_b(b, nm.f("vdec.cu"), RAD_I32, { 2 });
@@ -159,12 +161,24 @@ inline int flux2_vae_declare_in(RadBuilder* b, Names& nm, Flux2VaeIn* in, int64_
         in->w_std = decl_w(b, nm.f("vae.bn.var"), RAD_BF16, { C }, RAD_ACCESS_PER_REQUEST,
                            RAD_SHARD_NONE, grp_layer(-1));
     }
-    in->op_bn = rw(b, RAD_OP(b, "chan_stats",
-                             RAD_PARAMS(RAD_RANGE("M", 1, NT), RAD_INT("n", C),
-                                        RAD_STR("mode", "denorm"), RAD_INT("var", 1),
-                                        RAD_F64("eps", bn_eps), RAD_STR("dtype", "bf16")),
-                             RAD_WEIGHTS(in->w_mean, in->w_std)),
-                   { state, preview }, { *b_dl });
+    if (f32_state) {
+        in->b_dlf = decl_b(b, nm.f("vdec.lat_f32"), RAD_F32, { NT, C });
+        in->op_bn = rw(b, RAD_OP(b, "chan_stats",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, NT), RAD_INT("n", C),
+                                            RAD_STR("mode", "denorm"), RAD_INT("var", 1),
+                                            RAD_F64("eps", bn_eps), RAD_STR("dtype", "f32")),
+                                 RAD_WEIGHTS(in->w_mean, in->w_std)),
+                       { state, preview }, { in->b_dlf });
+        in->op_cast = cast_op(b, NT, C, "f32", "bf16", in->b_dlf, *b_dl);
+        if (!in->b_dlf || !in->op_cast) return RAD_E_INVAL;
+    } else {
+        in->op_bn = rw(b, RAD_OP(b, "chan_stats",
+                                 RAD_PARAMS(RAD_RANGE("M", 1, NT), RAD_INT("n", C),
+                                            RAD_STR("mode", "denorm"), RAD_INT("var", 1),
+                                            RAD_F64("eps", bn_eps), RAD_STR("dtype", "bf16")),
+                                 RAD_WEIGHTS(in->w_mean, in->w_std)),
+                       { state, preview }, { *b_dl });
+    }
     in->op_zero = rw(b, RAD_OP(b, "fill",
                                RAD_PARAMS(RAD_RANGE("M", 1, 4 * NT), RAD_INT("n", zc),
                                           RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
@@ -189,8 +203,14 @@ inline void flux2_vae_issue_in(RadCtx* c, const Flux2VaeIn& in, rad_buf dl, rad_
                               rad_buf cu4, rad_buf src, int64_t lane_row, int64_t h, int64_t w,
                               int64_t C, int64_t zc, const RadOperand& pixel_cu) {
     const int64_t n = h * w, H0 = 2 * h, W0 = 2 * w;
-    RAD_ISSUE_N(c, in.op_bn, n, brow_slice(src, lane_row, n, C), RAD_W(in.w_mean),
-                RAD_W(in.w_std), brows(dl, n));
+    if (in.op_cast) {
+        RAD_ISSUE_N(c, in.op_bn, n, brow_slice(src, lane_row, n, C), RAD_W(in.w_mean),
+                    RAD_W(in.w_std), brows(in.b_dlf, n));
+        RAD_ISSUE_N(c, in.op_cast, n, brows(in.b_dlf, n), brows(dl, n));
+    } else {
+        RAD_ISSUE_N(c, in.op_bn, n, brow_slice(src, lane_row, n, C), RAD_W(in.w_mean),
+                    RAD_W(in.w_std), brows(dl, n));
+    }
     RAD_ISSUE_N(c, in.op_zero, H0 * W0, brows(din, H0 * W0));
     RAD_ISSUE_N(c, in.op_unpack, H0 * W0, RAD_P_T2(rad_buf_ptr(c, dl), RAD_BF16, h, w * C),
                 RAD_P_T2(rad_buf_ptr(c, din), RAD_BF16, H0, W0 * zc));

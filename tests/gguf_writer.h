@@ -17,6 +17,9 @@ struct GKv {
     /* With type 9: an array of int64 instead of strings, when non-empty (a per-layer table such as
      * qwen4exp.attention.compress_ratios). */
     std::vector<int64_t> ints = {};
+    /* The element type `ints` is written as: 11 int64, or 7 bool (one byte each, a per-layer
+     * flag such as <arch>.attention.sliding_window_pattern). */
+    uint32_t elem = 11;
 };
 struct GTensor {
     std::string name;
@@ -51,11 +54,14 @@ inline bool write_gguf(const std::string& path, const std::vector<GKv>& kvs,
         else if (kv.type == 6) { const float v = (float)kv.num; put_bytes(&b, &v, 4); }
         else if (kv.type == 8) put_str(&b, kv.strs.at(0));
         else if (!kv.ints.empty()) {
-            const uint32_t et = 11;                    /* GGUF_TYPE_INT64 */
+            const uint32_t et = kv.elem;               /* GGUF_TYPE_INT64 or GGUF_TYPE_BOOL */
             const uint64_t n = kv.ints.size();
             put_bytes(&b, &et, 4);
             put_bytes(&b, &n, 8);
-            for (const int64_t v : kv.ints) put_bytes(&b, &v, 8);
+            for (const int64_t v : kv.ints) {
+                if (et == 7) { const int8_t x = v != 0; put_bytes(&b, &x, 1); }
+                else put_bytes(&b, &v, 8);
+            }
         } else {
             const uint32_t et = 8;
             const uint64_t n = kv.strs.size();

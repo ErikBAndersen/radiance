@@ -629,4 +629,54 @@ TEST(rswa_flat_kv_bytes_after_prefill_plus_128) {
     CHECK_EQ(kv.free_blocks(G_WIN), free0 + flat_blocks);
 }
 
+TEST(rswa_ceiling_sized_pool_carves_ring_blocks_and_fits_full_context) {
+    const int64_t B = 128, W = 128;
+    const KVGroupInfo grp = window_group(B, W);
+    const std::vector<KVGroupInfo> g = groups_of(grp);
+    Config cfg = window_config();
+    cfg.max_seqs = 1;
+    cfg.max_ctx  = 4096;
+
+    KVManager kv;
+    REQUIRE_EQ(kv.declare_runtime_window(G_WIN, W), RAD_OK);
+    REQUIRE_EQ(kv.plan_groups(g, cfg), RAD_OK);
+    const int64_t ceil_bytes = kv.ceiling(cfg.max_ctx);
+    REQUIRE(ceil_bytes > 0);
+
+    Config pcfg = cfg;
+    pcfg.vram_kv_mib = std::max<int64_t>(1, (ceil_bytes + (1ll << 20) - 1) / (1ll << 20));
+    Pools pools;
+    REQUIRE_EQ(configure_pools(pools, pcfg), RAD_OK);
+    const int64_t slack = pools.kv().avail() - ceil_bytes;
+    if (slack > 0) REQUIRE(pools.kv().reserve("pad", slack, RAD_ALIGN_UNIT) != nullptr);
+    REQUIRE_EQ(kv.carve(pools.kv()), RAD_OK);
+    const int64_t want_blocks = cfg.max_seqs * (cfg.max_ctx / B + 1);
+    CHECK_EQ(kv.total_blocks(G_WIN), want_blocks);
+    CHECK(kv.can_ever_fit(cfg.max_ctx));
+    REQUIRE_EQ(kv.add_sequence(1), RAD_OK);
+    CHECK_OK(kv.set_window(1, cfg.max_ctx, W));
+    kv.free_sequence(1);
+}
+
+TEST(set_window_failure_on_later_group_leaves_earlier_groups_untouched) {
+    const KVGroupInfo rswa = window_group(128, 128);
+    KVGroupInfo fixed = window_group(16, 64);
+    fixed.name = "fixed_swa";
+    fixed.layers = { 1 };
+    const std::vector<KVGroupInfo> g = { KVGroupInfo{}, rswa, fixed };
+    Config cfg = window_config();
+    Pools pools;
+    REQUIRE_EQ(configure_pools(pools, cfg), RAD_OK);
+    KVManager kv;
+    REQUIRE_EQ(kv.declare_runtime_window(1, 128), RAD_OK);
+    REQUIRE_EQ(kv.configure(g, cfg, pools.kv()), RAD_OK);
+    REQUIRE_EQ(kv.add_sequence(1), RAD_OK);
+    /* Group 1 is declared runtime_win, group 2 is fixed-window: set_window must fail atomically
+     * without leaving group 1 half-armed. */
+    CHECK_EQ(kv.set_window(1, 256, 128), RAD_E_UNSUPPORTED);
+    CHECK(!kv.has_runtime_window(1));
+    CHECK(!kv.runtime_window(1, 1, nullptr));
+    kv.free_sequence(1);
+}
+
 RAD_TEST_MAIN()

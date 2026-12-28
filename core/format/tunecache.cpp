@@ -64,7 +64,7 @@ std::string TuneCache::canon_geometry(const Geometry& g) {
              * stay distinct. */
             kv.push_back(fmt("%s=%.17g", p[i].key, p[i].dval));
         else
-            kv.push_back(fmt("%s=%lld", p[i].key, p[i].ival));
+            kv.push_back(fmt("%s=%lld", p[i].key, (long long)p[i].ival));
     }
     std::sort(kv.begin(), kv.end());
     std::string out;
@@ -94,10 +94,14 @@ std::vector<std::pair<std::string, int64_t>> TuneCache::parse_choice(std::string
         if (eq != std::string_view::npos && eq > 0) {
             const std::string key(tok.substr(0, eq));
             const std::string val(tok.substr(eq + 1));
-            /* strtoll, not stoll: a malformed value drops the pair instead of throwing. */
-            char* end = nullptr;
-            const long long v = std::strtoll(val.c_str(), &end, 10);
-            if (end && *end == '\0' && !val.empty()) out.emplace_back(key, (int64_t)v);
+            /* strtoll, not stoll: a malformed or overflowing value drops the pair instead of throwing. */
+            if (!val.empty() && (val[0] == '-' || (val[0] >= '0' && val[0] <= '9'))) {
+                char* end = nullptr;
+                errno = 0;
+                const long long v = std::strtoll(val.c_str(), &end, 10);
+                if (errno != ERANGE && end && *end == '\0' && end != val.c_str())
+                    out.emplace_back(key, (int64_t)v);
+            }
         }
         i = comma + 1;
     }
@@ -204,10 +208,15 @@ int TuneCache::load(const std::string& home, const std::string& machine) {
         }
         if (tok[0] == "machine") {
             /* A cache from another card is wrong, not just slow (tunecache.h): a file renamed or
-             * copied to this machine's name is refused, as another format version is. */
-            if (tok.size() >= 2 && std::string(tok[1]) != machine) {
+             * copied to this machine's name, or a bare/malformed machine line, is refused. */
+            if (tok.size() != 2 || std::string(tok[1]) != machine) {
                 RAD_WARN("%s: measured on '%.*s' but this machine is '%s' -- ignoring the cache",
-                         path.c_str(), (int)tok[1].size(), tok[1].data(), machine.c_str());
+                         path.c_str(),
+                         tok.size() >= 2 ? (int)tok[1].size() : 0,
+                         tok.size() >= 2 ? tok[1].data() : "",
+                         machine.c_str());
+                rows_.clear();
+                index_.clear();
                 return RAD_E_FORMAT;
             }
             continue;
@@ -218,16 +227,22 @@ int TuneCache::load(const std::string& home, const std::string& machine) {
         r.kernel   = std::string(tok[0]);
         r.plugin   = std::string(tok[1]);
         r.choice   = std::string(tok[2]) == "-" ? std::string() : std::string(tok[2]);
-        r.us       = std::strtod(std::string(tok[3]).c_str(), nullptr);
+        const std::string us_s(tok[3]);
+        char* us_end = nullptr;
+        errno = 0;
+        r.us       = std::strtod(us_s.c_str(), &us_end);
         /* save() writes an empty date as "-", as it does an empty choice. */
         r.measured = tok[4] == "-" ? std::string() : std::string(tok[4]);
         for (size_t i = 5; i < tok.size(); ++i) {
             if (i > 5) r.geom += ' ';
             r.geom.append(tok[i]);
         }
-        /* Not `r.us <= 0`: that holds for neither nan nor inf, and a row timed as either would
-         * win or lose every comparison. */
-        if (!(r.us > 0.0) || !std::isfinite(r.us)) { ++bad; continue; }
+        /* Reject trailing garbage, overflow, non-positive values, nan, and inf. */
+        if (errno == ERANGE || !us_end || *us_end != '\0' || us_end == us_s.c_str() ||
+            !(r.us > 0.0) || !std::isfinite(r.us)) {
+            ++bad;
+            continue;
+        }
         put(r);
     }
 
@@ -287,12 +302,21 @@ int TuneCache::save(const std::string& home) const {
         return a->geom < b->geom;
     });
 
+    auto has_ws_or_ctrl = [](const std::string& s) {
+        for (unsigned char c : s)
+            if (c <= 0x20 || c == 0x7f) return true;
+        return false;
+    };
+    auto has_nl = [](const std::string& s) {
+        return s.find('\n') != std::string::npos || s.find('\r') != std::string::npos;
+    };
     for (const TuneRow* r : v) {
-        if (r->kernel.find(' ') != std::string::npos ||
-            r->plugin.find(' ') != std::string::npos ||
-            r->choice.find(' ') != std::string::npos) {
-            RAD_WARN("tune cache: skipping '%s' -- a name with a space in it cannot be written "
-                     "to a whitespace-delimited row", r->kernel.c_str());
+        if (r->kernel.empty() || r->plugin.empty() ||
+            has_ws_or_ctrl(r->kernel) || has_ws_or_ctrl(r->plugin) ||
+            has_ws_or_ctrl(r->choice) || has_ws_or_ctrl(r->measured) ||
+            has_nl(r->geom)) {
+            RAD_WARN("tune cache: skipping '%s' -- an empty or whitespace/control-containing "
+                     "field cannot be written to a whitespace-delimited row", r->kernel.c_str());
             continue;
         }
         ::fprintf(f, "%s %s %s %.6f %s %s\n", r->kernel.c_str(), r->plugin.c_str(),

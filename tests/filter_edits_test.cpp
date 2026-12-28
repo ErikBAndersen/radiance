@@ -4,6 +4,7 @@
  * and the card that says which endpoint the model serves. */
 #include "server_fakes.h"
 #include "gen/filter.h"
+#include "gen/shape.h"
 #include "mm/media.h"
 
 namespace {
@@ -197,6 +198,163 @@ TEST(a_mask_model_answers_the_mask_or_the_cut_out) {
     } });
     CHECK_EQ(upscaler.srv->router().dispatch(edit(png, nullptr, nullptr, "/v1/images/mask")).status,
              501);
+}
+
+TEST(filter_and_mask_reject_explicit_out_of_range_and_wrong_typed_fields) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    std::vector<uint8_t> pixels(12 * 7 * 3, 64), png;
+    std::string why;
+    REQUIRE_EQ(mm::encode_image(pixels.data(), 12, 7, 3, "png", 0, &png, &why), RAD_OK);
+    const std::string url = "data:image/png;base64," + base64_encode(png.data(), png.size());
+
+    {
+        FakeFilter filter;
+        filter.inf.levels = 4;
+        Fixture fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            o.filter_model = true;
+            d.filter = &filter;
+        } });
+        const std::pair<json, const char*> bad[] = {
+            { { { "image", url }, { "scale", 0 } }, "scale" },
+            { { { "image", url }, { "creativity", -1 } }, "creativity" },
+            { { { "image", url }, { "level", -1 } }, "level" },
+            { { { "image", url }, { "output_compression", 85.9 } }, "output_compression" },
+            { { { "image", url }, { "output_format", 123 } }, "output_format" },
+            { { { "image", url }, { "size", 123 } }, "size" },
+        };
+        for (const auto& [body, param] : bad) {
+            const HttpResponse r = fixture.post("/v1/images/edits", body.dump());
+            CHECK_EQ(r.status, 400);
+            CHECK_EQ(str_at(json::parse(r.body, nullptr, false)["error"], "param"),
+                     std::string(param));
+        }
+    }
+
+    {
+        FakeMask mask;
+        Fixture fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            o.filter_model = true;
+            d.filter = &mask;
+        } });
+        const std::pair<json, const char*> bad[] = {
+            { { { "image", url }, { "background", 123 } }, "background" },
+            { { { "image", url }, { "output_format", true } }, "output_format" },
+            { { { "image", url }, { "output_compression", 90.5 } }, "output_compression" },
+        };
+        for (const auto& [body, param] : bad) {
+            const HttpResponse r = fixture.post("/v1/images/mask", body.dump());
+            CHECK_EQ(r.status, 400);
+            CHECK_EQ(str_at(json::parse(r.body, nullptr, false)["error"], "param"),
+                     std::string(param));
+        }
+    }
+}
+
+namespace {
+
+struct FakeShape final : IShapeGen {
+    gen::ShapeGenInfo inf;
+    FakeShape() {
+        RadShapeGenDecl d{};
+        d.canvas = 32;
+        d.border_ratio = 0.15;
+        d.enc_size = 28;
+        d.enc_patch = 14;
+        for (int c = 0; c < 3; ++c) { d.pix_mean[c] = 0.5; d.pix_std[c] = 0.25; }
+        d.default_steps = 8;
+        d.max_steps = 32;
+        d.default_guidance = 5.0;
+        d.bounds = 1.01;
+        d.level = 0.0;
+        d.default_resolution = 8;
+        d.min_resolution = 8;
+        d.max_resolution = 16;
+        d.max_lanes = 2;
+        inf = gen::shape_info(d, "fake-shape");
+    }
+    const gen::ShapeGenInfo& info() const override { return inf; }
+    int submit(std::unique_ptr<gen::ShapeRequest> r, std::string*) override {
+        const int32_t res = r->resolution > 0 ? r->resolution : (int32_t)inf.default_resolution;
+        gen::ShapeTicket& t = *r->ticket;
+        t.steps = (r->steps > 0 ? r->steps : 8) - 1;
+        t.resolution = res;
+        const std::vector<float> ax = gen::shape_axis(inf.bounds, res);
+        const int64_t n = (int64_t)res + 1;
+        std::vector<float> f((size_t)(n * n * n));
+        for (int64_t i = 0; i < n; ++i)
+            for (int64_t j = 0; j < n; ++j)
+                for (int64_t k = 0; k < n; ++k) {
+                    const float x = ax[(size_t)i], y = ax[(size_t)j], z = ax[(size_t)k];
+                    f[(size_t)((i * n + j) * n + k)] = 0.5f - std::sqrt(x * x + y * y + z * z);
+                }
+        t.set_field(std::move(f), res);
+        t.finish(RAD_OK);
+        return RAD_OK;
+    }
+    int64_t queued() const override { return 0; }
+    int64_t running() const override { return 0; }
+};
+
+}  /* namespace */
+
+TEST(shapes_reject_non_boolean_texture_and_cache_and_expire_status) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    std::vector<uint8_t> rgba(16 * 16 * 4, 255), png;
+    std::string why;
+    REQUIRE_EQ(mm::encode_image(rgba.data(), 16, 16, 4, "png", 0, &png, &why), RAD_OK);
+    const std::string b64 = base64_encode(png.data(), png.size());
+
+    {
+        FakeShape shape;
+        Fixture fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            o.shape_model = true;
+            d.shapes = &shape;
+        } });
+        for (const json& bad_tex : { json("false"), json(1), json::array() }) {
+            const HttpResponse r = fixture.post("/generate", json({
+                { "image", b64 }, { "texture", bad_tex }
+            }).dump());
+            CHECK_EQ(r.status, 400);
+            CHECK_EQ(str_at(json::parse(r.body, nullptr, false)["error"], "param"),
+                     std::string("texture"));
+        }
+        CHECK_EQ(fixture.post("/generate", json({ { "image", b64 }, { "texture", false } }).dump()).status,
+                 200);
+
+        /* /send caches completed status JSON and base64 across repeated /status polls. */
+        const HttpResponse sent = fixture.post("/send", json({ { "image", b64 } }).dump());
+        REQUIRE_EQ(sent.status, 200);
+        const std::string uid = str_at(json::parse(sent.body), "uid");
+        REQUIRE(!uid.empty());
+        HttpResponse st1;
+        for (int i = 0; i < 200; ++i) {
+            st1 = fixture.get(("/status/" + uid).c_str());
+            if (st1.status == 200 && str_at(json::parse(st1.body), "status") == "completed") break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE_EQ(st1.status, 200);
+        CHECK_EQ(str_at(json::parse(st1.body), "status"), std::string("completed"));
+        CHECK(!str_at(json::parse(st1.body), "model_base64").empty());
+        const HttpResponse st2 = fixture.get(("/status/" + uid).c_str());
+        CHECK_EQ(st2.status, 200);
+        CHECK_EQ(st2.body, st1.body);
+    }
+
+    /* Expired shape job is swept outside the lock and reported absent by holds_shape and /status. */
+    {
+        FakeShape shape;
+        Fixture fixture(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            o.shape_model = true;
+            o.video_ttl_s = -1;
+            d.shapes = &shape;
+        } });
+        const HttpResponse sent = fixture.post("/send", json({ { "image", b64 } }).dump());
+        REQUIRE_EQ(sent.status, 200);
+        const std::string uid = str_at(json::parse(sent.body), "uid");
+        REQUIRE(!uid.empty());
+        CHECK(eventually([&] { return !fixture.srv->holds_shape(uid); }, 3000));
+        CHECK_EQ(fixture.get(("/status/" + uid).c_str()).status, 404);
+    }
 }
 
 RAD_TEST_MAIN()

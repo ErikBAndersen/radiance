@@ -3,7 +3,7 @@
 metadata k, rows, linears) -> the quantiser's RADGRAM2 files, gram.r0.<linear>.bin: a 32-byte header
 (magic, k u32, rank u32, rows u64, domain u32, pad u32) then the full symmetric k x k f32 matrix, one
 file per linear that reads the input (hard links of one write). domain 0: the inputs are bf16.
-usage: st2gram.py SRC_DIR DST_DIR [--delete-src]"""
+usage: calib_st2gram.py SRC_DIR DST_DIR [--delete-src]"""
 import json, os, struct, sys
 import numpy as np
 

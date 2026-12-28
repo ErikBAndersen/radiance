@@ -565,9 +565,11 @@ static int declare_dit(RadBuilder* b, Model& m) {
                              RAD_NOWEIGHTS),
                    { m.b_store, m.b_xe, m.b_jsrc }, { m.b_h });
     if (!m.op_xcopy || !m.op_join) return RAD_E_INVAL;
-    for (size_t i = 0; i < m.blocks.size(); ++i)
+    for (size_t i = 0; i < m.blocks.size(); ++i) {
+        if (i == 0) m.blocks[0].qkv = m.qkv0;
         RAD_ARCH_TRY(declare_block(b, m, m.blocks[i], nm.ckpt("transformer.layers.%d", (int)i),
                                    nm.f("dit.blk.%d", (int)i), gx + 1 + (int)(nr + i), T));
+    }
 
     /* ---- the image rows out: LayerNorm times (1 + scale), the linear, negated, the step */
     m.b_hi = decl_b(b, nm.f("dit.h_img"), RAD_BF16, { NI, D });

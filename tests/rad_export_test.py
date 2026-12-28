@@ -218,6 +218,49 @@ check("auto: a model with calibrated recipes", any(r["calib"] and fn[1].lower() 
 refused(lambda: got.append(rx.pick_recipe(types.SimpleNamespace(recipe="auto"), {}, recipes, fn)[0]))
 check("auto: a recipe that needs calibration is never picked", not got or not got[0]["calib"], got)
 
+# Recipe comments with apostrophes, invalid rank/alpha patterns, non-prefix `.model.` keys,
+# and --dry-run avoiding filesystem side effects.
+with tempfile.TemporaryDirectory() as tmp:
+    rec = f"{tmp}/apostrophe.recipe"
+    open(rec, "w").write(
+        "# Mini-Model -- don't fail on apostrophes in comments\n"
+        "#   rad-convert MODEL -o out.rad --recipe apostrophe.recipe --set foo=bar\n"
+        "blk.*.attn_qkv.weight rtn codes=i8\n"
+    )
+    parsed = rx.read_recipe(rec)
+    check("recipe: apostrophe in comment does not crash shlex", parsed["name"] == "apostrophe" and "foo=bar" in parsed["set"])
+
+    check("refuse: rank_pattern r=0",
+          refused(lambda: rx.scale_of({"r": 4, "lora_alpha": 8, "rank_pattern": {"q_proj": 0}}, "model.q_proj")))
+    check("refuse: negative r",
+          refused(lambda: rx.scale_of({"r": -4, "lora_alpha": 8}, "model.q_proj")))
+    check("refuse: non-finite lora_alpha",
+          refused(lambda: rx.scale_of({"r": 4, "lora_alpha": float("nan")}, "model.q_proj")))
+
+    st_base(f"{tmp}/vlm", prefix="model.language_model.")
+    st_adapter(f"{tmp}/badpre", {}, tensors={
+        "base_model.model.foo.model.layers.0.self_attn.q_proj.lora_A.weight": ("F32", [4, 32]),
+        "base_model.model.foo.model.layers.0.self_attn.q_proj.lora_B.weight": ("F32", [64, 4]),
+    })
+    check("plan: non-prefix .model. is not rewritten to model.language_model.",
+          refused(lambda: rx.plan_merge(f"{tmp}/badpre", f"{tmp}/vlm"), "foo.model.layers.0"))
+
+    # --dry-run must not create the output directory or parent directories.
+    st_base(f"{tmp}/drybase")
+    st_adapter(f"{tmp}/dryad", {})
+    dry_out = f"{tmp}/never_created/out.rad"
+    import subprocess
+    dr = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "tools", "rad-export"),
+         f"{tmp}/dryad", "--base", f"{tmp}/drybase", "--recipe", rec,
+         "--recipes-dir", os.path.join(ROOT, "data", "recipes"),
+         "--config", f"{tmp}/no_cfg.json",
+         "-o", dry_out, "--dry-run", "--rad-convert", "/bin/true"],
+        capture_output=True, text=True,
+    )
+    check("dry-run: exits 0 without creating output directory",
+          dr.returncode == 0 and not os.path.exists(f"{tmp}/never_created"), dr.stderr)
+
 # ================================================================== the merge arithmetic (torch)
 
 try:
@@ -325,8 +368,12 @@ if torch is not None:
 
         json.dump({"model": {"vocab": {"a": 0, "b": 1}}, "added_tokens": [{"id": 7}]}, open(f"{tmp}/ad2/tokenizer.json", "w"))
         open(f"{tmp}/ad2/chat_template.jinja", "w").write("tuned")
-        rx.merge_lora(f"{tmp}/ad2", f"{tmp}/base", f"{tmp}/out5")
-        check("merge: the adapter's tokenizer and chat template replace the base's",
+        os.chmod(f"{tmp}/base/tokenizer.json", 0o444)
+        try:
+            rx.merge_lora(f"{tmp}/ad2", f"{tmp}/base", f"{tmp}/out5")
+        finally:
+            os.chmod(f"{tmp}/base/tokenizer.json", 0o644)
+        check("merge: the adapter's tokenizer and chat template replace even a read-only base's",
               json.load(open(f"{tmp}/out5/tokenizer.json"))["added_tokens"][0]["id"] == 7 and
               open(f"{tmp}/out5/chat_template.jinja").read() == "tuned")
         json.dump({"model": {"vocab": {"a": 0}}, "added_tokens": [{"id": 100}]}, open(f"{tmp}/ad2/tokenizer.json", "w"))

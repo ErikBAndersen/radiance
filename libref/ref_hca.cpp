@@ -111,7 +111,7 @@ int ref_vha_postmix(const RadArgs* a, RadStream) {
     }
 
     const int64_t total = M_p * heads * hd;
-    REF_PAR_FOR(total)
+    REF_PAR_FOR(total * heads)
     for (int64_t idx = 0; idx < total; ++idx) {
         const int64_t m = idx / (heads * hd);
         const int64_t rem = idx % (heads * hd);
@@ -149,7 +149,7 @@ int ref_vha_postmix_partial(const RadArgs* a, RadStream) {
         u->stride[0] < rk * u->stride[1])
         return RAD_E_SHAPE;
     const int64_t total = M_p * rk * hd;
-    REF_PAR_FOR(total)
+    REF_PAR_FOR(total * heads)
     for (int64_t idx = 0; idx < total; ++idx) {
         const int64_t m = idx / (rk * hd), rem = idx % (rk * hd);
         const int64_t k = rem / hd, d = rem % hd;
@@ -182,7 +182,7 @@ int ref_vha_postmix_finish(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     const int64_t v_rs = v->stride[0], v_ds = v->stride[1];
     const int64_t total = M_p * heads * hd;
-    REF_PAR_FOR(total)
+    REF_PAR_FOR(total * rk)
     for (int64_t idx = 0; idx < total; ++idx) {
         const int64_t m = idx / (heads * hd), rem = idx % (heads * hd);
         const int64_t i = rem / hd, d = rem % hd;
@@ -417,12 +417,12 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
     for (int64_t rh = 0; rh < M * heads; ++rh) {
         const int64_t r = rh / heads;
         const int64_t h = rh % heads;
-        const int64_t s = seq_of(cu, seqs, r);
         const int64_t obase = r * o_rs + h * o_hs;
-        if (s < 0) {
+        if (r < cu_at(cu, 0) || r >= cu_at(cu, seqs)) {
             for (int64_t d = 0; d < D; ++d) stt(out, obase + d, 0.0f);
             continue;
         }
+        const int64_t s = seq_of(cu, seqs, r);
 
         auto pos_at = [&](int64_t row) {
             return ld_int(positions->dtype, positions->data, offlin(positions, row));
@@ -452,7 +452,7 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
             float dot = 0.0f;
             for (int64_t d = 0; d < D; ++d) dot += qv[(size_t)d] * ldt(comp_kv, kb + d);
             const float sc = dot * scale;
-            if (sc > mx) mx = sc;
+            if (std::isnan(sc) || sc > mx) mx = sc;
             kv_off.push_back(kb);
             scores.push_back(sc);
         }
@@ -466,7 +466,7 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
             float dot = 0.0f;
             for (int64_t d = 0; d < D; ++d) dot += qv[(size_t)d] * ldt(raw_kv, kb + d);
             const float sc = dot * scale;
-            if (sc > mx) mx = sc;
+            if (std::isnan(sc) || sc > mx) mx = sc;
             kv_off.push_back(kb);
             scores.push_back(sc);
         }
@@ -477,22 +477,28 @@ int ref_hca_attn(const RadArgs* a, RadStream) {
         }
 
         const float sk = ldt(sinks, h * sink_ds);
-        if (sk > mx) mx = sk;
-        float den = ref_exp(sk - mx);
+        if (std::isnan(sk) || sk > mx) mx = sk;
+        auto weight_of = [mx](float x) -> float {
+            if (std::isnan(mx)) return mx;
+            if (mx == -INFINITY) return 0.0f;
+            if (std::isinf(mx)) return x == mx ? 1.0f : 0.0f;
+            return ref_exp(x - mx);
+        };
+        float den = weight_of(sk);
         std::vector<float> acc((size_t)D, 0.0f);
         for (size_t k = 0; k < n_comp_vis; ++k) {
-            const float w = ref_exp(scores[k] - mx);
+            const float w = weight_of(scores[k]);
             den += w;
             const int64_t kb = kv_off[k];
             for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += w * ldt(comp_kv, kb + d);
         }
         for (size_t k = n_comp_vis; k < kv_off.size(); ++k) {
-            const float w = ref_exp(scores[k] - mx);
+            const float w = weight_of(scores[k]);
             den += w;
             const int64_t kb = kv_off[k];
             for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += w * ldt(raw_kv, kb + d);
         }
-        const float inv_den = 1.0f / den;
+        const float inv_den = (den == 0.0f) ? 0.0f : 1.0f / den;
         for (int64_t d = 0; d < D; ++d)
             stt(out, obase + d, acc[(size_t)d] * inv_den);
     }

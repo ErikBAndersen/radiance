@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <new>
 
 namespace rad {
 namespace gen {
@@ -53,6 +54,7 @@ int ShapeDriver::init(const Program& prog, const std::vector<RankIO>& ranks) {
     if (!field_host_) {
         RAD_ERR("shape generator: no pinned host memory for the field (%lld bytes)",
                 (long long)(decl_.max_query * 4));
+        fini();
         return RAD_E_NOMEM;
     }
     sout_.assign(ranks_.size(), RadShapeGenBatch{});
@@ -191,7 +193,7 @@ const RadBatch* ShapeDriver::build_cond(Job& j, int step) {
 /* The two entries of the step: the picture's latent guided against the unconditioned one, which
  * reads the same lane and moves nothing. */
 const RadBatch* ShapeDriver::build_step(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     const float s = j.sigmas[(size_t)j.step], sn = j.sigmas[(size_t)j.step + 1];
     const float sig[2] = { s, s }, nxt[2] = { sn, sn }, cfg[2] = { j.cfg, 1.0f };
     const int32_t pair[2] = { 1, -2 };
@@ -215,7 +217,7 @@ const RadBatch* ShapeDriver::build_step(Job& j, int step) {
 }
 
 const RadBatch* ShapeDriver::build_latent(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     stage_common(j);
     if (upload() < 0) return nullptr;
     base_batches(j, decl_.latent_rows, RAD_GEN_PASS_SLATENT, step);
@@ -224,7 +226,7 @@ const RadBatch* ShapeDriver::build_latent(Job& j, int step) {
 
 /* The level's next run of points, at most max_query, as x, y, z. */
 const RadBatch* ShapeDriver::build_query(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     const int64_t n = std::min<int64_t>(decl_.max_query, j.n_pts - j.next);
     const int64_t side = (int64_t)j.levels[j.level] + 1;
     float* q = hptr<float>(R_QUERY);
@@ -243,11 +245,17 @@ const RadBatch* ShapeDriver::build_query(Job& j, int step) {
             }
         }
     } else {
+        const uint32_t uside = (uint32_t)side;
+        const uint32_t uplane = uside * uside;
         for (int64_t i = 0; i < n; ++i) {
-            const int64_t p = (int64_t)j.pts[(size_t)(j.next + i)];
-            q[3 * i]     = ax[p / (side * side)];
-            q[3 * i + 1] = ax[p / side % side];
-            q[3 * i + 2] = ax[p % side];
+            const uint32_t p = j.pts[(size_t)(j.next + i)];
+            const uint32_t z = p / uplane;
+            const uint32_t rem = p - z * uplane;
+            const uint32_t y = rem / uside;
+            const uint32_t x = rem - y * uside;
+            q[3 * i]     = ax[z];
+            q[3 * i + 1] = ax[y];
+            q[3 * i + 2] = ax[x];
         }
     }
     reg_[R_QUERY].used = n * 3 * 4;
@@ -279,7 +287,13 @@ void ShapeDriver::finish_pass_locked(int64_t now) {
         break;
     case RAD_GEN_PASS_SLATENT:
         j->latent_done = true;
-        start_level(*j, 0, {}, true);
+        try {
+            start_level(*j, 0, {}, true);
+        } catch (const std::bad_alloc&) {
+            std::vector<float>().swap(j->field);
+            std::vector<uint32_t>().swap(j->pts);
+            fail_locked(*j, RAD_E_NOMEM, "shape grid workspace allocation failed");
+        }
         break;
     case RAD_GEN_PASS_SQUERY: {
         const int64_t n = pass_.n_query;
@@ -298,9 +312,16 @@ void ShapeDriver::finish_pass_locked(int64_t now) {
         if (j->level + 1 < j->levels.size()) {
             const int32_t rp = j->levels[j->level], r = j->levels[j->level + 1];
             const bool last = j->level + 2 == j->levels.size();
-            std::vector<uint32_t> pts = shape_refine(j->field, rp, r, decl_.level, last);
-            if (!pts.empty()) {
-                start_level(*j, j->level + 1, std::move(pts), false);
+            try {
+                std::vector<uint32_t> pts = shape_refine(j->field, rp, r, decl_.level, last);
+                if (!pts.empty()) {
+                    start_level(*j, j->level + 1, std::move(pts), false);
+                    break;
+                }
+            } catch (const std::bad_alloc&) {
+                std::vector<float>().swap(j->field);
+                std::vector<uint32_t>().swap(j->pts);
+                fail_locked(*j, RAD_E_NOMEM, "shape grid refinement allocation failed");
                 break;
             }
         }

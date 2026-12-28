@@ -5,7 +5,8 @@
  * gated shared expert, capped SiTU products in the experts and the lead layer's dense MLP,
  * every other weight served as the container stores it.
  *
- * The blocks live in arch/common (installed as <arch/...>), one a file:
+ * The shared FFN blocks live in arch/common (`rad_block_mlp_q.h`, `rad_block_moe_q.h`) and the
+ * Raon-1-mini blocks live beside this file in arch/raon1mini/:
  *
  *   rad_block_raon_rda.h    RaonRda/RdaState  the 18 RDA layers, the recurrence their core
  *   rad_block_raon_mla.h    RaonMlaBF16       the 7 gated MLA layers, no indexer and no RoPE
@@ -478,7 +479,7 @@ static int layer(RadBuilder* b, Model* m, int l) {
 /* ------------------------------------------------------------------ declare */
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
-        rad_build_slot(ctx) >= MAX_SLOTS)
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
     const int world = ctx->world_size ? ctx->world_size : 1;
     if (world > 1) {
@@ -586,7 +587,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         };
         const int64_t cfg_ff = cfg(meta, "moe_intermediate_size", 0);
         const MoeQ::Src s1 = moe_source(nm, 1);
-        m.exp_ff = lastdim(nm.ckpt("%s.%lld.%s.weight", s1.experts, (int64_t)0, s1.expert_down));
+        m.exp_ff = lastdim(nm.ckpt("%s.%lld.%s.weight", s1.experts, (long long)0, s1.expert_down));
         m.sh_ff = lastdim(nm.ckpt("%s.down_proj.weight", s1.shared));
         /* The builder's tensor shapes win; a recipe-side builder answers none of them, and the
          * config the checkpoint ships carries the padded width just as truthfully. */
@@ -631,7 +632,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * tapped layers. Declared before the layers' buffers: the planner takes lifetimes in
      * declaration order, so a layer temporary must not share a tap row. `cast` does the copy
      * into a column slice (libr4d/r4d_rows.cpp). */
-    if (ctx->max_spec > 0) {
+    if (rad_ctx_draft_head(ctx)) {
         m.taps.n = m.taps.read(meta, g.n_layer);
         if (m.taps.n > 0) RAD_ARCH_TRY(m.taps.declare(b, nm, g, g.max_tok, m.h0));
     }
@@ -744,8 +745,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
-    /* The MLA block declares the streamed store and the resolve (rad_block_raon_mla.h). */
-    out->kv_stream_ok = 1;
     out->shape_probe_ok = 1;
     /* No paged-MLA row serves an E4M3 cache, so the engine's fp8 flag is refused for this
      * model at startup. */

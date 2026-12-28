@@ -1,7 +1,7 @@
-/* rad_block_attn_gated_q.h -- gated GQA attention over LinearQ projections.
+/* rad_block_attn_gated_q.h -- gated GQA attention over LinearQ projections: interleaved q|gate
+ * projection, partial M-RoPE, separate k and v, and sigmoid output gating.
  *
- * The architecture (interleaved q|gate projection, partial M-RoPE, separate k and v, sigmoid
- * gate) is documented in rad_block_attn_gated_q.h. What differs here:
+ * Key design points:
  *
  *   - q|gate, k, v and o are LinearQ: an E4M3 weight with a bf16 [N/128][K/128] scale plane,
  *     through `gemm_nt_q` at dtype fp8a8.
@@ -457,7 +457,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
      * silently dropped. The caller emits a standalone collective instead (`add_out`/`ar_out`). */
     ext_in = (src.norm == nullptr);
     if (ext_in) {
-        if (!w.h.x || (!g.w_bf16 && (!w.h.q || !w.h.s)) || ar_in != kArNone) return RAD_E_INVAL;
+        if (!w.h.x || (!g.w_bf16 && (!w.h.cq() || !w.h.cs())) || ar_in != kArNone) return RAD_E_INVAL;
         if (g.w_bf16 && !w.gate) return RAD_E_INVAL;
     } else {
         RAD_ARCH_TRY(map_copy(b, nm.f("blk.%d.attn_norm.weight", l), src.norm));
@@ -592,8 +592,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     op_rope_k = rw(b, decl_rope(b, g, g.max_tok, g.head_dim, g.n_head_kv, 0, n_rot, mode),
                    {w.k}, {w.k});
 
-    /* Declared before kv_store, which reads back the resolved `block_size`
-     * (rad_block_attn_gated_q.h). */
+    /* Declared before kv_store, which reads back the resolved `block_size`. */
     op_attn = rad_decl_op(b, "attn_paged",
                      RAD_PARAMS(RAD_RANGE("q_len", 1, g.max_tok), RAD_INT("head_dim", g.head_dim),
                                 RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
@@ -730,16 +729,29 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     };
     if (g.w_bf16) {
         RAD_ARCH_TRY(gate_pair(w.gate));
+    } else if (!w.attn.cq()) {
+        /* No code pair to write: the out projection quantises the gated product itself
+         * (LinearQ::op_q), behind its rotation in a Hadamard basis (ActQ::had). */
+        RAD_ARCH_TRY(gate_pair(decl_b(b, nm.f("blk.%d.attn_gate", l), g.act_dtype,
+                                      {g.max_tok, q_dim})));
     } else {
         /* Rotated int8 codes (ActQ::q8_rot): gate_had_quant_i8g, had_quant_act_i8g's codes. */
         const char* gq = w.attn.q8_rot ? "gate_had_quant_i8g" : "gate_quant_fp8";
-        if (rad_op_declared(b, gq))
-            op_gq = rw(b, RAD_OP(b, gq,
-                           RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
-                                      RAD_INT("n", g.head_dim), RAD_INT("group", w.attn.cg()),
-                                      RAD_STR("dtype", g.dtype), RAD_STR("act", "sigmoid")),
-                           RAD_NOWEIGHTS),
+        if (rad_op_declared(b, gq)) {
+            const bool gq_opt = g.head_dim % RAD_SCALE_GROUP == 0;
+            op_gq = rw(b, gq_opt
+                           ? RAD_OP_OPT(b, gq,
+                                        RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
+                                                   RAD_INT("n", g.head_dim), RAD_INT("group", w.attn.cg()),
+                                                   RAD_STR("dtype", g.dtype), RAD_STR("act", "sigmoid")),
+                                        RAD_NOWEIGHTS)
+                           : RAD_OP(b, gq,
+                                    RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
+                                               RAD_INT("n", g.head_dim), RAD_INT("group", w.attn.cg()),
+                                               RAD_STR("dtype", g.dtype), RAD_STR("act", "sigmoid")),
+                                    RAD_NOWEIGHTS),
                        {w.qg, w.attn.x}, {w.attn.cq(), w.attn.cs(), w.attn.x});
+        }
         if (!op_gq && g.head_dim % RAD_SCALE_GROUP == 0) {
             RAD_ARCH_TRY(gate_pair(decl_b(b, nm.f("blk.%d.attn_gate", l), g.act_dtype,
                                           {g.max_tok, q_dim})));
@@ -757,7 +769,7 @@ inline int AttnGatedQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     const char* attn_gq = w.attn.q8_rot ? "attn_paged_gate_had_quant" : "attn_paged_gate_quant";
     if (op_attn && qsa_sel && qsa_sequ && !g.w_bf16 && w.attn.cg() == RAD_SCALE_GROUP &&
         rad_op_declared(b, attn_gq)) {
-        op_attn_gq = RAD_OP(b, attn_gq,
+        op_attn_gq = RAD_OP_OPT(b, attn_gq,
                             RAD_PARAMS(RAD_INT("q_len", 1), RAD_INT("head_dim", g.head_dim),
                                        RAD_INT("gqa", g.gqa()), RAD_INT("causal", 1),
                                        RAD_INT("window", 0), RAD_INT("n_head", g.n_head),
@@ -893,7 +905,7 @@ inline void AttnGatedQ::store_kv(RadCtx* c, const RadBatch* batch) const {
     const RadKVGroupBatch* kvb = kv_batch(batch, kv);
     const int32_t* slot = kvb ? kvb->slot_mapping : nullptr;
     kp.step(c, w.h, w.k, T);
-    vp.step(c, w.h, w.v, T);
+    vp.step(c, w.h, w.v, T, 0, 0, -1, w.h.had > 0);
     if (op_k_norm)
         RAD_ISSUE_N(c, op_k_norm, T * g.n_head_kv, brows(w.k, T), RAD_W(w_k_norm), brows(w.k, T));
     RAD_ISSUE(c, op_rope_k, brows(w.k, T), rope_posmc(g, batch, T));
@@ -1004,8 +1016,9 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
      * pass starts them together (Ctx::haz_mark) whatever their order; the order decides which
      * the card launches first. On a decode step of up to `kv_first_rows` rows the two small ones
      * go first: behind the wide q|gate projection their launches wait until its blocks are all
-     * on the card, and the prologue then waits for them. Qwen3.8-Flash-Next at tp 2, chain 3
-     * with coupling (twelve trunk layers and the head's): -0.66% a step. */
+     * on the card, and the prologue then waits for them. */
+    /* In a Hadamard basis (ActQ::had) the first projection's rotation and codes serve all three. */
+    const bool ready = w.h.had > 0;
     if (bf16_pack) {
         RAD_ISSUE(c, qg.op, brows(w.h.x, T), RAD_W(qg.w), brows(w.qg, T));
         RAD_ISSUE(c, kp.op, brows(w.h.x, T), RAD_W(kp.w), brows(w.k,  T));
@@ -1022,12 +1035,12 @@ inline void AttnGatedQ::step(RadCtx* c, const RadBatch* batch, bool own_ar,
                     RAD_NONE, RAD_NONE);
     } else if (T <= kv_first_rows && batch->phase == RAD_PHASE_DECODE) {
         kp.step(c, w.h, w.k,  T);
-        vp.step(c, w.h, w.v,  T);
-        qg.step(c, w.h, w.qg, T);
+        vp.step(c, w.h, w.v,  T, 0, 0, -1, ready);
+        qg.step(c, w.h, w.qg, T, 0, 0, -1, ready);
     } else {
         qg.step(c, w.h, w.qg, T);
-        kp.step(c, w.h, w.k,  T);
-        vp.step(c, w.h, w.v,  T);
+        kp.step(c, w.h, w.k,  T, 0, 0, -1, ready);
+        vp.step(c, w.h, w.v,  T, 0, 0, -1, ready);
     }
     /* The out projection's weight, read beside the prologue and the attention (op_pf_o). */
     prefetch_beside(c, op_pf_o_v && T >= pf_o_v_rows ? op_pf_o_v : op_pf_o, o.w, T);

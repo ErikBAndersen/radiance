@@ -130,7 +130,8 @@ def main():
         gap50 = statistics.median(pct(a["gaps"], 0.5) for a in res)
         gap90 = statistics.median(pct(a["gaps"], 0.9) for a in res)
         gapsum = statistics.median(sum(a["gaps"]) for a in res)
-        idle = statistics.median(a["idle"] / a["wall"] for a in res if a["wall"] > 0)
+        idle_ratios = [a["idle"] / a["wall"] for a in res if a["wall"] > 0]
+        idle = statistics.median(idle_ratios) if idle_ratios else 0.0
         print(f"  passes complete / incomplete      {len(res)} / {dropped}")
         print(f"  dispatches a pass                 {med('n'):.0f}")
         print(f"    ordered / chained               {med('ordered'):.0f} / {med('chained'):.0f}")
@@ -149,7 +150,8 @@ def main():
                 kern[k] += v
         print(f"  top {top} kernels (share of dispatch time, ms a pass)")
         for k, v in sorted(kern.items(), key=lambda kv: -kv[1])[:top]:
-            print(f"    {100 * v / dev:5.1f} %  {ms(v / len(res)):8.3f}  {k}")
+            share = (100.0 * v / dev) if dev > 0 else 0.0
+            print(f"    {share:5.1f} %  {ms(v / len(res)):8.3f}  {k}")
         print()
 
 

@@ -30,14 +30,14 @@
 namespace rad {
 
 /* For a GGUF imatrix, `sum2` and `counts` point into the mapping at general.alignment (possibly 1),
- * so importance() and count() read them with memcpy, never in place. */
+ * stored as byte pointers so indexing never forms a misaligned float* before memcpy. */
 struct ImatrixEntry {
-    std::string  name;              /* the checkpoint tensor name, suffix stripped */
-    const float* sum2   = nullptr;  /* [n_expert][cols], expert-major and contiguous */
-    const float* counts = nullptr;  /* [n_expert], or null in the legacy format */
-    int64_t      cols     = 0;
-    int64_t      n_expert = 1;      /* 1 for a dense tensor */
-    int64_t      ncall    = 0;      /* legacy only: calls folded into sum2 */
+    std::string    name;              /* the checkpoint tensor name, suffix stripped */
+    const uint8_t* sum2   = nullptr;  /* [n_expert][cols] f32 bytes, expert-major and contiguous */
+    const uint8_t* counts = nullptr;  /* [n_expert] f32 bytes, or null in the legacy format */
+    int64_t        cols     = 0;
+    int64_t        n_expert = 1;      /* 1 for a dense tensor */
+    int64_t        ncall    = 0;      /* legacy only: calls folded into sum2 */
 };
 
 class ImatrixFile {

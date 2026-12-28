@@ -152,4 +152,62 @@ TEST(wan_denoiser_records_all_blocks_with_fp32_residual_and_velocity) {
     }
 }
 
+TEST(wan_denoiser_skips_redundant_time_mlp_on_second_cfg_branch) {
+    using namespace rad::arch;
+    RadBuilder builder{};
+    Names names("wan");
+    const rad_buf latent = decl_b(&builder, "latent", RAD_F32, {64, 48}, RAD_BUF_PERSIST);
+    const rad_buf text = decl_b(&builder, "text", RAD_BF16, {512, 3072}, RAD_BUF_PERSIST);
+    const rad_buf velocity = decl_b(&builder, "velocity", RAD_F32, {64, 48}, RAD_BUF_PERSIST);
+    wan::Denoiser denoiser;
+    REQUIRE_EQ(denoiser.declare(&builder, names, latent, text, velocity, 16), RAD_OK);
+    const auto* emb_b = find_b(builder, "wan.time.embedding");
+    const auto* mod_b = find_b(builder, "wan.time.modulation");
+    REQUIRE(emb_b && mod_b);
+    CHECK_EQ(emb_b->d.kind, RAD_BUF_PERSIST);
+    CHECK_EQ(mod_b->d.kind, RAD_BUF_PERSIST);
+
+    int32_t geometry[RAD_VGEOM_N]{};
+    geometry[RAD_VGEOM_LAT_FRAMES] = 2;
+    geometry[RAD_VGEOM_LAT_H] = 4;
+    geometry[RAD_VGEOM_LAT_W] = 6;
+    int32_t video_cu[] = {0, 12};
+    const float scheduler[] = {999, 1};
+    RadVideoGenBatch video{};
+    video.geom.lat_frames = 2;
+    video.geom.lat_h = 4;
+    video.geom.lat_w = 6;
+    video.geom_d = geometry;
+    video.lat_cu = video_cu;
+    video.sched = scheduler;
+
+    RadCtx run_one{};
+    run_one.b = &builder;
+    CHECK_OK(denoiser.step(&run_one, video, RAD_B(latent), RAD_B(text), RAD_B(velocity), true));
+    REQUIRE(run_one.step_fail.empty());
+    CHECK_LINT(builder, &run_one);
+
+    /* Two CFG branches in one step: branch 1 computes time MLP, branch 2 reuses persistent
+     * time.embedding and time.modulation without re-running TimeConditioning::step. */
+    RadCtx run_cfg{};
+    run_cfg.b = &builder;
+    CHECK_OK(denoiser.step(&run_cfg, video, RAD_B(latent), RAD_B(text), RAD_B(velocity), true));
+    CHECK_OK(denoiser.step(&run_cfg, video, RAD_B(latent), RAD_B(text), RAD_B(velocity), false));
+    REQUIRE(run_cfg.step_fail.empty());
+    CHECK_LINT(builder, &run_cfg);
+
+    auto count_in = [&](const RadCtx& ctx, const char* op_name) {
+        int n = 0;
+        for (const auto& is : ctx.issues)
+            if (builder.ops.at(is.op - 1).op == op_name) ++n;
+        return n;
+    };
+    CHECK_EQ(count_in(run_one, "timestep_embed_f64"), 1);
+    CHECK_EQ(count_in(run_cfg, "timestep_embed_f64"), 1);
+    CHECK_EQ(count_in(run_cfg, "attn_dense"), 2 * count_in(run_one, "attn_dense"));
+    CHECK_EQ(count_in(run_cfg, "attn_cross"), 2 * count_in(run_one, "attn_cross"));
+    CHECK_EQ(count_in(run_cfg, "wan_mod_norm"), 2 * count_in(run_one, "wan_mod_norm"));
+    CHECK_EQ(run_cfg.issues.size(), 2 * run_one.issues.size() - 7u);
+}
+
 RAD_TEST_MAIN()

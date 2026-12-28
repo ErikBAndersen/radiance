@@ -181,7 +181,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         l.mul = rw(b, unary("mul", F, C), {m.gu}, {m.ff});
         RAD_ARCH_TRY(ffn_linear(l.down, nm.f("blk.%d.ffn_down", i), E, F, group,
             {src.f("layers.%d.mlp.down_proj.weight", i)}, m.ff_product, m.o));
-        l.add_ff = rw(b, unary("add", E, T), {m.x, m.o}, {m.x});
+        l.add_ff = C < T ? rw(b, unary("add", E, T), {m.x, m.o, m.h}, {m.x})
+                         : rw(b, unary("add", E, T), {m.x, m.o}, {m.x});
     }
     m.final_norm = rw(b, rms(m.norm), {m.x}, {m.final});
     m.gather = rw(b, RAD_OP(b, "gather_rows", RAD_PARAMS(RAD_RANGE("M", 1, S),

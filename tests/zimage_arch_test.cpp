@@ -285,4 +285,22 @@ TEST(zimage_passes_step_lint_clean) {
             }
 }
 
+/* Layer 0's QKV probe linear must be reused rather than remapped with a duplicate RAD_MAP_CONCAT. */
+TEST(zimage_layer0_qkv_declares_single_concat_name_map) {
+    MetaKV mk = zimage_meta();
+    for (bool i8 : { false, true }) {
+        RadBuilder b;
+        encodings(b, i8);
+        RadBuildCtx ctx = zimage_ctx(0, 1);
+        REQUIRE_EQ(zimage::declare(&b, mk.meta(), &ctx), RAD_OK);
+        int te0 = 0, dit0 = 0;
+        for (const RecMap& mp : b.maps) {
+            if (mp.declared == "te.blk.0.attn_qkv.weight") ++te0;
+            if (mp.declared == "dit.blk.0.attn_qkv.weight") ++dit0;
+        }
+        CHECK_EQ(te0, 1);
+        CHECK_EQ(dit0, 1);
+    }
+}
+
 RAD_TEST_MAIN()

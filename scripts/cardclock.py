@@ -116,7 +116,7 @@ def find_cards():
                 print(f"{c.bdf}: gpu_metrics v{fr}.{cr} ({size} bytes), not v1.3 -- skipped", file=sys.stderr)
                 continue
         except (OSError, struct.error):
-            pass
+            continue
         out.setdefault(c.bdf, c)
     if not out: raise SystemExit("no AMD card with a gpu_metrics v1.3 table under /sys/class/drm")
     return list(out.values())
@@ -139,9 +139,16 @@ TOPICS = ["how a B-tree splits and merges nodes", "the history of the printing p
           "how vaccines train the immune system", "the design of a key-value store", "how bridges carry load", "the life of a star"]
 
 
-def post(base, body, timeout=900):
+def auth_headers(api_key, extra=None):
+    h = dict(extra or {})
+    if api_key:
+        h["Authorization"] = f"Bearer {api_key}"
+    return h
+
+
+def post(base, body, timeout=900, api_key=None):
     request = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(body).encode(),
-                                     headers={"content-type": "application/json"})
+                                     headers=auth_headers(api_key, {"content-type": "application/json"}))
     with urllib.request.urlopen(request, timeout=timeout) as r:
         return json.load(r)
 
@@ -150,16 +157,23 @@ ENGINE = ("decode_tokens_total", "engine_steps_total", "engine_steps_decode_tota
           "engine_step_seconds_total", "engine_step_seconds_decode_total", "draft_tokens_total", "draft_accepted_total")
 
 
-def engine_counters(base):
-    """The engine's own step counters (Radiance /metrics, summed over labels); None if the server has none."""
+def engine_counters(base, api_key=None, model=None):
+    """The engine's own step counters (Radiance /metrics, optionally filtered by model_name); None if unavailable."""
     try:
-        with urllib.request.urlopen(base + "/metrics", timeout=5) as r:
+        req = urllib.request.Request(base + "/metrics", headers=auth_headers(api_key))
+        with urllib.request.urlopen(req, timeout=5) as r:
             m = r.read().decode()
     except Exception: return None
     out = {}
     for k in ENGINE:
-        v = re.findall(rf"^radiance:{k}(?:\{{[^}}]*\}})? ([0-9.e+-]+)$", m, re.M)
-        if v: out[k] = sum(float(x) for x in v)
+        total = 0.0
+        found = False
+        for labels, val in re.findall(rf"^radiance:{k}(?:\{{([^}}]*)\}})? ([0-9.eE+-]+)$", m, re.M):
+            if model and f'model_name="{model}"' not in labels:
+                continue
+            total += float(val)
+            found = True
+        if found: out[k] = total
     return out or None
 
 
@@ -185,7 +199,7 @@ def engine_windows(snaps, t0, t1, w):
     return out
 
 
-def load(a, base, model):
+def load(a, base, model, api_key=None):
     done, stop, stall = [], threading.Event(), {}
     def worker(i):
         # --seed fixes each stream's prompt sequence across runs (the text drives speculation, so A/B runs need it
@@ -195,15 +209,15 @@ def load(a, base, model):
             t0 = time.time(); tag, topic = rnd.getrandbits(48), rnd.randrange(len(TOPICS))
             body = {"model": model, "max_tokens": a.gen, "temperature": 0, "messages": [{"role": "user", "content":
                     f"[{tag:x}] Write a long, detailed, multi-section explanation of {TOPICS[topic]}."}]}
-            try: n = post(base, body)["usage"]["completion_tokens"]
+            try: n = post(base, body, api_key=api_key)["usage"]["completion_tokens"]
             except Exception as e: done.append((t0, time.time(), 0, str(e)[:120], i, topic)); time.sleep(1); continue
             done.append((t0, time.time(), n, None, i, topic))
     ws = [threading.Thread(target=lambda: post(base, {"model": model, "max_tokens": 64, "temperature": 0,   # warm-up: the first
-                           "messages": [{"role": "user", "content": "Say hello."}]}), daemon=True) for _ in range(a.conc)]  # requests after a boot read slow
+                           "messages": [{"role": "user", "content": "Say hello."}]}, api_key=api_key), daemon=True) for _ in range(a.conc)]  # requests after a boot read slow
     [w.start() for w in ws]; [w.join() for w in ws]
     snaps = []
     def tokens():
-        c = engine_counters(base)
+        c = engine_counters(base, api_key=api_key, model=model)
         if c: snaps.append((time.time(), c))
         return c.get("decode_tokens_total") if c else None
     last = tokens()                                            # the baseline the first window is differenced against
@@ -217,7 +231,10 @@ def load(a, base, model):
             stall["at"] = time.time(); print(f"STALL: the server produced no token for {a.stall:.0f} s -- a rank may be wedged; "
                                              "check the server log ('a synchronisation has waited') before anything else", flush=True)
             break
-    stop.set(); [t.join(timeout=5 if stall else a.gen) for t in th]
+    stop.set()
+    join_deadline = time.monotonic() + (5.0 if stall else max(30.0, float(a.gen)))
+    for t in th:
+        t.join(timeout=max(0.1, join_deadline - time.monotonic()))
     return t_start, min(end, stall.get("at", end)), done, bool(stall), snaps
 
 
@@ -293,7 +310,8 @@ def report(res):
     print(f"{'card':14s} {'clock p10/p50/p90':>18s} {'W p50/max cap':>15s} {'hot':>4s} {'mem':>4s} {'VR':>4s} {'fan':>5s} {'mV':>5s}  offset  limits that bind (share of loaded samples)")
     for bdf, r in sorted(rep.items()):
         s = sets[bdf]; bind = ", ".join(f"{n} {f['share']:.0%}" for n, f in r["flags"].items() if f["binding"]) or "none"
-        print(f"{bdf:14s} {r['clk_p10']:>6}/{r['clk_p50']}/{r['clk_p90']} {r['W_p50']:>5}/{r['W_max']} {s['cap']:>3} "
+        cap_s = str(s["cap"]) if s.get("cap") is not None else "-"
+        print(f"{bdf:14s} {r['clk_p10']:>6}/{r['clk_p50']}/{r['clk_p90']} {r['W_p50']:>5}/{r['W_max']} {cap_s:>3} "
               f"{r['hot_max']:>4} {r['mem_max']:>4} {r['vrgfx_max']:>4} {r['fan_max']:>5} {r['mv_p50']:>5}  {str(s['vddgfx_offset_mv'] if s['vddgfx_offset_mv'] is not None else '-'):>6}  {bind}")
         ign = [n for n, f in r["flags"].items() if f["status"] == "idle"]
         alw = [n for n, f in r["flags"].items() if f["status"] == "always"]
@@ -301,7 +319,7 @@ def report(res):
         if alw: print(f"{'':14s} set through the whole load, never clear -- cannot tell whether it limits: {', '.join(alw)}")
     if len(rep) >= 2:
         order = sorted(rep.items(), key=lambda x: x[1]["clk_p50"]); (b0, r0), (_, r1) = order[0], order[1]
-        gap = 1 - r0["clk_p50"] / r1["clk_p50"]
+        gap = (1 - r0["clk_p50"] / r1["clk_p50"]) if r1["clk_p50"] > 0 else 0.0
         if gap >= 0.015:
             print(f"\nthe step waits for {b0}: its median clock {r0['clk_p50']} MHz is {gap:.1%} under the next card's")
             ad = advise(b0, r0, sets[b0])
@@ -320,20 +338,24 @@ def report(res):
 
 
 def compare(pa, pb):
-    A, B = json.load(open(pa)), json.load(open(pb))
+    with open(pa) as fa, open(pb) as fb:
+        A, B = json.load(fa), json.load(fb)
     ta, tb = A["tok_s_windows"][1:], B["tok_s_windows"][1:]       # first window = the prefills
     if ta and tb:
         ma, mb = st.median(ta), st.median(tb); iq = lambda x: pct(x, .75) - pct(x, .25)
         spread = max(iq(ta), iq(tb)); d = mb - ma
-        print(f"tok/s per window  A median {ma:.0f} (IQR {iq(ta):.0f})   B median {mb:.0f} (IQR {iq(tb):.0f})   B-A {d:+.0f} ({d / ma:+.1%}) -> "
+        pct_s = f"{d / ma:+.1%}" if ma > 0 else "n/a"
+        print(f"tok/s per window  A median {ma:.0f} (IQR {iq(ta):.0f})   B median {mb:.0f} (IQR {iq(tb):.0f})   B-A {d:+.0f} ({pct_s}) -> "
               + ("beyond either run's window spread" if abs(d) > spread else "within the window spread"))
     print(f"{'card':14s} {'clock p10 A->B':>16s} {'clock p50 A->B':>16s} {'W p50 A->B':>12s} {'cap A->B':>10s} {'hot max A->B':>14s}  binding limits A | B")
     for bdf in sorted(set(A["cards"]) | set(B["cards"])):
         a, b = A["cards"].get(bdf), B["cards"].get(bdf)
         if not (a and b): print(f"{bdf:14s} only in {'A' if a else 'B'}"); continue
         bind = lambda r: ",".join(f"{n} {f['share']:.0%}" for n, f in r["flags"].items() if f["binding"]) or "none"
+        ca = str(A["settings"][bdf].get("cap")) if A["settings"][bdf].get("cap") is not None else "-"
+        cb = str(B["settings"][bdf].get("cap")) if B["settings"][bdf].get("cap") is not None else "-"
         print(f"{bdf:14s} {a['clk_p10']:>7}->{b['clk_p10']:<7} {a['clk_p50']:>7}->{b['clk_p50']:<7} {a['W_p50']:>5}->{b['W_p50']:<5} "
-              f"{A['settings'][bdf]['cap']:>4}->{B['settings'][bdf]['cap']:<4} {a['hot_max']:>6}->{b['hot_max']:<6}  {bind(a)} | {bind(b)}")
+              f"{ca:>4}->{cb:<4} {a['hot_max']:>6}->{b['hot_max']:<6}  {bind(a)} | {bind(b)}")
     print("one run each is one boot: on these cards boots differ by several percent -- repeat each side >= 3 times, interleaved.")
 
 
@@ -347,8 +369,10 @@ ap.add_argument("--watch", action="store_true", help="sample only; drive the loa
 ap.add_argument("--json"); ap.add_argument("--raw", help="also write every sample (JSON lines)")
 ap.add_argument("--compare", nargs=2, metavar=("A.json", "B.json"))
 ap.add_argument("--seed", type=int, help="fixed prompt seed: the same text every run (speculation makes tok/s text-dependent)")
+ap.add_argument("--api-key-file", help="read Bearer token from file (else RADIANCE_API_KEY env)")
 a = ap.parse_args()
 if a.compare: compare(*a.compare); sys.exit(0)
+api_key = open(a.api_key_file).read().strip() if a.api_key_file else os.environ.get("RADIANCE_API_KEY")
 cards = find_cards(); [c.check() for c in cards]
 base = f"http://{a.host}:{a.port}"
 if a.cool:
@@ -360,7 +384,7 @@ settings = {c.bdf: c.settings() for c in cards}
 if a.watch:                                     # no load of our own; the server's step counters if one answers on --port
     snaps = []
     def snap():
-        c = engine_counters(base)
+        c = engine_counters(base, api_key=api_key, model=a.model)
         if c: snaps.append((time.time(), c))
     snap(); t0 = time.time()
     while time.time() - t0 < a.seconds: time.sleep(min(2, max(0.0, a.seconds - (time.time() - t0)))); snap()
@@ -369,9 +393,10 @@ if a.watch:                                     # no load of our own; the server
 else:
     model = a.model
     if not model:
-        with urllib.request.urlopen(base + "/v1/models", timeout=10) as r:
+        req = urllib.request.Request(base + "/v1/models", headers=auth_headers(api_key))
+        with urllib.request.urlopen(req, timeout=10) as r:
             model = json.load(r)["data"][0]["id"]
-    t0, t1, done, stalled, snaps = load(a, base, model); tps = windows(t0, t1, done, a.window); conc = a.conc
+    t0, t1, done, stalled, snaps = load(a, base, model, api_key=api_key); tps = windows(t0, t1, done, a.window); conc = a.conc
     eng = engine_windows(snaps, t0, t1, a.window)
     errs = [d[3] for d in done if d[3]]
     if errs: print(f"{len(errs)} request(s) failed, first: {errs[0]}")
@@ -381,7 +406,9 @@ res = {"when": time.strftime("%F %T"), "conc": conc, "gen": a.gen, "seconds": t1
        "requests": [{"t0": round(d[0], 2), "t1": round(d[1], 2), "tokens": d[2], "err": d[3], "stream": d[4], "topic": d[5]} for d in done],
        "settings": settings, "cards": analyse(cards, smp.rows, t0, t1, idle, settings)}
 report(res)
-if a.json: json.dump(res, open(a.json, "w"), indent=1)
+if a.json:
+    with open(a.json, "w") as f:
+        json.dump(res, f, indent=1)
 if a.raw:
     with open(a.raw, "w") as f: [f.write(json.dumps(r) + "\n") for r in smp.rows]
 sys.exit(3 if stalled else 0)

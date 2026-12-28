@@ -19,9 +19,11 @@
 #include "gen_common.h"
 #include "gen_fwht.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace {
 
@@ -551,6 +553,285 @@ __global__ __launch_bounds__(kT) void grid_pos3_kernel(
     for (int a = 0; a < 3; ++a) y[(size_t)a * rs + (size_t)m * cs] = p[a];
 }
 
+// ---------------------------------------------------------------------------- the Sol decoder
+template <typename TX, typename TY>
+__device__ __forceinline__ void sol_copy_row(TY* __restrict__ yr, const TX* __restrict__ xr,
+                                             int n) {
+    if constexpr (std::is_same<TX, TY>::value) {
+        constexpr int kVec = (int)(sizeof(uint4) / sizeof(TY));
+        if ((n & (kVec - 1)) == 0 &&
+            (((uintptr_t)xr | (uintptr_t)yr) & (sizeof(uint4) - 1)) == 0) {
+            const int nv = n / kVec;
+            const uint4* xv = (const uint4*)xr;
+            uint4* yv = (uint4*)yr;
+            for (int i = threadIdx.x; i < nv; i += kT) yv[i] = xv[i];
+            return;
+        }
+    }
+    for (int c = threadIdx.x; c < n; c += kT) stv(yr, c, ldv(xr, c));
+}
+
+// A workgroup a row: its voxel from x, a register token from `reg`, or zeros.
+template <typename TX, typename TR, typename TY>
+__global__ __launch_bounds__(kT) void sol_gather_kernel(
+    const TX* __restrict__ x, const TR* __restrict__ reg, const int* __restrict__ geom,
+    TY* __restrict__ y, int n, int x_ld, int reg_ld, int y_ld, int64_t x_rows) {
+    const int row = blockIdx.x;
+    const int frames = geom[0], H = geom[1], W = geom[2];
+    if (frames <= 0 || H <= 0 || W <= 0) return;
+    const int64_t vox = (int64_t)frames * H * W;
+    if (row >= vox + 5 || vox > x_rows) return;
+    TY* yr = y + (size_t)row * y_ld;
+    if (row < vox) {
+        sol_copy_row(yr, x + (size_t)row * x_ld, n);
+    } else if (row < vox + 4) {
+        sol_copy_row(yr, reg + (size_t)(row - vox) * reg_ld, n);
+    } else {
+        constexpr int kVec = (int)(sizeof(uint4) / sizeof(TY));
+        if ((n & (kVec - 1)) == 0 && ((uintptr_t)yr & (sizeof(uint4) - 1)) == 0) {
+            const int nv = n / kVec;
+            uint4* yv = (uint4*)yr;
+            for (int i = threadIdx.x; i < nv; i += kT) yv[i] = make_uint4(0, 0, 0, 0);
+        } else {
+            for (int c = threadIdx.x; c < n; c += kT) stv(yr, c, 0.0f);
+        }
+    }
+}
+
+// A thread a row: its window-local centred, scaled coordinates, or zeros past the voxels.
+// Odd layers shift the window by `shift` (space) and `tshift` (time): coordinates are
+// taken modulo the window / 5-latent block after adding the shift.
+__global__ __launch_bounds__(kT) void sol_pos3_kernel(
+    const int* __restrict__ geom, float* __restrict__ y, int win, float scale, int M, int rs,
+    int cs, int shift, int tshift) {
+    const int m = blockIdx.x * kT + threadIdx.x;
+    if (m >= M) return;
+    const int frames = geom[0], H = geom[1], W = geom[2];
+    float p[3] = { 0.0f, 0.0f, 0.0f };
+    if (frames > 0 && H > 0 && W > 0 && m < (int64_t)frames * H * W) {
+        const int cc[3] = { (m / (H * W) + tshift) % 5, ((m / W) % H + shift) % win,
+                            (m % W + shift) % win };
+        const int nn[3] = { 5, win, win };
+        #pragma unroll
+        for (int a = 0; a < 3; ++a) {
+            const float qq = ((float)cc[a] + 0.5f) / (float)nn[a];
+            p[a] = scale * (2.0f * qq - 1.0f);
+        }
+    }
+    #pragma unroll
+    for (int a = 0; a < 3; ++a) y[(size_t)a * rs + (size_t)m * cs] = p[a];
+}
+
+__global__ void sol_cu_kernel(const int* __restrict__ geom, int* __restrict__ y) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        y[0] = 0;
+        y[1] = geom[0] * geom[1] * geom[2] + 5;
+    }
+}
+
+// A thread a (pixel, colour): every output frame of the block, the first 3 trimmed.
+template <typename TX>
+__global__ __launch_bounds__(kT) void sol_stitch_kernel(
+    const TX* __restrict__ x, const int* __restrict__ geom, uint8_t* __restrict__ y,
+    PixList pl, int S, int pt, int x_ld, int y_ld, int64_t x_rows, int64_t cap) {
+    const int frames = geom[0], H = geom[1], W = geom[2];
+    if (frames <= 0 || H <= 0 || W <= 0 || pt < 4 || S <= 0) return;
+    if ((int64_t)frames * H * W > x_rows) return;
+    const int64_t Hp = (int64_t)H * S, Wp = (int64_t)W * S, npx = Hp * Wp;
+    const int64_t fout = (int64_t)frames * pt - 3;
+    if (fout <= 0 || fout * npx > cap) return;
+    const int64_t id = (int64_t)blockIdx.x * kT + threadIdx.x;
+    if (id >= npx * 3) return;
+    const int c = (int)(id / npx);
+    const int64_t px = id % npx;
+    const int Y = (int)(px / Wp), X = (int)(px % Wp);
+    const int h = Y / S, w = X / S, by = Y % S, bx = X % S;
+    for (int64_t k = 0; k < fout; ++k) {
+        const int64_t fc = k + 3, t = fc / pt, sub = fc % pt;
+        const int64_t row = (t * H + h) * W + w;
+        const int64_t col = (int64_t)c * pt * S * S + sub * S * S + by * S + bx;
+        float p = ldv(x, row * x_ld + col) * pl.stdv[c] + pl.mean[c];
+        p = !(p > 0.0f) ? 0.0f : (p > 1.0f ? 1.0f : p);
+        float r = rintf(p * 255.0f);
+        r = r < 0.0f ? 0.0f : (r > 255.0f ? 255.0f : r);
+        y[(k * npx + px) * y_ld + c] = (uint8_t)r;
+    }
+}
+
+// Band i's [lo, hi) span of an axis of length n, shifted by `shift` (half a window on odd
+// layers): [max(i win - shift, 0), min((i + 1) win - shift, n)).
+__device__ __forceinline__ void sol_band(int i, int win, int shift, int n, int* lo, int* hi) {
+    *lo = max(i * win - shift, 0);
+    *hi = min((i + 1) * win - shift, n);
+}
+
+// A workgroup an output row: its (t, h, w) source row in the (t, h, w) + globals layout.
+// Windows are (time band, row band, column band); `tshift` splits time into bands of 5
+// latents (odd layers: 2, so a block's last two latents window separately). With `globals`
+// set, each window segment ends with the 5 global rows copied from the tail of x, so the
+// window's q rows also attend to the globals.
+template <typename TX, typename TY>
+__global__ __launch_bounds__(kT) void sol_perm_kernel(
+    const TX* __restrict__ x, const int* __restrict__ geom, TY* __restrict__ y, int n, int win,
+    int x_ld, int y_ld, int64_t x_rows, int64_t y_rows, int shift, int tshift, int globals) {
+    const int64_t row = blockIdx.x;
+    if (row >= y_rows) return;
+    const int frames = geom[0], H = geom[1], W = geom[2];
+    if (frames <= 0 || H <= 0 || W <= 0) return;
+    const int ntb = (frames + tshift + 4) / 5;
+    const int nbh = (H + shift + win - 1) / win, nbw = (W + shift + win - 1) / win;
+    const int64_t vox = (int64_t)frames * H * W;
+    int64_t rem = row, src = -1;
+    for (int tb = 0; tb < ntb && src < 0; ++tb) {
+        int t0, t1;
+        sol_band(tb, 5, tshift, frames, &t0, &t1);
+        if (t1 <= t0) continue;
+        for (int bi = 0; bi < nbh && src < 0; ++bi) {
+            int h0, h1;
+            sol_band(bi, win, shift, H, &h0, &h1);
+            for (int bj = 0; bj < nbw && src < 0; ++bj) {
+                int w0, w1;
+                sol_band(bj, win, shift, W, &w0, &w1);
+                const int64_t sz = (int64_t)(t1 - t0) * (h1 - h0) * (w1 - w0);
+                if (rem < sz) {
+                    const int64_t hw = (int64_t)(h1 - h0) * (w1 - w0);
+                    const int t = t0 + (int)(rem / hw);
+                    const int64_t r = rem % hw;
+                    const int h = h0 + (int)(r / (w1 - w0)), w = w0 + (int)(r % (w1 - w0));
+                    src = ((int64_t)t * H + h) * W + w;
+                } else if (globals && rem < sz + 5) {
+                    src = vox + (rem - sz);
+                } else {
+                    rem -= sz + (globals ? 5 : 0);
+                }
+            }
+        }
+    }
+    if (src < 0 || src >= x_rows) return;
+    sol_copy_row(y + row * y_ld, x + src * x_ld, n);
+}
+
+// A workgroup an output (t, h, w) row: its window-major input row. Windows are
+// (time band, row band, column band); `tshift` splits time into bands of 5 latents.
+// With `globals` set, each window segment carries 5 extra rows after its tokens, skipped here.
+template <typename TX, typename TY>
+__global__ __launch_bounds__(kT) void sol_unperm_kernel(
+    const TX* __restrict__ x, const int* __restrict__ geom, TY* __restrict__ y, int n, int win,
+    int x_ld, int y_ld, int64_t x_rows, int64_t y_rows, int shift, int tshift, int globals) {
+    const int64_t row = blockIdx.x;
+    if (row >= y_rows) return;
+    const int frames = geom[0], H = geom[1], W = geom[2];
+    if (frames <= 0 || H <= 0 || W <= 0) return;
+    if (row >= (int64_t)frames * H * W) return;
+    const int t = (int)(row / ((int64_t)H * W));
+    const int64_t r = row % ((int64_t)H * W);
+    const int h = (int)(r / W), w = (int)(r % W);
+    const int tb = (t + tshift) / 5;
+    const int bi = (h + shift) / win, bj = (w + shift) / win;
+    const int nbh = (H + shift + win - 1) / win, nbw = (W + shift + win - 1) / win;
+    int64_t off = 0;
+    for (int a = 0; a < tb; ++a) {
+        int t0, t1;
+        sol_band(a, 5, tshift, frames, &t0, &t1);
+        if (t1 <= t0) continue;
+        for (int i = 0; i < nbh; ++i) {
+            int h0, h1;
+            sol_band(i, win, shift, H, &h0, &h1);
+            for (int j = 0; j < nbw; ++j) {
+                int w0, w1;
+                sol_band(j, win, shift, W, &w0, &w1);
+                off += (int64_t)(t1 - t0) * (h1 - h0) * (w1 - w0) + (globals ? 5 : 0);
+            }
+        }
+    }
+    {
+        int t0, t1;
+        sol_band(tb, 5, tshift, frames, &t0, &t1);
+        for (int i = 0; i < bi; ++i) {
+            int h0, h1;
+            sol_band(i, win, shift, H, &h0, &h1);
+            for (int j = 0; j < nbw; ++j) {
+                int w0, w1;
+                sol_band(j, win, shift, W, &w0, &w1);
+                off += (int64_t)(t1 - t0) * (h1 - h0) * (w1 - w0) + (globals ? 5 : 0);
+            }
+        }
+        int h0, h1;
+        sol_band(bi, win, shift, H, &h0, &h1);
+        for (int j = 0; j < bj; ++j) {
+            int w0, w1;
+            sol_band(j, win, shift, W, &w0, &w1);
+            off += (int64_t)(t1 - t0) * (h1 - h0) * (w1 - w0) + (globals ? 5 : 0);
+        }
+    }
+    int h0, h1, w0, w1, t0, t1;
+    sol_band(bi, win, shift, H, &h0, &h1);
+    sol_band(bj, win, shift, W, &w0, &w1);
+    sol_band(tb, 5, tshift, frames, &t0, &t1);
+    const int64_t src = off + ((int64_t)(t - t0) * (h1 - h0) + (h - h0)) * (w1 - w0) +
+                        (w - w0);
+    if (src >= x_rows) return;
+    sol_copy_row(y + row * y_ld, x + src * x_ld, n);
+}
+
+__global__ void sol_wcu_kernel(const int* __restrict__ geom, int* __restrict__ y, int win,
+                               int shift, int tshift, int globals, int64_t y_cap) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int frames = geom[0], H = geom[1], W = geom[2];
+    if (frames <= 0 || H <= 0 || W <= 0) return;
+    const int ntb = (frames + tshift + 4) / 5;
+    const int nbh = (H + shift + win - 1) / win, nbw = (W + shift + win - 1) / win;
+    int64_t acc = 0;
+    int64_t i = 0;
+    if (i < y_cap) y[i++] = 0;
+    for (int tb = 0; tb < ntb; ++tb) {
+        int t0, t1;
+        sol_band(tb, 5, tshift, frames, &t0, &t1);
+        if (t1 <= t0) continue;
+        for (int bi = 0; bi < nbh; ++bi) {
+            int h0, h1;
+            sol_band(bi, win, shift, H, &h0, &h1);
+            for (int bj = 0; bj < nbw; ++bj) {
+                int w0, w1;
+                sol_band(bj, win, shift, W, &w0, &w1);
+                acc += (int64_t)(t1 - t0) * (h1 - h0) * (w1 - w0) + (globals ? 5 : 0);
+                if (i < y_cap) y[i++] = (int)acc;
+            }
+        }
+    }
+}
+
+// A fused qkv row from per-head [q|k|v] triples to global thirds [q;k;v]: a workgroup a row.
+template <typename TX, typename TY>
+__global__ __launch_bounds__(kT) void sol_qkv_perm_kernel(
+    const TX* __restrict__ x, TY* __restrict__ y, int n, int hd, int nh, int x_ld, int y_ld,
+    int64_t x_rows, int64_t y_rows) {
+    const int64_t row = blockIdx.x;
+    if (row >= y_rows || row >= x_rows) return;
+    const TX* xr = x + row * x_ld;
+    TY* yr = y + row * y_ld;
+    if constexpr (std::is_same<TX, TY>::value) {
+        constexpr int kVec = (int)(sizeof(uint4) / sizeof(TY));
+        if ((hd & (kVec - 1)) == 0 &&
+            (((uintptr_t)xr | (uintptr_t)yr) & (sizeof(uint4) - 1)) == 0) {
+            const int hdv = hd / kVec, nv = 3 * nh * hdv;
+            const uint4* xv = (const uint4*)xr;
+            uint4* yv = (uint4*)yr;
+            for (int c = threadIdx.x; c < nv; c += kT) {
+                const int h = c / (3 * hdv), rem = c % (3 * hdv);
+                const int p = rem / hdv, j = rem % hdv;
+                yv[p * nh * hdv + h * hdv + j] = xv[c];
+            }
+            return;
+        }
+    }
+    for (int c = threadIdx.x; c < n; c += kT) {
+        const int h = c / (3 * hd), rem = c % (3 * hd);
+        const int p = rem / hd, j = rem % hd;
+        stv(yr, p * nh * hd + h * hd + j, ldv(xr, c));
+    }
+}
+
 // ---------------------------------------------------------------------------- snake_aa
 // A thread an output (row, channel) of a sequence: the `k` activations its low-pass filter reads,
 // each the upsampled value at that position through SnakeBeta, recomputed per output rather than
@@ -1061,6 +1342,176 @@ extern "C" int gen_rad_grid_pos3(const RadArgs* a, RadStream s) {
     return gen_emit(s, grid_pos3_kernel, dim3(blocks_for(M)), dim3(kT), 0, (float*)y->data, (int)T,
                     (int)H, (int)W, (int)period, (float)gen_getf(a, "scale", 1.0), (int)M,
                     (int)y->stride[0], (int)y->stride[1]);
+}
+
+extern "C" int gen_rad_sol_gather(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *reg = gen_opt(a, 1), *geom = gen_opt(a, 2);
+    const RadTensor* y = gen_opt(a, 3);
+    if (!x || !reg || !geom || !y) return GEN_NO(RAD_E_INVAL);
+    if ((!is_f32(x) && !is_bf16(x)) || (!is_f32(reg) && !is_bf16(reg)) ||
+        (!is_f32(y) && !is_bf16(y)) || !is_i32(geom))
+        return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0);
+    if (n <= 0 || gen_numel(geom) < 3) return GEN_NO(RAD_E_SHAPE);
+    long long rx = 0, rr = 0, ry = 0;
+    const long long xl = gen_rows_pitch(x, n, &rx), rl = gen_rows_pitch(reg, n, &rr);
+    const long long yl = gen_rows_pitch(y, n, &ry);
+    if (xl < 0 || rl < 0 || yl < 0 || !gen_contig(geom)) return GEN_NO(RAD_E_STRIDE);
+    if (ry < 6 || rr < 4 || rx < 1) return GEN_NO(RAD_E_SHAPE);
+    return dispatch_f32_bf16(is_f32(x), [&](auto tx) {
+        return dispatch_f32_bf16(is_f32(reg), [&](auto tr) {
+            return dispatch_f32_bf16(is_f32(y), [&](auto ty) {
+                using TX = typename decltype(tx)::type;
+                using TR = typename decltype(tr)::type;
+                using TY = typename decltype(ty)::type;
+                return gen_emit(s, sol_gather_kernel<TX, TR, TY>, dim3((unsigned)ry), dim3(kT), 0,
+                                (const TX*)x->data, (const TR*)reg->data, (const int*)geom->data,
+                                (TY*)y->data, (int)n, (int)xl, (int)rl, (int)yl, (int64_t)rx);
+            });
+        });
+    });
+}
+
+extern "C" int gen_rad_sol_pos3(const RadArgs* a, RadStream s) {
+    const RadTensor *geom = gen_opt(a, 0), *y = gen_opt(a, 1);
+    if (!geom || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_f32(y) || !is_i32(geom)) return GEN_NO(RAD_E_DTYPE);
+    const long long win = gen_geti_or(a, "win", 16);
+    const long long shift = gen_geti_or(a, "shift", 0), tshift = gen_geti_or(a, "tshift", 0);
+    if (win <= 0 || shift < 0 || tshift < 0 || gen_numel(geom) < 3 || y->rank != 2 ||
+        y->shape[0] < 3)
+        return GEN_NO(RAD_E_SHAPE);
+    const long long M = y->shape[1];
+    if (M <= 0 || !gen_contig(geom)) return GEN_NO(RAD_E_SHAPE);
+    return gen_emit(s, sol_pos3_kernel, dim3(blocks_for(M)), dim3(kT), 0, (const int*)geom->data,
+                    (float*)y->data, (int)win, (float)gen_getf(a, "scale", 1.0), (int)M,
+                    (int)y->stride[0], (int)y->stride[1], (int)shift, (int)tshift);
+}
+
+extern "C" int gen_rad_sol_cu(const RadArgs* a, RadStream s) {
+    const RadTensor *geom = gen_opt(a, 0), *y = gen_opt(a, 1);
+    if (!geom || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_i32(geom) || !is_i32(y)) return GEN_NO(RAD_E_DTYPE);
+    if (gen_numel(geom) < 3 || gen_numel(y) < 2 || !gen_contig(geom) || !gen_contig(y))
+        return GEN_NO(RAD_E_SHAPE);
+    return gen_emit(s, sol_cu_kernel, dim3(1), dim3(1), 0, (const int*)geom->data,
+                    (int*)y->data);
+}
+
+extern "C" int gen_rad_sol_stitch(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *geom = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!x || !geom || !y) return GEN_NO(RAD_E_INVAL);
+    if ((!is_f32(x) && !is_bf16(x)) || y->dtype != RAD_U8 || !is_i32(geom))
+        return GEN_NO(RAD_E_DTYPE);
+    const long long S = gen_geti_or(a, "scale", 0), pt = gen_geti_or(a, "pt", 0);
+    PixList pl{};
+    if (S <= 0 || pt < 4 || parse_f32_list(gen_gets(a, "mean"), pl.mean, 3) != 3 ||
+        parse_f32_list(gen_gets(a, "std"), pl.stdv, 3) != 3 || gen_numel(geom) < 3)
+        return GEN_NO(RAD_E_SHAPE);
+    const long long cols = 3 * pt * S * S;
+    long long rx = 0, ry = 0;
+    const long long xl = gen_rows_pitch(x, cols, &rx), yl = gen_rows_pitch(y, 3, &ry);
+    if (xl < 0 || yl < 0 || !gen_contig(geom)) return GEN_NO(RAD_E_STRIDE);
+    if (ry < (pt - 3) * S * S || rx < 6) return GEN_NO(RAD_E_SHAPE);
+    /* Each spatial pixel has at least (pt - 3) frames in y and 1 latent row in x (plus 5 globals):
+     * bound the launch by min(ry / (pt - 3), (rx - 5) * S * S) * 3. */
+    const int64_t max_px = std::min<int64_t>(ry / (pt - 3), (rx - 5) * S * S);
+    const int64_t total = std::max<int64_t>(1, max_px * 3);
+    return dispatch_f32_bf16(is_f32(x), [&](auto tx) {
+        using TX = typename decltype(tx)::type;
+        return gen_emit(s, sol_stitch_kernel<TX>, dim3(blocks_for(total)), dim3(kT), 0,
+                        (const TX*)x->data, (const int*)geom->data, (uint8_t*)y->data, pl,
+                        (int)S, (int)pt, (int)xl, (int)yl, (int64_t)rx, (int64_t)ry);
+    });
+}
+
+extern "C" int gen_rad_sol_qkv_perm(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *y = gen_opt(a, 1);
+    if (!x || !y) return GEN_NO(RAD_E_INVAL);
+    if ((!is_f32(x) && !is_bf16(x)) || (!is_f32(y) && !is_bf16(y))) return GEN_NO(RAD_E_DTYPE);
+    const long long hd = gen_geti_or(a, "head_dim", 0), nh = gen_geti_or(a, "n_head", 0);
+    if (hd <= 0 || nh <= 0 || x->rank < 2 || y->rank < 2) return GEN_NO(RAD_E_SHAPE);
+    const long long n = 3 * nh * hd;
+    long long rx = 0, ry = 0;
+    const long long xl = gen_rows_pitch(x, n, &rx), yl = gen_rows_pitch(y, n, &ry);
+    if (xl < 0 || yl < 0) return GEN_NO(RAD_E_STRIDE);
+    const long long M = gen_geti_or(a, "M", 0);
+    if (M <= 0 || rx < M || ry < M) return GEN_NO(RAD_E_SHAPE);
+    return dispatch_f32_bf16(is_f32(x), [&](auto tx) {
+        return dispatch_f32_bf16(is_f32(y), [&](auto ty) {
+            using TX = typename decltype(tx)::type;
+            using TY = typename decltype(ty)::type;
+            return gen_emit(s, sol_qkv_perm_kernel<TX, TY>, dim3((unsigned)M),
+                            dim3(kT), 0, (const TX*)x->data, (TY*)y->data, (int)n, (int)hd,
+                            (int)nh, (int)xl, (int)yl, (int64_t)rx, (int64_t)ry);
+        });
+    });
+}
+
+extern "C" int gen_rad_sol_perm(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *geom = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!x || !geom || !y) return GEN_NO(RAD_E_INVAL);
+    if ((!is_f32(x) && !is_bf16(x)) || (!is_f32(y) && !is_bf16(y)) || !is_i32(geom))
+        return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0), win = gen_geti_or(a, "win", 16);
+    const long long shift = gen_geti_or(a, "shift", 0), tshift = gen_geti_or(a, "tshift", 0);
+    if (n <= 0 || win <= 0 || shift < 0 || shift >= win || tshift < 0 || tshift >= 5 ||
+        gen_numel(geom) < 3)
+        return GEN_NO(RAD_E_SHAPE);
+    long long rx = 0, ry = 0;
+    const long long xl = gen_rows_pitch(x, n, &rx), yl = gen_rows_pitch(y, n, &ry);
+    if (xl < 0 || yl < 0 || !gen_contig(geom)) return GEN_NO(RAD_E_STRIDE);
+    if (rx < 6 || ry <= 0) return GEN_NO(RAD_E_SHAPE);
+    return dispatch_f32_bf16(is_f32(x), [&](auto tx) {
+        return dispatch_f32_bf16(is_f32(y), [&](auto ty) {
+            using TX = typename decltype(tx)::type;
+            using TY = typename decltype(ty)::type;
+            return gen_emit(s, sol_perm_kernel<TX, TY>, dim3((unsigned)ry), dim3(kT), 0,
+                            (const TX*)x->data, (const int*)geom->data, (TY*)y->data, (int)n,
+                            (int)win, (int)xl, (int)yl, (int64_t)rx, (int64_t)ry,
+                            (int)shift, (int)tshift, (int)gen_geti_or(a, "globals", 0));
+        });
+    });
+}
+
+extern "C" int gen_rad_sol_unperm(const RadArgs* a, RadStream s) {
+    const RadTensor *x = gen_opt(a, 0), *geom = gen_opt(a, 1), *y = gen_opt(a, 2);
+    if (!x || !geom || !y) return GEN_NO(RAD_E_INVAL);
+    if ((!is_f32(x) && !is_bf16(x)) || (!is_f32(y) && !is_bf16(y)) || !is_i32(geom))
+        return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", 0), win = gen_geti_or(a, "win", 16);
+    const long long shift = gen_geti_or(a, "shift", 0), tshift = gen_geti_or(a, "tshift", 0);
+    if (n <= 0 || win <= 0 || shift < 0 || shift >= win || tshift < 0 || tshift >= 5 ||
+        gen_numel(geom) < 3)
+        return GEN_NO(RAD_E_SHAPE);
+    long long rx = 0, ry = 0;
+    const long long xl = gen_rows_pitch(x, n, &rx), yl = gen_rows_pitch(y, n, &ry);
+    if (xl < 0 || yl < 0 || !gen_contig(geom)) return GEN_NO(RAD_E_STRIDE);
+    if (rx <= 0 || ry <= 0) return GEN_NO(RAD_E_SHAPE);
+    return dispatch_f32_bf16(is_f32(x), [&](auto tx) {
+        return dispatch_f32_bf16(is_f32(y), [&](auto ty) {
+            using TX = typename decltype(tx)::type;
+            using TY = typename decltype(ty)::type;
+            return gen_emit(s, sol_unperm_kernel<TX, TY>, dim3((unsigned)ry), dim3(kT), 0,
+                            (const TX*)x->data, (const int*)geom->data, (TY*)y->data, (int)n,
+                            (int)win, (int)xl, (int)yl, (int64_t)rx, (int64_t)ry,
+                            (int)shift, (int)tshift, (int)gen_geti_or(a, "globals", 0));
+        });
+    });
+}
+
+extern "C" int gen_rad_sol_wcu(const RadArgs* a, RadStream s) {
+    const RadTensor *geom = gen_opt(a, 0), *y = gen_opt(a, 1);
+    if (!geom || !y) return GEN_NO(RAD_E_INVAL);
+    if (!is_i32(geom) || !is_i32(y)) return GEN_NO(RAD_E_DTYPE);
+    const long long win = gen_geti_or(a, "win", 16);
+    const long long shift = gen_geti_or(a, "shift", 0), tshift = gen_geti_or(a, "tshift", 0);
+    if (win <= 0 || shift < 0 || shift >= win || tshift < 0 || tshift >= 5 ||
+        gen_numel(geom) < 3 || gen_numel(y) < 2 || !gen_contig(geom) || !gen_contig(y))
+        return GEN_NO(RAD_E_SHAPE);
+    return gen_emit(s, sol_wcu_kernel, dim3(1), dim3(1), 0, (const int*)geom->data,
+                    (int*)y->data, (int)win, (int)shift, (int)tshift,
+                    (int)gen_geti_or(a, "globals", 0), (int64_t)gen_numel(y));
 }
 
 extern "C" int gen_rad_snake_aa(const RadArgs* a, RadStream s) {

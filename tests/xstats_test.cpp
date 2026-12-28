@@ -12,7 +12,6 @@
 
 #include <chrono>
 #include <fstream>
-#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -363,6 +362,42 @@ TEST(the_profile_file_and_its_tmp_name_keep_their_contracts) {
         ::closedir(dir);
     }
     CHECK_EQ(stray_tmps, 0);   /* renamed away, not left behind */
+}
+
+TEST(xs_profile_load_validates_n_trunk_without_out_and_rejects_sum_overflow) {
+    auto write_prof = [](const std::string& body) {
+        const std::string p = radtest::tmp_path("xs_profile_edge.json");
+        if (FILE* f = std::fopen(p.c_str(), "wb")) {
+            std::fwrite(body.data(), 1, body.size(), f);
+            std::fclose(f);
+        }
+        return p;
+    };
+
+    std::vector<RadFileProfile> out;
+    /* Out-of-range n_trunk_layers must be rejected even when caller passes n_trunk == nullptr. */
+    CHECK_EQ(xs_profile_load(write_prof("{\"format\":\"radiance-expert-stats/1\","
+                                        "\"n_trunk_layers\":-1,"
+                                        "\"counts\":{\"decode\":[[1,2]]}}"),
+                             &out, nullptr),
+             RAD_E_INVAL);
+    CHECK_EQ(xs_profile_load(write_prof("{\"format\":\"radiance-expert-stats/1\","
+                                        "\"n_trunk_layers\":4294967298,"
+                                        "\"counts\":{\"decode\":[[1,2]]}}"),
+                             &out, nullptr),
+             RAD_E_INVAL);
+    CHECK_EQ(xs_profile_load(write_prof("{\"format\":\"radiance-expert-stats/1\","
+                                        "\"n_trunk_layers\":18446744073709551615,"
+                                        "\"counts\":{\"decode\":[[1,2]]}}"),
+                             &out, nullptr),
+             RAD_E_INVAL);
+
+    /* Wrapping uint64_t sum must be rejected instead of normalizing against a wrapped total. */
+    CHECK_EQ(xs_profile_load(write_prof("{\"format\":\"radiance-expert-stats/1\","
+                                        "\"n_trunk_layers\":1,"
+                                        "\"counts\":{\"decode\":[[18446744073709551615,1]]}}"),
+                             &out, nullptr),
+             RAD_E_INVAL);
 }
 
 RAD_TEST_MAIN()

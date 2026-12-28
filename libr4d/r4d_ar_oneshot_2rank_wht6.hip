@@ -175,6 +175,10 @@ int r4d_ar_hc_write_wht6(long peer_scratch, long my_scratch, long peer_flags, lo
   const int n_groups = (int)(M * n / GROUP);
   const int ce = Wht6Chunk<kWht6FusedCG>::ELEMS;
   const int n_chunks = (n_groups + kWht6FusedCG - 1) / kWht6FusedCG;
+  const long chunk_bytes = (long)Wht6Chunk<kWht6FusedCG>::NW * WAVE * 4L;
+  if ((long)n_chunks * chunk_bytes > scale_off_bytes ||
+      scale_off_bytes + (long)n_groups * 4L > slot_stride_bytes)
+    return -4;
   int nb = clamp_blocks((int)nblocks, n_chunks);
   const int nt = clamp_threads((int)nthreads);
   /* Widen the grid until the table fits: a block of cpb chunks touches at most

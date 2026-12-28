@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <string_view>
+#include <unordered_map>
 
 namespace rad {
 namespace server {
@@ -71,7 +73,7 @@ int question_options(const std::string& path, const std::string& type, const jso
         descs->push_back(criteria[i]);
     }
     q->response_order = q->options;
-    for (const json& c : criteria) q->legend.push_back(c.dump());
+    for (const json& c : criteria) q->legend.push_back(c);
     return RAD_OK;
 }
 
@@ -178,13 +180,16 @@ int parse_clef_request(const std::string& body, const OaiDeps& d, const OaiLimit
     const std::vector<int32_t> suffix =
         ids("\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\nJOINT SCHEMA DECISIONS:");
     const int64_t n = (int64_t)(prefix.size() + state.size() + schema.size() + suffix.size());
-    /* The context, or the head's own bound where that is less (abi/rad_clef.h). */
-    const int64_t cap = lim.max_ctx > 0 && lim.max_ctx < RAD_CLEF_MAX_PROMPT ? lim.max_ctx
-                                                                             : RAD_CLEF_MAX_PROMPT;
+    /* The context (leaving one slot for the discarded sampled token), or the head's own bound
+     * where that is less (abi/rad_clef.h). */
+    const int64_t head_cap = (int64_t)RAD_CLEF_MAX_PROMPT;
+    const int64_t ctx_cap = lim.max_ctx > 0 ? lim.max_ctx - 1 : head_cap;
+    const int64_t cap = std::min<int64_t>(ctx_cap, head_cap);
+    const bool limited_by_ctx = lim.max_ctx > 0 && ctx_cap <= head_cap;
     if (n > cap) {
         ApiError e = err_bad("state", "the prompt is " + std::to_string(n) + " tokens; " +
-                             (cap == lim.max_ctx ? "this deployment's context holds "
-                                                 : "clef's head takes at most ") +
+                             (limited_by_ctx ? "this deployment's context holds "
+                                             : "clef's head takes at most ") +
                              std::to_string(cap));
         e.code = "context_length_exceeded";
         e.n_prompt_tokens = n;
@@ -293,12 +298,12 @@ std::vector<int32_t> clef_score_ids(int64_t n_options) {
 
 std::vector<float> clef_logits(const std::vector<float>& scores, int64_t n_options,
                                const ClefScalars& s) {
+    if (n_options <= 0 || scores.size() != (size_t)3 * (size_t)n_options) return {};
     const double cap = std::log(100.0);
     const double ps = std::exp(std::min(s.prior_logit_scale, cap));
     const double js = std::exp(std::min(s.joint_logit_scale, cap));
     const double gate = 1.0 / (1.0 + std::exp(-s.residual_gate));
     std::vector<float> out((size_t)n_options, 0.0f);
-    if ((int64_t)scores.size() < 3 * n_options) return out;
     for (int64_t o = 0; o < n_options; ++o) {
         const double prior = scores[(size_t)o], cosine = scores[(size_t)(n_options + o)];
         const double residual = scores[(size_t)(2 * n_options + o)];
@@ -321,11 +326,16 @@ int clef_answer(const ClefQuestion& q, const std::vector<float>& logits, json* o
         peak = std::max(peak, (double)l);
     }
     std::vector<double> p;
+    p.reserve(logits.size());
     double total = 0.0;
     for (float l : logits) total += p.emplace_back(std::exp((double)l - peak));
     for (double& v : p) v /= total;
+    std::unordered_map<std::string_view, double> prob_by_option;
+    prob_by_option.reserve(q.options.size());
+    for (size_t i = 0; i < q.options.size(); ++i) prob_by_option.emplace(q.options[i], p[i]);
     auto prob = [&](const std::string& option) {
-        return p[(size_t)(std::find(q.options.begin(), q.options.end(), option) - q.options.begin())];
+        const auto it = prob_by_option.find(option);
+        return it != prob_by_option.end() ? it->second : 0.0;
     };
 
     /* systemone_answer. */
@@ -350,7 +360,7 @@ int clef_answer(const ClefQuestion& q, const std::vector<float>& logits, json* o
         for (size_t i = 0; i < q.options.size(); ++i) {
             expected += (double)i * p[i];
             top = std::max(top, p[i]);
-            legend[q.options[i]] = json::parse(q.legend[i]);
+            legend[q.options[i]] = q.legend[i];
             probs[q.options[i]] = round4(p[i]);
         }
         a["score"] = round4(expected);

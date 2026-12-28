@@ -14,9 +14,9 @@ characters (a third of that for a directory named *wikipedia*, its first eight l
 so no one source dominates. Every string field of a row longer than 20 characters is counted.
 Needs pyarrow (for parquet) and mistral_common.
 
-NemoChonk-Nano's list (2026-12-18): 11.4M tokens over eleven sources (chat, code, math,
-reasoning, tool calls, multilingual, a little Wikipedia); its top 32768 ids cover 96% of the
-model's own greedy output on the e2e prompts, an id prefix of the same size 88%.
+NemoChonk-Nano's reference list was built over 11.4M tokens across eleven sources (chat, code,
+math, reasoning, tool calls, multilingual, and Wikipedia); its top 32768 ids cover 96% of greedy
+output on the e2e prompts versus 88% for an id prefix of the same size.
 """
 import argparse
 import glob

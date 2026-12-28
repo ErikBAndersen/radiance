@@ -24,11 +24,7 @@
 #include "gen/ticket.h"
 #include "mm/processor.h"
 
-#include <atomic>
-#include <condition_variable>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -82,6 +78,9 @@ struct Request {
     int32_t  steps = 0;                 /* 0: the model's default (or its fixed schedule) */
     /* A discrete-time model's sampler and scheduler (RAD_GEN_SAMPLER_*, RAD_GEN_SCHED_*). */
     int32_t  sampler = 0, scheduler = 0;
+    /* A flow-matching schedule's terminal in place of the decl's shift_terminal (0: none), or -1
+     * for the decl's own. */
+    double   shift_terminal = -1.0;
     int32_t  n = 1;
     uint64_t seed = 0;                  /* image i draws its noise from seed + i */
     int32_t  priority = 0;              /* higher is admitted first, as a chat request's */
@@ -121,12 +120,18 @@ std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>
 double empirical_mu(int64_t tokens, int32_t steps);
 
 /* ================================================================== the beta schedule */
+/* The shift a flow model's schedule of `steps` steps is made with for an image of `tokens` latent
+ * tokens: the decl's own, or its dynamic shift's exp(mu) (mu when the shift is linear). */
+double flow_shift(const RadGeneratorDecl& d, int32_t steps, int64_t tokens);
+/* The timesteps ComfyUI's beta_scheduler reads off a table of `grid`: rint(ppf_beta(1 - i / steps,
+ * alpha, beta) * (grid - 1)) in f64, descending, consecutive repeats dropped. */
+std::vector<int64_t> beta_timesteps(int32_t steps, int64_t grid, double alpha, double beta);
 /* The n + 1 sigmas of a flow-matching model's `beta` scheduler, the last 0: ComfyUI's
  * beta_scheduler over the decl's sigma_grid table (timestep k at time_snr_shift(shift, (k + 1) /
  * sigma_grid), as ModelSamplingDiscreteFlow builds it): ts_i = rint(ppf_beta(1 - i / steps,
  * 0.6, 0.6) * (sigma_grid - 1)) in f64, consecutive repeats dropped, the table read at each.
- * `steps` 0 takes the decl's default. */
-std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps);
+ * `steps` 0 takes the decl's default; `tokens` is read by a dynamic shift. */
+std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps, int64_t tokens = 0);
 /* ComfyUI's percent_to_sigma for a flow model: time_snr_shift(shift, 1 - percent) in f64, then
  * f32, with ComfyUI's guards at percent <= 0 (1.0) and percent >= 1 (0.0) -- er_sde offsets its
  * first sigma to percent_to_sigma(1e-4) when the schedule starts at 1

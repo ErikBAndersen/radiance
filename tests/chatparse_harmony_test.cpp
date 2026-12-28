@@ -403,4 +403,53 @@ TEST(harmony_grammar_optional_space_and_unmatched_tool) {
     CHECK(rf_g.text.find("<|channel|>final") != std::string::npos);
 }
 
+TEST(harmony_malformed_json_call_before_close_stays_open_and_lenient) {
+    const json tools = sample_tools();
+    auto p = make_parser(&tools);
+    REQUIRE(p != nullptr);
+
+    const std::string reply =
+        "<|start|>assistant to=functions.get_weather<|channel|>commentary "
+        "<|constrain|>json<|message|>{\"city\":\"Par<|call|>";
+
+    bool strict1 = true, strict2 = true;
+    const ReplyMessage m1 = reply_parse(*p, reply, &strict1);
+    const ReplyMessage m2 = parse_stream_1b(*p, reply, &strict2);
+    CHECK(!strict1);
+    CHECK(!strict2);
+    REQUIRE_EQ(m1.calls.size(), (size_t)1);
+    CHECK_EQ(m1.calls[0].name, std::string("get_weather"));
+    CHECK_EQ(m1.calls[0].arguments, std::string("{\"city\":\"Par"));
+    CHECK(!m1.calls[0].closed);
+    REQUIRE_EQ(m2.calls.size(), (size_t)1);
+    CHECK_EQ(m2.calls[0].arguments, m1.calls[0].arguments);
+    CHECK(!m2.calls[0].closed);
+
+    /* Verify no CallEnd event is emitted for the malformed call, and streamed CallArgs match. */
+    auto s = p->open();
+    std::vector<ReplyEvent> ev;
+    for (size_t i = 0; i < reply.size(); ++i) s->feed(reply.substr(i, 1), &ev);
+    s->finish(&ev);
+    std::string streamed;
+    int ends = 0;
+    for (const ReplyEvent& e : ev) {
+        if (e.kind == ReplyEvent::CallArgs) streamed += e.text;
+        if (e.kind == ReplyEvent::CallEnd) ++ends;
+    }
+    CHECK_EQ(ends, 0);
+    CHECK_EQ(streamed, std::string("{\"city\":\"Par"));
+
+    /* A valid subsequent call after a malformed one still closes normally. */
+    const std::string two =
+        reply +
+        "<|start|>assistant to=functions.get_time<|channel|>commentary<|message|>{}<|call|>";
+    bool strict3 = true;
+    const ReplyMessage m3 = parse_stream_1b(*p, two, &strict3);
+    CHECK(!strict3);
+    REQUIRE_EQ(m3.calls.size(), (size_t)2);
+    CHECK(!m3.calls[0].closed);
+    CHECK(m3.calls[1].closed);
+    CHECK_EQ(m3.calls[1].arguments, std::string("{}"));
+}
+
 RAD_TEST_MAIN()

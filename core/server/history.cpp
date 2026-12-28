@@ -1,8 +1,9 @@
 /* core/server/history.cpp -- see history.h. */
 #include "server/history.h"
+#include "server/json_partial.h"
 
-#include <chrono>
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -36,8 +37,39 @@ std::string text(const json& o, const char* k) {
 }
 
 /* Four significant digits: what a chart resolves, and a third of the bytes on the wire. */
-double round4(double v) {
+void append_round4(std::string& out, double v) {
+    if (v == 0.0) v = 0.0;
     char b[32];
+    auto [p, ec] = std::to_chars(b, b + sizeof b, v, std::chars_format::general, 4);
+    if (ec == std::errc()) {
+        out.append(b, (size_t)(p - b));
+        return;
+    }
+    const int n = std::snprintf(b, sizeof b, "%.4g", v);
+    if (n > 0) out.append(b, (size_t)n);
+}
+
+void append_double(std::string& out, double v) {
+    if (!std::isfinite(v)) { out += "null"; return; }
+    if (v == 0.0) v = 0.0;
+    char b[32];
+    auto [p, ec] = std::to_chars(b, b + sizeof b, v);
+    if (ec == std::errc()) {
+        out.append(b, (size_t)(p - b));
+        return;
+    }
+    out += json(v).dump();
+}
+
+double round4(double v) {
+    if (v == 0.0) return 0.0;
+    char b[32];
+    auto [p, ec] = std::to_chars(b, b + sizeof b, v, std::chars_format::general, 4);
+    if (ec == std::errc()) {
+        double out = v;
+        auto [ep, fec] = std::from_chars(b, p, out);
+        if (fec == std::errc() && ep == p) return out;
+    }
     std::snprintf(b, sizeof b, "%.4g", v);
     return std::strtod(b, nullptr);
 }
@@ -184,7 +216,11 @@ History::Row History::model_row(const json& s, const json* prev, double dt) {
     put(row, "reqRate", std::max(0.0, (num0(s, "total_requests") - num0(p, "total_requests")) / dt));
     if (const double steps = num0(s, "steps") - num0(p, "steps"); steps > 0)
         put(row, "stepAny", (num0(s, "step_ns") - num0(p, "step_ns")) / steps / 1e6);
+    const double dm_completed = num0(s, "steps_mixed_completed") - num0(p, "steps_mixed_completed");
+    const double mixed_ns = num0(s, "step_ns_mixed") - num0(p, "step_ns_mixed");
+    if (dm_completed > 0 && mixed_ns >= 0) put(row, "stepMixed", mixed_ns / dm_completed / 1e6);
     const double ds = num0(s, "steps_decode") - num0(p, "steps_decode");
+    const double dm_steps = num0(s, "steps_mixed") - num0(p, "steps_mixed");
     if (ds > 0) put(row, "step", (num0(s, "step_ns_decode") - num0(p, "step_ns_decode")) / ds / 1e6);
     /* Acceptance is accepted over reached, summed over the draft positions that were verified. */
     {
@@ -201,7 +237,15 @@ History::Row History::model_row(const json& s, const json* prev, double dt) {
                 }
             }
             if (reached > 0) put(row, "accept", accepted / reached);
-            if (reached > 0 && ds > 0) put(row, "tokStep", 1.0 + accepted / ds);
+            /* Tokens per step over every step that carried decode rows. Each decode row emits
+             * one base token plus the draft tokens accepted for it, so the base count is the
+             * rows themselves: position 0 reached once per verify, plus rows that took no draft
+             * (`rows_unspec`). Dividing accepted alone by pure-decode steps inflated the figure
+             * whenever mixed steps ran alongside. */
+            const double decode_rows =
+                (dp->empty() ? 0.0 : std::max(0.0, num0((*dp)[0], "reached") - num0((*pp)[0], "reached"))) +
+                std::max(0.0, num0(s, "rows_unspec") - num0(p, "rows_unspec"));
+            if (reached > 0 && ds + dm_steps > 0) put(row, "tokStep", (accepted + decode_rows) / (ds + dm_steps));
         }
     }
     {
@@ -347,9 +391,8 @@ void History::Series::push(double at, const Row& row) {
     }
 }
 
-void History::Series::write(json& out, double since) const {
-    json times = json::array();
-    json cols = json::object();
+History::Series::Snapshot History::Series::snapshot(double since) const {
+    Snapshot snap;
     std::vector<size_t> at;
     const size_t n = t.size();
     if (n > 0) {
@@ -357,26 +400,83 @@ void History::Series::write(json& out, double since) const {
         /* The ring holds the hour at its fastest rate, so at one row a second it holds more than the
          * hour: only what is within kKeepS of the latest row is given. */
         const double oldest = t[(head + n - 1) % n] - (double)kKeepS;
+        at.reserve(n);
         for (size_t k = 0; k < n; ++k) {
             const size_t i = (first + k) % n;
             if (t[i] > since && t[i] > oldest) at.push_back(i);
         }
     }
-    for (size_t i : at) times.push_back(t[i]);
+    snap.t.reserve(at.size());
+    for (size_t i : at) snap.t.push_back(t[i]);
     for (const auto& [name, col] : c) {
         bool any = false;
-        for (size_t i : at) any = any || std::isfinite(col.v[i]);
-        if (!any) continue;
-        json a = json::array();
         for (size_t i : at) {
-            if (std::isfinite(col.v[i])) a.push_back(round4((double)col.v[i]));
+            if (std::isfinite(col.v[i])) { any = true; break; }
+        }
+        if (!any) continue;
+        std::vector<float> vals;
+        vals.reserve(at.size());
+        for (size_t i : at) vals.push_back(col.v[i]);
+        snap.cols.emplace_back(name, std::move(vals));
+    }
+    return snap;
+}
+
+void History::Series::Snapshot::to_json(json& out) const {
+    json times = json::array();
+    for (double ts : t) times.push_back(ts);
+    json cols_obj = json::object();
+    for (const auto& [name, vals] : cols) {
+        json a = json::array();
+        for (float v : vals) {
+            if (std::isfinite(v)) a.push_back(round4((double)v));
             else a.push_back(nullptr);
         }
-        cols[name] = std::move(a);
+        cols_obj[name] = std::move(a);
     }
     out["keep_s"] = kKeepS;
     out["t"] = std::move(times);
-    out["c"] = std::move(cols);
+    out["c"] = std::move(cols_obj);
+}
+
+std::string History::Series::Snapshot::write_body(const std::vector<json>* requests,
+                                                  const std::string& live) const {
+    std::string out;
+    out.reserve(128 + t.size() * (12 + cols.size() * 7) + live.size() +
+                (requests ? requests->size() * 128 : 0));
+    out += "{\"keep_s\":";
+    out += std::to_string(kKeepS);
+    out += ",\"t\":[";
+    for (size_t i = 0; i < t.size(); ++i) {
+        if (i) out.push_back(',');
+        append_double(out, t[i]);
+    }
+    out += "],\"c\":{";
+    for (size_t ci = 0; ci < cols.size(); ++ci) {
+        if (ci) out.push_back(',');
+        const auto& [name, vals] = cols[ci];
+        if (!json_quote_append(out, name)) out += json(name).dump();
+        out += ":[";
+        for (size_t i = 0; i < vals.size(); ++i) {
+            if (i) out.push_back(',');
+            if (std::isfinite(vals[i])) append_round4(out, (double)vals[i]);
+            else out += "null";
+        }
+        out.push_back(']');
+    }
+    out.push_back('}');
+    if (requests) {
+        out += ",\"requests\":[";
+        for (size_t i = 0; i < requests->size(); ++i) {
+            if (i) out.push_back(',');
+            out += (*requests)[i].dump();
+        }
+        out.push_back(']');
+    }
+    out += ",\"live\":";
+    out += live.empty() ? "null" : live;
+    out.push_back('}');
+    return out;
 }
 
 /* ------------------------------------------------------------------ samples */
@@ -489,64 +589,71 @@ void History::forget(const std::string& id) {
 }
 
 json History::model_since(const std::string& id, double since) const {
-    std::lock_guard<std::mutex> lk(mu_);
-    json out = json::object();
-    json reqs = json::array();
-    auto it = models_.find(id);
-    if (it == models_.end()) {
-        Series().write(out, since);
-    } else {
-        it->second.series.write(out, since);
-        if (std::isfinite(since)) {
-            const double since_ms = std::round(since * 1000.0);
-            for (const json& h : it->second.finished)
-                /* In whole milliseconds on both sides, as `at` is. */
-                if (num0(h, "at") > since_ms) reqs.push_back(h);
+    Series::Snapshot snap;
+    std::vector<json> reqs;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = models_.find(id);
+        if (it != models_.end()) {
+            snap = it->second.series.snapshot(since);
+            if (std::isfinite(since)) {
+                const double since_ms = std::round(since * 1000.0);
+                for (const json& h : it->second.finished)
+                    /* In whole milliseconds on both sides, as `at` is. */
+                    if (num0(h, "at") > since_ms) reqs.push_back(h);
+            }
         }
     }
-    out["requests"] = std::move(reqs);
+    json out = json::object();
+    snap.to_json(out);
+    json req_arr = json::array();
+    for (json& h : reqs) req_arr.push_back(std::move(h));
+    out["requests"] = std::move(req_arr);
     return out;
 }
 
 json History::fleet_since(double since) const {
-    std::lock_guard<std::mutex> lk(mu_);
+    Series::Snapshot snap;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        snap = fleet_.snapshot(since);
+    }
     json out = json::object();
-    fleet_.write(out, since);
+    snap.to_json(out);
     return out;
 }
 
-namespace {
-/* `{...}` with `"live": <text>` appended, the text spliced in as it was read. */
-std::string with_live(const json& o, const std::string& live) {
-    std::string b = o.dump();
-    b.pop_back();
-    b += ",\"live\":";
-    b += live.empty() ? "null" : live;
-    b += '}';
-    return b;
-}
-}  // namespace
-
 std::string History::model_body(const std::string& id, double since) const {
     asked_ns_.store((int64_t)rad_mono_ns(), std::memory_order_relaxed);
-    const json o = model_since(id, since);
+    Series::Snapshot snap;
+    std::vector<json> reqs;
     std::string live;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (auto it = models_.find(id); it != models_.end()) live = it->second.latest;
+        auto it = models_.find(id);
+        if (it != models_.end()) {
+            snap = it->second.series.snapshot(since);
+            if (std::isfinite(since)) {
+                const double since_ms = std::round(since * 1000.0);
+                for (const json& h : it->second.finished)
+                    if (num0(h, "at") > since_ms) reqs.push_back(h);
+            }
+            live = it->second.latest;
+        }
     }
-    return with_live(o, live);
+    return snap.write_body(&reqs, live);
 }
 
 std::string History::fleet_body(double since) const {
     asked_ns_.store((int64_t)rad_mono_ns(), std::memory_order_relaxed);
-    const json o = fleet_since(since);
+    Series::Snapshot snap;
     std::string live;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        snap = fleet_.snapshot(since);
         live = fleet_live_;
     }
-    return with_live(o, live);
+    return snap.write_body(nullptr, live);
 }
 
 }  // namespace server

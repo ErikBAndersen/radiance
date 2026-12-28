@@ -29,12 +29,25 @@
 
 namespace {
 
+uint64_t mix64(uint64_t s, uint64_t i) {
+    uint64_t x = s * 0x9E3779B97F4A7C15ull + i;
+    x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
+    return x;
+}
+
+RadTensor make_tensor(void* p, uint32_t dt, std::initializer_list<int64_t> shape) {
+    RadTensor t{};
+    t.data = p; t.dtype = dt; t.rank = (uint32_t)shape.size();
+    int i = 0;
+    for (int64_t x : shape) t.shape[i++] = x;
+    rad_tensor_pack(&t);
+    return t;
+}
+
 /* Deterministic pseudo-random fill in [-sigma, sigma]: element i under seed s. */
 std::function<float(int64_t)> hfill(uint64_t s, float sigma = 1.0f) {
     return [s, sigma](int64_t i) {
-        uint64_t x = s * 0x9E3779B97F4A7C15ull + (uint64_t)i;
-        x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
-        return ((float)(x % 2001) / 1000.0f - 1.0f) * sigma;
+        return ((float)(mix64(s, (uint64_t)i) % 2001) / 1000.0f - 1.0f) * sigma;
     };
 }
 
@@ -66,7 +79,7 @@ struct Hand {
     int oracle_opd = -1;
     std::vector<float> oracle;
     double oracle_tol = 0;
-    /* An answer neither library computes: operand `oracle_opd`'s whole buffer must hold these
+    /* An answer neither library computes: operand `want_raw_opd`'s whole buffer must hold these
      * bytes on both sides. For a case whose bytes follow from the layout by hand, so a store that
      * writes the right values to the wrong place fails even when both libraries agree. */
     int want_raw_opd = -1;
@@ -858,6 +871,28 @@ void shape_cases(std::vector<Hand>& hs) {
             .df(RAD_I4, { 5, 33 }, 53, 7.0f).idx({ 3, -1, 0, 1 })
             .vp(RAD_I4, 4, 33, 34, 54, 7.0f, true).pi("M", 4).pi("n", 33).ps("dtype", "i4");
     }
+    /* ---- had_rotate over the gated delta net's per-head output read whole, as a rotated
+     * ssm_out reads it ([T, 16, 128] as [T, 2048]): dense, then rows 2112 apart in and out, then
+     * in place; half of each head (no one row pitch) is refused. ------------------------------ */
+    {
+        const int64_t T = 5, H = 16, D = 128, n = H * D, P = n + 64;
+        auto signs = [](int64_t i) { return (i * 7) % 3 ? 1.0f : -1.0f; };
+        add(hs, "had_rotate, x a per-head [5, 16, 128] read whole", "had_rotate", 0.0)
+            .vf(RAD_BF16, { T, H, D }, { n, D, 1 }, T * n, 61).dense(RAD_I8, { 1, n }, signs)
+            .z(RAD_BF16, { T, n }).pi("M", T).pi("n", n).pi("block", 512).pi("inverse", 0)
+            .ps("dtype", "bf16");
+        add(hs, "had_rotate, x and y per-head, rows 2112 apart, inverse", "had_rotate", 0.0)
+            .vf(RAD_BF16, { T, H, D }, { P, D, 1 }, T * P, 62).dense(RAD_I8, { 1, n }, signs)
+            .vf(RAD_BF16, { T, H, D }, { P, D, 1 }, T * P, 63, true).pi("M", T).pi("n", n)
+            .pi("block", 512).pi("inverse", 1).ps("dtype", "bf16");
+        add(hs, "had_rotate in place over a per-head view, rows 2112 apart", "had_rotate", 0.0)
+            .vf(RAD_BF16, { T, H, D }, { P, D, 1 }, T * P, 64).dense(RAD_I8, { 1, n }, signs)
+            .alias(0).pi("M", T).pi("n", n).pi("block", 512).pi("inverse", 0).ps("dtype", "bf16");
+        add(hs, "had_rotate refuses half of each head (no one row pitch)", "had_rotate", 0.0)
+            .vf(RAD_BF16, { T, H, D / 2 }, { n, D, 1 }, T * n, 65).none()
+            .z(RAD_BF16, { T, n / 2 }).pi("M", T).pi("n", n / 2).pi("block", 512)
+            .pi("inverse", 0).ps("dtype", "bf16").refuses(RAD_E_STRIDE);
+    }
 }
 
 /* Raw i8 latent rows contain two f16 scales, which a homogeneous integer fill cannot draw.
@@ -1333,14 +1368,6 @@ bool anchor_replays_per_candidate(const Check& ck, int64_t K, int64_t V, int64_t
             st_an[(size_t)((n * PAGES + win_sched[0] + 2) * blk + i)] = x;
             st_one[(size_t)((n * PAGES + win_sched[0] + 2) * blk + i)] = x;
         }
-    auto tensor = [](void* p, uint32_t dt, std::initializer_list<int64_t> shape) {
-        RadTensor t{};
-        t.data = p; t.dtype = dt; t.rank = (uint32_t)shape.size();
-        int i = 0;
-        for (int64_t x : shape) t.shape[i++] = x;
-        rad_tensor_pack(&t);
-        return t;
-    };
     std::vector<float> alog = { -2.0f, -1.75f }, dtb = { -1.0f, -0.5f }, nw((size_t)V);
     for (int64_t e = 0; e < V; ++e) nw[(size_t)e] = 1.0f + 0.01f * (float)(e % 9);
     std::vector<int32_t> cu = { 0, (int32_t)QL, (int32_t)(2 * QL) }, idx_pc((size_t)(N * QL));
@@ -1365,14 +1392,20 @@ bool anchor_replays_per_candidate(const Check& ck, int64_t K, int64_t V, int64_t
                       int64_t idx_w, std::vector<int32_t>& na, const char* form,
                       std::vector<float>& o) {
             RadTensor t[16] = {
-                tensor(q.data(), RAD_F32, { T, 1, K }), tensor(k.data(), RAD_F32, { T, 1, K }),
-                tensor(v.data(), RAD_F32, { T, H, V }), tensor(a.data(), RAD_F32, { T, H }),
-                tensor(b.data(), RAD_F32, { T, H }), tensor(alog.data(), RAD_F32, { H }),
-                tensor(dtb.data(), RAD_F32, { H }),
-                tensor(st.data(), RAD_F32, { slots, H, V, K }),
-                tensor(idx.data(), RAD_I32, { N, idx_w }), tensor(na.data(), RAD_I32, { N }),
-                tensor(cu.data(), RAD_I32, { N + 1 }), tensor(z.data(), RAD_F32, { T, H, V }),
-                tensor(nw.data(), RAD_F32, { V }), tensor(o.data(), RAD_F32, { T, H, V }),
+                make_tensor(q.data(), RAD_F32, { T, 1, K }),
+                make_tensor(k.data(), RAD_F32, { T, 1, K }),
+                make_tensor(v.data(), RAD_F32, { T, H, V }),
+                make_tensor(a.data(), RAD_F32, { T, H }),
+                make_tensor(b.data(), RAD_F32, { T, H }),
+                make_tensor(alog.data(), RAD_F32, { H }),
+                make_tensor(dtb.data(), RAD_F32, { H }),
+                make_tensor(st.data(), RAD_F32, { slots, H, V, K }),
+                make_tensor(idx.data(), RAD_I32, { N, idx_w }),
+                make_tensor(na.data(), RAD_I32, { N }),
+                make_tensor(cu.data(), RAD_I32, { N + 1 }),
+                make_tensor(z.data(), RAD_F32, { T, H, V }),
+                make_tensor(nw.data(), RAD_F32, { V }),
+                make_tensor(o.data(), RAD_F32, { T, H, V }),
                 RadTensor{}, RadTensor{} };
             RadParam p[] = { { "q_len", RAD_P_INT, QL, 0, nullptr, 0 },
                              { "head_k", RAD_P_INT, K, 0, nullptr, 0 },
@@ -1532,12 +1565,6 @@ RadEncoding encoding(const Form& f) {
     return e;
 }
 
-uint64_t mix(uint64_t s, uint64_t i) {
-    uint64_t x = s * 0x9E3779B97F4A7C15ull + i;
-    x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
-    return x;
-}
-
 /* One expert's planes, in encoding order, dense in their own elements. */
 struct Planes {
     std::vector<uint8_t> p[RAD_ENC_MAX_PLANES];
@@ -1559,12 +1586,12 @@ Planes draw(const Form& f, const RadEncoding& e, int64_t n, int64_t k, uint64_t 
     for (int64_t r = 0; r < n; ++r)
         for (int64_t c = 0; c < k; ++c)
             rad_store_code(w.p[ic].data() + r * rbc, e.plane[ic].dtype, c,
-                           (int)(mix(seed, (uint64_t)(r * k + c)) % (1u << f.bits)));
+                           (int)(mix64(seed, (uint64_t)(r * k + c)) % (1u << f.bits)));
     /* E4M3 scales over four binades, as the shipped experts' under 2^-13; bf16 at their size. */
     const int64_t sc = w.cols[is];
     for (int64_t r = 0; r < n; ++r)
         for (int64_t c = 0; c < sc; ++c) {
-            const float u = (float)(mix(seed + 1, (uint64_t)(r * sc + c)) % 1000) / 1000.0f;
+            const float u = (float)(mix64(seed + 1, (uint64_t)(r * sc + c)) % 1000) / 1000.0f;
             const float v = f.sdt == RAD_F8E4M3 ? std::ldexp(1.0f + u, (int)(r + c) % 4 - 2)
                                                 : 0.0005f + 0.002f * u;
             rad_store_f32(w.p[is].data() + r * rad_enc_row_bytes(f.sdt, sc), f.sdt, c, v);
@@ -1779,7 +1806,7 @@ int run_case(const Check& ck, const Case& cs) {
     std::vector<uint8_t> aq((size_t)(AR * K)), asb((size_t)(AR * SG * 4)), yb((size_t)(T * N * 2));
     for (int64_t i = 0; i < AR * K; ++i)
         rad_store_f32(aq.data(), RAD_F8E4M3, i,
-                      ((float)(mix(77, (uint64_t)i) % 2001) / 1000.0f - 1.0f) * 6.0f);
+                      ((float)(mix64(77, (uint64_t)i) % 2001) / 1000.0f - 1.0f) * 6.0f);
     for (int64_t i = 0; i < AR * SG; ++i)
         rad_store_f32(asb.data(), RAD_F32, i, 0.01f + 0.004f * (float)(i % 9));
     for (int64_t i = 0; i < T * N; ++i) rad_store_f32(yb.data(), RAD_BF16, i, 7.0f);
@@ -1787,13 +1814,6 @@ int run_case(const Check& ck, const Case& cs) {
     for (int64_t i = 0; i < T; ++i) ((int32_t*)sb.data())[i] = (int32_t)sorted[(size_t)i];
     for (int64_t i = 0; i <= ne; ++i) ((int32_t*)ob.data())[i] = (int32_t)offs[(size_t)i];
 
-    auto tensor = [](void* d, uint32_t dt, std::vector<int64_t> shape) {
-        RadTensor t{};
-        t.data = d; t.dtype = dt; t.rank = (uint32_t)shape.size();
-        for (size_t i = 0; i < shape.size(); ++i) t.shape[i] = shape[i];
-        rad_tensor_pack(&t);
-        return t;
-    };
     /* Guarded copies, one set a run. */
     struct Io { GBuf a, as, s, o, y; };
     auto make_io = [&](Io& io) {
@@ -1801,13 +1821,13 @@ int run_case(const Check& ck, const Case& cs) {
     };
     auto launch = [&](const RadKernelInfo* k, Io& io, const RadTensor* tabs) {
         std::vector<RadTensor> t((size_t)(nc == 4 ? 13 : 9));
-        t[0] = tensor(io.a.data(), RAD_F8E4M3, { AR, K });
-        t[1] = tensor(io.as.data(), RAD_F32, { AR, SG });
+        t[0] = make_tensor(io.a.data(), RAD_F8E4M3, { AR, K });
+        t[1] = make_tensor(io.as.data(), RAD_F32, { AR, SG });
         t[2] = tabs[0]; t[3] = tabs[1];
-        t[4] = tensor(io.s.data(), RAD_I32, { T });
-        t[5] = tensor(io.o.data(), RAD_I32, { ne + 1 });
+        t[4] = make_tensor(io.s.data(), RAD_I32, { T });
+        t[5] = make_tensor(io.o.data(), RAD_I32, { ne + 1 });
         for (int q = 1; q < nc; ++q) { t[(size_t)(4 + 2 * q)] = tabs[2 * q]; t[(size_t)(5 + 2 * q)] = tabs[2 * q + 1]; }
-        t.back() = tensor(io.y.data(), RAD_BF16, { T, N });
+        t.back() = make_tensor(io.y.data(), RAD_BF16, { T, N });
         RadArgs a{};
         a.t = t.data(); a.n_t = (int)t.size(); a.p = p.data(); a.n_p = (int)p.size();
         a.world_size = 1;
@@ -1870,8 +1890,8 @@ int run_case(const Check& ck, const Case& cs) {
                                       rad_load_f32(w.p[is].data() + r * rbs, f.sdt, c) * lv);
                 }
             }
-            tabs[2 * q] = tensor(lc[(size_t)q].data(), RAD_F8E4M3, { nq, n, k });
-            tabs[2 * q + 1] = tensor(ls[(size_t)q].data(), RAD_BF16, { nq, n, sg });
+            tabs[2 * q] = make_tensor(lc[(size_t)q].data(), RAD_F8E4M3, { nq, n, k });
+            tabs[2 * q + 1] = make_tensor(ls[(size_t)q].data(), RAD_BF16, { nq, n, sg });
         }
         Io il;
         make_io(il);
@@ -2087,41 +2107,25 @@ void gen_cases(std::vector<Hand>& hs) {
                 .df(dt, { 40, 7 }, 220, true).pi("M", 13).pi("n", 7).pi("stride", 10)
                 .ps("dtype", dn);
         }
+        for (int renorm : { 0, 1 })
         for (const int64_t n : { 64, 37 }) {
             /* Entry 0 guided against entry 1 (a negative conditioning: pair -2, its lane left as it
              * is), with a preview and a repaint; entry 2 unguided with a repaint; entry 3
              * unguided, neither. */
             static const uint32_t kSeeds[8] = { 3u, 0u, 4u, 0u, 5u, 9u, 0xfffffffeu, 2u };
-            add(hs, ("guided, parked, repainted, previewed, n " + std::to_string(n) + sfx).c_str(),
-                   "flow_euler", 0.0).df(dt, { 17, n }, 221)
-                .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.8f - 0.1f * (float)i; })
-                .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.55f - 0.1f * (float)i; })
-                .fc(RAD_F32, { 4 }, 3.5f).idx({ 1, -2, -1, -1 })
-                .idx({ 0, 1, 2, 3 }).idx({ 6, 0, 2, 0 }).raw(RAD_U32, { 8 }, kSeeds)
-                .idx({ 0, 5, 10, 13, 17 }).df(dt, { 24, n }, 222)
-                .dense(RAD_F32, { 24 }, [](int64_t i) { return 0.25f * (float)(i % 5); })
-                .df(dt, { 24, n }, 223, true).df(dt, { 24, n }, 224, true).pi("M", 17).pi("n", n)
-                .pi("stride", 6).ps("dtype", dn);
-        }
-        for (const int64_t n : { 64, 37 }) {
-            static const uint32_t kSeeds[8] = { 3u, 0u, 4u, 0u, 5u, 9u, 0xfffffffeu, 2u };
-            Hand h(("guided renorm 1, parked, repainted, previewed, n " + std::to_string(n) + sfx).c_str(),
-                   "flow_euler", 0.0);
-            h.dense(dt, { 17, n }, hfill(221))
+            const std::string nm = std::string(renorm ? "guided renorm 1" : "guided") +
+                                   ", parked, repainted, previewed, n " + std::to_string(n) + sfx;
+            Hand& h = add(hs, nm.c_str(), "flow_euler", 0.0);
+            h.df(dt, { 17, n }, 221)
              .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.8f - 0.1f * (float)i; })
              .dense(RAD_F32, { 4 }, [](int64_t i) { return 0.55f - 0.1f * (float)i; })
-             .dense(RAD_F32, { 4 }, [](int64_t) { return 3.5f; })
-             .idx({ 1, -2, -1, -1 })
-             .idx({ 0, 1, 2, 3 })
-             .idx({ 6, 0, 2, 0 })
-             .raw(RAD_U32, { 8 }, kSeeds)
-             .idx({ 0, 5, 10, 13, 17 })
-             .dense(dt, { 24, n }, hfill(222))
+             .fc(RAD_F32, { 4 }, 3.5f).idx({ 1, -2, -1, -1 })
+             .idx({ 0, 1, 2, 3 }).idx({ 6, 0, 2, 0 }).raw(RAD_U32, { 8 }, kSeeds)
+             .idx({ 0, 5, 10, 13, 17 }).df(dt, { 24, n }, 222)
              .dense(RAD_F32, { 24 }, [](int64_t i) { return 0.25f * (float)(i % 5); })
-             .dense(dt, { 24, n }, hfill(223), true)
-             .dense(dt, { 24, n }, hfill(224), true)
-             .pi("M", 17).pi("n", n).pi("stride", 6).ps("dtype", dn).pi("renorm", 1);
-            hs.push_back(std::move(h));
+             .df(dt, { 24, n }, 223, true).df(dt, { 24, n }, 224, true).pi("M", 17).pi("n", n)
+             .pi("stride", 6).ps("dtype", dn);
+            if (renorm) h.pi("renorm", 1);
         }
 
         /* ---- flow_sampler: the flow step, each entry by its own sampler. Four entries of four rows:
@@ -2168,6 +2172,21 @@ void gen_cases(std::vector<Hand>& hs) {
                 1, 0, RAD_OK);
             one(("dpmpp_2m refused" + sfx).c_str(), 64, 2, 0, RAD_E_UNSUPPORTED);
             one(("repaint refused" + sfx).c_str(), 64, 0, 2, RAD_E_UNSUPPORTED);
+            /* The repaint, every sampler; the velocity bf16 whatever the lanes hold. */
+            Hand h(("repaint, bf16 velocity, n 37" + sfx).c_str(), "flow_sampler", 0.0);
+            h.df(RAD_BF16, { 12, 37 }, 221)
+             .dense(RAD_F32, { 3 }, [&](int64_t i) { return sg[(size_t)i]; })
+             .dense(RAD_F32, { 3 }, [&](int64_t i) { return i == 1 ? 0.05f : sgn[(size_t)i]; })
+             .dense(RAD_F32, { 3 }, [&](int64_t i) { return sgp[(size_t)i]; })
+             .dense(RAD_F32, { 3 }, [&](int64_t i) { return spp[(size_t)i]; })
+             .dense(RAD_F32, { 3 }, [](int64_t) { return 1.0f; })
+             .idx({ -1, -1, -1 }).idx({ 0, 1, 2 }).idx({ 2, 2, 2 }).raw(RAD_U32, { 6 }, kSeeds)
+             .idx({ 0, 1, 3 }).idx({ 0, 1, 2 }).idx({ 0, 4, 8, 12 })
+             .df(dt, { 18, 37 }, 222, true).df(RAD_F32, { 36, 37 }, 225, true).none()
+             .df(RAD_BF16, { 18, 37 }, 226)
+             .dense(RAD_F32, { 18 }, [](int64_t i) { return 0.25f * (float)(i % 5); })
+             .pi("n", 37).pi("stride", 6).ps("dtype", dn);
+            hs.push_back(std::move(h));
         }
         {
             Hand h(("non-i8 q refused" + sfx).c_str(), "rms_mod_had_quant_i8g", 0.0);
@@ -2506,7 +2525,6 @@ void wan_cases(std::vector<Hand>& hs) {
 }
 
 void video_cases(std::vector<Hand>& hs) {
-    const auto zero = [](int64_t) { return 0.0f; };
     for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
         const char* dn = dt == RAD_F32 ? "f32" : "bf16";
         const std::string sfx = std::string(", ") + dn;
@@ -2623,6 +2641,40 @@ void video_cases(std::vector<Hand>& hs) {
         .view(RAD_F32, { 3, 40 }, { 64, 1 }, 192, [](int64_t) { return -7.0f; }, true)
         .pi("M", 40).pi("T", 2).pi("H", 3).pi("W", 4).pi("period", 27)
         .pf("scale", 6.283185307179586);
+
+    /* ---- Sol VAE decoder ops over a 5 x 3 x 5 block with shifted windows and globals ------- */
+    for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
+        const char* dn = dt == RAD_F32 ? "f32" : "bf16";
+        const std::string sfx = std::string(", ") + dn;
+        const int64_t frames = 5, H = 3, W = 5, vox = frames * H * W, R = vox + 5, n = 37;
+        const int64_t nw = 12;   /* 2 time bands (tshift=2) x 2 h bands x 3 w bands (win=2, shift=1) */
+        add(hs, ("5 x 3 x 5 voxel rows + 4 regs + zero" + sfx).c_str(), "sol_gather", 0.0)
+            .df(dt, { vox, n }, 437).df(dt, { 4, n }, 438).idx({ frames, H, W })
+            .df(dt, { R, n }, 439, true).pi("M", R).pi("n", n).ps("dtype", dn);
+        add(hs, ("5 x 3 x 5 shifted window perm with globals" + sfx).c_str(), "sol_perm", 0.0)
+            .df(dt, { R, n }, 440).idx({ frames, H, W })
+            .df(dt, { vox + 5 * nw, n }, 441, true).pi("M", vox + 5 * nw).pi("n", n)
+            .pi("win", 2).ps("dtype", dn).pi("shift", 1).pi("tshift", 2).pi("globals", 1);
+        add(hs, ("5 x 3 x 5 shifted window unperm with globals" + sfx).c_str(), "sol_unperm", 0.0)
+            .df(dt, { vox + 5 * nw, n }, 442).idx({ frames, H, W })
+            .df(dt, { vox, n }, 443, true).pi("M", vox).pi("n", n)
+            .pi("win", 2).ps("dtype", dn).pi("shift", 1).pi("tshift", 2).pi("globals", 1);
+        add(hs, ("per-head qkv triples to global thirds" + sfx).c_str(), "sol_qkv_perm", 0.0)
+            .df(dt, { 7, 3 * 4 * 16 }, 444).df(dt, { 7, 3 * 4 * 16 }, 445, true)
+            .pi("M", 7).pi("head_dim", 16).pi("n_head", 4);
+        add(hs, ("2 x 2 x 3 unpatchify trimming first 3 frames" + sfx).c_str(), "sol_stitch", 0.0)
+            .df(dt, { 2 * 2 * 3 + 5, 3 * 4 * 2 * 2 }, 446, 2.0f).idx({ 2, 2, 3 })
+            .z(RAD_U8, { (2 * 4 - 3) * 4 * 6, 3 }).pi("M", (2 * 4 - 3) * 4 * 6)
+            .pi("scale", 2).pi("pt", 4).ps("mean", "0.485 0.456 0.406")
+            .ps("std", "0.229 0.224 0.225");
+    }
+    add(hs, "5 x 3 x 5 shifted window positions into a [3, 80] view", "sol_pos3", 0.0)
+        .idx({ 5, 3, 5 })
+        .view(RAD_F32, { 3, 80 }, { 96, 1 }, 288, [](int64_t) { return -7.0f; }, true)
+        .pi("M", 80).pi("win", 2).pf("scale", 6.283185307179586).pi("shift", 1).pi("tshift", 2);
+    add(hs, "5 x 3 x 5 shifted window cu with globals", "sol_wcu", 0.0)
+        .idx({ 5, 3, 5 }).z(RAD_I32, { 13 })
+        .pi("M", 13).pi("win", 2).pi("shift", 1).pi("tshift", 2).pi("globals", 1);
 }
 
 /* ================================================================== the latent upscaler */
@@ -2635,7 +2687,6 @@ void video_cases(std::vector<Hand>& hs) {
  * zero error, libref's arithmetic bit for bit; the convolution's GEMM and the norm's statistics
  * sum in another order and are held to the tolerance table. */
 void upscaler_cases(std::vector<Hand>& hs) {
-    const auto zero = [](int64_t) { return 0.0f; };
     for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
         const char* dn = dt == RAD_F32 ? "f32" : "bf16";
         const uint32_t other = dt == RAD_F32 ? (uint32_t)RAD_BF16 : (uint32_t)RAD_F32;
@@ -3603,6 +3654,13 @@ void kvstream_cases(std::vector<Hand>& hs) {
                        { 0, 3, 5 }, { 0, 1, 2 });
         hs.push_back(std::move(h));
     }
+    auto le_i32 = [](std::initializer_list<int32_t> vs) {
+        std::vector<uint8_t> out;
+        out.reserve(vs.size() * 4);
+        for (int32_t v : vs)
+            for (int b = 0; b < 4; ++b) out.push_back((uint8_t)(((uint32_t)v >> (8 * b)) & 0xff));
+        return out;
+    };
     /* The store's claim, pinned: four tokens fill blocks 0 and 1, nothing is resident, and every
      * slot is free. Each block's first row takes the slot its own id names while blocks 2 and 3,
      * past the ring, stay the resolve's. */
@@ -3610,10 +3668,7 @@ void kvstream_cases(std::vector<Hand>& hs) {
         Hand h = store("a fresh block claims its identity slot", 4, 2, 2, 2, 4,
                        { 0, 1, 2, 3 }, { -1, -1, -1, -1 }, RAD_I8, { -1, -1, -1, -1 });
         h.expect(4, { 0, 1, -1, -1 });
-        std::vector<uint8_t> sbb;
-        for (int32_t v : std::vector<int32_t>{ 0, 1, -1, -1 })
-            for (int b = 0; b < 4; ++b) sbb.push_back((uint8_t)(((uint32_t)v >> (8 * b)) & 0xff));
-        h.expect_bytes(6, sbb);
+        h.expect_bytes(6, le_i32({ 0, 1, -1, -1 }));
         hs.push_back(std::move(h));
     }
     /* Only a block's FIRST row claims: token 1 is block 0's second row, so the ring must not take
@@ -3622,10 +3677,7 @@ void kvstream_cases(std::vector<Hand>& hs) {
         Hand h = store("only a block's first row claims", 4, 2, 2, 2, 4,
                        { 1, 2 }, { -1, -1, -1, -1 }, RAD_I8, { -1, -1, -1, -1 });
         h.expect(4, { -1, 1, -1, -1 });
-        std::vector<uint8_t> sbb;
-        for (int32_t v : std::vector<int32_t>{ -1, 1, -1, -1 })
-            for (int b = 0; b < 4; ++b) sbb.push_back((uint8_t)(((uint32_t)v >> (8 * b)) & 0xff));
-        h.expect_bytes(6, sbb);
+        h.expect_bytes(6, le_i32({ -1, 1, -1, -1 }));
         hs.push_back(std::move(h));
     }
     /* A taken identity slot is not stolen by the store; block 1 claims. */
@@ -3633,10 +3685,7 @@ void kvstream_cases(std::vector<Hand>& hs) {
         Hand h = store("a taken identity slot is not stolen", 2, 2, 2, 1, 2,
                        { 0, 1, 2, 3 }, { -1, -1 }, RAD_I8, { 3, -1 });
         h.expect(4, { -1, 1 });
-        std::vector<uint8_t> sbb;
-        for (int32_t v : std::vector<int32_t>{ 3, 1 })
-            for (int b = 0; b < 4; ++b) sbb.push_back((uint8_t)(((uint32_t)v >> (8 * b)) & 0xff));
-        h.expect_bytes(6, sbb);
+        h.expect_bytes(6, le_i32({ 3, 1 }));
         hs.push_back(std::move(h));
     }
     /* The mirror's exact bytes, laid out by hand: four tokens fill both blocks at both offsets
@@ -3884,9 +3933,7 @@ std::vector<float> oracle_gemm(const std::vector<float>& a, int64_t acols,
 
 /* Deterministic integer in [lo, hi] for element i under seed s. */
 int64_t hint(uint64_t s, int64_t i, int64_t lo, int64_t hi) {
-    uint64_t x = s * 0x9E3779B97F4A7C15ull + (uint64_t)i;
-    x ^= x >> 31; x *= 0xBF58476D1CE4E5B9ull; x ^= x >> 29;
-    return lo + (int64_t)(x % (uint64_t)(hi - lo + 1));
+    return lo + (int64_t)(mix64(s, (uint64_t)i) % (uint64_t)(hi - lo + 1));
 }
 
 /* A case whose joined weight did not build is a failure of the case, reported as one. */
@@ -3895,7 +3942,10 @@ struct Broken {
 };
 
 void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
-    const auto zero = [](int64_t) { return 0.0f; };
+    if (!ck.only_op.empty() && ck.only_op != "embed_lookup" && ck.only_op != "logits_gemm" &&
+        ck.only_op != "logit_rerank" && ck.only_op != "hc_read" && ck.only_op != "mtp_enter" &&
+        ck.only_op != "gemm_nt_q")
+        return;
     auto rp = [](std::initializer_list<std::pair<const char*, long long>> ints,
                  std::initializer_list<std::pair<const char*, const char*>> strs) {
         std::vector<RadParam> p;
@@ -3950,10 +4000,8 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
                 Hand h(nm.c_str(), "logits_gemm", ad == RAD_F32 ? 2e-5 : 8e-3);
                 h.dense(ad, { M, K }, [&a](int64_t t) { return a[(size_t)t]; });
                 h.joined(jdt, { N, K }, j);
-                h.z(RAD_F32, { M, N }).pi("M", M).pi("n_vocab", N).pi("n_embd", K).ps("dtype", adt);
-                h.oracle_opd = 2;
-                h.oracle = oracle_gemm(a, K, W, M, N, K, [](int64_t) { return 0; });
-                h.oracle_tol = 1e-5;
+                h.z(RAD_F32, { M, N }).pi("M", M).pi("n_vocab", N).pi("n_embd", K).ps("dtype", adt)
+                 .with_oracle(2, oracle_gemm(a, K, W, M, N, K, [](int64_t) { return 0; }), 1e-5);
                 hs.push_back(std::move(h));
             }
 
@@ -4223,11 +4271,9 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
             /* The oracle reads the codes untransformed, as the GEMM does: a ParoQuant weight's
              * rotation is the activation's. */
             const int64_t e1 = pb1 ? pb1 : N, e2 = pb2 ? pb2 : N;
-            h.oracle_opd = 4;
-            h.oracle = oracle_gemm(af, AC, core_decode(w), M, N, K, [e1, e2, K](int64_t n) {
+            h.with_oracle(4, oracle_gemm(af, AC, core_decode(w), M, N, K, [e1, e2, K](int64_t n) {
                 return (n < e1 ? 0 : n < e2 ? 1 : 2) * K;
-            });
-            h.oracle_tol = gd.act == 3 ? 1e-7 : 6e-3;
+            }), gd.act == 3 ? 1e-7 : 6e-3);
             hs.push_back(std::move(h));
         }
 
@@ -4559,7 +4605,6 @@ void encoder_cases(std::vector<Hand>& hs) {
  * ended lane; codes as a block of a wider plane; and refusals that must write nothing. Everything
  * but the convolutions and snake is held to zero error. */
 void audio_cases(std::vector<Hand>& hs) {
-    const auto zero = [](int64_t) { return 0.0f; };
     for (const uint32_t dt : { (uint32_t)RAD_F32, (uint32_t)RAD_BF16 }) {
         const char* dn = dt == RAD_F32 ? "f32" : "bf16";
         const std::string sfx = std::string(", ") + dn;
@@ -5280,8 +5325,8 @@ bool hand_cases(const Check& ck) {
     std::vector<Hand> hs;
     shape_cases(hs);
     mla_latent_cases(hs);
-    mla_sparse_i8_cases(hs);
-    mqa_sparse_fp8_cases(hs);
+    if (ck.only_op.empty() || ck.only_op == "mla_attn_sparse") mla_sparse_i8_cases(hs);
+    if (ck.only_op.empty() || ck.only_op == "mqa_attn_sparse") mqa_sparse_fp8_cases(hs);
     format_cases(hs);
     anchor_cases(hs);
     gdn_tree_cases(hs);

@@ -158,12 +158,30 @@ __device__ __forceinline__ void halo_gemm_wa8_nt_m64_body(
     }
 
     constexpr int bpg = GRP / KPB;
+    // Small-window power-of-two channel rotation across the 4 KiB (16 ch x 256 B) Strix Halo
+    // DRAM interleave period while keeping activation A L2-local. For w4a8, gswz keys on
+    // (nt0 >> 2) so NPW in {1, 2, 4} (multi_user_point) stays byte-identical, while bswz
+    // permutes the two 512 B sub-blocks inside exact int32 g_acc (bit-identical).
+    constexpr int max_gmask = (Bits == 8) ? 1 : (Bits == 4 ? 3 : 7);
+    const int gpow = (groups & -groups) - 1;
+    const int gmask = gpow < max_gmask ? gpow : max_gmask;
+    const int ksh = (Bits == 8) ? 0
+                  : (Bits == 4) ? (gmask == 1 ? 1 : 0)
+                  : (gmask == 1 ? 2 : (gmask == 3 ? 1 : 0));
+    const int ngrp = (Bits == 4) ? (nt0 >> 2) : (nt0 / NPW);
+    const int gswz = (ngrp ^ (ksplit >> ksh)) & gmask;
+    const int bswz = (Bits == 4) ? ((((nt0 / NPW) >> 1) ^ (ksplit >> 2)) & 1) : 0;
 
     for (int g = 0; g < groups; g++) {
+      const int gp = g ^ gswz;
+      halo_ga2 pag[MT];
+#pragma unroll
+      for (int i = 0; i < MT; i++) pag[i] = pa[i] + (size_t)gp * (GRP / 8);
+
       float sc[NPW];
       unsigned zb[NPW];
       if constexpr (Bits == 2) {
-        const int kb = kbase / GRP + g;
+        const int kb = kbase / GRP + gp;
         const unsigned* Ws32 = (const unsigned*)Ws;
 #pragma unroll
         for (int j = 0; j < NPW; j++) {
@@ -177,9 +195,9 @@ __device__ __forceinline__ void halo_gemm_wa8_nt_m64_body(
         for (int j = 0; j < NPW; j++) {
           if constexpr (Bits == 4)
             sc[j] = __half2float(__ushort_as_half(
-                (unsigned short)(ps4[j][(size_t)g * 16] & 0xFFFFu)));
+                (unsigned short)(ps4[j][(size_t)gp * 16] & 0xFFFFu)));
           else
-            sc[j] = __half2float(__ushort_as_half(ps8[j][(size_t)g * 16]));
+            sc[j] = __half2float(__ushort_as_half(ps8[j][(size_t)gp * 16]));
         }
       }
 
@@ -189,11 +207,11 @@ __device__ __forceinline__ void halo_gemm_wa8_nt_m64_body(
 #pragma unroll
         for (int j = 0; j < NPW; j++) {
           const float nz = __half2float(__ushort_as_half(
-              (unsigned short)(ps4[j][(size_t)g * 16] >> 16)));
+              (unsigned short)(ps4[j][(size_t)gp * 16] >> 16)));
           z16[j] = 16.f * (-nz - 1024.f);
         }
         const int Mpad = ((M + 15) / 16) * 16;
-        const size_t gi = (size_t)(kbase / GRP + g) * Mpad;
+        const size_t gi = (size_t)(kbase / GRP + gp) * Mpad;
 #pragma unroll
         for (int i = 0; i < MT; i++) {
           int rb = (mt0 + i) * 16;
@@ -213,7 +231,7 @@ __device__ __forceinline__ void halo_gemm_wa8_nt_m64_body(
 
       v8i g_acc[NPW][MT];
       if constexpr (Bits == 2) {
-        const int kb = kbase / GRP + g;
+        const int kb = kbase / GRP + gp;
         uint4 wlo[NPW], whi[NPW];
 #pragma unroll
         for (int j = 0; j < NPW; j++) loadW2(Wq, tt[j], kb, lane, kpb, wlo[j], whi[j]);
@@ -221,7 +239,7 @@ __device__ __forceinline__ void halo_gemm_wa8_nt_m64_body(
         for (int u = 0; u < 8; u++) {
           v4i afrag[MT];
 #pragma unroll
-          for (int i = 0; i < MT; i++) afrag[i] = fragA8(pa[i], u, lane);
+          for (int i = 0; i < MT; i++) afrag[i] = fragA8(pag[i], u, lane);
 #pragma unroll
           for (int j = 0; j < NPW; j++) {
             const v4i bfrag = fragW2(wlo[j], whi[j], u, zb[j]);
@@ -234,25 +252,25 @@ __device__ __forceinline__ void halo_gemm_wa8_nt_m64_body(
       } else if constexpr (Bits == 4) {
 #pragma unroll
         for (int b = 0; b < bpg; b++) {
+          const int bp = b ^ bswz;
           uint4v wv[NPW];
 #pragma unroll
           for (int j = 0; j < NPW; j++) {
-            const size_t o = (size_t)(g * bpg + b) * WAVE32;
+            const size_t o = (size_t)(gp * bpg + bp) * WAVE32;
             wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
           }
 #pragma unroll
           for (int s = 0; s < 4; s++) {
-            const int u = b * 4 + s;
             v4i afrag[MT];
 #pragma unroll
-            for (int i = 0; i < MT; i++) afrag[i] = fragA8(pa[i], u, lane);
+            for (int i = 0; i < MT; i++) afrag[i] = fragA8(pag[i] + bp * (KPB / 8), s, lane);
 #pragma unroll
             for (int j = 0; j < NPW; j++) {
               const v4i bfrag = dequant4_step(wv[j][s], lane);
 #pragma unroll
               for (int i = 0; i < MT; i++)
-                g_acc[j][i] = (u == 0) ? mmai<!ASYM>(afrag[i], bfrag, (v8i)(0))
-                                       : mmai<!ASYM>(afrag[i], bfrag, g_acc[j][i]);
+                g_acc[j][i] = (b == 0 && s == 0) ? mmai<!ASYM>(afrag[i], bfrag, (v8i)(0))
+                                                 : mmai<!ASYM>(afrag[i], bfrag, g_acc[j][i]);
             }
           }
         }
@@ -261,13 +279,13 @@ __device__ __forceinline__ void halo_gemm_wa8_nt_m64_body(
 #pragma unroll
         for (int u = 0; u < 2 * bpg; u++)
 #pragma unroll
-          for (int i = 0; i < MT; i++) afg[u][i] = fragA8(pa[i], u, lane);
+          for (int i = 0; i < MT; i++) afg[u][i] = fragA8(pag[i], u, lane);
 #pragma unroll
         for (int b = 0; b < bpg; b++) {
           uint4v wv[NPW];
 #pragma unroll
           for (int j = 0; j < NPW; j++) {
-            const size_t o = (size_t)(g * bpg + b) * WAVE32;
+            const size_t o = (size_t)(gp * bpg + b) * WAVE32;
             wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
           }
 #pragma unroll
@@ -297,8 +315,6 @@ __device__ __forceinline__ void halo_gemm_wa8_nt_m64_body(
             if constexpr (Bits == 4 && ASYM) t -= z16[j] * asum[i][e];
             acc[j][i][e] = fmaf(t, sc[j], acc[j][i][e]);
           }
-#pragma unroll
-      for (int i = 0; i < MT; i++) pa[i] += GRP / 8;
     }
   }
 
