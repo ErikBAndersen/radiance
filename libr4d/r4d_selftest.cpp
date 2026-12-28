@@ -43216,7 +43216,7 @@ static void device_phase(const Plugin& pl) {
     if (sel("hc_read_mixers")) {
         if (!g_case) std::printf("\nthe gated residual's read over E4M3 mixers against bf16 ones, "
                                  "at Qwen4-35B-A3B's and Flash-Next's shapes\n");
-        for (int64_t m : { 1, 2, 7, 16, 17, 33, 64, 65, 300, 1024, 1500 }) hc_read_mixers(pl, m, 2048, 256);
+        for (int64_t m : { 1, 2, 7, 16, 17, 33, 48, 49, 64, 65, 300, 1024, 1500 }) hc_read_mixers(pl, m, 2048, 256);
         for (int64_t m : { 1, 16, 33, 300, 1500 }) hc_read_mixers(pl, m, 2560, 320);
     }
     if (sel("hc_read_bf16")) {

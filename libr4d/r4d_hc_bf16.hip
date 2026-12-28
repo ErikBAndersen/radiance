@@ -3105,8 +3105,8 @@ __device__ __forceinline__ void hc_read_s_down_body(
 /* ============================================================== hc_read, kernel B3 (forms G and S)
  * Kernel B for forms G and S at lr 320: the up product as WMMA over d with W_up's exact quarter
  * scales, then the mix in each lane. Block b: channels 32b .. 32b + 31 of all streams; wave w:
- * channels 32b + 4w .. + 3 (16 W_up rows). RG: the step's rows (1..16). W_up and its scales load
- * before the chain wait. */
+ * channels 32b + 4w .. + 3 (16 W_up rows). RG: the step's rows (1..16), or 32, 48 or 64. W_up and its
+ * scales load before the chain wait. */
 constexpr int kHcBCh = 32;                         /* channels a block */
 template <int RG, bool CH, bool I8, int kLr = 320, bool F8 = true>
 __device__ __forceinline__ void hc_up_w_body(
@@ -6953,9 +6953,9 @@ static inline long long hc_part_bytes(long long M, long long lr, long long HN) {
         const long long b   = ks * M * ncol * 4;
         if (b > worst) worst = b;
     }
-    /* Ensure decode form G (1..8) and form S (9..48, hcg_rg = 16, 32 or 48) partials fit. */
+    /* Ensure decode form G (1..8) and form S (9..64, in row groups of 16, 32 or 48) partials fit. */
     const long long hcg_nt   = (lr + kHcGTile - 1) / kHcGTile;
-    const long long hcg_rows = (M > 32) ? 48 : (M > 16 ? 32 : (M > 8 ? 16 : M));
+    const long long hcg_rows = (M > 48) ? 64 : (M > 32) ? 48 : (M > 16 ? 32 : (M > 8 ? 16 : M));
     const long long hcg_b    = (hcg_nt + 1) * (long long)kHcMax * hcg_rows * kHcGTile * 4;
     if (hcg_b > worst) worst = hcg_b;
     return worst;
@@ -7860,17 +7860,19 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
         return !(e && e[0] == '0' && !e[1]);
     }();
     const bool fuses  = hc == 4 && (n == 10LL * kThreads || (hcg_on && n == 8LL * kThreads));
-    /* Decode forms G (1..8) and S (9..48 at E4M3 n=2048; 9..32 at bf16; 9..16 at E4M3 n=2560):
+    /* Decode forms G (1..8) and S (9..64 at E4M3 n=2048; 9..32 at bf16; 9..16 at E4M3 n=2560):
      * kernel A' as (tile, stream) blocks, its partials after `fixed` and its tile counters behind the
      * fused form's, then kernel B3. They take these rows from the fused grid and the tiled read. */
-    const long hcg_max = (f8 && n != 8LL * kThreads) ? 16 : ((f8 && n == 8LL * kThreads && lr == 256) ? 48 : 32);
+    const long hcg_max = (f8 && n != 8LL * kThreads) ? 16 : ((f8 && n == 8LL * kThreads && lr == 256) ? 64 : 32);
     const long hcg_nt = (lr + kHcGTile - 1) / kHcGTile;
     unsigned int* hcg_ctr = nullptr;
     float* hcg_part = nullptr;
-    /* Form S: one block a (tile, stream) holds every row (MT=1 for 9..16, MT=2 for 17..32, MT=3 for 33..48). */
+    /* Form S: one block a (tile, stream) holds every row to 48 (MT=1 for 9..16, MT=2 for 17..32, MT=3 for
+     * 33..48). 49..64 rows are two row groups of MT=2: a read of 64 rows takes 39.4 us so, 45.3 with one
+     * block of MT=4 (44 KiB of LDS, two blocks a WGP) and 58.4 with the tiled form (R9700, n=2048). */
     const bool hcs = rows > 8 && rows <= hcg_max && (hrow % 8) == 0
                      && (((uintptr_t)h->data & 15u) == 0u) && (((uintptr_t)w->data & 15u) == 0u);
-    const long hcg_rg = hcs ? (rows <= 16 ? 16 : (rows <= 32 ? 32 : 48)) : (rows <= 8 ? rows : 8);
+    const long hcg_rg = hcs ? (rows <= 16 ? 16 : (rows > 32 && rows <= 48 ? 48 : 32)) : (rows <= 8 ? rows : 8);
     const long hcg_gy = (rows + hcg_rg - 1) / hcg_rg;
     /* The same rule with and without `injp`: hc_write_read reads with the kernels hc_read would
      * pick, so its bytes are the pair's. Forms G, S and B3 are not byte-identical to the per-row
@@ -8277,7 +8279,8 @@ static int hc_read_impl(const RadArgs* a, RadStream s, const RadTensor* injp) {
         do { if (chain) HC_UPW_F(RG_, I8_, r4dchain, LR_); else HC_UPW_F(RG_, I8_, R4dUnchained, LR_); } while (0)
 #define HC_UPW_R(RG_, LR_) do { if (i8) HC_UPW_K(RG_, true, LR_); else HC_UPW_K(RG_, false, LR_); } while (0)
 #define HC_UPW_SW(LR_)                                                                           \
-        do { if (rows > 32) { if constexpr (LR_ == 256) { if (chain) { if (i8) HC_UPW_E(48, true, r4dchain, 256, true); else HC_UPW_E(48, false, r4dchain, 256, true); } else { if (i8) HC_UPW_E(48, true, R4dUnchained, 256, true); else HC_UPW_E(48, false, R4dUnchained, 256, true); } } } \
+        do { if (rows > 48) { if constexpr (LR_ == 256) { if (chain) { if (i8) HC_UPW_E(64, true, r4dchain, 256, true); else HC_UPW_E(64, false, r4dchain, 256, true); } else { if (i8) HC_UPW_E(64, true, R4dUnchained, 256, true); else HC_UPW_E(64, false, R4dUnchained, 256, true); } } } \
+        else if (rows > 32) { if constexpr (LR_ == 256) { if (chain) { if (i8) HC_UPW_E(48, true, r4dchain, 256, true); else HC_UPW_E(48, false, r4dchain, 256, true); } else { if (i8) HC_UPW_E(48, true, R4dUnchained, 256, true); else HC_UPW_E(48, false, R4dUnchained, 256, true); } } } \
         else if (rows > 16) { HC_UPW_R(32, LR_); }                                               \
         else switch (rows) {                                                                     \
             case 16: HC_UPW_R(16, LR_); break; case 15: HC_UPW_R(15, LR_); break;                \
