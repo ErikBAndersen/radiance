@@ -4,6 +4,7 @@
  * mul_weight, sigmoid, fill, logit_softcap, multimax, scale, silu_mul, gelu_mul, iota, cu_repeat.
  * Shared across gfx9/gfx11/gfx12 with portable helpers. */
 #include "gen_common.h"
+#include "gen_softcap.h"
 #include "gen_chain.h"
 #include <algorithm>
 #include <cmath>
@@ -475,26 +476,6 @@ __global__ __launch_bounds__(kThreads) void sigmoid_kernel(
 }
 
 // ---------------------------------------------------------------------------- logit_softcap
-/* Fast branchless tanh(z): <= 2e-6 rel error across all finite floats, exact +-1 at +-inf,
- * NaN preserved. Uses 2-FMA Taylor near zero and exp2f(-2*log2(e)*|z|) elsewhere. */
-static __device__ __forceinline__ float softcap_fast_tanh(float z) {
-    if (z != z) return z;
-    const float az = fabsf(z);
-    float t;
-    if (az < 0.0625f) {
-        const float z2 = z * z;
-        t = az * fmaf(z2, fmaf(z2, 0.13333334f, -0.33333334f), 1.0f);
-    } else {
-#if __has_builtin(__builtin_amdgcn_exp2f)
-        const float e = __builtin_amdgcn_exp2f(-2.8853900817779268f * az);
-#else
-        const float e = exp2f(-2.8853900817779268f * az);
-#endif
-        t = (1.0f - e) / (1.0f + e);
-    }
-    return copysignf(t, z);
-}
-
 template <typename T, class CH = GenUnchained>
 __global__ __launch_bounds__(kThreads) void logit_softcap_kernel(
     const T* __restrict__ x, T* __restrict__ y, uint32_t n, float cap, float inv_cap,

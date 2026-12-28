@@ -25,6 +25,7 @@
  */
 #include "avx_gemm.h"
 #include "rad_planes.h"
+#include "rad_sample.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -1443,6 +1444,73 @@ AVX_KERNEL(logit_rerank) {
                 float* p = (float*)pairs->data + (m * R + o) * 2;
                 std::memcpy(p, &oid, sizeof oid);
                 p[1] = ov;
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ logits_refine */
+/* logit_rerank's other shape: takes the R / 8 best columns of each eighth of a row of coarse scores
+ * (column i is in eighth (i / 64) % 8) among those the row's mask allows, and writes their exact
+ * logits into a row that is -inf elsewhere. The choice is exact, ties to the lower id; the dots
+ * differ from libref's f64 sums as logit_rerank's do. */
+AVX_KERNEL(logits_refine) {
+    if (!rad_args_have(a, 3) || a->n_t < 7) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *co = &a->t[2], *id = &a->t[5], *lg = &a->t[6];
+    const RadTensor *pr = rad_arg_in(a, 3), *bm = rad_arg_in(a, 4);
+    if (!id->data || !lg->data || (bm && !pr)) return RAD_E_INVAL;
+    const int64_t R = p_int(a, "R", 0), K = p_int(a, "n_embd", 0), NV = p_int(a, "n_vocab", 0);
+    const float cap = p_f32(a, "cap", 0.0f);
+    constexpr int64_t S = 8, W = 64;
+    if (R <= 0 || R % S || K <= 0 || NV <= 0) return RAD_E_SHAPE;
+    const int64_t M = numel(x) / K, words = (NV + 31) / 32;
+    if (M <= 0 || numel(co) < M * NV || numel(id) < M * R || numel(lg) < M * NV) return RAD_E_SHAPE;
+    if (pr && numel(pr) * 4 < M * (int64_t)sizeof(RadSampleParams)) return RAD_E_SHAPE;
+    const RadSampleParams* const sp = pr ? (const RadSampleParams*)pr->data : nullptr;
+    const int64_t mask_rows = bm ? numel(bm) / words : 0;
+    avxp::ScaledRows sr;
+    const bool joined = avxp::is_joined(w);
+    if (joined) {
+        if (const int st = avxp::scaled_rows(w, NV, K, &sr); st != RAD_OK) return st;
+    } else if (numel(w) < NV * K) {
+        return RAD_E_SHAPE;
+    }
+
+    AVX_PARALLEL_FOR_IF(M * (R * K + NV) >= AVX_PAR_MIN)
+    for (int64_t m = 0; m < M; ++m) {
+        float* const xb = scratch_f32((size_t)K);
+        float* const wb = scratch_f32_b((size_t)K);
+        float* const cb = scratch_f32_c((size_t)NV);
+        const float* const xv = in_row(x, rowoff(x, m, K), K, xb);
+        const float* const cv = in_row(co, rowoff(co, m, NV), NV, cb);
+        const int64_t mr = sp && (sp[m].flags & RAD_SP_MASK) ? sp[m].mask_row : -1;
+        const bool masked = bm && mr >= 0 && mr < mask_rows;
+        const int64_t bb = masked ? rowoff(bm, mr, words) : 0, bs = masked ? laststride(bm) : 1;
+        const int64_t lb = rowoff(lg, m, NV), ls = laststride(lg);
+        for (int64_t i = 0; i < NV; ++i) stt(lg, lb + i * ls, -INFINITY);
+        std::vector<int32_t> c;
+        for (int64_t s = 0; s < S; ++s) {
+            c.clear();
+            for (int64_t p = s * W; p < NV; p += S * W)
+                for (int64_t i = p; i < std::min(p + W, NV); ++i) {
+                    if (cv[i] != cv[i]) continue;
+                    if (masked && !(((uint32_t)ldi(bm, bb + (i / 32) * bs) >> (i % 32)) & 1u)) continue;
+                    c.push_back((int32_t)i);
+                }
+            const int64_t n = std::min<int64_t>((int64_t)c.size(), R / S);
+            std::partial_sort(c.begin(), c.begin() + n, c.end(), [cv](int32_t p, int32_t q) {
+                return cv[p] != cv[q] ? cv[p] > cv[q] : p < q;
+            });
+            std::sort(c.begin(), c.begin() + n);
+            for (int64_t r = 0; r < R / S; ++r) {
+                const int64_t g = r < n ? c[(size_t)r] : -1;
+                st_int_dt(id->dtype, id->data, rowoff(id, m, R) + (s * (R / S) + r) * laststride(id), g);
+                if (g < 0) continue;
+                if (joined) scaled_row(sr, g, K, wb);
+                else row_to_f32(w->dtype, byte_at(w->data, w->dtype, g * K), wb, K);
+                const float v = dotf(xv, wb, K);
+                stt(lg, lb + g * ls, cap > 0.0f ? cap * std::tanh(v / cap) : v);
             }
         }
     }

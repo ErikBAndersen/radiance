@@ -74,6 +74,7 @@ const std::vector<TolRow> g_tol = {
     { "logits_gemm",  "f32",      2e-5 },
     /* A dot product per candidate against the bf16 head: a GEMM's error. */
     { "logit_rerank", "*",        8e-3 },
+    { "logits_refine", "*",       8e-3 },
     { "moe_gemm",     "*",        3e-2 },
     /* Runtime LoRA's shrink is a K-long reduction into an f32 `t` whatever `a` is. The codes are
      * decoded alike on both sides, so only the summation order differs (and libr4d's WMMA row

@@ -3409,7 +3409,7 @@ TEST(op_vocabulary) {
         "moe_gemm", "moe_gemm_q", "moe_gemm_q_mod4", "moe_gemm_q_relu2_fp8",
         "moe_gemm_q_sparse6", "moe_gather",
         "row_topk",
-        "row_topk_merge", "pair_argmax", "logit_rerank",
+        "row_topk_merge", "pair_argmax", "logit_rerank", "logits_refine",
         "gdn_conv_prep", "gdn_conv_update", "gdn_kkt_solve", "gdn_chunk_scan",
         "gdn_recurrent_update", "gdn_conv_recurrent_update", "gdn_gated_rmsnorm",
         "gdn_conv_update_tree", "gdn_recurrent_update_tree", "gdn_conv_recurrent_update_tree",
@@ -15180,6 +15180,60 @@ TEST(logit_rerank_rescores_sorts_and_pads) {
     CHECK_EQ(ix2.iat(1), -1LL);
 }
 
+/* logits_refine takes the best columns of each of eight slices by the coarse score, writes their
+ * exact logits and leaves the rest at -infinity. Column i is in slice (i / 64) % 8. */
+TEST(logits_refine_scores_each_slices_best_columns_exactly) {
+    constexpr int NV = 1024, R = 16;
+    T x(RAD_F32, {2, 2});
+    x.f({1, 0, 2, 0});
+    T head(RAD_F32, {NV, 2}), co(RAD_F32, {2, NV});
+    for (int i = 0; i < NV; ++i) {
+        head.set(2 * i, 0.5f * (float)i);           /* exact logits i / 2 and i */
+        head.set(2 * i + 1, 7.0f);                  /* meets a zero of x */
+        co.set(i, -100.0f);
+        co.set(NV + i, -100.0f);
+    }
+    /* Row 0. Slice 0 (0..63 and 512..575): a tie for its second place goes to the lower id. Slice 1
+     * has one column above the rest, so its other place is a tie of all the rest: the lowest id.
+     * A NaN is never chosen. */
+    co.set(530, 9.0f); co.set(20, 8.0f); co.set(515, 8.0f); co.set(30, NAN);
+    co.set(600, 5.0f);
+    /* Row 1 may only take 3, 70 and 1000 (slices 0, 1 and 7), however low they score. */
+    co.set(NV + 3, -200.0f); co.set(NV + 4, 50.0f);
+    T bm(RAD_U32, {1, NV / 32});
+    std::vector<int64_t> words(NV / 32, 0);
+    words[0] = 1 << 3; words[2] = 1 << (70 - 64); words[31] = 1 << (1000 - 992);
+    bm.n(words);
+    SP sp(2);
+    sp[0].mask_row = -1;
+    sp[1].mask_row = 0; sp[1].flags = RAD_SP_MASK;
+    T id(RAD_I32, {2, R}), lg(RAD_F32, {2, NV});
+    CHECK_OK(run("logits_refine", A().t(x).t(head).t(co).t(sp.operand()).t(bm).t(id).t(lg)
+          .i("M", 2).i("R", R).i("n_vocab", NV).i("n_embd", 2).s("dtype", "f32")));
+    CHECK_EQ(id.iat(0), 20LL);   CHECK_EQ(id.iat(1), 530LL);
+    CHECK_EQ(id.iat(2), 64LL);   CHECK_EQ(id.iat(3), 600LL);
+    for (int s = 2; s < 8; ++s) {
+        CHECK_EQ(id.iat(2 * s), 64LL * s);
+        CHECK_EQ(id.iat(2 * s + 1), 64LL * s + 1);
+    }
+    int finite[2] = { 0, 0 };
+    for (int m = 0; m < 2; ++m)
+        for (int i = 0; i < NV; ++i) finite[m] += lg.at(m * NV + i) != -INFINITY;
+    CHECK_EQ(finite[0], R);
+    CHECK_EQ(lg.at(530), 265.0f); CHECK_EQ(lg.at(20), 10.0f); CHECK_EQ(lg.at(600), 300.0f);
+    CHECK(lg.at(515) == -INFINITY);
+    CHECK_EQ(finite[1], 3);
+    CHECK_EQ(lg.at(NV + 3), 3.0f); CHECK_EQ(lg.at(NV + 70), 70.0f); CHECK_EQ(lg.at(NV + 1000), 1000.0f);
+    CHECK_EQ(id.iat(R), 3LL);      CHECK_EQ(id.iat(R + 1), -1LL);
+    CHECK_EQ(id.iat(R + 2), 70LL); CHECK_EQ(id.iat(R + 14), 1000LL);
+
+    /* The softcap is logit_softcap's; without a mask plane every column may be taken. */
+    CHECK_OK(run("logits_refine", A().t(x).t(head).t(co).tnull().tnull().t(id).t(lg)
+          .i("M", 2).i("R", R).i("n_vocab", NV).i("n_embd", 2).d("cap", 30.0).s("dtype", "f32")));
+    CHECK_NEAR(lg.at(20), 30.0f * std::tanh(10.0f / 30.0f), 1e-5);
+    CHECK(lg.at(NV + 4) != -INFINITY);
+}
+
 /* dflash_select's walk scores each step's candidates against the previous step's pick, not the
  * anchor: here step 1 picks token 0 after step 0 picked 1, where the anchor would pick 3. */
 TEST(dflash_select_walks_from_its_own_previous_pick) {
@@ -16057,6 +16111,8 @@ std::vector<Geo> geometries() {
         G("pair_argmax", "M", 3, a.i("M", R).i("n", 4).s("dtype", "f32")),
         G("logit_rerank", "M", 3, a.i("M", R).i("R", 4).i("n_vocab", 20).i("n_embd", 8)
                                   .s("dtype", "f32")),
+        G("logits_refine", "M", 3, a.i("M", R).i("R", 16).i("n_vocab", 640).i("n_embd", 8)
+                                   .d("cap", 30.0).s("dtype", "bf16")),
         G("gdn_conv_prep", "M", 6, a.i("M", R).i("head_k", 8).i("head_v", 8).i("chunk", 4)
                                    .i("conv_width", 4).i("n_head_k", 1).i("n_head_v", 2)
                                    .i("n_seq", 2)),

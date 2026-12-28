@@ -2979,6 +2979,19 @@ SHAPE_FN(sample_mask) {
     return o.i32({ M, (nv + 31) / 32 }).finish("sample_mask", operand, out);
 }
 
+/* The coarse scores are a draw of their own, not the head's: the op's answer is defined for any.
+ * About half the rows carry a mask (sample_params), as in a step that mixes requests. */
+SHAPE_FN(logits_refine) {
+    const int64_t M = G("M"), nv = G("n_vocab"), ne = G("n_embd"), R = G("R");
+    if (M <= 0 || nv <= 0 || ne <= 0 || R <= 0) return RAD_E_UNSUPPORTED;
+    const uint32_t D = act_dt(p, n_p);
+    Opd o;
+    o.t(D, { M, ne }).f32({ nv, ne }).t(D, { M, nv });
+    sample_params(o, M, 0, M);
+    return o.i32({ M, (nv + 31) / 32 }).i32({ M, R }).f32({ M, nv })
+        .finish("logits_refine", operand, out);
+}
+
 SHAPE_FN(sample_logit_bias) {
     const int64_t M = gi(p, n_p, "M", 0), nv = gi(p, n_p, "n_vocab", 0);
     if (M <= 0 || nv <= 0) return RAD_E_UNSUPPORTED;

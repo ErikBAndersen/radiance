@@ -17,6 +17,7 @@
 #include "ref_gemm.h"
 #include "ref_ops.h"
 #include "rad_host_planes.h"
+#include "rad_sample.h"
 #include <cstdio>
 #include <cstring>
 
@@ -1264,6 +1265,79 @@ int ref_logit_rerank(const RadArgs* a, RadStream) {
                 float* p = (float*)pairs->data + (m * R + o) * 2;
                 std::memcpy(p, &oid, sizeof oid);
                 p[1] = ov;
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ logits_refine */
+/* The output layer read twice: `coarse` holds a smaller head's score of the whole vocabulary, and
+ * the best columns by it get their exact logits from the full head. The sampler never looks past a
+ * row's best candidates, so nothing it draws from is missing as long as the two heads agree on
+ * which few hundred columns lead.
+ *
+ * Column i is in slice (i / 64) % 8 and each slice gives its R/8 best columns that the row's mask
+ * admits, so eight blocks of a kernel can choose without talking to each other. Descending score,
+ * ties to the lower id; a NaN score is never chosen. */
+int ref_logits_refine(const RadArgs* a, RadStream) {
+    if (!have(a, 3) || a->n_t < 7) return RAD_E_INVAL;      /* 3 and 4 may be null */
+    const RadTensor *x = &a->t[0], *w = &a->t[1], *co = &a->t[2], *id = &a->t[5], *lg = &a->t[6];
+    if (!id->data || !lg->data) return RAD_E_INVAL;
+    const RadTensor *pr = a->t[3].data ? &a->t[3] : nullptr;
+    const RadTensor *bm = a->t[4].data ? &a->t[4] : nullptr;
+    const int64_t R  = p_int(a, "R", 0), K = p_int(a, "n_embd", 0), NV = p_int(a, "n_vocab", 0);
+    const double cap = p_f32(a, "cap", 0.0f);
+    constexpr int64_t S = 8, W = 64;
+    if (R <= 0 || R % S || K <= 0 || NV <= 0) return RAD_E_SHAPE;
+    const int64_t M = numel(x) / K, words = (NV + 31) / 32;
+    if (M <= 0 || numel(co) < M * NV || numel(id) < M * R || numel(lg) < M * NV) return RAD_E_SHAPE;
+    if (bm && !pr) return RAD_E_INVAL;
+    if (pr && numel(pr) * 4 < M * (int64_t)sizeof(RadSampleParams)) return RAD_E_SHAPE;
+    const RadSampleParams* const sp = pr ? (const RadSampleParams*)pr->data : nullptr;
+    const int64_t mask_rows = bm ? numel(bm) / words : 0;
+    ScaledRows sr;
+    const bool joined = is_joined(w);
+    if (joined) RAD_REF_TRY(scaled_rows(w, NV, K, &sr));
+    else if (numel(w) < NV * K) return RAD_E_SHAPE;
+    const int64_t ws = laststride(w);
+
+    REF_PAR_FOR(M * R * K)
+    for (int64_t m = 0; m < M; ++m) {
+        const int64_t mr = sp && (sp[m].flags & RAD_SP_MASK) ? sp[m].mask_row : -1;
+        const bool masked = bm && mr >= 0 && mr < mask_rows;
+        auto admitted = [&](int64_t i) {
+            if (!masked) return true;
+            const int64_t at = rowoff(bm, mr, words) + (i / 32) * laststride(bm);
+            return (((uint32_t)ld_int(bm->dtype, bm->data, at) >> (i % 32)) & 1u) != 0;
+        };
+        const int64_t lb = rowoff(lg, m, NV), ls = laststride(lg);
+        for (int64_t i = 0; i < NV; ++i) stt(lg, lb + i * ls, -INFINITY);
+        std::vector<std::pair<float, int64_t>> c;
+        for (int64_t s = 0; s < S; ++s) {
+            c.clear();
+            for (int64_t p = s * W; p < NV; p += S * W)
+                for (int64_t i = p; i < std::min(p + W, NV); ++i) {
+                    const float v = ldt(co, rowoff(co, m, NV) + i * laststride(co));
+                    if (!std::isnan(v) && admitted(i)) c.emplace_back(v, i);
+                }
+            const int64_t n = std::min<int64_t>((int64_t)c.size(), R / S);
+            std::partial_sort(c.begin(), c.begin() + n, c.end(), [](const auto& p, const auto& q) {
+                return p.first != q.first ? p.first > q.first : p.second < q.second;
+            });
+            std::sort(c.begin(), c.begin() + n,
+                      [](const auto& p, const auto& q) { return p.second < q.second; });
+            for (int64_t r = 0; r < R / S; ++r) {
+                const int64_t g = r < n ? c[(size_t)r].second : -1;
+                st_int(id->dtype, id->data, rowoff(id, m, R) + (s * (R / S) + r) * laststride(id), g);
+                if (g < 0) continue;
+                double acc = 0.0;                   /* summed in double, in k order */
+                const int64_t wb = joined ? 0 : rowoff(w, g, K);
+                for (int64_t k = 0; k < K; ++k)
+                    acc += (double)ldt(x, rowoff(x, m, K) + k * laststride(x)) *
+                           (double)(joined ? sr.at(g, k) : ldt(w, wb + k * ws));
+                if (cap > 0.0) acc = cap * std::tanh(acc / cap);
+                stt(lg, lb + g * ls, (float)acc);
             }
         }
     }

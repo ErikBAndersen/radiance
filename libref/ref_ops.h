@@ -392,6 +392,7 @@ REF_OP_DECL(ref_row_topk);
 REF_OP_DECL(ref_row_topk_merge);
 REF_OP_DECL(ref_pair_argmax);
 REF_OP_DECL(ref_logit_rerank);
+REF_OP_DECL(ref_logits_refine);
 
 /* ---- gated delta net */
 REF_OP_DECL(ref_gdn_conv_prep);

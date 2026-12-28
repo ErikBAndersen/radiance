@@ -327,6 +327,10 @@ static const RadConstraint cLogitRerank[] = {
     C_GE("M", 1), C_GE("R", 1), C_LE("R", 32), C_GE("n_vocab", 1), C_GE("n_embd", 1),
     C_IN("dtype", "bf16"),
 };
+static const RadConstraint cLogitsRefine[] = {
+    C_GE("M", 1), C_DIV("R", 8), C_LE("R", 1024), C_DIV("n_vocab", 64), C_GE("n_vocab", 512),
+    C_LE("n_vocab", 524288), C_DIV("n_embd", 512), C_IN("dtype", "bf16"),
+};
 static const RadConstraint cLoopCtlBlend[] = {
     C_GE("n", 1), C_IN("dtype", "bf16"),
 };
@@ -2213,6 +2217,12 @@ ROW_DEV_NOTUNE("logit_rerank_i8", "logit_rerank", "select",
     D_4,
     GEN_PRIO_ONLY, cLogitRerank, gen_rad_logit_rerank_i8, nullptr, gen_rad_layout_i8_logits, gen_rad_relayout_i8_logits, nullptr, gen_rad_unrelayout_i8_logits),
 
+ROW_DEV_NOTUNE("logits_refine_i8", "logits_refine", "select",
+    "the exact logits of a coarse head's best allowed candidates over an INT8 head, -inf elsewhere",
+    "any M, R <= 1024, bf16 x and the i8 lm_head plane logits_gemm_i8 stores; two launches",
+    D_4,
+    GEN_PRIO_ONLY, cLogitsRefine, gen_rad_logits_refine_i8, nullptr, gen_rad_layout_i8_logits, gen_rad_relayout_i8_logits, nullptr, gen_rad_unrelayout_i8_logits),
+
 ROW_DEV_NOTUNE("logit_rerank_iqr", "logit_rerank", "select",
     "logit_rerank over an IQR head: the same candidates rescored against logits_gemm_iqr's rows",
     "logit_rerank's: any M, R <= 32, bf16 x and the IQR lm_head rows logits_gemm_iqr stores",
@@ -2557,6 +2567,7 @@ extern "C" int rad_kernel_chain(int i) {
         "kv_store_i8",
         "layernorm_bf16",
         "logit_rerank_i8",
+        "logits_refine_i8",
         "logit_rerank_iqr",
         "logit_softcap_bf16",
         "logit_softcap_f32",

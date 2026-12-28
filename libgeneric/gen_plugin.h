@@ -335,6 +335,7 @@ int gen_rad_gram_accum(const RadArgs* a, RadStream s);
 int gen_rad_gram_accum_bf16(const RadArgs* a, RadStream s);
 int gen_rad_logit_rerank(const RadArgs* a, RadStream s);
 int gen_rad_logit_rerank_i8(const RadArgs* a, RadStream s);
+int gen_rad_logits_refine_i8(const RadArgs* a, RadStream s);
 int gen_rad_logit_rerank_iqr(const RadArgs* a, RadStream s);
 int gen_rad_logit_rerank_bf16(const RadArgs* a, RadStream s);
 int gen_rad_embed_lookup_iqr(const RadArgs* a, RadStream s);

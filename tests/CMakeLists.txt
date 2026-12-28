@@ -605,6 +605,18 @@ foreach(t ${RAD_TESTS})
         TIMEOUT ${RAD_TEST_TIMEOUT}
         ENVIRONMENT "${RAD_TEST_CARD_ENV}")
     endif()
+  elseif(n STREQUAL "logits_refine_device_test")
+    # The coarse head's second read (libgeneric's logits_refine_i8) against libref on the card.
+    if(RAD_HIP_FOUND AND TARGET libgeneric AND TARGET libref)
+      add_dependencies(${n} libgeneric libref)
+      add_test(NAME ${n} COMMAND ${n} ${RAD_PLUGIN_OUT}/kernels/libgeneric.so
+                                 ${RAD_PLUGIN_OUT}/kernels/libref.so)
+      set_tests_properties(${n} PROPERTIES
+        LABELS gpu
+        SKIP_RETURN_CODE 77
+        TIMEOUT ${RAD_TEST_TIMEOUT}
+        ENVIRONMENT "${RAD_TEST_CARD_ENV}")
+    endif()
   elseif(n STREQUAL "gdp_device_test")
     # NemoChonk's gdp_update / gdp_chunk libr4d rows, and the libgeneric rows the rest of its mixer
     # reaches, against libref on the card (tests/gdp_device_test.cpp; `--perf` times them).

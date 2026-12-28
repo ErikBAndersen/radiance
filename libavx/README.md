@@ -226,7 +226,7 @@ double product. The cases:
 
 - `logits_gemm` over `fp8_e4m3*bf16[128x128]` (N = 200, K = 320: a partial block row and column)
   and `i8*bf16[1x128]` heads, M 1, 5 and 9, bf16 and f32 activations; `logit_rerank` over both,
-  candidates across the shard and both block rows.
+  candidates across the shard and both block rows; `logits_refine` over both, tied scores.
 - `hc_read` (inject and the final mixer) and `mtp_enter` over E4M3 rows with f32 scales per 128
   columns and per quarter row, bf16 and f32.
 - `gemm_nt_q` at `w2a8`, `w4a8_asym`, `w4a16_asym`, `w5a16`, `w4a8i8_asym` and `w5a8i8`, M 1,

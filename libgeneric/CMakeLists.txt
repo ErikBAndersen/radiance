@@ -73,6 +73,7 @@ set(GEN_SRC
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_block_sparse.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_image.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_audio.hip
+  ${CMAKE_CURRENT_SOURCE_DIR}/gen_logits_refine.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_rowtopk_bf16.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_dsa.hip
   ${CMAKE_CURRENT_SOURCE_DIR}/gen_glm.hip

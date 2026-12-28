@@ -1015,6 +1015,12 @@ std::vector<Case> build_cases() {
                               HI("vocab_off", 0), HS("dtype", dt) });
     add("logit_rerank", { HI("M", 3), HI("R", 16), HI("n_vocab", 64), HI("n_embd", 128),
                           HI("vocab_off", 100), HS("dtype", "f32") });
+    /* The coarse head's second read: two rounds of eighths and a part of a third, with the softcap;
+     * and more candidates than an eighth has columns. */
+    add("logits_refine", { HI("M", 5), HI("R", 64), HI("n_vocab", 1100), HI("n_embd", 259),
+                           HF("cap", 20.0), HS("dtype", "bf16") });
+    add("logits_refine", { HI("M", 3), HI("R", 1024), HI("n_vocab", 640), HI("n_embd", 128),
+                           HS("dtype", "f32") });
 
     /* Gated delta net. head_k = head_v = 32 and chunk 8 keep the states small enough to inspect
      * while running every loop the 128/128 shape does.

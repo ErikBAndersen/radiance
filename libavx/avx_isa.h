@@ -149,6 +149,7 @@ int         avx_par_force(int threads);
     /* ---- mixture of experts */                                                                 \
     X(router_topk)          X(moe_scatter)          X(moe_gemm)             X(moe_gemm_q)         \
     X(moe_gather)           X(row_topk)             X(row_topk_merge)       X(logit_rerank)     \
+    X(logits_refine)                                                                              \
     X(moe_gemm_q_mod4)      X(moe_gemm_q_relu2_fp8) X(moe_gemm_q_sparse6)   X(pair_argmax)          \
     X(router_topk_scatter)  X(router_gemm_topk_scatter) X(router_sigmoid_gemm_topk_scatter)       \
     /* ---- gated delta net */                                                                    \

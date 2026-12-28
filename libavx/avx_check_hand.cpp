@@ -4016,6 +4016,21 @@ void planes_cases(const Check& ck, std::vector<Hand>& hs, Broken& broken) {
             .fc(RAD_I32, { M, R }, 7.0f, true).z(RAD_F32, { M, R }).z(RAD_F32, { M, R, 2 })
             .pi("M", M).pi("R", R).pi("n_vocab", N).pi("n_embd", K).pi("vocab_off", VOFF)
             .ps("dtype", "f32");
+
+        /* logits_refine over it: 200 columns are eighths of 64, 64, 64 and 8 and four empty ones,
+         * and two scores in three tie. */
+        const int64_t RF = 48;
+        const std::vector<RadParam> q = rp({ { "M", M }, { "R", RF }, { "n_vocab", N }, { "n_embd", K } },
+                                           { { "dtype", "f32" } });
+        if (!join_both(ck, "logits_refine", q, 1, w, { 0, 1 }, &j, &jdt, &why)) {
+            broken.why.push_back(std::string("logits_refine: ") + why);
+            continue;
+        }
+        add(hs, i8 ? "int8 head joined, tied coarse scores" : "fp8 head joined, tied coarse scores",
+            "logits_refine", 1e-5).df(RAD_F32, { M, K }, 221).joined(jdt, { N, K }, j)
+            .dense(RAD_F32, { M, N }, [](int64_t t) { return t % 3 ? 1.0f : (float)(t * 37 % 101); })
+            .none(2).fc(RAD_I32, { M, RF }, 7.0f, true).z(RAD_F32, { M, N })
+            .pi("M", M).pi("R", RF).pi("n_vocab", N).pi("n_embd", K).ps("dtype", "f32");
     }
 
     /* ---- hc_read and mtp_enter over E4M3 rows with f32 scales in their rows' groups --------- *
