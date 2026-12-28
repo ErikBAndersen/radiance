@@ -9,7 +9,7 @@ This repository began as a fork of [Radiance](https://codeberg.org/StillDeadcode
 | serve a GGUF's own blocks, not re-quantised: llama (Llama 3.x, Mistral), Qwen3 dense, Qwen4-35B-A3B | the stock image plus [radiance-gguf-pack](https://codeberg.org/ErikBAndersen/radiance-gguf-pack), mounted as a plugin directory |
 | the same for Qwen3.5 or Prism's Bonsai files | the old full fork, branch [`gguf-2.12.1`](https://codeberg.org/ErikBAndersen/radiance/src/branch/gguf-2.12.1) |
 
-Serving the file's own blocks gives the weights llama.cpp serves, so a fine-tune can run the day its GGUF appears and two engines can be compared on one file. On Qwen4-35B-A3B UD-Q4_K_XL, one R9700, stock 2.13.0 with the pack decodes 112 tok/s, with the same output as the full fork bit for bit (2026-12-23; the figures and their sources are in the pack's README).
+Serving the file's own blocks gives the weights llama.cpp serves, so a fine-tune can run the day its GGUF appears and two engines can be compared on one file. On Qwen4-35B-A3B UD-Q4_K_XL, one R9700, Radiance 2.13.0 built from source decodes 112 tok/s with the pack's coming release, and its output is the full fork's bit for bit (2026-12-23). That release's README will give the figures and their sources.
 
 The pack's published release is 2.10.1-r0.1.0, for Radiance 2.10.1 and for llama and Qwen3 files. The release for 2.13.0, which adds Qwen4, is not out yet.
 
