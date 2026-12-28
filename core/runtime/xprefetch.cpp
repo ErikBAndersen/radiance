@@ -96,6 +96,23 @@ __attribute__((target("mwaitx"))) void xp_nap() {
     _mm_mwaitx(2 /* timer on */, 0, kXpNapCycles);
 }
 
+/* Intel's user-level wait (WAITPKG: CPUID leaf 7 subleaf 0 ECX bit 5). */
+bool xp_have_waitpkg() {
+    static const bool have = [] {
+        unsigned a, b, c, d;
+        return __get_cpuid_count(7, 0, &a, &b, &c, &d) && ((c >> 5) & 1u);
+    }();
+    return have;
+}
+
+__attribute__((target("waitpkg"))) void xp_arm_u(const volatile void* line) {
+    _umonitor(const_cast<void*>(line));
+}
+
+__attribute__((target("waitpkg"))) void xp_nap_u() {
+    (void)_umwait(0, __rdtsc() + kXpNapCycles);
+}
+
 /* Waits until done() holds, `line` being where the awaited store lands. False once `limit` passed
  * or *stop was set first. A mailbox is waited on for as long as the host runs ahead of the GPU, a
  * pass or more: spinning on pause kept a core busy through all of it. */
@@ -104,13 +121,13 @@ bool xp_wait(const volatile void* line, Done done, std::chrono::steady_clock::du
              const std::atomic<bool>* stop) {
     if (done()) return true;
     const auto t0 = std::chrono::steady_clock::now();
-    const bool nap = xp_have_mwaitx();
+    const int nap = xp_have_mwaitx() ? 1 : xp_have_waitpkg() ? 2 : 0;
     const uint32_t mask = nap ? kXpNapsPerLook : kXpSpinsPerLook;
     for (uint32_t k = 1;; ++k) {
         if (nap) {
-            xp_arm(line);
+            if (nap == 1) xp_arm(line); else xp_arm_u(line);
             if (done()) return true;
-            xp_nap();
+            if (nap == 1) xp_nap(); else xp_nap_u();
         } else {
             _mm_pause();
         }
@@ -204,7 +221,7 @@ void Ctx::xp_update_pools(const uint64_t* lo, const uint64_t* hi, const uint64_t
     if (!xp_) return;
     XpPools p{};
     for (int i = 0; i < n && p.n < kXpMaxPools; ++i) {
-        if (stride[i] == 0 || stride[i] > xp_->slot || hi[i] < lo[i]) continue;
+        if (stride[i] == 0 || stride[i] > xp_->slot || hi[i] <= lo[i]) continue;
         p.lo[p.n] = lo[i];
         p.hi[p.n] = hi[i];
         p.stride[p.n] = stride[i];
@@ -292,9 +309,10 @@ void Ctx::xp_serve(XpState& x) {
         if (got) {
             n = std::min<int>((int)b->n, kXpSlots);
             for (int i = 0; i < n && got; ++i) {
-                /* A job seen before its own stores landed carries an older tag. */
+                /* A job seen before its own stores landed carries an older tag. Pass &x.stop so
+                 * shutdown never stalls for 100 ms per slot. */
                 if (!xp_wait(&b->jobs[i].tag, [&] { return b->jobs[i].tag == r.seq; },
-                             std::chrono::milliseconds(100), nullptr)) {
+                             std::chrono::milliseconds(100), &x.stop)) {
                     got = false;
                     break;
                 }
@@ -302,7 +320,16 @@ void Ctx::xp_serve(XpState& x) {
                 src[i] = b->jobs[i].src;
                 dst[i] = b->jobs[i].dst;
                 bytes[i] = b->jobs[i].bytes;
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (b->seq != r.seq || b->jobs[i].tag != r.seq) {
+                    got = false;
+                    break;
+                }
             }
+        }
+        if (x.stop.load(std::memory_order_relaxed)) {
+            if (r.mark) rad_ride_release(r.mark, nullptr, -1);
+            return;
         }
         if (!got || n == 0 || behind > kXpBehind) {
             if (got && n > 0) ++x.dropped;
@@ -442,8 +469,9 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
         if (!xp_bind(L, layer)) return RAD_OK;
     }
     const void* w = weight_ptr(nx.router);
+    const float* bias = nx.score_bias ? (const float*)weight_ptr(nx.score_bias) : nullptr;
     const char* hb = (const char*)buf_ptr(h);
-    if (!w || !hb) return RAD_OK;
+    if (!w || !hb || (nx.score_bias && !bias)) return RAD_OK;
     const RadStream cs = cur_stream();
     /* A new pass waits for the prefetch stream's work from the last pass, so that stream is never a
      * pass behind: the records and mailboxes a request reuses are three layers old. */
@@ -489,7 +517,6 @@ int Ctx::xp_predict_run(const RadPrefetchNext& nx, rad_buf h, int64_t r0, int64_
     const int32_t* cnt = route_n_expert_ > 0 && nx.n_expert <= route_n_expert_
                              ? route_dev_ + (int64_t)layer * route_n_expert_ : nullptr;
     const uint64_t ring = (uint64_t)(uintptr_t)(x.ring + (size_t)g * kXpSlots * x.slot);
-    const float* bias = nx.score_bias ? (const float*)weight_ptr(nx.score_bias) : nullptr;
     if ((nx.router_f32 ? rad_xp_logits_f32_launch(hg, (const float*)w, lg, (uint32_t)rows, (uint32_t)n_embd,
                                                   (uint32_t)nx.n_expert, (void*)x.stream)
                        : rad_xp_logits_launch(hg, (const uint16_t*)w, lg, (uint32_t)rows, (uint32_t)n_embd,

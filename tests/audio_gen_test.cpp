@@ -483,7 +483,7 @@ TEST(a_second_paged_group_is_refused) {
     CHECK(f.start() < 0);
 }
 
-/* Audit 53 (2cd21c5b): AudioDriver::submit() must refuse +Inf, -Inf, NaN, and < 1.0f cfg values. */
+/* AudioDriver::submit() must refuse +Inf, -Inf, NaN, and < 1.0f cfg values. */
 TEST(submit_rejects_nonfinite_and_out_of_range_cfg) {
     AudioFixture f;
     f.prog.audio_gen = decl_chunked();
@@ -513,6 +513,79 @@ TEST(submit_rejects_nonfinite_and_out_of_range_cfg) {
         CHECK_OK(f.drv.submit(f.req(0.0f), &why));
         CHECK_OK(f.drv.submit(f.req(1.0f), &why));
     }
+}
+
+/* Frames must stop before exceeding max_ctx (never staging slot == -1), prompts with no room for
+ * any frame must be rejected, and multi-chunk prompts keep reference audio cached on device. */
+TEST(audio_driver_caps_frames_at_max_ctx_and_caches_ref_audio_across_prompt_chunks) {
+    AudioFixture f;
+    f.build();
+    f.prog.agen_str.neg_tmpl.clear();
+    f.prog.audio_gen.max_frames = 40;
+    f.prog.audio_gen.voc_chunk = 2;
+    f.prog.audio_gen.voc_context = 0;
+    f.prog.audio_gen.voc_lookahead = 0;
+    f.prog.audio_gen.prompt_whole = 0;
+    f.prog.audio_gen.ref_max = 2;
+    f.prog.audio_gen.ref_hop = 4;
+    f.prog.audio_gen.ref_max_samples = 64;
+    f.prog.ctx.max_ctx = 12;
+    f.prog.ctx.max_tok = 8;   /* 2 branches -> 4 prompt tokens per chunk */
+    f.kv.setup(f.prog.kv_groups, 16, 64, 4);
+    REQUIRE_OK(f.start());
+
+    std::string why;
+    /* Prompt filling all of max_ctx leaves zero room for frames and is refused. */
+    {
+        auto full = f.req(1.0f, 4);
+        full->tokens.assign(12, 1);
+        full->neg_tokens.clear();
+        CHECK_EQ(f.drv.submit(std::move(full), &why), RAD_E_INVAL);
+    }
+
+    /* 8-token prompt in two 4-token chunks with ref audio, max_frames = 40 capped by max_ctx = 12
+     * to exactly 4 frames (positions 8, 9, 10, 11). */
+    auto r = f.req(1.0f, 40);
+    r->tokens = { 10, 11, 12, 13, 14, 15, 16, 17 };
+    r->neg_tokens.clear();
+    r->ref_audio.assign(8, 0.25f);
+    r->ref_cu = { 0, 8 };
+    r->ref_frame = { 0, 0, -1, -1, 1, 1, -1, -1 };
+    auto tk = r->ticket;
+    REQUIRE_OK(f.drv.submit(std::move(r), &why));
+
+    int prompt_chunks = 0;
+    int frame_passes = 0;
+    for (int step = 0; step < 30; ++step) {
+        const RadBatch* b = f.drv.next(step);
+        if (!b) break;
+        if (b->gen == RAD_GEN_PASS_PROMPT) {
+            ++prompt_chunks;
+            REQUIRE(b->agen_b->ref_audio != nullptr);
+            REQUIRE(b->agen_b->ref_cu != nullptr);
+            CHECK_EQ(b->agen_b->n_ref, (int64_t)1);
+            CHECK_EQ(b->agen_b->ref_audio[0], 0.25f);
+            CHECK_EQ(b->agen_b->ref_audio[8], 0.0f);
+            CHECK_EQ(b->agen_b->ref_frame_h[0], prompt_chunks == 1 ? 0 : 1);
+        } else if (b->gen == RAD_GEN_PASS_FRAME) {
+            ++frame_passes;
+            for (int64_t i = 0; i < b->n_tok; ++i) {
+                CHECK(b->kv[0].slot_mapping[i] >= 0);
+                CHECK(b->positions[i] < 12);
+            }
+        }
+        f.answer(b, 0, 0.1f);
+        REQUIRE_OK(f.drv.done());
+    }
+    gen::AudioChunk ch;
+    int chunks = 0;
+    while (tk->next(&ch, 0, nullptr)) ++chunks;
+    CHECK_EQ(chunks, 2);
+    REQUIRE(tk->finished());
+    CHECK_OK(tk->status());
+    CHECK_EQ(prompt_chunks, 2);
+    CHECK_EQ(frame_passes, 4);
+    CHECK_EQ(tk->frames, (int64_t)4);
 }
 
 RAD_TEST_MAIN()

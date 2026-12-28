@@ -450,22 +450,22 @@ static inline float rad_load_f32(const void* base, uint32_t dtype, int64_t i) {
         case RAD_FP6E2M3: return rad_fp6_to_f32((uint8_t)rad_load_bits(base, 6, i), 2);
         case RAD_FP6E3M2: return rad_fp6_to_f32((uint8_t)rad_load_bits(base, 6, i), 3);
         case RAD_E8M0:    return rad_e8m0_to_f32(b8[i]);
-        case RAD_U16:     return (float)((const uint16_t*)base)[i];
-        case RAD_F32:    return ((const float*)base)[i];
-        case RAD_F16:    return rad_f16_to_f32(((const uint16_t*)base)[i]);
-        case RAD_BF16:   return rad_bf16_to_f32(((const uint16_t*)base)[i]);
-        case RAD_F8E4M3: return rad_fp8e4m3_to_f32(((const uint8_t*)base)[i]);
-        case RAD_F8E5M2: return rad_fp8e5m2_to_f32(((const uint8_t*)base)[i]);
-        case RAD_I8:     return (float)((const int8_t*)base)[i];
-        case RAD_U8:     return (float)((const uint8_t*)base)[i];
-        case RAD_I4R:    return (float)((const uint8_t*)base)[i];   /* a cache row's bytes */
-        case RAD_I6R:    return (float)((const uint8_t*)base)[i];
-        case RAD_I16:    return (float)((const int16_t*)base)[i];
-        case RAD_I32:    return (float)((const int32_t*)base)[i];
-        case RAD_U32:    return (float)((const uint32_t*)base)[i];
-        case RAD_I64:    return (float)((const int64_t*)base)[i];
-        case RAD_BOOL:   return ((const uint8_t*)base)[i] ? 1.0f : 0.0f;
-        default:         return 0.0f;
+        case RAD_U16:     { uint16_t u; memcpy(&u, b8 + i * 2, 2); return (float)u; }
+        case RAD_F32:     { float f;    memcpy(&f, b8 + i * 4, 4); return f; }
+        case RAD_F16:     { uint16_t u; memcpy(&u, b8 + i * 2, 2); return rad_f16_to_f32(u); }
+        case RAD_BF16:    { uint16_t u; memcpy(&u, b8 + i * 2, 2); return rad_bf16_to_f32(u); }
+        case RAD_F8E4M3:  return rad_fp8e4m3_to_f32(b8[i]);
+        case RAD_F8E5M2:  return rad_fp8e5m2_to_f32(b8[i]);
+        case RAD_I8:      return (float)((const int8_t*)base)[i];
+        case RAD_U8:      return (float)b8[i];
+        case RAD_I4R:     return (float)b8[i];   /* a cache row's bytes */
+        case RAD_I6R:     return (float)b8[i];
+        case RAD_I16:     { int16_t v;  memcpy(&v, b8 + i * 2, 2); return (float)v; }
+        case RAD_I32:     { int32_t v;  memcpy(&v, b8 + i * 4, 4); return (float)v; }
+        case RAD_U32:     { uint32_t v; memcpy(&v, b8 + i * 4, 4); return (float)v; }
+        case RAD_I64:     { int64_t v;  memcpy(&v, b8 + i * 8, 8); return (float)v; }
+        case RAD_BOOL:    return b8[i] ? 1.0f : 0.0f;
+        default:          return 0.0f;
     }
 }
 
@@ -476,7 +476,11 @@ static inline float rad_load_f32(const void* base, uint32_t dtype, int64_t i) {
 static inline int rad_store_code(void* base, uint32_t dtype, int64_t i, int code) {
     const int bits = rad_dtype_bits(dtype);
     if (bits < 1 || bits > 16) return 0;
-    if (bits == 16) { ((uint16_t*)base)[i] = (uint16_t)code; return 1; }
+    if (bits == 16) {
+        const uint16_t u = (uint16_t)code;
+        memcpy((uint8_t*)base + i * 2, &u, 2);
+        return 1;
+    }
     if (bits == 8)  { ((uint8_t*)base)[i]  = (uint8_t)code;  return 1; }
     rad_store_bits(base, bits, i, (uint32_t)code);
     return 1;
@@ -505,35 +509,45 @@ static inline double rad_round_even_sat(float v, double lo, double hi) {
  * do; an integer dtype rounds to nearest, ties to even, and saturates to its range, NaN storing 0.
  * Sub-byte dtypes are stored with rad_store_code; any other dtype is left unwritten. */
 static inline void rad_store_f32(void* base, uint32_t dtype, int64_t i, float v) {
+    uint8_t* const b8 = (uint8_t*)base;
     switch (dtype) {
-        case RAD_F32:    ((float*)base)[i]    = v; break;
-        case RAD_F16:    ((uint16_t*)base)[i] = rad_f32_to_f16(v); break;
-        case RAD_BF16:   ((uint16_t*)base)[i] = rad_f32_to_bf16(v); break;
-        case RAD_F8E4M3: ((uint8_t*)base)[i]  = rad_f32_to_fp8e4m3(v); break;
-        case RAD_F8E5M2: ((uint8_t*)base)[i]  = rad_f32_to_fp8e5m2(v); break;
-        case RAD_I8:  ((int8_t*)base)[i]  = (int8_t)rad_round_even_sat(v, -128.0, 127.0); break;
-        case RAD_U8:  ((uint8_t*)base)[i] = (uint8_t)rad_round_even_sat(v, 0.0, 255.0); break;
-        case RAD_I4R: ((uint8_t*)base)[i] = (uint8_t)rad_round_even_sat(v, 0.0, 255.0); break;
-        case RAD_I6R: ((uint8_t*)base)[i] = (uint8_t)rad_round_even_sat(v, 0.0, 255.0); break;
-        case RAD_U16:
-            ((uint16_t*)base)[i] = (uint16_t)rad_round_even_sat(v, 0.0, 65535.0);
+        case RAD_F32:    memcpy(b8 + i * 4, &v, 4); break;
+        case RAD_F16:    { const uint16_t u = rad_f32_to_f16(v);  memcpy(b8 + i * 2, &u, 2); break; }
+        case RAD_BF16:   { const uint16_t u = rad_f32_to_bf16(v); memcpy(b8 + i * 2, &u, 2); break; }
+        case RAD_F8E4M3: b8[i] = rad_f32_to_fp8e4m3(v); break;
+        case RAD_F8E5M2: b8[i] = rad_f32_to_fp8e5m2(v); break;
+        case RAD_I8:     ((int8_t*)base)[i] = (int8_t)rad_round_even_sat(v, -128.0, 127.0); break;
+        case RAD_U8:     b8[i] = (uint8_t)rad_round_even_sat(v, 0.0, 255.0); break;
+        case RAD_I4R:    b8[i] = (uint8_t)rad_round_even_sat(v, 0.0, 255.0); break;
+        case RAD_I6R:    b8[i] = (uint8_t)rad_round_even_sat(v, 0.0, 255.0); break;
+        case RAD_U16: {
+            const uint16_t u = (uint16_t)rad_round_even_sat(v, 0.0, 65535.0);
+            memcpy(b8 + i * 2, &u, 2);
             break;
-        case RAD_I16:
-            ((int16_t*)base)[i] = (int16_t)rad_round_even_sat(v, -32768.0, 32767.0);
+        }
+        case RAD_I16: {
+            const int16_t u = (int16_t)rad_round_even_sat(v, -32768.0, 32767.0);
+            memcpy(b8 + i * 2, &u, 2);
             break;
-        case RAD_I32:
-            ((int32_t*)base)[i] = (int32_t)rad_round_even_sat(v, -2147483648.0, 2147483647.0);
+        }
+        case RAD_I32: {
+            const int32_t u = (int32_t)rad_round_even_sat(v, -2147483648.0, 2147483647.0);
+            memcpy(b8 + i * 4, &u, 4);
             break;
-        case RAD_U32:
-            ((uint32_t*)base)[i] = (uint32_t)rad_round_even_sat(v, 0.0, 4294967295.0);
+        }
+        case RAD_U32: {
+            const uint32_t u = (uint32_t)rad_round_even_sat(v, 0.0, 4294967295.0);
+            memcpy(b8 + i * 4, &u, 4);
             break;
+        }
         case RAD_I64: {
             /* 2^63 is the first float past the range, so it is compared, not clamped to. */
             const double r = rad_round_even_sat(v, -9223372036854775808.0, 9223372036854775808.0);
-            ((int64_t*)base)[i] = r >= 9223372036854775808.0 ? INT64_MAX : (int64_t)r;
+            const int64_t u = r >= 9223372036854775808.0 ? INT64_MAX : (int64_t)r;
+            memcpy(b8 + i * 8, &u, 8);
             break;
         }
-        case RAD_BOOL:   ((uint8_t*)base)[i]  = v != 0.0f ? 1u : 0u; break;
+        case RAD_BOOL:   b8[i] = v != 0.0f ? 1u : 0u; break;
         default:         break;
     }
 }

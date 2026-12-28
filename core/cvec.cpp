@@ -149,16 +149,22 @@ struct PackageJson {
     CvecMode mode  = CvecMode::Project;
 };
 
-int read_package_json(const std::string& gguf_path, PackageJson* out, std::string* why) {
-    *out = PackageJson{};
+std::string companion_json_path(const std::string& gguf_path) {
     std::string stem = gguf_path;
     const size_t dot = stem.find_last_of('.');
     const size_t slash = stem.find_last_of("/\\");
     if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
         stem = stem.substr(0, dot);
-    const std::string path = stem + ".json";
+    return stem + ".json";
+}
+
+/* Returns 0 when read into *raw_out, 1 when absent (ENOENT), or a negative status with *why set. */
+int read_companion_json_file(const std::string& gguf_path, std::string* path_out,
+                             std::string* raw_out, std::string* why) {
+    *path_out = companion_json_path(gguf_path);
+    const std::string& path = *path_out;
     const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT ? RAD_OK : RAD_E_IO;
+    if (fd < 0) return errno == ENOENT ? 1 : RAD_E_IO;
     struct stat st{};
     constexpr int64_t kMaxPackageJsonBytes = 256 * 1024;
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
@@ -167,10 +173,10 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
         *why = "control vector " + path + ": companion JSON must be a regular file <= 256 KiB";
         return RAD_E_INVAL;
     }
-    std::string raw((size_t)st.st_size, '\0');
+    raw_out->assign((size_t)st.st_size, '\0');
     size_t at = 0;
-    while (at < raw.size()) {
-        const ssize_t n = ::read(fd, raw.data() + at, raw.size() - at);
+    while (at < raw_out->size()) {
+        const ssize_t n = ::read(fd, raw_out->data() + at, raw_out->size() - at);
         if (n < 0) {
             if (errno == EINTR) continue;
             ::close(fd);
@@ -181,7 +187,48 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
         at += (size_t)n;
     }
     ::close(fd);
-    raw.resize(at);
+    raw_out->resize(at);
+    return RAD_OK;
+}
+
+bool parse_strict_i64(const std::string& s, int64_t* out) {
+    if (s.empty() || std::isspace((unsigned char)s[0])) return false;
+    try {
+        size_t pos = 0;
+        const long long v = std::stoll(s, &pos);
+        if (pos != s.size()) return false;
+        *out = (int64_t)v;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+int parse_layer_range(const Json& j, const std::string& path, int* first, int* last,
+                      std::string* why) {
+    const auto r = j.find("layer_range");
+    if (r == j.end()) return RAD_OK;
+    if (!r->is_array() || r->size() != 2 ||
+        !(*r)[0].is_number_integer() || !(*r)[1].is_number_integer()) {
+        *why = "control vector " + path + ": 'layer_range' must be a 2-element integer array";
+        return RAD_E_FORMAT;
+    }
+    const int64_t r0 = (*r)[0].get<int64_t>();
+    const int64_t r1 = (*r)[1].get<int64_t>();
+    if (r0 < INT_MIN || r0 > INT_MAX || r1 < INT_MIN || r1 > INT_MAX) {
+        *why = "control vector " + path + ": 'layer_range' values out of range";
+        return RAD_E_FORMAT;
+    }
+    *first = (int) r0;
+    *last  = (int) r1;
+    return RAD_OK;
+}
+
+int read_package_json(const std::string& gguf_path, PackageJson* out, std::string* why) {
+    *out = PackageJson{};
+    std::string path, raw;
+    const int frc = read_companion_json_file(gguf_path, &path, &raw, why);
+    if (frc != RAD_OK) return frc > 0 ? RAD_OK : frc;
     try {
         const Json j = Json::parse_container(raw);
         if (j.is_discarded() || !j.is_object()) {
@@ -197,21 +244,7 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
                 return RAD_E_UNSUPPORTED;
             }
         }
-        if (const auto r = j.find("layer_range"); r != j.end()) {
-            if (!r->is_array() || r->size() != 2 ||
-                !(*r)[0].is_number_integer() || !(*r)[1].is_number_integer()) {
-                *why = "control vector " + path + ": 'layer_range' must be a 2-element integer array";
-                return RAD_E_FORMAT;
-            }
-            const int64_t r0 = (*r)[0].get<int64_t>();
-            const int64_t r1 = (*r)[1].get<int64_t>();
-            if (r0 < INT_MIN || r0 > INT_MAX || r1 < INT_MIN || r1 > INT_MAX) {
-                *why = "control vector " + path + ": 'layer_range' values out of range";
-                return RAD_E_FORMAT;
-            }
-            out->first = (int) r0;
-            out->last  = (int) r1;
-        }
+        RAD_TRY(parse_layer_range(j, path, &out->first, &out->last, why));
         if (const auto s = j.find("scale"); s != j.end()) {
             if (!s->is_number()) {
                 *why = "control vector " + path + ": 'scale' must be a finite number";
@@ -237,15 +270,11 @@ int read_package_json(const std::string& gguf_path, PackageJson* out, std::strin
 
 namespace {
 
-/* A direction row may be F32 or F16. The rows are all the payload a published package has
- * (both files this box ships are nothing but rows: 42 x [4096, 8] is 5.5 MB), so f16 halves
- * the file. What the reader takes from a row is its direction -- every mode below re-normalises
- * it -- and the f32 norm, so an 11-bit mantissa only tilts the direction: round-tripping every
- * row of both shipped packages measured a worst relative L2 error of 2.2e-4 and a 1-cos of
- * 2.4e-8, roughly 300x below the paired CI of the KLD jig (±0.004), and the scale a layer is
- * steered at is recovered from the decoded row, so f16 cannot move it. Every other tensor in a
- * vector file -- router.*, tgate.* -- stays F32 (`f32_rows`): they are small and are consumed
- * raw, not projected. */
+/* A direction row may be F32 or F16. Published direction packages consist primarily of direction
+ * rows (e.g. 42 x [4096, 8] = 5.5 MB in F32), so F16 halves file size while preserving direction
+ * precision well below evaluation noise (relative L2 error <= 2.2e-4, 1-cos <= 2.4e-8 after
+ * renormalization; per-layer scale is recovered from the decoded row). Metadata tensors such as
+ * router.* and tgate.* remain F32 (`f32_rows`) because they are small and consumed raw. */
 int64_t dir_rows(const GgufTensor& t, int64_t n_embd) {
     const uint32_t dt = gguf_to_rad_dtype(t.ggml_type);
     if (dt != RAD_F32 && dt != RAD_F16) return 0;
@@ -384,10 +413,14 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
         const bool plain = !num.empty() && num.size() <= 9 && !(num.size() > 1 && num[0] == '0') &&
                            num.find_first_not_of("0123456789") == std::string::npos;
         int64_t layer = 0;
-        bool numbered = (!upload && !glp) || plain;
-        if (numbered) {
+        bool numbered = false;
+        if (upload || glp) {
+            numbered = plain && parse_strict_i64(num, &layer);
+        } else {
             try {
-                layer = std::stoll(num);
+                size_t pos = 0;
+                layer = std::stoll(num, &pos);
+                numbered = pos > 0;
             } catch (...) {
                 numbered = false;
             }
@@ -467,7 +500,7 @@ int read_vector(const GgufFile& f, const std::string& path, const PackageJson& p
     out->norms.assign((size_t) out->n_layers, 0.0f);
 
     double worst = 0.0;
-    for (int64_t l = 1; l <= n_model_layers; ++l) {
+    for (int64_t l = 1; l < n_model_layers; ++l) {
         const GgufTensor* t = f.tensor("direction." + std::to_string(l));
         if (!t) continue;
         std::vector<float> row;
@@ -652,37 +685,9 @@ float resolve_layer_target(const std::vector<float>& vals, int64_t l, int first,
 
 int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, std::string* why) {
     *out = CastPackageJson{};
-    std::string stem = gguf_path;
-    const size_t dot = stem.find_last_of('.');
-    const size_t slash = stem.find_last_of("/\\");
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
-        stem = stem.substr(0, dot);
-    const std::string path = stem + ".json";
-    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT ? RAD_OK : RAD_E_IO;
-    struct stat st{};
-    constexpr int64_t kMaxPackageJsonBytes = 256 * 1024;
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
-        st.st_size > kMaxPackageJsonBytes) {
-        ::close(fd);
-        *why = "control vector " + path + ": companion JSON must be a regular file <= 256 KiB";
-        return RAD_E_INVAL;
-    }
-    std::string raw((size_t)st.st_size, '\0');
-    size_t at = 0;
-    while (at < raw.size()) {
-        const ssize_t n = ::read(fd, raw.data() + at, raw.size() - at);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            ::close(fd);
-            *why = "control vector " + path + ": read failed";
-            return RAD_E_IO;
-        }
-        if (n == 0) break;
-        at += (size_t)n;
-    }
-    ::close(fd);
-    raw.resize(at);
+    std::string path, raw;
+    const int frc = read_companion_json_file(gguf_path, &path, &raw, why);
+    if (frc != RAD_OK) return frc > 0 ? RAD_OK : frc;
     try {
         const Json j = Json::parse_container(raw);
         if (j.is_discarded() || !j.is_object()) {
@@ -701,21 +706,7 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
                 return RAD_E_UNSUPPORTED;
             }
         }
-        if (const auto r = j.find("layer_range"); r != j.end()) {
-            if (!r->is_array() || r->size() != 2 ||
-                !(*r)[0].is_number_integer() || !(*r)[1].is_number_integer()) {
-                *why = "control vector " + path + ": 'layer_range' must be a 2-element integer array";
-                return RAD_E_FORMAT;
-            }
-            const int64_t r0 = (*r)[0].get<int64_t>();
-            const int64_t r1 = (*r)[1].get<int64_t>();
-            if (r0 < INT_MIN || r0 > INT_MAX || r1 < INT_MIN || r1 > INT_MAX) {
-                *why = "control vector " + path + ": 'layer_range' values out of range";
-                return RAD_E_FORMAT;
-            }
-            out->first = (int) r0;
-            out->last  = (int) r1;
-        }
+        RAD_TRY(parse_layer_range(j, path, &out->first, &out->last, why));
         if (const auto s = j.find("scale"); s != j.end()) {
             if (!s->is_number()) {
                 *why = "control vector " + path + ": 'scale' must be a finite number";
@@ -752,15 +743,9 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
                 out->has_tgate_gate_layer = true;
                 out->tgate_gate_layer = gl;
             }
-            if (const auto lr = tgj->find("layer_range"); lr != tgj->end()) {
-                if (!lr->is_array() || lr->size() != 2 || !(*lr)[0].is_number_integer() ||
-                    !(*lr)[1].is_number_integer()) {
-                    *why = "control vector " + path + ": token_gates.layer_range must be [first, last]";
-                    return RAD_E_INVAL;
-                }
-                out->tgate_first = (*lr)[0].get<int>();
-                out->tgate_last  = (*lr)[1].get<int>();
-            }
+            if (tgj->contains("layer_range"))
+                RAD_TRY(parse_layer_range(*tgj, path + " (token_gates)", &out->tgate_first,
+                                          &out->tgate_last, why));
             if (const auto sc = tgj->find("scale"); sc != tgj->end()) {
                 if (!sc->is_number()) {
                     *why = "control vector " + path + ": token_gates.scale must be a number";
@@ -891,16 +876,10 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
                     spec.has_gate_layer = true;
                     spec.gate_layer = gl;
                 }
-                if (const auto lr = g.find("layer_range"); lr != g.end()) {
-                    if (!lr->is_array() || lr->size() != 2 || !(*lr)[0].is_number_integer() ||
-                        !(*lr)[1].is_number_integer()) {
-                        *why = "control vector " + path + ": gate '" + spec.name +
-                               "' layer_range must be [first, last]";
-                        return RAD_E_INVAL;
-                    }
+                if (g.contains("layer_range")) {
+                    RAD_TRY(parse_layer_range(g, path + " (gate '" + spec.name + "')",
+                                              &spec.first, &spec.last, why));
                     spec.has_layer_range = true;
-                    spec.first = (*lr)[0].get<int>();
-                    spec.last  = (*lr)[1].get<int>();
                 }
                 if (const auto pj = g.find("pid"); pj != g.end()) {
                     if (!pj->is_object()) {
@@ -954,6 +933,10 @@ int read_cast_package_json(const std::string& gguf_path, CastPackageJson* out, s
                 out->cast_n_experts    = cj->value("n_experts", (int64_t) 0);
                 out->cast_think_after  = cj->value("think_after", (int64_t) 24);
                 out->cast_min_margin   = (float) cj->value("min_margin", 0.0);
+                if (!std::isfinite(out->cast_min_margin)) {
+                    *why = "control vector " + path + ": cast.min_margin must be finite";
+                    return RAD_E_INVAL;
+                }
                 out->cast_skip_answer_on_tools = cj->value("skip_answer_on_tools", false);
                 if (const auto b = cj->find("router_bias"); b != cj->end() && b->is_array()) {
                     for (const auto& v : *b) out->cast_bias.push_back((float) v.get<double>());
@@ -1178,10 +1161,8 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
                 return fail("control vector " + path + ": tensor name '" + t.name +
                             "' must be tgate.dir.g<gate>.<layer>");
             int64_t gidx = -1, layer = 0;
-            try {
-                gidx  = std::stoll(rest.substr(0, dot));
-                layer = std::stoll(rest.substr(dot + 1));
-            } catch (...) {
+            if (!parse_strict_i64(rest.substr(0, dot), &gidx) ||
+                !parse_strict_i64(rest.substr(dot + 1), &layer)) {
                 return fail("control vector " + path + ": tensor name '" + t.name +
                             "' has invalid gate or layer number");
             }
@@ -1201,9 +1182,7 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
         }
         if (t.name.rfind("tgate.dir.", 0) == 0) {
             int64_t layer = 0;
-            try {
-                layer = std::stoll(t.name.substr(10));
-            } catch (...) {
+            if (!parse_strict_i64(t.name.substr(10), &layer)) {
                 return fail("control vector " + path + ": tensor name '" + t.name +
                             "' does not end in a layer number");
             }
@@ -1228,9 +1207,7 @@ int control_vector_load_cast(const GgufFile& f, const std::string& path, const s
             return fail("control vector " + path + ": tensor '" + t.name +
                         "' is not a direction.<layer> entry");
         int64_t layer = 0;
-        try {
-            layer = std::stoll(t.name.substr(10));
-        } catch (...) {
+        if (!parse_strict_i64(t.name.substr(10), &layer)) {
             return fail("control vector " + path + ": tensor name '" + t.name +
                         "' does not end in a layer number");
         }
@@ -1825,22 +1802,14 @@ bool gguf_or_json_needs_cast_loader(const GgufFile& f, const std::string& path) 
         if (t.name.rfind("router.", 0) == 0 || t.name.rfind("tgate.", 0) == 0) return true;
         if (t.name.rfind("direction.", 0) == 0 && t.n_dims == 2 && t.ne[1] > 1) return true;
     }
-    std::string stem = path;
-    const size_t dot = stem.find_last_of('.');
-    const size_t slash = stem.find_last_of("/\\");
-    if (dot != std::string::npos && (slash == std::string::npos || dot > slash))
-        stem = stem.substr(0, dot);
-    std::ifstream jf(stem + ".json");
-    if (!jf) return false;
-    try {
-        const Json j = Json::parse(jf);
-        if (j.contains("cast") || j.contains("token_gates") || j.contains("think_exit"))
-            return true;
-        if (const auto m = j.find("mode"); m != j.end() && m->is_string() && m->get<std::string>() == "cast")
-            return true;
-    } catch (...) {
-        return false;
-    }
+    std::string jpath, raw, why;
+    if (read_companion_json_file(path, &jpath, &raw, &why) != RAD_OK) return false;
+    bool over = false, deep = false;
+    const Json j = Json::parse_container(raw, &over, &deep);
+    if (over || deep || j.is_discarded() || !j.is_object()) return false;
+    if (j.contains("cast") || j.contains("token_gates")) return true;
+    if (const auto m = j.find("mode"); m != j.end() && m->is_string() && m->get<std::string>() == "cast")
+        return true;
     return false;
 }
 
@@ -2242,9 +2211,9 @@ const float* control_vector_upload(const ControlVector& cv, int rank) {
         }
         rc = rad_memcpy_async(d, staging.data(), bytes, s);
     }
-    rad_stream_sync(s);
+    const int sync_rc = rad_stream_sync(s);
     rad_stream_destroy(s);
-    if (rc < 0) {
+    if (rc < 0 || sync_rc < 0) {
         RAD_ERR("control vector: rank %d: uploading the directions failed: %s", rank,
                 rad_dev_last_error());
         rad_dev_free(d, RAD_MEM_DEVICE);

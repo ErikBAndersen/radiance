@@ -1,7 +1,6 @@
-/* museglimmer_ct.cpp -- Meta's Muse Glimmer 30B under compressed-tensors quantisation.
+/* museglimmer.cpp -- Meta's Muse Glimmer 30B (BF16 and compressed-tensors quantisation).
  *
- * The same graph arch/museglimmer/museglimmer.cpp declares at the unquantised release, with every trunk
- * linear encoding-aware (arch/gemma3's G3Linear shape, gemma4_bf16's G4Linear grids): the weight's
+ * Every trunk linear is encoding-aware (arch/gemma3's G3Linear shape, gemma4_bf16's G4Linear grids): the weight's
  * container encoding picks the op. Plain bf16 rides `gemm_nt`; the symmetric int4/int8 grid the
  * museglimmer-30b-w4a8 recipe writes (`codes=i4/i8 group=128 scale=f16`) rides quant_act_i8 +
  * gemm_nt_q at w4a8 / w8a8; asymmetric int4/int5 affine per
@@ -13,12 +12,19 @@
  *
  * Rotated i8a8h trunks are detected from the first rotated trunk linear before any activation is
  * declared; any trunk linear may stay plain bf16 beside them (a measured mix). IQ8R uses a
- * 256-column scale group; computed-trellis IQR (including IQ4R-V4) uses 128. Both reuse LinearQ's
- * encoding-aware IQR views and GEMMs. The two centered pre-norms produce rotated int8 pairs, the
- * gated product produces the down-projection pair, and o_proj quantises its gated attention input.
- * q, gate, k and v share one pair. Every rotated trunk linear must use the same family at the same
- * group, and every other one must be plain bf16 (it rides gemm_nt over the bf16 row the producer
- * writes beside the codes); any other mix fails at declaration with the offending name.
+ * 256-column scale group and every non-bf16 linear of its trunk stays IQ8R. The group-128 family
+ * (IQR, starting from computed-trellis MAD such as IQ4R-V4) accepts any linear_w8h form on the
+ * 128-column grid per tensor, mixed in one graph (as arch/gemma4's IQR trunk does): rotated int8
+ * (i8 codes under the 128-wide Hadamard, bf16 scale per [1 x 128]), computed MAD trellis at
+ * row-f32 or bf16 scales, zero-point, codebook table and vector-grid forms -- the quantiser prices
+ * widths per projection. Both families reuse LinearQ's encoding-aware views and GEMMs at i8a8h.
+ * The two centered pre-norms produce rotated int8 pairs, the gated product produces the
+ * down-projection pair, and a rotated o_proj takes its gated attention input from
+ * gate_had_quant_i8g where that op resolves, else quantises it itself. q, gate, k and v share
+ * one pair. Every rotated trunk linear shares the probed family's scale group (an IQ8R linear is
+ * not served beside group-128 ones), and every other one must be plain bf16 (it rides gemm_nt over
+ * the bf16 row the producer writes beside the codes); any other mix fails at declaration with the
+ * offending name.
  *
  * The lm_head is declared at whatever the model holds (weight_codes_dtype): bf16, or a recipe-made
  * int8 head (`codes=i8 group=128 scale=bf16`), which `logits_gemm` then reads with the int8 head
@@ -26,6 +32,7 @@
  */
 #include <arch/rad_arch.h>
 #include <arch/rad_linear.h>
+#include <arch/rad_block_hc.h>
 #include "rad_block_museglimmer_vision.h"
 #include <arch/rad_block_dflash2.h>
 #include <arch/rad_block_dflash1.h>
@@ -148,6 +155,8 @@ struct Layer {
     NormQuant nq_attn, nq_ffn;
     GateQuant gq_ffn;
     MuseJunction j_am, j_ma;
+    /* Control-vector steering on the single residual stream (arch/common/rad_block_hc.h). */
+    HcProject proj;
     /* Which of the seven are rotated (kRot*): all in a whole rotated trunk, none in a plain one. A
      * rotated trunk may keep any linear plain bf16 (a recipe's measured promotions); that linear
      * rides gemm_nt over the bf16 plane its producer writes beside the codes. */
@@ -159,6 +168,9 @@ struct Layer {
 
     rad_op op_norm = 0, op_qn = 0, op_kn = 0, op_rq = 0, op_rk = 0;
     rad_op op_qkv_store = 0, op_kv = 0, op_attn = 0, op_gate_mul = 0, op_sig = 0, op_mul = 0, op_ar = 0;
+    /* gate_had_quant_i8g over sigmoid(gate)*attn into m.a_attn's int8 pair, for a rotated
+     * o_proj only; 0 where the op does not resolve, and the BF16 gate below runs instead. */
+    rad_op op_gate_hq = 0;
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
@@ -180,12 +192,14 @@ struct Model {
 
     /* the residual stream and the two vocabulary edges */
     rad_buf b_x = 0, b_h = 0, b_hout = 0, b_logits = 0;
+    rad_buf b_proj_on = 0;
     rad_buf b_q = 0, b_gate = 0, b_k = 0, b_v = 0, b_attn = 0;
     rad_buf b_gu = 0, b_ffn = 0;
 
     /* A rotated-int8 trunk, its family read from the first rotated trunk linear (layer 0's q in a
-     * whole rotated trunk). `iq8r` is the wide-group (256) case; IQR-V4 is computed trellis/MAD
-     * at group 128. Every other trunk linear is the same family at the same group or plain bf16. */
+     * whole rotated trunk). `iq8r` is the wide-group (256) case, IQ8R in every quantised linear;
+     * `iqr_v4` is the group-128 rotated IQR family, where quantised linears may take different
+     * linear_w8h forms per tensor at group 128. Every other trunk linear is plain bf16. */
     bool   rotated_i8 = false, iq8r = false, iqr_v4 = false;
     bool   fuse_junc = false;
     int64_t rot_group = RAD_SCALE_GROUP;
@@ -281,13 +295,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                        "sliding_attention", &full));
     const int64_t interval = 4;
     if ((int64_t)full.size() < g.n_layer) {
+        if (kinds && *kinds) {
+            fprintf(stderr, "radiance: museglimmer: layer_types named %zu layer(s) for a "
+                            "%lld-layer model\n",
+                    full.size(), (long long)g.n_layer);
+            return RAD_E_UNSUPPORTED;
+        }
         full.assign((size_t)g.n_layer, 0);
         for (int64_t l = 0; l < g.n_layer; ++l) full[(size_t)l] = is_full_attention(l, interval);
-        if (kinds && *kinds)
-            rad_note(b, "the container's layer_types named %zu layers and the model has %lld; "
-                        "building the full-attention layers by the interval %lld",
-                    full.size() - (size_t)g.n_layer + (size_t)g.n_layer, (long long)g.n_layer,
-                    (long long)interval);
     } else {
         for (int64_t l = 0; l < g.n_layer; ++l) {
             if ((full[(size_t)l] != 0) != is_full_attention(l, interval)) {
@@ -398,25 +413,38 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RadEncoding e{};
             if (!weight_enc(b, nm.f("blk.%d.%s.weight", l, t), &e)) continue;
             m.iq8r = linear_is_iq8r(e);
-            m.iqr_v4 = !m.iq8r && linear_w8h_form(e) == W8hForm::Trellis && linear_w8h_mad(e);
+            m.iqr_v4 = !m.iq8r && linear_is_w8h(e) &&
+                       linear_w8h_group(e) == RAD_SCALE_GROUP;
             m.rotated_i8 = m.iq8r || m.iqr_v4;
             if (!m.rotated_i8) continue;
             m.rot_group = linear_w8h_group(e);
             break;
         }
-    /* A rotated trunk's down projection splits along K, which must land on a `rot_group`-column
-     * boundary. When the even TP share cuts a group (e.g. n_ff = 19968 = 78 * 256 at TP4 gives
-     * 4992 = 19.5 * 256) but the whole width is whole groups and at least one group a rank, split
-     * by whole groups instead: the first nb % world ranks take one group more, and the FFN
-     * all-reduce sums the partials as usual. */
+    /* The feed-forward width splits by whole units: a rotated down projection's cut along K must
+     * land on a `rot_group`-column boundary (and a 256-column one for IQR GEMMs, whose K tiles are
+     * 256 wide), and gate|up's cut along the rows on a trellis run boundary in each part. The GEMM
+     * sees only the two parts' sum (19968 rows in runs of 512 at TP2: 19.5 + 19.5 = 39 whole runs). */
+    int64_t ff_unit = (!m.iq8r && g.n_ff_all % 256 == 0) ? 256 : m.rot_group;
+    if (m.iqr_v4 && g.world > 1)
+        for (int l = 0; l < g.n_layer; ++l) {
+            RAD_ARCH_TRY(premap(l, 5));
+            RadEncoding e{};
+            if (!weight_enc(b, nm.f("blk.%d.%s.weight", l, kTrunkLinear[5]), &e)) continue;
+            const RadEncPlane* run = rad_enc_plane(&e, "trellis");
+            if (run) ff_unit = std::max<int64_t>(ff_unit, run->block[0]);  /* powers of two */
+        }
+    /* When the even TP share cuts a unit (e.g. n_ff = 19968 = 78 * 256 at TP4 gives 4992 =
+     * 19.5 * 256) but the whole width is whole units and at least one unit a rank, split by whole
+     * units instead: the first nb % world ranks take one unit more, and the FFN all-reduce sums the
+     * partials as usual. */
     int64_t ff_lo = 0, ff_hi = 0;
-    if (m.rotated_i8 && g.world > 1 && g.n_ff_all % m.rot_group == 0 &&
-        g.n_ff % m.rot_group != 0 && g.n_ff_all >= (int64_t)g.world * m.rot_group) {
-        const int64_t nb = g.n_ff_all / m.rot_group;
+    if (m.rotated_i8 && g.world > 1 && g.n_ff_all % ff_unit == 0 &&
+        g.n_ff % ff_unit != 0 && g.n_ff_all >= (int64_t)g.world * ff_unit) {
+        const int64_t nb = g.n_ff_all / ff_unit;
         const int64_t base = nb / g.world, extra = nb % g.world;
         const int64_t b0 = (int64_t)g.rank * base + std::min<int64_t>(g.rank, extra);
-        ff_lo = b0 * m.rot_group;
-        ff_hi = (b0 + base + (g.rank < extra ? 1 : 0)) * m.rot_group;
+        ff_lo = b0 * ff_unit;
+        ff_hi = (b0 + base + (g.rank < extra ? 1 : 0)) * ff_unit;
         g.n_ff = ff_hi - ff_lo;
     }
     if (m.rotated_i8 && (g.n_embd % m.rot_group || q_dim % m.rot_group ||
@@ -440,8 +468,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     m.b_gu   = decl_b(b, nm.f("gate_up"),  g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.b_ffn  = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
     /* Rotated int8 pairs, one scale per row and `rot_group` columns. The two centered pre-norms
-     * can fuse normalization and quantisation; the gated product can fuse its quantiser. The
-     * attention gate/multiply stays BF16, so o_proj quantises that product separately. */
+     * can fuse normalization and quantisation; the gated product can fuse its quantiser. A rotated
+     * o_proj fuses sigmoid(gate)*attn and its quantiser into gate_had_quant_i8g (flat over
+     * [T, q_dim] at `rot_group`, which for IQ8R's 256 splits each group into two 128-wide
+     * rotations as had_quant_act_i8g does); where it does not resolve, the BF16 gate/multiply
+     * runs and o_proj quantises that product itself. `a_attn.q8_fed` stays false: the fed pair is
+     * a per-layer copy handed only to a rotated o_proj whose gate_had_quant_i8g resolved. */
     if (m.rotated_i8) {
         m.a_h.x = m.b_h;
         RAD_ARCH_TRY(m.a_h.declare_qs(b, nm, g, "h", g.n_embd, 0, true, false, m.rot_group));
@@ -460,7 +492,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- the drafter's taps, declared before the trunk's layers: the buffer planner takes
      * lifetimes in declaration order (see the bf16 plugin's note). */
-    if (ctx->max_spec > 0 && m.taps.read(meta, g.n_layer) > 0) {
+    if (rad_ctx_draft_head(ctx) && m.taps.read(meta, g.n_layer) > 0) {
         RAD_ARCH_TRY(m.taps.declare(b, nm, g, g.max_tok, m.b_x, g.act_dtype));
         if (m.taps.n <= 0) {
             fprintf(stderr, "radiance: museglimmer: the container carries a drafter whose "
@@ -521,12 +553,19 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                std::max({g.n_embd, q_dim * g.world, g.n_ff_all}),
                                std::max({g.n_embd, q_dim * g.world, g.n_ff_all})));
 
+    /* ---- control-vector steering: one direction table on the single residual stream. The
+     * projection runs after each block's final write, before the next block's pre-norm reads
+     * that residual; fused IQ8R junctions therefore stay off while a vector is loaded. */
+    m.b_proj_on = HcProject::declare_mask(b, nm.f("projection_on"), g, ctx->cvec);
+    const rad_buf row_gates = HcProject::declare_row_gates(b, nm.f("cvec_row_gates"), g, ctx->cvec);
+
     /* ---- the layers. */
     /* The attention scale stays 1/sqrt(head_dim): the query's qk_scale_factor rides the q norm's
      * `mult`. */
 
-    /* One rotated linear: IQ8R must stay IQ8R; IQR-V4 must be a computed MAD trellis. LinearQ
-     * selects the stored code/trellis/scale views and gemm_nt_q i8a8h at the proper scale group. */
+    /* One rotated linear: in an IQ8R trunk it must be IQ8R; in the group-128 IQR trunk any
+     * linear_w8h form at group 128 (mixed per tensor). LinearQ selects the stored
+     * code/trellis/scale views and gemm_nt_q i8a8h at the proper scale group. */
     auto rot_linear = [&](int64_t l, LinearQ& L, const char* base,
                           std::initializer_list<const char*> src, int64_t n_out, int64_t n_in,
                           int shard, const ActQ& a, rad_buf y,
@@ -537,17 +576,43 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RadEncoding e{};
         const bool known = weight_enc(b, wn, &e);
         const W8hForm form = known ? linear_w8h_form(e) : W8hForm::None;
-        const bool valid = known && (m.iq8r ? linear_is_iq8r(e)
-                                             : m.iqr_v4 && form == W8hForm::Trellis &&
-                                                   linear_w8h_mad(e));
+        const bool valid = known && (m.iq8r ? linear_is_iq8r(e) : m.iqr_v4 && form != W8hForm::None);
         if (!valid || linear_w8h_group(e) != m.rot_group) {
             char en[256] = "plain bf16";
             if (known) rad_enc_format(&e, en, sizeof en);
             fprintf(stderr, "radiance: '%s' is %s; a linear of this %s trunk is %s at group "
                             "%lld or plain bf16\n", wn, en,
-                    m.iq8r ? "IQ8R" : "computed-trellis IQR",
-                    m.iq8r ? "IQ8R" : "computed-trellis IQR", (long long)m.rot_group);
+                    m.iq8r ? "IQ8R" : "group-128 IQR",
+                    m.iq8r ? "IQ8R" : "a rotated i8a8h form", (long long)m.rot_group);
             return RAD_E_DTYPE;
+        }
+        if (m.iqr_v4) {
+            /* libr4d's IQR GEMM rows step K in 256s (the plain rotated int8 rows take K % 128,
+             * which LinearQ already checks against wg), and a trellis's run (tcq_rows on the
+             * table's block[0]) must not be cut by this rank's output rows or by any stacked
+             * row part. Refuse both here by name rather than failing later inside GEMM selection
+             * or weight relayout. */
+            const RadEncPlane* tp = form == W8hForm::Trellis ? rad_enc_plane(&e, "trellis")
+                                                            : nullptr;
+            const int64_t run = tp ? tp->block[0] : 0;
+            if (form != W8hForm::I8 && n_in % 256 != 0) {
+                fprintf(stderr, "radiance: '%s' is %lldx%lld per rank; an IQR weight's K must be "
+                                "whole 256-column tiles (keep it plain bf16 or rotated int8 "
+                                "i8a8h)\n", wn, (long long)n_out, (long long)n_in);
+                return RAD_E_INVAL;
+            }
+            if (form == W8hForm::Trellis) {
+                bool run_ok = run > 0 && n_out % run == 0;
+                if (run_ok)
+                    for (int64_t p : parts)
+                        if (p % run != 0) { run_ok = false; break; }
+                if (!run_ok) {
+                    fprintf(stderr, "radiance: '%s' has N=%lld per rank, not a whole number of its "
+                                    "trellis runs (tcq_rows=%lld)\n", wn, (long long)n_out,
+                            (long long)run);
+                    return RAD_E_INVAL;
+                }
+            }
         }
         return L.declare(b, nm, g, base, n_out, n_in, shard, grp_layer((int)l), src, a, y, 0,
                          parts, span_lo, span_hi);
@@ -764,15 +829,33 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                RAD_NOWEIGHTS),
                            {m.b_k, m.b_v}, {});
 
+        /* out = attn * sigmoid(gate), quantised for a rotated o_proj in one pass
+         * (gate_had_quant_i8g, flat [T, q_dim] at rot_group: q_dim is a whole number of groups
+         * by the trunk check above, and the contiguous buffers read as [T, q_dim] rows). Only a
+         * rotated o_proj takes it, and only where the op resolves; every other layer keeps the
+         * BF16 gate below, and a rotated o_proj without it quantises the product itself. The
+         * unrotated BF16 product is written only when calibration taps read it. */
+        if ((lay.rot & kRotO) && m.rotated_i8 && !std::strcmp(g.dtype, "bf16") &&
+            q_dim % m.rot_group == 0 && rad_op_declared(b, "gate_had_quant_i8g")) {
+            const rad_op gq = RAD_OP_OPT(b, "gate_had_quant_i8g",
+                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
+                                             RAD_INT("group", m.rot_group),
+                                             RAD_STR("dtype", g.dtype), RAD_STR("act", "sigmoid")),
+                                  RAD_NOWEIGHTS);
+            if (gq)
+                lay.op_gate_hq = m.calib.records(l)
+                    ? rw(b, gq, {m.b_gate, m.b_attn}, {m.a_attn.q8, m.a_attn.s8, m.b_attn})
+                    : rw(b, gq, {m.b_gate, m.b_attn}, {m.a_attn.q8, m.a_attn.s8});
+        }
         /* out = attn * sigmoid(gate): fused act_mul when declared, otherwise sigmoid + mul. */
-        if (rad_op_declared(b, "act_mul")) {
+        if (!lay.op_gate_hq && rad_op_declared(b, "act_mul")) {
             lay.op_gate_mul = rw(b, RAD_OP_OPT(b, "act_mul",
                                   RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", q_dim),
                                              RAD_STR("act", "sigmoid"), RAD_STR("dtype", g.dtype)),
                                   RAD_NOWEIGHTS),
                                  {m.b_gate, m.b_attn}, {m.b_attn});
         }
-        if (!lay.op_gate_mul) {
+        if (!lay.op_gate_hq && !lay.op_gate_mul) {
             lay.op_sig = rw(b, RAD_OP(b, "sigmoid",
                                 RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok * g.n_head),
                                            RAD_INT("n", g.head_dim), RAD_STR("dtype", g.dtype)),
@@ -785,11 +868,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             {m.b_attn, m.b_gate}, {m.b_attn});
         }
         const char* const src_o = nm.ckpt("%s.%lld.self_attn.o_proj.weight", pre, (long long)l);
-        /* A rotated o_proj quantises its gated product into its int8 pair. */
-        if (lay.rot & kRotO)
+        /* A rotated o_proj reads the gated product's int8 pair: fed by gate_had_quant_i8g where
+         * that op resolved for this layer, otherwise its own quantiser over the BF16 product. */
+        if (lay.rot & kRotO) {
+            ActQ a_o = m.a_attn;
+            if (lay.op_gate_hq) a_o.q8_fed = a_o.q8_rot = true;
             RAD_ARCH_TRY(rot_linear(l, lay.ro, nm.f("blk.%d.attn_output", (int)l), {src_o},
-                                    g.n_embd, q_dim, RAD_SHARD_COL, m.a_attn, m.b_h, {}));
-        else
+                                    g.n_embd, q_dim, RAD_SHARD_COL, a_o, m.b_h, {}));
+        } else
             RAD_ARCH_TRY(plain_linear(lay, 4, lay.lo, nm.f("blk.%d.attn_output", l), {src_o},
                                       g.n_embd, q_dim, RAD_SHARD_COL, l, m.b_attn, m.b_h));
 
@@ -871,6 +957,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                          RAD_STR("dtype", g.dtype)),
                               RAD_NOWEIGHTS),
                           {m.b_x, m.b_h}, {m.b_x});
+        RAD_ARCH_TRY(lay.proj.declare(b, nm.f("blk.%lld.proj", (long long)l), g, l, ctx->cvec,
+                                      m.b_proj_on, m.b_x, 1, 0, row_gates));
 
         RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, kg));
 
@@ -901,7 +989,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * out_bf16 = RAD_NONE, so j_am requires a rotated gate_up and j_ma requires all four of the
      * next layer's attention input projections (q, gate, k, v) to be rotated. Disabled during calib. */
     if (m.iq8r && m.rotated_i8 && m.rot_group == 256 && m.a_h.q8_fed &&
-        (g.world == 2 || g.world == 4) && g.wire_exact && !m.calib.on &&
+        (g.world == 2 || g.world == 4) && g.wire_exact && !m.calib.on && !m.b_proj_on &&
         g.n_embd % 256 == 0 && g.n_embd <= 28672 &&
         rad_op_declared(b, "ar_rmsnorm_post_had_quant_i8g")) {
         const int64_t max_rows = g.world == 4 ? std::min<int64_t>(g.max_tok, 32) : g.max_tok;
@@ -1001,7 +1089,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                             "scale per (row, 128 of K)\n", src, ten);
             return RAD_E_DTYPE;
         }
-        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd, (int)g.n_layer));
+        const int64_t draft_layers = rad_meta_geti(meta, "draft.num_hidden_layers", 0);
+        RAD_ARCH_TRY(m.vit.declare(b, meta, ctx, nm, g.n_embd,
+                                   (int)(g.n_layer + (draft_layers > 0 ? draft_layers : 0))));
     }
 
     /* ---- the drafter is declared last so its buffers cannot overlap trunk temporaries. */
@@ -1065,9 +1155,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                     "are NoPE", (double)m.g_rope.theta);
     if (m.rotated_i8)
         rad_note(b, "%s trunk: gemm_nt_q i8a8h over 128-wide Hadamard codes, one activation scale "
-                    "per %lld K columns; the pre-norms %s, the gated product %s, o_proj quantises "
-                    "its own input; q, gate, k and v read one pair",
-                 m.iq8r ? "IQ8R" : "computed-trellis IQR", (long long)m.rot_group,
+                    "per %lld K columns; the pre-norms %s, the gated product %s; "
+                    "q, gate, k and v read one pair",
+                 m.iq8r ? "IQ8R" : "group-128 IQR", (long long)m.rot_group,
                  m.a_h.q8_fed ? "write the codes (rmsnorm_had_quant_i8g)"
                               : "are plain (q and gate/up quantise)",
                  m.a_ffn.q8_fed ? "writes down_proj's codes (gated_had_quant_i8g)"
@@ -1172,7 +1262,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     RAD_NONE, RAD_NONE,
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     brows(m.b_attn, T));
-        if (l.op_gate_mul) {
+        if (l.op_gate_hq) {
+            RAD_ISSUE_N(c, l.op_gate_hq, T, brows(m.b_gate, T), brows(m.b_attn, T),
+                        brows(m.a_attn.q8, T), brows(m.a_attn.s8, T),
+                        l.cs_o >= 0 ? brows(m.b_attn, T) : RAD_NONE);
+        } else if (l.op_gate_mul) {
             RAD_ISSUE(c, l.op_gate_mul, brows(m.b_gate, T), brows(m.b_attn, T), brows(m.b_attn, T));
         } else {
             RAD_ISSUE_N(c, l.op_sig, T * m.g.n_head, brows(m.b_gate, T), brows(m.b_gate, T));
@@ -1208,6 +1302,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE(c, l.op_fpost, brows(m.b_h, T), RAD_W(l.w_fpost), brows(m.b_h, T));
             RAD_ISSUE(c, l.op_fadd,  brows(m.b_x, T), brows(m.b_h, T), brows(m.b_x, T));
         }
+        /* The control vector projects the completed block residual before the next block reads
+         * it (or the drafter taps it). */
+        l.proj.step(c, batch, 0, T);
 
         /* The drafter reads this layer's completed residual, if it taps it. */
         m.taps.step(c, m.b_x, T, (int64_t)li, m.g.n_embd);
@@ -1239,6 +1336,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    out->control_vector_ok = 1;
     if (MuseTower::present(meta)) out->enc_merge = 4;
     /* The drafter denoises `block_size` positions, the anchor row proposes nothing. */
     if (muse_draft_is_dflash2(meta)) {
@@ -1268,8 +1366,8 @@ RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN_CLAIMS(museglimmer, "0.1.0",
                        "Meta Muse Glimmer 30B dense (bf16 or compressed-tensors): encoding-aware "
                        "trunk linears, gated attention alternating sliding-window (rotary) and "
-                       "NoPE full-attention layers, Gemma-2 style double norms, bf16 vision "
-                       "tower, and DFlash or DFlash2 drafter",
+                       "NoPE full-attention layers, Gemma-2 style double norms, single-stream "
+                       "control vectors, bf16 vision tower, and DFlash or DFlash2 drafter",
                        { "museglimmer", "",                   0, 0 },
                        { "museglimmer", "compressed-tensors", 0, 0 })
 RAD_ARCH_CHAT_FORMAT(museglimmer)

@@ -86,16 +86,19 @@ int detect_level() {
         /* popcnt rides along from the sse4 level up (count_eq_i32 uses it); it has its own
          * CPUID bit, paired with SSE4.2 on every shipping part but checked rather than assumed. */
         if (!__builtin_cpu_supports("popcnt")) return (int)kScalar;
-        /* AVX-512 as the conjunction F && BW && DQ && VL, as in libavx: Knights Landing has F
-         * without the others. */
+        /* AVX-512 as the conjunction F && BW && DQ && VL plus AVX2/FMA/F16C, matching the
+         * -mavx512* -mfma -mf16c compilation flags for the AVX-512 object. */
         if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
             __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") &&
-            __builtin_cpu_supports("avx2"))
+            __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+            __builtin_cpu_supports("f16c"))
             return (int)kAvx512;
         if (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
             __builtin_cpu_supports("f16c"))
             return (int)kAvx2;
-        if (__builtin_cpu_supports("avx")) return (int)kAvx;
+        if (__builtin_cpu_supports("avx") && __builtin_cpu_supports("sse4.2") &&
+            __builtin_cpu_supports("sse4.1"))
+            return (int)kAvx;
         if (__builtin_cpu_supports("sse4.2") && __builtin_cpu_supports("sse4.1"))
             return (int)kSse4;
 #endif

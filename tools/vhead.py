@@ -85,10 +85,14 @@ def read_classes(path):
             raise SystemExit(f"vhead.py: {path} is not a radiance-vhead-1 class file")
         kv = dict(t.split("=", 1) for t in head[1:])
         V, widths = int(kv["n_vocab"]), [int(w) for w in kv["widths"].split(",")]
+        if not widths or any(w < 0 or w > 7 for w in widths):
+            raise SystemExit(f"vhead.py: {path} has width outside 0..7: {widths}")
         packed = np.frombuffer(f.read(), dtype=np.uint8)
     if packed.size != (V + 3) // 4:
         raise SystemExit(f"vhead.py: {path} holds {packed.size} bytes, {(V + 3) // 4} expected")
     cls = np.stack([(packed >> (2 * j)) & 3 for j in range(4)], 1).reshape(-1)[:V]
+    if cls.size and int(cls.max()) >= len(widths):
+        raise SystemExit(f"vhead.py: {path} references class {int(cls.max())} >= {len(widths)} widths")
     return cls.astype(np.int64), widths
 
 

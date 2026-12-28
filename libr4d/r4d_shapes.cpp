@@ -22,6 +22,15 @@
 #include "r4d_ds41_ggml_shapes.inc"
 #include "r4d_ds41_walk_shapes.inc"
 
+/* had_rotate: libref's ref_had_rotate_shape, x, the signs (one i8 a column), y. */
+extern "C" int r4d_shape_had_rotate(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = pi(p, n_p, "M"), n = pi(p, n_p, "n"), blk = pi(p, n_p, "block");
+    if (M <= 0 || n <= 0 || blk < 2 || (blk & (blk - 1)) || n % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = dt_act(p, n_p, "dtype");
+    const RadOpdDesc l[] = { opd(D, M, n), opd((uint32_t)RAD_I8, 1, n), opd(D, M, n) };
+    R4D_PICK(l);
+}
+
 /* Decompressed MLA prefill ops (Ling-3.0, bailing_hybrid). */
 extern "C" int r4d_shape_mla_expand_paged(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = pi(p, n_p, "M"), h = pi(p, n_p, "heads"), L = pi(p, n_p, "latent_dim"),

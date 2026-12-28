@@ -16,7 +16,6 @@
 #include <ctime>
 #include <cstring>
 #include <map>
-#include <set>
 
 namespace rad {
 namespace server {
@@ -142,9 +141,14 @@ static bool json_top(const std::string& s, const char* key, bool string_only, si
     ws();
     if (i >= n || s[i] != '{') return false;
     ++i;
+    /* Scan all top-level pairs so duplicate keys resolve last-key-wins, matching JSON DOM parsing. */
+    bool found = false;
+    size_t fb = 0, fe = 0;
     for (;;) {
         ws();
-        if (i >= n || s[i] != '"') return false;
+        if (i >= n) return false;
+        if (s[i] == '}') break;
+        if (s[i] != '"') return false;
         const size_t kb = i + 1;
         if (!skip_string()) return false;
         const size_t ke = i - 1;
@@ -154,28 +158,39 @@ static bool json_top(const std::string& s, const char* key, bool string_only, si
         ws();
         if (ke - kb == klen && s.compare(kb, klen, key) == 0) {
             if (string_only) {
-                if (i >= n || s[i] != '"') return false;
-                const size_t vb = i + 1;
-                if (!skip_string()) return false;
-                *begin = vb;
-                *end = i - 1;
-                return true;
+                if (i < n && s[i] == '"') {
+                    const size_t vb = i + 1;
+                    if (!skip_string()) return false;
+                    fb = vb;
+                    fe = i - 1;
+                    found = true;
+                } else {
+                    if (!skip_value()) return false;
+                    found = false;
+                }
+            } else {
+                const size_t vb = i;
+                if (!skip_value()) return false;
+                size_t ve = i;
+                while (ve > vb && (s[ve - 1] == ' ' || s[ve - 1] == '\t' || s[ve - 1] == '\n' ||
+                                   s[ve - 1] == '\r'))
+                    --ve;
+                fb = vb;
+                fe = ve;
+                found = true;
             }
-            const size_t vb = i;
+        } else {
             if (!skip_value()) return false;
-            size_t ve = i;
-            while (ve > vb && (s[ve - 1] == ' ' || s[ve - 1] == '\t' || s[ve - 1] == '\n' ||
-                               s[ve - 1] == '\r'))
-                --ve;
-            *begin = vb;
-            *end = ve;
-            return true;
         }
-        if (!skip_value()) return false;
         ws();
         if (i < n && s[i] == ',') { ++i; continue; }
+        if (i < n && s[i] == '}') break;
         return false;
     }
+    if (!found) return false;
+    *begin = fb;
+    *end = fe;
+    return true;
 }
 
 bool json_top_string(const std::string& s, const char* key, size_t* begin, size_t* end) {
@@ -506,6 +521,12 @@ void Front::attach(const std::string& name, const std::vector<std::string>& alia
     if (!learnt.empty() && caps_learnt_) caps_learnt_(name, learnt);
 }
 
+void Front::invalidate_sessions_cache(const std::string& name) {
+    std::lock_guard<std::mutex> lk(sessions_mu_);
+    sessions_read_.erase({ name, false });
+    sessions_read_.erase({ name, true });
+}
+
 bool Front::detach(const std::string& name, int wait_ms) {
     std::unique_lock<std::mutex> lk(mu_);
     Entry* e = nullptr;
@@ -521,6 +542,8 @@ bool Front::detach(const std::string& name, int wait_ms) {
         e->server = nullptr;
         changed_.notify_all();
     }
+    lk.unlock();
+    if (idle) invalidate_sessions_cache(name);
     return idle;
 }
 
@@ -738,8 +761,10 @@ bool Front::fits(const std::string& caps, const Ask& a) { return misfit(caps, a)
 
 void Front::fill_defaults(HttpRequest* q, const std::string& path, const std::string& defaults) {
     if (defaults.empty() || q->method != "POST") return;
-    const bool edit = path == "/v1/images/edits", video = path == "/v1/videos";
-    if (!edit && !video && path != "/v1/images/generations") return;
+    const bool edit  = path == "/v1/images/edits" || path == "/images/edits";
+    const bool gen   = path == "/v1/images/generations" || path == "/images/generations";
+    const bool video = path == "/v1/videos";
+    if (!edit && !gen && !video) return;
     const json d = json::parse(defaults, nullptr, false);
     if (!d.is_object()) return;
     /* The request's fields: the JSON body, or a form's text parts. */
@@ -770,7 +795,7 @@ void Front::fill_defaults(HttpRequest* q, const std::string& path, const std::st
     json add = json::object();
     for (const auto& [k, v] : d.items()) {
         if (given(k.c_str()) || k.starts_with("recommended_")) continue;
-        if (k == "rebalance" && video) continue;
+        if ((k == "rebalance" || k == "shift_terminal") && video) continue;
         if ((k == "latent_upscale" || k == "upscale_refine_steps") && !video) continue;
         if (k == "size" && (edit || given("width") || given("height") || target_sized)) continue;
         if (k == "guidance_scale" && !video && given("true_cfg_scale")) continue;
@@ -976,7 +1001,8 @@ Front::Entry* Front::routed_locked(Entry* e, const Ask* ask) const {
 Front::Got Front::lease(const std::string& model, const std::string& path, int64_t wait_ms,
                         uint64_t* until_ns, Entry** out, std::shared_ptr<void>* held,
                         HttpResponse* refusal, bool operator_ok, bool* via_virtual,
-                        const std::function<bool()>& peer_gone, const Ask* ask) {
+                        const std::function<bool()>& peer_gone, const Ask* ask,
+                        uint64_t* began_ns) {
     std::unique_lock<std::mutex> lk(mu_);
     *out = nullptr;
     if (via_virtual) *via_virtual = false;
@@ -1005,9 +1031,15 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
         return Got::Refused;
     }
     const uint64_t t0 = rad_mono_ns();
-    uint64_t own = 0;
+    uint64_t own = 0, own_began = 0;
     if (!until_ns) until_ns = &own;
-    if (*until_ns == 0) *until_ns = t0 + (uint64_t)std::max<int64_t>(t->wait_ms, 0) * 1000000ull;
+    if (!began_ns) began_ns = &own_began;
+    if (*until_ns == 0) {
+        *began_ns = t0;
+        *until_ns = t0 + (uint64_t)std::max<int64_t>(t->wait_ms, 0) * 1000000ull;
+    } else if (*began_ns == 0) {
+        *began_ns = t0;
+    }
     const auto now = std::chrono::steady_clock::now();
     const auto limit = now + std::chrono::nanoseconds(*until_ns > t0 ? *until_ns - t0 : 0);
     const auto slice = wait_ms < 0 ? limit : std::min(limit, now + std::chrono::milliseconds(wait_ms));
@@ -1019,7 +1051,6 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
     /* The virtual name the request came through is counted as waited on too: removing it (a
      * reload that drops the id) then drains behind this wait, which keeps reading its members. */
     if (virt) ++virt->waiting;
-    const int64_t seed_wait = t->wait_ms; /* whose timeout seeded *until_ns below */
     /* Out of memory for now: the request waits for the load to be asked for again, when that
      * comes before its own wait ends. */
     auto waits_out = [&](const Entry* x) {
@@ -1152,10 +1183,8 @@ Front::Got Front::lease(const std::string& model, const std::string& path, int64
         }
     }
     *held = lease_entry(t, adapter);
-    /* The whole wait began where *until_ns was set, the timeout of the member that seeded it
-     * before its end: after a handover this is still the one wait that started there. */
-    const uint64_t began = *until_ns - (uint64_t)std::max<int64_t>(seed_wait, 0) * 1000000ull;
-    const double waited = (double)(rad_mono_ns() - std::min(began, rad_mono_ns())) * 1e-9;
+    const uint64_t done_ns = rad_mono_ns();
+    const double waited = (double)(done_ns > *began_ns ? done_ns - *began_ns : 0) * 1e-9;
     ++t->waits;
     t->wait_s += waited;
     for (size_t k = 0; k < kWaitLe.size(); ++k)
@@ -1496,10 +1525,11 @@ HttpResponse Front::forward(HttpRequest q) {
         if (hold) {
             const bool sessions = canonical == "/sessions";
             const std::string name = r->name;
+            const bool priv = q.authenticated || (r->server && r->server->local_operator(q));
             const uint64_t now = rad_mono_ns();
             if (sessions) {
                 std::lock_guard<std::mutex> lk(sessions_mu_);
-                const auto it = sessions_read_.find(name);
+                const auto it = sessions_read_.find({ name, priv });
                 if (it != sessions_read_.end() && now - it->second.first < kSessionsKeepNs) {
                     HttpResponse kept;
                     kept.status = 200;
@@ -1516,7 +1546,7 @@ HttpResponse Front::forward(HttpRequest q) {
             HttpResponse resp = r->server->router().dispatch(std::move(q));
             if (sessions && resp.status == 200) {
                 std::lock_guard<std::mutex> lk(sessions_mu_);
-                sessions_read_[name] = { now, resp.body };
+                sessions_read_[{ name, priv }] = { now, resp.body };
             }
             hold_until_close(resp, hold);
             return resp;
@@ -1602,7 +1632,12 @@ HttpResponse Front::forward(HttpRequest q) {
     if (g != Got::Leased) return refusal;
     if (via_virtual) fill_member_defaults(&q, model, e);
     serve_as(&q, model, e->name, via_virtual);
+    const bool mutates_sessions =
+        (q.method == "DELETE" && (canonical == "/sessions" || canonical.starts_with("/sessions/"))) ||
+        (q.method == "POST" && canonical == "/reset_prefix_cache");
+    const std::string target_name = e->name;
     HttpResponse r = e->server->router().dispatch(std::move(q));
+    if (mutates_sessions) invalidate_sessions_cache(target_name);
     if (keepalive_ms_ > 0) keep_alive(r, keepalive_ms_);
     hold_until_close(r, l);
     return r;
@@ -1619,6 +1654,7 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model,
         bool                  relaying = false;
         bool                  done = false;
         uint64_t              until = 0;   /* the whole wait's end, set by the first lease() */
+        uint64_t              began = 0;   /* when the wait started, stable across member switches */
     };
     auto w = std::make_shared<Wait>();
     w->q = std::move(q);
@@ -1642,7 +1678,7 @@ HttpResponse Front::forward_waiting(HttpRequest q, const std::string& model,
         bool via_virtual = false;
         const Got g = lease(w->model, w->q.path, keepalive_ms_, &w->until, &e, &w->lease, &refusal,
                             caller_is_operator(w->q), &via_virtual, w->q.closed,
-                            w->ask ? &*w->ask : nullptr);
+                            w->ask ? &*w->ask : nullptr, &w->began);
         if (g == Got::Waiting) {
             chunk = ": loading model " + log_sanitize(w->model) + "\n\n";
             return true;
@@ -1860,7 +1896,10 @@ HttpResponse Front::models(const HttpRequest& q) {
             const bool own = card.value("id", "") == row.name;
             if (own) {
                 card["state"] = state_name(row.st);
-                if (!row.caps.empty()) card["capabilities"] = json::parse(row.caps);
+                if (!row.caps.empty()) {
+                    const json j = json::parse(row.caps, nullptr, false);
+                    if (!j.is_discarded()) card["capabilities"] = j;
+                }
                 /* The open engine's own card says what it serves; without one, the configured
                  * context stands in, so a client can size a session without loading the model. */
                 if (row.ctx > 0 && !card.contains("max_model_len")) card["max_model_len"] = row.ctx;

@@ -73,21 +73,6 @@ std::vector<std::string> option_codes(const std::vector<std::string>& labels) {
     return codes;
 }
 
-/* prompt.py, _FALLBACK_POOL: where a code is not one token of its own, or is already taken. */
-const std::vector<std::string>& fallback_pool() {
-    static const std::vector<std::string> pool = [] {
-        std::vector<std::string> v;
-        for (char c = 'A'; c <= 'Z'; ++c) v.emplace_back(1, c);
-        for (size_t i = 0; i < 100; ++i) v.push_back(two_digits(i));
-        for (char c = 'a'; c <= 'z'; ++c) v.emplace_back(1, c);
-        for (size_t i = 0; i < 200; ++i) v.push_back("#" + std::to_string(i));
-        for (char a = 'A'; a <= 'Z'; ++a)
-            for (char b = 'A'; b <= 'Z'; ++b) v.push_back(std::string{ a, b });
-        return v;
-    }();
-    return pool;
-}
-
 /* A string criterion, or null (Python's None, which a question block writes as "None"). */
 bool text_or_null(const json& v, const std::string& path, ApiError* err) {
     if (v.is_string() || v.is_null()) return true;
@@ -140,7 +125,7 @@ int parse_question(const std::string& name, const json& src, const ITokenizer& t
     } else if (q->type == "choice") {
         if (!criteria.is_object() || criteria.empty())
             return bad(".criteria", "must be a non-empty object of option names to descriptions");
-        const auto& fb = fallback_pool();
+        const auto& fb = d1_fallback_pool();
         if (criteria.size() > fb.size())
             return bad(".criteria", "more options than this vocabulary has distinct "
                                     "single-token codes for");
@@ -286,6 +271,21 @@ bool blank_text(const std::string& s) {
     return std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isspace(c) != 0; });
 }
 
+/* prompt.py, _FALLBACK_POOL: where a code is not one token of its own, or is already taken. */
+const std::vector<std::string>& d1_fallback_pool() {
+    static const std::vector<std::string> pool = [] {
+        std::vector<std::string> v;
+        for (char c = 'A'; c <= 'Z'; ++c) v.emplace_back(1, c);
+        for (size_t i = 0; i < 100; ++i) v.push_back(two_digits(i));
+        for (char c = 'a'; c <= 'z'; ++c) v.emplace_back(1, c);
+        for (size_t i = 0; i < 200; ++i) v.push_back("#" + std::to_string(i));
+        for (char a = 'A'; a <= 'Z'; ++a)
+            for (char b = 'A'; b <= 'Z'; ++b) v.push_back(std::string{ a, b });
+        return v;
+    }();
+    return pool;
+}
+
 
 int parse_decision_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                            const std::string& model_id, DecisionRequest* out, ApiError* err) {
@@ -310,10 +310,16 @@ int parse_decision_request(const std::string& body, const OaiDeps& d, const OaiL
     }
 
     /* Pictures are decoded here and processed when the head is tokenised. */
+    constexpr size_t kMaxDecisionImages = 64;
     std::vector<std::pair<MediaKind, std::vector<uint8_t>>> media;
     if (b.contains("images")) {
         const json& im = b["images"];
         if (!im.is_array()) { *err = err_bad("images", "must be an array of data: URLs"); return RAD_E_INVAL; }
+        if (im.size() > kMaxDecisionImages) {
+            *err = err_bad("images", "at most " + std::to_string(kMaxDecisionImages) +
+                                     " pictures a request");
+            return RAD_E_INVAL;
+        }
         if (!im.empty() && (!d.mm || !d.mm->accepts(MediaKind::Image))) {
             *err = err_not_implemented("images need the model's image encoder, and this deployment "
                                        "has none loaded");
@@ -420,17 +426,25 @@ int parse_decision_request(const std::string& body, const OaiDeps& d, const OaiL
 
 int decision_answer(const DecisionQuestion& q, const std::vector<float>& logits, json* out,
                     ApiError* err) {
-    if (logits.size() != q.candidates.size() || q.groups.size() != q.labels.size()) {
+    if (logits.size() != q.candidates.size() || q.groups.size() != q.labels.size() ||
+        q.groups.empty()) {
         *err = err_internal("the engine returned no scores for question " + q.name);
         return RAD_E_STATE;
     }
     std::vector<double> p;
+    p.reserve(q.groups.size());
     for (const std::vector<size_t>& g : q.groups) {
-        double best = -std::numeric_limits<double>::infinity();
-        for (size_t i : g) best = std::max(best, (double)logits[i]);
-        if (!std::isfinite(best)) {
-            *err = err_internal("question " + q.name + " scored a non-finite logit");
+        if (g.empty()) {
+            *err = err_internal("question " + q.name + " has an answer with no candidate tokens");
             return RAD_E_STATE;
+        }
+        double best = -std::numeric_limits<double>::infinity();
+        for (size_t i : g) {
+            if (i >= logits.size() || !std::isfinite(logits[i])) {
+                *err = err_internal("question " + q.name + " scored a non-finite logit");
+                return RAD_E_STATE;
+            }
+            best = std::max(best, (double)logits[i]);
         }
         p.push_back(best);
     }

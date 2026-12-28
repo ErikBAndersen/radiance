@@ -8,10 +8,15 @@
  */
 #include "rad_test.h"
 #include "iface.h"
+#include "kbench_core.h"
+#include "opshapes.h"
 #include "rad_core.h"
 
 #include <climits>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -106,6 +111,67 @@ TEST(an_empty_environment_variable_is_unset_for_the_tools) {
 
     if (k) setenv("RADIANCE_KERNELS", sk.c_str(), 1); else unsetenv("RADIANCE_KERNELS");
     if (h) setenv("RADIANCE_HOME", sh.c_str(), 1); else unsetenv("RADIANCE_HOME");
+}
+
+/* batch_launches clamps extreme or non-finite durations in double before converting to int64_t. */
+TEST(kbench_batch_launches_clamps_without_overflow) {
+    CHECK_EQ(kb::batch_launches(1e-30, 1000.0, 0, 0), (int64_t)4096);
+    CHECK_EQ(kb::batch_launches(1e-30, 1000.0, 200, 0), (int64_t)200);
+    CHECK_EQ(kb::batch_launches(0.0, 1000.0, 50, 0), (int64_t)1);
+    CHECK_EQ(kb::batch_launches(1000.0, 1000.0, 50, 0), (int64_t)1);
+    CHECK_EQ(kb::batch_launches(10.0, 1000.0, 50, 12), (int64_t)12);
+    CHECK_EQ(kb::batch_launches(10.0, 1000.0, 50, 999), (int64_t)50);
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    CHECK_EQ(kb::batch_launches(qnan, 1000.0, 64, 0), (int64_t)1);
+    CHECK_EQ(kb::batch_launches(10.0, qnan, 64, 0), (int64_t)1);
+}
+
+/* rad_narrow clamps NaN, +/-Inf, and out-of-range floats safely for integer output dtypes. */
+TEST(rad_narrow_clamps_nonfinite_and_out_of_range_integers) {
+    const float src[7] = {
+        std::numeric_limits<float>::quiet_NaN(),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        1e30f, -1e30f, -5.0f, 42.0f,
+    };
+
+    int32_t i32[7] = {};
+    rad_narrow(src, RAD_I32, 7, i32);
+    CHECK_EQ(i32[0], (int32_t)0);
+    CHECK_EQ(i32[1], INT32_MAX);
+    CHECK_EQ(i32[2], INT32_MIN);
+    CHECK_EQ(i32[3], INT32_MAX);
+    CHECK_EQ(i32[4], INT32_MIN);
+    CHECK_EQ(i32[5], (int32_t)-5);
+    CHECK_EQ(i32[6], (int32_t)42);
+
+    int16_t i16[7] = {};
+    rad_narrow(src, RAD_I16, 7, i16);
+    CHECK_EQ(i16[0], (int16_t)0);
+    CHECK_EQ(i16[1], INT16_MAX);
+    CHECK_EQ(i16[2], INT16_MIN);
+    CHECK_EQ(i16[3], INT16_MAX);
+    CHECK_EQ(i16[4], INT16_MIN);
+    CHECK_EQ(i16[5], (int16_t)-5);
+    CHECK_EQ(i16[6], (int16_t)42);
+
+    uint32_t u32[7] = {};
+    rad_narrow(src, RAD_U32, 7, u32);
+    CHECK_EQ(u32[0], (uint32_t)0);
+    CHECK_EQ(u32[1], UINT32_MAX);
+    CHECK_EQ(u32[2], (uint32_t)0);
+    CHECK_EQ(u32[3], UINT32_MAX);
+    CHECK_EQ(u32[4], (uint32_t)0);
+    CHECK_EQ(u32[5], (uint32_t)0);
+    CHECK_EQ(u32[6], (uint32_t)42);
+
+    int64_t i64[7] = {};
+    rad_narrow(src, RAD_I64, 7, i64);
+    CHECK_EQ(i64[0], (int64_t)0);
+    CHECK(i64[1] > (int64_t)1000000000000000LL);
+    CHECK(i64[2] < (int64_t)-1000000000000000LL);
+    CHECK_EQ(i64[5], (int64_t)-5);
+    CHECK_EQ(i64[6], (int64_t)42);
 }
 
 RAD_TEST_MAIN()

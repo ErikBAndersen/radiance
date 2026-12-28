@@ -1,5 +1,5 @@
 /* qwen35_fp8_plugin.cpp -- multi-claim wrapper compiling Qwen3.5/3.6/3.8 dense & MoE
- * (fp8_e4m3 and w8a8_fwht128) into a single qwen35_fp8.so plugin. */
+ * (fp8_e4m3, w8a8_fwht128 and w2a8_hadamard) into a single qwen35_fp8.so plugin. */
 #define RAD_ARCH_NO_EXPORTS
 
 #include "qwen35_fp8.cpp"
@@ -40,7 +40,8 @@ static int g_variant[rad::arch::MAX_SLOTS];
 
 static int pick(const RadModelMeta* m) {
     const bool moe  = m && m->arch_id && std::strcmp(m->arch_id, "qwen35moe") == 0;
-    const bool w8a8 = m && m->quant   && std::strcmp(m->quant,   "w8a8_fwht128") == 0;
+    const bool w8a8 = m && m->quant   && (std::strcmp(m->quant, "w8a8_fwht128") == 0 ||
+                                          std::strcmp(m->quant, "w2a8_hadamard") == 0);
     return (moe ? 1 : 0) | (w8a8 ? 2 : 0);
 }
 
@@ -82,8 +83,10 @@ static int probe(const RadModelMeta* m, RadArchProbe* out) {
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PROBE(qwen35_dispatch)
 RAD_ARCH_PLUGIN_CLAIMS_NAMED(qwen35_dispatch, "qwen35_fp8", "0.1.0",
-    "Qwen3.5 / 3.6 / 3.8 dense and MoE, block-scaled fp8 and rotated int8 (w8a8_fwht128)",
+    "Qwen3.5 / 3.6 / 3.8 dense and MoE, block-scaled fp8 and rotated int8 (w8a8_fwht128); dense "
+    "ternary in prism-ml's Hadamard basis (w2a8_hadamard)",
     { "qwen35",    "fp8_e4m3",     0,                         0 },
     { "qwen35moe", "fp8_e4m3",     0,                         0 },
     { "qwen35",    "w8a8_fwht128", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
-    { "qwen35moe", "w8a8_fwht128", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
+    { "qwen35moe", "w8a8_fwht128", RAD_ARCH_CLAIM_NO_IMPORTS, 0 },
+    { "qwen35",    "w2a8_hadamard", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })

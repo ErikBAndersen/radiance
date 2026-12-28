@@ -92,8 +92,7 @@ Every task also takes a song guide:
   them; `sampler` is `euler` or `res_multistep`. The server reads the seed as a double, so the
   seed stops at 2^53 - 1, the largest it holds exactly.
 - **latent_upscale** (advanced): with a container that has the latent upscaler, the early steps
-  run at half or a quarter of the size and the rest at full size. The keyframe tasks do not
-  take it, since a keyframe is pinned on the full-size grid.
+  run at half or a quarter of the size and the rest at full size. Every task takes it.
 - **server_url, model**: the server (`http://<host>:8133`) and the model id it serves
   (`GET /v1/models`).
 
@@ -109,7 +108,15 @@ def _image_png(image):
     """The first image of a ComfyUI IMAGE batch ([B, H, W, C] in 0..1) as PNG bytes."""
     import torch
     from PIL import Image
-    arr = image[0].cpu().clamp(0.0, 1.0).mul(255.0).to(dtype=torch.uint8).numpy()
+    t = image[0].detach().cpu().float()
+    if t.ndim != 3 or t.shape[-1] not in (1, 3, 4):
+        raise ValueError(f"expected an IMAGE [B, H, W, C] with 1, 3, or 4 channels, "
+                         f"got shape {tuple(image.shape)}")
+    if t.shape[-1] == 1:
+        t = t.repeat(1, 1, 3)
+    else:
+        t = t[..., :3]
+    arr = (t.clamp(0.0, 1.0).mul(255.0).add(0.5)).to(dtype=torch.uint8).numpy()
     buf = _io.BytesIO()
     Image.fromarray(arr, "RGB").save(buf, format="PNG")
     return "image.png", buf.getvalue(), "image/png"
@@ -119,7 +126,7 @@ def _audio_wav(audio):
     """The first clip of a ComfyUI AUDIO ({'waveform': [B, C, N] in -1..1, 'sample_rate'}) as
     16-bit WAV bytes."""
     import torch
-    pcm = (audio["waveform"][0].transpose(0, 1).clamp(-1.0, 1.0) * 32767.0).cpu().to(
+    pcm = (audio["waveform"][0].detach().transpose(0, 1).clamp(-1.0, 1.0) * 32767.0).cpu().to(
         dtype=torch.int16).contiguous().numpy()
     buf = _io.BytesIO()
     with wave.open(buf, "wb") as w:
@@ -185,10 +192,12 @@ def _snap(v):
 def _custom_size(text):
     """A typed WxH adjusted to the size law: each side to the nearest multiple, then scaled back
     at the same ratio when the aspect or the area is over."""
-    m = re.match(r"(\d+)\s*[xX×*]\s*(\d+)", text.strip())
+    m = re.match(r"^\s*(\d+)\s*[xX×*]\s*(\d+)\s*$", str(text or ""))
     if not m:
         raise ValueError(f'"{text}" is not a size: give WIDTHxHEIGHT, such as 512x512')
     w, h = int(m.group(1)), int(m.group(2))
+    if w < 1 or h < 1:
+        raise ValueError("each side must be at least 1 pixel")
     lw, lh = _snap(w), _snap(h)
     if lw * lh > MAX_AREA or max(lw, lh) > MAX_ASPECT * min(lw, lh):
         lw, lh = _fit(lw, lh)
@@ -310,6 +319,7 @@ class RadianceMiniMax(io.ComfyNode):
             node_id="RadianceMiniMax",
             display_name="Radiance MiniMax",
             category="video/radiance",
+            is_output_node=True,
             description=DESCRIPTION,
             inputs=[
                 io.String.Input("server_url", default="http://127.0.0.1:8133",
@@ -376,7 +386,7 @@ class RadianceMiniMax(io.ComfyNode):
         )
 
     @classmethod
-    def validate_inputs(cls, loras, lora2):
+    def validate_inputs(cls, loras=None, lora2=None):
         """The adapter lists are the server's, filled in by the frontend, so a chosen adapter is
         not among the schema's options. ComfyUI checks an input against its options only when
         validate_inputs does not take it; the server checks the names."""
@@ -449,61 +459,115 @@ class RadianceMiniMax(io.ComfyNode):
                              for name, strength in adapters]
 
         # Media go as a multipart form, whose list fields are JSON text; without media, JSON.
-        base = server_url.rstrip("/")
-        s = requests.Session()
+        base = str(server_url or "").strip().rstrip("/")
+        if not base:
+            raise ValueError("server_url is empty: give http://<host>:<port>")
         try:
-            if parts:
-                form = {k: json.dumps(v) if isinstance(v, list) else v for k, v in data.items()}
-                r = s.post(f"{base}/v1/videos", data=form, files=parts, timeout=300)
-            else:
-                r = s.post(f"{base}/v1/videos", json=data, timeout=300)
-        except requests.ConnectionError as e:
-            raise RuntimeError(f"cannot reach the radiance server at {base}: {e}") from e
-        if r.status_code >= 400:
+            import comfy.model_management as _mm
+        except ImportError:
+            _mm = None
+
+        def _err_msg(resp):
             try:
-                msg = r.json().get("error", {}).get("message") or r.text[:400]
+                body = resp.json()
             except ValueError:
-                msg = r.text[:400]
-            raise RuntimeError(f"the server refused the job ({r.status_code}): {msg}")
-        job_id = r.json()["id"]
+                return resp.text[:400]
+            if isinstance(body, dict):
+                err = body.get("error")
+                if isinstance(err, dict):
+                    return err.get("message") or resp.text[:400]
+                if err:
+                    return str(err)
+            return resp.text[:400]
 
-        bar = _progress_bar(cls)
-        t0 = time.time()
-        pace = _Pace()
-        last_key, last_line = None, 0.0
-        while True:
-            jr = s.get(f"{base}/v1/videos/{job_id}", timeout=60)
-            jr.raise_for_status()
-            j = jr.json()
-            status = j.get("status")
-            if status == "completed":
-                break
-            if status in ("failed", "cancelled"):
-                err = j.get("error")
-                err = err.get("message", "") if isinstance(err, dict) else str(err or "")
-                raise RuntimeError(f"job {job_id} {status}: {err or 'no reason given'}")
-            p = j.get("progress")
-            if isinstance(p, (int, float)) and bar is not None:
-                bar.update_absolute(min(max(float(p), 0.0), 100.0))
-            # A line when a step finishes or the status changes, and every 30 s otherwise.
-            now = time.time()
-            sps = pace.update(j, now)
-            key = (status, j.get("steps_done"))
-            if key != last_key or now - last_line >= KEEPALIVE_SECONDS:
-                logging.info(f"[{LOG}] {job_id}: {_progress_line(j, now - t0, sps)}")
-                last_key, last_line = key, now
-            if now - t0 > timeout:
-                raise RuntimeError(f"job {job_id} still {status} after {timeout} s")
-            time.sleep(POLL_SECONDS)
+        with requests.Session() as s:
+            post_timeout = max(30.0, float(timeout))
+            try:
+                if parts:
+                    form = {k: json.dumps(v) if isinstance(v, list) else v for k, v in data.items()}
+                    r = s.post(f"{base}/v1/videos", data=form, files=parts, timeout=post_timeout)
+                else:
+                    r = s.post(f"{base}/v1/videos", json=data, timeout=post_timeout)
+            except requests.ConnectionError as e:
+                raise RuntimeError(f"cannot reach the radiance server at {base}: {e}") from e
+            except requests.RequestException as e:
+                raise RuntimeError(f"failed to submit job to {base}: {e}") from e
+            if r.status_code >= 400:
+                raise RuntimeError(f"the server refused the job ({r.status_code}): {_err_msg(r)}")
+            try:
+                job_id = r.json()["id"]
+            except (ValueError, KeyError, TypeError) as e:
+                raise RuntimeError(f"server returned invalid job payload: {r.text[:400]}") from e
 
-        cr = s.get(f"{base}/v1/videos/{job_id}/content", timeout=600)
-        cr.raise_for_status()
-        folder, name, counter, subfolder, _ = folder_paths.get_save_image_path(
-            "radiance/Radiance", folder_paths.get_output_directory(), 0, 0)
-        file = f"{name}_{counter:05}_.mp4"
-        path = os.path.join(folder, file)
-        with open(path, "wb") as f:
-            f.write(cr.content)
+            bar = _progress_bar(cls)
+            t0 = time.monotonic()
+            deadline = t0 + float(timeout)
+            pace = _Pace()
+            last_key, last_line = None, 0.0
+            terminal = False
+            try:
+                while True:
+                    if _mm is not None:
+                        _mm.throw_exception_if_processing_interrupted()
+                    remaining = deadline - time.monotonic()
+                    jr = s.get(f"{base}/v1/videos/{job_id}",
+                               timeout=min(60.0, max(1.0, remaining)))
+                    if jr.status_code >= 400:
+                        raise RuntimeError(f"poll failed ({jr.status_code}): {_err_msg(jr)}")
+                    j = jr.json()
+                    status = j.get("status")
+                    if status == "completed":
+                        terminal = True
+                        break
+                    if status in ("failed", "cancelled"):
+                        terminal = True
+                        err = j.get("error")
+                        err = err.get("message", "") if isinstance(err, dict) else str(err or "")
+                        raise RuntimeError(f"job {job_id} {status}: {err or 'no reason given'}")
+                    p = j.get("progress")
+                    if isinstance(p, (int, float)) and bar is not None:
+                        bar.update_absolute(min(max(float(p), 0.0), 100.0))
+                    # A line when a step finishes or the status changes, and every 30 s otherwise.
+                    now = time.monotonic()
+                    sps = pace.update(j, now)
+                    key = (status, j.get("steps_done"))
+                    if key != last_key or now - last_line >= KEEPALIVE_SECONDS:
+                        logging.info(f"[{LOG}] {job_id}: {_progress_line(j, now - t0, sps)}")
+                        last_key, last_line = key, now
+                    if now > deadline:
+                        raise TimeoutError(f"job {job_id} still {status} after {timeout} s")
+                    time.sleep(min(POLL_SECONDS, max(0.0, deadline - time.monotonic())))
+            except BaseException:
+                if not terminal:
+                    try:
+                        s.delete(f"{base}/v1/videos/{job_id}", timeout=30)
+                    except Exception as e:
+                        logging.warning(f"[{LOG}] {job_id}: could not cancel the job: {e}")
+                raise
+
+            folder, name, counter, subfolder, _ = folder_paths.get_save_image_path(
+                "radiance/Radiance", folder_paths.get_output_directory(), 0, 0)
+            file = f"{name}_{counter:05}_.mp4"
+            path = os.path.join(folder, file)
+            fd, tmp_path = tempfile.mkstemp(prefix=".radiance-mm-", suffix=".tmp", dir=folder)
+            try:
+                with s.get(f"{base}/v1/videos/{job_id}/content", timeout=600, stream=True) as cr:
+                    if cr.status_code >= 400:
+                        raise RuntimeError(f"download failed ({cr.status_code}): {_err_msg(cr)}")
+                    with os.fdopen(fd, "wb") as f:
+                        fd = -1
+                        for chunk in cr.iter_content(chunk_size=1024 * 1024):
+                            if chunk:
+                                f.write(chunk)
+                os.replace(tmp_path, path)
+            except BaseException:
+                if fd >= 0:
+                    os.close(fd)
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
         if bar is not None:
             bar.update_absolute(100.0)
         return io.NodeOutput(

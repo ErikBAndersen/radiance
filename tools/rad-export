@@ -169,7 +169,13 @@ def read_recipe(path):
             if not h.endswith("\\"):
                 break
     flags = {"draft": None, "set": []}
-    toks = shlex.split(" ".join(usage)) if usage else []
+    if usage:
+        try:
+            toks = shlex.split(" ".join(usage))
+        except ValueError:
+            toks = " ".join(usage).split()
+    else:
+        toks = []
     for i, t in enumerate(toks):
         if t == "--draft-model" and i + 1 < len(toks):
             flags["draft"] = toks[i + 1].strip("<>")
@@ -486,6 +492,10 @@ def scale_of(cfg, module):
     rk, ak = pattern_key(rp, module), pattern_key(ap, module)
     r = rp[rk] if rk is not None else cfg["r"]
     alpha = ap[ak] if ak is not None else cfg["lora_alpha"]
+    if isinstance(r, bool) or not isinstance(r, (int, float)) or not (r > 0) or not math.isfinite(r):
+        die(f"{module}: invalid rank {r!r} in adapter config")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha):
+        die(f"{module}: invalid alpha {alpha!r} in adapter config")
     return r, (alpha / math.sqrt(r) if cfg.get("use_rslora") else alpha / r)
 
 
@@ -529,8 +539,8 @@ def plan_merge(adapter, base):
         key = module + ".weight"
         if key not in base_shape:
             # VLM checkpoints keep the text model under model.language_model.
-            alt = key.replace("model.", "model.language_model.", 1)
-            if alt not in base_shape:
+            alt = ("model.language_model." + key[len("model."):]) if key.startswith("model.") else ""
+            if not alt or alt not in base_shape:
                 die(f"adapter targets {key}, which the base checkpoint does not have")
             key = alt
         want = [sa[1], sb[0]] if fan_in_fan_out else [sb[0], sa[1]]
@@ -581,8 +591,12 @@ def merge_lora(adapter, base, out):
             die(f"the adapter's tokenizer has {n} tokens and the base's embedding {rows} rows; a "
                 "resized embedding is not merged here -- use PEFT's merge_and_unload")
     for f in TOKENIZER_FILES:
-        if os.path.isfile(os.path.join(adapter, f)):
-            shutil.copy2(os.path.join(adapter, f), os.path.join(out, f))
+        src_tok = os.path.join(adapter, f)
+        if os.path.isfile(src_tok):
+            dst_tok = os.path.join(out, f)
+            if os.path.lexists(dst_tok):
+                os.unlink(dst_tok)
+            shutil.copy2(src_tok, dst_tok)
 
     files = weight_files(base)
     shards, cur, size, wm, total, done, maxrel = 0, {}, 0, {}, 0, 0, 0.0
@@ -682,13 +696,15 @@ def main():
     draft = resolve_draft(a, cfg, recipe, a.dry_run)
     out = os.path.abspath(a.out) if a.out else os.path.join(
         os.path.expanduser(cfg["out_dir"]) if cfg.get("out_dir") else os.path.dirname(src), out_stem(src) + ".rad")
-    os.makedirs(os.path.dirname(out), exist_ok=True)
     say(f"{'adapter' if adapter else 'merged checkpoint'} {src} -> {out}; recipe {recipe['name']}" + (f", drafter {draft}" if draft else ""))
 
-    work = tempfile.mkdtemp(prefix=".rad-export-", dir=os.path.dirname(out))
+    work = None
+    if not a.dry_run:
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        work = tempfile.mkdtemp(prefix=".rad-export-", dir=os.path.dirname(out))
     t0 = time.time()
     try:
-        merged = os.path.join(work, "merged") if adapter else src
+        merged = (os.path.join(work, "merged") if work else os.path.join(os.path.dirname(out), "<merged>")) if adapter else src
         if adapter and not a.dry_run:
             merge_lora(src, base, merged)
         args = [merged, "-o", out, "--recipe", be.recipe_path_for_convert(recipe_file)]
@@ -701,14 +717,14 @@ def main():
         for kv in recipe["set"] + a.set:
             args += ["--set", kv]
         args += extra
+        say("rad-convert " + " ".join(shlex.quote(x) for x in args))
+        if a.dry_run:
+            return
         mounts = {os.path.dirname(out): False, os.path.realpath(merged): True}
         if draft:
             mounts[os.path.realpath(draft)] = True
         if not be.recipe_path_for_convert(recipe_file).startswith(IMAGE_RECIPES):
             mounts[os.path.dirname(recipe_file)] = True
-        say("rad-convert " + " ".join(shlex.quote(x) for x in args))
-        if a.dry_run:
-            return
         log = out + ".log"
         rc = be.run(args, mounts, log)
         if rc != 0 or not os.path.exists(out) or os.path.getsize(out) == 0:
@@ -721,7 +737,8 @@ def main():
         if os.environ.get("UNSLOTH_POST_EXPORT"):
             print(f"UNSLOTH_HOOK_OUTPUT={out}", flush=True)
     finally:
-        shutil.rmtree(work, ignore_errors=True)
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 if __name__ == "__main__":

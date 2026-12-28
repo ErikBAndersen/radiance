@@ -17,8 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
-#include <new>
-#include <vector>
+#ifdef _OPENMP
+#include <sched.h>
+#endif
 
 /* ================================================================== the fp8 decode tables
  *
@@ -117,6 +118,33 @@ extern "C" int avx_isa_force(int level) {
  * would run each OpenMP body on one thread only. */
 #ifdef _OPENMP
 std::atomic<int> avx_par_threads{0};
+
+int avx_physical_cores() {
+    static const int cores = [] {
+        if (const char* e = std::getenv("OMP_NUM_THREADS"); e && *e) return 0;
+        cpu_set_t set;
+        if (sched_getaffinity(0, sizeof set, &set) != 0) return 0;
+        int n = 0;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (!CPU_ISSET(c, &set)) continue;
+            /* A CPU counts when it is the first of its core's siblings that is in the mask. */
+            char path[96];
+            std::snprintf(path, sizeof path,
+                          "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
+            int first = c;
+            if (FILE* f = std::fopen(path, "r")) {
+                int v = -1;
+                if (std::fscanf(f, "%d", &v) == 1 && v >= 0 && v < CPU_SETSIZE &&
+                    CPU_ISSET(v, &set))
+                    first = v;
+                std::fclose(f);
+            }
+            n += first == c;
+        }
+        return n;
+    }();
+    return cores;
+}
 #endif
 
 extern "C" int avx_par_force(int threads) {

@@ -365,6 +365,7 @@ extern "C" int r2d_rad_moe_gemm_iqr(const RadArgs* a, RadStream stream) {
     const char* dt = r2d_gets(a, "dtype");
     if (!dt || std::strcmp(dt, "i8a8h") != 0) return R2D_NO(RAD_E_DTYPE);
     if (r2d_geti_or(a, "group", 0) != kGRP) return R2D_NO(RAD_E_UNSUPPORTED);
+    if (r2d_geti_or(a, "no_zero_tail", 0) != 0) return R2D_NO(RAD_E_UNSUPPORTED);
 
     const RadTensor* A  = r2d_opt(a, 0);
     const RadTensor* As = r2d_opt(a, 1);

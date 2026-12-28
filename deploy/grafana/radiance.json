@@ -564,7 +564,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "color": {
             "mode": "thresholds"
           },
@@ -625,7 +625,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "color": {
             "mode": "thresholds"
           },
@@ -746,7 +746,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(radiance:draft_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) / sum(increase(radiance:draft_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range]))",
+          "expr": "sum(increase(radiance:draft_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) / (sum(increase(radiance:draft_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) > 0)",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -820,7 +820,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(radiance:attn_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) / sum(increase(vllm:prompt_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range]))",
+          "expr": "sum(increase(radiance:attn_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) / (sum(increase(vllm:prefix_cache_queries_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) > 0)",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -881,7 +881,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(radiance:linear_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) / (sum(increase(radiance:linear_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) + sum(increase(radiance:prefill_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])))",
+          "expr": "sum(increase(radiance:linear_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) / ((sum(increase(radiance:linear_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) + sum(increase(radiance:prefill_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range]))) > 0)",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -942,7 +942,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(radiance:engine_step_seconds_decode_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) / sum(increase(radiance:engine_steps_decode_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range]))",
+          "expr": "sum(increase(radiance:engine_step_seconds_decode_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) / (sum(increase(radiance:engine_steps_decode_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) > 0)",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -1003,7 +1003,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(increase(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"0\"}[$__range])) / sum(increase(radiance:engine_steps_decode_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range]))",
+          "expr": "sum(increase(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"0\"}[$__range])) / (sum(increase(radiance:engine_steps_decode_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__range])) > 0)",
           "legendFormat": "",
           "refId": "A",
           "range": false,
@@ -1229,8 +1229,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(radiance:decode_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "decode {{instance}}",
+          "expr": "sum by (instance, model_name) (rate(radiance:decode_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "decode {{instance}} {{model_name}}",
           "refId": "A",
           "range": true,
           "instant": false
@@ -1240,8 +1240,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(radiance:prefill_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "prefill computed {{instance}}",
+          "expr": "sum by (instance, model_name) (rate(radiance:prefill_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "prefill computed {{instance}} {{model_name}}",
           "refId": "B",
           "range": true,
           "instant": false
@@ -1249,7 +1249,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 5,
@@ -1295,8 +1295,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(radiance:prefill_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "computed {{instance}}",
+          "expr": "sum by (instance, model_name) (rate(radiance:prefill_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "computed {{instance}} {{model_name}}",
           "refId": "A",
           "range": true,
           "instant": false
@@ -1306,8 +1306,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(radiance:attn_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "attention prefix cache {{instance}}",
+          "expr": "sum by (instance, model_name) (rate(radiance:attn_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "attention prefix cache {{instance}} {{model_name}}",
           "refId": "B",
           "range": true,
           "instant": false
@@ -1317,8 +1317,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(radiance:linear_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "linear-state checkpoint {{instance}}",
+          "expr": "sum by (instance, model_name) (rate(radiance:linear_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "linear-state checkpoint {{instance}} {{model_name}}",
           "refId": "C",
           "range": true,
           "instant": false
@@ -1326,7 +1326,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
+          "unit": "none",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 5,
@@ -1594,174 +1594,9 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"0\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"0\"}[$__rate_interval]))",
-          "legendFormat": "position 0",
+          "expr": "sum by (position) (rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (position) (rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
+          "legendFormat": "position {{position}}",
           "refId": "A",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"1\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"1\"}[$__rate_interval]))",
-          "legendFormat": "position 1",
-          "refId": "B",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"2\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"2\"}[$__rate_interval]))",
-          "legendFormat": "position 2",
-          "refId": "C",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"3\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"3\"}[$__rate_interval]))",
-          "legendFormat": "position 3",
-          "refId": "D",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"4\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"4\"}[$__rate_interval]))",
-          "legendFormat": "position 4",
-          "refId": "E",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"5\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"5\"}[$__rate_interval]))",
-          "legendFormat": "position 5",
-          "refId": "F",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"6\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"6\"}[$__rate_interval]))",
-          "legendFormat": "position 6",
-          "refId": "G",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"7\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"7\"}[$__rate_interval]))",
-          "legendFormat": "position 7",
-          "refId": "H",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"8\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"8\"}[$__rate_interval]))",
-          "legendFormat": "position 8",
-          "refId": "I",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"9\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"9\"}[$__rate_interval]))",
-          "legendFormat": "position 9",
-          "refId": "J",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"10\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"10\"}[$__rate_interval]))",
-          "legendFormat": "position 10",
-          "refId": "K",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"11\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"11\"}[$__rate_interval]))",
-          "legendFormat": "position 11",
-          "refId": "L",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"12\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"12\"}[$__rate_interval]))",
-          "legendFormat": "position 12",
-          "refId": "M",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"13\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"13\"}[$__rate_interval]))",
-          "legendFormat": "position 13",
-          "refId": "N",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"14\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"14\"}[$__rate_interval]))",
-          "legendFormat": "position 14",
-          "refId": "O",
-          "range": true,
-          "instant": false
-        },
-        {
-          "datasource": {
-            "type": "prometheus",
-            "uid": "${datasource}"
-          },
-          "expr": "sum(rate(radiance:draft_position_accepted_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"15\"}[$__rate_interval])) / sum(rate(radiance:draft_position_reached_total{instance=~\"$instance\", model_name=~\"$model_name\", position=\"15\"}[$__rate_interval]))",
-          "legendFormat": "position 15",
-          "refId": "P",
           "range": true,
           "instant": false
         }
@@ -1816,8 +1651,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (position) (radiance:draft_position_acceptance_ratio{instance=~\"$instance\", model_name=~\"$model_name\"})",
-          "legendFormat": "position {{position}}",
+          "expr": "max by (position, instance, model_name) (radiance:draft_position_acceptance_ratio{instance=~\"$instance\", model_name=~\"$model_name\"})",
+          "legendFormat": "position {{position}} {{model_name}}",
           "refId": "A",
           "range": true,
           "instant": false
@@ -2157,7 +1992,7 @@
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "percentunit",
+          "unit": "ops",
           "custom": {
             "lineWidth": 1,
             "fillOpacity": 40,
@@ -2293,8 +2128,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(radiance:engine_step_seconds_decode_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / sum by (instance) (rate(radiance:engine_steps_decode_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "decode only {{instance}}",
+          "expr": "sum by (instance, model_name) (rate(radiance:engine_step_seconds_decode_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (instance, model_name) (rate(radiance:engine_steps_decode_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
+          "legendFormat": "decode only {{instance}} {{model_name}}",
           "refId": "A",
           "range": true,
           "instant": false
@@ -2304,8 +2139,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(radiance:engine_step_seconds_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / sum by (instance) (rate(radiance:engine_steps_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "all steps {{instance}}",
+          "expr": "sum by (instance, model_name) (rate(radiance:engine_step_seconds_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (instance, model_name) (rate(radiance:engine_steps_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
+          "legendFormat": "all steps {{instance}} {{model_name}}",
           "refId": "B",
           "range": true,
           "instant": false
@@ -2359,8 +2194,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(radiance:engine_step_seconds_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "busy {{instance}}",
+          "expr": "sum by (instance, model_name) (rate(radiance:engine_step_seconds_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
+          "legendFormat": "busy {{instance}} {{model_name}}",
           "refId": "A",
           "range": true,
           "instant": false
@@ -2370,8 +2205,8 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (instance) (rate(radiance:engine_steps_ahead_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / sum by (instance) (rate(radiance:engine_steps_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
-          "legendFormat": "issued ahead {{instance}}",
+          "expr": "sum by (instance, model_name) (rate(radiance:engine_steps_ahead_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / (sum by (instance, model_name) (rate(radiance:engine_steps_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
+          "legendFormat": "issued ahead {{instance}} {{model_name}}",
           "refId": "B",
           "range": true,
           "instant": false
@@ -2741,7 +2576,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(radiance:attn_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / sum(rate(vllm:prompt_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))",
+          "expr": "sum(rate(radiance:attn_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / (sum(rate(vllm:prefix_cache_queries_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) > 0)",
           "legendFormat": "attention",
           "refId": "A",
           "range": true,
@@ -2752,7 +2587,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum(rate(radiance:linear_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / (sum(rate(radiance:linear_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) + sum(rate(radiance:prefill_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])))",
+          "expr": "sum(rate(radiance:linear_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) / ((sum(rate(radiance:linear_cached_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval])) + sum(rate(radiance:prefill_tokens_total{instance=~\"$instance\", model_name=~\"$model_name\"}[$__rate_interval]))) > 0)",
           "legendFormat": "linear state",
           "refId": "B",
           "range": true,

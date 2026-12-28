@@ -171,7 +171,6 @@ TEST(tensor_parallel_splits_heads_experts_and_the_dense_ffn) {
             CHECK_EQ(o->d.shard, (int)RAD_SHARD_COL);
             CHECK_EQ(gu->d.shard, (int)RAD_SHARD_ROW);
             CHECK_EQ(gu->d.n_row_parts, 2);
-            const rad::arch::Geom& g = laguna::models[rank].g;
             CHECK_EQ(q->d.shape[0], 48 / world * 128);
             CHECK_EQ(gu->d.shape[0], 2 * 12288 / world);
             if (world == 1) CHECK_EQ(count_op(b, "all_reduce"), 0);
@@ -238,6 +237,93 @@ TEST(refuses_each_size_the_other_size_s_routing) {
     MetaKV s = laguna_meta(8);    /* 48 layers, top-8: likewise */
     RadBuilder b2;
     CHECK_EQ(laguna::declare(&b2, s.meta(), &ctx), RAD_E_UNSUPPORTED);
+}
+
+TEST(declares_tail_ops_after_layers_and_rejects_negative_slot) {
+    MetaKV k = laguna_meta();
+    RadBuilder b;
+    RadBuildCtx ctx = build_ctx();
+    REQUIRE_EQ(laguna::declare(&b, k.meta(), &ctx), RAD_OK);
+    const auto& m = laguna::models[0];
+    REQUIRE(m.final_norm != 0 && m.gather != 0 && m.logits_op != 0);
+    rad_op last_layer_op = 0;
+    for (size_t i = 0; i < b.ops.size(); ++i) {
+        const rad_op h = (rad_op)(i + 1);
+        if (h == m.final_norm || h == m.gather || h == m.logits_op) continue;
+        last_layer_op = h;
+    }
+    CHECK(m.final_norm > last_layer_op);
+    CHECK(m.gather > m.final_norm);
+    CHECK(m.logits_op > m.gather);
+
+    RadBuilder b_neg;
+    RadBuildCtx bad = build_ctx();
+    bad.slot_base = -4;
+    CHECK_EQ(laguna::declare(&b_neg, k.meta(), &bad), RAD_E_INVAL);
+}
+
+/* The DFlash drafter's `draft.` config, S 2.1's or XS 2.1's, verbatim where the plugin reads it. */
+static void add_drafter(MetaKV& k, bool xs) {
+    k.set("draft.architectures", "DFlashLagunaForCausalLM")
+     .set("draft.num_hidden_layers", xs ? "5" : "6")
+     .set("draft.num_attention_heads", xs ? "64" : "72")
+     .set("draft.num_key_value_heads", "8")
+     .set("draft.head_dim", "128")
+     .set("draft.hidden_size", xs ? "2048" : "3072")
+     .set("draft.intermediate_size", xs ? "8192" : "12288")
+     .set("draft.rms_norm_eps", "1e-6")
+     .set("draft.rope_theta", "500000")
+     .set("draft.vocab_size", "100352")
+     .set("draft.sliding_window", "512")
+     .set("draft.dflash_config.block_size", "16")
+     .set("draft.dflash_config.mask_token_id", "12")
+     .set("draft.dflash_config.target_layer_ids", xs ? "1 13 25 33 39" : "1 10 19 29 38 47");
+}
+
+TEST(declares_each_size_s_dflash_drafter) {
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_spec = 7;
+    for (const bool xs : { false, true }) {
+        MetaKV k = xs ? laguna_xs_meta() : laguna_meta();
+        add_drafter(k, xs);
+        RadBuilder b;
+        CHECK_EQ(laguna::declare(&b, k.meta(), &ctx), RAD_OK);
+        int norms = 0;
+        for (const auto& w : b.weights)
+            if (w.name.find("aux_hidden_norms") != std::string::npos) ++norms;
+        CHECK_EQ(norms, xs ? 5 : 6);
+    }
+}
+
+TEST(refuses_a_drafter_of_neither_size_or_cross_paired) {
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_spec = 7;
+    {
+        MetaKV k = laguna_xs_meta();
+        add_drafter(k, true);
+        k.set("draft.num_hidden_layers", "4");
+        RadBuilder b;
+        CHECK_EQ(laguna::declare(&b, k.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+    {   /* XS drafter on S trunk */
+        MetaKV k = laguna_meta();
+        add_drafter(k, true);
+        RadBuilder b;
+        CHECK_EQ(laguna::declare(&b, k.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+    {   /* S drafter on XS trunk */
+        MetaKV k = laguna_xs_meta();
+        add_drafter(k, false);
+        RadBuilder b;
+        CHECK_EQ(laguna::declare(&b, k.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+    {   /* Mismatched draft.hidden_size */
+        MetaKV k = laguna_xs_meta();
+        add_drafter(k, true);
+        k.set("draft.hidden_size", "3072");
+        RadBuilder b;
+        CHECK_EQ(laguna::declare(&b, k.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
 }
 
 RAD_TEST_MAIN()

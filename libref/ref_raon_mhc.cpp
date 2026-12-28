@@ -83,76 +83,84 @@ int ref_raon_mhc_route(const RadArgs* a, RadStream) {
         numel(h_pre) < rows * s || numel(h_post) < rows * s || numel(h_res) < rows * s * s)
         return RAD_E_SHAPE;
 
-    const float gam = act_sigmoid(ldt(scale, 3));
+    const float gam = act_sigmoid(ldt(scale, offlin(scale, 3)));
+    const float alp = ldt(scale, offlin(scale, 0));
+    const float app = ldt(scale, offlin(scale, 1));
+    const float az  = ldt(scale, offlin(scale, 2));
     const MhcChart ch((int)s);
 
-    REF_PAR_FOR(rows * sel)
-    for (int64_t r = 0; r < rows; ++r) {
-        const int64_t sb = rowoff(stream, r, hn), ss_ = laststride(stream);
-        const int64_t hb = rowoff(h_pre, r, s), hps = laststride(h_pre);
-        const int64_t pb = rowoff(h_post, r, s), pps = laststride(h_post);
-        const int64_t ob = rowoff(h_res, r, s * s), os = laststride(h_res);
+    int64_t route_work = REF_PAR_MIN;
+    mul3_ok(rows, sel, hn, &route_work);
+    REF_PAR_REGION(route_work)
+    {
+        float* const ws = ws_get((size_t)(sel + s * s + s * nm));
+        float* const z  = ws;
+        float* const e  = z + sel;
+        float* const mq = e + s * s;
+        REF_FOR
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t sb = rowoff(stream, r, hn), ss_ = laststride(stream);
+            const int64_t hb = rowoff(h_pre, r, s), hps = laststride(h_pre);
+            const int64_t pb = rowoff(h_post, r, s), pps = laststride(h_post);
+            const int64_t ob = rowoff(h_res, r, s * s), os = laststride(h_res);
 
-        /* ---- RMS scale of the wide row, applied after the selector GEMM. */
-        double sq = 0.0;
-        for (int64_t i = 0; i < hn; ++i) {
-            const float v = ldt(stream, sb + i * ss_);
-            sq += (double)v * (double)v;
-        }
-        const float inv = 1.0f / std::sqrt((float)(sq / (double)hn) + eps);
+            /* ---- RMS scale of the wide row, applied after the selector GEMM. */
+            double sq = 0.0;
+            for (int64_t i = 0; i < hn; ++i) {
+                const float v = ldt(stream, sb + i * ss_);
+                sq += (double)v * (double)v;
+            }
+            const float inv = 1.0f / std::sqrt((float)(sq / (double)hn) + eps);
 
-        /* ---- z: model-dtype GEMM against the fused selector matrix, scaled in f32. */
-        std::vector<float> z((size_t)sel);
-        for (int64_t k = 0; k < sel; ++k) {
-            const int64_t wb = rowoff(fn, k, hn);
-            const int64_t ws = laststride(fn);
-            float acc = 0.0f;
-            for (int64_t i = 0; i < hn; ++i)
-                acc += ldt(stream, sb + i * ss_) * ldt(fn, wb + i * ws);
-            z[(size_t)k] = round_dt(stream->dtype, acc) * inv;
-        }
+            /* ---- z: model-dtype GEMM against the fused selector matrix, scaled in f32. */
+            for (int64_t k = 0; k < sel; ++k) {
+                const int64_t wb = rowoff(fn, k, hn);
+                const int64_t ws_ = laststride(fn);
+                float acc = 0.0f;
+                for (int64_t i = 0; i < hn; ++i)
+                    acc += ldt(stream, sb + i * ss_) * ldt(fn, wb + i * ws_);
+                z[k] = round_dt(stream->dtype, acc) * inv;
+            }
 
-        /* ---- the read/write gates. */
-        const float alp = ldt(scale, 0), app = ldt(scale, 1), az = ldt(scale, 2);
-        for (int64_t c = 0; c < s; ++c) {
-            stt(h_pre, hb + c * hps, act_sigmoid(alp * z[(size_t)c] + ldt(base, c)));
-            stt(h_post, pb + c * pps,
-                pf * act_sigmoid(app * z[(size_t)(s + c)] + ldt(base, s + c)));
-        }
+            /* ---- the read/write gates. */
+            for (int64_t c = 0; c < s; ++c) {
+                stt(h_pre, hb + c * hps,
+                    act_sigmoid(alp * z[c] + ldt(base, offlin(base, c))));
+                stt(h_post, pb + c * pps,
+                    pf * act_sigmoid(app * z[s + c] + ldt(base, offlin(base, s + c))));
+            }
 
-        /* ---- t_z -> chart: E = Q t_z Q^T, then the rho correction onto B. */
-        std::vector<float> e((size_t)s * s);
-        {
-            std::vector<float> mq((size_t)s * nm);  /* M = Q t_z */
+            /* ---- t_z -> chart: E = Q t_z Q^T, then the rho correction onto B. */
             for (int64_t i = 0; i < s; ++i)
                 for (int64_t b = 0; b < nm; ++b) {
                     float acc = 0.0f;
                     for (int64_t k = 0; k < nm; ++k)
                         acc += ch.q[(size_t)i * nm + k] *
-                               (az * z[(size_t)(2 * s + k * nm + b)] + ldt(base, 2 * s + k * nm + b));
+                               (az * z[2 * s + k * nm + b] +
+                                ldt(base, offlin(base, 2 * s + k * nm + b)));
                     /* row-major t_z index k*nm+b; accumulate over the matrix' columns b. */
-                    mq[(size_t)i * nm + b] = acc;
+                    mq[i * nm + b] = acc;
                 }
             for (int64_t i = 0; i < s; ++i)
                 for (int64_t j = 0; j < s; ++j) {
                     float acc = 0.0f;
                     for (int64_t k = 0; k < nm; ++k)
-                        acc += mq[(size_t)i * nm + k] * ch.q[(size_t)j * nm + k];
-                    e[(size_t)i * s + j] = acc;
+                        acc += mq[i * nm + k] * ch.q[(size_t)j * nm + k];
+                    e[i * s + j] = acc;
+                }
+            float rho = 0.0f;
+            for (int64_t k = 0; k < s * s; ++k) {
+                const float v = -e[k] / ch.b[(size_t)k];
+                if (v > rho) rho = v;
+            }
+            const float esc = 1.0f / (1.0f + rho);
+            for (int64_t i = 0; i < s; ++i)
+                for (int64_t j = 0; j < s; ++j) {
+                    const float phi = ch.b[(size_t)i * s + j] + esc * e[i * s + j];
+                    stt(h_res, ob + ((size_t)i * s + j) * os,
+                        (1.0f - gam) * (i == j ? 1.0f : 0.0f) + gam * phi);
                 }
         }
-        float rho = 0.0f;
-        for (int64_t k = 0; k < s * s; ++k) {
-            const float v = -e[(size_t)k] / ch.b[(size_t)k];
-            if (v > rho) rho = v;
-        }
-        const float esc = 1.0f / (1.0f + rho);
-        for (int64_t i = 0; i < s; ++i)
-            for (int64_t j = 0; j < s; ++j) {
-                const float phi = ch.b[(size_t)i * s + j] + esc * e[(size_t)i * s + j];
-                stt(h_res, ob + ((size_t)i * s + j) * os,
-                    (1.0f - gam) * (i == j ? 1.0f : 0.0f) + gam * phi);
-            }
     }
     return RAD_OK;
 }
@@ -203,22 +211,27 @@ int ref_raon_mhc_mix(const RadArgs* a, RadStream) {
         numel(h_post) < rows * s || numel(h_res) < rows * s * s)
         return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * hn)
-    for (int64_t r = 0; r < rows; ++r) {
-        const int64_t sb = rowoff(stream, r, hn), yb = rowoff(branch, r, n);
-        const int64_t pb = rowoff(h_post, r, s), rb = rowoff(h_res, r, s * s);
-        const int64_t ob = rowoff(out, r, hn);
-        const int64_t ss_ = laststride(stream), ys = laststride(branch), ps = laststride(h_post);
-        const int64_t rs = laststride(h_res), os = laststride(out);
-        for (int64_t i = 0; i < s; ++i) {
-            const float gain = ldt(h_post, pb + i * ps);
-            for (int64_t k = 0; k < n; ++k) {
-                float acc = gain * ldt(branch, yb + k * ys);
-                for (int64_t j = 0; j < s; ++j)
-                    acc += ldt(h_res, rb + ((size_t)i * s + j) * rs) *
-                           ldt(stream, sb + ((size_t)j * n + k) * ss_);
-                stt(out, ob + ((size_t)i * n + k) * os, acc);
+    REF_PAR_REGION(rows * hn)
+    {
+        float* const orow = ws_get((size_t)hn);
+        REF_FOR
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t sb = rowoff(stream, r, hn), yb = rowoff(branch, r, n);
+            const int64_t pb = rowoff(h_post, r, s), rb = rowoff(h_res, r, s * s);
+            const int64_t ob = rowoff(out, r, hn);
+            const int64_t ss_ = laststride(stream), ys = laststride(branch), ps = laststride(h_post);
+            const int64_t rs = laststride(h_res), os = laststride(out);
+            for (int64_t i = 0; i < s; ++i) {
+                const float gain = ldt(h_post, pb + i * ps);
+                for (int64_t k = 0; k < n; ++k) {
+                    float acc = gain * ldt(branch, yb + k * ys);
+                    for (int64_t j = 0; j < s; ++j)
+                        acc += ldt(h_res, rb + ((size_t)i * s + j) * rs) *
+                               ldt(stream, sb + ((size_t)j * n + k) * ss_);
+                    orow[(size_t)i * n + k] = acc;
+                }
             }
+            for (int64_t idx = 0; idx < hn; ++idx) stt(out, ob + idx * os, orow[idx]);
         }
     }
     return RAD_OK;

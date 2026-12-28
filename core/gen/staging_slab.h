@@ -1,5 +1,5 @@
-/* staging_slab.h -- shared pinned-host + per-rank device staging slab for the five generator
- * pass drivers (Driver, VideoDriver, AudioDriver, ShapeDriver, FilterDriver). */
+/* staging_slab.h -- shared pinned-host + per-rank device staging slab for the four CRTP generator
+ * pass drivers (Driver, VideoDriver, AudioDriver, ShapeDriver). */
 #pragma once
 
 #include "device/device.h"
@@ -47,20 +47,32 @@ struct StagingSlab {
         if (!host) {
             RAD_ERR("%s: no pinned host memory for the pass staging (%lld bytes)",
                     tag, (long long)bytes);
+            bytes = 0;
             return RAD_E_NOMEM;
         }
         std::memset(host, 0, (size_t)bytes);
         dev.assign(ranks.size(), nullptr);
         for (size_t r = 0; r < ranks.size(); ++r) {
-            RAD_TRY(rad_dev_set(ranks[r].device));
+            const int st = rad_dev_set(ranks[r].device);
+            if (st < 0) {
+                fini(ranks);
+                return st;
+            }
             dev[r] = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
             if (!dev[r]) {
                 RAD_ERR("%s: rank %zu has no room for the pass staging (%lld bytes)",
                         tag, r, (long long)bytes);
+                fini(ranks);
                 return RAD_E_NOMEM;
             }
         }
-        if (!ranks.empty()) RAD_TRY(rad_dev_set(ranks[0].device));
+        if (!ranks.empty()) {
+            const int st = rad_dev_set(ranks[0].device);
+            if (st < 0) {
+                fini(ranks);
+                return st;
+            }
+        }
         return RAD_OK;
     }
 

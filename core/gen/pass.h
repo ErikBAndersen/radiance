@@ -1,8 +1,8 @@
 /* pass.h -- what the engine's pass loop needs of a generator's driver.
  *
  * A generator program is driven by passes rather than token steps (abi/rad_builder.h,
- * rad_declare_generator and rad_declare_audio_generator). Each kind has its own driver, which turns
- * its requests into passes (core/gen/driver.h for images, core/gen/audio_driver.h for audio); the
+ * rad_declare_*). Each kind has its own driver, which turns its requests into passes (driver.h,
+ * audio_driver.h, video_driver.h, shape_driver.h, filter_driver.h, restoration_driver.h); the
  * loop that runs them on the ranks is one (Engine::gen_loop). The loop asks for the next pass,
  * runs it on every rank, copies back what the driver names and hands the pass back.
  */

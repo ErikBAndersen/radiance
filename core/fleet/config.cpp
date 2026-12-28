@@ -19,6 +19,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -75,8 +76,9 @@ const char* const kModelFleetKeys[] = { "aliases", "capabilities", "pool", "bala
 
 /* The request fields `request-defaults:` may hold, under the image and video APIs' names, and the
  * recommended ranges its card states in place of the model's own. */
-const char* const kRequestDefaults[] = { "num_inference_steps", "guidance_scale", "size", "loras",
-                                         "rebalance", "latent_upscale", "upscale_refine_steps",
+const char* const kRequestDefaults[] = { "num_inference_steps", "guidance_scale", "negative_prompt",
+                                         "size", "loras", "rebalance", "sampler", "scheduler",
+                                         "shift_terminal", "latent_upscale", "upscale_refine_steps",
                                          "recommended_steps", "recommended_guidance" };
 
 const char* const kTopKeys[] = { "server", "cards", "memory", "scheduler", "defaults", "models",
@@ -114,6 +116,12 @@ struct YamlError : std::runtime_error {
 }
 
 std::string str(ryml::csubstr s) { return std::string(s.str, s.len); }
+
+bool parse_yaml_bool(const std::string& v, bool* out) {
+    if (v == "true" || v == "True" || v == "TRUE")    { *out = true;  return true; }
+    if (v == "false" || v == "False" || v == "FALSE") { *out = false; return true; }
+    return false;
+}
 
 size_t edit_distance(const std::string& a, const std::string& b) {
     std::vector<size_t> row(b.size() + 1);
@@ -221,8 +229,7 @@ private:
     int boolean(const Item& it, bool* out) const {
         std::string v;
         if (int s = scalar_text(it, &v); s < 0) return s;
-        if (v == "true" || v == "True" || v == "TRUE")   { *out = true;  return RAD_OK; }
-        if (v == "false" || v == "False" || v == "FALSE") { *out = false; return RAD_OK; }
+        if (parse_yaml_bool(v, out)) return RAD_OK;
         return fail(it.node, it.path + " takes true or false, not '" + v + "'");
     }
 
@@ -267,9 +274,25 @@ private:
         if (depth > 64)
             throw YamlError{ "YAML value nesting exceeds maximum depth (64)", ryml::npos };
         if (n.is_map()) {
-            rad::Json j = rad::Json::object();
-            for (Node c : n.children()) j[str(c.key())] = to_json(c, depth + 1);
-            return j;
+            const size_t nch = n.num_children();
+            if (nch <= 48) {
+                rad::Json j = rad::Json::object();
+                for (Node c : n.children()) j[str(c.key())] = to_json(c, depth + 1);
+                return j;
+            }
+            rad::Json::object_t o;
+            o.reserve(nch);
+            std::unordered_map<std::string_view, size_t> seen;
+            seen.reserve(nch * 2);
+            for (Node c : n.children()) {
+                const ryml::csubstr k = c.key();
+                const std::string_view kv(k.str, k.len);
+                rad::Json val = to_json(c, depth + 1);
+                const auto [it, fresh] = seen.try_emplace(kv, o.size());
+                if (fresh) o.emplace_back(std::string(kv), std::move(val));
+                else       o[it->second].second = std::move(val);
+            }
+            return rad::Json(std::move(o));
         }
         if (n.is_seq()) {
             rad::Json j = rad::Json::array();
@@ -278,16 +301,24 @@ private:
         }
         const std::string v = str(n.val());
         if (n.is_val_quoted()) return v;
-        if (n.val_is_null() || v.empty() || v == "~" || v == "null") return nullptr;
-        if (v == "true") return true;
-        if (v == "false") return false;
+        if (n.val_is_null() || v.empty() || v == "~" || v == "null" || v == "Null" || v == "NULL")
+            return nullptr;
+        bool b = false;
+        if (parse_yaml_bool(v, &b)) return b;
         char* end = nullptr;
         errno = 0;
         const long long i = std::strtoll(v.c_str(), &end, 10);
         if (!*end && errno != ERANGE) return i;
-        errno = 0;
-        const double d = std::strtod(v.c_str(), &end);
-        if (!*end && errno != ERANGE && std::isfinite(d)) return d;
+        /* YAML 1.2 does not define hexadecimal floating-point literals; keep 0x... strings
+         * as strings instead of letting strtod parse them as floats. */
+        const size_t sign = (!v.empty() && (v[0] == '+' || v[0] == '-')) ? 1 : 0;
+        const bool is_hex = v.size() >= sign + 2 && v[sign] == '0' &&
+                            (v[sign + 1] == 'x' || v[sign + 1] == 'X');
+        if (!is_hex) {
+            errno = 0;
+            const double d = std::strtod(v.c_str(), &end);
+            if (!*end && errno != ERANGE && std::isfinite(d)) return d;
+        }
         return v;
     }
 
@@ -349,7 +380,8 @@ private:
             return key + " belongs under memory: or a model";
         if (level != "memory" && (key == "host-mib" || key == "host-floor-mib" || key == "disk-tier" ||
                                   key == "card-headroom-mib" || key == "pinned-numa-node" ||
-                                  key == "pinned-numa-policy" || key == "keep-sweep-buffers"))
+                                  key == "pinned-numa-policy" || key == "queue-reserve" ||
+                                  key == "keep-sweep-buffers"))
             return key + " belongs under memory:";
         if (level != "model" && flags_.count(key))
             return key + " is a per-model key; put it under the model or defaults:";
@@ -378,7 +410,7 @@ private:
     int read_server(const Item& sec, FleetConfig* out);
     int read_memory(const Item& sec, FleetConfig* out);
     int read_scheduler(const Item& sec, FleetConfig* out);
-    int read_cards(const Item& sec, FleetConfig* out);
+    int read_card_list(const Item& it, std::vector<int>* out) const;
     int read_groups(const Item& sec, FleetConfig* out);
     int read_plugin_options(const Item& sec, bool per_model, PluginOptionSettings* out);
     int read_model_keys(const Item& sec, bool is_defaults, std::vector<Item>* out);
@@ -529,16 +561,17 @@ int Reader::read_scheduler(const Item& sec, FleetConfig* out) {
     return RAD_OK;
 }
 
-int Reader::read_cards(const Item& sec, FleetConfig* out) {
-    if (scalar(sec.node) && str(sec.node.val()) == "all") return RAD_OK;
-    if (!sec.node.is_seq() || sec.node.num_children() == 0)
-        return fail(sec.node, "cards takes all or a list of card indices");
-    std::set<int64_t> seen;
-    for (Node c : sec.node.children()) {
+int Reader::read_card_list(const Item& it, std::vector<int>* out) const {
+    out->clear();
+    if (scalar(it.node) && str(it.node.val()) == "all") return RAD_OK;
+    if (!it.node.is_seq() || it.node.num_children() == 0)
+        return fail(it.node, it.path + " takes all or a list of card indices");
+    for (Node c : it.node.children()) {
         int64_t idx = 0;
-        if (int s = integer({ c, sec.path, "cards" }, 0, 63, &idx); s < 0) return s;
-        if (!seen.insert(idx).second) return fail(c, "card " + std::to_string(idx) + " is listed twice");
-        out->cards.push_back((int)idx);
+        if (int s = integer({ c, it.path, "cards" }, 0, 63, &idx); s < 0) return s;
+        if (std::find(out->begin(), out->end(), (int)idx) != out->end())
+            return fail(c, "card " + std::to_string(idx) + " is listed twice");
+        out->push_back((int)idx);
     }
     return RAD_OK;
 }
@@ -715,6 +748,15 @@ int Reader::read_request_defaults(const Item& it, std::string* out) {
                 return fail(f.node, f.path + (k == "guidance_scale" ? " must be in [0, 100]"
                                                                     : " must be in [1, 16]"));
             j[k] = d;
+        } else if (k == "shift_terminal") {
+            double d = 0;
+            if (int s = number(f, &d); s < 0) return s;
+            if (!(d >= 0 && d < 1)) return fail(f.node, f.path + " must be in [0, 1)");
+            j[k] = d;
+        } else if (k == "negative_prompt") {
+            std::string v;
+            if (int s = scalar_text(f, &v); s < 0) return s;
+            j[k] = v;
         } else if (k == "size") {
             std::string v;
             if (int s = scalar_text(f, &v); s < 0) return s;
@@ -724,12 +766,16 @@ int Reader::read_request_defaults(const Item& it, std::string* out) {
                 w > 65536 || h > 65536)
                 return fail(f.node, f.path + " takes WIDTHxHEIGHT, such as 1024x1024, not '" + v + "'");
             j[k] = std::to_string(w) + "x" + std::to_string(h);
+        } else if (k == "sampler" || k == "scheduler") {
+            std::string v;
+            if (int s = scalar_text(f, &v); s < 0) return s;
+            j[k] = v;
         } else if (k == "rebalance") {
             std::string v;
             if (int s = scalar_text(f, &v); s < 0) return s;
+            bool b = false;
             if (v == "legacy" || v == "balanced" || v == "detail" || v == "subtle") j[k] = v;
-            else if (v == "true" || v == "True" || v == "TRUE") j[k] = true;
-            else if (v == "false" || v == "False" || v == "FALSE") j[k] = false;
+            else if (parse_yaml_bool(v, &b)) j[k] = b;
             else return fail(f.node, f.path + " takes true, false, legacy, balanced, detail or "
                                               "subtle, not '" + v + "'");
         } else if (k == "recommended_steps" || k == "recommended_guidance") {
@@ -821,12 +867,9 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
         std::string v;
         if (int s = scalar_text(it, &v); s < 0) return s;
         if (v == "auto") { e->preload = ModelEntry::Preload::Auto; return RAD_OK; }
-        if (v == "true" || v == "True" || v == "TRUE") {
-            e->preload = ModelEntry::Preload::Yes;
-            return RAD_OK;
-        }
-        if (v == "false" || v == "False" || v == "FALSE") {
-            e->preload = ModelEntry::Preload::No;
+        bool b = false;
+        if (parse_yaml_bool(v, &b)) {
+            e->preload = b ? ModelEntry::Preload::Yes : ModelEntry::Preload::No;
             return RAD_OK;
         }
         return fail(it.node, it.path + " takes auto, true or false, not '" + v + "'");
@@ -842,20 +885,7 @@ int Reader::read_fleet_key(const Item& it, ModelEntry* e) {
             for (auto& [key, set] : keys) e->cfg.plugin_options[plugin][key] = std::move(set);
         return RAD_OK;
     }
-    if (k == "cards") {
-        e->cards.clear();
-        if (scalar(it.node) && str(it.node.val()) == "all") return RAD_OK;
-        if (!it.node.is_seq() || it.node.num_children() == 0)
-            return fail(it.node, it.path + " takes all or a list of card indices");
-        for (Node c : it.node.children()) {
-            int64_t idx = 0;
-            if (int s = integer({ c, it.path, "cards" }, 0, 63, &idx); s < 0) return s;
-            if (std::find(e->cards.begin(), e->cards.end(), (int)idx) != e->cards.end())
-                return fail(c, "card " + std::to_string(idx) + " is listed twice");
-            e->cards.push_back((int)idx);
-        }
-        return RAD_OK;
-    }
+    if (k == "cards") return read_card_list(it, &e->cards);
     if (k == "ttl") return duration(it, &e->ttl_ms);
     if (k == "metadata") {
         /* Passed through to the card as JSON, never read: only its shape is checked. */
@@ -1033,7 +1063,7 @@ int Reader::run(FleetConfig* out) {
         if      (k == "server")    s = read_server(it, out);
         else if (k == "memory")    s = read_memory(it, out);
         else if (k == "scheduler") s = read_scheduler(it, out);
-        else if (k == "cards")     s = read_cards(it, out);
+        else if (k == "cards")     s = read_card_list(it, &out->cards);
         else if (k == "groups")    s = read_groups(it, out);
         else if (k == "plugin-options") s = read_plugin_options(it, false, &server_plugin_options_);
         else if (k == "defaults")  defaults = &it;
@@ -1135,16 +1165,19 @@ int Reader::run(FleetConfig* out) {
                 return fail(doc, "models." + v.name + ".pool names '" + m +
                                  "', which is not a model id");
 
+    auto find_virtual = [&](const std::string& id) -> const VirtualEntry* {
+        for (const VirtualEntry& v : out->virtuals) {
+            if (v.name == id) return &v;
+            if (std::find(v.aliases.begin(), v.aliases.end(), id) != v.aliases.end()) return &v;
+        }
+        return nullptr;
+    };
+
     /* A speech model's aligner names another model or virtual pool of this fleet. */
     for (const ModelEntry& e : out->models) {
         if (e.cfg.aligner.empty()) continue;
         const ModelEntry* ae = out->find(e.cfg.aligner);
-        bool pool = false;
-        for (const VirtualEntry& v : out->virtuals) {
-            pool = pool || v.name == e.cfg.aligner;
-            for (const std::string& a : v.aliases) pool = pool || a == e.cfg.aligner;
-        }
-        if (!ae && !pool)
+        if (!ae && !find_virtual(e.cfg.aligner))
             return fail(doc, "models." + e.name + ".aligner names '" + e.cfg.aligner +
                              "', which is neither a model id nor a virtual pool");
         if (ae == &e)
@@ -1159,13 +1192,7 @@ int Reader::run(FleetConfig* out) {
         if (const ModelEntry* pe = out->find(e.cfg.prefill_model)) {
             targets.push_back(pe);
         } else {
-            const VirtualEntry* ve = nullptr;
-            for (const VirtualEntry& v : out->virtuals) {
-                if (v.name == e.cfg.prefill_model) { ve = &v; break; }
-                for (const std::string& a : v.aliases)
-                    if (a == e.cfg.prefill_model) { ve = &v; break; }
-                if (ve) break;
-            }
+            const VirtualEntry* ve = find_virtual(e.cfg.prefill_model);
             if (!ve)
                 return fail(doc, "models." + e.name + ".prefill-model names '" +
                                  e.cfg.prefill_model +
@@ -1220,6 +1247,9 @@ bool parse_duration_ms(const std::string& s, int64_t* out_ms) {
     else if (unit == "m")                  mul = 60 * 1000;
     else if (unit == "h")                  mul = 3600 * 1000;
     else return false;
+    /* Keep duration * 1e6 well inside signed int64_t nanoseconds (steady_clock::duration). */
+    constexpr int64_t kMaxDurationMs = 100LL * 365 * 24 * 3600 * 1000;
+    if (n > kMaxDurationMs / mul) return false;
     *out_ms = n * mul;
     return true;
 }
@@ -1245,6 +1275,8 @@ int parse(const std::string& text, const std::string& origin, FleetConfig* out, 
                 throw YamlError{ "YAML document exceeds 65536 nodes", ryml::npos };
             size_t n_refs = 0;
             size_t visited = 0;
+            std::vector<size_t> order;
+            order.reserve(tree.size());
             std::vector<std::pair<size_t, size_t>> stack;
             stack.push_back({ tree.root_id(), 0 });
             while (!stack.empty()) {
@@ -1255,6 +1287,7 @@ int parse(const std::string& text, const std::string& origin, FleetConfig* out, 
                 if (depth > kMaxDepth)
                     throw YamlError{ "YAML document exceeds maximum nesting depth (128)",
                                      ryml::npos };
+                order.push_back(id);
                 const bool is_ref = tree.is_val_ref(id) || tree.is_key_ref(id) ||
                                     (tree.has_key(id) && tree.key(id) == "<<");
                 if (is_ref) {
@@ -1262,8 +1295,9 @@ int parse(const std::string& text, const std::string& origin, FleetConfig* out, 
                     if (n_refs > kMaxRefs)
                         throw YamlError{ "YAML document exceeds 256 alias/merge references",
                                          ryml::npos };
-                    /* Disallow an alias inside an anchored ancestor (exponential fanout). */
-                    for (size_t p = tree.parent(id); p != ryml::NONE; p = tree.parent(p)) {
+                    /* Disallow an alias/merge on an anchored node itself (e.g., `&a *b`) or
+                     * inside an anchored ancestor (exponential fanout). */
+                    for (size_t p = id; p != ryml::NONE; p = tree.parent(p)) {
                         if (tree.has_key_anchor(p) || tree.has_val_anchor(p))
                             throw YamlError{ "nested YAML alias inside an anchored block is not "
                                              "allowed", ryml::npos };
@@ -1271,6 +1305,43 @@ int parse(const std::string& text, const std::string& origin, FleetConfig* out, 
                 }
                 for (size_t ch = tree.first_child(id); ch != ryml::NONE; ch = tree.next_sibling(ch))
                     stack.push_back({ ch, depth + 1 });
+            }
+            /* Bound single-level fanout (large anchor referenced many times) before tree.resolve()
+             * allocates expanded nodes. */
+            if (n_refs > 0) {
+                std::vector<size_t> sub_size(tree.capacity(), 1);
+                for (size_t i = order.size(); i-- > 0;) {
+                    const size_t id = order[i];
+                    size_t total = 1;
+                    for (size_t ch = tree.first_child(id); ch != ryml::NONE;
+                         ch = tree.next_sibling(ch))
+                        if (ch < sub_size.size()) total += sub_size[ch];
+                    if (id < sub_size.size()) sub_size[id] = total;
+                }
+                std::map<std::string, size_t> anchors;
+                for (size_t id : order) {
+                    if (id >= sub_size.size()) continue;
+                    if (tree.has_val_anchor(id)) {
+                        const std::string name = str(tree.val_anchor(id));
+                        anchors[name] = std::max(anchors[name], sub_size[id]);
+                    }
+                    if (tree.has_key_anchor(id)) {
+                        const std::string name = str(tree.key_anchor(id));
+                        anchors[name] = std::max(anchors[name], sub_size[id]);
+                    }
+                }
+                size_t projected = tree.size();
+                auto add_ref = [&](ryml::csubstr ref) {
+                    const auto it = anchors.find(str(ref));
+                    if (it == anchors.end()) return;
+                    if (it->second > kMaxNodes || projected > kMaxNodes - it->second)
+                        throw YamlError{ "expanded YAML document exceeds 65536 nodes", ryml::npos };
+                    projected += it->second;
+                };
+                for (size_t id : order) {
+                    if (tree.is_val_ref(id)) add_ref(tree.val_ref(id));
+                    if (tree.is_key_ref(id)) add_ref(tree.key_ref(id));
+                }
             }
         }
         /* Anchors, aliases and `<<` merge keys, so a file can share a block between models. */
@@ -1363,9 +1434,10 @@ void print_reference(FILE* to) {
         "                                       free while models swap can leave the host unable to\n"
         "                                       respond\n"
         "  queue-reserve: N                     hardware queues reserved on each selected card at\n"
-        "                                       load time, 1 to 24 (8). Each costs about 41 MiB of the\n"
-        "                                       card; lower it to give a model claiming a whole card\n"
-        "                                       the room, and do not lower it on a fleet that parks\n"
+        "                                       load time, 1 to 24 (auto: up to 8, capped to each\n"
+        "                                       card's usable compute HQDs). Each costs about 41 MiB\n"
+        "                                       of the card; lower it to give a model claiming a whole\n"
+        "                                       card the room, and do not exceed the card's HQDs\n"
         "  disk-tier: DIR                       the prefix-cache disk tier and park files\n"
         "  pinned-numa-node: N                  prefer this NUMA node for pinned host memory\n"
         "                                       (default: the node nearest each card)\n"
@@ -1400,7 +1472,9 @@ void print_reference(FILE* to) {
         "    request-defaults: {FIELD: VALUE}   image and video request fields a request that\n"
         "                                       leaves them out gets: num_inference_steps,\n"
         "                                       guidance_scale, size, loras: [{name, weight}],\n"
-        "                                       rebalance, latent_upscale, upscale_refine_steps;\n"
+        "                                       rebalance, sampler, scheduler, shift_terminal,\n"
+        "                                       negative_prompt, latent_upscale,\n"
+        "                                       upscale_refine_steps;\n"
         "                                       recommended_steps and recommended_guidance\n"
         "                                       ([lowest, highest]) replace the card's own\n"
         "    pool: [ID, ...]                    no model file: a virtual id. A request naming it\n"

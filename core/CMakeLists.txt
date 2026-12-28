@@ -37,6 +37,21 @@ list(REMOVE_ITEM RAD_CORE_SRC ${CMAKE_CURRENT_SOURCE_DIR}/util/simd.cpp
                               ${CMAKE_CURRENT_SOURCE_DIR}/util/json.cpp)
 add_library(rad_core STATIC ${RAD_CORE_SRC})
 target_link_libraries(rad_core PUBLIC rad_abi ${CMAKE_DL_LIBS} Threads::Threads)
+target_precompile_headers(rad_core PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:<algorithm>>
+  $<$<COMPILE_LANGUAGE:CXX>:<atomic>>
+  $<$<COMPILE_LANGUAGE:CXX>:<cmath>>
+  $<$<COMPILE_LANGUAGE:CXX>:<cstdint>>
+  $<$<COMPILE_LANGUAGE:CXX>:<cstdio>>
+  $<$<COMPILE_LANGUAGE:CXX>:<cstring>>
+  $<$<COMPILE_LANGUAGE:CXX>:<functional>>
+  $<$<COMPILE_LANGUAGE:CXX>:<map>>
+  $<$<COMPILE_LANGUAGE:CXX>:<memory>>
+  $<$<COMPILE_LANGUAGE:CXX>:<mutex>>
+  $<$<COMPILE_LANGUAGE:CXX>:<string>>
+  $<$<COMPILE_LANGUAGE:CXX>:<string_view>>
+  $<$<COMPILE_LANGUAGE:CXX>:<unordered_map>>
+  $<$<COMPILE_LANGUAGE:CXX>:<vector>>)
 # Hash request identities without retaining authorization headers or cookies.
 find_package(OpenSSL QUIET COMPONENTS Crypto)
 if(TARGET OpenSSL::Crypto)
@@ -95,20 +110,16 @@ if(RAD_HIP_FOUND)
     target_link_options(rad_core INTERFACE "LINKER:-rpath,${RAD_HIP_LIBDIR}")
   endif()
   # AQL backend kernels: the copies and fills behind rad_memcpy_async and rad_memset_async.
-  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip)
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip PROPERTIES LANGUAGE HIP)
-  # Step bookkeeping on the card: acceptance and the next pass's positions (sched/advance.h).
-  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.hip)
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.hip PROPERTIES LANGUAGE HIP)
-  # Weight-table entries written in stream order, values passed as arguments (runtime/wtab.h).
-  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.hip)
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.hip PROPERTIES LANGUAGE HIP)
-  # Next-layer expert prefetch: prediction, plan and table patches (runtime/xprefetch.h).
-  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip)
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip PROPERTIES LANGUAGE HIP)
-  # The CPU tail's post and merge kernels (runtime/cputail.h).
-  target_sources(rad_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip)
-  set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip PROPERTIES LANGUAGE HIP)
+  set(RAD_CORE_HIP_SRCS
+    ${CMAKE_CURRENT_SOURCE_DIR}/device/aql_blit.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/sched/advance.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/wtab.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/xprefetch.hip
+    ${CMAKE_CURRENT_SOURCE_DIR}/runtime/cputail.hip)
+  target_sources(rad_core PRIVATE ${RAD_CORE_HIP_SRCS})
+  set_source_files_properties(${RAD_CORE_HIP_SRCS} PROPERTIES
+    LANGUAGE HIP
+    SKIP_PRECOMPILE_HEADERS ON)
   # Core kernels are built for every AMD GPU family, not only RAD_GPU_TARGETS: every copy and fill
   # runs them, so without a code object the engine cannot start on a card even when a third-party
   # kernel plugin supports it. The loader prefers the exact chip when both exist

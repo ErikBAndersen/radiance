@@ -800,7 +800,13 @@ typedef struct RadVideoGenBatch {
      * are sched[6..10] for the video and sched[11..15] for the soundtrack: sigma, r = next sigma /
      * sigma, the weights hb1 and hb2 of this step's estimate and the previous one, and the order,
      * 1 where there is no previous estimate on the same grid. RAD_SAMPLER_UNIPC uses
-     * the coefficients at RAD_VIDEO_UNIPC_COEFF_OFFSET and a three-plane history. */
+     * the coefficients at RAD_VIDEO_UNIPC_COEFF_OFFSET and a three-plane history.
+     * RAD_SAMPLER_LCM lands on the clean estimate (sched[2] and sched[5] are 0) and re-noises it
+     * with step_seed's normals to sched[6] for the video and sched[11] for the soundtrack, 0 on
+     * the last step. RAD_SAMPLER_ER_SDE is flow_sampler's er_sde: sched[6] and [7] the video's
+     * sigmas one and two steps back (0 where there are none), [8] and [9] the soundtrack's, [10]
+     * the guidance scale 1, and er_sde its integers. RAD_SAMPLER_DPMPP_2M never reaches a pass: its
+     * step is RAD_SAMPLER_RES_MULTISTEP's. */
     int32_t         sampler;
     /* VENCODE: f32 [enc_frames, enc_height, enc_width, 3] RGB in 0..255, the frames padded to
      * whole clips by repeating the last (rad_arch_encode_geom's entry 23). AENCODE: f32
@@ -827,6 +833,13 @@ typedef struct RadVideoGenBatch {
      * cell each reads; `seg_cu` then holds the segment boundaries. A request without references
      * stages `seg_cu`'s four and no cells. */
     const int32_t*  mod_cu;
+
+    /* ---- appended in ABI 54: the stochastic samplers (rad_video_samplers) */
+    /* VSTEP: u32 [2, 2], the step's own noise seeds, the video's then the soundtrack's, low word
+     * first; and i32 [4] {pair -1, flags 0, flow_sampler's er_sde, the step from 0 on this size's
+     * grid}, flow_sampler's operands. */
+    const uint32_t* step_seed;
+    const int32_t*  er_sde;
 
 } RadVideoGenBatch;
 
@@ -861,7 +874,9 @@ typedef struct RadVideoGenCont {
  * step. Additive export; RAD_ABI_VERSION does not move. */
 const RadVideoGenCont* rad_video_gen_cont(RadCtx* c);
 
-enum { RAD_SAMPLER_EULER = 0, RAD_SAMPLER_RES_MULTISTEP = 1, RAD_SAMPLER_UNIPC = 2 };
+enum { RAD_SAMPLER_EULER = 0, RAD_SAMPLER_RES_MULTISTEP = 1, RAD_SAMPLER_UNIPC = 2,
+       RAD_SAMPLER_LCM = 3, RAD_SAMPLER_DPMPP_2M = 4, RAD_SAMPLER_ER_SDE = 5,
+       RAD_SAMPLER_COUNT = 6 };
 enum { RAD_VIDEO_UNIPC_COEFF_OFFSET = 6 };
 
 /* What a shape generator's pass carries beside the step batch's own fields (rad_builder.h,
@@ -1170,7 +1185,7 @@ int rad_expert_prefetch_step(RadCtx* c, int layer);
  * routed input's quantiser and before the grouped GEMMs; it returns 1 when it issued its kernel,
  * and then rad_cpu_tail_merge must follow the down GEMM. `parts` is [n_reg * 4] by place: gate_up
  * codes and scales, down codes and scales. `wq` are the two parity classes' widths on this rank,
- * `wmax` the widest. The arrays must outlive the call. Additive; RAD_ABI_VERSION does not move. */
+ * `wmax` the widest. The arrays must outlive the call. */
 typedef struct RadCpuTail {
     int32_t           layer;
     int32_t           pad;
@@ -1178,7 +1193,22 @@ typedef struct RadCpuTail {
     int64_t           wq[2], wmax;
     const rad_weight* parts;
     rad_buf           sorted, eoff, aq, as;
+    /* The expert format (RAD_CPU_TAIL_FMT_*). `format` and `inv` grew the struct: a plugin built
+     * without them has another layout fingerprint (rad_abi_layout.h) and is refused. A caller that
+     * leaves it zero (RadCpuTail d{}) describes the int8 rotated, gated-silu form above, as before;
+     * every format passes the same four handles a place. The core serves a format only where it has a kernel
+     * for it (core/runtime/cputail.cpp); any other stays on the card, and says why once. */
+    int32_t           format;
+    /* The sort's inverse (moe_scatter_inv's `inverse`, inv[sorted[i]] = i), when the layer's gather
+     * reads it: the post rewrites it with `sorted`. 0 = the gather reads `sorted`. */
+    rad_buf           inv;
 } RadCpuTail;
+enum {
+    RAD_CPU_TAIL_FMT_INT8_GATED    = 0,   /* int8 rotated (fmt 10) both projections, gated silu */
+    RAD_CPU_TAIL_FMT_TRELLIS_GATED = 1,   /* IQR-V4 trellis gate_up (fmt 11), w4nl64 codebook down (fmt 5) */
+    RAD_CPU_TAIL_FMT_MXFP4_RELU2   = 2    /* MXFP4 (fmt 8) both projections, ungated relu^2 clamped at
+                                             16, E4M3 activations under an E8M0 scale a 32 */
+};
 int rad_cpu_tail_on(RadCtx* c);
 int rad_cpu_tail_post(RadCtx* c, const RadCpuTail* d);
 int rad_cpu_tail_merge(RadCtx* c, rad_buf edn, int64_t n_embd);

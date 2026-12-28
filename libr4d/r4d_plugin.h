@@ -169,6 +169,12 @@ int     r4d_rad_attn_decode_h128_gqa8w_i8   (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_i8_scratch(const RadArgs*);
 int     r4d_rad_attn_decode_h128_gqa8w_bf16  (const RadArgs*, RadStream);
 int64_t r4d_rad_attn_decode_h128_gqa8w_scratch(const RadArgs*);
+/* Muse Glimmer's sliding-window layers at decode and verify heights (r4d_attn_paged_h128_gqa16w.hip):
+ * head_dim 128, 16 queries per KV head, window >= 1, q_len <= 16. */
+int     r4d_rad_attn_decode_h128_gqa16w_i8   (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_i8_scratch(const RadArgs*);
+int     r4d_rad_attn_decode_h128_gqa16w_bf16  (const RadArgs*, RadStream);
+int64_t r4d_rad_attn_decode_h128_gqa16w_scratch(const RadArgs*);
 /* A DFlash2 drafter's sliding window (r4d_attn_paged_h128_gqa4w.hip): head_dim 128, 4 queries per
  * KV head, window >= 1. */
 int     r4d_rad_attn_prefill_h128_gqa4w_i8  (const RadArgs*, RadStream);
@@ -762,6 +768,9 @@ int r4d_rad_moe_gemm_iqr_mod4(const RadArgs*, RadStream);
 int64_t r4d_rad_moe_gemm_iqr_scratch(const RadArgs*);
 int r4d_rad_quant_act_i8g(const RadArgs*, RadStream);
 int r4d_rad_had_quant_act_i8g(const RadArgs*, RadStream);
+/* had_rotate: the orthonormal Walsh-Hadamard rotation of prism-ml's basis (r4d_had_rotate.hip). */
+int r4d_rad_had_rotate(const RadArgs*, RadStream);
+int r4d_shape_had_rotate(const RadParam*, int, int, RadOpdDesc*);
 int r4d_rad_quant_act_fp8   (const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_quant_fp8(const RadArgs*, RadStream);
 int r4d_rad_rmsnorm_had_quant_i8g(const RadArgs*, RadStream);

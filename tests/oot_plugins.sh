@@ -130,11 +130,29 @@ install_one() {   # install_one DIR
   # which look in $H, are unaffected.
   run "$W/logs/$n.install.log" cmake --install "$W/b/$n" --prefix "$W/i"
 }
-for d in $dirs; do
-  say "building $d against the installed package"
-  build_one "$d" "$J"
-  install_one "$d"
-done
+# Build the host libraries concurrently when the machine is wide enough so one library's final
+# tail TU does not idle the remaining cores; install sequentially afterwards.
+if [ "$J" -ge 8 ]; then
+  LJ=$((J / 2))
+  [ "$LJ" -lt 2 ] && LJ=2
+  for d in $dirs; do
+    n=$(basename "$d")
+    say "building $d against the installed package"
+    ( build_one "$d" "$LJ" && : > "$W/logs/$n.built" ) &
+  done
+  wait
+  for d in $dirs; do
+    [ -f "$W/logs/$(basename "$d").built" ] ||
+      fail "$d did not build out of tree (logs: $W/logs/$(basename "$d").*.log)"
+    install_one "$d"
+  done
+else
+  for d in $dirs; do
+    say "building $d against the installed package"
+    build_one "$d" "$J"
+    install_one "$d"
+  done
+fi
 
 # OOT_JOBS of the small ones at a time (default half the build's width, at most 16: a plugin's
 # compile holds about half a GiB), two compile jobs each. A rolling pool: the next starts as soon as
@@ -163,11 +181,31 @@ for d in "$@"; do
   install_one "$d"
 done
 
-for d in $devdirs; do
-  say "building $d against the installed package"
-  build_one "$d" "$J"
-  install_one "$d"
-done
+if [ -n "$devdirs" ]; then
+  # Overlap device libraries on wide machines so libr4d's tail TUs run concurrently with libr2d /
+  # libgeneric instead of idling cores between libraries.
+  if [ "$J" -ge 8 ]; then
+    for d in $devdirs; do
+      n=$(basename "$d")
+      say "building $d against the installed package"
+      DJ="$J"
+      [ "$n" != "libr4d" ] && DJ=$((J / 2))
+      ( build_one "$d" "$DJ" && : > "$W/logs/$n.built" ) &
+    done
+    wait
+    for d in $devdirs; do
+      [ -f "$W/logs/$(basename "$d").built" ] ||
+        fail "$d did not build out of tree (logs: $W/logs/$(basename "$d").*.log)"
+      install_one "$d"
+    done
+  else
+    for d in $devdirs; do
+      say "building $d against the installed package"
+      build_one "$d" "$J"
+      install_one "$d"
+    done
+  fi
+fi
 
 # 1. The same plugins, file for file.
 sets() {
@@ -257,67 +295,163 @@ if [ -n "$HIPC" ]; then
   for t in llvm-objcopy llvm-readelf clang-offload-bundler; do
     [ -x "$L/$t" ] || fail "no $t beside $HIPC"
   done
-  mkdir -p "$W/co"
-  fatbin() {   # fatbin OBJ -- its fat binary into $W/co/fb; false for a source with no kernels
-    "$L/llvm-objcopy" --dump-section .hip_fatbin="$W/co/fb" "$1" /dev/null 2>/dev/null
-  }
-  descriptors() {   # descriptors CO RODATA -- each descriptor by name; blanks it in RODATA
-    set -- "$1" "$2" $("$L/llvm-readelf" -SW "$1" |
-                       awk '{ for (i = 1; i < NF; ++i) if ($i == ".rodata") print $(i + 2), $(i + 3) }')
-    [ $# -eq 4 ] || return 0
-    base=$((0x$3)); foff=$((0x$4))
-    "$L/llvm-readelf" -sW "$1" | awk '$4 == "OBJECT" && $8 ~ /\.kd$/ { print $2, $3, $8 }' |
-      sort -u -k3 |
-      while read -r val size name; do
-        a=$((0x$val)); o=$((foff + a - base))
-        e=$(od -An -t d8 -j $((o + 16)) -N 8 "$1" | tr -d ' ')
-        printf '%s %s entry=%x %s %s\n' "$name" "$size" $((a + e)) \
-          "$(od -An -v -t x1 -j "$o" -N 16 "$1" | tr -d ' \n')" \
-          "$(od -An -v -t x1 -j $((o + 24)) -N $((size - 24)) "$1" | tr -d ' \n')"
-        dd if=/dev/zero of="$2" bs=1 seek=$((a - base)) count="$size" conv=notrunc 2>/dev/null
-      done
-  }
-  code() {     # code OBJ TARGET -- checksums of that target's instructions, its descriptors by
-               # name, and the rest of its read-only data
-    fatbin "$1"
-    "$L/clang-offload-bundler" --type=o --input="$W/co/fb" --unbundle --targets="$2" \
-        --output="$W/co/co"
-    for sec in .text .rodata; do
-      "$L/llvm-objcopy" --dump-section "$sec=$W/co/$sec" "$W/co/co" /dev/null 2>/dev/null ||
-        : > "$W/co/$sec"
-    done
-    cksum < "$W/co/.text"
-    descriptors "$W/co/co" "$W/co/.rodata" | cksum
-    cksum < "$W/co/.rodata"
-  }
-  for lib in $devlibs; do
-    td="$B/$(dir_of $lib)/CMakeFiles/$lib.dir"
-    od="$W/b/$lib/CMakeFiles/$lib.dir"
-    [ "$(find "$td" -name '*.hip.o' | wc -l)" = "$(find "$od" -name '*.hip.o' | wc -l)" ] ||
-      fail "$lib compiles a different set of HIP sources out of tree"
-    n=0
-    for o in $(find "$td" -name '*.hip.o' | sort); do
-      rel="${o#$td/}"
-      f=$(basename "$o")
-      # In the tree, a source outside the library's own directory (libr3d's
-      # ../libhalo/halo_ar_entry.hip) makes an object under "__/", CMake's "..". Out of tree the
-      # library is a project of its own, and CMake names that object by the source's absolute path.
-      tw="$od/$rel"
-      case $rel in
-        __/*) [ -f "$tw" ] || tw=$(find "$od" -path "*/${rel#__/}" | head -n 1) ;;
-      esac
-      [ -n "$tw" ] && [ -f "$tw" ] || fail "$lib's $rel has no out-of-tree twin"
-      if ! fatbin "$o"; then
-        if fatbin "$tw"; then fail "$lib's $rel has device code out of tree only"; fi
-        continue
-      fi
-      for t in $("$L/clang-offload-bundler" --type=o --input="$W/co/fb" --list | grep -v '^host-'); do
-        [ "$(code "$o" "$t")" = "$(code "$tw" "$t")" ] ||
-          fail "$lib's $rel compiles to different device code for $t out of tree"
-        n=$((n + 1))
-      done
-    done
-    say "5. $lib's device code is the tree's: $n code objects, the same instructions and descriptors"
-  done
+  python3 - "$L" "$B" "$W" "$J" $devlibs <<'PY' || fail "device code comparison failed"
+import concurrent.futures as cf
+import hashlib, os, shutil, struct, subprocess, sys, tempfile
+
+llvm_dir, bdir, wdir, jobs = sys.argv[1], sys.argv[2], sys.argv[3], max(1, int(sys.argv[4]))
+devlibs = sys.argv[5:]
+objcopy = os.path.join(llvm_dir, "llvm-objcopy")
+bundler = os.path.join(llvm_dir, "clang-offload-bundler")
+
+
+def parse_elf64_code(co_path):
+    with open(co_path, "rb") as fp:
+        buf = fp.read()
+    if len(buf) < 64 or buf[:4] != b"\x7fELF" or buf[4] != 2 or buf[5] != 1:
+        raise RuntimeError(f"not a little-endian ELF64 code object: {co_path}")
+    e_shoff = struct.unpack_from("<Q", buf, 40)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", buf, 58)
+    secs = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        sh_name, sh_type, _flags, sh_addr, sh_offset, sh_size, sh_link, _info, _align, sh_entsize = (
+            struct.unpack_from("<IIQQQQIIQQ", buf, off)
+        )
+        secs.append((sh_name, sh_type, sh_addr, sh_offset, sh_size, sh_link, sh_entsize))
+    str_off, str_sz = secs[e_shstrndx][3], secs[e_shstrndx][4]
+    shstr = buf[str_off:str_off + str_sz]
+
+    def cname(table, idx):
+        end = table.find(b"\x00", idx)
+        return table[idx:end].decode("utf-8", errors="replace")
+
+    by_name = {}
+    symtabs = []
+    for s in secs:
+        name = cname(shstr, s[0])
+        by_name[name] = s
+        if s[1] == 2:  # SHT_SYMTAB
+            symtabs.append(s)
+
+    text_s = by_name.get(".text")
+    text_bytes = buf[text_s[3]:text_s[3] + text_s[4]] if text_s else b""
+    text_h = hashlib.sha256(text_bytes).hexdigest()
+
+    ro_s = by_name.get(".rodata")
+    ro = bytearray(buf[ro_s[3]:ro_s[3] + ro_s[4]]) if ro_s else bytearray()
+    kd_entries = {}
+    if ro_s:
+        ro_addr, ro_off = ro_s[2], ro_s[3]
+        for st in symtabs:
+            _, _, _, st_off, st_sz, st_link, st_ent = st
+            if st_ent < 24:
+                continue
+            str_s = secs[st_link]
+            symstr = buf[str_s[3]:str_s[3] + str_s[4]]
+            for off in range(st_off, st_off + st_sz, st_ent):
+                s_name, s_info, _other, _shndx, s_val, s_size = struct.unpack_from("<IBBHQQ", buf, off)
+                if (s_info & 0xF) != 1:  # STT_OBJECT
+                    continue
+                nm = cname(symstr, s_name)
+                if not nm.endswith(".kd") or nm in kd_entries:
+                    continue
+                if s_val < ro_addr or s_val + s_size > ro_addr + len(ro) or s_size < 24:
+                    continue
+                rel = s_val - ro_addr
+                foff = ro_off + rel
+                entry_rel = struct.unpack_from("<q", buf, foff + 16)[0]
+                kd_entries[nm] = (
+                    nm, s_size, s_val + entry_rel,
+                    buf[foff:foff + 16], buf[foff + 24:foff + s_size]
+                )
+                ro[rel:rel + s_size] = b"\x00" * s_size
+
+    dh = hashlib.sha256()
+    for nm in sorted(kd_entries):
+        k, sz, ent, head, tail = kd_entries[nm]
+        dh.update(f"{k}:{sz}:{ent:x}:".encode())
+        dh.update(head)
+        dh.update(tail)
+    ro_h = hashlib.sha256(ro).hexdigest()
+    return (text_h, dh.hexdigest(), ro_h)
+
+
+def check_pair(args):
+    lib, rel, tree_o, oot_o = args
+    tmp = tempfile.mkdtemp(prefix="rad_oot_")
+    try:
+        fb1, fb2 = os.path.join(tmp, "fb1"), os.path.join(tmp, "fb2")
+        r1 = subprocess.run([objcopy, "--dump-section", f".hip_fatbin={fb1}", tree_o, "/dev/null"],
+                            capture_output=True)
+        r2 = subprocess.run([objcopy, "--dump-section", f".hip_fatbin={fb2}", oot_o, "/dev/null"],
+                            capture_output=True)
+        has1 = r1.returncode == 0 and os.path.isfile(fb1)
+        has2 = r2.returncode == 0 and os.path.isfile(fb2)
+        if not has1 and not has2:
+            return (0, None)
+        if not has1 and has2:
+            return (0, f"{lib}'s {rel} has device code out of tree only")
+        if has1 and not has2:
+            return (0, f"{lib}'s {rel} lost device code out of tree")
+        lst = subprocess.run([bundler, "--type=o", f"--input={fb1}", "--list"],
+                             capture_output=True, text=True, check=True)
+        tgts = [t.strip() for t in lst.stdout.splitlines() if t.strip() and not t.strip().startswith("host-")]
+        n = 0
+        for t in tgts:
+            co1, co2 = os.path.join(tmp, "co1"), os.path.join(tmp, "co2")
+            subprocess.run([bundler, "--type=o", f"--input={fb1}", "--unbundle",
+                            f"--targets={t}", f"--output={co1}"], capture_output=True, check=True)
+            subprocess.run([bundler, "--type=o", f"--input={fb2}", "--unbundle",
+                            f"--targets={t}", f"--output={co2}"], capture_output=True, check=True)
+            if parse_elf64_code(co1) != parse_elf64_code(co2):
+                return (n, f"{lib}'s {rel} compiles to different device code for {t} out of tree")
+            n += 1
+        return (n, None)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def list_hip_objs(root):
+    out = []
+    for dp, _dn, fns in os.walk(root):
+        for fn in fns:
+            if fn.endswith(".hip.o"):
+                full = os.path.join(dp, fn)
+                out.append((os.path.relpath(full, root), full))
+    return sorted(out)
+
+
+for lib in devlibs:
+    td = os.path.join(bdir, lib, "CMakeFiles", f"{lib}.dir")
+    od = os.path.join(wdir, "b", lib, "CMakeFiles", f"{lib}.dir")
+    t_objs = list_hip_objs(td)
+    o_objs = list_hip_objs(od)
+    if len(t_objs) != len(o_objs):
+        print(f"FAIL: {lib} compiles a different set of HIP sources out of tree", file=sys.stderr)
+        sys.exit(1)
+    o_by_rel = dict(o_objs)
+    pairs = []
+    for rel, tfull in t_objs:
+        tw = o_by_rel.get(rel)
+        if not tw and rel.startswith("__/"):
+            suffix = "/" + rel[3:]
+            for orel, ofull in o_objs:
+                if ("/" + orel).endswith(suffix):
+                    tw = ofull
+                    break
+        if not tw or not os.path.isfile(tw):
+            print(f"FAIL: {lib}'s {rel} has no out-of-tree twin", file=sys.stderr)
+            sys.exit(1)
+        pairs.append((lib, rel, tfull, tw))
+    total = 0
+    with cf.ThreadPoolExecutor(max_workers=jobs) as ex:
+        for n, err in ex.map(check_pair, pairs):
+            if err:
+                print(f"FAIL: {err}", file=sys.stderr)
+                sys.exit(1)
+            total += n
+    print(f"5. {lib}'s device code is the tree's: {total} code objects, the same instructions and descriptors")
+PY
 fi
 say "PASS"

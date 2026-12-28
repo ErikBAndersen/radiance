@@ -88,8 +88,9 @@ template <uint32_t DT> struct Fix {
 template <class LA = Dyn, class LB = Dyn>
 static inline float quant_dot(const Mat& A, const Mat& B, const Scales& SA, const Scales& SB,
                               int64_t m, int64_t n, int64_t K) {
+    if (K <= 0) return 0.0f;
     const int64_t g = SB.group > 0 ? SB.group : K;
-    const int64_t ngrp = (K + g - 1) / g;
+    const int64_t ngrp = K > 0 ? (K + g - 1) / g : 0;
     /* No format here gives the activation a finer group than the weight; if one does, its scale
      * cannot be hoisted and is applied per element. */
     const bool coarse_a = !SA.p || SA.group >= g;
@@ -165,7 +166,7 @@ static float* quant_tile(const Mat& A, const Mat& B, const Scales& SA, const Sca
     float* const sub   = abuf + REF_MB * REF_KC;
     float* const acc   = sub + rp * REF_NB;
     const int64_t g = SB.group > 0 ? SB.group : K;
-    const int64_t ngrp = (K + g - 1) / g;
+    const int64_t ngrp = K > 0 ? (K + g - 1) / g : 0;
     /* No scale on either side: quant_dot's acc is 0 + (sub * 1) * 1, which is sub exactly (a
      * sub-sum started at +0 is never -0). */
     const bool unscaled = !SA.p && !SB.p && ngrp == 1;

@@ -25,8 +25,6 @@
 #include "rad_plugin.h"
 #include "rad_abi_layout.h"
 
-#include <cstring>
-
 static const RadConstraint cPagedBlock[] = { RAD_CGE("block_size", 1) };
 static const RadConstraint cWorld1[]     = { RAD_CLE("world_size", 1) };
 
@@ -343,6 +341,10 @@ SIMPLE("avx_quant_act_i8g", "quant_act_i8g", "quant",
 SIMPLE("avx_had_quant_act_i8", "had_quant_act_i8", "quant",
        "Walsh-Hadamard rotation then symmetric int8", "float in, i8 out, f32 scale",
        L(had_quant_act_i8)),
+SIMPLE("avx_had_rotate", "had_rotate", "quant",
+       "the orthonormal Walsh-Hadamard rotation of prism-ml's basis, the signs before it (or "
+       "after it, inverse); libref's bits", "float in and out, i8 or float signs, f32 inside",
+       L(had_rotate)),
 SIMPLE("avx_quant_act_fp8", "quant_act_fp8", "quant", "symmetric block-scaled E4M3 quantiser",
        "float in, fp8_e4m3 out, f32 scale", L(quant_act_fp8)),
 SIMPLE("avx_quant_cols_fp8", "quant_cols_fp8", "quant", "E4M3 with one scale per column",
@@ -406,7 +408,8 @@ SIMPLE("avx_lora_expand_mm", "lora_expand_mm", "gemm",
        "f32 t and scale; bf16 lora_b; i32 slot; bf16 / f16 / f32 y", L(lora_expand_mm)),
 SIMPLE("avx_gemm_nt_q_gated", "gemm_nt_q_gated", "gemm",
        "gemm_nt_q over a gate_up plane with the gated E4M3 quantiser in the epilogue",
-       "i8 / fp8 / float A; w4, w2, mxfp4, i8 or float B; fp8_e4m3 out, f32 scale",
+       "i8 / fp8 / float A; w4, w2, mxfp4, i8 or float B; fp8_e4m3 out (i8a8h: rotated i8), "
+       "f32 scale",
        L(gemm_nt_q_gated)),
 SIMPLE("avx_gemm_nt_q_quant_fp8", "gemm_nt_q_quant_fp8", "gemm",
        "gemm_nt_q with per-group E4M3 activation quantisation in the epilogue",
@@ -726,6 +729,24 @@ SIMPLE("avx_vtile_join", "vtile_join", "elem",
        "per-tile encoder moments blended into the latent canvas", DT_FLOAT, L(vtile_join)),
 SIMPLE("avx_grid_pos3", "grid_pos3", "elem", "a video decoder's rotary positions over its tiles",
        DT_FLOAT, L(grid_pos3)),
+SIMPLE("avx_sol_gather", "sol_gather", "elem", "a Sol block's voxel rows with its global tokens",
+       DT_FLOAT, L(sol_gather)),
+SIMPLE("avx_sol_pos3", "sol_pos3", "elem", "a Sol block's window-local rotary positions",
+       DT_FLOAT, L(sol_pos3)),
+SIMPLE("avx_sol_cu", "sol_cu", "elem", "a Sol block's single attention segment",
+       DT_ANY, L(sol_cu)),
+SIMPLE("avx_sol_stitch", "sol_stitch", "elem",
+       "a Sol block's decoded rows unpatchified, first 3 frames trimmed, bytes out", DT_FLOAT,
+       L(sol_stitch)),
+SIMPLE("avx_sol_perm", "sol_perm", "elem", "a Sol block's tokens into window-major order",
+       DT_FLOAT, L(sol_perm)),
+SIMPLE("avx_sol_unperm", "sol_unperm", "elem", "window-major token rows back to (t, h, w) order",
+       DT_FLOAT, L(sol_unperm)),
+SIMPLE("avx_sol_wcu", "sol_wcu", "elem", "a Sol block's window attention segment boundaries",
+       DT_ANY, L(sol_wcu)),
+SIMPLE("avx_sol_qkv_perm", "sol_qkv_perm", "elem",
+       "a fused qkv row from per-head [q|k|v] triples to global thirds [q;k;v]", DT_ANY,
+       L(sol_qkv_perm)),
 SIMPLE("avx_vsa_select", "vsa_select", "attn",
        "video sparse attention's top-k tiles by pooled score, and the coarse branch",
        "float q, k, v and coarse; i32 segs, geom and sel", L(vsa_select)),
@@ -862,8 +883,8 @@ SIMPLE("avx_embed_lookup_planes", "embed_lookup_planes", "vocab",
        "i8 u8 i4 u4 fp8_e4m3 codes, any float scale and table, per operand", L(embed_lookup_planes)),
 /* Its layout hook only validates: the table is read as stored and other encodings are refused
  * (avx_ngram.cpp). An E4M3 table into bf16 goes through the row cache; other dtype pairs take
- * the general gather. The init hook refuses, at declare, a process that cannot create the
- * io_uring ring the cache misses are read through. */
+ * the general gather. The init hook logs once and falls back to synchronous pread when the
+ * process cannot create an io_uring ring. */
 { "avx_embed_lookup_q", "embed_lookup_q", "vocab",
   "embedding gather, one scale for the table: an E4M3 table into bf16 through a shared row cache "
   "and direct reads of the container, a later call's rows read ahead",

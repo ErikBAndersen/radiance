@@ -2336,6 +2336,7 @@ extern "C" int64_t v20_rad_moe_gemm_bf16_scratch(const RadArgs* a) {
 
 extern "C" int v20_rad_moe_gemm_i8a8(const RadArgs* a, RadStream stream) {
     if (!a || a->n_t < 9) return V20_NO(RAD_E_INVAL);
+    if (v20_geti_or(a, "no_zero_tail", 0) != 0) return V20_NO(RAD_E_UNSUPPORTED);
     const RadTensor* A   = v20_opt(a, 0);
     const RadTensor* AS  = v20_opt(a, 1);
     const RadTensor* W0  = v20_opt(a, 2);

@@ -17,7 +17,6 @@ namespace tokutil {
 struct ByteLevelAlphabet {
     std::string to_utf8[256];                         /* byte -> its 1-2 byte UTF-8 spelling */
     std::unordered_map<std::string, uint8_t> from;    /* and back */
-    uint32_t cpt_of[256];
     int16_t  byte_of_cpt[0x144];                      /* codepoint -> byte, or -1 */
 
     ByteLevelAlphabet() {
@@ -25,7 +24,6 @@ struct ByteLevelAlphabet {
         for (int16_t& b : byte_of_cpt) b = -1;
         auto give = [&](int b, uint32_t cpt) {
             to_utf8[b] = unicode_cpt_to_utf8(cpt);
-            cpt_of[b]  = cpt;
             from[to_utf8[b]] = (uint8_t)b;
             byte_of_cpt[cpt] = (int16_t)b;
             taken[b] = true;
@@ -68,6 +66,11 @@ inline void replace_all(std::string& s, std::string_view from, std::string_view 
     s.swap(out);
 }
 
+/* `at_start`: the words are the text's first segment. HuggingFace's "first" scheme prepends only
+ * there (a segment after a special token has a non-zero original offset); "always" prepends to
+ * every segment. Either prepends only to a word that does not already start with a space, or (when
+ * `check_rep` is set) the replacement itself, which an earlier normaliser (Replace " " -> U+2581)
+ * may have already written. */
 inline void apply_metaspace(std::vector<std::string>& words, const VocabStep& s, bool at_start,
                             bool check_rep = true) {
     const std::string rep = s.arg0.empty() ? std::string(k_metaspace) : s.arg0;

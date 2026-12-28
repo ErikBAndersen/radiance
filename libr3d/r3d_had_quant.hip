@@ -101,8 +101,15 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void had_quant_single_k
         for (int j = 0; j < kVpl; ++j) {
             if constexpr (Gate == HadGateMode::Fused) {
                 const float xg = ld_bf(a, (uint32_t)(base + j));
-                const float sg = 1.0f / (1.0f + expf(-xg));
-                const float prod = (MODE == 0 ? xg * sg : sg) * ld_bf(u, (uint32_t)(base + j));
+                float actv;
+                if constexpr (MODE == 4) {
+                    const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                    actv = 0.5f * xg * (1.0f + tanhf(k0 * (xg + k1 * xg * xg * xg)));
+                } else {
+                    const float sg = 1.0f / (1.0f + expf(-xg));
+                    actv = MODE == 0 ? xg * sg : sg;
+                }
+                const float prod = actv * ld_bf(u, (uint32_t)(base + j));
                 if constexpr (Fmt == HadOutFmt::I8) {
                     const uint16_t hb = f32_to_bf16(prod);
                     if (yop) yop[base + j] = hb;
@@ -135,7 +142,7 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(kWaves) void had_quant_single_k
     if constexpr (Fmt == HadOutFmt::Fp8) {
         const float scale = m > 0.0f ? m * (1.0f / kTopE4M3) : 1.0f;
         inv = 1.0f / scale;
-        if (threadIdx.x == 0) s[row] = scale * (1.0f / sqrtf((float)kHad));
+        if (threadIdx.x == 0) s[row] = scale;
     } else {
         m = m > 0.0f ? m : 1e-8f;
         inv = kTopI8 / m;
@@ -176,8 +183,15 @@ __global__ __launch_bounds__(kWave) R3D_WAVES(8) void had_quant_wave_i8g_kernel(
             const uint32_t c = c0 + h * kHad + (uint32_t)j;
             if constexpr (Gate == HadGateMode::Fused) {
                 const float gt = ld_bf(gr, c);
-                const float sg = 1.0f / (1.0f + expf(-gt));
-                const uint16_t hb = f32_to_bf16((MODE == 0 ? gt * sg : sg) * ld_bf(ur, c));
+                float actv;
+                if constexpr (MODE == 4) {
+                    const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                    actv = 0.5f * gt * (1.0f + tanhf(k0 * (gt + k1 * gt * gt * gt)));
+                } else {
+                    const float sg = 1.0f / (1.0f + expf(-gt));
+                    actv = MODE == 0 ? gt * sg : sg;
+                }
+                const uint16_t hb = f32_to_bf16(actv * ld_bf(ur, c));
                 if (yr) yr[c] = hb;
                 v[h][j] = bf16_to_f32(hb);
             } else {
@@ -333,20 +347,27 @@ int rad_gated_had_quant_impl(const RadArgs* a, RadStream s)
     long long mode = 0;
     if (act && *act) {
         if (0 == std::strcmp(act, "sigmoid")) mode = 1;
+        else if (0 == std::strcmp(act, "gelu_tanh")) mode = 4;
         else if (0 != std::strcmp(act, "silu")) return R3D_NO(RAD_E_UNSUPPORTED);
     }
-    const uint32_t gu_ld = (uint32_t)(gu->rank >= 2 ? gu->shape[1] : gu->stride[0]);
+    if (!r3d_contig(q) || !r3d_contig(sc)) return R3D_NO(RAD_E_STRIDE);
+    if (gu->rank >= 2 && gu->stride[gu->rank - 1] != 1) return R3D_NO(RAD_E_STRIDE);
+    const uint32_t gu_ld = (uint32_t)(gu->rank >= 2 ? gu->stride[0] : 2 * n);
     if constexpr (Fmt == HadOutFmt::I8) {
         if (grp == 256) {
-            if (!r3d_contig(q) || !r3d_contig(sc)) return R3D_NO(RAD_E_STRIDE);
             dim3 g2((unsigned)M, (unsigned)(n / 256)), b2(kWave);
             if (mode == 0)
                 R3D_KLAUNCH(R3D_KNAME((had_quant_wave_i8g_kernel<HadGateMode::Fused, 0, 2>)),
                             g2, b2, (hipStream_t)s, (const uint16_t*)r3d_p(gu),
                             (uint16_t*)(y ? r3d_wp(y) : nullptr), (uint8_t*)r3d_wp(q),
                             (float*)r3d_wp(sc), (uint32_t)n, (uint32_t)(n / 256), gu_ld, y_ld);
-            else
+            else if (mode == 1)
                 R3D_KLAUNCH(R3D_KNAME((had_quant_wave_i8g_kernel<HadGateMode::Fused, 1, 2>)),
+                            g2, b2, (hipStream_t)s, (const uint16_t*)r3d_p(gu),
+                            (uint16_t*)(y ? r3d_wp(y) : nullptr), (uint8_t*)r3d_wp(q),
+                            (float*)r3d_wp(sc), (uint32_t)n, (uint32_t)(n / 256), gu_ld, y_ld);
+            else
+                R3D_KLAUNCH(R3D_KNAME((had_quant_wave_i8g_kernel<HadGateMode::Fused, 4, 2>)),
                             g2, b2, (hipStream_t)s, (const uint16_t*)r3d_p(gu),
                             (uint16_t*)(y ? r3d_wp(y) : nullptr), (uint8_t*)r3d_wp(q),
                             (float*)r3d_wp(sc), (uint32_t)n, (uint32_t)(n / 256), gu_ld, y_ld);
@@ -359,8 +380,13 @@ int rad_gated_had_quant_impl(const RadArgs* a, RadStream s)
                     grid, blk, (hipStream_t)s, (const uint16_t*)r3d_p(gu),
                     (uint16_t*)(y ? r3d_wp(y) : nullptr), (uint8_t*)r3d_wp(q),
                     (float*)r3d_wp(sc), (uint32_t)n, gu_ld, y_ld);
-    else
+    else if (mode == 1)
         R3D_KLAUNCH(R3D_KNAME((had_quant_single_kernel<Fmt, HadGateMode::Fused, 1>)),
+                    grid, blk, (hipStream_t)s, (const uint16_t*)r3d_p(gu),
+                    (uint16_t*)(y ? r3d_wp(y) : nullptr), (uint8_t*)r3d_wp(q),
+                    (float*)r3d_wp(sc), (uint32_t)n, gu_ld, y_ld);
+    else
+        R3D_KLAUNCH(R3D_KNAME((had_quant_single_kernel<Fmt, HadGateMode::Fused, 4>)),
                     grid, blk, (hipStream_t)s, (const uint16_t*)r3d_p(gu),
                     (uint16_t*)(y ? r3d_wp(y) : nullptr), (uint8_t*)r3d_wp(q),
                     (float*)r3d_wp(sc), (uint32_t)n, gu_ld, y_ld);
@@ -388,7 +414,7 @@ int r3d_rad_had_quant_act_fp8(const RadArgs* a, RadStream s)
     if (!r3d_p(x) || !r3d_wp(q) || !r3d_wp(sc)) return R3D_NO(RAD_E_INVAL);
     if (x->dtype != RAD_BF16 || q->dtype != RAD_F8E4M3 || sc->dtype != RAD_F32)
         return R3D_NO(RAD_E_DTYPE);
-    if (!r3d_contig(x)) return R3D_NO(RAD_E_STRIDE);
+    if (!r3d_contig(x) || !r3d_contig(q) || !r3d_contig(sc)) return R3D_NO(RAD_E_STRIDE);
 
     long long M = 0, K = 0;
     if (r3d_rows_of_n(x, a, &M, &K) != 0) return R3D_NO(RAD_E_INVAL);

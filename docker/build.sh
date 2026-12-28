@@ -32,16 +32,19 @@ TEST_JOBS=
 BUDGET_SCALE=
 TEST_EXCLUDE=
 STAGE=
+need_arg() {
+    [ "$2" -ge 2 ] || { echo "docker/build.sh: $1 requires an argument" >&2; exit 2; }
+}
 while [ $# -gt 0 ]; do
     case "$1" in
-        -s) shift; HOST="$1" ;;
-        -r) shift; REV="$1" ;;
-        -t) shift; TARGETS="$1" ;;
-        -j) shift; JOBS="$1" ;;
-        -J) shift; TEST_JOBS="$1" ;;
-        -B) shift; BUDGET_SCALE="$1" ;;
-        -E) shift; TEST_EXCLUDE="$1" ;;
-        --target) shift; STAGE="$1" ;;
+        -s) need_arg "$1" $#; shift; HOST="$1" ;;
+        -r) need_arg "$1" $#; shift; REV="$1" ;;
+        -t) need_arg "$1" $#; shift; TARGETS="$1" ;;
+        -j) need_arg "$1" $#; shift; JOBS="$1" ;;
+        -J) need_arg "$1" $#; shift; TEST_JOBS="$1" ;;
+        -B) need_arg "$1" $#; shift; BUDGET_SCALE="$1" ;;
+        -E) need_arg "$1" $#; shift; TEST_EXCLUDE="$1" ;;
+        --target) need_arg "$1" $#; shift; STAGE="$1" ;;
         *)  echo "docker/build.sh: unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -66,13 +69,16 @@ for _num in "$JOBS" "$TEST_JOBS"; do
     if [ -n "$_num" ]; then
         case "$_num" in
             *[!0-9]*) echo "docker/build.sh: job count must be a positive integer, got '$_num'" >&2; exit 2 ;;
+            *) [ "$_num" -ge 1 ] || { echo "docker/build.sh: job count must be a positive integer, got '$_num'" >&2; exit 2; } ;;
         esac
     fi
 done
 if [ -n "$BUDGET_SCALE" ]; then
     case "$BUDGET_SCALE" in
-        *[!0-9.]*) echo "docker/build.sh: budget scale must be numeric, got '$BUDGET_SCALE'" >&2; exit 2 ;;
+        *[!0-9.]*|.|*.*.*) echo "docker/build.sh: budget scale must be numeric, got '$BUDGET_SCALE'" >&2; exit 2 ;;
     esac
+    awk -v s="$BUDGET_SCALE" 'BEGIN { exit !(s + 0 > 0) }' \
+        || { echo "docker/build.sh: budget scale must be positive, got '$BUDGET_SCALE'" >&2; exit 2; }
 fi
 
 # A device-kernel translation unit takes 2-3 GB under hipcc, and the llvm stage's compiles are
@@ -81,7 +87,12 @@ fi
 # the builder's MemAvailable (this host, or HOST's with -s).
 if [ -z "$JOBS" ]; then
     PROBE='echo $(nproc) $(awk "/^MemAvailable:/ {print int(\$2 / 3145728)}" /proc/meminfo)'
-    if [ -n "$HOST" ]; then set -- $(ssh -- "$HOST" "$PROBE"); else set -- $(sh -c "$PROBE"); fi
+    if [ -n "$HOST" ]; then
+        probe_out=$(ssh -- "$HOST" "$PROBE") || { echo "docker/build.sh: failed to probe builder '$HOST'" >&2; exit 1; }
+    else
+        probe_out=$(sh -c "$PROBE") || { echo "docker/build.sh: failed to probe local resources" >&2; exit 1; }
+    fi
+    set -- $probe_out
     CORES=${1:-1}; BYMEM=${2:-1}
     [ "$BYMEM" -ge 1 ] || BYMEM=1
     if [ "$BYMEM" -lt "$CORES" ]; then
@@ -90,7 +101,10 @@ if [ -z "$JOBS" ]; then
     fi
 fi
 
-SHA=$(git rev-parse --short=12 "$REV^{commit}")
+case "$REV" in
+    ""|-*) echo "docker/build.sh: invalid git revision '$REV'" >&2; exit 2 ;;
+esac
+SHA=$(git rev-parse --short=12 --verify "${REV}^{commit}")
 VERSION=$(git show "$SHA:CMakeLists.txt" | sed -n 's/^project(radiance VERSION \([0-9.]*\).*/\1/p')
 [ -n "$VERSION" ] || { echo "docker/build.sh: no project version in CMakeLists.txt" >&2; exit 1; }
 

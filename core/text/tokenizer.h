@@ -126,11 +126,11 @@ public:
      * turn terminator into its last marker, so the decoder renders it for the reply parser, and
      * whatever the parser does not consume is stripped from the content. */
     const std::vector<int32_t>& eog() const { return eog_; }
-    /* Takes out of the end-of-generation set those of `ids` it holds only because the
-     * checkpoint's generation_config.json lists them, and returns the ids taken out. The header's
-     * eos and eot and the control tokens known by their spelling stay: a turn must keep an end.
-     * For a token the model's chat format writes as a call delimiter (the engine's bring-up
-     * decides that, before anything reads the set). */
+    /* Takes out of the end-of-generation set those of `ids` that were added by known control
+     * spelling or by the checkpoint's generation_config.json, and returns the ids taken out. The
+     * header's eos and eot stay: a turn must keep an end. For a token the model's chat format
+     * writes as a call or channel delimiter (the engine's bring-up decides that, before anything
+     * reads the set). */
     std::vector<int32_t> drop_named_eog(const std::vector<int32_t>& ids);
 
     /* -1 when the exact text is not a token. */
@@ -159,13 +159,11 @@ public:
 private:
     VocabBuild b_;
     bool       ready_ = false;
-    std::unordered_map<std::string, int32_t> text_to_id_;
-    std::unordered_map<uint64_t, int32_t>    merge_rank_;   /* (lhs id << 32 | rhs id) -> rank */
     std::vector<int32_t> special_;                          /* ids the pre-splitter must isolate */
     std::vector<int32_t> byte_of_;                          /* id -> byte, or -1 */
     /* Every token that ends a generation, not just the header's `eos`; see load(). */
     std::vector<int32_t> eog_;
-    /* Those of eog_ that only generation_config.json's eos list put there (drop_named_eog). */
+    /* Those of eog_ added by known spelling or generation_config.json (drop_named_eog). */
     std::vector<int32_t> eog_named_;
     /* The chain compiled for encoding: Split DFAs, flat token and merge tables, special-token
      * matcher and segment cache. Built in load(); shared by every Tokenizer over this vocab and
@@ -288,20 +286,21 @@ public:
     void defer_stops_until(std::string marker) {
         arm_after_ = std::move(marker);
         armed_ = arm_after_.empty();
-        arm_scanned_ = 0;
+        all_.clear();
+        stop_floor_ = 0;
     }
 
-    /* Everything pushed so far, stop string included; the scheduler uses it to tell a stop from
-     * a length limit. */
+    /* Rolling search buffer used while stops are deferred; empty once armed. */
     const std::string& text() const { return all_; }
 
 private:
     std::shared_ptr<const Vocab> v_;
     std::vector<std::string>     stops_;
+    std::vector<std::vector<size_t>> stop_lps_; /* KMP prefix tables matching stops_ */
     bool        render_special_ = false;
     std::unordered_set<int32_t>  preserved_;   /* control ids this stream renders anyway */
     std::string pending_;      /* decoded but not yet safe to emit */
-    std::string all_;          /* everything, for the caller's record */
+    std::string all_;          /* rolling tail for defer_stops_until while !armed_ */
     bool        stopped_ = false;
     std::string stop_hit_;
     size_t      max_stop_ = 0;
@@ -315,7 +314,7 @@ private:
     bool        hold_space_ = false;
     std::string arm_after_;        /* see defer_stops_until */
     bool        armed_ = true;
-    size_t      arm_scanned_ = 0;  /* how far into all_ the search for arm_after_ has reached */
+    size_t      stop_floor_ = 0;   /* earliest byte in pending_ eligible to begin a stop string */
     Tokenizer   tok_;              /* over v_, set up by the first push */
     bool        tok_ready_ = false;
 

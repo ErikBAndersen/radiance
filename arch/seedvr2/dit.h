@@ -2,8 +2,8 @@
 /* SeedVR2's NaDiT, one step at t = 1000 (the converter folds the timestep into the modulations).
  *
  * The visual rows (THW raster order) and the 58 text rows share one residual stream, text after
- * the visual rows. The first mm_layers blocks (0..9 in 3B) hold separate visual and text weights
- * and issue their per-stream ops over the two row ranges; the rest share one set and issue over
+ * the visual rows. The first mm_layers blocks (0..9 in 3B, all in 7B) hold separate visual and text
+ * weights and issue their per-stream ops over the two row ranges; the rest share one set and issue over
  * both at once. Every activation is a transient shared by all blocks. What persists is the
  * window layout the host uploads once a pass: positions, the joint gather and its inverse, for the
  * plain and the shifted grids. */
@@ -25,14 +25,21 @@ namespace seedvr2 {
 using namespace rad::arch;
 
 constexpr int64_t kHeadDim = 128, kText = 58, kLatent = 16, kPatch = 4 * 2 * kLatent, kTableRows = 128;
-constexpr int64_t kAxisRot = 42;
 
 /* The NaDiT's widths as the converter reads them off the checkpoint (open_seedvr2). 3B is 32 blocks
  * of 2560, the first 10 with separate visual and text weights, a 6912-wide MLP and a 5120-wide
- * prompt. */
+ * prompt; 7B is 36 of 3072, all separate, 12288 and 5120. 7B is also another network (`dit_7b`): a
+ * plain GELU MLP with biases, a head that is only its projection, and a rotary that turns 20
+ * channels an axis by a row's place in its window and leaves the text alone. */
 struct Dims {
     int64_t blocks = 0, mm_layers = 0, width = 0, ff = 0, text_width = 0;
+    bool dit_7b = false;
     int64_t heads() const { return width / kHeadDim; }
+    // A head's channels rotated per axis; the rotary table's columns, the unrotated tail with the
+    // last axis; and its rows (windows.h).
+    int64_t axis_rot() const { return dit_7b ? 20 : 42; }
+    int64_t table_width() const { return kHeadDim - 2 * axis_rot(); }
+    int64_t table_rows() const { return dit_7b ? kTableRows * (kTableRows + 1) / 2 + 1 : kTableRows; }
 };
 
 inline int read_dims(const RadModelMeta* meta, Dims* d) {
@@ -41,6 +48,7 @@ inline int read_dims(const RadModelMeta* meta, Dims* d) {
     d->ff = meta->n_ff;
     d->mm_layers = rad_meta_geti(meta, "seedvr2.mm_layers", -1);
     d->text_width = rad_meta_geti(meta, "seedvr2.text_width", 0);
+    d->dit_7b = rad_meta_geti(meta, "seedvr2.dit_7b", 0) != 0;
     if (d->blocks >= 1 && d->width >= kHeadDim && d->width % kHeadDim == 0 && d->ff >= 1 &&
         d->mm_layers >= 0 && d->mm_layers <= d->blocks && d->text_width >= 1)
         return RAD_OK;
@@ -56,9 +64,10 @@ struct Dit {
     struct Stream {
         rad_weight attn_shift = 0, attn_scale = 0, attn_gate = 0, mlp_shift = 0, mlp_scale = 0;
         rad_weight mlp_gate = 0, qk_gain = 0, out_bias = 0;
+        rad_weight up_bias = 0, down_bias = 0;   // 7B's
         LinearQ qkv, out, gate_up, down;
         rad_op attn_mul = 0, attn_add = 0, gain = 0, bias = 0, attn_gated = 0;
-        rad_op mlp_mul = 0, mlp_add = 0, mlp_gated = 0;
+        rad_op mlp_mul = 0, mlp_add = 0, mlp_gated = 0, up_add = 0, down_add = 0;
     };
     struct Block {
         int mode = 0;   // the odd blocks shift their windows
@@ -117,7 +126,7 @@ struct Dit {
         joint_qkv = decl_b(b, "dit.joint_qkv", RAD_BF16, {joint, 3 * dims.width});
         attended = decl_b(b, "dit.attended", RAD_BF16, {joint, dims.width});
         y = decl_b(b, "dit.update", RAD_BF16, {stream, dims.width});
-        gu = decl_b(b, "dit.gate_up", RAD_BF16, {stream, 2 * dims.ff});
+        gu = decl_b(b, "dit.gate_up", RAD_BF16, {stream, dims.dit_7b ? dims.ff : 2 * dims.ff});
         // The attention output: visual rows, the text's mean, then each window's text copies.
         a_h.x = decl_b(b, "dit.h", RAD_BF16, {stream, dims.width});
         a_o.x = decl_b(b, "dit.restored", RAD_BF16, {joint + kText, dims.width});
@@ -127,7 +136,8 @@ struct Dit {
         RAD_ARCH_TRY(a_h.declare_qs(b, nm, g, "dit.h", dims.width, stream));
         RAD_ARCH_TRY(a_o.declare_qs(b, nm, g, "dit.restored", dims.width, stream));
         RAD_ARCH_TRY(a_f.declare_qs(b, nm, g, "dit.ffn", dims.ff, stream));
-        rope = weight(b, "dit.rope.table", "rope.table", RAD_F32, {kTableRows, kAxisRot + 2}, grp_model());
+        rope = weight(b, "dit.rope.table", "rope.table", RAD_F32,
+                      {dims.table_rows(), dims.table_width()}, grp_model());
         if (!rope) return RAD_E_INVAL;
         for (int m = 0; m < 2; ++m) RAD_ARCH_TRY(declare_layout(b, nm, m));
         RAD_ARCH_TRY(declare_input(b, x_t, lq));
@@ -142,7 +152,7 @@ struct Dit {
         if (rows < 1 || rows > cap) return rad_step_fail(c, "SeedVR2: the patch grid exceeds the tile");
         for (int m = 0; m < 2; ++m) {
             Layout& l = layouts[m];
-            l.host = windows(grid_thw, m == 1, kText, kTableRows);
+            l.host = windows(grid_thw, m == 1, kText, kTableRows, dims.dit_7b);
             if (l.host.rows != rows || int64_t(l.host.joint.size()) > joint ||
                 l.host.max_seqlen > max_seqlen)
                 return rad_step_fail(c, "SeedVR2: the patch grid's windows exceed the declared layout");
@@ -174,12 +184,12 @@ struct Dit {
                     brows(x, rows));
         RAD_ISSUE_N(c, txt_in, kText, RAD_W(positive), RAD_W(txt_in_w), RAD_W(txt_in_b), RAD_NONE,
                     brow_slice(x, rows, kText, dims.width));
-        // Each row's rotary coefficients: one table row per axis, each copy's last pair (1, 0)
-        // overwritten by the next axis, the last one's left as the unrotated tail.
+        // Each row's rotary coefficients: one table row per axis, each copy's (1, 0) pairs
+        // onwards overwritten by the next axis, the last one's left as the unrotated tail.
         for (Layout& l : layouts)
             for (int a = 0; a < 3; ++a)
                 RAD_ISSUE_N(c, l.coef_op[a], S, RAD_W(rope), brows(l.pos[a], S),
-                            bcol_at(l.coef, 0, kHeadDim, a * kAxisRot, kAxisRot + 2, S));
+                            bcol_at(l.coef, 0, kHeadDim, a * dims.axis_rot(), dims.table_width(), S));
         for (const Block& blk : blocks) step_block(c, blk, rows);
         return step_head(c, rows);
     }
@@ -194,7 +204,7 @@ private:
     }
 
     /* bf16 linears, or the checkpoint's E4M3 values in 128 x 128 blocks of unit scale
-     * (data/recipes/seedvr2-3b-*.recipe). */
+     * (data/recipes/seedvr2-*.recipe). */
     int probe(RadBuilder* b, Names& nm) {
         LinearQ& first = blocks[0].vid.qkv;
         bool plain = false;
@@ -209,8 +219,8 @@ private:
         char en[256] = "";
         rad_enc_format(&e, en, sizeof en);
         fprintf(stderr, "radiance: seedvr2: the blocks' linears are stored as %s; this build serves "
-                        "them bf16 (data/recipes/seedvr2-3b-bf16.recipe) or as block FP8 "
-                        "(data/recipes/seedvr2-3b-fp8.recipe)\n", en);
+                        "them bf16 (data/recipes/seedvr2-*-bf16.recipe) or as block FP8 "
+                        "(data/recipes/seedvr2-*-fp8.recipe)\n", en);
         return RAD_E_UNSUPPORTED;
     }
 
@@ -227,8 +237,8 @@ private:
                   {in}, {out});
     }
 
-    rad_op shift_op(RadBuilder* b, rad_weight w, rad_buf buf) {
-        return rw(b, RAD_OP(b, "table_add", RAD_PARAMS(RAD_RANGE("M", 1, stream), RAD_INT("n", dims.width),
+    rad_op shift_op(RadBuilder* b, int64_t n, rad_weight w, rad_buf buf) {
+        return rw(b, RAD_OP(b, "table_add", RAD_PARAMS(RAD_RANGE("M", 1, stream), RAD_INT("n", n),
                   RAD_INT("L", 1), RAD_STR("dtype", "bf16")), RAD_WEIGHTS(w)), {buf}, {buf});
     }
 
@@ -246,7 +256,7 @@ private:
         if (!l.joint || !l.cu || !l.restore || !l.text_cu || !l.coef) return RAD_E_INVAL;
         for (int a = 0; a < 3; ++a) {
             l.coef_op[a] = rw(b, RAD_OP(b, "gather_rows", RAD_PARAMS(RAD_RANGE("M", 1, stream),
-                              RAD_INT("n", kAxisRot + 2), RAD_STR("dtype", "f32")), RAD_NOWEIGHTS),
+                              RAD_INT("n", dims.table_width()), RAD_STR("dtype", "f32")), RAD_NOWEIGHTS),
                               {l.pos[a]}, {l.coef});
             if (!l.coef_op[a]) return RAD_E_NOKERNEL;
         }
@@ -321,20 +331,33 @@ private:
                                     {src("blocks.%d.attn.proj_qkv.%s.weight")}, a_h, qkv, stream));
         RAD_ARCH_TRY(st.out.declare(b, nm, g, dst("attn_out"), dims.width, dims.width, RAD_SHARD_NONE, group,
                                     {src("blocks.%d.attn.proj_out.%s.weight")}, a_o, y, stream));
-        RAD_ARCH_TRY(st.gate_up.declare(b, nm, g, dst("gate_up"), 2 * dims.ff, dims.width, RAD_SHARD_NONE, group,
-                                        {src("blocks.%d.mlp.%s.proj_in_gate.weight"),
-                                         src("blocks.%d.mlp.%s.proj_in.weight")},
-                                        a_h, gu, stream, {dims.ff, dims.ff}));
+        if (dims.dit_7b) {
+            RAD_ARCH_TRY(st.gate_up.declare(b, nm, g, dst("gate_up"), dims.ff, dims.width, RAD_SHARD_NONE, group,
+                                            {src("blocks.%d.mlp.%s.proj_in.weight")}, a_h, gu, stream));
+            st.up_bias = weight(b, dst("gate_up.bias"), src("blocks.%d.mlp.%s.proj_in.bias"), RAD_BF16,
+                                {1, dims.ff}, group);
+            st.down_bias = weight(b, dst("down.bias"), src("blocks.%d.mlp.%s.proj_out.bias"), RAD_BF16,
+                                  {1, dims.width}, group);
+            if (!st.up_bias || !st.down_bias) return RAD_E_INVAL;
+            st.up_add = shift_op(b, dims.ff, st.up_bias, gu);
+            st.down_add = shift_op(b, dims.width, st.down_bias, y);
+            if (!st.up_add || !st.down_add) return RAD_E_NOKERNEL;
+        } else {
+            RAD_ARCH_TRY(st.gate_up.declare(b, nm, g, dst("gate_up"), 2 * dims.ff, dims.width, RAD_SHARD_NONE, group,
+                                            {src("blocks.%d.mlp.%s.proj_in_gate.weight"),
+                                             src("blocks.%d.mlp.%s.proj_in.weight")},
+                                            a_h, gu, stream, {dims.ff, dims.ff}));
+        }
         RAD_ARCH_TRY(st.down.declare(b, nm, g, dst("down"), dims.width, dims.ff, RAD_SHARD_NONE, group,
                                      {src("blocks.%d.mlp.%s.proj_out.weight")}, a_f, y, stream));
 
         st.attn_mul = mulw_op(b, stream, dims.width, st.attn_scale, a_h.x, a_h.x);
-        st.attn_add = shift_op(b, st.attn_shift, a_h.x);
+        st.attn_add = shift_op(b, dims.width, st.attn_shift, a_h.x);
         st.gain = mulw_op(b, stream, 2 * dims.width, st.qk_gain, qk, qk);
-        st.bias = shift_op(b, st.out_bias, y);
+        st.bias = shift_op(b, dims.width, st.out_bias, y);
         st.attn_gated = mulw_op(b, stream, dims.width, st.attn_gate, y, y);
         st.mlp_mul = mulw_op(b, stream, dims.width, st.mlp_scale, a_h.x, a_h.x);
-        st.mlp_add = shift_op(b, st.mlp_shift, a_h.x);
+        st.mlp_add = shift_op(b, dims.width, st.mlp_shift, a_h.x);
         st.mlp_gated = mulw_op(b, stream, dims.width, st.mlp_gate, y, y);
         return st.attn_mul && st.attn_add && st.gain && st.bias && st.attn_gated && st.mlp_mul &&
                st.mlp_add && st.mlp_gated ? RAD_OK : RAD_E_NOKERNEL;
@@ -374,8 +397,10 @@ private:
         blk.mean = rows_op(b, "seg_mean", joint, dims.width, {a_o.x, l.text_cu}, {a_o.x});
         blk.attn_add = add_op(b, stream, dims.width, x, y, x);
         blk.mlp_norm = norm_op(b, stream, dims.width, 1e-5, x, a_h.x);
-        blk.act = rw(b, RAD_OP(b, "act_mul", RAD_PARAMS(RAD_RANGE("M", 1, stream), RAD_INT("n", dims.ff),
-                     RAD_STR("act", "silu"), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {gu}, {a_f.x});
+        blk.act = dims.dit_7b
+            ? unary(b, "gelu_tanh", stream, dims.ff, gu, a_f.x)
+            : rw(b, RAD_OP(b, "act_mul", RAD_PARAMS(RAD_RANGE("M", 1, stream), RAD_INT("n", dims.ff),
+                 RAD_STR("act", "silu"), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {gu}, {a_f.x});
         blk.mlp_add = add_op(b, stream, dims.width, x, y, x);
         return blk.norm && blk.extract && blk.qk_norm && blk.rope && blk.store && blk.gather &&
                blk.attention && blk.scatter && blk.mean && blk.attn_add && blk.mlp_norm && blk.act &&
@@ -385,28 +410,30 @@ private:
     int declare_head(RadBuilder* b, rad_buf x_t, rad_buf denoised) {
         const auto group = grp_model();
         output = denoised;
-        out_norm = weight(b, "dit.vid_out.norm", "vid_out_norm.weight", RAD_BF16, {dims.width}, group);
-        out_scale = weight(b, "dit.vid_out.scale", "vid_out_ada.out_scale", RAD_BF16, {dims.width}, group);
-        out_shift = weight(b, "dit.vid_out.shift", "vid_out_ada.out_shift", RAD_BF16, {1, dims.width}, group);
         out_w = weight(b, "dit.vid_out.weight", "vid_out.proj.weight", RAD_BF16, {4 * kLatent, dims.width}, group);
         out_b = weight(b, "dit.vid_out.bias", "vid_out.proj.bias", RAD_BF16, {4 * kLatent}, group);
         packed = decl_b(b, "dit.vid_out.packed", RAD_BF16, {cap, 4 * kLatent});
         velocity = decl_b(b, "dit.vid_out.velocity", RAD_BF16, {4 * cap, kLatent});
-        if (!out_norm || !out_scale || !out_shift || !out_w || !out_b || !packed || !velocity)
-            return RAD_E_INVAL;
-        // PyTorch rounds the scalar eps to the bf16 mean's dtype before adding it.
-        head_norm = norm_op(b, cap, dims.width, rad_bf16_to_f32(rad_f32_to_bf16(1e-5f)), x, a_h.x);
-        head_gain = mulw_op(b, cap, dims.width, out_norm, a_h.x, a_h.x);
-        head_mul = mulw_op(b, cap, dims.width, out_scale, a_h.x, a_h.x);
-        head_add = shift_op(b, out_shift, a_h.x);
-        head = gemm_bias_op(b, cap, 4 * kLatent, dims.width, out_w, out_b, a_h.x, packed);
+        if (!out_w || !out_b || !packed || !velocity) return RAD_E_INVAL;
+        if (!dims.dit_7b) {
+            out_norm = weight(b, "dit.vid_out.norm", "vid_out_norm.weight", RAD_BF16, {dims.width}, group);
+            out_scale = weight(b, "dit.vid_out.scale", "vid_out_ada.out_scale", RAD_BF16, {dims.width}, group);
+            out_shift = weight(b, "dit.vid_out.shift", "vid_out_ada.out_shift", RAD_BF16, {1, dims.width}, group);
+            if (!out_norm || !out_scale || !out_shift) return RAD_E_INVAL;
+            // PyTorch rounds the scalar eps to the bf16 mean's dtype before adding it.
+            head_norm = norm_op(b, cap, dims.width, rad_bf16_to_f32(rad_f32_to_bf16(1e-5f)), x, a_h.x);
+            head_gain = mulw_op(b, cap, dims.width, out_norm, a_h.x, a_h.x);
+            head_mul = mulw_op(b, cap, dims.width, out_scale, a_h.x, a_h.x);
+            head_add = shift_op(b, dims.width, out_shift, a_h.x);
+            if (!head_norm || !head_gain || !head_mul || !head_add) return RAD_E_NOKERNEL;
+        }
+        head = gemm_bias_op(b, cap, 4 * kLatent, dims.width, out_w, out_b, dims.dit_7b ? x : a_h.x, packed);
         unpack = rw(b, RAD_OP(b, "d2s3d", RAD_PARAMS(RAD_RANGE("M", 1, cap), RAD_INT("C", kLatent),
                     RAD_INT("st", 1), RAD_INT("sh", 2), RAD_INT("sw", 2), RAD_STR("dtype", "bf16")),
                     RAD_NOWEIGHTS), {packed, patch_grid}, {velocity});
         // The converter negated the head, so Euler's clean endpoint x_t - v is a sum.
         endpoint = add_op(b, 4 * cap, kLatent, x_t, velocity, denoised);
-        return head_norm && head_gain && head_mul && head_add && head && unpack && endpoint
-                   ? RAD_OK : RAD_E_NOKERNEL;
+        return head && unpack && endpoint ? RAD_OK : RAD_E_NOKERNEL;
     }
 
     /* The per-stream steps below run over the visual rows [0, rows) and the text rows
@@ -435,6 +462,17 @@ private:
         if (text) ((blk.split ? blk.txt : blk.vid).*lin).step(c, a, out, rows + kText, rows, kText);
     }
 
+    // 7B's MLP biases, over the `n`-wide output of one of its two projections.
+    void mlp_bias(RadCtx* c, const Block& blk, int64_t rows, rad_op Stream::*op, rad_weight Stream::*w,
+                  rad_buf buf, int64_t n, bool text) const {
+        const auto v = brow_slice(buf, 0, rows, n);
+        RAD_ISSUE_N(c, blk.vid.*op, rows, v, RAD_W(blk.vid.*w), v);
+        if (!text) return;
+        const Stream& st = blk.split ? blk.txt : blk.vid;
+        const auto t = brow_slice(buf, rows, kText, n);
+        RAD_ISSUE_N(c, st.*op, kText, t, RAD_W(st.*w), t);
+    }
+
     void gated(RadCtx* c, const Block& blk, int64_t rows, bool attn, bool text) const {
         auto issue = [&](const Stream& st, int64_t r0, int64_t n) {
             const auto u = brow_slice(y, r0, n, dims.width);
@@ -453,11 +491,11 @@ private:
     void step_block(RadCtx* c, const Block& blk, int64_t rows) const {
         const Layout& l = layouts[blk.mode];
         const int64_t S = rows + kText, J = int64_t(l.host.joint.size()), copies = J - rows;
-        // The last block's text output is never read: its text skips the modulation, the
-        // projection out and the MLP.
+        // The last block's text output is never read: its text skips the projection out and the
+        // MLP. 3B's skips the modulation too (its last block is built vid_only), 7B's does not.
         const int64_t R = blk.last ? rows : S;
         RAD_ISSUE_N(c, blk.norm, S, brows(x, S), brows(a_h.x, S));
-        modulate(c, blk, rows, true, !blk.last);
+        modulate(c, blk, rows, true, !blk.last || dims.dit_7b);
         blk.q_h.step_n(c, S, 0, S);
         linear(c, blk, rows, &Stream::qkv, a_h, qkv, true);
         const auto q = brows(qk, S);
@@ -486,19 +524,27 @@ private:
         modulate(c, blk, rows, false, !blk.last);
         blk.q_h.step_n(c, R, 0, R);
         linear(c, blk, rows, &Stream::gate_up, a_h, gu, !blk.last);
-        RAD_ISSUE_N(c, blk.act, R, bcol(gu, 0, dims.ff, R), bcol(gu, dims.ff, dims.ff, R), brows(a_f.x, R));
+        if (dims.dit_7b) {
+            mlp_bias(c, blk, rows, &Stream::up_add, &Stream::up_bias, gu, dims.ff, !blk.last);
+            RAD_ISSUE_N(c, blk.act, R, brows(gu, R), brows(a_f.x, R));
+        } else {
+            RAD_ISSUE_N(c, blk.act, R, bcol(gu, 0, dims.ff, R), bcol(gu, dims.ff, dims.ff, R), brows(a_f.x, R));
+        }
         blk.q_f.step_n(c, R, 0, R);
         linear(c, blk, rows, &Stream::down, a_f, y, !blk.last);
+        if (dims.dit_7b) mlp_bias(c, blk, rows, &Stream::down_add, &Stream::down_bias, y, dims.width, !blk.last);
         gated(c, blk, rows, false, !blk.last);
         RAD_ISSUE_N(c, blk.mlp_add, R, brows(x, R), brows(y, R), brows(x, R));
     }
 
     int step_head(RadCtx* c, int64_t rows) const {
-        const auto h = brows(a_h.x, rows);
-        RAD_ISSUE_N(c, head_norm, rows, brows(x, rows), h);
-        RAD_ISSUE_N(c, head_gain, rows, h, RAD_W(out_norm), h);
-        RAD_ISSUE_N(c, head_mul, rows, h, RAD_W(out_scale), h);
-        RAD_ISSUE_N(c, head_add, rows, h, RAD_W(out_shift), h);
+        const auto h = brows(dims.dit_7b ? x : a_h.x, rows);
+        if (!dims.dit_7b) {
+            RAD_ISSUE_N(c, head_norm, rows, brows(x, rows), h);
+            RAD_ISSUE_N(c, head_gain, rows, h, RAD_W(out_norm), h);
+            RAD_ISSUE_N(c, head_mul, rows, h, RAD_W(out_scale), h);
+            RAD_ISSUE_N(c, head_add, rows, h, RAD_W(out_shift), h);
+        }
         RAD_ISSUE_N(c, head, rows, h, RAD_W(out_w), RAD_W(out_b), RAD_NONE, brows(packed, rows));
         RAD_ISSUE_N(c, unpack, rows, brows(packed, rows), RAD_B(patch_grid), brows(velocity, 4 * rows));
         RAD_ISSUE_N(c, endpoint, 4 * rows, brows(input_x_t, 4 * rows), brows(velocity, 4 * rows),

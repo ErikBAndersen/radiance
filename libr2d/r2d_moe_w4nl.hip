@@ -421,6 +421,7 @@ extern "C" int r2d_rad_moe_gemm_w4nl64i8(const RadArgs* a, RadStream stream) {
      * device re-checks the joined scale's block against 64. */
     const long long grp = r2d_geti_or(a, "group", kGRP);
     if (grp != kGRP && grp != 128) return R2D_NO(RAD_E_UNSUPPORTED);
+    if (r2d_geti_or(a, "no_zero_tail", 0) != 0) return R2D_NO(RAD_E_UNSUPPORTED);
 
     const RadTensor* A  = r2d_opt(a, 0);
     const RadTensor* As = r2d_opt(a, 1);

@@ -47,6 +47,7 @@ int32_t kv_stream_widest(size_t n, const Candidate& candidate) {
 }  /* namespace */
 
 int32_t kv_stream_group(const KVManager& kv, const Program* prog) {
+    if (!prog) return -1;
     const std::vector<KVGroupPlan>& ps = kv.plans();
     return kv_stream_widest(ps.size(), [&](size_t g, int64_t* bytes) {
         const KVGroupPlan& p = ps[g];
@@ -94,9 +95,10 @@ KVStreamOps kvstream_ops(const Program& prog, const KVGroupInfo* group) {
         if (!group || group->decl.dtype != RAD_U8 || group->decl.n_head_kv != 1 ||
             d <= 0 || d % 128 != 0 || layer_bytes <= 0)
             return false;
+        const int64_t bs = group->block_size > 0 ? group->block_size : 1;
         const int64_t groups = 2 * (d / 128);
         const int64_t expected = 2 * d + 4 * groups;
-        return expected > 0 && layer_bytes == expected;
+        return expected > 0 && expected <= INT64_MAX / bs && layer_bytes == expected * bs;
     };
     /* The group's per-layer block pitch, which kv_resolve states as `block_bytes`. */
     const int64_t n_bound = group && !group->layers.empty() ? (int64_t)group->layers.size() : 1;

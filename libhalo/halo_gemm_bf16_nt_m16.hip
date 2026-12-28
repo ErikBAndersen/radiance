@@ -30,7 +30,11 @@
 #define HALO_GEMM16_MAX_M 16
 
 typedef int    int4v  __attribute__((ext_vector_type(4)));
+#if defined(RAD_HIP_STRICT_BUILTINS)
+typedef short  bf162  __attribute__((ext_vector_type(2)));   // v_dot2_f32_bf16 operand
+#else
 typedef __bf16 bf162  __attribute__((ext_vector_type(2)));   // v_dot2_f32_bf16 operand
+#endif
 
 template <int MT, int TEMPORAL>
 __device__ __forceinline__ void halo_gemm_bf16_nt_m16_kernel_body(

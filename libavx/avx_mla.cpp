@@ -5,6 +5,18 @@
 #include <cmath>
 using namespace avx;
 
+namespace {
+static inline void heads_view(RadTensor& t, int64_t h, int64_t width) {
+    if (h > 0 && width > 0 && t.rank == 2 && t.shape[1] == h * width) {
+        t.rank = 3;
+        t.shape[1] = h;
+        t.shape[2] = width;
+        t.stride[2] = t.stride[1];
+        t.stride[1] *= width;
+    }
+}
+}  /* namespace */
+
 AVX_KERNEL(mla_project) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     RadTensor x = a->t[0], y = a->t[2];
@@ -17,24 +29,14 @@ AVX_KERNEL(mla_project) {
      * the [head, (K|V), latent] layout, K at offset 0 and V at head_dim. */
     const int64_t ws = p_int(a, "w_stride", 2 * d);
     const int64_t wo = p_int(a, "w_offset", expand ? d : 0);
-    auto heads_view = [&](RadTensor& t, int64_t width) {
-        if (h > 0 && width > 0 && t.rank == 2 && t.shape[1] == h * width) {
-            t.rank = 3;
-            t.shape[1] = h;
-            t.shape[2] = width;
-            t.stride[2] = t.stride[1];
-            t.stride[1] *= width;
-        }
-    };
-    heads_view(x, absorb ? d : l);
-    heads_view(y, absorb ? l : d);
+    heads_view(x, h, absorb ? d : l);
+    heads_view(y, h, absorb ? l : d);
     if ((!absorb && !expand) || h < 1 || d < 1 || l < 1 || ws < d || wo < 0 || wo + d > ws ||
         x.rank != 3 || w.rank != 2 || y.rank != 3 || x.shape[0] < 1 || x.shape[1] != h ||
         x.shape[2] != (absorb ? d : l) || w.shape[0] != h * ws || w.shape[1] != l ||
         y.shape[0] != x.shape[0] || y.shape[1] != h || y.shape[2] != (absorb ? l : d))
         return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || w.dtype != RAD_BF16 || y.dtype != RAD_BF16) return RAD_E_DTYPE;
-    if (!x.data || !w.data || !y.data) return RAD_E_INVAL;
     AVX_PARALLEL_FOR_IF(x.shape[0] * h * d * l >= AVX_PAR_MIN)
     for (int64_t job = 0; job < x.shape[0] * h; ++job) {
         const int64_t r = job / h, head = job % h;
@@ -61,9 +63,53 @@ AVX_KERNEL(mla_project) {
 }
 
 /* libref's mla_attn_paged (libref/ref_mla.cpp): dense causal latent attention over a cache row of
- * the latent then the rotated key part, one sequence's page table, an optional head gate. */
+ * the latent then the rotated key part, one sequence's page table, an optional head gate.
+ * Tiled over fixed head groups (HB) and KV chunks (KT) so each KV row is widened once per head
+ * tile instead of once per head, with identical per-head accumulation order across thread counts. */
+static inline void mla_acc_step(float* value, const float* key, int64_t L, float score,
+                                float& mx, float& den) {
+    if (std::isnan(score) || std::isnan(mx)) {
+        const float nanv = std::isnan(score) ? score : mx;
+        mx = nanv;
+        den = nanv;
+        for (int64_t c = 0; c < L; ++c) value[c] = nanv;
+        return;
+    }
+    if (score == -INFINITY) return;
+    const bool first = (mx == -INFINITY);
+    float old = 1.0f, w = 0.0f;
+    if (score > mx) {
+        old = first ? 0.0f : sc_exp(mx - score);
+        mx = score;
+        w = 1.0f;
+    } else if (std::isinf(mx)) {
+        w = (score == mx) ? 1.0f : 0.0f;
+    } else {
+        w = sc_exp(score - mx);
+    }
+    den = first ? w : (den * old + w);
+    if (first) {
+        const vf bw = vf_set1(w);
+        int64_t c = 0;
+        for (; c + VF_N <= L; c += VF_N) vf_storeu(value + c, vf_mul(vf_loadu(key + c), bw));
+        for (; c < L; ++c) value[c] = key[c] * w;
+    } else if (old == 1.0f) {
+        const vf bw = vf_set1(w);
+        int64_t c = 0;
+        for (; c + VF_N <= L; c += VF_N)
+            vf_storeu(value + c, vf_fma(vf_loadu(key + c), bw, vf_loadu(value + c)));
+        for (; c < L; ++c) value[c] += key[c] * w;
+    } else {
+        const vf oa = vf_set1(old), bw = vf_set1(w);
+        int64_t c = 0;
+        for (; c + VF_N <= L; c += VF_N)
+            vf_storeu(value + c, vf_fma(vf_loadu(key + c), bw, vf_mul(vf_loadu(value + c), oa)));
+        for (; c < L; ++c) value[c] = value[c] * old + key[c] * w;
+    }
+}
+
 AVX_KERNEL(mla_attn_paged) {
-    if (a->n_t < 8 || !rad_arg_in(a, 0) || !rad_arg_in(a, 2) || !rad_arg_in(a, 3) ||
+    if (!a || !a->t || a->n_t < 8 || !rad_arg_in(a, 0) || !rad_arg_in(a, 2) || !rad_arg_in(a, 3) ||
         !rad_arg_in(a, 4) || !rad_arg_in(a, 5) || !rad_arg_in(a, 7))
         return RAD_E_INVAL;
     RadTensor q = a->t[0], qr = a->t[1], o = a->t[7];
@@ -72,18 +118,9 @@ AVX_KERNEL(mla_attn_paged) {
     const int64_t h = p_int(a, "heads", 0), L = p_int(a, "latent_dim", 0),
                   R = p_int(a, "rope_dim", 0), bs = p_int(a, "block_size", 0);
     const float scale = p_f32(a, "scale", 0);
-    auto heads_view = [&](RadTensor& t, int64_t width) {
-        if (h > 0 && width > 0 && t.rank == 2 && t.shape[1] == h * width) {
-            t.rank = 3;
-            t.shape[1] = h;
-            t.shape[2] = width;
-            t.stride[2] = t.stride[1];
-            t.stride[1] *= width;
-        }
-    };
-    heads_view(q, L);
-    heads_view(qr, R);
-    heads_view(o, L);
+    heads_view(q, h, L);
+    heads_view(qr, h, R);
+    heads_view(o, h, L);
     if (h < 1 || L < 1 || L > 2048 || R < 0 || R > 2048 || bs < 1 || !std::isfinite(scale) ||
         scale <= 0 || q.rank != 3 || q.shape[0] < 1 || q.shape[1] != h || q.shape[2] != L ||
         (R && (!qr.data || qr.rank != 3 || qr.shape[0] != q.shape[0] || qr.shape[1] != h ||
@@ -95,58 +132,93 @@ AVX_KERNEL(mla_attn_paged) {
         return RAD_E_SHAPE;
     const int64_t n_seq = numel(&su), rows = q.shape[0];
     auto cu_at = [&](int64_t i) { return ld_int_dt(cu.dtype, cu.data, i * laststride(&cu)); };
-    if (cu_at(0) != 0 || cu_at(n_seq) != rows) return RAD_E_SHAPE;
-    AVX_PARALLEL_FOR_IF(rows * h * (L + R) * bt.shape[1] * bs >= AVX_PAR_MIN)
-    for (int64_t job = 0; job < rows * h; ++job) {
-        const int64_t r = job / h, head = job % h;
+    if (cu_at(0) != 0 || cu_at(n_seq) != rows || bt.shape[0] < n_seq) return RAD_E_SHAPE;
+    for (int64_t s = 0; s < n_seq; ++s) {
+        const int64_t b0 = cu_at(s), b1 = cu_at(s + 1);
+        if (b0 < 0 || b1 < b0 || b1 > rows) return RAD_E_SHAPE;
+    }
+    constexpr int64_t KT = 16;
+    const int64_t nthr =
+#ifdef _OPENMP
+        avx_team_size();
+#else
+        1;
+#endif
+    const int64_t HB = rows >= 4 ? 32
+                     : std::max<int64_t>(1, std::min<int64_t>(16, (rows * h + nthr - 1) / nthr));
+    const int64_t nht = (h + HB - 1) / HB;
+    AVX_PARALLEL_FOR_IF(rows * h * (L + R) * std::min<int64_t>(bt.shape[1] * bs, 4096) >=
+                        AVX_PAR_MIN)
+    for (int64_t job = 0; job < rows * nht; ++job) {
+        const int64_t r = job / nht, h0 = (job % nht) * HB;
+        const int64_t hb = std::min(HB, h - h0);
         int64_t s = 0;
         while (s + 1 < n_seq && cu_at(s + 1) <= r) ++s;
         const int64_t qlen = cu_at(s + 1) - cu_at(s), i = r - cu_at(s);
         const int64_t ctx = ld_int_dt(su.dtype, su.data, s * su.stride[0]);
         const int64_t live = std::min(ctx - qlen + i + 1, bt.shape[1] * bs);
-        float *tmp = scratch_f32((size_t)(3 * L + 2 * R)), *query = tmp, *key = tmp + L,
-              *value = tmp + 2 * L, *qrot = tmp + 3 * L, *krot = qrot + R;
-        for (int64_t c = 0; c < L; ++c) {
-            query[c] = ldt(&q, r * q.stride[0] + head * q.stride[1] + c * q.stride[2]);
-            value[c] = 0;
+        const size_t need = (size_t)((2 * hb + KT) * L + (hb + KT) * R);
+        float* tmp = scratch_f32(need);
+        float* qbuf = tmp;
+        float* vbuf = qbuf + hb * L;
+        float* kbuf = vbuf + hb * L;
+        float* qrbuf = kbuf + KT * L;
+        float* krbuf = qrbuf + hb * R;
+        float mx[32], den[32];
+        for (int64_t hh = 0; hh < hb; ++hh) {
+            const int64_t head = h0 + hh;
+            const float* qsrc = in_row(&q, r * q.stride[0] + head * q.stride[1], L, qbuf + hh * L);
+            if (qsrc != qbuf + hh * L) std::memcpy(qbuf + hh * L, qsrc, (size_t)L * sizeof(float));
+            if (R) {
+                const float* qrsrc =
+                    in_row(&qr, r * qr.stride[0] + head * qr.stride[1], R, qrbuf + hh * R);
+                if (qrsrc != qrbuf + hh * R)
+                    std::memcpy(qrbuf + hh * R, qrsrc, (size_t)R * sizeof(float));
+            }
+            std::memset(vbuf + hh * L, 0, (size_t)L * sizeof(float));
+            mx[hh] = -INFINITY;
+            den[hh] = 0.0f;
         }
-        for (int64_t c = 0; c < R; ++c)
-            qrot[c] = ldt(&qr, r * qr.stride[0] + head * qr.stride[1] + c * qr.stride[2]);
-        float max = -INFINITY, den = 0;
-        for (int64_t j = 0; j < live; ++j) {
-            const int64_t page =
-                ld_int_dt(bt.dtype, bt.data, s * bt.stride[0] + (j / bs) * bt.stride[1]);
-            if (page < 0 || page >= kv.shape[0]) continue;
-            const int64_t base = page * kv.stride[0] + (j % bs) * kv.stride[2];
-            for (int64_t c = 0; c < L; ++c) key[c] = ldt(&kv, base + c * kv.stride[3]);
-            for (int64_t c = 0; c < R; ++c) krot[c] = ldt(&kv, base + (L + c) * kv.stride[3]);
-            vf acc = vf_zero();
-            int64_t c = 0;
-            for (; c + VF_N <= L; c += VF_N)
-                acc = vf_fma(vf_loadu(query + c), vf_loadu(key + c), acc);
-            float score = vf_hsum(acc);
-            for (; c < L; ++c) score += query[c] * key[c];
-            for (c = 0; c < R; ++c) score += qrot[c] * krot[c];
-            score *= scale;
-            const float next = std::max(max, score), old = std::exp(max - next),
-                        w = std::exp(score - next);
-            den = den * old + w;
-            max = next;
-            const vf a = vf_set1(old), b = vf_set1(w);
-            c = 0;
-            for (; c + VF_N <= L; c += VF_N)
-                vf_storeu(value + c, vf_fma(vf_loadu(key + c), b, vf_mul(vf_loadu(value + c), a)));
-            for (; c < L; ++c) value[c] = value[c] * old + key[c] * w;
+        const float* kp[KT];
+        const float* krp[KT];
+        for (int64_t j0 = 0; j0 < live; j0 += KT) {
+            const int64_t j1 = std::min(j0 + KT, live);
+            int64_t nk = 0;
+            for (int64_t j = j0; j < j1; ++j) {
+                const int64_t page =
+                    ld_int_dt(bt.dtype, bt.data, s * bt.stride[0] + (j / bs) * bt.stride[1]);
+                if (page < 0 || page >= kv.shape[0]) continue;
+                const int64_t base = page * kv.stride[0] + (j % bs) * kv.stride[2];
+                kp[nk] = in_row(&kv, base, L, kbuf + nk * L);
+                if (R) krp[nk] = in_row(&kv, base + L * kv.stride[3], R, krbuf + nk * R);
+                ++nk;
+            }
+            for (int64_t hh = 0; hh < hb; ++hh) {
+                const float* qh = qbuf + hh * L;
+                const float* qrh = qrbuf + hh * R;
+                float* vh = vbuf + hh * L;
+                for (int64_t t = 0; t < nk; ++t) {
+                    float score = dotf(qh, kp[t], L);
+                    if (R) score += dotf(qrh, krp[t], R);
+                    score *= scale;
+                    mla_acc_step(vh, kp[t], L, score, mx[hh], den[hh]);
+                }
+            }
         }
-        float g = 1.0f;
-        if (gate) {
-            const float x = ldt(gate, r * gate->stride[0] + head * gate->stride[1]);
-            g = narrow1(RAD_BF16, 1.0f / (1.0f + std::exp(-x)));
-        }
-        for (int64_t c = 0; c < L; ++c) {
-            float v = den > 0 ? value[c] / den : 0;
-            if (gate) v = narrow1(RAD_BF16, v) * g;
-            stt(&o, r * o.stride[0] + head * o.stride[1] + c * o.stride[2], v);
+        for (int64_t hh = 0; hh < hb; ++hh) {
+            const int64_t head = h0 + hh;
+            float* vh = vbuf + hh * L;
+            float g = 1.0f;
+            if (gate) {
+                const float x = ldt(gate, r * gate->stride[0] + head * gate->stride[1]);
+                g = narrow1(RAD_BF16, 1.0f / (1.0f + sc_exp(-x)));
+            }
+            for (int64_t c = 0; c < L; ++c) {
+                float v = den[hh] == 0.0f ? 0.0f : vh[c] / den[hh];
+                if (gate) v = narrow1(RAD_BF16, v) * g;
+                vh[c] = v;
+            }
+            out_row(&o, r * o.stride[0] + head * o.stride[1], L, vh);
         }
     }
     return RAD_OK;
@@ -159,6 +231,21 @@ static inline void mla_i8_scales(const RadTensor& kv, int64_t base, int64_t d, f
     std::memcpy(bits, (const uint8_t*)kv.data + base + d, sizeof bits);
     s[0] = rad_f16_to_f32(bits[0]);
     s[1] = rad_f16_to_f32(bits[1]);
+}
+
+static inline void mla_i8_decode(const RadTensor& kv, int64_t base, int64_t d, float* dst) {
+    float s[2];
+    mla_i8_scales(kv, base, d, s);
+    const int64_t hd = d / 2;
+    const int8_t* codes = (const int8_t*)kv.data + base;
+    cvt_i8_to_f32(codes, dst, d);
+    const vf vs0 = vf_set1(s[0]), vs1 = vf_set1(s[1]);
+    int64_t c = 0;
+    for (; c + VF_N <= hd; c += VF_N) vf_storeu(dst + c, vf_mul(vf_loadu(dst + c), vs0));
+    for (; c < hd; ++c) dst[c] *= s[0];
+    c = hd;
+    for (; c + VF_N <= d; c += VF_N) vf_storeu(dst + c, vf_mul(vf_loadu(dst + c), vs1));
+    for (; c < d; ++c) dst[c] *= s[1];
 }
 
 AVX_KERNEL(mla_attn) {
@@ -183,57 +270,81 @@ AVX_KERNEL(mla_attn) {
     if ((i8 || bits) && (kv.stride[3] != 1 || kv.stride[2] < row ||
                          kv.stride[0] / bs < kv.stride[2]))
         return RAD_E_STRIDE;
-    for (int i = 0; i < 5; ++i)
-        if (!a->t[i].data) return RAD_E_INVAL;
-    AVX_PARALLEL_FOR_IF(q.shape[0] * h * d * bt.shape[1] * bs >= AVX_PAR_MIN)
-    for (int64_t job = 0; job < q.shape[0] * h; ++job) {
-        const int64_t r = job / h, head = job % h;
+    const int64_t rows = q.shape[0];
+    constexpr int64_t KT = 16;
+    const int64_t nthr =
+#ifdef _OPENMP
+        avx_team_size();
+#else
+        1;
+#endif
+    const int64_t HB = rows >= 4 ? 32
+                     : std::max<int64_t>(1, std::min<int64_t>(16, (rows * h + nthr - 1) / nthr));
+    const int64_t nht = (h + HB - 1) / HB;
+    AVX_PARALLEL_FOR_IF(rows * h * d * std::min<int64_t>(bt.shape[1] * bs, 4096) >= AVX_PAR_MIN)
+    for (int64_t job = 0; job < rows * nht; ++job) {
+        const int64_t r = job / nht, h0 = (job % nht) * HB;
+        const int64_t hb = std::min(HB, h - h0);
         const int64_t live = std::clamp(ld_int_dt(len.dtype, len.data, r * len.stride[0]),
                                         (int64_t)0, bt.shape[1] * bs);
-        float *tmp = scratch_f32((size_t)(3 * d)), *query = tmp, *key = tmp + d,
-              *value = tmp + 2 * d;
-        for (int64_t c = 0; c < d; ++c) {
-            query[c] = ldt(&q, r * q.stride[0] + head * q.stride[1] + c * q.stride[2]);
-            value[c] = 0;
+        float* tmp = scratch_f32((size_t)((2 * hb + KT) * d));
+        float* qbuf = tmp;
+        float* vbuf = qbuf + hb * d;
+        float* kbuf = vbuf + hb * d;
+        float mx[32], den[32];
+        for (int64_t hh = 0; hh < hb; ++hh) {
+            const int64_t head = h0 + hh;
+            const float* qsrc = in_row(&q, r * q.stride[0] + head * q.stride[1], d, qbuf + hh * d);
+            if (qsrc != qbuf + hh * d) std::memcpy(qbuf + hh * d, qsrc, (size_t)d * sizeof(float));
+            std::memset(vbuf + hh * d, 0, (size_t)d * sizeof(float));
+            mx[hh] = -INFINITY;
+            den[hh] = 0.0f;
         }
-        float max = -INFINITY, den = 0;
-        for (int64_t j = 0; j < live; ++j) {
-            const int64_t page =
-                ld_int_dt(bt.dtype, bt.data, r * bt.stride[0] + (j / bs) * bt.stride[1]);
-            if (page < 0 || page >= kv.shape[0]) continue;
-            const int64_t base = page * kv.stride[0] + (j % bs) * kv.stride[2];
-            if (bits) {
-                const int hd = (int)(d / 2);
-                rad_kvr_get((const uint8_t*)kv.data + base, hd, bits, 0, key);
-                rad_kvr_get((const uint8_t*)kv.data + base, hd, bits, 1, key + hd);
-            } else if (i8) {
-                float s[2];
-                mla_i8_scales(kv, base, d, s);
-                const int8_t* codes = (const int8_t*)kv.data + base;
-                for (int64_t c = 0; c < d; ++c) key[c] = (float)codes[c] * s[c >= d / 2];
-            } else {
-                for (int64_t c = 0; c < d; ++c) key[c] = ldt(&kv, base + c * kv.stride[3]);
+        const float* kp[KT];
+        for (int64_t j0 = 0; j0 < live; j0 += KT) {
+            const int64_t j1 = std::min(j0 + KT, live);
+            int64_t nk = 0;
+            for (int64_t j = j0; j < j1; ++j) {
+                const int64_t page =
+                    ld_int_dt(bt.dtype, bt.data, r * bt.stride[0] + (j / bs) * bt.stride[1]);
+                if (page < 0 || page >= kv.shape[0]) continue;
+                const int64_t base = page * kv.stride[0] + (j % bs) * kv.stride[2];
+                float* dst = kbuf + nk * d;
+                if (bits) {
+                    const int hd = (int)(d / 2);
+                    rad_kvr_get((const uint8_t*)kv.data + base, hd, bits, 0, dst);
+                    rad_kvr_get((const uint8_t*)kv.data + base, hd, bits, 1, dst + hd);
+                    kp[nk] = dst;
+                } else if (i8) {
+                    mla_i8_decode(kv, base, d, dst);
+                    kp[nk] = dst;
+                } else {
+                    kp[nk] = in_row(&kv, base, d, dst);
+                }
+                ++nk;
             }
-            vf acc = vf_zero();
-            int64_t c = 0;
-            for (; c + VF_N <= d; c += VF_N)
-                acc = vf_fma(vf_loadu(query + c), vf_loadu(key + c), acc);
-            float score = vf_hsum(acc);
-            for (; c < d; ++c) score += query[c] * key[c];
-            score *= scale;
-            const float next = std::max(max, score), old = std::exp(max - next),
-                        w = std::exp(score - next);
-            den = den * old + w;
-            max = next;
-            const vf a = vf_set1(old), b = vf_set1(w);
-            c = 0;
-            for (; c + VF_N <= d; c += VF_N)
-                vf_storeu(value + c, vf_fma(vf_loadu(key + c), b, vf_mul(vf_loadu(value + c), a)));
-            for (; c < d; ++c) value[c] = value[c] * old + key[c] * w;
+            for (int64_t hh = 0; hh < hb; ++hh) {
+                const float* qh = qbuf + hh * d;
+                float* vh = vbuf + hh * d;
+                for (int64_t t = 0; t < nk; ++t) {
+                    const float score = dotf(qh, kp[t], d) * scale;
+                    mla_acc_step(vh, kp[t], d, score, mx[hh], den[hh]);
+                }
+            }
         }
-        for (int64_t c = 0; c < d; ++c)
-            stt(&out, r * out.stride[0] + head * out.stride[1] + c * out.stride[2],
-                den > 0 ? value[c] / den : 0);
+        for (int64_t hh = 0; hh < hb; ++hh) {
+            const int64_t head = h0 + hh;
+            float* vh = vbuf + hh * d;
+            if (den[hh] != 0.0f) {
+                const vf dv = vf_set1(den[hh]);
+                int64_t c = 0;
+                for (; c + VF_N <= d; c += VF_N) vf_storeu(vh + c, vf_div(vf_loadu(vh + c), dv));
+                for (; c < d; ++c) vh[c] /= den[hh];
+            } else {
+                std::memset(vh, 0, (size_t)d * sizeof(float));
+            }
+            out_row(&out, r * out.stride[0] + head * out.stride[1], d, vh);
+        }
     }
     return RAD_OK;
 }

@@ -119,9 +119,11 @@ int ref_ple_gate(const RadArgs* a, RadStream) {
             float s = (float)(dot / std::sqrt((double)n));
 
             /* Signed square root in upstream's order: clamp the magnitude, take the root, sign
-             * from the original (sign(0) = 0). */
-            const float mag = std::sqrt(std::fabs(s) < geps ? geps : std::fabs(s));
-            s = s > 0.0f ? mag : (s < 0.0f ? -mag : 0.0f);
+             * from the original (sign(0) = 0; preserve NaN). */
+            if (!std::isnan(s)) {
+                const float mag = std::sqrt(std::fabs(s) < geps ? geps : std::fabs(s));
+                s = s > 0.0f ? mag : (s < 0.0f ? -mag : 0.0f);
+            }
 
             const float g = act_sigmoid(s);
             for (int64_t d = 0; d < n; ++d)
@@ -232,7 +234,14 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvArgs& o) {
     }
 
     const int64_t state_len = cs->rank >= 3 ? cs->shape[cs->rank - 1] : hist_len;
-    if (cs->data && state_len < hist_len) return RAD_E_SHAPE;
+    if (state_len < hist_len) return RAD_E_SHAPE;
+    if (cs->rank >= 3 && cs->shape[cs->rank - 2] < n) return RAD_E_SHAPE;
+    if ((sidx && numel(sidx) < N) || (hini && numel(hini) < N) || (nacc && numel(nacc) < N))
+        return RAD_E_SHAPE;
+    const bool cs3 = cs->rank >= 3;
+    const int64_t n_slots = (n * state_len > 0)
+                                ? (cs3 ? cs->shape[cs->rank - 3] : numel(cs) / (n * state_len))
+                                : 0;
 
     /* Check every sequence before writing any: a state too shallow for the requested offset or for
      * a decode step's resulting window is a caller bug that would silently truncate history. */
@@ -240,23 +249,25 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvArgs& o) {
         const int64_t off = nacc ? ld_int(nacc->dtype, nacc->data, offlin(nacc, s)) - 1 : 0;
         if (off < 0) return RAD_E_INVAL;
         if (off + hist_len > state_len) return RAD_E_SHAPE;
-        const int64_t slen = cu_at(cu, s + 1) - cu_at(cu, s);
-        if (nacc && cs->data && hist_len > 0 && slen > 0 && hist_len - 1 + slen > state_len)
+        const int64_t bos = cu_at(cu, s), eot = cu_at(cu, s + 1);
+        if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
+        const int64_t slen = eot - bos;
+        if (nacc && hist_len > 0 && slen > 0 && hist_len - 1 + slen > state_len)
             return RAD_E_SHAPE;
+        if (n * state_len > 0 && slen > 0) {
+            const int64_t slot = sidx ? ld_int(sidx->dtype, sidx->data, offlin(sidx, s)) : s;
+            if (slot >= n_slots) return RAD_E_SHAPE;
+        }
     }
 
-    const int64_t xrow = rowoff(x, 1, n), xcol = laststride(x);
-    const int64_t yrow = rowoff(y, 1, n), ycol = laststride(y);
-    const int64_t rrow = resid ? rowoff(resid, 1, n) : 0;
+    const int64_t xcol = laststride(x), ycol = laststride(y);
     const int64_t rcol = resid ? laststride(resid) : 0;
-    const int64_t wrow = rowoff(w, 1, wid), wcol = laststride(w);
-    const int64_t drow = dyn ? rowoff(dyn, 1, o.heads * wid) : 0;
+    const int64_t wcol = laststride(w);
     const int64_t dcol = dyn ? laststride(dyn) : 0;
     const int64_t hch = dyn ? n / o.heads : 1;   /* channels a head's taps cover */
     /* sconv_res's scale: 1 + k taps per input, and twice that with input-dependent taps. */
     const float sdiv = std::sqrt((float)((dyn ? 2 : 1) * wid + 1));
     /* [n_slots, n, state_len], as gdn's conv state; a flattened one is read as the tight layout. */
-    const bool cs3 = cs->rank >= 3;
     const int64_t cs_slot = cs3 ? cs->stride[cs->rank - 3] : n * state_len;
     const int64_t cs_ch = cs3 ? cs->stride[cs->rank - 2] : state_len;
     const int64_t cs_t = cs3 ? cs->stride[cs->rank - 1] : 1;
@@ -279,42 +290,46 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvArgs& o) {
          * overwrites history it still reads. */
         float hist[kHistMax];
         for (int64_t i = 0; i < hist_len; ++i)
-            hist[i] = (warm && cs->data) ? ldt(cs, base + (off + i) * cs_t) : 0.0f;
+            hist[i] = warm ? ldt(cs, base + (off + i) * cs_t) : 0.0f;
 
-        const float bias = b ? ldt(b, c * laststride(b)) : 0.0f;
+        const float bias = b ? ldt(b, offlin(b, c)) : 0.0f;
         const int64_t head = dyn ? c / hch : 0;
+        const int64_t wb = rowoff(w, c, wid);
         for (int64_t t = 0; t < slen; ++t) {
             float acc = bias;
+            const int64_t db = dyn ? rowoff(dyn, bos + t, o.heads * wid) : 0;
             for (int64_t j = 0; j < wid; ++j) {
                 const int64_t src = t - hist_len + j * dil;
-                const float v = src >= 0 ? ldt(x, (bos + src) * xrow + c * xcol)
+                const float v = src >= 0 ? ldt(x, rowoff(x, bos + src, n) + c * xcol)
                                          : hist[src + hist_len];
-                float tap = ldt(w, c * wrow + j * wcol);
+                float tap = ldt(w, wb + j * wcol);
                 /* Tap j is lag wid-1-j, and dyn's column head*k + lag is that lag's tap. */
-                if (dyn) tap += ldt(dyn, (bos + t) * drow + (head * wid + (wid - 1 - j)) * dcol);
+                if (dyn) tap += ldt(dyn, db + (head * wid + (wid - 1 - j)) * dcol);
                 acc += v * tap;
             }
+            const int64_t yo = rowoff(y, bos + t, n) + c * ycol;
             if (o.sconv) {
                 /* The residual is the input itself, and the sum is scaled by 1/sqrt(m k + 1). */
-                const float r = ldt(x, (bos + t) * xrow + c * xcol);
-                stt(y, (bos + t) * yrow + c * ycol, (r + acc) / sdiv);
+                const float r = ldt(x, rowoff(x, bos + t, n) + c * xcol);
+                stt(y, yo, (r + acc) / sdiv);
                 continue;
             }
-            const float r = resid ? ldt(resid, (bos + t) * rrow + c * rcol) : 0.0f;
-            stt(y, (bos + t) * yrow + c * ycol, r + (o.silu ? act_silu(acc) : acc));
+            const float r = resid ? ldt(resid, rowoff(resid, bos + t, n) + c * rcol) : 0.0f;
+            stt(y, yo, r + (o.silu ? act_silu(acc) : acc));
         }
 
         /* The window after the step, in the layout described above ple_conv. */
-        if (!cs->data || hist_len == 0) continue;
+        if (hist_len == 0) continue;
         if (nacc) {
             for (int64_t i = 0; i + 1 < hist_len; ++i) stt(cs, base + i * cs_t, hist[i + 1]);
             for (int64_t t = 0; t < slen; ++t)
-                stt(cs, base + (hist_len - 1 + t) * cs_t, ldt(x, (bos + t) * xrow + c * xcol));
+                stt(cs, base + (hist_len - 1 + t) * cs_t, ldt(x, rowoff(x, bos + t, n) + c * xcol));
         } else {
             float keep[kHistMax];
             for (int64_t i = 0; i < hist_len; ++i) {
                 const int64_t src = slen - hist_len + i;
-                keep[i] = src >= 0 ? ldt(x, (bos + src) * xrow + c * xcol) : hist[src + hist_len];
+                keep[i] = src >= 0 ? ldt(x, rowoff(x, bos + src, n) + c * xcol)
+                                   : hist[src + hist_len];
             }
             for (int64_t i = 0; i < hist_len; ++i) stt(cs, base + i * cs_t, keep[i]);
         }
@@ -324,7 +339,7 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvArgs& o) {
 
 int ref_ple_conv(const RadArgs* a, RadStream) {
     /* Nine positions, four optional; `have()` would refuse an absent optional operand. */
-    if (a->n_t < 9) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 9) return RAD_E_INVAL;
     return depthwise_causal_conv(a, { t_in(a, 0), t_in(a, 1), t_in(a, 2), t_in(a, 3), t_in(a, 4),
                                       t_in(a, 5), t_in(a, 6), t_in(a, 7), t_in(a, 8), true });
 }
@@ -332,7 +347,7 @@ int ref_ple_conv(const RadArgs* a, RadStream) {
 /* ple_conv's operands with `b`, a per-channel bias inside the silu, before `y`: Mamba-2's
  * conv1d at dilation one. */
 int ref_ple_conv_bias(const RadArgs* a, RadStream) {
-    if (a->n_t < 10 || !t_in(a, 8)) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 10 || !t_in(a, 8)) return RAD_E_INVAL;
     return depthwise_causal_conv(a, { t_in(a, 0), t_in(a, 1), t_in(a, 2), t_in(a, 3), t_in(a, 4),
                                       t_in(a, 5), t_in(a, 6), t_in(a, 7), t_in(a, 9), true,
                                       t_in(a, 8) });
@@ -340,7 +355,7 @@ int ref_ple_conv_bias(const RadArgs* a, RadStream) {
 
 /* ple_conv's operands without `resid`, at dilation one and with no activation. */
 int ref_causal_conv1d(const RadArgs* a, RadStream) {
-    if (a->n_t < 8) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 8) return RAD_E_INVAL;
     if (p_int(a, "dilation", 1) != 1) return RAD_E_INVAL;
     return depthwise_causal_conv(a, { t_in(a, 0), t_in(a, 1), t_in(a, 2), t_in(a, 3), nullptr,
                                       t_in(a, 4), t_in(a, 5), t_in(a, 6), t_in(a, 7), false });
@@ -354,7 +369,7 @@ int ref_causal_conv1d(const RadArgs* a, RadStream) {
  * `dyn` is the optional input-dependent part, [M, heads*k]; `heads` a parameter, 0 meaning no dyn
  * operand, so the two must agree. Operands as causal_conv1d's, with `dyn` where `resid` sits. */
 int ref_sconv_res(const RadArgs* a, RadStream) {
-    if (a->n_t < 9) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 9) return RAD_E_INVAL;
     const int64_t heads = p_int(a, "heads", 0);
     /* heads 0 means no dyn: the operand is ignored even when a harness fills it. */
     const RadTensor* dyn = heads > 0 ? t_in(a, 4) : nullptr;
