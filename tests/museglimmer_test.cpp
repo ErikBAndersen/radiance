@@ -2597,7 +2597,8 @@ TEST(museglimmer_scores_the_vocabulary_with_the_draft_head) {
         if (cs.scan) { meta.options = &opt; meta.n_options = 1; }
         RadBuilder b;
         if (cs.q2) b.encs = coarse_head_encs("dflash.draft_head.");
-        const auto rest = muse_dflash2_iqr_encs(true);
+        /* a rank of two holds 128 columns of o_proj here, under the trunk's 256-column tiles */
+        const auto rest = muse_dflash2_iqr_encs(cs.world == 1);
         b.encs.insert(b.encs.end(), rest.begin(), rest.end());
         if (!cs.lib) b.undeclared.insert("logits_refine");
         RadBuildCtx ctx = spec_ctx(0, cs.world, 3);
