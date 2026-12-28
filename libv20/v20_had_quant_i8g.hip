@@ -376,11 +376,17 @@ __global__ __launch_bounds__(THR) void rmsnorm_had_quant_i8g_kernel(
 
 /* ================================================================== 3. gated_had_quant_i8g */
 
-/* ACT: 0 = silu, 1 = sigmoid. Activation stays in FP32 before multiplying by up. */
+/* ACT: 0 = silu, 1 = sigmoid, 3 = gelu_tanh. Activation stays in FP32 before multiplying by up. */
 template <int ACT>
 __device__ __forceinline__ uint16_t gated_eval(uint16_t gb, uint16_t ub) {
     const float g = bf16_to_f32(gb);
-    const float a = (ACT == 0) ? (g / (1.0f + expf(-g))) : (1.0f / (1.0f + expf(-g)));
+    float a;
+    if constexpr (ACT == 3) {
+        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+        a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+    } else {
+        a = (ACT == 0) ? (g / (1.0f + expf(-g))) : (1.0f / (1.0f + expf(-g)));
+    }
     return f32_to_bf16(a * bf16_to_f32(ub));
 }
 
@@ -610,7 +616,8 @@ __global__ __launch_bounds__(THR) void gate_had_quant_i8g_wide_kernel(
 
 /* ================================================================== host arg helpers */
 
-static int parse_act_mode(const RadArgs* a, int dflt, bool allow_none) {
+static int parse_act_mode(const RadArgs* a, int dflt, bool allow_none,
+                          bool allow_gelu_tanh = false) {
     const char* act = v20_gets(a, "act");
     if (!act) {
         const int m = (int)v20_geti_or(a, "mode", dflt);
@@ -621,6 +628,7 @@ static int parse_act_mode(const RadArgs* a, int dflt, bool allow_none) {
     if (std::strcmp(act, "silu") == 0) return 0;
     if (std::strcmp(act, "sigmoid") == 0) return 1;
     if (allow_none && std::strcmp(act, "none") == 0) return 2;
+    if (allow_gelu_tanh && std::strcmp(act, "gelu_tanh") == 0) return 3;
     return -1;
 }
 
@@ -838,7 +846,7 @@ extern "C" int v20_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
     const long long yp = y ? v20_row_pitch(y) : 0;
     if (gp < 0 || qp < 0 || sp < 0 || yp < 0) return V20_NO(RAD_E_STRIDE);
 
-    const int mode = parse_act_mode(a, 0 /* silu */, false);
+    const int mode = parse_act_mode(a, 0 /* silu */, false, true);
     if (mode < 0) return V20_NO(RAD_E_UNSUPPORTED);
 
     const int q_align4 = (v20_aligned(q->data, 4) && ((qp & 3) == 0)) ? 1 : 0;
@@ -885,8 +893,9 @@ extern "C" int v20_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) {
             V20_GATED_LAUNCH_G(ACT, 128u);                                                       \
         }                                                                                        \
     } while (0)
-    if (mode == 0) V20_GATED_LAUNCH(0);
-    else           V20_GATED_LAUNCH(1);
+    if (mode == 0)      V20_GATED_LAUNCH(0);
+    else if (mode == 1) V20_GATED_LAUNCH(1);
+    else                V20_GATED_LAUNCH(3);
 #undef V20_GATED_LAUNCH
 #undef V20_GATED_LAUNCH_G
     return hipGetLastError() == hipSuccess ? RAD_OK : V20_NO(RAD_E_DEVICE);

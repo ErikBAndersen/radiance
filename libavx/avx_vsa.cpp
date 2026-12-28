@@ -140,10 +140,22 @@ struct Heads {
 };
 Heads heads_of(const RadTensor* t, int64_t nh, int64_t hd) {
     Heads v{ t, 0, 0, 0 };
-    v.ds = t->rank >= 2 ? t->stride[t->rank - 1] : 1;
+    v.ds = laststride(t);
     v.hs = t->rank >= 3 ? t->stride[t->rank - 2] : hd * v.ds;
     v.rs = row_stride(t, nh * hd);
     return v;
+}
+
+bool heads_fit(const RadTensor* t, int64_t R, int64_t nh, int64_t hd) {
+    if (!t || t->rank < 1) return false;
+    if (t->rank >= 3) {
+        if (t->shape[t->rank - 1] < hd || t->shape[t->rank - 2] < nh) return false;
+        int64_t rows = 1;
+        for (uint32_t i = 0; i < t->rank - 2; ++i) rows *= t->shape[i];
+        return rows >= R;
+    }
+    if (t->rank == 2) return t->shape[0] >= R && t->shape[1] >= nh * hd;
+    return t->shape[0] >= R * nh * hd;
 }
 
 int64_t heads_in(const RadTensor* q, int64_t hd) {
@@ -213,7 +225,8 @@ int caps(const RadTensor* sel, const RadTensor* co, Call* c, bool padded_any = f
     c->scap = tiles_cap(sel, c->kc, c->nh);
     if (c->kc < (padded_any && c->g.padded ? 1 : c->g.k) || c->scap < c->g.N) return RAD_E_SHAPE;
     c->ccap = co ? tiles_cap(co, c->hd, c->nh) : 0;
-    if (co && (co->shape[co->rank - 1] != c->hd || c->ccap < c->g.N)) return RAD_E_SHAPE;
+    if (co && (co->rank < 1 || co->shape[co->rank - 1] != c->hd || c->ccap < c->g.N))
+        return RAD_E_SHAPE;
     return RAD_OK;
 }
 
@@ -326,7 +339,7 @@ struct Att {
     const Call* c;
     const RadTensor *q, *k, *v, *sel, *co, *gt, *o, *k8, *ks;
     Heads Q, K, Vh, O, G, K8;
-    int64_t ks_rs;
+    int64_t ks_rs, ks_cs;
     float scale;
     bool i8;                                   /* the int8 score form (libref's ref_attn_vsa) */
 };
@@ -343,10 +356,32 @@ float q8_row(float* x, int64_t n) {
     return sc;
 }
 
+/* The key tiles visible to query tile i of head h (all tiles for a prefix query tile; prefix
+ * tiles then sel[h][i] up to the first -1 for a video query tile). */
+struct VisTiles {
+    const RadTensor* sel;
+    int64_t P, i, sb, ss, nvis;
+    inline int64_t at(int64_t n) const {
+        return n < P || i < P ? n : ldi(sel, sb + (n - P) * ss);
+    }
+};
+
+VisTiles vis_tiles(const Att& t, int64_t h, int64_t i) {
+    const Tiles& g = t.c->g;
+    const int64_t P = g.P, kk = g.padded ? t.c->kc : g.k;
+    VisTiles v{ t.sel, P, i, rowoff(t.sel, h * t.c->scap + i, t.c->kc), laststride(t.sel),
+                i < P ? g.N : P + kk };
+    /* A padded row ends at its first -1. */
+    if (g.padded && i >= P)
+        for (int64_t n = P; n < v.nvis; ++n)
+            if (v.at(n) < 0) { v.nvis = n; break; }
+    return v;
+}
+
 /* Query tile i of head h. */
 void attn_task(const Att& t, int64_t h, int64_t i) {
     const Tiles& g = t.c->g;
-    const int64_t hd = t.c->hd, hp = padded(hd), P = g.P, kk = g.padded ? t.c->kc : g.k;
+    const int64_t hd = t.c->hd, hp = padded(hd);
     float* frame = scratch_f32((size_t)(QB * hd + QB * hp + QB * KT + 2 * QB + hd * KT + KT * hp +
                                         4 * hp + QB + KT) + 64);
     float* Qb = frame;
@@ -359,15 +394,7 @@ void attn_task(const Att& t, int64_t h, int64_t i) {
     float* row = Vt + KT * hp;                 /* 4 hp: a widened row, the epilogue's rows */
     float* qsc = row + 4 * hp;                 /* the int8 form's query scales, then key scales */
     float* ksc = qsc + QB;
-    const int64_t sb = rowoff(t.sel, h * t.c->scap + i, t.c->kc), ss = laststride(t.sel);
-    int64_t nvis = i < P ? g.N : P + kk;
-    auto vis = [&](int64_t n) {
-        return n < P || i < P ? n : ldi(t.sel, sb + (n - P) * ss);
-    };
-    /* A padded row ends at its first -1. */
-    if (g.padded && i >= P)
-        for (int64_t n = P; n < nvis; ++n)
-            if (vis(n) < 0) { nvis = n; break; }
+    const VisTiles vis = vis_tiles(t, h, i);
     const int64_t sz = tile_size(g, i);
     for (int64_t q0 = 0; q0 < sz; q0 += QB) {
         const int64_t nq = std::min<int64_t>(QB, sz - q0);
@@ -380,8 +407,8 @@ void attn_task(const Att& t, int64_t h, int64_t i) {
             l[r] = 0.0f;
         }
         std::memset(acc, 0, sizeof(float) * (size_t)(nq * hp));
-        for (int64_t n = 0; n < nvis; ++n) {
-            const int64_t j = vis(n), kz = tile_size(g, j);
+        for (int64_t n = 0; n < vis.nvis; ++n) {
+            const int64_t j = vis.at(n), kz = tile_size(g, j);
             for (int64_t c0 = 0; c0 < kz; c0 += KT) {
                 const int64_t kt = std::min<int64_t>(KT, kz - c0);
                 for (int64_t jj = 0; jj < KT; ++jj) {
@@ -395,7 +422,7 @@ void attn_task(const Att& t, int64_t h, int64_t i) {
                     const float* kx = t.i8 ? in_row(t.k8, kr * t.K8.rs + h * t.K8.hs, hd, row)
                                            : in_row(t.k, kr * t.K.rs + h * t.K.hs, hd, row);
                     for (int64_t d = 0; d < hd; ++d) Kt[d * KT + jj] = kx[d];
-                    if (t.i8) ksc[jj] = ldt(t.ks, kr * t.ks_rs + h);
+                    if (t.i8) ksc[jj] = ldt(t.ks, kr * t.ks_rs + h * t.ks_cs);
                     const float* vx = in_row(t.v, kr * t.Vh.rs + h * t.Vh.hs, hd, vr);
                     if (vx != vr) std::memcpy(vr, vx, sizeof(float) * (size_t)hd);
                     for (int64_t d = hd; d < hp; ++d) vr[d] = 0.0f;
@@ -467,18 +494,10 @@ void attn_task(const Att& t, int64_t h, int64_t i) {
  * because the weights are rounded against the row's final max. */
 void attn_task_pv8(const Att& t, const RadTensor* vsc, int64_t h, int64_t i) {
     const Tiles& g = t.c->g;
-    const int64_t hd = t.c->hd, P = g.P, kk = g.padded ? t.c->kc : g.k;
-    const int64_t sb = rowoff(t.sel, h * t.c->scap + i, t.c->kc), ss = laststride(t.sel);
-    int64_t nvis = i < P ? g.N : P + kk;
-    auto vis = [&](int64_t n) {
-        return n < P || i < P ? n : ldi(t.sel, sb + (n - P) * ss);
-    };
-    /* A padded row ends at its first -1. */
-    if (g.padded && i >= P)
-        for (int64_t n = P; n < nvis; ++n)
-            if (vis(n) < 0) { nvis = n; break; }
+    const int64_t hd = t.c->hd;
+    const VisTiles vis = vis_tiles(t, h, i);
     int64_t nk = 0;
-    for (int64_t n = 0; n < nvis; ++n) nk += tile_size(g, vis(n));
+    for (int64_t n = 0; n < vis.nvis; ++n) nk += tile_size(g, vis.at(n));
     float* qf = scratch_f32((size_t)(4 * hd + nk));
     float* kf = qf + hd;
     float* acc = kf + hd;
@@ -493,15 +512,15 @@ void attn_task_pv8(const Att& t, const RadTensor* vsc, int64_t h, int64_t i) {
         const float qs = t.i8 ? q8_row(qf, hd) : 1.0f;
         int64_t m = 0;
         float mx = -INFINITY;
-        for (int64_t n = 0; n < nvis; ++n) {
-            const int64_t j = vis(n), kz = tile_size(g, j);
+        for (int64_t n = 0; n < vis.nvis; ++n) {
+            const int64_t j = vis.at(n), kz = tile_size(g, j);
             for (int64_t c0 = 0; c0 < kz; ++c0) {
                 const int64_t kr = row_at(g, j, c0);
                 const float* kx = t.i8 ? in_row(t.k8, kr * t.K8.rs + h * t.K8.hs, hd, kf)
                                        : in_row(t.k, kr * t.K.rs + h * t.K.hs, hd, kf);
                 float dot = 0.0f;
                 for (int64_t d = 0; d < hd; ++d) dot = keep(dot + keep(qf[d] * kx[d]));
-                if (t.i8) dot = keep(keep(dot * qs) * ldt(t.ks, kr * t.ks_rs + h));
+                if (t.i8) dot = keep(keep(dot * qs) * ldt(t.ks, kr * t.ks_rs + h * t.ks_cs));
                 dot = keep(dot * t.scale);
                 sc[m++] = dot;
                 mx = std::max(mx, dot);
@@ -509,16 +528,18 @@ void attn_task_pv8(const Att& t, const RadTensor* vsc, int64_t h, int64_t i) {
         }
         for (int64_t d = 0; d < hd; ++d) acc[d] = 0.0f;
         float sum = 0.0f;
-        m = 0;
-        for (int64_t n = 0; n < nvis; ++n) {
-            const int64_t j = vis(n), kz = tile_size(g, j);
-            for (int64_t c0 = 0; c0 < kz; ++c0) {
-                const int64_t kr = row_at(g, j, c0);
-                const float p = (float)std::exp((double)(sc[m++] - mx));
-                sum += p;
-                const float w = narrow1(RAD_F8E4M3, 448.0f * p);
-                const float* vx = in_row(t.v, kr * t.Vh.rs + h * t.Vh.hs, hd, kf);
-                for (int64_t d = 0; d < hd; ++d) acc[d] = keep(acc[d] + keep(w * vx[d]));
+        if (mx > -INFINITY) {
+            m = 0;
+            for (int64_t n = 0; n < vis.nvis; ++n) {
+                const int64_t j = vis.at(n), kz = tile_size(g, j);
+                for (int64_t c0 = 0; c0 < kz; ++c0) {
+                    const int64_t kr = row_at(g, j, c0);
+                    const float p = (float)std::exp((double)(sc[m++] - mx));
+                    sum += p;
+                    const float w = narrow1(RAD_F8E4M3, 448.0f * p);
+                    const float* vx = in_row(t.v, kr * t.Vh.rs + h * t.Vh.hs, hd, kf);
+                    for (int64_t d = 0; d < hd; ++d) acc[d] = keep(acc[d] + keep(w * vx[d]));
+                }
             }
         }
         const float inv8 = sum > 0.0f ? 1.0f / (448.0f * sum) : 0.0f;
@@ -556,8 +577,8 @@ AVX_KERNEL(vsa_select) {
     if (const int rc = common(a, q, segs, geom, &c); rc < 0) return rc;
     const Tiles& g = c.g;
     if (g.padded != topcdf) return RAD_E_INVAL;
-    const int64_t hd = c.hd, nh = c.nh, need = g.R * nh * hd;
-    if (numel(k) < need || (v && numel(v) < need)) return RAD_E_SHAPE;
+    const int64_t hd = c.hd, nh = c.nh;
+    if (!heads_fit(k, g.R, nh, hd) || (v && !heads_fit(v, g.R, nh, hd))) return RAD_E_SHAPE;
     /* The top-CDF form's rounding to q's dtype (libref's rd). */
     const uint32_t rdt = q->dtype;
     auto rd = [rdt, topcdf](float x) { return topcdf ? narrow1(rdt, x) : x; };
@@ -639,14 +660,19 @@ AVX_KERNEL(vsa_select) {
             float mx = -INFINITY;
             for (int64_t j = P; j < N; ++j) mx = std::max(mx, S[j]);
             float sum = 0.0f;
-            for (int64_t j = P; j < N; ++j) {
-                S[j] = (float)std::exp((double)(S[j] - mx));
-                sum += S[j];
+            if (mx > -INFINITY) {
+                for (int64_t j = P; j < N; ++j) {
+                    S[j] = (float)std::exp((double)(S[j] - mx));
+                    sum += S[j];
+                }
+            } else {
+                for (int64_t j = P; j < N; ++j) S[j] = 0.0f;
             }
             /* ord marks the kept video tiles. */
-            std::vector<int64_t> order((size_t)V);
+            static thread_local std::vector<int64_t> order;
+            order.resize((size_t)V);
             for (int64_t j = 0; j < V; ++j) {
-                S[P + j] = rd(S[P + j] / sum);
+                S[P + j] = sum > 0.0f ? rd(S[P + j] / sum) : 0.0f;
                 order[(size_t)j] = j;
             }
             const float* p = S + P;
@@ -695,13 +721,17 @@ AVX_KERNEL(vsa_select) {
         if (co) {
             float mx = -INFINITY;
             for (int64_t j = 0; j < N; ++j) if (S[j] > mx) mx = S[j];
-            const vf vm = vf_set1(mx);
-            int64_t j = 0;
-            for (; j + VF_N <= N; j += VF_N) vf_storeu(S + j, vf_exp(vf_sub(vf_loadu(S + j), vm)));
-            for (; j < N; ++j) S[j] = sc_exp(S[j] - mx);
-            const float sum = row_sum(S, N);
             std::memset(acc, 0, sizeof(float) * (size_t)hd);
-            for (j = 0; j < N; ++j) axpy(acc, vp + (h * N + j) * hd, S[j] / sum, hd);
+            if (mx > -INFINITY) {
+                const vf vm = vf_set1(mx);
+                int64_t j = 0;
+                for (; j + VF_N <= N; j += VF_N)
+                    vf_storeu(S + j, vf_exp(vf_sub(vf_loadu(S + j), vm)));
+                for (; j < N; ++j) S[j] = sc_exp(S[j] - mx);
+                const float sum = row_sum(S, N);
+                if (sum > 0.0f)
+                    for (j = 0; j < N; ++j) axpy(acc, vp + (h * N + j) * hd, S[j] / sum, hd);
+            }
             out_row(co, rowoff(co, h * ccap + i, hd), hd, acc);
         }
     }
@@ -714,7 +744,7 @@ AVX_KERNEL(attn_vsa) {
     const RadTensor *segs = rad_arg_in(a, 3), *geom = rad_arg_in(a, 4), *sel = rad_arg_in(a, 5);
     const RadTensor *co = rad_arg_in(a, 6), *gt = rad_arg_in(a, 7), *o = rad_arg_in(a, 8);
     const RadTensor *k8 = rad_arg_in(a, 9), *ks = rad_arg_in(a, 10);
-    const RadTensor* vsc = a->n_t > 11 ? rad_arg_in(a, 11) : nullptr;
+    const RadTensor* vsc = rad_arg_in(a, 11);
     if (!q || !k || !v || !segs || !geom || !sel || !o) return RAD_E_INVAL;
     const char* pv = p_str(a, "pv", "bf16");
     const bool pv8 = std::strcmp(pv, "fp8") == 0;
@@ -728,8 +758,9 @@ AVX_KERNEL(attn_vsa) {
     Call c;
     if (const int rc = common(a, q, segs, geom, &c); rc < 0) return rc;
     const Tiles& g = c.g;
-    const int64_t hd = c.hd, nh = c.nh, need = g.R * nh * hd;
-    if (numel(k) < need || numel(v) < need || numel(o) < need || (gt && numel(gt) < need))
+    const int64_t hd = c.hd, nh = c.nh;
+    if (!heads_fit(k, g.R, nh, hd) || !heads_fit(v, g.R, nh, hd) || !heads_fit(o, g.R, nh, hd) ||
+        (gt && !heads_fit(gt, g.R, nh, hd)))
         return RAD_E_SHAPE;
     if (pv8 && numel(vsc) < nh * hd) return RAD_E_SHAPE;
     if (const int rc = caps(sel, co, &c, true); rc < 0) return rc;
@@ -756,11 +787,12 @@ AVX_KERNEL(attn_vsa) {
     t.scale = p_f32(a, "scale", 1.0f / std::sqrt((float)hd));
     t.i8 = i8;
     if (i8) {
-        if (numel(k8) < need || numel(ks) < g.R * nh) return RAD_E_SHAPE;
+        if (!heads_fit(k8, g.R, nh, hd) || rows_of(ks, nh) < g.R) return RAD_E_SHAPE;
         t.k8 = k8;
         t.ks = ks;
         t.K8 = heads_of(k8, nh, hd);
         t.ks_rs = row_stride(ks, nh);
+        t.ks_cs = laststride(ks);
     }
     /* Dynamic: a prefix query tile sees every tile, a video one the prefix and k tiles, and a
      * unit's arithmetic does not depend on the thread that runs it. */

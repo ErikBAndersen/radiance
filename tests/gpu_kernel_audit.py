@@ -3,19 +3,18 @@
 
 Catches high-severity AMDGPU and cross-plugin bug patterns without needing a GPU or ROCm compiler:
   1. Inline-asm `s_dcache_inv` not followed within 3 code lines by `s_wait_kmcnt` or `s_waitcnt`
-     (after stripping C/C++ comments so comments cannot mask a missing wait; #886).
+     (after stripping C/C++ comments so comments cannot mask a missing wait).
   2. Stale `#ifdef R4D_EMU_HOST` emulator workarounds left in production kernel sources.
   3. Direct `return hipGetLastError()` / `hipStreamSynchronize()` / `hipDeviceSynchronize()` /
      `hipMalloc()` / `hipLaunchKernelGGL()` inside an `int`-returning function (returns positive
-     hipError_t instead of negative RAD_E_DEVICE; regression for 488bbecb).
+     hipError_t instead of negative RAD_E_DEVICE).
   4. 2-arg `std::sort` over float buffers (`float*` / `vector<float>`) without a NaN-safe
      comparator (strict-weak-ordering UB on NaN).
   5. Cross-header ODR collisions between `libr3d` and `libhalo` (which share one `.so` when
      `libr3d` compiles `../libhalo/*.hip`): global structs/classes with methods or constructors
-     must not share a name across `libr3d/` and `libhalo/` (regression for 25d8dac6 `HaloChainScope`).
+     must not share a name across `libr3d/` and `libhalo/` (such as `HaloChainScope`).
   6. Unchecked `grid.y` / `grid.z` `dim3` dimensions directly placing raw `M` / `rows` /
-     `total_q` / `qg_tiles` / `n_tok` without `grid_rows(...)` or a `65535` guard (regression
-     for 5 recurring audit bugs including c43e05b5).
+     `total_q` / `qg_tiles` / `n_tok` without `grid_rows(...)` or a `65535` guard.
 """
 import pathlib
 import re
@@ -146,11 +145,11 @@ def audit_r3d_halo_odr(root: pathlib.Path, fails: list[str]) -> None:
                 fails.append(f"ODR collision: non-trivial `{name}` differs across libr3d/libhalo ({where})")
 
 
-def find_dim3_args(line: str) -> list[list[str]]:
+def find_call_args(line: str, pattern: str) -> list[list[str]]:
     out = []
     idx = 0
     while True:
-        m = re.search(r"\bdim3\s*\(", line[idx:])
+        m = re.search(pattern, line[idx:])
         if not m:
             break
         start = idx + m.end()
@@ -181,6 +180,18 @@ def find_dim3_args(line: str) -> list[list[str]]:
     return out
 
 
+def find_dim3_args(line: str) -> list[list[str]]:
+    return find_call_args(line, r"\bdim3\s*\(")
+
+
+def sort_container_var(arg0: str) -> str:
+    m = re.match(r"^(?:std::)?(?:c?begin)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)", arg0)
+    if m:
+        return m.group(1)
+    m = re.match(r"^&?\s*([A-Za-z_][A-Za-z0-9_]*)", arg0)
+    return m.group(1) if m else ""
+
+
 def main() -> int:
     root = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(".")
     fails: list[str] = []
@@ -189,7 +200,6 @@ def main() -> int:
     re_raw_hip_ret = re.compile(
         r"\breturn\s+(hipGetLastError|hipStreamSynchronize|hipDeviceSynchronize|hipMalloc|hipLaunchKernelGGL)\s*\([^;)]*\)\s*;"
     )
-    re_2arg_sort = re.compile(r"\bstd::sort\s*\(\s*([^,()]+)\s*,\s*([^,()]+)\s*\)")
     re_raw_row_dim = re.compile(r"^(?:\(\s*(?:unsigned|uint32_t|int)\s*\)\s*)?(M|rows|total_q|qg_tiles|n_tok|n_rows)$")
 
     for p in files:
@@ -217,16 +227,21 @@ def main() -> int:
                 fails.append(f"{rel}:{idx}: raw `return {m_ret.group(1)}(...)` in int function (must map to RAD_OK/RAD_E_DEVICE)")
 
             # Rule 4: 2-arg std::sort over float arrays/vectors without NaN-safe comparator.
-            m_sort = re_2arg_sort.search(code)
-            if m_sort:
-                arg0 = m_sort.group(1).strip()
-                ctx = "\n".join(code_lines[max(0, idx - 40) : idx])
-                var = re.split(r"[.\[\]+\s(]", arg0)[0]
-                if var and re.search(
-                    rf"\b(?:std::vector<\s*float\s*>|float\s*\*|float\s+{re.escape(var)}\s*\[)\s*{re.escape(var)}\b",
-                    ctx,
-                ):
-                    fails.append(f"{rel}:{idx}: 2-arg std::sort on float container `{var}` without NaN-safe comparator")
+            if "std::sort" in code:
+                for sargs in find_call_args(code, r"\bstd::sort\s*\("):
+                    if len(sargs) != 2:
+                        continue
+                    var = sort_container_var(sargs[0])
+                    if not var:
+                        continue
+                    ctx = "\n".join(code_lines[max(0, idx - 80) : idx])
+                    ev = re.escape(var)
+                    if re.search(
+                        rf"\b(?:std::vector<\s*float\s*>|std::array<\s*float\s*,[^>]+>|float\s*\*)\s*{ev}\b"
+                        rf"|\bfloat\s+{ev}\s*\[",
+                        ctx,
+                    ):
+                        fails.append(f"{rel}:{idx}: 2-arg std::sort on float container `{var}` without NaN-safe comparator")
 
             # Rule 6: Unchecked raw row count placed directly in dim3 grid.y / grid.z.
             if p.suffix == ".hip" and "dim3" in code:

@@ -1,7 +1,7 @@
-cmake_minimum_required(VERSION 3.21)
+cmake_minimum_required(VERSION 3.24)
 # VERSION is the server release that /version reports. The plugin ABI version is separate and is
 # read from abi/rad_abi.h below.
-project(radiance VERSION 2.13.0 LANGUAGES C CXX)
+project(radiance VERSION 2.14.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,9 +18,17 @@ endif()
 # detection.
 set(RAD_WITH_HIP "AUTO" CACHE STRING "ON | OFF | AUTO -- build the HIP backend and device kernels")
 set_property(CACHE RAD_WITH_HIP PROPERTY STRINGS ON OFF AUTO)
+string(TOUPPER "${RAD_WITH_HIP}" RAD_WITH_HIP)
+if(NOT RAD_WITH_HIP MATCHES "^(ON|OFF|AUTO)$")
+  message(FATAL_ERROR "RAD_WITH_HIP must be ON, OFF, or AUTO (got '${RAD_WITH_HIP}').")
+endif()
 set(RAD_WITH_FFMPEG "AUTO" CACHE STRING
     "ON | OFF | AUTO -- decode image, video and audio parts with libavformat/libavcodec/libswscale/libswresample")
 set_property(CACHE RAD_WITH_FFMPEG PROPERTY STRINGS ON OFF AUTO)
+string(TOUPPER "${RAD_WITH_FFMPEG}" RAD_WITH_FFMPEG)
+if(NOT RAD_WITH_FFMPEG MATCHES "^(ON|OFF|AUTO)$")
+  message(FATAL_ERROR "RAD_WITH_FFMPEG must be ON, OFF, or AUTO (got '${RAD_WITH_FFMPEG}').")
+endif()
 option(RAD_BUILD_TESTS "Build the test suite"                            ON)
 option(RAD_ASAN        "Build host code with AddressSanitizer and UBSan"  OFF)
 option(RAD_TSAN        "Build host code with ThreadSanitizer"             OFF)
@@ -32,6 +40,22 @@ option(RAD_HIP_VOPD_REPEATABLE "The HIP compiler's VOPD pairing is repeatable (t
 # is unnecessary when using a system ROCm installation, and some packaging systems (Fedora)
 # reject it.
 option(RAD_HIP_RPATH   "Embed the ROCm runtime path in all executables"   ON)
+option(RAD_FAST_LINKER "Use mold or lld linker when available"            ON)
+
+# Prefer a parallel ELF linker (mold, then lld) when available so linking the 500 MiB static
+# core and 70+ plugins does not serialize on GNU ld. Keep an explicit GNU build-id for rad-kbench
+# RefCache code identity.
+if(RAD_FAST_LINKER AND NOT CMAKE_LINKER_TYPE)
+  find_program(RAD_MOLD_BIN mold)
+  find_program(RAD_LLD_BIN NAMES ld.lld lld)
+  if(RAD_MOLD_BIN)
+    add_link_options(-fuse-ld=mold -Wl,--build-id=sha1)
+    message(STATUS "radiance: using fast linker mold (${RAD_MOLD_BIN})")
+  elseif(RAD_LLD_BIN)
+    add_link_options(-fuse-ld=lld -Wl,--build-id=sha1)
+    message(STATUS "radiance: using fast linker lld (${RAD_LLD_BIN})")
+  endif()
+endif()
 
 # ---------------------------------------------------------------- HIP detection
 # RAD_GPU_TARGETS lists the offload architectures device kernels are compiled for. Which cards the
@@ -54,7 +78,7 @@ if(NOT RAD_WITH_HIP STREQUAL "OFF")
   endif()
 endif()
 
-if(RAD_HIP_FOUND AND NOT DEFINED RAD_GPU_TARGETS)
+if(RAD_HIP_FOUND AND NOT RAD_GPU_TARGETS)
   # amdgpu-arch / offload-arch print one architecture per visible device, integrated graphics
   # included. Plugins filter the list to what they serve.
   find_program(RAD_ARCH_TOOL NAMES amdgpu-arch offload-arch
@@ -105,19 +129,24 @@ if(RAD_ASAN)
   # -fdata-sections gives each global its own aligned section, avoiding a Clang 22 ASan+UBSan
   # codegen bug that emits a global's label before .p2align in shared .rodata and aborts in
   # __asan_register_globals.
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address,undefined>
-                      $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>
-                      $<$<COMPILE_LANGUAGE:CXX>:-fno-sanitize-recover=all>
-                      $<$<COMPILE_LANGUAGE:CXX>:-fdata-sections>)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=address,undefined>
+                      $<$<COMPILE_LANGUAGE:C,CXX>:-fno-omit-frame-pointer>
+                      $<$<COMPILE_LANGUAGE:C,CXX>:-fno-sanitize-recover=all>
+                      $<$<COMPILE_LANGUAGE:C,CXX>:-fdata-sections>)
   add_link_options(-fsanitize=address,undefined)
 endif()
 if(RAD_TSAN)
-  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fsanitize=thread>
-                      $<$<COMPILE_LANGUAGE:CXX>:-fno-omit-frame-pointer>)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fsanitize=thread>
+                      $<$<COMPILE_LANGUAGE:C,CXX>:-fno-omit-frame-pointer>)
   add_link_options(-fsanitize=thread)
 endif()
 
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
+# A float that lands in an integer or a narrower float without a cast: where a 16-bit fragment is
+# declared as the type its builtin names (RAD_HIP_STRICT_BUILTINS), a direct element store would
+# convert the value to an integer and keep none of its bits. tests/ opts out: its un-suffixed float
+# literals narrow double to float by the tens of thousands.
+add_compile_options(-Wfloat-conversion)
 
 # Host-only compiler and linker hardening (never passed to HIP device translation units).
 include(CheckCCompilerFlag)
@@ -277,6 +306,11 @@ install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/scripts/hfget.sh
 # has no Python to run it.
 install(PROGRAMS ${CMAKE_CURRENT_SOURCE_DIR}/tools/rad-export
         DESTINATION ${CMAKE_INSTALL_BINDIR})
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/data/recipes)
+  install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/data/recipes
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/radiance
+          FILES_MATCHING PATTERN "*.recipe")
+endif()
 
 # rad_add_plugin() and rad_hipify(), shared with the installed package config. The variables it
 # expects are all set above.
@@ -291,6 +325,11 @@ if(RAD_HIP_FOUND)
   # the cast in libr4d/r4d_common.h.
   enable_language(HIP)
   rad_hip_rule_fixes()
+  # enable_language(HIP) loads Clang.cmake, which overwrites global CMAKE_PCH_PROLOGUE with
+  # `#pragma clang system_header`; restore GCC's prologue when host C++ uses GCC.
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    set(CMAKE_PCH_PROLOGUE "#pragma GCC system_header")
+  endif()
 
   # Device optimisation level for every config. Depending on its version, CMake leaves
   # CMAKE_HIP_FLAGS_<CONFIG> empty (device code at -O0 with asserts) or, from CMake 4.4, pre-fills
@@ -318,6 +357,40 @@ if(RAD_HIP_FOUND)
   find_library(RAD_HIP_RUNTIME amdhip64 HINTS /opt/rocm/lib ENV ROCM_PATH)
   # The AQL backend writes packets into HSA queues itself (core/device/aql.cpp).
   find_library(RAD_HSA_RUNTIME hsa-runtime64 HINTS /opt/rocm/lib ENV ROCM_PATH)
+
+  # An AMDGPU builtin that takes a 16-bit vector names the element type it wants, and LLVM 23 and
+  # later convert no other element type to it (llvm/llvm-project#176033); ROCm's clang 22 accepted
+  # any. Ask the compiler rather than reading its version, since ROCm's own clang carries the fork's
+  # answer. Compiled for gfx1201 whatever this build targets, so that both builtins exist.
+  include(CheckSourceCompiles)
+  set(_rad_try_compile_target_type "${CMAKE_TRY_COMPILE_TARGET_TYPE}")
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+  set(_rad_saved_req_flags "${CMAKE_REQUIRED_FLAGS}")
+  set(CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS} --offload-arch=gfx1201")
+  check_source_compiles(HIP [=[
+    #if defined(__HIP_DEVICE_COMPILE__)
+    typedef __bf16 v8bf __attribute__((ext_vector_type(8)));
+    typedef __fp16 v2h __attribute__((ext_vector_type(2)));
+    typedef float v8f __attribute__((ext_vector_type(8)));
+    #if defined(__gfx1200__) || defined(__gfx1201__)
+    __device__ v8f wmma(v8bf a, v8bf b, v8f c) {
+      return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+    }
+    #endif
+    __device__ float dot(v2h a, v2h b) { return __builtin_amdgcn_fdot2(a, b, 0.f, false); }
+    #endif
+    int probe(void) { return 0; }
+  ]=] RAD_HIP_BUILTIN_VECTORS_CONVERT)
+  set(CMAKE_REQUIRED_FLAGS "${_rad_saved_req_flags}")
+  unset(_rad_saved_req_flags)
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_rad_try_compile_target_type}")
+  unset(_rad_try_compile_target_type)
+  if(NOT RAD_HIP_BUILTIN_VECTORS_CONVERT)
+    # libr4d/r4d_dt16.h declares each operand as the type its builtin names.
+    target_compile_definitions(rad_abi INTERFACE RAD_HIP_STRICT_BUILTINS=1)
+    message(STATUS "radiance: this HIP compiler converts no other vector element type to an AMDGPU "
+                   "builtin operand; 16-bit operands are declared as the builtins name them")
+  endif()
 endif()
 
 find_package(Threads REQUIRED)
@@ -487,6 +560,8 @@ install(FILES vendor/yyjson/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME yyjson.LICENSE)
 install(FILES vendor/cpp-httplib/LICENSE
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME cpp-httplib.LICENSE)
+install(FILES vendor/rapidyaml/LICENSE.txt
+        DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME rapidyaml.LICENSE)
 install(FILES core/server/adapters/LICENSE.lfm
         DESTINATION ${CMAKE_INSTALL_DOCDIR}/third_party RENAME liquidai-d1.LICENSE)
 install(FILES dashboard/THIRD-PARTY-LICENSES.txt

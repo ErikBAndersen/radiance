@@ -4,6 +4,7 @@
 
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -22,7 +23,13 @@ void ws_pump_session(SessionT& s, WsConnT& ws, ReleaseFn&& release_fn, RunFn&& r
         ~Place() { fn(); }
     } place{ release_fn };
 
-    std::thread worker([&] { run_fn(s, ws); });
+    std::thread worker;
+    try {
+        worker = std::thread([&] { run_fn(s, ws); });
+    } catch (const std::system_error&) {
+        ws.close(1013, "worker thread unavailable");
+        return;
+    }
     /* The session's thread ends once the peer is gone, however this one leaves. */
     struct Join {
         SessionT& s;
@@ -37,9 +44,10 @@ void ws_pump_session(SessionT& s, WsConnT& ws, ReleaseFn&& release_fn, RunFn&& r
         }
     } join{ s, worker };
 
-    std::string msg;
-    bool binary = false;
-    while (ws.read(&msg, &binary)) {
+    for (;;) {
+        std::string msg;
+        bool binary = false;
+        if (!ws.read(&msg, &binary)) break;
         std::lock_guard<std::mutex> lk(s.m);
         if (s.inbox.size() >= kWsMaxQueuedMessages ||
             s.inbox_bytes + msg.size() > kWsMaxQueuedBytes) {

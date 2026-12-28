@@ -134,4 +134,126 @@ TEST(ltx2_vocoders_declare_the_weight_names_baked_containers_hold) {
     }
 }
 
+/* Block-28 STG checkpointing: when the DiT has > kStgBlock blocks, kPassCond snapshots
+ * (b_hv, b_ha, b_ov, b_oa) right before block 28 and kPassStg runs immediately after, restoring
+ * the checkpoint and skipping blocks 0..27 while linting clean. */
+TEST(ltx2_dit_stg_checkpoint_skips_blocks_0_to_27_and_lints_clean) {
+    RadModelMeta base{};
+    MetaKV meta(base);
+    auto setup = [&](RadBuilder& b, ltx2::Model& m, int64_t nb) {
+        m = ltx2::Model{};
+        m.nm = rad::arch::Names("");
+        m.gd.world = 1;
+        m.gd.rank = 0;
+        m.gd.dtype = "bf16";
+        m.gd.act_dtype = RAD_BF16;
+        m.gd.w_bf16 = true;
+        m.gd.max_tok = 16;
+        m.gd.n_embd = 64;
+        m.D = 64;
+        m.Da = 32;
+        m.Dc = 32;
+        m.H = 2;
+        m.Ha = 2;
+        m.hd = 32;
+        m.hda = 16;
+        m.ffv = 128;
+        m.ffa = 64;
+        m.nb = nb;
+        m.eps = 1e-6;
+        m.maxS = 4;
+        m.maxA = 2;
+        m.maxPpf = 4;
+        m.cv.b_text = rad::arch::decl_b(&b, "lane.v_text", RAD_BF16,
+                                        { (int64_t)ltx2::kMaxLanes * 2 * ltx2::kTextRows, m.D },
+                                        RAD_BUF_PERSIST);
+        m.ca.b_text = rad::arch::decl_b(&b, "lane.a_text", RAD_BF16,
+                                        { (int64_t)ltx2::kMaxLanes * 2 * ltx2::kTextRows, m.Da },
+                                        RAD_BUF_PERSIST);
+        m.b_rows = rad::arch::decl_b(&b, "conn.rows", RAD_I32, { 3 }, RAD_BUF_PERSIST);
+        REQUIRE_EQ(ltx2::declare_dit(&b, meta.meta(), m), RAD_OK);
+    };
+
+    /* 30 blocks (> kStgBlock = 28): checkpoint declared and used for kPassStg. */
+    {
+        RadBuilder b;
+        ltx2::Model m{};
+        setup(b, m, 30);
+        REQUIRE(m.op_stg_save_hv != 0 && m.op_stg_load_hv != 0);
+        CHECK(m.op_stg_save_hv < m.dit[(size_t)ltx2::kStgBlock].m1v);
+        CHECK(m.pout_a.op < m.op_stg_load_hv);
+
+        int32_t first_d = 0, lane_d = 0, lat_cu[4] = { 0, 4, 0, 2 }, geom_d[RAD_VGEOM_N] = {};
+        uint32_t seed[4] = { 1, 2, 3, 4 };
+        float sched[3] = { 1.0f, 0.5f, 0.25f };
+        float guidance[8] = {};
+        guidance[ltx2::kGsV] = 3.0f;
+        guidance[ltx2::kStgV] = 1.0f;
+        guidance[ltx2::kMsV] = 1.0f;
+        guidance[ltx2::kGsA] = 3.0f;
+        guidance[ltx2::kStgA] = 1.0f;
+        guidance[ltx2::kMsA] = 1.0f;
+        float pos[3 * 4 + 2] = {};
+        RadVideoGenBatch V{};
+        V.lane = 0;
+        V.step = 0;
+        V.has_image = 0;
+        V.geom.lat_frames = 1;
+        V.geom.lat_h = 2;
+        V.geom.lat_w = 2;
+        V.geom.n_audio = 2;
+        V.first_d = &first_d;
+        V.lane_d = &lane_d;
+        V.seed = seed;
+        V.lat_cu = lat_cu;
+        V.geom_d = geom_d;
+        V.sched = sched;
+        V.guidance = guidance;
+        V.guidance_h = guidance;
+        V.pos = pos;
+        RadBatch batch{};
+        batch.vgen_b = &V;
+        RadCtx c{};
+        c.b = &b;
+        c.batch = &batch;
+        ltx2::step_dit(&c, &batch, m);
+        CHECK(c.step_fail.empty());
+        CHECK_LINT(b, &c);
+
+        auto count_handle = [&](rad_op h) {
+            int n = 0;
+            for (const auto& is : c.issues) if (is.op == h) ++n;
+            return n;
+        };
+        /* 3 passes (cond, stg, uncond): blocks 0..27 run twice (cond + uncond), blocks 28..29
+         * run three times (cond + stg + uncond). */
+        CHECK_EQ(count_handle(m.op_stg_save_hv), 1);
+        CHECK_EQ(count_handle(m.op_stg_load_hv), 1);
+        CHECK_EQ(count_handle(m.dit[0].m1v), 2);
+        CHECK_EQ(count_handle(m.dit[27].m1v), 2);
+        CHECK_EQ(count_handle(m.dit[28].m1v), 3);
+        CHECK_EQ(count_handle(m.dit[29].m1v), 3);
+
+        /* Verify save happens before load, and load happens before uncond's block 0. */
+        size_t save_at = 0, load_at = 0, second_b0_at = 0;
+        int b0_seen = 0;
+        for (size_t i = 0; i < c.issues.size(); ++i) {
+            if (c.issues[i].op == m.op_stg_save_hv) save_at = i;
+            if (c.issues[i].op == m.op_stg_load_hv) load_at = i;
+            if (c.issues[i].op == m.dit[0].m1v && ++b0_seen == 2) second_b0_at = i;
+        }
+        CHECK(save_at < load_at);
+        CHECK(load_at < second_b0_at);
+    }
+
+    /* Short DiT (<= kStgBlock): checkpoint omitted cleanly. */
+    {
+        RadBuilder b;
+        ltx2::Model m{};
+        setup(b, m, 2);
+        CHECK_EQ(m.op_stg_save_hv, (rad_op)0);
+        CHECK_EQ(m.op_stg_load_hv, (rad_op)0);
+    }
+}
+
 RAD_TEST_MAIN()

@@ -32,6 +32,7 @@ constexpr int64_t kFp8Group = 128;
  * (§4.2, §7 ceil_pow2). Zero stays zero; a subnormal rounds up to 2^-126. Not frexp: the bit form
  * is what the reference kernels compute, and it is the one torch's view trick reproduces. */
 inline float ceil_pow2_bits(float x) {
+    if (!(x > 0.0f) || !std::isfinite(x)) return x;
     uint32_t u;
     std::memcpy(&u, &x, 4);
     u = (u + 0x7FFFFFu) & 0x7F800000u;
@@ -45,12 +46,15 @@ inline float ceil_pow2_bits(float x) {
  * amax * (1/448): the two differ when amax/448 is a power of two. */
 inline float group_scale(float amax, float floor_amax, float* inv) {
     const float s = ceil_pow2_bits(std::max(amax, floor_amax) / kE4m3Max);
-    *inv = s == 0.0f ? 0.0f : 1.0f / s;
+    float iv = (s > 0.0f && std::isfinite(s)) ? 1.0f / s : 0.0f;
+    if (!std::isfinite(iv)) iv = 0.0f;
+    *inv = iv;
     return s;
 }
 
 inline uint8_t code_e4m3(float x, float inv) {
-    return f32_to_fp8e4m3(std::clamp(x * inv, -kE4m3Max, kE4m3Max));
+    const float v = x * inv;
+    return f32_to_fp8e4m3(std::isnan(v) ? v : std::clamp(v, -kE4m3Max, kE4m3Max));
 }
 
 bool is_fdt(uint32_t dt) { return dt == RAD_F32 || dt == RAD_BF16 || dt == RAD_F16; }
@@ -119,7 +123,6 @@ int ref_dsa_quant(const RadArgs* a, RadStream) {
     const float floor_amax = p_f32(a, "floor", 0.0f);
     if (n < 1 || n > 4096 || !std::isfinite(floor_amax) || floor_amax < 0.0f) return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || q.dtype != RAD_F8E4M3 || s.dtype != RAD_F32) return RAD_E_DTYPE;
-    if (!x.data || !q.data || !s.data) return RAD_E_INVAL;
     const RowsOf xr = rows_of_n(x, n), qr = rows_of_n(q, n), sr = rows_of_n(s, 1);
     if (xr.rows < 1 || qr.rows < xr.rows || sr.rows < xr.rows) return RAD_E_SHAPE;
     const int64_t M = std::min<int64_t>(xr.rows, p_int(a, "M", xr.rows));
@@ -171,7 +174,6 @@ int ref_kv_store_fp8ds(const RadArgs* a, RadStream) {
         const int64_t sl = ld_int(sm.dtype, sm.data, offlin(&sm, t));
         if (sl < 0) continue;
         uint8_t* dst = (uint8_t*)kv.data + (sl / bs) * kv.stride[0] + (sl % bs) * kv.stride[2];
-        float scales[64];
         for (int64_t g = 0; g < groups; ++g) {
             const bool is_v = g >= groups / 2;
             const RadTensor& src = is_v ? v : k;
@@ -180,11 +182,11 @@ int ref_kv_store_fp8ds(const RadArgs* a, RadStream) {
             for (int64_t d = 0; d < kFp8Group; ++d)
                 amax = std::max(amax, std::fabs(ldt(&src, base + d)));
             float inv = 0.0f;
-            scales[g] = group_scale(amax, 0.0f, &inv);
+            const float sc = group_scale(amax, 0.0f, &inv);
+            std::memcpy(dst + 2 * D + 4 * g, &sc, 4);
             for (int64_t d = 0; d < kFp8Group; ++d)
                 dst[g * kFp8Group + d] = code_e4m3(ldt(&src, base + d), inv);
         }
-        std::memcpy(dst + 2 * D, scales, (size_t)(4 * groups));
     }
     return RAD_OK;
 }
@@ -311,54 +313,60 @@ int ref_mqa_attn_sparse(const RadArgs* a, RadStream) {
         return rad_fp8e4m3_to_f32(rp[c]) * s;
     };
 
-    REF_PAR_FOR(M * heads * D * 64)
-    for (int64_t rh = 0; rh < M * heads; ++rh) {
-        const int64_t r = rh / heads, h = rh % heads;
-        const int64_t qb = r * q_rs + h * q_hs, ob = r * o_rs + h * o_hs;
-        const int64_t live = std::clamp<int64_t>(ld_int(RAD_I32, len->data, r * len->stride[0]),
-                                                 0, max_sel);
-        std::vector<int64_t> rows;
-        std::vector<float>   logit;
-        rows.reserve((size_t)live);
-        logit.reserve((size_t)live);
-        float mx = -std::numeric_limits<float>::infinity();
-        for (int64_t k = 0; k < live; ++k) {
-            const int64_t sl = ld_int(RAD_I32, slots->data,
-                                      r * slots->stride[0] + k * slots->stride[1]);
-            if (sl < 0 || sl >= max_slots) continue;
-            const int64_t kb = (sl / bs) * kv_ps + (sl % bs) * kv_ts;
-            float dot = 0.0f;
-            for (int64_t c = 0; c < D; ++c) dot += ldt(q, qb + c) * kv_at(kb, c);
-            const float l = dot * scale;
-            mx = std::max(mx, l);
-            rows.push_back(kb);
-            logit.push_back(l);
-        }
-        if (rows.empty()) {
-            for (int64_t c = 0; c < D; ++c) stt(out, ob + c, 0.0f);
-        } else {
-            float den = 0.0f;
-            std::vector<float> acc((size_t)D, 0.0f);
-            for (size_t i = 0; i < rows.size(); ++i) {
-                const float p = ref_exp(logit[i] - mx);
-                den += p;
-                const float pb = round_dt(q->dtype, p);
-                for (int64_t c = 0; c < D; ++c) acc[(size_t)c] += pb * kv_at(rows[i], D + c);
+    REF_PAR_REGION(M * heads * D * 64)
+    {
+        float* const acc = ws_get((size_t)D);
+        REF_FOR
+        for (int64_t rh = 0; rh < M * heads; ++rh) {
+            const int64_t r = rh / heads, h = rh % heads;
+            const int64_t qb = r * q_rs + h * q_hs, ob = r * o_rs + h * o_hs;
+            const int64_t live = std::clamp<int64_t>(ld_int(RAD_I32, len->data, r * len->stride[0]),
+                                                     0, max_sel);
+            std::vector<int64_t> rows;
+            std::vector<float>   logit;
+            rows.reserve((size_t)live);
+            logit.reserve((size_t)live);
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int64_t k = 0; k < live; ++k) {
+                const int64_t sl = ld_int(RAD_I32, slots->data,
+                                          r * slots->stride[0] + k * slots->stride[1]);
+                if (sl < 0 || sl >= max_slots) continue;
+                const int64_t kb = (sl / bs) * kv_ps + (sl % bs) * kv_ts;
+                float dot = 0.0f;
+                for (int64_t c = 0; c < D; ++c) dot += ldt(q, qb + c) * kv_at(kb, c);
+                const float l = dot * scale;
+                mx = std::max(mx, l);
+                rows.push_back(kb);
+                logit.push_back(l);
             }
-            const float inv = 1.0f / den;
-            for (int64_t c = 0; c < D; ++c) stt(out, ob + c, acc[(size_t)c] * inv);
-        }
-        if (oq) {
-            const int64_t ngrp = D / qgroup;
-            const int64_t oqb = r * oq_rs + h * D;
-            const int64_t osb = r * os_rs + h * ngrp;
-            float hbuf[256];
-            for (int64_t gi = 0; gi < ngrp; ++gi) {
-                for (int64_t i = 0; i < qgroup; ++i) hbuf[i] = ldt(out, ob + gi * qgroup + i);
-                for (int64_t b = 0; b < qgroup; b += 128) fwht(hbuf + b, 128);
-                const float sc = q8_group([&](int64_t i) { return hbuf[i]; }, qgroup, 127.0f, oq,
-                                          oqb + gi * qgroup, 1);
-                stt(os, osb + gi, sc);
+            if (rows.empty()) {
+                for (int64_t c = 0; c < D; ++c) stt(out, ob + c, 0.0f);
+            } else {
+                float den = 0.0f;
+                for (int64_t c = 0; c < D; ++c) acc[c] = 0.0f;
+                for (size_t i = 0; i < rows.size(); ++i) {
+                    const float p = logit[i] == -std::numeric_limits<float>::infinity()
+                                        ? 0.0f
+                                        : ref_exp(logit[i] - mx);
+                    den += p;
+                    const float pb = round_dt(q->dtype, p);
+                    for (int64_t c = 0; c < D; ++c) acc[c] += pb * kv_at(rows[i], D + c);
+                }
+                const float inv = den == 0.0f ? 0.0f : 1.0f / den;
+                for (int64_t c = 0; c < D; ++c) stt(out, ob + c, acc[c] * inv);
+            }
+            if (oq) {
+                const int64_t ngrp = D / qgroup;
+                const int64_t oqb = r * oq_rs + h * D;
+                const int64_t osb = r * os_rs + h * ngrp;
+                float hbuf[256];
+                for (int64_t gi = 0; gi < ngrp; ++gi) {
+                    for (int64_t i = 0; i < qgroup; ++i) hbuf[i] = ldt(out, ob + gi * qgroup + i);
+                    for (int64_t b = 0; b < qgroup; b += 128) fwht(hbuf + b, 128);
+                    const float sc = q8_group([&](int64_t i) { return hbuf[i]; }, qgroup, 127.0f, oq,
+                                              oqb + gi * qgroup, 1);
+                    stt(os, osb + gi, sc);
+                }
             }
         }
     }

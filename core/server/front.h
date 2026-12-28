@@ -289,11 +289,6 @@ public:
     void set_counter(std::function<std::shared_ptr<Server>(const std::string&)> f) {
         counter_ = std::move(f);
     }
-    /* The per-model routes whose handlers answer the local operator keyless (the lora admin,
-     * /diagnostics, /reset_prefix_cache, DELETE /sessions, /admin/control-vector). A refused
-     * request that woke its model first churned the fleet for nothing -- wake, HF fetch,
-     * eviction of residents -- and churn priced by a stranger is a DoS. Kept in step with
-     * Server::register_routes. */
     /* Whether the front's route for this request was registered guarded -- i.e. its handler
      * answers the local operator only keyless -- so a stranger's call does not wake a parked
      * model just to be refused. Derived from the router's own guarded marks (set at each route's
@@ -395,7 +390,8 @@ private:
     Got lease(const std::string& model, const std::string& path, int64_t wait_ms,
               uint64_t* until_ns, Entry** out, std::shared_ptr<void>* held, HttpResponse* refusal,
               bool operator_ok, bool* via_virtual = nullptr,
-              const std::function<bool()>& peer_gone = {}, const Ask* ask = nullptr);
+              const std::function<bool()>& peer_gone = {}, const Ask* ask = nullptr,
+              uint64_t* began_ns = nullptr);
     /* `adapter` is the tail of the requested name after the colon, empty when the request named
      * the model itself: the lease then marks no adapter. */
     std::shared_ptr<void> lease_entry(Entry* e, const std::string& adapter = "");
@@ -427,12 +423,13 @@ private:
     mutable std::mutex      mu_;
     /* Finished jobs, oldest first; their own lock, since one is answered without a model. */
     std::mutex              jobs_mu_;
-    /* A model's last /sessions answer and when it was read. Listing the
-     * conversations takes the idle tiers' lock in slices, so however many pages show them, the
-     * engine is asked at most once in kSessionsKeepNs. Times are rad_mono_ns. */
+    void invalidate_sessions_cache(const std::string& name);
+    /* A model's last /sessions answer and when it was read, keyed by (model, privileged) so
+     * privileged local/keyed listings never leak into unprivileged remote responses. Times are
+     * rad_mono_ns. */
     static constexpr uint64_t kSessionsKeepNs = 5ull * 1000 * 1000 * 1000;
     std::mutex sessions_mu_;
-    std::map<std::string, std::pair<uint64_t, std::string>> sessions_read_;
+    std::map<std::pair<std::string, bool>, std::pair<uint64_t, std::string>> sessions_read_;
     std::vector<KeptJob>    jobs_;
     std::condition_variable changed_;
     std::vector<std::unique_ptr<Entry>> entries_;

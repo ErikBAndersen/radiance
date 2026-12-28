@@ -3,7 +3,7 @@
  * the two window grids (the odd blocks shift theirs). The blocks keep the visual rows in THW raster
  * order with the text rows after them; a window's joint sequence is its visual rows followed by
  * every text row, so each window holds its own copy of the text, and the copies' outputs are
- * averaged back into the text rows. Matches 3B window.py at numz/ComfyUI-SeedVR2_VideoUpscaler
+ * averaged back into the text rows. Matches window.py (3B's and 7B's are the same) at numz/ComfyUI-SeedVR2_VideoUpscaler
  * f7362118d67d. */
 #pragma once
 
@@ -17,7 +17,9 @@ namespace seedvr2 {
 
 struct Windows {
     int32_t rows = 0, count = 0, max_seqlen = 0;
-    // MM-RoPE positions of the visual rows (text + local t, local y, local x), then the text's (j, j, j).
+    // Rows of the rotary table. 3B's MM-RoPE positions: (text + local t, local y, local x) for the
+    // visual rows, then the text's (j, j, j). 7B's: axial_row of each local position, then the
+    // table's last row, which leaves the text unrotated.
     std::array<std::vector<int32_t>, 3> pos;
     // Joint row -> stream row: each window's visual rows, then the text rows.
     std::vector<int32_t> joint, cu;
@@ -54,6 +56,9 @@ inline int32_t spatial_extent(int32_t length, double scale) {
     return (rounded + 2) / 3;
 }
 
+// 7B's rotary table holds every place on an axis of 1 row, then of 2, and so on.
+inline int32_t axial_row(int32_t length, int32_t at) { return length * (length - 1) / 2 + at; }
+
 } // namespace window_detail
 
 /* The most windows, and the longest window's visual rows, of any grid within `grid`: the joint
@@ -77,9 +82,10 @@ inline void window_bound(const std::array<int32_t, 3>& grid, int32_t* count, int
 }
 
 /* `grid` is (frames, height, width) in patches. An empty layout (rows 0) rejects the geometry: a
- * window position past the rotary table's `table_rows`. */
+ * window position past the `table_rows` the rotary table covers an axis for. `axial` lays the
+ * positions out for 7B's table. */
 inline Windows windows(const std::array<int32_t, 3>& grid, bool shifted, int32_t text_rows,
-                       int32_t table_rows) {
+                       int32_t table_rows, bool axial = false) {
     using namespace window_detail;
     const auto [frames, height, width] = grid;
     if (frames < 1 || height < 1 || width < 1 || text_rows < 1 ||
@@ -106,7 +112,7 @@ inline Windows windows(const std::array<int32_t, 3>& grid, bool shifted, int32_t
     l.cu.push_back(0);
     for (int32_t j = 0; j <= text_rows; ++j) l.text_cu.push_back(j * l.count);
     for (int32_t j = 0; j < text_rows; ++j)
-        for (auto& axis : l.pos) axis[rows + j] = j;
+        for (auto& axis : l.pos) axis[rows + j] = axial ? axial_row(table_rows + 1, 0) : j;
 
     // Windows enumerate width, then height, then time.
     int32_t window = 0;
@@ -123,9 +129,9 @@ inline Windows windows(const std::array<int32_t, 3>& grid, bool shifted, int32_t
                             l.joint.push_back(raster);
                             l.restore.push_back(raster);
                             // MM-RoPE starts local video time after the text sequence.
-                            l.pos[0][raster] = text_rows + z;
-                            l.pos[1][raster] = y;
-                            l.pos[2][raster] = x;
+                            l.pos[0][raster] = axial ? axial_row(dt, z) : text_rows + z;
+                            l.pos[1][raster] = axial ? axial_row(dy, y) : y;
+                            l.pos[2][raster] = axial ? axial_row(dx, x) : x;
                         }
                 for (int32_t j = 0; j < text_rows; ++j) {
                     l.joint.push_back(rows + j);

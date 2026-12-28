@@ -54,7 +54,10 @@ inline int st_of(hipError_t e) { return e == hipSuccess ? RAD_OK : CDNA_NO(RAD_E
 
 __device__ __forceinline__ float ceil_pow2_bits(float x)
 {
-    const uint32_t u = (__float_as_uint(x) + 0x7FFFFFu) & 0x7F800000u;
+    if (!(x > 0.0f)) return 0.0f;
+    const uint32_t ux = __float_as_uint(x);
+    if (ux >= 0x7F800000u) return INFINITY;
+    const uint32_t u = (ux + 0x7FFFFFu) & 0x7F800000u;
     return __uint_as_float(u);
 }
 
@@ -62,7 +65,7 @@ __device__ __forceinline__ float ceil_pow2_bits(float x)
 __device__ __forceinline__ float pow2_scale(float amax, float floor_amax, float* inv)
 {
     const float s = ceil_pow2_bits(__fdiv_rn(fmaxf(amax, floor_amax), kE4m3Max));
-    *inv = s == 0.0f ? 0.0f : __fdiv_rn(1.0f, s);
+    *inv = (s == 0.0f || !isfinite(s)) ? 0.0f : __fdiv_rn(1.0f, s);
     return s;
 }
 
@@ -271,6 +274,7 @@ __device__ __forceinline__ v2short as_v2s(uint32_t u) { return __builtin_bit_cas
  * and the f32's top half is the bf16 (at most 4 significant bits: no rounding). */
 __device__ __forceinline__ uint32_t e4m3_bf16(uint32_t c, float s256)
 {
+    if ((c & 0x7fu) == 0x7fu) return ((c & 0x80u) << 8) | 0x7fc0u;
     const uint32_t h = ((c & 0x7fu) << 7) | ((c & 0x80u) << 8);
     const float f = (float)__builtin_bit_cast(_Float16, (uint16_t)h) * s256;
     return __float_as_uint(f) >> 16;

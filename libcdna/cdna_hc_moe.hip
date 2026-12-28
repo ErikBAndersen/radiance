@@ -586,6 +586,7 @@ int launch_sig_scatter(const RadArgs* a, const RadTensor& lg, const RadTensor* b
 extern "C" int cdna_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream s)
 {
     if (!a || a->n_t < 7) return CDNA_NO(RAD_E_INVAL);
+    if (cdna_geti_or(a, "logit_bias", 0) != 0) return CDNA_NO(RAD_E_UNSUPPORTED);
     for (int i = 0; i < 7; ++i) if (!a->t[i].data) return CDNA_NO(RAD_E_INVAL);
     return launch_sig_scatter(a, a->t[0], &a->t[1], a->t[2], a->t[3], a->t[4], a->t[5], a->t[6],
                               cdna_opt(a, 7), cdna_opt(a, 8), (hipStream_t)(uintptr_t)s);
@@ -596,6 +597,7 @@ extern "C" int cdna_rad_router_sigmoid_topk_scatter(const RadArgs* a, RadStream 
 extern "C" int cdna_rad_router_sigmoid_gemm_topk_scatter(const RadArgs* a, RadStream s)
 {
     if (!a || a->n_t < 9) return CDNA_NO(RAD_E_INVAL);
+    if (cdna_geti_or(a, "logit_bias", 0) != 0) return CDNA_NO(RAD_E_UNSUPPORTED);
     for (int i : {0, 1, 3, 4, 5, 6, 7, 8}) if (!a->t[i].data) return CDNA_NO(RAD_E_INVAL);
     const RadTensor &x = a->t[0], &lg = a->t[3];
     const long long ne = cdna_geti_or(a, "n_expert", 0), K = cdna_geti_or(a, "K", 0);

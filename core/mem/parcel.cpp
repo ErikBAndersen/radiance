@@ -619,19 +619,27 @@ int64_t P2PParcelArena::free_slots_count() const {
 }
 
 bool P2PStreamSink::push(P2PStreamChunk&& c) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (closed_) {
-        if (c.parcel && c.parcel->p2p_arena && !c.slots.empty())
-            c.parcel->p2p_arena->free_slots(c.slots);
-        c.slots.clear();
-        return false;
+    std::shared_ptr<P2PParcelArena> drop_arena;
+    std::vector<int32_t> drop_slots;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (closed_) {
+            if (c.parcel && c.parcel->p2p_arena && !c.slots.empty()) {
+                drop_arena = c.parcel->p2p_arena;
+                drop_slots.swap(c.slots);
+            }
+            c.slots.clear();
+        } else {
+            queue_.push_back(std::move(c));
+            pending_.store((int64_t)queue_.size(), std::memory_order_release);
+            /* Invoke wake_ under mu_ so close() clearing wake_ under mu_ guarantees no concurrent
+             * call can outlive Engine::~Engine() / Scheduler destruction. */
+            if (wake_) wake_();
+            return true;
+        }
     }
-    queue_.push_back(std::move(c));
-    pending_.store((int64_t)queue_.size(), std::memory_order_release);
-    /* Invoke wake_ under mu_ so close() clearing wake_ under mu_ guarantees no concurrent call
-     * can outlive Engine::~Engine() / Scheduler destruction. */
-    if (wake_) wake_();
-    return true;
+    if (drop_arena && !drop_slots.empty()) drop_arena->free_slots(drop_slots);
+    return false;
 }
 
 void P2PStreamSink::take_all(std::vector<P2PStreamChunk>* out) {
@@ -672,6 +680,7 @@ void* KVParcel::snapshot() const {
 int ParcelPool::open(const ParcelLayout& layout, int64_t cap_bytes, int64_t max_parcels) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!layout.valid() || cap_bytes < layout.slot_bytes || max_parcels <= 0) return RAD_E_INVAL;
+    snaps_.close();
     RAD_TRY(blocks_.open(layout.slot_bytes, cap_bytes));
     if (layout.snap_bytes > 0) {
         const int st = snaps_.open(layout.snap_bytes, layout.snap_bytes * max_parcels);
@@ -741,7 +750,7 @@ std::shared_ptr<KVParcel> ParcelPool::take(int64_t first_token, int64_t n_tokens
 std::shared_ptr<KVParcel> ParcelPool::take_p2p(const ParcelLayout& want, int64_t first_token,
                                                int64_t n_tokens) {
     if (!want.p2p_arena || !want.p2p_arena->enabled()) return nullptr;
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     int64_t n = 0;
     bool snap = false;
     if (!validate_take_locked(first_token, n_tokens, &n, &snap)) return nullptr;
@@ -766,8 +775,11 @@ std::shared_ptr<KVParcel> ParcelPool::take_p2p(const ParcelLayout& want, int64_t
     if (snap) {
         p->snap_slot = snaps_.alloc();
         if (p->snap_slot < 0) {
-            p->p2p_arena->free_slots(p->slots);
-            p->slots.clear();
+            std::shared_ptr<P2PParcelArena> drop_arena = std::move(p->p2p_arena);
+            std::vector<int32_t> drop_slots;
+            drop_slots.swap(p->slots);
+            lk.unlock();
+            if (drop_arena && !drop_slots.empty()) drop_arena->free_slots(drop_slots);
             return nullptr;
         }
     }
@@ -776,18 +788,23 @@ std::shared_ptr<KVParcel> ParcelPool::take_p2p(const ParcelLayout& want, int64_t
 }
 
 void ParcelPool::give_back(KVParcel& p) {
-    std::lock_guard<std::mutex> lk(mu_);
-    st_.in_use_bytes -= p.host_bytes();
-    --st_.parcels;
-    if (p.p2p_arena) {
-        p.p2p_arena->free_slots(p.slots);
-        p.p2p_arena.reset();
-    } else {
-        for (int32_t s : p.slots) blocks_.free(s);
+    std::shared_ptr<P2PParcelArena> p2p;
+    std::vector<int32_t> p2p_slots;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        st_.in_use_bytes -= p.host_bytes();
+        --st_.parcels;
+        if (p.p2p_arena) {
+            p2p = std::move(p.p2p_arena);
+            p2p_slots.swap(p.slots);
+        } else {
+            for (int32_t s : p.slots) blocks_.free(s);
+        }
+        if (p.snap_slot >= 0) snaps_.free(p.snap_slot);
+        p.slots.clear();
+        p.snap_slot = -1;
     }
-    if (p.snap_slot >= 0) snaps_.free(p.snap_slot);
-    p.slots.clear();
-    p.snap_slot = -1;
+    if (p2p && !p2p_slots.empty()) p2p->free_slots(p2p_slots);
 }
 
 ParcelPool::Stats ParcelPool::stats() const {

@@ -52,11 +52,13 @@ using namespace avx;
  *
  * Deepest convolution history held on the stack. libr4d's width is 4; a wider request returns
  * RAD_E_UNSUPPORTED rather than convolving a truncated window. Same bound as libref. */
+namespace {
 enum { AVX_CONV_HIST_MAX = 16 };
 
 struct V3 { const RadTensor* t; int64_t s0, s1, s2; };
 struct V2 { const RadTensor* t; int64_t s0, s1; };
 struct V4 { const RadTensor* t; int64_t s0, s1, s2, s3; };
+}  // namespace
 
 static inline V3 view3(const RadTensor* t, int64_t d1, int64_t d2) {
     V3 v{ t, d1 * d2, d2, 1 };
@@ -226,12 +228,25 @@ static inline void store_pieces(const float* acc, int64_t cbw, int64_t c0, int64
     }
 }
 
+/* Silu in place over a channel panel, then store_pieces. */
+static inline void silu_store_pieces(float* acc, int64_t cbw, int64_t c0, int64_t bos, int64_t t,
+                                     const RadTensor* q, const RadTensor* k, const RadTensor* v,
+                                     V3 qv, V3 kv, V3 vv, int64_t Hg, int64_t K, int64_t V,
+                                     int64_t conv_dim) {
+    /* Exact silu only: vf_silu_fast (as silu_mul uses for bf16 outputs) made no measurable
+     * difference here, since the token loop is frontend-bound. */
+    int64_t c = 0;
+    for (; c + VF_N <= cbw; c += VF_N) vf_storeu(acc + c, vf_silu(vf_loadu(acc + c)));
+    for (; c < cbw; ++c) acc[c] /= (1.0f + sc_exp(-acc[c]));
+    store_pieces(acc, cbw, c0, bos, t, q, k, v, qv, kv, vv, Hg, K, V, conv_dim);
+}
+
 /* ------------------------------------------------------------------ gdn_conv_prep */
 /* Everything between the qkv projection and the chunked scan: the width-`conv_width` depthwise
  * causal convolution with silu and its state cache, the q/k/v split, the L2 norm over each q and k
  * head, the gate with its per-chunk cumsum, and beta. */
 AVX_KERNEL(gdn_conv_prep) {
-    if (a->n_t < 16) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 16) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *cs = &a->t[5], *cu = &a->t[6];
     const RadTensor *q = &a->t[11], *k = &a->t[12], *v = &a->t[13];
     const RadTensor *g = &a->t[14], *beta = &a->t[15];
@@ -360,12 +375,7 @@ AVX_KERNEL(gdn_conv_prep) {
                                               vf_loadu(acc + c)));
                 for (; c < cbw; ++c) acc[c] += xr[c] * tc[c];
             }
-            /* Silu in place, then split into q/k/v. */
-            c = 0;
-            for (; c + VF_N <= cbw; c += VF_N)
-                vf_storeu(acc + c, vf_silu(vf_loadu(acc + c)));
-            for (; c < cbw; ++c) acc[c] /= (1.0f + sc_exp(-acc[c]));
-            store_pieces(acc, cbw, c0, bos, t, q, k, v, qv, kv, vv, Hg, K, V, conv_dim);
+            silu_store_pieces(acc, cbw, c0, bos, t, q, k, v, qv, kv, vv, Hg, K, V, conv_dim);
         }
     }
 
@@ -449,19 +459,6 @@ AVX_KERNEL(gdn_conv_prep) {
     return RAD_OK;
 }
 
-/* Silu in place over a channel panel, then store_pieces. */
-static inline void silu_store_pieces(float* acc, int64_t cbw, int64_t c0, int64_t bos, int64_t t,
-                                     const RadTensor* q, const RadTensor* k, const RadTensor* v,
-                                     V3 qv, V3 kv, V3 vv, int64_t Hg, int64_t K, int64_t V,
-                                     int64_t conv_dim) {
-    /* Exact silu only: vf_silu_fast (as silu_mul uses for bf16 outputs) made no measurable
-     * difference here, since the token loop is frontend-bound. */
-    int64_t c = 0;
-    for (; c + VF_N <= cbw; c += VF_N) vf_storeu(acc + c, vf_silu(vf_loadu(acc + c)));
-    for (; c < cbw; ++c) acc[c] /= (1.0f + sc_exp(-acc[c]));
-    store_pieces(acc, cbw, c0, bos, t, q, k, v, qv, kv, vv, Hg, K, V, conv_dim);
-}
-
 /* ------------------------------------------------------------------ gdn_conv_update */
 /* The row a tree step's row `t` continues from, within its sequence's rows from `bos`
  * (RadBatch::spec_parent, docs/OPS.md): -1 for the committed history, which the sequence's first
@@ -483,7 +480,7 @@ static inline int64_t tree_parent(const RadTensor* par, int64_t bos, int64_t t) 
  *
  * No L2 norm here; on the decode path the recurrent update applies it, as in libr4d. */
 static int conv_update_impl(const RadArgs* a, const RadTensor* par) {
-    if (a->n_t < 10) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 10) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *cs = &a->t[3], *cu = &a->t[6];
     const RadTensor *q = &a->t[7], *k = &a->t[8], *v = &a->t[9];
     const RadTensor* bias = rad_arg_in(a, 2);
@@ -655,7 +652,7 @@ AVX_KERNEL(gdn_conv_update) { return conv_update_impl(a, nullptr); }
 
 /* gdn_conv_update over a tree verify (rad_drafter_tree): operand 10 is `spec_parent`. */
 AVX_KERNEL(gdn_conv_update_tree) {
-    const RadTensor* par = a->n_t > 10 ? rad_arg_in(a, 10) : nullptr;
+    const RadTensor* par = a && a->t && a->n_t > 10 ? rad_arg_in(a, 10) : nullptr;
     if (!par || !par->data) return RAD_E_INVAL;
     return conv_update_impl(a, par);
 }
@@ -749,7 +746,7 @@ AVX_KERNEL(gdn_kkt_solve) {
 
 /* ------------------------------------------------------------------ gdn_chunk_scan */
 AVX_KERNEL(gdn_chunk_scan) {
-    if (a->n_t < 10) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 10) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *A = &a->t[3];
     const RadTensor *g = &a->t[4], *beta = &a->t[5], *cu = &a->t[7];
     const RadTensor *o = &a->t[8], *ht = &a->t[9];
@@ -801,7 +798,7 @@ AVX_KERNEL(gdn_chunk_scan) {
          * weights and gate exponentials once per chunk (scalar exps in the O loop were most of the
          * time at model shape). */
         const size_t need = (size_t)(V * K + 3 * chunk * V + 2 * chunk * K + 3 * chunk +
-                                     V + K + chunk * chunk + chunk + K * V) + 32;
+                                     V + K + chunk * chunk + chunk) + 32;
         float* wsp = scratch_f32(need);
         float* S = wsp;                            /* [V, K] the recurrent state */
         float* Wm = S + V * K;                     /* [chunk, V] */
@@ -880,7 +877,7 @@ AVX_KERNEL(gdn_chunk_scan) {
             for (int64_t i = 0; i < L; ++i) {
                 const int64_t ti = bos + c0 + i;
                 const float gi = gp[i];
-                const float ge = sc_exp(gi);
+                const float ge = expv[i];
                 /* e^{gi - g_j} over the row, vectorised, before the dots. */
                 {
                     const vf vg = vf_set1(gi), vs = vf_set1(scale);
@@ -900,7 +897,7 @@ AVX_KERNEL(gdn_chunk_scan) {
             }
             /* S = e^{g_last} S + V'^T (e^{g_last - g_j} . K) */
             {
-                const float el = sc_exp(glast);
+                const float el = expv[L - 1];
                 for (int64_t e = 0; e < V; ++e) {
                     const vf ve = vf_set1(el);
                     int64_t d = 0;
@@ -997,7 +994,7 @@ struct AnchorLayout {
  * branch-point rebuild follows). Factor records and per-candidate slots stay indexed by row; the
  * core moves the accepted path's to the front afterwards. */
 static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
-    if (a->n_t < 14) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 14) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *av = &a->t[3], *bvt = &a->t[4];
     const RadTensor *state = &a->t[7], *o = &a->t[13];
     const RadTensor* A_log = rad_arg_in(a, 5);
@@ -1139,10 +1136,10 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
          * from its own copy of k and its own (g, beta), as libr4d's kernel and libref read them;
          * writers store equal copies. Overwrites kn and vrow. */
         auto replay = [&](int64_t f) {
-            for (int64_t e = 0; e < V; ++e) vrow[e] = ldt(state, f + al.vb + e);
+            row_to_f32(state->dtype, byte_at(state->data, state->dtype, f + al.vb), vrow, V);
             for (int64_t gi = 0; gi < al.groups; ++gi) {
                 const int64_t e0 = 32 * gi, e1 = std::min<int64_t>(V, e0 + 32);
-                for (int64_t d = 0; d < K; ++d) kn[d] = ldt(state, f + gi * K + d);
+                row_to_f32(state->dtype, byte_at(state->data, state->dtype, f + gi * K), kn, K);
                 const float gval = ldt(state, f + al.gb + 2 * gi);
                 const float bt = ldt(state, f + al.gb + 2 * gi + 1);
                 const float dec = sc_exp(gval);
@@ -1224,11 +1221,13 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
                     if (c != 1 && !dup_f) continue;
                     const int64_t f = fbs[c] + t * al.fstr;
                     for (int64_t gi = 0; gi < al.groups; ++gi) {
-                        for (int64_t d = 0; d < K; ++d) stt(state, f + gi * K + d, kn[d]);
+                        row_from_f32(state->dtype, kn,
+                                     (void*)byte_at(state->data, state->dtype, f + gi * K), K);
                         stt(state, f + al.gb + 2 * gi, gval);
                         stt(state, f + al.gb + 2 * gi + 1, bt);
                     }
-                    for (int64_t e = 0; e < V; ++e) stt(state, f + al.vb + e, vrow[e]);
+                    row_from_f32(state->dtype, vrow,
+                                 (void*)byte_at(state->data, state->dtype, f + al.vb), V);
                 }
 
             if (tree) {
@@ -1267,7 +1266,18 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
             }
             /* Gated RMS norm over the head's V channels. */
             const float sc = 1.0f / std::sqrt(row_sumsq(orow, V) / (float)V + neps);
-            for (int64_t e = 0; e < V; ++e) {
+            const vf vsc = vf_set1(sc);
+            int64_t e = 0;
+            for (; e + VF_N <= V; e += VF_N) {
+                vf r = vf_mul(vf_loadu(orow + e), vsc);
+                if (nw) r = vf_mul(r, vf_loadu(gainv + e));
+                if (z) {
+                    const vf zz = vf_loadu(zrow + e);
+                    r = vf_mul(r, nact == 1 ? vf_sigmoid(zz) : vf_silu(zz));
+                }
+                vf_storeu(orow + e, r);
+            }
+            for (; e < V; ++e) {
                 float r = orow[e] * sc;
                 if (nw) r *= gainv[e];
                 if (z) {
@@ -1288,15 +1298,16 @@ static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
                 else
                     for (int64_t e = 0; e < V; ++e) uu[e] = ldt(o, at3(ov, tok, h, e));
                 const float amax = row_amax(uu, V);
-                const float qsc = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
-                const float inv = 1.0f / qsc;
+                float qsc = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
+                float inv = (qsc > 0.0f && std::isfinite(qsc)) ? 1.0f / qsc : 0.0f;
+                if (!std::isfinite(inv)) { qsc = 1.0f; inv = 0.0f; }
                 const int64_t qb = rowoff(oq, tok, Hv * V), qs2 = laststride(oq);
                 if (qs2 == 1) {
                     const vf vi = vf_set1(inv), vlo = vf_set1(-448.0f), vhi = vf_set1(448.0f);
                     int64_t e = 0;
                     for (; e + VF_N <= V; e += VF_N) {
                         vf u = vf_mul(vf_loadu(uu + e), vi);
-                        vf_storeu(uu + e, vf_min(vf_max(u, vlo), vhi));
+                        vf_storeu(uu + e, vf_min(vhi, vf_max(vlo, u)));
                     }
                     for (; e < V; ++e) {
                         float u = uu[e] * inv;
@@ -1339,7 +1350,7 @@ AVX_KERNEL(gdn_recurrent_update) { return recurrent_update_impl(a, nullptr); }
 
 /* gdn_recurrent_update over a tree verify (rad_drafter_tree): operand 16 is `spec_parent`. */
 AVX_KERNEL(gdn_recurrent_update_tree) {
-    const RadTensor* par = a->n_t > 16 ? rad_arg_in(a, 16) : nullptr;
+    const RadTensor* par = a && a->t && a->n_t > 16 ? rad_arg_in(a, 16) : nullptr;
     if (!par || !par->data) return RAD_E_INVAL;
     return recurrent_update_impl(a, par);
 }
@@ -1352,7 +1363,7 @@ AVX_KERNEL(gdn_recurrent_update_tree) {
  * The staging uses x's dtype; sub-byte dtypes are refused. It is a per-thread buffer that only
  * grows. */
 static int conv_recurrent_impl(const RadArgs* a, const RadTensor* par) {
-    if (a->n_t < 16) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 16) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *o = &a->t[15];
     if (!x->data || !o->data || o->rank != 3 || x->rank < 2) return RAD_E_SHAPE;
     const int64_t K = p_int(a, "head_k", 0), V = p_int(a, "head_v", 0);
@@ -1408,7 +1419,7 @@ AVX_KERNEL(gdn_conv_recurrent_update) { return conv_recurrent_impl(a, nullptr); 
 
 /* gdn_conv_update_tree then gdn_recurrent_update_tree: operand 18 is `spec_parent`. */
 AVX_KERNEL(gdn_conv_recurrent_update_tree) {
-    const RadTensor* par = a->n_t > 18 ? rad_arg_in(a, 18) : nullptr;
+    const RadTensor* par = a && a->t && a->n_t > 18 ? rad_arg_in(a, 18) : nullptr;
     if (!par || !par->data) return RAD_E_INVAL;
     return conv_recurrent_impl(a, par);
 }

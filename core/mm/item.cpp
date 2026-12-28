@@ -9,6 +9,7 @@ namespace rad {
 namespace mm {
 
 void Item::coords(int64_t first, int64_t count, int32_t* planes) const {
+    if (count <= 0 || !planes) return;
     /* An audio clip is 1-D (RadBatch::enc): frame index, whether the frame takes part in the
      * convolution, the clip's real frame count and its staged frame count. A clip staged in
      * chunks (AudioFamily::Qwen3ASR) reads each chunk's first `chunk_read` frames; the rest of the
@@ -26,38 +27,43 @@ void Item::coords(int64_t first, int64_t count, int32_t* planes) const {
     }
     /* Merge-block order inverted: a patch's index within its segment is
      * ((block_row * blocks_w + block_col) * merge + in_row) * merge + in_col. */
-    const int32_t merge = grid_h / rows_h;
+    const int32_t merge = (!patch_raster && rows_h > 0) ? (grid_h / rows_h) : 1;
     int32_t s = 0;
     while (s + 1 < n_seg && patch_at(s + 1) <= first) ++s;
     for (int64_t k = 0; k < count; ++k) {
         while (s + 1 < n_seg && patch_at(s + 1) <= first + k) ++s;
         int64_t within = first + k - patch_at(s);
+        const int32_t sh = seg_h(s), sw = seg_w(s);
         if (within < seg_prefix) {
             /* A row the tower fills itself: row -1, the column naming which. */
             planes[k]             = -1;
             planes[count + k]     = prefix_at_origin ? -1 : (int32_t)within;
-            planes[2 * count + k] = seg_h(s);
-            planes[3 * count + k] = seg_w(s);
+            planes[2 * count + k] = sh;
+            planes[3 * count + k] = sw;
             continue;
         }
         within -= seg_prefix;
-        const int64_t bw = seg_w(s) / merge;
-        int64_t row, col;
+        int64_t row = 0, col = 0;
         if (patch_raster) {
             /* Raster order is its own inverse: patch i is row i / w, column i % w. */
-            row = within / seg_w(s);
-            col = within % seg_w(s);
-        } else {
-            const int64_t in_col = within % merge;
-            const int64_t in_row = (within / merge) % merge;
-            const int64_t blk = within / (merge * merge);
-            row = (blk / bw) * merge + in_row;
-            col = (blk % bw) * merge + in_col;
+            if (sw > 0) {
+                row = within / sw;
+                col = within % sw;
+            }
+        } else if (merge > 0) {
+            const int64_t bw = sw / merge;
+            if (bw > 0) {
+                const int64_t in_col = within % merge;
+                const int64_t in_row = (within / merge) % merge;
+                const int64_t blk = within / ((int64_t)merge * merge);
+                row = (blk / bw) * merge + in_row;
+                col = (blk % bw) * merge + in_col;
+            }
         }
         planes[k]             = (int32_t)row;
         planes[count + k]     = (int32_t)col;
-        planes[2 * count + k] = seg_h(s);
-        planes[3 * count + k] = seg_w(s);
+        planes[2 * count + k] = sh;
+        planes[3 * count + k] = sw;
     }
 }
 
@@ -107,7 +113,7 @@ void PromptMedia::layout() {
             continue;
         }
         const int32_t m = it.rows_h > 0 ? it.grid_h / it.rows_h : 1;
-        for (int32_t s = 0; s < it.n_seg; ++s) {
+        for (int32_t s = 0; s < it.n_seg && (size_t)s < it.seg_at.size(); ++s) {
             const int64_t run_tok = (int64_t)p.tok + it.seg_at[(size_t)s];
             pos += run_tok - tok;            /* the text in front of the run counts up */
             const int32_t rh = it.segments.empty() ? it.rows_h : it.seg_h(s) / m;

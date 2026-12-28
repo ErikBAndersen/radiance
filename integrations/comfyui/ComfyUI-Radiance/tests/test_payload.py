@@ -237,6 +237,11 @@ class TestVideoRequest(unittest.TestCase):
                                    VID_CAPS, [])
         self.assertEqual(body["seed"], 42)
 
+    def test_auto_size_omitted_from_video_request(self):
+        body, _, _ = video_request("m", "p", "auto", 5.0, None, 0, "", 0, 0, "", "",
+                                   VID_CAPS, [])
+        self.assertNotIn("size", body)
+
 
 class TestOtherRequests(unittest.TestCase):
     def test_speech(self):

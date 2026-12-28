@@ -1,9 +1,10 @@
 # ComfyUI-Radiance
 
 Five ComfyUI nodes, one per kind of output, that run any model a radiance server serves:
-**Radiance Image**, **Radiance Video**, **Radiance Speech & Music** and **Radiance Text**. The
-nodes are HTTP clients of the server's OpenAI-style routes (`/v1/images/generations` and
-`/v1/images/edits`, `/v1/videos`, `/v1/audio/speech`, `/v1/chat/completions`). The model runs in
+**Radiance Image**, **Radiance Video**, **Radiance Speech & Music**, **Radiance Text** and
+**Radiance Shape**. The nodes are HTTP clients of the server's OpenAI-style routes
+(`/v1/images/generations` and `/v1/images/edits`, `/v1/videos`, `/v1/audio/speech`,
+`/v1/chat/completions`, `/generate`). The model runs in
 the radiance server process, on the same machine or another one; nothing is loaded into
 ComfyUI's process, and the nodes hold no model and no VRAM.
 
@@ -21,8 +22,8 @@ Copy this folder into `ComfyUI/custom_nodes/`, or `git clone` the repository tha
 and restart again. The nodes need nothing beyond what ComfyUI ships: `requests`, `numpy`,
 `Pillow` and `torch`. There is no `pip install` step.
 
-The nodes appear under `image/radiance`, `video/radiance`, `audio/radiance` and
-`text/radiance`. Each node's description (the **?** in its header) summarizes its inputs.
+The nodes appear under `image/radiance`, `video/radiance`, `audio/radiance`, `text/radiance`
+and `3d/radiance`. Each node's description (the **?** in its header) summarizes its inputs.
 
 ## The server
 
@@ -39,8 +40,8 @@ The nodes appear under `image/radiance`, `video/radiance`, `audio/radiance` and
 Run radiance with its HTTP server where ComfyUI can reach it. `host` defaults to `127.0.0.1`,
 which is enough when ComfyUI runs on the same machine; `host: 0.0.0.0` makes the server
 reachable from other machines. Set each node's `server_url` to the server's address,
-`http://<host>:<port>`. The nodes' default is `http://127.0.0.1:8000` (matching radiance's default).
-port 8000 unless `server.port` says otherwise, so check it.
+`http://<host>:<port>`. The nodes' default is `http://127.0.0.1:8000` (matching radiance's
+default port 8000 unless `server.port` says otherwise, so check it).
 
 The nodes send no API key, so they drive a server without `api-key`, which takes any request:
 keep that server on a trusted network.

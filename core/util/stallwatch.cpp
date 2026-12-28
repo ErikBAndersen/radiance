@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
@@ -75,20 +77,51 @@ bool is_ioctl(long nr) { return nr == SYS_ioctl; }
 
 /* ---- the stack of a thread that waits in user space, taken by a signal it handles itself ---- */
 
-constexpr int kMaxFrames = 48;
-static_assert(std::atomic<pid_t>::is_always_lock_free, "g_want_tid must be lock-free");
-static_assert(std::atomic<int>::is_always_lock_free, "g_have must be lock-free");
-std::mutex         g_stack_mu;
-std::atomic<pid_t> g_want_tid{0};
-std::atomic<int>   g_have{0};
-void*              g_frames[kMaxFrames];
-int                g_n_frames = 0;
+constexpr int kMaxFrames  = 48;
+constexpr int kStackSlots = 16;
+
+enum StackSlotState : uint32_t {
+    kSlotFree      = 0,
+    kSlotArmed     = 1,
+    kSlotRunning   = 2,
+    kSlotDone      = 3,
+    kSlotAbandoned = 4,
+};
+
+constexpr uint64_t pack_slot(uint32_t state, pid_t tid) {
+    return (uint64_t)state | ((uint64_t)(uint32_t)tid << 32);
+}
+
+struct StackSlot {
+    std::atomic<uint64_t> word{ pack_slot(kSlotFree, 0) };
+    void*                 frames[kMaxFrames];
+    int                   n_frames = 0;
+};
+
+static_assert(std::atomic<uint64_t>::is_always_lock_free, "StackSlot::word must be lock-free");
+std::mutex g_stack_mu;
+StackSlot  g_slots[kStackSlots];
 
 void on_stack_signal(int) {
-    pid_t expected = (pid_t)syscall(SYS_gettid);
-    if (!g_want_tid.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) return;
-    g_n_frames = backtrace(g_frames, kMaxFrames);
-    g_have.store(1, std::memory_order_release);
+    const int saved_errno = errno;
+    const pid_t me = (pid_t)syscall(SYS_gettid);
+    const uint64_t armed   = pack_slot(kSlotArmed, me);
+    const uint64_t running = pack_slot(kSlotRunning, me);
+    const uint64_t done    = pack_slot(kSlotDone, me);
+    for (int i = 0; i < kStackSlots; ++i) {
+        StackSlot& sl = g_slots[i];
+        uint64_t expected = armed;
+        if (!sl.word.compare_exchange_strong(expected, running, std::memory_order_acq_rel))
+            continue;
+        sl.n_frames = backtrace(sl.frames, kMaxFrames);
+        uint64_t run_exp = running;
+        if (!sl.word.compare_exchange_strong(run_exp, done, std::memory_order_acq_rel)) {
+            /* The caller abandoned this slot after timeout; release it now that writes finished. */
+            sl.word.store(pack_slot(kSlotFree, 0), std::memory_order_release);
+        }
+        break;
+    }
+    errno = saved_errno;
 }
 
 /* A real-time signal nothing else in the process uses (glibc keeps the first few for itself). */
@@ -111,31 +144,63 @@ void install_stack_handler() {
 std::string stack_of(pid_t tid) {
     install_stack_handler();
     std::lock_guard<std::mutex> lk(g_stack_mu);
-    g_n_frames = 0;
-    g_have.store(0, std::memory_order_relaxed);
-    g_want_tid.store(tid, std::memory_order_release);
+
+    const uint64_t free_w      = pack_slot(kSlotFree, 0);
+    const uint64_t armed_w     = pack_slot(kSlotArmed, tid);
+    const uint64_t running_w   = pack_slot(kSlotRunning, tid);
+    const uint64_t done_w      = pack_slot(kSlotDone, tid);
+    const uint64_t abandoned_w = pack_slot(kSlotAbandoned, tid);
+
+    int idx = -1;
+    for (int i = 0; i < kStackSlots; ++i) {
+        if (g_slots[i].word.load(std::memory_order_acquire) == free_w) { idx = i; break; }
+    }
+    if (idx < 0) return "no stack: stack capture unavailable";
+
+    StackSlot& sl = g_slots[idx];
+    sl.n_frames = 0;
+    sl.word.store(armed_w, std::memory_order_release);
     if (syscall(SYS_tgkill, getpid(), tid, stack_signal()) != 0) {
-        g_want_tid.store(0, std::memory_order_release);
+        uint64_t cur = armed_w;
+        if (!sl.word.compare_exchange_strong(cur, free_w, std::memory_order_acq_rel)) {
+            if (cur == running_w) {
+                if (!sl.word.compare_exchange_strong(cur, abandoned_w, std::memory_order_acq_rel) &&
+                    cur == done_w) {
+                    sl.word.store(free_w, std::memory_order_release);
+                }
+            } else if (cur == done_w) {
+                sl.word.store(free_w, std::memory_order_release);
+            }
+        }
         return "the thread could not be signalled";
     }
-    for (int i = 0; i < 200 && !g_have.load(std::memory_order_acquire); ++i)
+    for (int i = 0; i < 200 && sl.word.load(std::memory_order_acquire) != done_w; ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    const pid_t prev = g_want_tid.exchange(0, std::memory_order_acq_rel);
-    if (!g_have.load(std::memory_order_acquire)) {
-        if (prev == 0) {
-            /* The handler won the CAS on g_want_tid and is finishing backtrace(). Wait before
-             * releasing g_stack_mu so it cannot write g_frames/g_n_frames into a later call. */
-            while (!g_have.load(std::memory_order_acquire))
-                std::this_thread::yield();
-        } else {
+
+    uint64_t cur = sl.word.load(std::memory_order_acquire);
+    if (cur == armed_w) {
+        if (sl.word.compare_exchange_strong(cur, free_w, std::memory_order_acq_rel))
             return "no stack: the thread did not take the signal within 2 s";
+    }
+    if (cur == running_w) {
+        for (int i = 0; i < 5 && sl.word.load(std::memory_order_acquire) != done_w; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        cur = sl.word.load(std::memory_order_acquire);
+        if (cur == running_w) {
+            if (sl.word.compare_exchange_strong(cur, abandoned_w, std::memory_order_acq_rel))
+                return "no stack: stack capture timed out";
         }
     }
-    const int n = std::min(g_n_frames, kMaxFrames);
+
+    const int n = std::min(sl.n_frames, kMaxFrames);
+    void* frames[kMaxFrames];
+    if (n > 0) std::memcpy(frames, sl.frames, (size_t)n * sizeof(void*));
+    sl.word.store(free_w, std::memory_order_release);
+
     std::string s;
     /* Frame 0 and 1 are the handler and the signal trampoline. */
     for (int i = 2; i < n; ++i)
-        s += (s.empty() ? "" : " ") + stall_module_offset((uintptr_t)g_frames[i]);
+        s += (s.empty() ? "" : " ") + stall_module_offset((uintptr_t)frames[i]);
     return s;
 }
 
@@ -152,20 +217,25 @@ std::string stall_module_offset(uintptr_t addr) {
         std::string line;
         while (std::getline(f, line)) {
             Map m{};
-            char path[512] = "";
-            if (std::sscanf(line.c_str(), "%lx-%lx %*s %lx %*s %*s %511s", &m.lo, &m.hi, &m.off,
-                            path) < 3)
+            int consumed = 0;
+            if (std::sscanf(line.c_str(), "%lx-%lx %*s %lx %*s %*s%n",
+                            &m.lo, &m.hi, &m.off, &consumed) < 3 || consumed <= 0)
                 continue;
-            m.path = path;
+            size_t pos = (size_t)consumed;
+            while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) ++pos;
+            if (pos < line.size()) m.path = line.substr(pos);
             maps.push_back(std::move(m));
         }
     }
     for (const Map& m : maps) {
         if (addr < m.lo || addr >= m.hi) continue;
-        if (m.path.empty() || m.path[0] != '/') return fmt("0x%lx", (unsigned long)addr);
+        if (m.path.empty() || m.path[0] != '/' || m.lo < m.off)
+            return fmt("0x%lx", (unsigned long)addr);
         unsigned long base = m.lo - m.off;
         for (const Map& o : maps)
-            if (o.path == m.path && o.lo - o.off < base) base = o.lo - o.off;
+            if (o.path == m.path && o.lo >= o.off && o.lo - o.off < base)
+                base = o.lo - o.off;
+        if (addr < base) return fmt("0x%lx", (unsigned long)addr);
         const size_t slash = m.path.rfind('/');
         return fmt("%s+0x%lx", m.path.c_str() + slash + 1, (unsigned long)(addr - base));
     }
@@ -275,14 +345,15 @@ struct StallWatch::Impl {
             report(now - since);
             lk.lock();
             own = log_last_line_ns();
-            next *= 2;
+            next = next <= UINT64_MAX / 2 ? next * 2 : UINT64_MAX;
         }
     }
 };
 
 StallWatch::StallWatch(const char* phase, uint64_t quiet_ms) : p_(std::make_unique<Impl>()) {
     p_->phase = phase ? phase : "phase";
-    p_->quiet_ns = quiet_ms * 1000000ull;
+    const uint64_t clamped_ms = quiet_ms > 0 ? quiet_ms : 1ull;
+    p_->quiet_ns = clamped_ms > UINT64_MAX / 1000000ull ? UINT64_MAX : clamped_ms * 1000000ull;
     /* A quarter of the quiet interval, so a report is at most that late, and at most a second. */
     p_->poll_ns = std::max<uint64_t>(1000000ull, std::min<uint64_t>(1000000000ull,
                                                                     p_->quiet_ns / 4));

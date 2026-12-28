@@ -250,7 +250,7 @@ struct ErnieDsa {
         const bool rep_kv = sp.aw == g.world;
         attn_zero = g.attn_zero;
         head_sharded = sp.heads;
-        head_alias = head_alias_ok(g);
+        head_alias = !calib_gated && head_alias_ok(g);
         local_heads_1 = head_alias ? kHeads / sp.aw : kHeads;
         const bool i8_kv     = g.kv_dtype && !std::strcmp(g.kv_dtype, "i8");
         const char* kvd      = i8_kv ? "i8" : "bf16";

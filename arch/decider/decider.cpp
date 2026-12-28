@@ -273,8 +273,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
+    if (!meta || !out) return RAD_E_INVAL;
     if (pick(meta) == VAR_W8A8) RAD_ARCH_TRY(qwen35_decider_w8a8::probe(meta, out));
-    else if (!meta || !out) return RAD_E_INVAL;
+    else                        RAD_ARCH_TRY(qwen35_bf16::probe(meta, out));
     /* A decision is one step a question: no drafter, no control vectors. */
     out->draft_depth = 0;
     out->draft_depth_fixed = 0;

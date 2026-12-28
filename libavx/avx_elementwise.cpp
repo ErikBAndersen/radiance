@@ -199,9 +199,10 @@ static inline float act_of(int act, float g, uint32_t dt) {
     return 0.5f * g * (1.0f + sc_tanh(k0 * (g + k1 * g * g * g)));
 }
 
-/* sy[0..n) = act(g[0..n)) for silu (0) and gelu_tanh (2); the tail is the scalar form. */
+/* sy[0..n) = act(g[0..n)) for silu (0) and gelu_tanh (2); level 0 and tails use the scalar form. */
 static inline void act_row(int act, const float* g, float* sy, int64_t n, uint32_t dt) {
     int64_t i = 0;
+#if AVX_LEVEL > 0
     const vf one = vf_set1(1.0f);
     if (act == 0) {
         for (; i + VF_N <= n; i += VF_N) {
@@ -219,6 +220,7 @@ static inline void act_row(int act, const float* g, float* sy, int64_t n, uint32
             vf_storeu(sy + i, vf_mul(vf_mul(half, x), vf_add(one, t)));
         }
     }
+#endif
     for (; i < n; ++i) sy[i] = act_of(act, g[i], dt);
 }
 
@@ -410,20 +412,19 @@ AVX_KERNEL(conv2d) {
 /* libref's: every one of an encoder row's `mult` subframes carrying the row's projection and its
  * own learned embedding, the f32 sum rounded once. */
 AVX_KERNEL(subframe_expand) {
-    if (!rad_args_have(a, 2)) return RAD_E_INVAL;
+    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const RadTensor *X = &a->t[0], *W = &a->t[1], *Y = &a->t[2];
     const int64_t n = p_int(a, "n", 0), mult = p_int(a, "mult", 0);
     if (n <= 0 || mult <= 0 || numel(W) < mult * n) return RAD_E_SHAPE;
     const int64_t xr = rows_of(X, n), yr = rows_of(Y, n);
-    if (xr <= 0 || yr < 0) return RAD_E_SHAPE;
+    if (xr <= 0 || yr <= 0) return RAD_E_SHAPE;
     const int64_t xs = laststride(X), ws = laststride(W), ys = laststride(Y);
     const int64_t ni = std::min<int64_t>(xr, (yr + mult - 1) / mult);
-    AVX_PARALLEL_FOR_IF(ni * n >= AVX_PAR_MIN)
+    AVX_PARALLEL_FOR_IF(ni * mult * n >= AVX_PAR_MIN)
     for (int64_t i = 0; i < ni; ++i) {
         const int64_t xb = rowoff(X, i, n);
         for (int64_t j = 0; j < mult && i * mult + j < yr; ++j) {
             const int64_t yb = rowoff(Y, i * mult + j, n);
-            AVX_PARALLEL_FOR_IF(n >= AVX_PAR_MIN)
             for (int64_t c = 0; c < n; ++c)
                 stt(Y, yb + c * ys, ldt(X, xb + c * xs)
                                    + ldt(W, rowoff(W, j, n) + c * ws));
@@ -431,10 +432,12 @@ AVX_KERNEL(subframe_expand) {
     }
     /* The schema says the rows past x's are zero, so a caller reading one gets zero from every
      * backend rather than whatever the buffer happened to hold. */
-    AVX_PARALLEL_FOR_IF(n >= AVX_PAR_MIN)
-    for (int64_t r = ni * mult; r < yr; ++r) {
-        const int64_t yb = rowoff(Y, r, n);
-        for (int64_t c = 0; c < n; ++c) stt(Y, yb + c * ys, 0.0f);
+    if (ni * mult < yr) {
+        AVX_PARALLEL_FOR_IF((yr - ni * mult) * n >= AVX_PAR_MIN)
+        for (int64_t r = ni * mult; r < yr; ++r) {
+            const int64_t yb = rowoff(Y, r, n);
+            for (int64_t c = 0; c < n; ++c) stt(Y, yb + c * ys, 0.0f);
+        }
     }
     return RAD_OK;
 }
@@ -573,6 +576,7 @@ AVX_KERNEL(rel_sinusoid) {
     if (rows <= 0) return RAD_E_SHAPE;
     const int64_t h = n / 2;
     const double mt = (double)p_f32(a, "max_timescale", 10000.0f);
+    if (!(mt > 0.0) || !std::isfinite(mt)) return RAD_E_INVAL;
     const float inc = (float)(std::log(mt / 1.0) / (double)(h - 1 > 1 ? h - 1 : 1));
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
@@ -596,11 +600,15 @@ AVX_KERNEL(seg_sinusoid) {
         return RAD_E_SHAPE;                         /* zero rows is not a call (docs/OPS.md) */
     const int64_t h = n / 2;
     const double mt = (double)p_f32(a, "max_timescale", 10000.0f);
+    if (!(mt > 0.0) || !std::isfinite(mt)) return RAD_E_INVAL;
     const float inc = (float)(std::log(mt / 1.0) / (double)(h - 1 > 1 ? h - 1 : 1));
 
     for (int64_t s = 0; s < S; ++s) {
         const int64_t c0 = ldi(cu, offlin(cu, s)), c1 = ldi(cu, offlin(cu, s + 1));
-        if (c0 % cdiv || c1 % cdiv || c1 < c0 || c1 / cdiv > rows) return RAD_E_SHAPE;
+        if (c0 < 0 || c0 % cdiv || c1 % cdiv || c1 < c0 || c1 / cdiv > rows) return RAD_E_SHAPE;
+    }
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t c0 = ldi(cu, offlin(cu, s)), c1 = ldi(cu, offlin(cu, s + 1));
         const int64_t r0 = c0 / cdiv, r1 = c1 / cdiv;
         AVX_PARALLEL_FOR_IF((r1 - r0) * n >= AVX_PAR_MIN)
         for (int64_t r = r0; r < r1; ++r) {
@@ -623,6 +631,10 @@ AVX_KERNEL(seg_mean) {
     if (n <= 0 || S <= 0 || numel(Y) < S * n) return RAD_E_SHAPE;
     const int64_t total = ldi(cu, offlin(cu, S));
     if (total <= 0 || numel(X) < total * n) return RAD_E_SHAPE;   /* zero rows is not a call */
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t b0 = ldi(cu, offlin(cu, s)), b1 = ldi(cu, offlin(cu, s + 1));
+        if (b0 < 0 || b1 < b0 || b1 > total) return RAD_E_SHAPE;
+    }
 
     AVX_PARALLEL_FOR_IF(S >= 2)
     for (int64_t s = 0; s < S; ++s) {
@@ -654,25 +666,43 @@ AVX_KERNEL(seg_softmax_pool) {
     if (n <= 0 || S <= 0 || numel(Y) < S * n) return RAD_E_SHAPE;
     const int64_t total = ldi(cu, offlin(cu, S));
     if (total <= 0 || numel(V) < total * n || numel(Sc) < total) return RAD_E_SHAPE;
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t b0 = ldi(cu, offlin(cu, s)), b1 = ldi(cu, offlin(cu, s + 1));
+        if (b0 < 0 || b1 < b0 || b1 > total) return RAD_E_SHAPE;
+    }
 
     AVX_PARALLEL_FOR_IF(S >= 2)
     for (int64_t s = 0; s < S; ++s) {
         const int64_t b0 = ldi(cu, offlin(cu, s)), b1 = ldi(cu, offlin(cu, s + 1));
         float* acc = scratch_f32_b((size_t)n);
         float* sy = scratch_f32_c((size_t)n);
+        if (b1 <= b0) {
+            std::memset(sy, 0, (size_t)n * sizeof(float));
+            out_row(Y, rowoff(Y, s, n), n, sy);
+            continue;
+        }
         float one = 0.0f;
         float m = -INFINITY, z = 0.0f;
-        for (int64_t r = b0; r < b1; ++r) m = std::max(m, in_row(Sc, rowoff(Sc, r, 1), 1, &one)[0]);
-        for (int64_t r = b0; r < b1; ++r)
-            z += std::exp(in_row(Sc, rowoff(Sc, r, 1), 1, &one)[0] - m);
-        for (int64_t i = 0; i < n; ++i) acc[i] = 0.0f;
         for (int64_t r = b0; r < b1; ++r) {
-            const float w = std::exp(in_row(Sc, rowoff(Sc, r, 1), 1, &one)[0] - m) / z;
+            const float sc = in_row(Sc, rowoff(Sc, r, 1), 1, &one)[0];
+            if (std::isnan(sc) || sc > m) m = sc;
+        }
+        auto wt = [m](float sc) -> float {
+            if (std::isnan(m)) return m;
+            if (m == -INFINITY) return 0.0f;
+            if (std::isinf(m)) return sc == m ? 1.0f : 0.0f;
+            return sc_exp(sc - m);
+        };
+        for (int64_t r = b0; r < b1; ++r)
+            z += wt(in_row(Sc, rowoff(Sc, r, 1), 1, &one)[0]);
+        for (int64_t i = 0; i < n; ++i) acc[i] = 0.0f;
+        const float inv_z = (z == 0.0f) ? 0.0f : 1.0f / z;
+        for (int64_t r = b0; r < b1; ++r) {
+            const float w = wt(in_row(Sc, rowoff(Sc, r, 1), 1, &one)[0]) * inv_z;
             const float* x = in_row(V, rowoff(V, r, n), n, sy);
             for (int64_t i = 0; i < n; ++i) acc[i] += w * x[i];
         }
-        for (int64_t i = 0; i < n; ++i) sy[i] = b1 > b0 ? acc[i] : 0.0f;
-        out_row(Y, rowoff(Y, s, n), n, sy);
+        out_row(Y, rowoff(Y, s, n), n, acc);
     }
     return RAD_OK;
 }
@@ -995,17 +1025,44 @@ AVX_KERNEL(logit_softcap) {
     const int64_t nel = numel(y);
     if (nel <= 0 || numel(x) < nel) return RAD_E_SHAPE;
     const float cap = p_f32(a, "cap", 30.0f);
-    if (!(cap > 0.0f)) return RAD_E_INVAL;
+    if (!std::isfinite(cap) || !(cap > 0.0f)) return RAD_E_INVAL;
 
     run_tiled<4096>(x, y, nel,
         [cap](float v) { return cap * sc_tanh(v / cap); },
         [cap](const float* v, float* so, int64_t m) {
-            const vf z = vf_set1(2.0f / cap);   /* sigmoid argument: 2x / cap */
-            const vf c2 = vf_set1(2.0f * cap);  /* 2*cap * sigmoid(...)      */
-            const vf c1 = vf_set1(-cap);        /* ... - cap                 */
             int64_t i = 0;
-            for (; i + VF_N <= m; i += VF_N)
-                vf_storeu(so + i, vf_fma(c2, vf_sigmoid(vf_mul(vf_loadu(v + i), z)), c1));
+#if AVX_LEVEL > 0
+            const vf inv_cap = vf_set1(1.0f / cap);
+            const vf vcap = vf_set1(cap);
+            const vf one = vf_set1(1.0f), m2 = vf_set1(-2.0f);
+            const vf thr = vf_set1(0.25f);
+            const vf c3 = vf_set1(-1.0f / 3.0f), c5 = vf_set1(2.0f / 15.0f),
+                     c7 = vf_set1(-17.0f / 315.0f);
+#if AVX_LEVEL == 3
+            const __m512i sign_bits = _mm512_set1_epi32((int)0x80000000u);
+#else
+            const vf sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32((int)0x80000000u));
+#endif
+            for (; i + VF_N <= m; i += VF_N) {
+                const vf z = vf_mul(vf_loadu(v + i), inv_cap);
+                const vf az = vf_abs(z);
+                const vf z2 = vf_mul(z, z);
+                const vf t_poly = vf_mul(z, vf_fma(z2, vf_fma(z2, vf_fma(z2, c7, c5), c3), one));
+                const vf e = vf_exp(vf_mul(m2, az));
+                const vf t_pos = vf_div(vf_sub(one, e), vf_add(one, e));
+#if AVX_LEVEL == 3
+                const __m512 t_exp = _mm512_castsi512_ps(_mm512_xor_epi32(
+                    _mm512_castps_si512(t_pos), _mm512_and_epi32(_mm512_castps_si512(z), sign_bits)));
+                const __mmask16 small = _mm512_cmp_ps_mask(az, thr, _CMP_LT_OQ);
+                const vf th = _mm512_mask_blend_ps(small, t_exp, t_poly);
+#else
+                const vf t_exp = _mm256_xor_ps(t_pos, _mm256_and_ps(z, sign_mask));
+                const vf small = _mm256_cmp_ps(az, thr, _CMP_LT_OQ);
+                const vf th = _mm256_blendv_ps(t_exp, t_poly, small);
+#endif
+                vf_storeu(so + i, vf_mul(vcap, th));
+            }
+#endif
             for (; i < m; ++i) so[i] = cap * sc_tanh(v[i] / cap);
         });
     return RAD_OK;
@@ -1051,8 +1108,7 @@ static int gather_scatter_rows(const RadArgs* a, bool scatter) {
                       rad_dtype_bits(src->dtype) % 8 == 0;
     const size_t rowb = same ? (size_t)((rad_dtype_bits(src->dtype) * n) / 8) : 0;
 
-    AVX_PARALLEL_FOR_IF(M * n >= AVX_PAR_MIN)
-    for (int64_t m = 0; m < M; ++m) {
+    auto step = [&](int64_t m) {
         const int64_t r = ldi(idx, offlin(idx, m));
         if (r < 0) {
             if (!scatter) {
@@ -1060,7 +1116,7 @@ static int gather_scatter_rows(const RadArgs* a, bool scatter) {
                 if (same) std::memset((void*)byte_at(dst->data, dst->dtype, yb), 0, rowb);
                 else for (int64_t i = 0; i < n; ++i) stt(dst, yb + i * ys, 0.0f);
             }
-            continue;
+            return;
         }
         const int64_t sb = rowoff(src, scatter ? m : r, n);
         const int64_t db = rowoff(dst, scatter ? r : m, n);
@@ -1071,6 +1127,12 @@ static int gather_scatter_rows(const RadArgs* a, bool scatter) {
             float* s = scratch_f32((size_t)n);
             out_row(dst, db, n, in_row(src, sb, n, s));
         }
+    };
+    if (scatter) {
+        for (int64_t m = 0; m < M; ++m) step(m);
+    } else {
+        AVX_PARALLEL_FOR_IF(M * n >= AVX_PAR_MIN)
+        for (int64_t m = 0; m < M; ++m) step(m);
     }
     return RAD_OK;
 }
@@ -1129,16 +1191,37 @@ AVX_KERNEL(softmax) {
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(y, n);
     if (rows <= 0 || numel(x) < rows * n) return RAD_E_SHAPE;
-    const size_t tmpb = (size_t)n * 8 + 64;
 
     AVX_PARALLEL_FOR_IF(rows * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
         float* s  = scratch_f32((size_t)n);
         float* e  = scratch_f32_b((size_t)n);
-        void*  tp = scratch_raw(tmpb);
         const float* v = in_row(x, rowoff(x, r, n), n, s);
         const float mx = row_max(v, n);
 
+        if (mx == -INFINITY) {
+            bool has_nan = false;
+            for (int64_t i = 0; i < n; ++i)
+                if (std::isnan(v[i])) { has_nan = true; break; }
+            if (has_nan) {
+                for (int64_t i = 0; i < n; ++i) e[i] = NAN;
+            } else {
+                std::memset(e, 0, (size_t)n * sizeof(float));
+            }
+            out_row(y, rowoff(y, r, n), n, e);
+            continue;
+        }
+        if (std::isinf(mx)) {
+            float sum = 0.0f;
+            for (int64_t i = 0; i < n; ++i) {
+                e[i] = std::isnan(v[i]) ? v[i] : (v[i] == mx ? 1.0f : 0.0f);
+                sum += e[i];
+            }
+            const float inv_s = sum == 0.0f ? 0.0f : 1.0f / sum;
+            for (int64_t i = 0; i < n; ++i) e[i] *= inv_s;
+            out_row(y, rowoff(y, r, n), n, e);
+            continue;
+        }
         const vf vmx = vf_set1(mx);
         vf acc = vf_zero();
         int64_t i = 0;
@@ -1150,11 +1233,11 @@ AVX_KERNEL(softmax) {
         float sum = vf_hsum(acc);
         for (; i < n; ++i) { e[i] = sc_exp(v[i] - mx); sum += e[i]; }
 
-        roundtrip(y->dtype, e, n, tp);
-        const vf inv = vf_set1(1.0f / sum);
+        const float inv_s = sum == 0.0f ? 0.0f : 1.0f / sum;
+        const vf inv = vf_set1(inv_s);
         i = 0;
         for (; i + VF_N <= n; i += VF_N) vf_storeu(e + i, vf_mul(vf_loadu(e + i), inv));
-        for (; i < n; ++i) e[i] *= (1.0f / sum);
+        for (; i < n; ++i) e[i] *= inv_s;
         out_row(y, rowoff(y, r, n), n, e);
     }
     return RAD_OK;
