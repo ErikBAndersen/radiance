@@ -19,6 +19,7 @@
 #include "build/rad_build.h"
 #include "plugin/registry.h"
 #include "runtime/ctx.h"
+#include "rad_plugin.h"
 #include "rad_sample.h"
 
 #include <algorithm>
@@ -1472,15 +1473,22 @@ struct HostChain {
     int      st = RAD_OK;
     int64_t  step_no = 0;   /* the engine step the next step() stages for */
 
+    /* With a head ([n_vocab] bf16, one hidden dimension) the program has a coarse head too: a step
+     * whose `coarse_step` is set starts from the scores in `coarse` instead of the logits. */
+    rad_buf  coarse = RAD_NULL_HANDLE, hidden = RAD_NULL_HANDLE;
+    std::vector<uint16_t> head;
+    bool     coarse_step = false;
+
     static inline HostChain* cur = nullptr;
     static void trampoline(RadCtx* c, const RadBatch*) {
-        if (cur) cur->st = cur->s.run(c, cur->logits, cur->tokens);
+        if (cur) cur->st = cur->s.run(c, cur->logits, cur->tokens, cur->coarse_step);
     }
 
     HostChain(int64_t n_vocab, int64_t max_seqs, int max_spec, const VocabView* vocab = nullptr,
               int64_t max_candidates = 8, const char* second_plugin = nullptr,
-              bool draft_coupling = false, bool verify_block = false, bool verify_traversal = false)
-        : nv(n_vocab) {
+              bool draft_coupling = false, bool verify_block = false, bool verify_traversal = false,
+              std::vector<uint16_t> lm_head = {})
+        : nv(n_vocab), head(std::move(lm_head)) {
         /* libref alone: it is the implementation under test, and a directory scan would also
          * pick up whatever else was built beside it. */
         if (reg.load_plugin(home() + "/kernels/libref.so", 0) < 0) return;
@@ -1525,9 +1533,24 @@ struct HostChain {
         cfg.draft_coupling = draft_coupling;
         cfg.draft_verify_block = verify_block;
         cfg.draft_verify_traversal = verify_traversal;
+        if (!head.empty()) {
+            RadWeightDecl w{};
+            w.dtype = RAD_BF16;
+            w.rank = 2;
+            w.shape[0] = n_vocab;
+            w.shape[1] = 1;
+            cfg.coarse_exact = rad_decl_weight(&b, "lm_head", &w);
+            d.dtype = RAD_BF16;
+            hidden = cfg.coarse_hidden = rad_decl_buffer(&b, "hidden", &d);
+            d.shape[1] = n_vocab;
+            coarse = cfg.coarse_logits = rad_decl_buffer(&b, "coarse", &d);
+            cfg.coarse_out = logits;
+            cfg.coarse_embd = 1;
+        }
         if (s.declare(&b, cfg) < 0) return;
         if (b.finish() < 0) return;
         prog = std::move(b.program());
+        if (!head.empty()) prog.weights[cfg.coarse_exact].ptr = head.data();
         if (vocab) s.attach_vocab(vocab);
 
         CtxDesc cd;
@@ -1558,7 +1581,15 @@ struct HostChain {
         int64_t n = 0;
         s.staged_params(&n);
         if ((int64_t)lg.size() != n * nv) return RAD_E_SHAPE;
-        std::memcpy(ctx.buf_ptr(logits), lg.data(), lg.size() * sizeof(float));
+        if (coarse_step) {
+            /* No logits: the scores, and a hidden row that makes the head's values the logits. */
+            uint16_t* const c = (uint16_t*)ctx.buf_ptr(coarse);
+            for (size_t i = 0; i < lg.size(); ++i) c[i] = rad_f32_to_bf16(lg[i]);
+            for (int64_t i = 0; i < n; ++i) ((uint16_t*)ctx.buf_ptr(hidden))[i] = rad_f32_to_bf16(1.0f);
+            std::memset(ctx.buf_ptr(logits), 0x7f, lg.size() * sizeof(float));
+        } else {
+            std::memcpy(ctx.buf_ptr(logits), lg.data(), lg.size() * sizeof(float));
+        }
         int32_t* t = (int32_t*)ctx.buf_ptr(tokens);
         for (int64_t i = 0; i < n; ++i) t[i] = -7;
 
@@ -2975,6 +3006,58 @@ TEST(the_chain_matches_the_host_reference_on_random_rows) {
     CHECK(typical_rows > 40);
     CHECK(xtc_off_rows > 10);
     CHECK(dry_rows > 100);
+}
+
+/* A step that starts from the coarse head's scores draws what a step over the whole row draws: with
+ * scores that rank the vocabulary as the logits do, every request that samples from a row's best
+ * candidates gets the same token, a grammar's mask and suppressed ids included. */
+TEST(a_coarse_step_draws_the_same_tokens_as_a_whole_one) {
+    constexpr int kVocab = 1024, kSeqs = 4, kSteps = 60;
+    Mix r(0x5eed0002);
+    std::vector<uint16_t> head(kVocab);
+    for (auto& h : head) h = rad_f32_to_bf16((float)r.in(-9.0, 9.0));
+    HostChain ch(kVocab, kSeqs, 0, nullptr, /*max_candidates*/ 64, nullptr, false, false, false, head);
+    NEED_CHAIN(ch)
+    REQUIRE(ch.s.has_refine());
+    uint64_t next_id = 1;
+    int masked = 0;
+    for (int step = 0; step < kSteps; ++step) {
+        std::vector<Request> rq(kSeqs);
+        std::vector<Request*> ptr;
+        std::vector<float> lg;
+        for (int i = 0; i < kSeqs; ++i) {
+            SamplingParams sp = random_params(r);
+            sp.rep_penalty = 1.0f; sp.freq_penalty = sp.pres_penalty = 0.0f;
+            sp.dry_multiplier = 0.0f; sp.ngram_ban_n = 0; sp.n_probs = -1;
+            sp.typical_p = 1.0f;
+            /* The coarse step keeps the best 8 of each of 8 slices, so no draw may look further. */
+            sp.top_k = sp.top_k > 8 || sp.top_k <= 0 ? 8 : sp.top_k;
+            if (r.chance(50)) {
+                /* Every 37th id is left: a mask that came after the choice would leave few or none. */
+                const int keep = r.below(37);
+                for (int t = 0; t < kVocab; ++t)
+                    if (t % 37 != keep) sp.suppress_tokens.push_back(t);
+                ++masked;
+            }
+            CHECK(samples_best_only(sp));
+            rq[(size_t)i] = make_req(next_id++, {}, sp);
+            rq[(size_t)i].output = random_history(r, kVocab, r.below(30));
+            ptr.push_back(&rq[(size_t)i]);
+            for (uint16_t h : head) lg.push_back(rad_bf16_to_f32(h));
+        }
+        std::vector<int32_t> whole, coarse;
+        ch.coarse_step = false;
+        REQUIRE(ch.step(ptr, lg, &whole) >= 0);
+        ch.coarse_step = true;
+        REQUIRE(ch.step(ptr, lg, &coarse) >= 0);
+        for (int i = 0; i < kSeqs; ++i) CHECK_EQ(coarse[(size_t)i], whole[(size_t)i]);
+        for (const Request& q : rq) ch.s.end_request(q.id);
+    }
+    CHECK(masked > 60);
+
+    HostChain plain(kVocab, 1, 0);
+    NEED_CHAIN(plain)
+    CHECK(!plain.s.has_refine());
 }
 
 /* top_k 0 is the candidate width, not the whole vocabulary: every chain row runs top-k at

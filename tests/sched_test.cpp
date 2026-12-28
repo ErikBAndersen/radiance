@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <new>
 #include <string>
@@ -11367,6 +11368,57 @@ TEST(scored_prompt_rows_follow_the_sampler_rows_in_entry_order) {
     ok = true;
     for (int j = 0; j < 256; ++j) ok = ok && b->out_ids[1 + j] == 1 + j;
     CHECK(ok);
+}
+
+/* ================================================================== the coarse head */
+/* RadBatch::coarse_head: set when every sampled row belongs to a request that draws from a row's
+ * best candidates, and never when the program has no use for it. */
+TEST(a_step_reads_the_coarse_head_only_when_every_row_can) {
+    auto flag = [](bool on, const std::function<void(Request&)>& second) {
+        Fixture f;
+        f.prog.coarse_on = on;
+        CHECK_OK(f.start());
+        auto a = f.request(40, 8);
+        a->sp.temp = 0.0f;
+        a->sp.grammar_lazy = true;                 /* a mask is no reason to read the whole row */
+        a->sp.suppress_tokens = { 5 };
+        a->sp.thinking_min_tokens = 4;
+        f.add(std::move(a));
+        auto b = f.request(40, 8);
+        for (int32_t& t : b->prompt) t += 5000;    /* not the first one's: it would wait for it */
+        b->sp.temp = 0.0f;
+        second(*b);
+        f.add(std::move(b));
+        const RadBatch* p = f.step_req();          /* both prompts */
+        CHECK_EQ(p->n_out, (int64_t)2);
+        const int32_t first = p->coarse_head;
+        f.commit_plain();
+        p = f.step_req();                          /* both decode */
+        CHECK_EQ(p->n_out, (int64_t)2);
+        CHECK_EQ(p->coarse_head, first);
+        return first;
+    };
+    CHECK_EQ(flag(true, [](Request&) {}), 1);
+    CHECK_EQ(flag(false, [](Request&) {}), 0);
+    auto draws = [&](float temp, int top_k, float top_p, float min_p) {
+        return flag(true, [=](Request& r) {
+            r.sp.temp = temp; r.sp.top_k = top_k; r.sp.top_p = top_p; r.sp.min_p = min_p;
+        });
+    };
+    CHECK_EQ(draws(1.0f, 20, 0.95f, 0.0f), 1);
+    CHECK_EQ(draws(1.0f, 129, 1.0f, 0.0f), 0);
+    CHECK_EQ(draws(1.0f, 0, 0.8f, 0.0f), 0);       /* top-p keeps hundreds of tokens of a flat row */
+    CHECK_EQ(draws(1.0f, 0, 1.0f, 0.005f), 1);
+    CHECK_EQ(draws(2.0f, 0, 1.0f, 0.005f), 0);     /* the same min-p reaches twice as far down */
+    CHECK_EQ(flag(true, [](Request& r) { r.sp.rep_penalty = 1.1f; }), 0);
+    CHECK_EQ(flag(true, [](Request& r) { r.sp.pres_penalty = 1.0f; r.sp.penalty_last_n = 0; }), 1);
+    CHECK_EQ(flag(true, [](Request& r) { r.sp.dry_multiplier = 0.8f; }), 0);
+    CHECK_EQ(flag(true, [](Request& r) { r.sp.ngram_ban_n = 3; }), 0);
+    CHECK_EQ(flag(true, [](Request& r) { r.sp.n_probs = 0; }), 0);
+    CHECK_EQ(flag(true, [](Request& r) {
+        r.token_scores = std::make_shared<TokenScores>();
+        r.token_scores->tokens = { 1, 2 };
+    }), 0);
 }
 
 /* ================================================================== the linear-state chunk walk */

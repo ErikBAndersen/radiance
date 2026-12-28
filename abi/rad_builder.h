@@ -932,6 +932,23 @@ int rad_declare_logits(RadBuilder* b, rad_buf logits);
  * Additive export; RAD_ABI_VERSION does not move. */
 int rad_declare_scores(RadBuilder* b, rad_buf hidden, rad_weight table);
 
+/* The output layer in two reads (RadBatch::coarse_head). A plugin that also holds a smaller copy of
+ * its lm_head, such as a drafter's 2-bit head, can score the vocabulary with it into `coarse`
+ * ([rows, n_vocab] bf16) from the final-normed rows in `hidden` ([rows, n_embd] bf16, row k the
+ * step's k-th sampled row, as the lm_head reads them), and declares both here with the `lm_head`
+ * and the final softcap's `cap` (0 for none). On a step whose requests all sample from a row's best
+ * candidates the core sets RadBatch::coarse_head; the plugin issues the coarse head in place of
+ * the lm_head and the softcap, and the core then computes the best candidates' logits exactly
+ * (`logits_refine`) under the grammar's mask, the rest of the row being -infinity. A step with a
+ * request that reads or changes tokens wherever they rank (penalties, DRY, the n-gram ban,
+ * logprobs, scores), or that samples with neither a top-k nor a min-p, keeps the lm_head.
+ *
+ * `coarse` must outlive the step's other passes until the sampler ran, so it is RAD_BUF_PERSIST.
+ * Optional; one rank only, and the core ignores it where no kernel computes `logits_refine` over
+ * this lm_head. Additive export; RAD_ABI_VERSION does not move. */
+int rad_declare_coarse_head(RadBuilder* b, rad_buf coarse, rad_buf hidden, rad_weight lm_head,
+                            float cap);
+
 /* Which buffer holds this step's pooled vectors, what an embedding model returns instead of
  * logits. Row s is sequence s's whole input pooled into one vector, with whatever pooling the
  * model was trained with (a mean, the last token, a CLS row). The core reads rows [0, n_seq) back

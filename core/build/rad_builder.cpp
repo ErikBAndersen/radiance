@@ -1430,6 +1430,42 @@ int Builder::declare_scores(rad_buf hidden, rad_weight table) {
     return RAD_OK;
 }
 
+int Builder::declare_coarse_head(rad_buf coarse, rad_buf hidden, rad_weight lm_head, float cap) {
+    if (finished_) {
+        err(RAD_E_STATE, "declare_coarse_head after declare finished");
+        return RAD_E_STATE;
+    }
+    if (coarse == RAD_NULL_HANDLE || (size_t)coarse >= prog_.buffers.size() ||
+        hidden == RAD_NULL_HANDLE || (size_t)hidden >= prog_.buffers.size() ||
+        lm_head == RAD_NULL_HANDLE || (size_t)lm_head >= prog_.weights.size() ||
+        prog_.logits_buf == RAD_NULL_HANDLE) {
+        err(RAD_E_INVAL, "declare_coarse_head: wants the scores and the hidden rows as declared "
+            "buffers, the lm_head as a declared weight, and the logits declared before (%u, %u, %u)",
+            (unsigned)coarse, (unsigned)hidden, (unsigned)lm_head);
+        return RAD_E_INVAL;
+    }
+    const auto& cb = prog_.buffers[coarse];
+    const auto& hb = prog_.buffers[hidden];
+    const RadBufDecl& l = prog_.buffers[prog_.logits_buf].decl;
+    /* The rows and columns of the logits: the core reads row k of all three for the step's k-th
+     * sampled row. The scores are written before the drafter's passes and read after them, which
+     * the declared order does not show the planner, so their storage cannot be shared. */
+    if (cb.decl.dtype != RAD_BF16 || hb.decl.dtype != RAD_BF16 || cb.decl.rank != 2 ||
+        hb.decl.rank != 2 || l.rank != 2 || cb.decl.shape[0] != l.shape[0] ||
+        hb.decl.shape[0] != l.shape[0] || cb.decl.shape[1] != l.shape[1] ||
+        cb.decl.kind != RAD_BUF_PERSIST || !(cap >= 0.0f)) {
+        err(RAD_E_INVAL, "declare_coarse_head: '%s' must be a persistent bf16 buffer of the logits' "
+            "shape and '%s' bf16 [rows, n_embd] with as many rows", cb.name.c_str(),
+            hb.name.c_str());
+        return RAD_E_INVAL;
+    }
+    prog_.coarse_logits = coarse;
+    prog_.coarse_hidden = hidden;
+    prog_.coarse_exact  = lm_head;
+    prog_.coarse_cap    = cap;
+    return RAD_OK;
+}
+
 namespace {
 enum { kProgLogits = 0, kProgPooled = 1, kProgImage = 2, kProgAudio = 3, kProgVideo = 4, kProgShape = 5,
        kProgFilter = 6, kProgRestoration = 7 };
@@ -3479,6 +3515,12 @@ int rad_declare_logits(RadBuilder* b, rad_buf logits) {
 int rad_declare_scores(RadBuilder* b, rad_buf hidden, rad_weight table) {
     if (!b) return RAD_E_INVAL;
     return B(b)->declare_scores(hidden, table);
+}
+
+int rad_declare_coarse_head(RadBuilder* b, rad_buf coarse, rad_buf hidden, rad_weight lm_head,
+                            float cap) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->declare_coarse_head(coarse, hidden, lm_head, cap);
 }
 
 int rad_declare_pooled(RadBuilder* b, rad_buf pooled) {

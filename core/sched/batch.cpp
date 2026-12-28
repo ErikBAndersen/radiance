@@ -5,6 +5,7 @@
 #include "derive.h"
 #include "device/device.h"
 #include "kvstream/bind.h"
+#include "sample/sampler.h"
 #include "util/simd.h"
 
 #include <algorithm>
@@ -1625,6 +1626,19 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         score_only = scored == n_out;
     }
 
+    /* A step on the coarse head (RadBatch::coarse_head): every row belongs to a request that
+     * samples from a row's best candidates. Rows an entry asks for itself (hidden_row, scores) are
+     * read whole, and one such request keeps the lm_head for the step. */
+    int32_t coarse_head = 0;
+    if (n_out > 0 && n_dout == 0 && !plan.draft_pass && prog_->coarse_on) {
+        int64_t rows = 0;
+        for (const StepEntry& e : plan.e)
+            if (e.produces_token && e.hidden_row < 0 && e.req && !e.req->score &&
+                !e.req->token_scores && samples_best_only(e.req->sp))
+                rows += 1 + e.n_spec;
+        coarse_head = rows == n_out;
+    }
+
     /* ---------------------------------------------------------- the batch, one per rank */
     for (size_t r = 0; r < ranks_.size(); ++r) {
         void* const base = s.dev[r];
@@ -1642,6 +1656,7 @@ const RadBatch* BatchBuilder::build(const StepPlan& plan, const IKVManager& kv, 
         B.n_out = n_out;
         B.out_ids = n_out ? on_rank(base, b0, s.d_out) : nullptr;
         B.score_only = score_only;
+        B.coarse_head = coarse_head;
         B.n_draft_out = n_dout;
         B.draft_out_ids = n_dout ? on_rank(base, b0, s.d_dout) : nullptr;
         B.q_lens = on_rank(base, b0, s.d_q);

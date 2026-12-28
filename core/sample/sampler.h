@@ -84,6 +84,7 @@
 #include "host_ref.h"
 #include "vocab_view.h"
 
+#include <cmath>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -97,6 +98,41 @@ namespace rad {
 /* The row and its flags live in abi/rad_sample.h: they are an operand's wire format, read by
  * libref and by kernel plugins, which cannot include a core header. */
 using DeviceSampleParams = RadSampleParams;
+
+/* Whether the history stages run, shared by admission, request setup and step staging so they
+ * agree. As in llama.cpp, a window of 0 turns a stage off and DRY needs a base >= 1. DRY also
+ * requires a positive multiplier; a negative one would reward repetition. */
+inline bool penalties_on(const SamplingParams& sp) {
+    return sp.penalty_last_n != 0 &&
+           (sp.rep_penalty != 1.0f || sp.freq_penalty != 0.0f || sp.pres_penalty != 0.0f);
+}
+
+inline bool dry_on(const SamplingParams& sp) {
+    return sp.dry_multiplier > 0.0f && sp.dry_base >= 1.0f && sp.dry_penalty_last_n != 0;
+}
+
+/* The windowed no-repeat-ngram ban: n-gram length 0 is off (the request default). A window <= 0
+ * is legal and means the whole staged history, the un-windowed processor; it is not a separate
+ * switch, because the reference's windowed form is what the model ships and a ban with no window
+ * is still a ban. */
+inline bool ngram_ban_on(const SamplingParams& sp) {
+    return sp.ngram_ban_n > 0;
+}
+
+/* Whether a request with these parameters samples from a row's best candidates alone, whatever its
+ * grammar admits (RadBatch::coarse_head). The penalties, DRY and the n-gram ban move tokens from
+ * wherever they rank, and logprobs are normalised over the vocabulary.
+ *
+ * The draw itself must be cut to a few tokens by rank or by distance: top-k up to 128, or a min-p
+ * that keeps nothing more than ln 200 below the best logit (min-p 0.005 at temperature 1). With
+ * neither, a flat row gives weight to hundreds of tokens, and a coarse head misses some of those; a
+ * top-p alone does not change that. Inline, as is the above: the scheduler asks, and its tests link
+ * no sampler. */
+inline bool samples_best_only(const SamplingParams& sp) {
+    if (penalties_on(sp) || dry_on(sp) || ngram_ban_on(sp) || sp.n_probs >= 0) return false;
+    if (sp.greedy() || (sp.top_k > 0 && sp.top_k <= 128)) return true;
+    return sp.min_p > 0.0f && -std::log(sp.min_p) * (sp.temp_last ? 1.0f : sp.temp) < 5.3f;
+}
 
 /* ================================================================== configuration */
 
@@ -133,6 +169,15 @@ struct SamplerConfig {
     /* --draft-verify traversal: `mtp_trav_verify` replaces the row-wise verify behind the pick
      * (needs draft_coupling) and a per-row topology plane rides with the state plane. */
     bool    draft_verify_traversal = false;
+
+    /* The program's coarse head (Program::coarse_logits and beside it), when nothing in this
+     * deployment reads whole rows: declares `logits_refine`. */
+    rad_buf    coarse_logits = RAD_NULL_HANDLE;
+    rad_buf    coarse_hidden = RAD_NULL_HANDLE;
+    rad_weight coarse_exact  = RAD_NULL_HANDLE;
+    rad_buf    coarse_out    = RAD_NULL_HANDLE;   /* the logits buffer */
+    float      coarse_cap    = 0.0f;
+    int64_t    coarse_embd   = 0;
 };
 
 /* ================================================================== the driver */
@@ -224,8 +269,14 @@ public:
     /* Upload the staging and issue the chain. Rank thread, compute stream, no host sync.
      * `logits` is [n_seq, n_vocab_local]; `out_tokens` receives [n_seq] token ids. Under tensor
      * parallel the candidate merge (`sample_merge_topk`, or `row_topk_merge` fused with the
-     * top-k) runs between the top-k and the cuts; full logits are never gathered. */
-    int run(RadCtx* c, rad_buf logits, rad_buf out_tokens);
+     * top-k) runs between the top-k and the cuts; full logits are never gathered.
+     *
+     * With `coarse` (RadBatch::coarse_head) the model wrote the coarse head's scores and no
+     * logits: the chain starts by filling each row's best candidates in. */
+    int run(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool coarse = false);
+
+    /* Whether run() can start from the coarse head's scores. */
+    bool has_refine() const { return op_refine_ != RAD_NULL_HANDLE; }
 
     /* The emitted token's logprobs, once the step the last build_step staged has completed.
      * `row` must have been staged with SamplingParams::n_probs >= 0 and `token` is what was
@@ -350,6 +401,8 @@ private:
     int32_t* trav_stage_ = nullptr;           /* pinned, 2 words a sampled row */
     bool    trav_        = false;
     rad_op op_logprobs_  = RAD_NULL_HANDLE;   /* summary of the raw distribution */
+    rad_op op_refine_    = RAD_NULL_HANDLE;   /* the coarse head's best candidates, exactly */
+    rad_buf buf_refine_  = RAD_NULL_HANDLE;   /* their columns, [rows, kSampleCandidates] */
     rad_op op_lp_gather_ = RAD_NULL_HANDLE;   /* every rank's summary, under a split vocabulary */
 
     /* Device-side buffers, from the ordinary buffer plan. */

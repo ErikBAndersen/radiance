@@ -129,6 +129,7 @@ public:
     int         decl_name_map(const RadNameMap* m);
     int         declare_logits(rad_buf b);
     int         declare_scores(rad_buf hidden, rad_weight table);
+    int         declare_coarse_head(rad_buf coarse, rad_buf hidden, rad_weight lm_head, float cap);
     int         declare_pooled(rad_buf b);
     int         declare_plugin_words(int64_t max_words);
     int         declare_drafter(const RadDrafterDecl* d);

@@ -406,6 +406,14 @@ typedef struct RadBatch {
      * position and a sequence with no item has an empty range. On such a step mm_rows is null --
      * the rows replace no token -- and n_mm_rows is the total. Null otherwise. */
     const int32_t* mm_cu;
+
+    /* ---- appended after ABI 53 (the coarse head) */
+    /* Non-zero when the sampler reads no more than each logits row's best candidates and the
+     * program declared a coarse head (rad_declare_coarse_head). The plugin then issues the coarse
+     * head instead of its lm_head (and of the final softcap) and leaves the scores and the hidden
+     * rows in the declared buffers; the core computes the candidates' logits. Zero on every other
+     * step, and always for a program that declared none. */
+    int32_t coarse_head;
 } RadBatch;
 
 /* What a generator pass carries beside the step batch's own fields, which keep their meanings:

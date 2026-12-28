@@ -385,6 +385,32 @@ int Sampler::declare(RadBuilder* b, const SamplerConfig& cfg) {
         };
         op_logprobs_ = rad_decl_op(b, "sample_logprobs", p, vocab_parallel() ? 4 : 3, nullptr, 0);
     }
+    /* The coarse head's candidates: as many a row as the chain keeps, so sample_topk finds all it
+     * would take. The op names its buffers because the model's rows must live until it ran; the
+     * candidate list is its own. */
+    op_refine_ = RAD_NULL_HANDLE;
+    if (cfg_.coarse_logits && !vocab_parallel()) {
+        RadParam p[6] = {
+            RadParam{ "M", RAD_P_RANGE, 1, rows, nullptr },
+            RadParam{ "R", RAD_P_INT, (long long)ncand, 0, nullptr },
+            RadParam{ "n_vocab", RAD_P_INT, (long long)nv, 0, nullptr },
+            RadParam{ "n_embd", RAD_P_INT, (long long)cfg_.coarse_embd, 0, nullptr },
+            RadParam{ "dtype", RAD_P_STR, 0, 0, "bf16" },
+            RadParam{ "cap", RAD_P_F64, 0, 0, nullptr, cfg_.coarse_cap },
+        };
+        op_refine_ = rad_decl_op(b, "logits_refine", p, cfg_.coarse_cap > 0.0f ? 6 : 5,
+                                 &cfg_.coarse_exact, 1);
+        if (op_refine_ && rad_op_resolved(b, op_refine_)) {
+            buf_refine_ = decl("sampler.refine_idx", RAD_I32, rows, ncand, RAD_BUF_PERSIST);
+            if (!buf_refine_) return RAD_E_NOMEM;
+            const rad_buf rd[2] = { cfg_.coarse_hidden, cfg_.coarse_logits };
+            const rad_buf wr[2] = { buf_refine_, cfg_.coarse_out };
+            rad_op_reads(b, op_refine_, rd, 2);
+            rad_op_writes(b, op_refine_, wr, 2);
+        } else {
+            op_refine_ = RAD_NULL_HANDLE;
+        }
+    }
     if (vocab_parallel()) {
         /* Each rank summarises its own shard; rank 0 merges them on the host. Laid out side by
          * side, like the candidate pairs. */
@@ -494,26 +520,6 @@ void Sampler::stage_free() {
 Sampler::~Sampler() { stage_free(); }
 
 /* ================================================================== admission */
-
-/* Whether the history stages run, shared by admission, request setup and step staging so they
- * agree. As in llama.cpp, a window of 0 turns a stage off and DRY needs a base >= 1. DRY also
- * requires a positive multiplier; a negative one would reward repetition. */
-static bool penalties_on(const SamplingParams& sp) {
-    return sp.penalty_last_n != 0 &&
-           (sp.rep_penalty != 1.0f || sp.freq_penalty != 0.0f || sp.pres_penalty != 0.0f);
-}
-
-static bool dry_on(const SamplingParams& sp) {
-    return sp.dry_multiplier > 0.0f && sp.dry_base >= 1.0f && sp.dry_penalty_last_n != 0;
-}
-
-/* The windowed no-repeat-ngram ban: n-gram length 0 is off (the request default). A window <= 0
- * is legal and means the whole staged history, the un-windowed processor; it is not a separate
- * switch, because the reference's windowed form is what the model ships and a ban with no window
- * is still a ban. */
-static bool ngram_ban_on(const SamplingParams& sp) {
-    return sp.ngram_ban_n > 0;
-}
 
 int Sampler::check_request(const SamplingParams& sp, std::string* why) const {
     auto refuse = [&](const char* what, int st) {
@@ -1269,7 +1275,7 @@ int Sampler::build_greedy(int64_t n) {
     return RAD_OK;
 }
 
-int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
+int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens, bool coarse) {
     if (!declared_) return RAD_E_STATE;
     if (!c || !logits || !out_tokens) return RAD_E_INVAL;
     if (n_seq_ == 0) return RAD_OK;
@@ -1377,6 +1383,21 @@ int Sampler::run(RadCtx* c, rad_buf logits, rad_buf out_tokens) {
         std::memcpy(v, ops.begin(), ops.size() * sizeof(RadOperand));
         return rad_issue(c, op, v, (int)ops.size(), n_seq_);
     };
+
+    /* The coarse head's rows become logits first. The mask goes in here, where it decides which
+     * columns may be candidates: applied afterwards it could leave a constrained row with none. */
+    if (coarse) {
+        if (!op_refine_) return RAD_E_STATE;
+        RadOperand o_w{};
+        o_w.kind   = RAD_OPK_WEIGHT;
+        o_w.handle = cfg_.coarse_exact;
+        RAD_TRY(issue(op_refine_, { opd_rows(cfg_.coarse_hidden, n_seq_), o_w,
+                                    opd_rows(cfg_.coarse_logits, n_seq_),
+                                    any_mask ? o_params : opd_none(),
+                                    any_mask ? o_mask : opd_none(),
+                                    opd_rows(buf_refine_, n_seq_), o_logits }));
+        any_mask = false;
+    }
 
     /* The logprobs summary reads the raw logits, before any stage writes them in place. Only for
      * a build_step build with logprobs rows: a draft pass must not overwrite the summary rank 0

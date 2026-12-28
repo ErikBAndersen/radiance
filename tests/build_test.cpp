@@ -599,6 +599,42 @@ TEST(declare_scores_wants_a_table_that_covers_the_vocabulary) {
     CHECK_OK(b.declare_scores(hidden, padded));
 }
 
+/* declare_coarse_head binds the two-read output layer: the scores have the logits' shape and their
+ * own storage, the hidden rows as many rows. */
+TEST(declare_coarse_head_wants_the_logits_rows_and_columns) {
+    NEED_PLUGIN(reg)
+    RadModelMeta m = make_meta();
+    m.n_vocab = 8192;
+    Builder b(reg, m, make_ctx());
+    auto buf = [&](const char* name, uint32_t dtype, int64_t rows, int64_t cols, int kind) {
+        RadBufDecl d{};
+        d.dtype = dtype;
+        d.rank  = 2;
+        d.shape[0] = rows;
+        d.shape[1] = cols;
+        d.kind = kind;
+        d.domain = RAD_DOMAIN_DEVICE;
+        return b.decl_buffer(name, &d);
+    };
+    const rad_weight head = decl_w(b, "output", 8192, 4096);
+    const rad_buf hidden  = buf("hout", RAD_BF16, 16, 4096, RAD_BUF_TRANSIENT);
+    const rad_buf coarse  = buf("coarse", RAD_BF16, 16, 8192, RAD_BUF_PERSIST);
+    CHECK_EQ(b.declare_coarse_head(coarse, hidden, head, 0.0f), RAD_E_INVAL);   /* no logits yet */
+    CHECK_OK(b.declare_logits(buf("logits", RAD_F32, 16, 8192, RAD_BUF_TRANSIENT)));
+    CHECK_EQ(b.declare_coarse_head(buf("shared", RAD_BF16, 16, 8192, RAD_BUF_TRANSIENT), hidden,
+                                   head, 0.0f), RAD_E_INVAL);
+    CHECK(has(b.errors().back(), "persistent"));
+    CHECK_EQ(b.declare_coarse_head(buf("narrow", RAD_BF16, 16, 4096, RAD_BUF_PERSIST), hidden,
+                                   head, 0.0f), RAD_E_INVAL);
+    CHECK_EQ(b.declare_coarse_head(coarse, buf("few", RAD_BF16, 8, 4096, RAD_BUF_TRANSIENT), head,
+                                   0.0f), RAD_E_INVAL);
+    CHECK_EQ(b.declare_coarse_head(coarse, hidden, RAD_NULL_HANDLE, 0.0f), RAD_E_INVAL);
+    CHECK_OK(b.declare_coarse_head(coarse, hidden, head, 30.0f));
+    CHECK_EQ(b.program().coarse_logits, coarse);
+    CHECK_EQ(b.program().coarse_cap, 30.0f);
+    CHECK(!b.program().coarse_on);              /* the sampler decides */
+}
+
 TEST(no_schema_names_the_near_miss) {
     NEED_PLUGIN(reg)
     Builder b(reg, make_meta(), make_ctx());

@@ -431,6 +431,14 @@ public:
      * Zero when the plugin declared none. */
     rad_buf    score_hidden = 0;
     rad_weight score_table  = 0;
+    /* The coarse head (rad_declare_coarse_head): its scores, the hidden rows, the exact head and
+     * the softcap. `coarse_on` is set beside the sampler, when a kernel computes the candidates'
+     * logits and nothing in the deployment reads whole rows. */
+    rad_buf    coarse_logits = 0;
+    rad_buf    coarse_hidden = 0;
+    rad_weight coarse_exact  = 0;
+    float      coarse_cap    = 0.0f;
+    bool       coarse_on     = false;
     /* The step's pooled vectors (rad_declare_pooled): set only by an embedding program, which has
      * no logits buffer. */
     rad_buf pooled_buf = 0;

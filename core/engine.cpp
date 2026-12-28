@@ -1341,7 +1341,26 @@ int Engine::declare_sampler(int rank, RadBuilder* b, int64_t logits_width, bool 
     sc.draft_coupling = cfg_.draft_coupling;
     sc.draft_verify_block = cfg_.draft_verify_block;
     sc.draft_verify_traversal = cfg_.draft_verify_traversal;
+    /* The coarse head (rad_declare_coarse_head), unless this deployment reads whole rows itself
+     * (KL runs, calibration) or adds to a token's logit before the sampler (think-exit). */
+    Program& prog = static_cast<Builder*>(b)->program();
+    if (prog.coarse_logits && cfg_.tp == 1 && !cfg_.kld() && !cfg_.calib() &&
+        !cvec_.has_think_exit() && cfg_.control_vector_slots <= 0) {
+        sc.coarse_logits = prog.coarse_logits;
+        sc.coarse_hidden = prog.coarse_hidden;
+        sc.coarse_exact  = prog.coarse_exact;
+        sc.coarse_out    = prog.logits_buf;
+        sc.coarse_cap    = prog.coarse_cap;
+        sc.coarse_embd   = prog.buffers[prog.coarse_hidden].decl.shape[1];
+    }
     RAD_TRY(smp.declare(b, sc));
+    prog.coarse_on = smp.has_refine();
+    if (rank == 0 && !sizing && prog.coarse_logits)
+        RAD_INFO("output layer: %s", prog.coarse_on
+                 ? "the coarse head scores the vocabulary, the lm_head the best candidates; a "
+                   "request with penalties, DRY, an n-gram ban, logprobs or scores, or one that "
+                   "samples with neither top-k nor min-p, reads the whole lm_head"
+                 : "the whole lm_head every step; the coarse head has no use in this deployment");
 
     /* Where the chain writes the sampled ids. The engine declares it because rad-kbench drives the
      * same chain against its own buffer. PERSIST, since the step loop copies it back after the
@@ -1662,7 +1681,8 @@ void Engine::rank_loop(int index) {
                     if (b->draft_pass == 0 && !score_rows_.empty()) s = issue_scored_rows(r);
                     if (s >= 0 && b->draft_pass == 0 && !think_exit_rows_.empty())
                         s = issue_think_exit_rows(r);
-                    if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf);
+                    if (s >= 0) s = r.sampler.run(&r.ctx, r.program.logits_buf, r.tok_buf,
+                                                  b->draft_pass == 0 && b->coarse_head);
                     if (s < 0) {
                         RAD_ERR("rank %d step %d: sampler: %s", index, b->step, rad_strerror(s));
                         step_status_.store(s, std::memory_order_release);
