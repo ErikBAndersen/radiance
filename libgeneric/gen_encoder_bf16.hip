@@ -444,6 +444,32 @@ __global__ __launch_bounds__(kThreads) void unary_row_kernel(
     if (CH::on) gen_chain_done();
 }
 
+// The bf16 -> f16 narrowing over whole 16-byte steps, eight columns a thread, for the chained launch.
+// A chained launch waits with its wavefronts resident, and a workgroup per 256 columns of each row
+// puts 32 rows of 6656 at 6656 of them and 32 of 19968 at 19968, past what the card holds
+// (gen_cliff_rows): the launch in front then loses more than the chain saves. Here the launcher
+// bounds the grid and a workgroup walks the rest of its rows. Bit-identical to unary_row_kernel.
+constexpr uint32_t kNarrowVecThreads = 128, kNarrowVecWaves = 1024;   /* wave32 */
+template <class CH>
+__global__ __launch_bounds__(kNarrowVecThreads) void narrow_f16_vec8_kernel(
+    const uint16_t* __restrict__ x, uint16_t* __restrict__ y, uint32_t ng8, uint32_t x_ld,
+    uint32_t y_ld, uint32_t M) {
+    if constexpr (CH::on) gen_chain_wait_vec();
+    const uint32_t g = blockIdx.x * kNarrowVecThreads + threadIdx.x;
+    if (g < ng8)
+        for (uint32_t m = blockIdx.y; m < M; m += gridDim.y) {
+            const uint4 v = ((const uint4*)(x + (size_t)m * x_ld))[g];
+            const uint32_t d[4] = { v.x, v.y, v.z, v.w };
+            uint32_t o[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+                o[q] = (uint32_t)__builtin_bit_cast(uint16_t, (_Float16)bf2f((uint16_t)(d[q] & 0xFFFFu))) |
+                       ((uint32_t)__builtin_bit_cast(uint16_t, (_Float16)bf2f((uint16_t)(d[q] >> 16))) << 16);
+            ((uint4*)(y + (size_t)m * y_ld))[g] = make_uint4(o[0], o[1], o[2], o[3]);
+        }
+    if constexpr (CH::on) gen_chain_done();
+}
+
 // The f32 form: f32 in, f32 out or bf16 rounded once. Flat over the extent.
 __device__ __forceinline__ void st_act(float* p, float v) { *p = v; }
 __device__ __forceinline__ void st_act(uint16_t* p, float v) { *p = f32_to_bf16(v); }
@@ -1460,6 +1486,23 @@ extern "C" int gen_rad_cast_widen(const RadArgs* a, RadStream s) {
 }
 
 extern "C" int gen_rad_cast_f16(const RadArgs* a, RadStream s) {
+    const RadTensor* X = gen_opt(a, 0);
+    const RadTensor* Y = gen_opt(a, 1);
+    if (gen_geti_or(a, "chain", 0) != 0 && X && Y && X->dtype == RAD_BF16 && Y->dtype == RAD_F16) {
+        long long M, n, x_ld, y_ld;
+        GEN_NEED(rad_xy_rows(a, X, Y, &M, &n, &x_ld, &y_ld));
+        if (((n | x_ld | y_ld) & 7) == 0 && ((gen_addr(X) | gen_addr(Y)) & 15) == 0 &&
+            gen_chain_rows_ok(M)) {
+            const uint32_t ng8 = (uint32_t)n / 8;
+            const uint32_t gx = (ng8 + kNarrowVecThreads - 1) / kNarrowVecThreads;
+            const uint32_t most = std::max(kNarrowVecWaves / (gx * (kNarrowVecThreads / 32)), 1u);
+            const int rc = GEN_EMIT(s, narrow_f16_vec8_kernel<r4dchain>,
+                                    dim3(gx, std::min((uint32_t)M, most)), dim3(kNarrowVecThreads), 0,
+                                    (const uint16_t*)X->data, (uint16_t*)Y->data, ng8, (uint32_t)x_ld,
+                                    (uint32_t)y_ld, (uint32_t)M);
+            return rc != RAD_OK ? rc : enc_status(hip_rc());
+        }
+    }
     return rad_unary_dispatch(a, s, RAD_BF16, RAD_F16, gen_narrow_bf16_f16);
 }
 

@@ -18031,6 +18031,40 @@ static void add_rmsnorm_numeric(const Plugin& pl) {
         }
 }
 
+/* The chained narrowing takes eight columns a thread and bounds its grid; the plain launch is the reference. */
+static void cast_f16_chained_numeric(const Plugin& pl) {
+    const RadKernelInfo* r = find(pl, "cast_bf16_f16");
+    if (!r) { ok("cast_bf16_f16 chained vs plain", false, "row absent"); return; }
+    struct Case { int64_t M, n, ldx, ldy; };
+    for (const Case& c : { Case{32, 6656, 6656, 6656}, Case{17, 4096, 4096, 4096}, Case{32, 19968, 19968, 19968},
+                           Case{29, 19968, 20480, 19976}, Case{3, 1288, 1344, 1304}, Case{5, 645, 645, 645} }) {
+        std::vector<uint16_t> hx((size_t)(c.M * c.ldx)), h0((size_t)(c.M * c.ldy), 0x1234);
+        for (size_t i = 0; i < hx.size(); ++i) hx[i] = (uint16_t)st_mix32((uint32_t)i ^ 0xc457u);
+        for (uint16_t& v : hx) if ((v & 0x7f80) == 0x7f80 && (v & 0x7f)) v &= 0xff80;   /* no NaN payloads */
+        void* d_x = dput(hx), *dy[2] = { dalloc(h0.size() * 2), dalloc(h0.size() * 2) };
+        if (!d_x || !dy[0] || !dy[1]) { ok("cast_bf16_f16 chained alloc", false, "hipMalloc failed"); return; }
+        RadTensor tx = T(d_x, RAD_BF16, { c.M, c.n });
+        tx.stride[0] = c.ldx;
+        int rc = RAD_OK;
+        for (int k = 0; k < 2 && rc == RAD_OK; ++k) {
+            dput_into(dy[k], h0);
+            RadTensor ty = T(dy[k], RAD_F16, { c.M, c.n });
+            ty.stride[0] = c.ldy;
+            std::vector<RadParam> ps = { PI("M", c.M), PI("n", c.n), PS("from", "bf16"), PS("to", "f16") };
+            if (k) ps.push_back(PI("chain", 1));
+            rc = launch_row(r, { tx, ty }, ps);
+        }
+        std::vector<uint16_t> u(h0.size()), v(h0.size());
+        dget_into(dy[0], u); dget_into(dy[1], v);
+        size_t nd = 0, moved = 0;
+        for (size_t i = 0; i < u.size(); ++i) { nd += u[i] != v[i]; moved += v[i] != h0[i]; }
+        ok(("cast_bf16_f16 " + std::to_string(c.M) + "x" + std::to_string(c.n) + " chained is byte-identical to the plain launch").c_str(),
+           rc == RAD_OK && nd == 0 && moved > (size_t)(c.M * c.n) / 2,
+           "rc=" + std::to_string(rc) + ", differs " + std::to_string(nd) + ", moved " + std::to_string(moved));
+        dfree_all();
+    }
+}
+
 /* ---- act_mul's chained form, against the plain one --------------------------------------------
  *
  * Rows of whole 16-byte steps take eight columns a thread when chained: every activation, the
@@ -41318,6 +41352,7 @@ static void device_phase(const Plugin& pl) {
             check("attn_local_rel_bf16 numerics", down(dout, want.size()), want, 1e-2);
         }
     }
+    if (sel("cast_bf16_f16")) cast_f16_chained_numeric(pl);
     if (sel("cast_bf16_f16")) {
         /* Every value against rad_f32_to_f16 of the bf16 value, bit for bit: f16's normal range
          * (kept exactly), its subnormals (rounded to nearest even) and past 65504 (an infinity),
