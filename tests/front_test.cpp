@@ -1862,8 +1862,8 @@ TEST(virtual_to_ordinary_hot_reload_does_not_double_count_waiters) {
     front.detach("pool", 1000);
 }
 
-/* Audit 51 (50857d73): forward_waiting() SSE wait must honor req.closed and wake immediately
- * when the client disconnects while waiting for a cold model load, dropping waiting back to 0. */
+/* forward_waiting() SSE wait must honor req.closed and wake immediately when the client
+ * disconnects while waiting for a cold model load, dropping waiting back to 0. */
 TEST(forward_waiting_sse_wakes_immediately_when_client_disconnects) {
     Front front(TransportOptions{}, /*keepalive_ms=*/20);
     front.add("cold-sse", {}, /*load_timeout_ms=*/30000, false);
@@ -1962,7 +1962,8 @@ TEST(a_pool_card_states_the_widest_lora_slots_and_rank) {
 TEST(request_defaults_fill_what_a_request_leaves_out) {
     const std::string d = R"({"num_inference_steps":4,"guidance_scale":1.0,"size":"768x1024",)"
                           R"("loras":[{"name":"fast","weight":0.8}],"rebalance":"balanced",)"
-                          R"("latent_upscale":2.0,"upscale_refine_steps":3})";
+                          R"("sampler":"er_sde","scheduler":"simple",)"
+                          R"("latent_upscale":2.0,"upscale_refine_steps":3,"negative_prompt":"blurry"})";
     auto filled = [&](const char* path, const std::string& body) {
         HttpRequest q;
         q.method = "POST";
@@ -1977,6 +1978,9 @@ TEST(request_defaults_fill_what_a_request_leaves_out) {
     CHECK_EQ(b.value("size", ""), "768x1024");
     CHECK_EQ(b["loras"][0].value("name", ""), "fast");
     CHECK_EQ(b.value("rebalance", ""), "balanced");
+    CHECK_EQ(b.value("sampler", ""), "er_sde");
+    CHECK_EQ(b.value("scheduler", ""), "simple");
+    CHECK_EQ(b.value("negative_prompt", ""), "blurry");
     CHECK(!b.contains("latent_upscale"));
     CHECK(!b.contains("upscale_refine_steps"));
 
@@ -1986,6 +1990,8 @@ TEST(request_defaults_fill_what_a_request_leaves_out) {
     CHECK(!b.contains("guidance_scale"));
     CHECK(!b.contains("size"));
     CHECK(!b.contains("loras"));
+    CHECK_EQ(filled("/v1/images/generations", R"({"prompt":"x","negative_prompt":""})")
+                 .value("negative_prompt", "?"), "");
     CHECK_EQ(filled("/v1/images/generations", R"({"prompt":"x","loras":[]})")["loras"].size(), 0u);
     b = filled("/v1/images/edits", R"({"prompt":"x"})");
     CHECK(!b.contains("size"));
@@ -1994,6 +2000,8 @@ TEST(request_defaults_fill_what_a_request_leaves_out) {
     b = filled("/v1/videos", R"({"prompt":"x","target":{"aspect_ratio":"16:9"}})");
     CHECK(!b.contains("size"));
     CHECK(!b.contains("rebalance"));
+    CHECK_EQ(b.value("sampler", ""), "er_sde");
+    CHECK_EQ(b.value("scheduler", ""), "simple");
     CHECK_EQ(b.value("latent_upscale", 0.0), 2.0);
     CHECK_EQ(b.value("upscale_refine_steps", 0), 3);
     b = filled("/v1/videos", R"({"prompt":"x","latent_upscale":1})");
@@ -2092,6 +2100,196 @@ TEST(request_defaults_replace_the_recommended_ranges_on_the_card) {
     q.body = R"({"prompt":"x"})";
     Front::fill_defaults(&q, q.path, R"({"recommended_steps":[4,8]})");
     CHECK_EQ(q.body, R"({"prompt":"x"})");
+}
+
+/* /sessions cache keys on caller privilege so a privileged loopback listing never leaks into an
+ * unprivileged remote response, and DELETE /sessions invalidates the cached entry immediately. */
+TEST(sessions_cache_separates_privileged_from_unprivileged_and_invalidates_on_delete) {
+    struct SessionSched : FakeScheduler {
+        mutable std::atomic<int> list_calls{0};
+        std::atomic<bool> present{true};
+        int sessions(std::vector<SessionStat>* out, SessionOccupancy*) const override {
+            ++list_calls;
+            out->clear();
+            if (!present.load()) return 0;
+            SessionStat s;
+            s.id = 77;
+            s.model = "m";
+            s.label = "private-label";
+            s.n_tokens = 128;
+            s.bytes = 4096;
+            out->push_back(std::move(s));
+            return 1;
+        }
+        int release_session(const std::string& label, uint64_t id, int64_t,
+                            SessionReleased* out) override {
+            if (!present.load() || (label != "private-label" && id != 77)) return RAD_E_NOTFOUND;
+            present.store(false);
+            if (out) { out->sessions = 1; out->tokens = 128; }
+            return RAD_OK;
+        }
+    };
+    SessionSched sched;
+    Fixture model(Fixture::Tweak{[&](ServerOptions& o, Deps& d) {
+        o.model_id = "m";
+        d.sched = &sched;
+    }});
+    Front front(TransportOptions{}, 0);
+    front.add("m", {}, 5000, false);
+    front.attach("m", {}, model.srv.get());
+
+    auto get_sessions = [&](const char* peer, const char* host) {
+        HttpRequest q;
+        q.method = "GET";
+        q.path = "/sessions";
+        q.query["model"] = "m";
+        q.raw_peer = peer;
+        q.peer = peer;
+        q.headers["Host"] = host;
+        return front.forward(std::move(q));
+    };
+
+    /* Privileged loopback read populates the privileged cache slot. */
+    const HttpResponse r_priv = get_sessions("127.0.0.1:40000", "127.0.0.1:8000");
+    REQUIRE_EQ(r_priv.status, 200);
+    const json j_priv = json::parse(r_priv.body);
+    REQUIRE_EQ(j_priv["sessions"].size(), 1u);
+    CHECK_EQ(j_priv["sessions"][0]["id"].get<uint64_t>(), 77u);
+    CHECK_EQ(j_priv["sessions"][0].value("label", ""), "private-label");
+    CHECK_EQ(sched.list_calls.load(), 1);
+
+    /* Immediate unprivileged remote read must NOT hit the privileged cache slot. */
+    const HttpResponse r_rem = get_sessions("192.0.2.10:40000", "10.0.0.5:8000");
+    REQUIRE_EQ(r_rem.status, 200);
+    const json j_rem = json::parse(r_rem.body);
+    REQUIRE_EQ(j_rem["sessions"].size(), 1u);
+    CHECK_EQ(j_rem["sessions"][0]["id"].get<std::string>(), "session-1");
+    CHECK(!j_rem["sessions"][0].contains("label"));
+    CHECK_EQ(sched.list_calls.load(), 2);
+
+    /* Repeated privileged read hits the privileged cache without re-querying the scheduler. */
+    CHECK_EQ(get_sessions("127.0.0.1:40001", "127.0.0.1:8000").status, 200);
+    CHECK_EQ(sched.list_calls.load(), 2);
+
+    /* DELETE /sessions/<label> invalidates cached listings immediately. */
+    HttpRequest del;
+    del.method = "DELETE";
+    del.path = "/sessions/private-label";
+    del.query["model"] = "m";
+    del.raw_peer = "127.0.0.1:40002";
+    del.peer = del.raw_peer;
+    del.headers["Host"] = "127.0.0.1:8000";
+    REQUIRE_EQ(front.forward(std::move(del)).status, 200);
+
+    const HttpResponse r_after = get_sessions("127.0.0.1:40003", "127.0.0.1:8000");
+    REQUIRE_EQ(r_after.status, 200);
+    CHECK(json::parse(r_after.body)["sessions"].empty());
+    CHECK_EQ(sched.list_calls.load(), 3);
+    front.detach("m", 1000);
+}
+
+/* Duplicate top-level keys resolve last-key-wins to match JSON DOM parsing. */
+TEST(json_top_resolves_duplicate_keys_last_key_wins) {
+    size_t b = 0, e = 0;
+    {
+        const std::string s = R"({"model":"first","model":"second"})";
+        REQUIRE(json_top_string(s, "model", &b, &e));
+        CHECK_EQ(s.substr(b, e - b), "second");
+    }
+    CHECK(!json_top_string(R"({"model":"first","model":123})", "model", &b, &e));
+    {
+        const std::string s = R"({"model":123,"model":"second"})";
+        REQUIRE(json_top_string(s, "model", &b, &e));
+        CHECK_EQ(s.substr(b, e - b), "second");
+    }
+    {
+        const std::string s = R"({"stream":false,"stream":true})";
+        REQUIRE(json_top_value(s, "stream", &b, &e));
+        CHECK_EQ(s.substr(b, e - b), "true");
+    }
+    {
+        const std::string s = R"({"stream":true,"nested":{"stream":false}})";
+        REQUIRE(json_top_value(s, "stream", &b, &e));
+        CHECK_EQ(s.substr(b, e - b), "true");
+    }
+}
+
+/* Unversioned /images/generations and /images/edits routes receive request defaults too. */
+TEST(request_defaults_apply_on_unversioned_image_paths) {
+    const std::string d = R"({"num_inference_steps":6,"guidance_scale":2.5,"size":"512x512"})";
+    {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/images/generations";
+        q.body = R"({"prompt":"x"})";
+        Front::fill_defaults(&q, q.path, d);
+        const json b = json::parse(q.body);
+        CHECK_EQ(b.value("num_inference_steps", 0), 6);
+        CHECK_NEAR(b.value("guidance_scale", 0.0), 2.5, 1e-9);
+        CHECK_EQ(b.value("size", ""), "512x512");
+    }
+    {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/images/edits";
+        q.body = R"({"prompt":"x"})";
+        Front::fill_defaults(&q, q.path, d);
+        const json b = json::parse(q.body);
+        CHECK_EQ(b.value("num_inference_steps", 0), 6);
+        CHECK(!b.contains("size"));
+    }
+}
+
+/* Switching virtual pool members mid-wait keeps the original wait start time so wait_s neither
+ * skews by the second member's timeout nor underflows. */
+TEST(virtual_pool_handover_records_non_negative_wait_metric_across_timeouts) {
+    Fixture long_srv(Fixture::Tweak{[](ServerOptions& o, Deps&) { o.model_id = "long_m"; }});
+    Front front(TransportOptions{}, /*keepalive_ms=*/20);
+    front.add("short_m", {}, /*load_timeout_ms=*/500, false);
+    front.add("long_m", {}, /*load_timeout_ms=*/60000, false);
+    front.add("pool", {}, 500, false, { "short_m", "long_m" });
+    front.set_demand([](const std::string&) {});
+
+    HttpRequest req;
+    req.method = "POST";
+    req.path = "/v1/completions";
+    req.body = R"({"model":"pool","prompt":"hi","max_tokens":2,"stream":true})";
+    HttpResponse res = front.forward(std::move(req));
+    REQUIRE_EQ(res.status, 200);
+    REQUIRE(res.streaming());
+
+    std::string chunk;
+    REQUIRE(res.next(chunk));
+    CHECK(chunk.starts_with(": loading model "));
+
+    /* Hand over to the member with a much larger wait_ms while the first wait is in progress. */
+    front.attach("long_m", {}, long_srv.srv.get());
+    std::string rest;
+    while (res.next(chunk)) rest += chunk;
+    if (res.on_close) res.on_close(false);
+    long_srv.sched.join_all();
+    CHECK(rest.find("data:") != std::string::npos);
+
+    const Front::Activity a = front.activity("long_m");
+    CHECK_EQ(a.waits, (uint64_t)1);
+    CHECK(std::isfinite(a.wait_s));
+    CHECK(a.wait_s >= 0.0 && a.wait_s < 5.0);
+    front.detach("long_m", 1000);
+}
+
+/* Malformed declared capabilities JSON on a cold model does not throw on GET /v1/models. */
+TEST(malformed_declared_caps_json_does_not_throw_on_models) {
+    LoopbackFront lf;
+    Front& front = lf.front;
+    front.add("badcaps", {}, 100, false, {}, false, 0, false, "{not-valid-json");
+    REQUIRE(lf.start());
+    httplib::Client client = lf.client(2);
+    const auto list = client.Get("/v1/models");
+    REQUIRE(list && list->status == 200);
+    const json data = json::parse(list->body)["data"];
+    const json* c = find_card(data, "badcaps");
+    REQUIRE(c != nullptr);
+    CHECK(!c->contains("capabilities"));
 }
 
 RAD_TEST_MAIN()

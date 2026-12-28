@@ -959,8 +959,8 @@ struct FleetSwapHoldTestAccess {
         CHECK(res[0].keep);
     }
 
-    /* Audit 51 (50857d73): make_host_room() MUST NEVER unload parked models that are pinned,
-     * higher priority than `keep`, or `together` partners of `keep`. */
+    /* make_host_room() must never unload parked models that are pinned, higher priority than
+     * `keep`, or `together` partners of `keep`. */
     static void make_host_room_protects_pinned_high_priority_and_together_parked() {
         const std::string yaml =
             "groups:\n  pair: {together: [requester, partner]}\n"
@@ -1002,8 +1002,8 @@ struct FleetSwapHoldTestAccess {
         CHECK(exp->engine == nullptr);      /* expendable parked model unloaded */
     }
 
-    /* Audit 51 (50857d73): make_room() must refuse destructive emptying when another model holds
-     * an active Reservation touching the requested card. */
+    /* make_room() must refuse destructive emptying when another model holds an active Reservation
+     * touching the requested card. */
     static void make_room_refuses_empty_when_other_reservation_exists() {
         Fixture f;
         init_fixture("", &f);
@@ -1025,8 +1025,8 @@ struct FleetSwapHoldTestAccess {
         CHECK(f.primary->engine != nullptr);
     }
 
-    /* Audit 51 (50857d73): concurrent last_used_ns / on_ns updates ahead of `now` must not
-     * underflow uint64_t subtraction in ttl_tick() and prematurely evict live models. */
+    /* Concurrent last_used_ns / on_ns updates ahead of `now` must not underflow uint64_t
+     * subtraction in ttl_tick() and prematurely evict live models. */
     static void ttl_tick_survives_future_timestamps_without_underflow() {
         const std::string yaml =
             "models:\n"
@@ -1175,6 +1175,383 @@ struct FleetSwapHoldTestAccess {
         CHECK(fleet.exclusive_partner_yields(*a));
         CHECK(!fleet.exclusive_partner_yields(*b));
     }
+
+    /* A dense, KV-less generator under an explicit --placement layer_offload streams the tail of
+     * its layers: its statics are not a hard floor, so when the full statics overrun the card the
+     * fleet caps the claim to the card's usable VRAM -- the same shape as the kv_one cap above,
+     * for a model with no cache at all (spill_floor set, kv_one zero). */
+    static void grant_caps_a_layer_offload_generator_to_the_card() {
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) != RAD_OK || p.vram_bytes <= (4ll << 30)) {
+            radtest::skip("needs a device with >4 GiB reported VRAM");
+            return;
+        }
+        Fixture f;
+        init_fixture("", &f);
+        f.fleet->cards_ = { 0 };
+        /* Leave primary parked on card 0; a parked model holds no VRAM and must not block the
+         * cap when the generator's full statics push its claim past physical VRAM. */
+        f.primary->resident = false;
+        f.primary->parked = true;
+        f.primary->cards = { 0 };
+        f.secondary->warm.store(true);
+
+        /* The full statics of a generator whose arena and weights together overrun the card. */
+        const int64_t statics = p.vram_bytes + (8ll << 30);
+        const int64_t floor = (int64_t)(2ll << 30);   /* model-level weights + staging ring */
+        VramAsk ask;
+        ask.cards = { 0 };
+        ask.kv_fixed = 0;
+        ask.kv_one = 0;
+        ask.kv_ceiling = 0;
+        ask.need = statics + (2ll << 20);
+        ask.want = ask.need;
+        ask.spill_floor = floor;
+
+        VramGrant granted;
+        std::string why;
+        const int rc = f.fleet->grant(*f.secondary, ask, &granted, &why);
+        CHECK_EQ(rc, (int)RAD_OK);
+        CHECK(granted.common < ask.need);   /* capped below the full statics */
+        CHECK(granted.common >= floor);     /* the on-card minimum still fits */
+        CHECK(granted.common <= p.vram_bytes);
+        CHECK(!f.secondary->room_retry.load());
+    }
+
+    /* The same model with no spill_floor: its statics are a hard floor, and a claim past the
+     * card is refused instead of capped (unchanged for LLMs). */
+    static void grant_refuses_an_unspillable_generator_past_the_card() {
+        RadDeviceProps p{};
+        if (rad_dev_props(0, &p) != RAD_OK || p.vram_bytes <= (4ll << 30)) {
+            radtest::skip("needs a device with >4 GiB reported VRAM");
+            return;
+        }
+        Fixture f;
+        init_fixture("", &f);
+        f.fleet->cards_ = { 0 };
+        f.primary->starting.store(true);
+        f.secondary->warm.store(true);
+
+        const int64_t statics = p.vram_bytes + (8ll << 30);
+        VramAsk ask;
+        ask.cards = { 0 };
+        ask.need = statics + (2ll << 20);
+        ask.want = ask.need;
+
+        VramGrant granted;
+        std::string why;
+        const int rc = f.fleet->grant(*f.secondary, ask, &granted, &why);
+        CHECK_EQ(rc, (int)RAD_E_NOMEM);
+    }
+
+    static void reclaim_host_room_returns_false_without_deadlocking_when_room_mu_held() {
+        const std::string yaml =
+            "models:\n  primary:\n    model: /m/primary.rad\n  secondary:\n    model: /m/secondary.rad\n";
+        FleetConfig cfg;
+        REQUIRE_EQ(parse(yaml, "reclaim-no-deadlock.yaml", &cfg), RAD_OK);
+        Fleet fleet(cfg);
+        Fleet::Model* primary = fleet.find("primary");
+        REQUIRE(primary != nullptr);
+        Fleet::LoadBroker broker;
+        broker.f = &fleet;
+        broker.m = primary;
+
+        std::atomic<bool> locked{ false };
+        std::atomic<bool> release{ false };
+        std::thread holder([&] {
+            std::lock_guard<std::recursive_mutex> lk(fleet.room_mu_);
+            locked.store(true, std::memory_order_release);
+            while (!release.load(std::memory_order_acquire))
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        });
+        while (!locked.load(std::memory_order_acquire))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+        const int64_t huge = (int64_t)1 << 48;
+        CHECK(!broker.reclaim_host_room(huge, (int64_t)4 << 30));
+
+        release.store(true, std::memory_order_release);
+        holder.join();
+    }
+
+    static void make_host_room_protects_together_resident_partners() {
+        const std::string yaml =
+            "groups:\n"
+            "  req_pair: {together: [requester, partner]}\n"
+            "  vic_pair: {together: [vic_a, vic_b]}\n"
+            "models:\n"
+            "  requester:\n    model: /m/req.rad\n    priority: 5\n"
+            "  partner:\n    model: /m/part.rad\n    priority: 1\n"
+            "  vic_a:\n    model: /m/va.rad\n    priority: 1\n"
+            "  vic_b:\n    model: /m/vb.rad\n    priority: 1\n    pin: true\n"
+            "  expendable:\n    model: /m/exp.rad\n    priority: 1\n";
+        FleetConfig cfg;
+        REQUIRE_EQ(parse(yaml, "host-room-resident-together.yaml", &cfg), RAD_OK);
+        Fleet fleet(cfg);
+        for (const auto& e : cfg.models)
+            fleet.front_.add(e.name, {}, cfg.load_timeout_ms, false);
+
+        auto setup_resident = [&](const char* name) -> Fleet::Model* {
+            Fleet::Model* m = fleet.find(name);
+            if (!m) { CHECK(m != nullptr); return nullptr; }
+            m->engine = std::make_shared<Engine>(m->entry.cfg);
+            m->resident = true;
+            m->parked = false;
+            m->cards = { 0 };
+            m->on_ns = 1;
+            m->pinned.store(m->entry.pin, std::memory_order_release);
+            return m;
+        };
+        Fleet::Model* req     = fleet.find("requester");
+        Fleet::Model* partner = setup_resident("partner");
+        Fleet::Model* vic_a   = setup_resident("vic_a");
+        Fleet::Model* vic_b   = setup_resident("vic_b");
+        Fleet::Model* exp     = setup_resident("expendable");
+        REQUIRE(req != nullptr && partner != nullptr && vic_a != nullptr &&
+                vic_b != nullptr && exp != nullptr);
+
+        const int64_t huge = (int64_t)1 << 50;
+        (void)fleet.make_host_room(huge, req, /*force=*/true, /*unload_parked=*/true, /*take_busy=*/true);
+        CHECK(partner->engine != nullptr);
+        CHECK(vic_a->engine != nullptr);
+        CHECK(vic_b->engine != nullptr);
+        CHECK(exp->engine == nullptr);
+    }
+
+    static void reload_updates_headroom_clears_warm_and_blocks_plugin_opts_during_load() {
+        const std::string path = radtest::tmp_path("fleet-reload-headroom-warm.yaml");
+        const std::string base =
+            "memory: {gpu-headroom-mib: 128}\n"
+            "scheduler: {warm-up: true}\n"
+            "models:\n  primary:\n    model: /m/primary.rad\n";
+        FleetConfig cfg;
+        REQUIRE_EQ(parse(base, path, &cfg), RAD_OK);
+        cfg.path = path;
+        Fleet fleet(cfg);
+        fleet.front_.add("primary", {}, cfg.load_timeout_ms, false);
+        CHECK_EQ(fleet.headroom_.load(), 128 * kMiB);
+        {
+            std::lock_guard<std::mutex> lk(fleet.mu_);
+            fleet.warm_.push_back("primary");
+        }
+
+        /* Dry-run check refuses plugin-options validation while a load is in flight. */
+        fleet.loads_in_flight_.store(1);
+        FleetConfig nf;
+        const std::string err = fleet.check(
+            "plugin-options: {plug: {k: 1}}\nmodels:\n  primary:\n    model: /m/primary.rad\n",
+            path, &nf, /*dry_run=*/true);
+        fleet.loads_in_flight_.store(0);
+        CHECK(err.find("load is in flight") != std::string::npos);
+
+        const std::string updated =
+            "memory: {gpu-headroom-mib: 256}\n"
+            "scheduler: {warm-up: false}\n"
+            "models:\n  primary:\n    model: /m/primary.rad\n";
+        { std::ofstream(path) << updated; }
+        CHECK(fleet.reload().empty());
+        CHECK_EQ(fleet.headroom_.load(), 256 * kMiB);
+        {
+            std::lock_guard<std::mutex> lk(fleet.mu_);
+            CHECK(fleet.warm_.empty());
+        }
+        std::remove(path.c_str());
+    }
+
+    static void unload_clears_in_place_status_handles_bad_caps_and_hwmon_cache() {
+        Fixture f;
+        init_fixture("", &f);
+        f.primary->in_place = true;
+        CHECK(f.fleet->unload(*f.primary, 0, "test"));
+        CHECK(!f.primary->in_place);
+
+        /* Malformed cached capabilities must not cause status() to throw. */
+        f.fleet->front_.seed_caps("secondary", "{invalid json");
+        const json st = f.fleet->status(/*probe_idle_cards=*/false);
+        CHECK(st.is_object() && st.contains("models") && st["models"].is_array());
+
+        /* Cached hwmon path discovery produces identical telemetry across repeated reads. */
+        namespace fs = std::filesystem;
+        const fs::path root = fs::path(radtest::tmp_path("fleet-hwmon-cache-test"));
+        const fs::path hw = root / "hwmon" / "hwmon0";
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        fs::create_directories(hw, ec);
+        { std::ofstream(hw / "temp1_label") << "junction\n"; }
+        { std::ofstream(hw / "temp1_input") << "62000\n"; }
+        { std::ofstream(hw / "temp2_label") << "mem\n"; }
+        { std::ofstream(hw / "temp2_input") << "71000\n"; }
+        { std::ofstream(hw / "power1_average") << "185000000\n"; }
+        { std::ofstream(hw / "fan1_input") << "1800\n"; }
+        { std::ofstream(root / "pp_dpm_sclk") << "0: 500Mhz \n1: 2400Mhz *\n"; }
+
+        json o1 = json::object(), o2 = json::object();
+        card_telemetry(root.string(), f.fleet->hwmon_for(root.string()), o1);
+        card_telemetry(root.string(), f.fleet->hwmon_for(root.string()), o2);
+        CHECK_EQ(o1.dump(), o2.dump());
+        CHECK(o1["temp_c"].get<double>() == 62.0);
+        CHECK(o1["temp_mem_c"].get<double>() == 71.0);
+        CHECK(o1["power_w"].get<double>() == 185.0);
+        CHECK(o1["fan_rpm"].get<double>() == 1800.0);
+        CHECK(o1["sclk_mhz"].get<double>() == 2400.0);
+        CHECK_EQ(f.fleet->hwmon_cache_.size(), (size_t)1);
+        fs::remove_all(root, ec);
+    }
+
+    static void room_beside_busy_respects_forced_pin_and_priority() {
+        const std::string yaml =
+            "groups:\n  ex: {exclusive: [alpha, beta]}\n"
+            "models:\n"
+            "  alpha:\n    model: /m/alpha.rad\n    priority: 10\n"
+            "  beta:\n    model: /m/beta.rad\n    priority: 0\n";
+        FleetConfig cfg;
+        REQUIRE_EQ(parse(yaml, "room-beside-busy-forced.yaml", &cfg), RAD_OK);
+        Fleet fleet(cfg);
+        fleet.cards_ = { 0 };
+        fleet.auto_cards_ = { 0 };
+        fleet.inventory_[0] = { "gfx1100", "test", "", (int64_t)32 << 30 };
+        for (const auto& e : cfg.models)
+            fleet.front_.add(e.name, {}, cfg.load_timeout_ms, false);
+        Fleet::Model* alpha = fleet.find("alpha");
+        Fleet::Model* beta  = fleet.find("beta");
+        REQUIRE(alpha != nullptr && beta != nullptr);
+        alpha->engine = std::make_shared<Engine>(alpha->entry.cfg);
+        alpha->resident = true;
+        alpha->cards = { 0 };
+        alpha->charge = (int64_t)4 << 30;
+        alpha->card_charge = { { 0, (int64_t)4 << 30 } };
+        beta->claim = (int64_t)4 << 30;
+
+        const std::vector<CardRoom> rooms = { { 0, (int64_t)24 << 30 } };
+        /* Higher-priority exclusive partner cannot be forced out. */
+        CHECK(!fleet.room_beside_busy(*beta, &rooms));
+        /* Same priority but pinned cannot be forced out. */
+        alpha->entry.priority = 0;
+        alpha->entry.pin = true;
+        alpha->pinned.store(true, std::memory_order_release);
+        CHECK(!fleet.room_beside_busy(*beta, &rooms));
+        /* Same priority and unpinned can be forced out. */
+        alpha->entry.pin = false;
+        alpha->pinned.store(false, std::memory_order_release);
+        CHECK(fleet.room_beside_busy(*beta, &rooms));
+    }
+
+    static void make_room_does_not_evict_working_models_for_unfittable_need() {
+        Fixture f;
+        init_fixture("", &f);
+        f.fleet->cards_ = { 0 };
+        f.fleet->inventory_[0] = { "gfx1100", "test", "", (int64_t)32 << 30 };
+        f.primary->resident = true;
+        f.primary->parked = false;
+        f.primary->cards = { 0 };
+        f.primary->charge = (int64_t)16 << 30;
+        f.primary->card_charge = { { 0, (int64_t)16 << 30 } };
+
+        /* Request 40 GiB on a 32 GiB card: unfittable even if primary were evicted. */
+        std::string why;
+        const int rc = f.fleet->make_room(*f.secondary, { { 0, (int64_t)40 << 30 } }, &why);
+        CHECK_EQ(rc, (int)RAD_E_NOMEM);
+        CHECK(why.find("even after evicting every eligible model") != std::string::npos);
+        CHECK(f.primary->resident);
+        CHECK(!f.primary->parked);
+        CHECK(f.primary->engine != nullptr);
+    }
+
+    static void oom_fail_backs_off_exponentially_and_resets() {
+        FleetConfig cfg;
+        REQUIRE_EQ(parse("models:\n  q:\n    model: /m/q.rad\n", "oom-backoff.yaml", &cfg), RAD_OK);
+        Fleet fleet(cfg);
+        fleet.front_.add("q", {}, /*wait_ms=*/5, false);
+        Fleet::Model* m = fleet.find("q");
+        REQUIRE(m != nullptr);
+
+        auto retry_after_s = [&]() -> int64_t {
+            server::HttpRequest q;
+            q.method = "POST";
+            q.path = "/v1/chat/completions";
+            q.body = R"({"model":"q","messages":[{"role":"user","content":"hi"}]})";
+            const server::HttpResponse r = fleet.front_.forward(std::move(q));
+            CHECK_EQ(r.status, 503);
+            for (const auto& [k, v] : r.headers)
+                if (k == "Retry-After") return std::stoll(v);
+            return -1;
+        };
+
+        const int64_t expect_s[] = { 15, 30, 60, 120, 240, 240 };
+        for (int i = 0; i < 6; ++i) {
+            fleet.fail(*m, "out of vram", "insufficient_memory");
+            CHECK_EQ(m->oom_streak, i + 1);
+            const int64_t ra = retry_after_s();
+            CHECK(ra >= expect_s[i] - 1 && ra <= expect_s[i] + 1);
+        }
+
+        /* Non-OOM failure resets oom_streak back to 0 and uses the base 15 s cooldown. */
+        fleet.fail(*m, "transient error", "load_failed");
+        CHECK_EQ(m->oom_streak, 0);
+        const int64_t non_oom = retry_after_s();
+        CHECK(non_oom >= 14 && non_oom <= 16);
+
+        /* Resetting oom_streak (as successful load/restore does) restarts the ladder at 15 s. */
+        fleet.fail(*m, "oom again", "insufficient_memory");
+        CHECK_EQ(m->oom_streak, 1);
+        m->oom_streak = 0;
+        fleet.fail(*m, "fresh oom", "insufficient_memory");
+        CHECK_EQ(m->oom_streak, 1);
+        const int64_t after_reset = retry_after_s();
+        CHECK(after_reset >= 14 && after_reset <= 16);
+    }
+
+    static void undemanded_load_does_not_retry_loop() {
+        const std::string yaml =
+            "groups:\n  ex: {exclusive: [alpha, beta]}\n"
+            "models:\n"
+            "  alpha:\n    model: /m/alpha.rad\n"
+            "  beta:\n    model: /m/beta.rad\n";
+        FleetConfig cfg;
+        REQUIRE_EQ(parse(yaml, "undemanded-retry.yaml", &cfg), RAD_OK);
+        Fleet fleet(cfg);
+        fleet.fc_.load_timeout_ms = 5;
+        fleet.cards_ = { 0 };
+        fleet.auto_cards_ = { 0 };
+        fleet.inventory_[0] = { "gfx1100", "test", "", (int64_t)32 << 30 };
+        for (const auto& e : cfg.models)
+            fleet.front_.add(e.name, {}, /*wait_ms=*/5, false);
+
+        Fleet::Model* alpha = fleet.find("alpha");
+        Fleet::Model* beta  = fleet.find("beta");
+        REQUIRE(alpha != nullptr && beta != nullptr);
+
+        /* Exclusive partner alpha is actively loading (committed via starting), so beta yields
+         * during its guess room wait. */
+        alpha->op.store(Fleet::kLoad);
+        alpha->starting.store(true);
+        alpha->wait_since_ns.store(1);
+
+        /* With no demand on beta, load_op abandons cleanly without setting load_again. */
+        CHECK(!fleet.demanded(*beta));
+        fleet.load_op(*beta);
+        CHECK(!beta->load_again);
+        CHECK_EQ(beta->room_retries, 0);
+        CHECK(fleet.front_.activity("beta").state == server::Front::State::Cold);
+
+        /* Once beta is actively demanded, the same transient partner conflict schedules retry. */
+        {
+            std::lock_guard<std::mutex> lk(fleet.mu_);
+            fleet.admin_waits_["beta"] = 1;
+        }
+        CHECK(fleet.demanded(*beta));
+        fleet.load_op(*beta);
+        CHECK(beta->load_again);
+        CHECK_EQ(beta->room_retries, 1);
+
+        {
+            std::lock_guard<std::mutex> lk(fleet.mu_);
+            fleet.admin_waits_.clear();
+        }
+        beta->load_again = false;
+        alpha->starting.store(false);
+        alpha->op.store(Fleet::kIdle);
+    }
 };
 
 }  // namespace
@@ -1255,6 +1632,12 @@ TEST(grant_caps_oversized_kv_one_and_ignores_parked_models) {
 TEST(grant_does_not_retry_when_hard_floor_exceeds_card) {
     rad::fleet::FleetSwapHoldTestAccess::grant_does_not_retry_when_hard_floor_exceeds_card();
 }
+TEST(grant_caps_a_layer_offload_generator_to_the_card) {
+    rad::fleet::FleetSwapHoldTestAccess::grant_caps_a_layer_offload_generator_to_the_card();
+}
+TEST(grant_refuses_an_unspillable_generator_past_the_card) {
+    rad::fleet::FleetSwapHoldTestAccess::grant_refuses_an_unspillable_generator_past_the_card();
+}
 
 TEST(asymmetric_reservation_and_park_accounting) {
     rad::fleet::FleetSwapHoldTestAccess::asymmetric_reservation_and_park_accounting();
@@ -1262,6 +1645,82 @@ TEST(asymmetric_reservation_and_park_accounting) {
 
 TEST(exclusive_partner_yields_and_waiting_host_passing_on) {
     rad::fleet::FleetSwapHoldTestAccess::exclusive_partner_yields_and_waiting_host_passing_on();
+}
+
+TEST(reclaim_host_room_returns_false_without_deadlocking_when_room_mu_held) {
+    rad::fleet::FleetSwapHoldTestAccess::reclaim_host_room_returns_false_without_deadlocking_when_room_mu_held();
+}
+
+TEST(make_host_room_protects_together_resident_partners) {
+    rad::fleet::FleetSwapHoldTestAccess::make_host_room_protects_together_resident_partners();
+}
+
+TEST(reload_updates_headroom_clears_warm_and_blocks_plugin_opts_during_load) {
+    rad::fleet::FleetSwapHoldTestAccess::reload_updates_headroom_clears_warm_and_blocks_plugin_opts_during_load();
+}
+
+TEST(unload_clears_in_place_status_handles_bad_caps_and_hwmon_cache) {
+    rad::fleet::FleetSwapHoldTestAccess::unload_clears_in_place_status_handles_bad_caps_and_hwmon_cache();
+}
+
+TEST(room_beside_busy_respects_forced_pin_and_priority) {
+    rad::fleet::FleetSwapHoldTestAccess::room_beside_busy_respects_forced_pin_and_priority();
+}
+
+TEST(make_room_does_not_evict_working_models_for_unfittable_need) {
+    rad::fleet::FleetSwapHoldTestAccess::make_room_does_not_evict_working_models_for_unfittable_need();
+}
+
+TEST(oom_fail_backs_off_exponentially_and_resets) {
+    rad::fleet::FleetSwapHoldTestAccess::oom_fail_backs_off_exponentially_and_resets();
+}
+
+TEST(undemanded_load_does_not_retry_loop) {
+    rad::fleet::FleetSwapHoldTestAccess::undemanded_load_does_not_retry_loop();
+}
+
+TEST(queue_reserve_respects_card_hqds) {
+    using namespace rad::fleet;
+    /* 4-HQD RDNA 4 (gfx1201): 1 slot left for ROCr's internal compute queue -> 3 usable. */
+    const CardQueueLimits r4 = card_queue_limits(4, 0);
+    CHECK_EQ(r4.reserve, 3);
+    CHECK_EQ(r4.cap, 3);
+    CHECK_EQ(r4.keep, 3);
+
+    /* 8-HQD card: 7 usable, default keep stays 4. */
+    const CardQueueLimits q8 = card_queue_limits(8, 0);
+    CHECK_EQ(q8.reserve, 7);
+    CHECK_EQ(q8.cap, 7);
+    CHECK_EQ(q8.keep, 4);
+
+    /* 24-HQD card: default 8 unchanged. */
+    const CardQueueLimits q24 = card_queue_limits(24, 0);
+    CHECK_EQ(q24.reserve, 8);
+    CHECK_EQ(q24.cap, 23);
+    CHECK_EQ(q24.keep, 4);
+
+    /* Unknown backend (0 HQDs): legacy defaults preserved. */
+    const CardQueueLimits unk = card_queue_limits(0, 0);
+    CHECK_EQ(unk.reserve, kReserveQueues);
+    CHECK_EQ(unk.cap, kMaxQueuesAhead);
+    CHECK_EQ(unk.keep, kKeepQueues);
+
+    /* Explicit memory.queue-reserve overrides the HQD cap. */
+    const CardQueueLimits ov1 = card_queue_limits(4, 1);
+    CHECK_EQ(ov1.reserve, 1);
+    CHECK_EQ(ov1.cap, kMaxQueuesAhead);
+    CHECK_EQ(ov1.keep, 1);
+
+    const CardQueueLimits ov8 = card_queue_limits(4, 8);
+    CHECK_EQ(ov8.reserve, 8);
+    CHECK_EQ(ov8.cap, kMaxQueuesAhead);
+    CHECK_EQ(ov8.keep, 4);
+
+    /* Degenerate 1-HQD card never drops to 0. */
+    const CardQueueLimits q1 = card_queue_limits(1, 0);
+    CHECK_EQ(q1.reserve, 1);
+    CHECK_EQ(q1.cap, 1);
+    CHECK_EQ(q1.keep, 1);
 }
 
 RAD_TEST_MAIN()

@@ -95,6 +95,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace QWEN35_NS {
@@ -165,6 +166,14 @@ struct Model {
     bool trunk_i8 = false;
     /* The int8 trunk's scale group: 128, or 256 for IQ8R (linear_w8h_group). */
     int64_t trunk_g8 = RAD_SCALE_GROUP;
+    /* The trunk's linears, token table and head are stored in a Hadamard basis this many columns
+     * wide (ActQ::had; prism-ml's Ternary Bonsai 2), 0 for none; the signs of the hidden width,
+     * and the rotations at the two vocabulary edges. */
+    int64_t    had = 0;
+    rad_weight w_had_embd = 0;
+    std::vector<std::pair<int64_t, rad_weight>> had_sg;   /* one row of signs a width */
+    rad_op     op_embed_had = 0, op_head_had = 0;
+    rad_buf    b_mtp_hr = 0;
 
     /* the residual stream and the two vocabulary edges */
     rad_buf b_x = 0, b_hout = 0, b_logits = 0, b_proj_on = 0;
@@ -245,6 +254,7 @@ struct Model {
     rad_weight w_vw[MAX_VCLS] = {}, w_vs[MAX_VCLS] = {}, w_vi[MAX_VCLS] = {}, w_vrow = 0;
     int64_t    vcls_rows[MAX_VCLS] = {};
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_gather = 0, op_logits = 0;
+    bool   embed_ar_folded = false;
     /* Set by a plugin built over this one whose head answers a request from its words
      * (RadBatch::plugin_words): a `fill` of the logits rows that plugin declared. A step every
      * sampled row of which carries words then skips the lm_head and leaves those zero rows for the
@@ -289,6 +299,16 @@ static const int64_t kPipeMinRows = 1024;
 static int64_t pipe_rows(int64_t T) { return ((T + 1) / 2 + 63) / 64 * 64; }
 #endif
 
+#if QWEN35_W8A8 && !QWEN35_MOE
+/* The width of the Hadamard basis the container's trunk is stored in (descriptor w2a8_hadamard), 0
+ * for a container that names no such basis. */
+static int64_t hadamard_block(const RadModelMeta* meta) {
+    const char* fmt = rad_meta_gets(meta, "quantization_config.fmt", nullptr);
+    return fmt && !std::strcmp(fmt, "hadamard")
+               ? rad_meta_geti(meta, "quantization_config.hadamard_block", 0) : 0;
+}
+#endif
+
 /* Checks the container's statement of its format, since every mismatch is silent: a
  * `weight_block_size` of [64,64] against kernels that shift by 7 reads the right bytes with the
  * wrong gain, and e5m2 decoded as e4m3 gives merely implausible numbers. A container that states
@@ -302,6 +322,10 @@ static int check_format(const RadModelMeta* meta) {
     const char* method = rad_meta_gets(meta, "quantization_config.quant_method", nullptr);
     const char* fmt    = rad_meta_gets(meta, "quantization_config.fmt", nullptr);
 #if QWEN35_W8A8
+#if !QWEN35_MOE
+    /* Codes over an i8 table in prism-ml's Hadamard basis, which its GGUFs import as. */
+    if (hadamard_block(meta) > 0) return RAD_OK;
+#endif
     /* The format the convert stated (the recipe's --set keys); the trunk probe in declare() holds
      * the weights to it. */
     if (!method || std::strcmp(method, "w8a8") != 0 || !fmt || std::strcmp(fmt, "fwht128") != 0) {
@@ -342,6 +366,30 @@ static int check_format(const RadModelMeta* meta) {
 #endif
 #endif
 }
+
+#if !QWEN35_BF16
+/* The +-1 signs of an activation `n` wide in a trunk's Hadamard basis: the container's one row a
+ * width, declared once. */
+static rad_weight hadamard_signs(RadBuilder* b, Model& m, int64_t n) {
+    for (const auto& s : m.had_sg)
+        if (s.first == n) return s.second;
+    const char* wn = m.nm.f("hadamard.signs.%lld", (long long)n);
+    if (map_copy(b, wn, m.nm.ckpt("hadamard.signs.%lld", (long long)n)) < 0) return 0;
+    const rad_weight w = decl_w(b, wn, RAD_I8, { 1, n }, RAD_ACCESS_PER_TOKEN, RAD_SHARD_NONE,
+                                grp_model());
+    if (w) m.had_sg.emplace_back(n, w);
+    return w;
+}
+
+/* The codes of an activation a trunk linear reads: its E4M3 pair and, for an int8 trunk, the int8
+ * one; for a trunk in a Hadamard basis the rotated row and its int8 pair. */
+static int declare_act(RadBuilder* b, Model& m, ActQ& a, const char* name, int64_t n) {
+    if (!m.had)
+        return a.declare_qs(b, m.nm, m.g, name, n, 0, m.trunk_i8, true, m.trunk_g8);
+    const rad_weight sg = hadamard_signs(b, m, n);
+    return sg ? a.declare_had(b, m.nm, m.g, name, n, m.had, sg) : RAD_E_INVAL;
+}
+#endif
 
 /* The DFlash2 drafter: its geometry, KV group, buffers and block.
  *
@@ -588,7 +636,9 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     const int64_t q_dim    = g.q_dim();
     const int64_t kv_dim   = g.kv_dim();
     const int64_t v_dim    = gc.v_dim();
+#if !QWEN35_BF16
     const int64_t conv_dim = gc.conv_dim();
+#endif
 
     /* ---- the three KV groups. The attention cache is bf16 by default; `kv_dtype` follows it.
      *
@@ -660,6 +710,23 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * trunk, and this build serves only the rotated one its descriptor names. The probe maps the
      * weight through the layer's own LinearQ, which then does not map it again; the resize
      * before the layer loop keeps the layers sized here. */
+#if !QWEN35_MOE
+    m.had = hadamard_block(meta);
+    if (m.had) {
+        /* A rotation block and the sign rows have no slice, a calibration would tap inputs in the
+         * rotated basis, and a DFlash2 drafter reads the trunk's table and head as they are. */
+        const char* why = g.world > 1 ? "more than one card" : calib_requested ? "--calib-dir"
+                        : std::strstr(rad_meta_gets(meta, "draft.architectures", ""), "DFlash")
+                              ? "a DFlash2 drafter" : nullptr;
+        if (why) {
+            fprintf(stderr, "radiance: qwen35: a trunk stored in a %lld-wide Hadamard basis is not "
+                            "served with %s\n", (long long)m.had, why);
+            return RAD_E_UNSUPPORTED;
+        }
+        m.w_had_embd = hadamard_signs(b, m, g.n_embd);
+        if (!m.w_had_embd) return RAD_E_INVAL;
+    }
+#endif
     m.layers.resize((size_t)m.n_main);
     for (int64_t l = 0; l < m.n_main; ++l) {
         if (layer_is_full(m, l, interval)) continue;
@@ -670,7 +737,8 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
               nm.ckpt("%s.%lld.linear_attn.in_proj_z.weight", pre, (long long)l) }));
         RadEncoding enc{};
         m.trunk_i8 = weight_enc(b, nm.f("blk.%lld.ssm_inz.weight", (long long)l), &enc) &&
-                     (linear_is_w8h(enc) || linear_is_wnh(enc));
+                     (m.had ? linear_is_w8(enc) || linear_is_w8t(enc)
+                            : linear_is_w8h(enc) || linear_is_wnh(enc));
         if (m.trunk_i8) m.trunk_g8 = linear_w8h_group(enc);
         break;
     }
@@ -712,8 +780,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * (143 MiB) beside its 285 MiB bf16 buffer. */
     m.b_x       = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
     m.a_h.x     = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
-    RAD_ARCH_TRY(m.a_h.declare_qs(b, nm, g, "h", g.n_embd, 0, m.trunk_i8, true,
-                                   m.trunk_g8));
+    RAD_ARCH_TRY(declare_act(b, m, m.a_h, "h", g.n_embd));
 
     m.b_qg      = decl_b(b, nm.f("attn_qg"),  g.act_dtype, {g.max_tok, g.n_head, 2 * g.head_dim});
     m.b_k       = decl_b(b, nm.f("attn_k"),   g.act_dtype, {g.max_tok, kv_dim});
@@ -729,8 +796,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * it must not share storage with transients. */
     m.b_rope_cs = decl_b(b, nm.f("rope_cs"), RAD_F32, {rope_table_rows(g), m.n_rot},
                          RAD_BUF_PERSIST);
-    RAD_ARCH_TRY(m.a_attn.declare_qs(b, nm, g, "attn_out", q_dim, 0, m.trunk_i8, true,
-                                   m.trunk_g8));
+    RAD_ARCH_TRY(declare_act(b, m, m.a_attn, "attn_out", q_dim));
 
     /* `gdn_in` is conv_dim + v_dim, not in_dim: a and b have their own buffer because the
      * checkpoint keeps them bf16, while the fp8 output gate is the tail of this one
@@ -750,8 +816,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     /* Rank 3, as libr4d's scan and recurrent kernels require; the quantiser reads dim 0 as the
      * row. */
     m.a_go.x    = decl_b(b, nm.f("gdn_o"),    g.act_dtype, {g.max_tok, gc.n_head_v, gc.head_v});
-    RAD_ARCH_TRY(m.a_go.declare_qs(b, nm, g, "gdn_o", v_dim, 0, m.trunk_i8, true,
-                                   m.trunk_g8));
+    RAD_ARCH_TRY(declare_act(b, m, m.a_go, "gdn_o", v_dim));
 
 #if QWEN35_MOE
     /* ---- the routing geometry, read here so a refusal names the container's key. `n_ff` is
@@ -888,8 +953,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
 #else
     m.b_gate_up = decl_b(b, nm.f("gate_up"),  g.act_dtype, {g.max_tok, 2 * g.n_ff});
     m.a_ffn.x   = decl_b(b, nm.f("ffn"),      g.act_dtype, {g.max_tok, g.n_ff});
-    RAD_ARCH_TRY(m.a_ffn.declare_qs(b, nm, g, "ffn", g.n_ff, 0, m.trunk_i8, true,
-                                   m.trunk_g8));
+    RAD_ARCH_TRY(declare_act(b, m, m.a_ffn, "ffn", g.n_ff));
 #endif
 
 #if QWEN35_W8A8
@@ -899,20 +963,29 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
      * product write had_quant_act_i8g's codes themselves (ActQ::q8_rot) and those projections
      * declare no quantiser: one launch for q, k and v instead of three, and none before down. The
      * codes are the same bytes. Where the forms are not declared (the CPU kernels), each
-     * projection quantises its own input from the bf16 plane, as before. */
-    if (rad_op_declared(b, "rmsnorm_had_quant_i8g") &&
-        (g.world != 2 || rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")))
-        m.a_h.q8_fed = m.a_h.q8_rot = true;
+     * projection quantises its own input from the bf16 plane, as before.
+     *
+     * A trunk in a wider Hadamard basis (Model::had) keeps to the bf16 plane: its linears rotate
+     * and quantise their own inputs (LinearQ::op_had). */
+    auto feed_rotated = [&](ActQ& h, ActQ& attn) {
+        if (rad_op_declared(b, "rmsnorm_had_quant_i8g") &&
+            (g.world != 2 || rad_op_declared(b, "ar_rmsnorm_had_quant_i8g")))
+            h.q8_fed = h.q8_rot = true;
+        /* The gated attention's output, from its gate (gate_had_quant_i8g). */
+        if (rad_op_declared(b, "gate_had_quant_i8g") && rad_op_declared(b, "had_quant_act_i8g"))
+            attn.q8_fed = attn.q8_rot = true;
+    };
+    if (!m.had) {
+        feed_rotated(m.a_h, m.a_attn);
 #if !QWEN35_MOE
-    if (rad_op_declared(b, "gated_had_quant_i8g")) m.a_ffn.q8_fed = m.a_ffn.q8_rot = true;
+        if (rad_op_declared(b, "gated_had_quant_i8g")) m.a_ffn.q8_fed = m.a_ffn.q8_rot = true;
 #endif
-    /* The delta net's output likewise, from the decode conv fold's epilogue
-     * (gdn_conv_recurrent_update_had) and had_quant_act_i8g on the other rows (GdnQ::q_o). */
-    if (rad_op_declared(b, "gdn_conv_recurrent_update_had") && rad_op_declared(b, "had_quant_act_i8g"))
-        m.a_go.q8_fed = m.a_go.q8_rot = true;
-    /* And the gated attention's output, from its gate (gate_had_quant_i8g). */
-    if (rad_op_declared(b, "gate_had_quant_i8g") && rad_op_declared(b, "had_quant_act_i8g"))
-        m.a_attn.q8_fed = m.a_attn.q8_rot = true;
+        /* The delta net's output likewise, from the decode conv fold's epilogue
+         * (gdn_conv_recurrent_update_had) and had_quant_act_i8g on the other rows (GdnQ::q_o). */
+        if (rad_op_declared(b, "gdn_conv_recurrent_update_had") &&
+            rad_op_declared(b, "had_quant_act_i8g"))
+            m.a_go.q8_fed = m.a_go.q8_rot = true;
+    }
 #endif
 #endif
 
@@ -922,7 +995,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
     /* The auxiliary taps, only when the container carries the drafter and the deployment
      * speculates: one residual stream per tap, 100 MiB at a 2048-token chunk and five taps. `cast`
      * does the copy into a column slice (libr4d/r4d_rows.cpp). */
-    if (ctx->max_spec > 0) {
+    if (rad_ctx_draft_head(ctx)) {
         const char* da = rad_meta_gets(meta, "draft.architectures", "");
         if (da && std::strstr(da, "DFlash")) {
             m.n_taps = parse_layer_ids(
@@ -1036,6 +1109,14 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                                    RAD_INT("vocab_offset", g.vocab_off)),
                         RAD_WEIGHTS(m.w_tok)),
                     {}, {m.b_x});
+#if !QWEN35_BF16
+    /* A table stored in the trunk's Hadamard basis: the looked-up rows are rotated back. */
+    if (m.had) {
+        m.op_embed_had = decl_had_rotate(b, g.max_tok, g.n_embd, m.had, true, g.dtype,
+                                         m.w_had_embd, m.b_x, m.b_x);
+        if (!m.op_embed_had) return RAD_E_INVAL;
+    }
+#endif
     /* The encoder's rows overwrite the lookup before its reduction, which layer 0's norm folds
      * in at two ranks, so this is the only place for them (see MediaRows). */
     m.media = VisionTower::present(meta) && ctx->max_enc_patches > 0;
@@ -1089,6 +1170,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
             as.k_norm = nm.ckpt("%s.%lld.self_attn.k_norm.weight",    pre, (long long)l);
             as.o      = nm.ckpt("%s.%lld.self_attn.o_proj.weight",    pre, (long long)l);
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
+            if (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R) lay.attn.kv_block = 4;
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                           mix_fold, !fold_ar, mix_fold ? kArAny : kArNone,
                                           fold_ar));
@@ -1311,6 +1393,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         for (int t = 0; t < opt.n_whole_x; ++t) fold_at[n_fold_at++] = opt.whole_x[t];
         if (m.relay_layer >= 0) fold_at[n_fold_at++] = (int)m.relay_layer;
         LayerFold f = layer_fold(g, l, m.n_main, fold_at, n_fold_at, m.op_embed_ar != 0);
+        if (l == 0 && f.mix_ar_in == kArExact) m.embed_ar_folded = true;
         if (m.b_proj_on && ctx->cvec) {
             const bool steered      = HcProject::layer_active(ctx->cvec, l);
             const bool prev_steered = HcProject::layer_active(ctx->cvec, l - 1);
@@ -1333,6 +1416,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
             /* The rotated caches' rows are 4-token pages (the KV groups above). */
             if (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R) lay.attn.kv_block = 4;
             RAD_ARCH_TRY(rad_bind_layer_kv(b, (int)l, m.kv_full));
+            if (ctx->kv_dtype == RAD_I4R || ctx->kv_dtype == RAD_I6R) lay.attn.kv_block = 4;
             RAD_ARCH_TRY(lay.attn.declare(b, nm, g, (int)l, m.kv_full, m.n_rot, aw, as,
                                           f.mix_fold, false, f.mix_ar_in, f.mix_ar_out));
         } else {
@@ -1454,6 +1538,11 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
                                         RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
                              RAD_NOWEIGHTS),
                          {m.a_h.x}, {m.b_hout});
+        if (m.had) {
+            m.op_head_had = decl_had_rotate(b, g.max_logit_rows, g.n_embd, m.had, false, g.dtype,
+                                            m.w_had_embd, m.b_hout, m.b_hout);
+            if (!m.op_head_had) return RAD_E_INVAL;
+        }
 
         m.op_logits = m.n_vcls
             ? rw(b, RAD_OP(b, "logits_gemm_vocab",
@@ -1485,10 +1574,12 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         fprintf(stderr, "radiance: qwen35: MTP draft-head calibration cannot use a DFlash2 drafter\n");
         return RAD_E_UNSUPPORTED;
     }
-    const bool want_mtp = opt.lm_head && nextn > 0 && (g.max_spec > 0 || calib_mtp_layer) &&
+    const bool want_mtp = opt.lm_head && nextn > 0 && (rad_ctx_draft_head(ctx) || calib_mtp_layer) &&
                           !m.n_taps;
     const bool draft_q2 = want_mtp &&
-        mtp_draft_head_q2(b, nm.f("mtp.draft_head.weight"), nm.ckpt("lm_head.weight"));
+        mtp_draft_head_q2(b, nm.f("mtp.draft_head.weight"), nm.ckpt("lm_head.weight"),
+                          head_is_tied(meta)
+                              ? nm.ckpt("model.language_model.embed_tokens.weight") : nullptr);
     if (calib_mtp_layer && !draft_q2) {
         fprintf(stderr, "radiance: qwen35: MTP draft-head calibration requires a U2 "
                         "mtp.draft_head.weight\n");
@@ -1527,6 +1618,22 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
          * prefill. */
         AttnGatedQ::Wire tw_attn = aw; tw_attn.x = m.b_mtp_x;
         Ffn::Wire          tw_mlp  = mw; tw_mlp.x  = m.b_mtp_x;
+#if QWEN35_W8A8 && !QWEN35_MOE
+        /* The head's own linears are not in the trunk's basis: the same buffers, read as a
+         * rotated int8 trunk's are. */
+        if (m.had) {
+            for (ActQ* a : { &tw_attn.h, &tw_attn.attn, &tw_mlp.h, &tw_mlp.ffn }) {
+                a->had = 0;
+                a->had_sg = 0;
+                a->r = 0;
+            }
+            feed_rotated(tw_attn.h, tw_attn.attn);
+            feed_rotated(tw_mlp.h, tw_attn.attn);
+            if (rad_op_declared(b, "gated_had_quant_i8g"))
+                tw_mlp.ffn.q8_fed = tw_mlp.ffn.q8_rot = true;
+            m.b_mtp_hr = decl_b(b, nm.f("mtp_hr"), g.act_dtype, {g.max_logit_rows, g.n_embd});
+        }
+#endif
 
         MtpHead::Wire tw{};
         tw.src = m.a_h.x;   tw.hout = m.b_mtp_h; tw.logits = m.b_logits;
@@ -1534,6 +1641,7 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
         tw.dq = m.b_mtp_dq; tw.ds = m.b_mtp_ds;  tw.dsum = m.b_mtp_dsum;
         tw.dlog = m.b_mtp_dlog; tw.didx = m.b_mtp_didx; tw.dval = m.b_mtp_dval;
         tw.attn = tw_attn;  tw.mlp = tw_mlp;
+        tw.had = m.had;     tw.had_sg = m.w_had_embd; tw.hr = m.b_mtp_hr;
         tw.coupled = !calib_mtp_layer && ctx->draft_coupling != 0;
         if (calib_mtp_layer) {
             tw.calib_dir = ctx->calib_dir;
@@ -1620,7 +1728,13 @@ static int declare_trunk(RadBuilder* b, const RadModelMeta* meta, const RadBuild
 #if QWEN35_BF16
     rad_note(b, "weights and activations are bf16 (no trunk quantisation), read by gemm_nt");
 #else
-    if (m.trunk_i8) {
+    if (m.had) {
+        rad_note(b, "weights are stored in a %lld-wide Hadamard basis with input signs: int8 or "
+                    "narrower codes with a bf16 scale a [1 x 128], read by gemm_nt_q at i8a8; each "
+                    "linear's input is rotated by had_rotate and quantised to int8, once for the "
+                    "attention projections and once for the delta net's qkv and z",
+                 (long long)m.had);
+    } else if (m.trunk_i8) {
         rad_note(b, "weights are FWHT-128 rotated quantised weights (group=%lld), read by "
                     "gemm_nt_q against rotated int8 activations (i8a8h / w*a8i8h)",
                  (long long)m.trunk_g8);
@@ -1682,6 +1796,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
 /* The lm_head over the gathered rows: the one weight, or a vocabulary-weighted head's classes. */
 static void issue_logits(RadCtx* c, const Model& m, int n) {
+    if (m.op_head_had)
+        RAD_ISSUE_N(c, m.op_head_had, n, brows(m.b_hout, n), RAD_W(m.w_had_embd),
+                    brows(m.b_hout, n));
     if (!m.n_vcls) {
         RAD_ISSUE_N(c, m.op_logits, n, brows(m.b_hout, n), RAD_W(m.w_lm_head),
                     brows(m.b_logits, n));
@@ -1937,6 +2054,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
      * `h`; the head turns the rows it wants into a draft token or one more position of its own
      * attention history, by the sign of `draft_pass` (rad_block_mtp_q.h). Zero is a trunk step. */
     if (batch->draft_pass != 0) {
+        /* For DFlash2, positive is the query pass, proposing the whole block at once, and
+         * negative the context pass, turning the tokens the trunk just committed into the
+         * drafter's own K and V. DFlash2 uses its own rotary and does not read m.b_rope_cs. */
+        if (m.have_df) {
+            if (batch->draft_pass > 0) m.df.step(c, batch);
+            else                      m.df.context(c, batch);
+            return;
+        }
         /* Fill the drafter's own cos/sin rows first. A drafter pass runs past the committed end
          * (the MTP head's round k is at position head_i + k - 1), at rows the trunk step never
          * wrote; a stale row would silently cost acceptance only. A row depends only on its
@@ -1944,14 +2069,6 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (m.op_rope_cs && batch->n_tok <= qk_fuse_rows(m.g) && !rope_mixed(batch))
             RAD_ISSUE_N(c, m.op_rope_cs, batch->n_tok,
                         rope_pos1(batch, batch->n_tok), RAD_B(m.b_rope_cs));
-        /* For DFlash2, positive is the query pass, proposing the whole block at once, and
-         * negative the context pass, turning the tokens the trunk just committed into the
-         * drafter's own K and V. */
-        if (m.have_df) {
-            if (batch->draft_pass > 0) m.df.step(c, batch);
-            else                      m.df.context(c, batch);
-            return;
-        }
         if (!m.have_mtp) {
             rad_step_fail(c, "the batch asks for a drafter pass and no drafter is declared: the "
                              "container has neither an `mtp.` block nor a `draft.` one, or "
@@ -1974,6 +2091,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
               brows(m.b_x, batch->n_tok));
+    if (m.op_embed_had)
+        RAD_ISSUE(c, m.op_embed_had, brows(m.b_x, batch->n_tok), RAD_W(m.w_had_embd),
+                  brows(m.b_x, batch->n_tok));
     m.mrows.step(c, batch, m.b_x, batch->n_tok);
 #if QWEN35_BF16
     if (m.op_embed_ar)

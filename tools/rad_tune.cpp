@@ -73,12 +73,17 @@ void usage() {
  * allocation would free the buffer out from under a launch still reading it. */
 struct DevBuf {
     void* p = nullptr;
+    int   dev = -1;
     DevBuf() = default;
     DevBuf(const DevBuf&) = delete;
     DevBuf& operator=(const DevBuf&) = delete;
     DevBuf(DevBuf&&) = delete;
     DevBuf& operator=(DevBuf&&) = delete;
-    ~DevBuf() { if (p) rad_dev_free(p, RAD_MEM_DEVICE); }
+    ~DevBuf() {
+        if (!p) return;
+        if (dev >= 0) (void)rad_dev_set(dev);
+        rad_dev_free(p, RAD_MEM_DEVICE);
+    }
 };
 
 /* Maximum relative difference from the defaults. A different split-K count reorders the reduction
@@ -104,7 +109,15 @@ tune_candidates(const RadKernelInfo* k, const Geometry& g, int64_t* space_size,
     if (!k || k->n_tunables <= 0) return out;
 
     int64_t total = 1;
-    for (int i = 0; i < k->n_tunables; ++i) total *= (int64_t)k->tunables[i].n_values;
+    for (int i = 0; i < k->n_tunables; ++i) {
+        const int nv = k->tunables[i].n_values;
+        if (nv <= 0) { total = 0; break; }
+        if (total > (int64_t)kMaxCandidates / nv) {
+            total = (int64_t)kMaxCandidates + 1;
+            break;
+        }
+        total *= (int64_t)nv;
+    }
     if (space_size) *space_size = total;
     if (total <= 0 || total > (int64_t)kMaxCandidates) return out;
 
@@ -165,7 +178,7 @@ struct StreamSet {
 
 /* The RadArgs a rank's launch takes. The candidate's axes ride in `g` exactly as at issue, so the
  * kernel reads `sk` with rad_args_geti() like `M`. */
-void fill_args(const KernelRow& row, Rank& r, const Geometry& g, RadArgs* a) {
+void fill_args(Rank& r, const Geometry& g, RadArgs* a) {
     std::memset(a, 0, sizeof(*a));
     a->t = r.t.data();  a->n_t = (int)r.t.size();
     a->p = g.params();  a->n_p = g.n_params();
@@ -209,7 +222,7 @@ int launch_all(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g, i
     auto run = [&](Rank& r) {
         if (rad_dev_set(r.rank) < 0) return (int)RAD_E_DEVICE;
         RadArgs a;
-        fill_args(row, r, g, &a);
+        fill_args(r, g, &a);
         for (int k = 0; k < iters; ++k)
             if (const int s = row.info->launch(&a, r.stream); s < 0) return s;
         return (int)RAD_OK;
@@ -224,15 +237,8 @@ int launch_all(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g, i
     return RAD_OK;
 }
 
-/* Rank 0's OUT and INOUT bytes after one launch at `g`, which carries the candidate point as
- * ordinary parameters. Every candidate saw the same bytes on every rank, so a variant that
- * reorders a reduction, drops a peer's term, or writes the wrong slice differs from the defaults
- * here. */
-int capture_outputs(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g,
-                    const RadOpSchema* schema, const std::vector<OpdShape>& sh,
-                    std::vector<uint8_t>* out) {
-    /* Restore every INOUT/OUT buffer from r.host so each candidate sees identical inputs rather
-     * than the previous candidate's mutated INOUT bytes. */
+int restore_outputs(std::vector<Rank>& rs, const RadOpSchema* schema,
+                    const std::vector<OpdShape>& sh) {
     for (Rank& r : rs) {
         if (rad_dev_set(r.rank) < 0) return RAD_E_DEVICE;
         for (size_t k = 0; k < sh.size() && k < (size_t)schema->n_operands && k < r.buf.size(); ++k) {
@@ -243,6 +249,19 @@ int capture_outputs(const KernelRow& row, std::vector<Rank>& rs, const Geometry&
                 return RAD_E_STATE;
         }
     }
+    return RAD_OK;
+}
+
+/* Rank 0's OUT and INOUT bytes after one launch at `g`, which carries the candidate point as
+ * ordinary parameters. Every candidate saw the same bytes on every rank, so a variant that
+ * reorders a reduction, drops a peer's term, or writes the wrong slice differs from the defaults
+ * here. */
+int capture_outputs(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g,
+                    const RadOpSchema* schema, const std::vector<OpdShape>& sh,
+                    std::vector<uint8_t>* out) {
+    /* Restore every INOUT/OUT buffer from r.host so each candidate sees identical inputs rather
+     * than the previous candidate's mutated INOUT bytes. */
+    if (const int rr = restore_outputs(rs, schema, sh)) return rr;
     if (const int z = zero_scratch(rs)) return z;
     if (const int s = sync_all(rs)) return s;
     const int w = launch_all(row, rs, g, 1);
@@ -321,7 +340,9 @@ double max_rel_diff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b
  * the wait for the peer, and the wait happens on the card, so a rank timed alone would report a
  * local copy. */
 double time_point(const KernelRow& row, std::vector<Rank>& rs, const Geometry& g,
+                  const RadOpSchema* schema, const std::vector<OpdShape>& sh,
                   int reps, int iters, double* spread_pct) {
+    if (const int rr = restore_outputs(rs, schema, sh)) return (double)rr;
     if (const int z = zero_scratch(rs)) return (double)z;
 
     /* A warm-up launch; its status decides whether this candidate serves the shape at all. */
@@ -468,7 +489,6 @@ int main(int argc, char** argv) {
      * some kernel libraries refuse to size a windowed decode's scratch, so the
      * bands measured would not be the bands the served engine selects. */
     bool ctx_fell_back = false, ctx_unknown = false;
-    ctx.max_seqs = max_seqs;
     ctx.max_ctx  = tune_max_ctx(meta, max_ctx, &ctx_fell_back, &ctx_unknown);
     ctx.scope = "";
     if (ctx_unknown)
@@ -720,6 +740,7 @@ int main(int argc, char** argv) {
                 for (const KfDerived& d : derived)
                     if (d.k == k && d.from < k && !r.host[d.from].empty())
                         kf_derive(d, kop, tr.geom, r.host[d.from].data(), r.host[k].data());
+                r.buf[k].dev = r.rank;
                 r.buf[k].p = rad_dev_alloc(bytes, RAD_MEM_DEVICE);
                 if (!r.buf[k].p) {
                     skip_why[op + "  (no device memory for an operand on rank " +
@@ -752,9 +773,10 @@ int main(int argc, char** argv) {
                     ++skipped; ok = false; break;
                 }
                 RadArgs a;
-                fill_args(*row, r, tr.geom, &a);
+                fill_args(r, tr.geom, &a);
                 const int64_t need = row->info->scratch(&a);
                 if (need <= 0) continue;
+                r.scratch.dev = r.rank;
                 r.scratch.p = rad_dev_alloc(need, RAD_MEM_DEVICE);
                 if (!r.scratch.p) {
                     skip_why[op + "  (no device memory for the scratch it asks for)"]++;
@@ -782,7 +804,7 @@ int main(int argc, char** argv) {
         std::vector<double> best_us((size_t)n_var, -1.0), spread((size_t)n_var, 0.0);
         for (int v = 0; v < n_var; ++v) {
             double sp = 0;
-            best_us[(size_t)v] = time_point(*row, rs, gv[(size_t)v], reps, iters, &sp);
+            best_us[(size_t)v] = time_point(*row, rs, gv[(size_t)v], schema, sh, reps, iters, &sp);
             spread[(size_t)v] = sp;
         }
 

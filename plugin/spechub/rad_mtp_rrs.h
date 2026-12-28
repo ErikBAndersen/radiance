@@ -46,12 +46,7 @@
 #define RAD_MTP_RRS_KEY_TREE   0x4d54524545474d42ull   /* the draft's Gumbel stream */
 #define RAD_MTP_RRS_KEY_ACCEPT 0x41435054ull
 
-static inline RAD_RRS_HD uint64_t rad_mtp_rrs_mix(uint64_t z) {
-    z += 0x9e3779b97f4a7c15ull;
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
-    return z ^ (z >> 31);
-}
+static inline RAD_RRS_HD uint64_t rad_mtp_rrs_mix(uint64_t z) { return rad_spechub_mix(z); }
 
 /* The open-interval uniform of candidate `c` of draft node `node`: (seed, base) name the draft
  * stream (the request's seed and its pre-commit output length, which no later step reuses). */

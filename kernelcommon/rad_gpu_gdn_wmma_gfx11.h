@@ -161,8 +161,9 @@ __device__ __forceinline__ uint4 accPack(const float v[8], int lane) {
     uint32_t w[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float mine = hi ? v[i + 4] : v[i];   // the row this lane already holds
-        const float send = hi ? v[i] : v[i + 4];   // the row the partner is missing
+        const float vi = v[i], vi4 = v[i + 4];
+        const float mine = hi ? vi4 : vi;          // the row this lane already holds
+        const float send = hi ? vi : vi4;          // the row the partner is missing
         const float got  = halo::swap16(send);
         w[i] = hi ? halo::pk_bf16(got, mine) : halo::pk_bf16(mine, got);
     }
@@ -194,9 +195,10 @@ __device__ __forceinline__ uint4 accPackX(const float v[8], int lane) {
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) p[i] = __builtin_amdgcn_perm(r[2 * i + 1], r[2 * i], 0x07060302u);
-    const uint32_t k0 = hi ? p[2] : p[0], k1 = hi ? p[3] : p[1];      // kept
-    const uint32_t g0 = RAD_GFX11_XOR_LANE_U32<16>(hi ? p[0] : p[2]);      // got: the partner's kept
-    const uint32_t g1 = RAD_GFX11_XOR_LANE_U32<16>(hi ? p[1] : p[3]);
+    const uint32_t p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
+    const uint32_t k0 = hi ? p2 : p0, k1 = hi ? p3 : p1;                  // kept
+    const uint32_t g0 = RAD_GFX11_XOR_LANE_U32<16>(hi ? p0 : p2);          // got: the partner's kept
+    const uint32_t g1 = RAD_GFX11_XOR_LANE_U32<16>(hi ? p1 : p3);
     // {own, partner} below, {partner, own} above: low halves, then high halves.
     const uint32_t sl = hi ? 0x01000504u : 0x05040100u, sh = hi ? 0x03020706u : 0x07060302u;
     return make_uint4(__builtin_amdgcn_perm(g0, k0, sl), __builtin_amdgcn_perm(g0, k0, sh),

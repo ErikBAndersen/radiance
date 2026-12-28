@@ -419,7 +419,8 @@ static inline RAD_RRS_HD bool rad_mtp_trav_walk_tree(RadTravTree& t, uint64_t se
         --top;
         const int g = t.stack[top];
         const int j = t.ci[g];
-        const double isq = 1.0 / rad_mtp_trav_try_norm(t, g);
+        const double norm = rad_mtp_trav_try_norm(t, g);
+        const double isq = norm > 0.0 ? 1.0 / norm : 0.0;
         const double pold = t.p[g], sc = t.sc[g];
         double d[8];
         for (int k = 0; k < 8; ++k) {

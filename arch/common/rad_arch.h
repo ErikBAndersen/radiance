@@ -217,7 +217,7 @@ inline long long calib_target() {
 inline bool calib_write_host_to(const char* dir, const float* h, int64_t k, long long rows,
                                  const char* what, uint32_t domain, int rank) {
     if (!dir || !*dir || !h || k <= 0) return false;
-    char path[512], stage[512];
+    char path[512], stage[516];
     std::snprintf(path, sizeof path, "%s/gram.r%d.%s.bin", dir, rank, what);
     std::snprintf(stage, sizeof stage, "%s.tmp", path);
     FILE* f = std::fopen(stage, "wb");
@@ -280,18 +280,38 @@ inline bool calib_write_to(RadCtx* c, rad_buf b, int64_t k, long long rows, cons
  * lifetime, so a tap that copies a scratch back every pass runs at link speed. Null (and logged)
  * on failure. */
 inline float* calib_staging(RadCtx* c, int64_t bytes) {
+    struct StagingSlot {
+        void* ptr = nullptr;
+        int64_t bytes = 0;
+        StagingSlot() = default;
+        StagingSlot(const StagingSlot&) = delete;
+        StagingSlot& operator=(const StagingSlot&) = delete;
+        ~StagingSlot() { if (ptr) rad_dev_free(ptr, RAD_MEM_HOST_PINNED); }
+    };
     static std::mutex mu;
-    static std::map<int, std::pair<void*, int64_t>> per_slot;
     std::lock_guard<std::mutex> lk(mu);
-    std::pair<void*, int64_t>& s = per_slot[rad_slot(c)];
-    if (s.second >= bytes) return (float*)s.first;
-    if (s.first) rad_dev_free(s.first, RAD_MEM_HOST_PINNED);
-    s.first = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
-    s.second = s.first ? bytes : 0;
-    if (!s.first)
+    /* Initialize the device allocator/ledger statics before constructing `per_slot` so LIFO
+     * process-exit teardown destroys `per_slot` while `rad_dev_free` is still live. */
+    static const bool dev_ready = [] {
+        if (void* p = rad_dev_alloc(64, RAD_MEM_HOST_PINNED))
+            rad_dev_free(p, RAD_MEM_HOST_PINNED);
+        return true;
+    }();
+    (void)dev_ready;
+    static std::map<int, StagingSlot> per_slot;
+    StagingSlot& s = per_slot[rad_slot(c)];
+    if (s.bytes >= bytes) return (float*)s.ptr;
+    if (s.ptr) {
+        rad_dev_free(s.ptr, RAD_MEM_HOST_PINNED);
+        s.ptr = nullptr;
+        s.bytes = 0;
+    }
+    s.ptr = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
+    s.bytes = s.ptr ? bytes : 0;
+    if (!s.ptr)
         std::fprintf(stderr, "radiance: calibration could not pin %lld MiB of host staging on "
                              "rank %d\n", (long long)(bytes >> 20), rad_rank(c));
-    return (float*)s.first;
+    return (float*)s.ptr;
 }
 
 /* One Hessian per expert, for a routed expert's `down` projection. Its input is the expert's own
@@ -722,6 +742,7 @@ inline int map_transpose_slice(RadBuilder* b, const char* declared, const char* 
 /* Two stacked tensors, the same expert out of each, concatenated: gate and up into gate_up. */
 inline int map_slice_concat(RadBuilder* b, const char* declared,
                             std::initializer_list<const char*> src, int index, int dim = 0) {
+    if (src.size() > 8) return RAD_E_INVAL;
     RadNameMap m = map_base(declared, RAD_MAP_CONCAT);
     m.n_src = (int)src.size();
     int i = 0;
@@ -735,6 +756,7 @@ inline int map_slice_concat(RadBuilder* b, const char* declared,
  * instead of three, at the cost of placing q, k and v on different tiers. */
 inline int map_concat(RadBuilder* b, const char* declared, std::initializer_list<const char*> src,
                       int dim = 0) {
+    if (src.size() > 8) return RAD_E_INVAL;
     RadNameMap m = map_base(declared, RAD_MAP_CONCAT);
     m.n_src      = (int)src.size();
     int i = 0;
@@ -779,8 +801,13 @@ inline rad_op rw(RadBuilder* b, rad_op h,
                  std::initializer_list<rad_buf> reads,
                  std::initializer_list<rad_buf> writes) {
     if (h == RAD_NULL_HANDLE) return h;   /* an unresolved op has no liveness to declare */
-    rad_op_reads (b, h, reads.begin(),  (int)reads.size());
-    rad_op_writes(b, h, writes.begin(), (int)writes.size());
+    std::vector<rad_buf> rbuf, wbuf;
+    rbuf.reserve(reads.size());
+    for (rad_buf x : reads) if (x != RAD_NULL_HANDLE) rbuf.push_back(x);
+    wbuf.reserve(writes.size());
+    for (rad_buf x : writes) if (x != RAD_NULL_HANDLE) wbuf.push_back(x);
+    rad_op_reads (b, h, rbuf.data(), (int)rbuf.size());
+    rad_op_writes(b, h, wbuf.data(), (int)wbuf.size());
     return h;
 }
 
@@ -1502,9 +1529,17 @@ inline int geom_from(Geom& g, const RadModelMeta* m, const RadBuildCtx* c,
         }
     }
 
-    if (g.n_layer <= 0 || g.n_embd <= 0 || g.head_dim <= 0 || g.n_head_all <= 0 ||
-        g.n_head_kv_all <= 0 || g.n_ff_all <= 0 || g.n_vocab_all <= 0 || g.max_tok <= 0)
-        return RAD_E_INVAL;
+    for (const auto& [what, v] : { std::pair<const char*, int64_t>
+             { "layer count", g.n_layer }, { "hidden width", g.n_embd },
+             { "head width", g.head_dim }, { "attention head count", g.n_head_all },
+             { "KV head count", g.n_head_kv_all }, { "feed-forward width", g.n_ff_all },
+             { "vocabulary size", g.n_vocab_all } })
+        if (v <= 0) {
+            fprintf(stderr, "radiance: the model's %s is %lld; its config does not state it, or "
+                            "not under a key this version reads\n", what, (long long)v);
+            return RAD_E_INVAL;
+        }
+    if (g.max_tok <= 0) return RAD_E_INVAL;
     /* eps and theta are required, not defaulted: a wrong default yields fluent wrong text. */
     if (!(g.eps > 0.0f) || !(g.theta > 0.0f)) {
         fprintf(stderr, "radiance: container gives rms_eps=%g rope_theta=%g; both are required\n",
@@ -2089,6 +2124,9 @@ inline const char* drafter_layer_prefix(const RadModelMeta* meta) {
 inline int drafter_geom(Geom& dg, const Geom& target, const RadModelMeta* meta, const char* what,
                         bool kv_repl_ok = false, bool repl_layers = false) {
     dg = target;
+    dg.attn_world = dg.world;
+    dg.attn_rank  = dg.rank;
+    dg.attn_zero  = false;
     const char* pre = drafter_layer_prefix(meta);
     char key[160];
     auto k = [&](const char* name) {

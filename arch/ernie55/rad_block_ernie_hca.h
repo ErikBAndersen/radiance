@@ -112,8 +112,6 @@ struct ErnieHca {
         return { aw, heads, out };
     }
     /* When whole attention weights are loaded (`!sp.heads`) under an attention split (`sp.out`,
-     * e.g. TP3 with --shard-attn off), alias the head projections for M == 1 single-row decode. */
-    /* When whole attention weights are loaded (`!sp.heads`) under an attention split (`sp.out`,
      * e.g. TP3 with --shard-attn off), alias the head projections for M == 1 single-row decode.
      * Off under --deterministic so M == 1 decode and M > 1 verify keep identical reduction order. */
     static bool head_alias_ok(const Geom& g, bool block = false) {
@@ -259,7 +257,7 @@ struct ErnieHca {
         const bool rep_kv = sp.aw == g.world;
         attn_zero = g.attn_zero;
         head_sharded = sp.heads;
-        head_alias = head_alias_ok(g, c.block);
+        head_alias = !c.calib_gated && head_alias_ok(g, c.block);
         local_heads_1 = head_alias ? kHeads / sp.aw : kHeads;
         if (attn_zero) {
             ring_cap = c.ratio > 0 ? (c.ratio + g.max_spec) : 0;

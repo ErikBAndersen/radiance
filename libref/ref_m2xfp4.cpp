@@ -20,7 +20,6 @@
 #include <cstring>
 #include <vector>
 #include "ref_common.h"
-#include "ref_gemm.h"
 #include "ref_ops.h"
 #include "rad_host_planes.h"
 
@@ -58,7 +57,7 @@ bool m2_enc_planes(const RadEncoding* enc) {
  * copy of the activation, side by side in a row of `a` ([M, parts * K]) and of its scale
  * ([M, parts * K / 128]). 0 omits a bound. */
 int m2_gemm(const RadArgs* a) {
-    if (a->n_t < 5) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
     const RadTensor *A = &a->t[0], *B = &a->t[2], *Y = &a->t[4];
     const RadTensor *as_ = t_in(a, 1), *bs_ = t_in(a, 3);
     if (!A->data || !B->data || !Y->data) return RAD_E_INVAL;
@@ -84,30 +83,32 @@ int m2_gemm(const RadArgs* a) {
     const int64_t brs = row_stride(bs_, kb);
     const int64_t ys_r = row_stride(Y, N), ys_c = laststride(Y);
     const uint8_t* meta0 = (const uint8_t*)B->data + N * (K / 2);
-    REF_PAR_FOR(N)
-    for (int64_t n = 0; n < N; ++n) {
-        const uint8_t* codes = (const uint8_t*)B->data + n * (K / 2);
-        const uint8_t* meta  = meta0 + n * kb;
-        const uint8_t* expe  = (const uint8_t*)bs_->data + n * brs;
-        const int64_t  part  = n < e1 ? 0 : (n < e2 ? 1 : 2);
-        const int64_t  ak0   = part * K, sk0 = part * akb;   /* this part's copy of `a` */
-        /* The weight row decoded once, so the meta and exponent reads are not repeated per
-         * activation row. */
-        std::vector<float> w((size_t)K);
-        for (int64_t k = 0; k < K; ++k) {
-            const uint8_t c  = (uint8_t)((codes[k >> 1] >> (4 * (k & 1))) & 0xF);
-            const float cv   = mxfp4_elem_to_f32(c);
-            const float ev   = e8m0_to_f32(expe[k >> 5]);
-            const float km   = 1.0f + 0.25f * (float)((meta[k >> 5] >> (2 * ((k & 31) >> 3))) & 3);
-            w[(size_t)k]     = cv * ev * km;
-        }
-        for (int64_t m = 0; m < M; ++m) {
-            const int64_t ab = m * ars;
-            float acc = 0.0f;
-            for (int64_t k = 0; k < K; ++k)
-                acc += ldt(A, ab + (ak0 + k) * acs) * ldt(as_, m * srs + (sk0 + (k >> 7)) * scs) *
-                       w[(size_t)k];
-            stt(Y, m * ys_r + n * ys_c, acc);
+    REF_PAR_REGION(M * N * K) {
+        float* w = ws_get((size_t)K);
+        REF_FOR_STATIC
+        for (int64_t n = 0; n < N; ++n) {
+            const uint8_t* codes = (const uint8_t*)B->data + n * (K / 2);
+            const uint8_t* meta  = meta0 + n * kb;
+            const uint8_t* expe  = (const uint8_t*)bs_->data + n * brs;
+            const int64_t  part  = n < e1 ? 0 : (n < e2 ? 1 : 2);
+            const int64_t  ak0   = part * K, sk0 = part * akb;   /* this part's copy of `a` */
+            /* The weight row decoded once, so the meta and exponent reads are not repeated per
+             * activation row. */
+            for (int64_t k = 0; k < K; ++k) {
+                const uint8_t c  = (uint8_t)((codes[k >> 1] >> (4 * (k & 1))) & 0xF);
+                const float cv   = mxfp4_elem_to_f32(c);
+                const float ev   = e8m0_to_f32(expe[k >> 5]);
+                const float km   = 1.0f + 0.25f * (float)((meta[k >> 5] >> (2 * ((k & 31) >> 3))) & 3);
+                w[k]             = cv * ev * km;
+            }
+            for (int64_t m = 0; m < M; ++m) {
+                const int64_t ab = m * ars;
+                float acc = 0.0f;
+                for (int64_t k = 0; k < K; ++k)
+                    acc += ldt(A, ab + (ak0 + k) * acs) * ldt(as_, m * srs + (sk0 + (k >> 7)) * scs) *
+                           w[k];
+                stt(Y, m * ys_r + n * ys_c, acc);
+            }
         }
     }
     return RAD_OK;
@@ -202,6 +203,7 @@ static bool is_m2xfp4(const RadParam* p, int n_p) {
 }
 
 int ref_gemm_nt_q_m2(const RadArgs* a, RadStream s) {
+    if (!a) return RAD_E_INVAL;
     return is_m2xfp4(a->p, a->n_p) ? m2_gemm(a) : ref_gemm_nt_q(a, s);
 }
 

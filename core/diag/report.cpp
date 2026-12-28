@@ -109,7 +109,7 @@ std::string card_lines(const CardFacts& c) {
              c.bdf.c_str(), who.c_str(), c.gfx.empty() ? (c.vendor + ":" + c.pci_device).c_str() : c.gfx.c_str(),
              c.name.empty() ? "" : " ", c.name.empty() ? "" : ("\"" + c.name + "\"").c_str(),
              bytes_or_unknown(c.vram_total).c_str());
-    if (c.vram_visible > 0 && c.vram_visible != c.vram_total)
+    if (!c.integrated && c.vram_visible > 0 && c.vram_visible != c.vram_total)
         o += fmt(" (BAR %s)", humanb(c.vram_visible).c_str());
     o += fmt("  NUMA %d  driver %s%s%s\n", c.numa_node, or_unknown(c.driver).c_str(),
              c.drm.empty() ? "" : " ", c.drm.c_str());

@@ -1,0 +1,15 @@
+# qwen-image-2.1-bf16dit.recipe -- Qwen-Image 2.1 or 2.1-Turbo with IQ8R text encoder and bf16 DiT.
+#
+#   rad-convert <Qwen-Image-2.1 pipeline directory> --recipe data/recipes/qwen-image-2.1-bf16dit.recipe \
+#       -o qwen-image-2.1-bf16dit.rad
+#
+# Keeps the 7.1B DiT at the checkpoint's bf16 (better micro-detail and native runtime LoRA support
+# through gemm_nt) while quantising the 8B Qwen3-VL language model to rotated int8 (IQ8R), exactly
+# as qwen-image-2.1-iq8r.recipe quantises it. The vision tower, txt_in, img_in, timestep MLP,
+# shared modulation, norm_out, proj_out and VAE (cast from f32) stay bf16.
+
+te.blk.*.attn_qkv.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.attn_output.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_gate_up.weight          rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+te.blk.*.ffn_down.weight             rtn  codes=i8 group=256 scale=u8 scale2=bf16 block2=1x* transform=fwht128 clamp=sym rule=search
+vae.*                                cast dtype=bf16

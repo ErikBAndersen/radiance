@@ -917,14 +917,16 @@ extern "C" int r4d_try_attn_qsa_pair_ghq_i8(const RadArgs* a, RadStream stream) 
     if (r.num_seqs < kPairMinSeqs) return RAD_E_UNSUPPORTED;
 
     if (r.gqa == 4) {
-        const unsigned quads = (unsigned)((r.num_seqs + 3) / 4);
-        const unsigned gx    = (quads + kPairWaves - 1) / kPairWaves;
+        const uint32_t quads = (uint32_t)((r.num_seqs + 3) / 4);
+        const uint32_t gx0   = (quads + kPairWaves - 1) / kPairWaves;
+        const uint32_t gx    = r4d_cliff_rows(gx0, (uint32_t)r.kv_heads, kPairWaves);
         hipLaunchKernelGGL(r4d_attn_qsa_quad_ghq_i8_kernel,
                            dim3(gx, (unsigned)r.kv_heads, 1),
                            dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);
     } else {
-        const unsigned pairs = (unsigned)((r.num_seqs + 1) / 2);
-        const unsigned gx    = (pairs + kPairWaves - 1) / kPairWaves;
+        const uint32_t pairs = (uint32_t)((r.num_seqs + 1) / 2);
+        const uint32_t gx0   = (pairs + kPairWaves - 1) / kPairWaves;
+        const uint32_t gx    = r4d_cliff_rows(gx0, (uint32_t)r.kv_heads, kPairWaves);
         hipLaunchKernelGGL(r4d_attn_qsa_pair_ghq_i8_kernel,
                            dim3(gx, (unsigned)r.kv_heads, 1),
                            dim3(kPairWaves * 32), 0, (hipStream_t)stream, r);

@@ -48,7 +48,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ctx->shape_probe ? qwen4exp_fp8::probe_model : qwen4exp_fp8::g_model[slot];
     ClefHead& h = ctx->shape_probe ? probe_head : g_head[slot];
     h = ClefHead{};
-    m.op_logits_fill = clef_logits_fill(b, m.nm, m.g, m.b_logits);
+    m.op_logits_fill = clef_logits_fill(b, m.g, m.b_logits);
     if (!m.op_logits_fill) return RAD_E_INVAL;
     return h.declare(b, meta, ctx, m.nm, m.g, m.a_x.x, m.b_logits, m.w_lm_head, m.kv_full,
                      (int)m.g.n_layer + 256);
@@ -67,7 +67,14 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
-    return qwen4exp_fp8::probe(meta, out);
+    if (!meta || !out) return RAD_E_INVAL;
+    RAD_ARCH_TRY(qwen4exp_fp8::probe(meta, out));
+    /* A decision model runs no drafter, tree verify, or control vectors. */
+    out->draft_depth = 0;
+    out->draft_depth_fixed = 0;
+    out->tree_pays = 0;
+    out->control_vector_ok = 0;
+    return RAD_OK;
 }
 
 }  /* namespace clef4 */

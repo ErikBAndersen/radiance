@@ -1,18 +1,28 @@
-/* video_driver.cpp -- the video generator's pass driver (video_driver.h), the ticket a caller
- * waits on, and a request's shape and schedule (video.h). */
+/* video_driver.cpp -- the video generator's pass driver (video_driver.h) and a request's shape
+ * and schedule (video.h). */
 #include "video_driver.h"
 #include "gen.h"
 #include "rad_internal.h"
 #include "rad_plugin.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 
 namespace rad {
 namespace gen {
+
+namespace {
+/* Round-half-to-even integer division (num / den), for exact frame-to-audio rounding. */
+int64_t round_half_even_ratio(int64_t num, int64_t den) {
+    int64_t q = num / den;
+    const int64_t r2 = 2 * (num % den);
+    if (r2 > den || (r2 == den && (q & 1))) ++q;
+    return q;
+}
+}  /* namespace */
 
 /* ================================================================== shape and schedule */
 VideoShape video_shape(const RadVideoGenDecl& d, int32_t width, int32_t height, int32_t chunks) {
@@ -23,11 +33,8 @@ VideoShape video_shape(const RadVideoGenDecl& d, int32_t width, int32_t height, 
     s.lat_w = (int32_t)(width / d.latent_scale);
     /* round(frames / fps * audio_rate), ties to even as the reference's float round; with an
      * integer numerator and denominator a tie is exact. */
-    const int64_t num = (int64_t)s.frames * d.fps_den * d.audio_rate, den = d.fps_num;
-    int64_t q = num / den;
-    const int64_t r2 = 2 * (num % den);
-    if (r2 > den || (r2 == den && (q & 1))) ++q;
-    s.n_audio = (int32_t)q;
+    const int64_t num = (int64_t)s.frames * d.fps_den * d.audio_rate;
+    s.n_audio = (int32_t)round_half_even_ratio(num, d.fps_num);
     s.video_rows = (int64_t)s.lat_frames * (s.lat_h / d.patch) * (s.lat_w / d.patch);
     s.audio_rows = (d.audio_streams > 0 ? d.audio_streams : d.audio_channels) * (int64_t)s.n_audio;
     return s;
@@ -66,6 +73,23 @@ static std::vector<float> shifted_sigmas(double shift, int64_t n) {
     return s;
 }
 
+/* `n` evaluations of a ComfyUI scheduler over its flow table's 1000 base times (k + 1) / 1000, each
+ * shifted, then the terminal 0. The entries are picked before the shift, so both streams keep the
+ * same steps. */
+static std::vector<float> table_sigmas(double shift, int32_t n, int32_t scheduler) {
+    constexpr int64_t N = 1000;
+    std::vector<int64_t> ts;
+    if (scheduler == VIDEO_SCHED_SIMPLE)
+        for (int32_t i = 0; i < n; ++i) ts.push_back(N - 1 - (int64_t)(i * ((double)N / n)));
+    else
+        ts = scheduler == VIDEO_SCHED_BETA ? beta_timesteps(n, N, 0.6, 0.6)
+                                           : beta_timesteps(n, N, 0.5, 0.7);
+    std::vector<float> s;
+    for (const int64_t t : ts) s.push_back(shift_sigma(shift, (float)(t + 1) / (float)N));
+    s.push_back(0.0f);
+    return s;
+}
+
 /* A trained schedule: each rung taken to f32 and shifted, then the terminal 0. */
 static std::vector<float> rung_sigmas(double shift, const double* rungs, int32_t n) {
     std::vector<float> s;
@@ -97,7 +121,8 @@ static std::vector<float> flow_sigmas(const RadVideoGenDecl& d, int32_t n, int64
 }
 
 VideoSchedule video_schedule(const RadVideoGenDecl& d, int32_t steps, int64_t video_tokens,
-                             bool refine, double shift_video, double shift_audio) {
+                             bool refine, double shift_video, double shift_audio,
+                             int32_t scheduler) {
     /* A request's shift replaces the declaration's for form 0 and UniPC. */
     const double sv = shift_video > 0.0 ? shift_video : d.shift_video;
     const double sa = d.audio_channels == 0 ? sv
@@ -133,11 +158,47 @@ VideoSchedule video_schedule(const RadVideoGenDecl& d, int32_t steps, int64_t vi
         v.steps = d.n_rungs;
         return v;
     }
+    if (scheduler != VIDEO_SCHED_NORMAL) {
+        if (steps < 2) return v;
+        v.sig_v = table_sigmas(sv, steps - 1, scheduler);
+        v.sig_a = table_sigmas(sa, steps - 1, scheduler);
+        v.steps = (int32_t)v.sig_v.size() - 1;
+        return v;
+    }
     v.sig_v = shifted_sigmas(sv, steps);
     v.sig_a = shifted_sigmas(sa, steps);
     const size_t n = std::min(v.sig_v.size(), v.sig_a.size());
     v.steps = n > 0 ? (int32_t)(n - 1) : 0;
     return v;
+}
+
+/* ================================================================== samplers */
+static const char* const kVideoSamplers[RAD_SAMPLER_COUNT] = { "euler", "res_multistep", "unipc",
+                                                               "lcm", "dpmpp_2m", "er_sde" };
+static const char* const kVideoScheds[VIDEO_SCHED_COUNT] = { "normal", "simple", "beta",
+                                                             "beta_57" };
+
+const char* video_sampler_name(int32_t id) {
+    return id >= 0 && id < RAD_SAMPLER_COUNT ? kVideoSamplers[id] : "";
+}
+int32_t video_sampler_id(const std::string& name) {
+    for (int32_t i = 0; i < RAD_SAMPLER_COUNT; ++i) if (name == kVideoSamplers[i]) return i;
+    return -1;
+}
+const char* video_scheduler_name(int32_t id) {
+    return id >= 0 && id < VIDEO_SCHED_COUNT ? kVideoScheds[id] : "";
+}
+int32_t video_scheduler_id(const std::string& name) {
+    for (int32_t i = 0; i < VIDEO_SCHED_COUNT; ++i) if (name == kVideoScheds[i]) return i;
+    return -1;
+}
+
+uint32_t video_samplers(const RadVideoGenDecl& d, uint32_t stated) {
+    if (d.sched_kind == RAD_VIDEO_SCHEDULE_UNIPC) return 1u << RAD_SAMPLER_UNIPC;
+    return stated ? stated : (1u << RAD_SAMPLER_EULER) | (1u << RAD_SAMPLER_RES_MULTISTEP);
+}
+bool video_schedulers(const RadVideoGenDecl& d, uint32_t stated) {
+    return stated != 0 && d.n_rungs == 0;
 }
 
 /* ================================================================== sizing */
@@ -152,14 +213,6 @@ constexpr int64_t kEncGeomCap = 32;
  * overlap frames and audio overlap segments. */
 constexpr int64_t kContWeightsCap = 256;
 constexpr double kPi = 3.14159265358979323846;
-
-/* Round-half-to-even integer division (num / den), matching video_shape's exact audio rounding. */
-int64_t round_half_even_ratio(int64_t num, int64_t den) {
-    int64_t q = num / den;
-    const int64_t r2 = 2 * (num % den);
-    if (r2 > den || (r2 == den && (q & 1))) ++q;
-    return q;
-}
 
 int32_t audio_latents_of(const RadVideoGenDecl& d, int64_t frames) {
     if (d.audio_channels <= 0 || d.fps_num <= 0) return 0;
@@ -177,12 +230,14 @@ int64_t exact_audio_samples(const RadVideoGenDecl& d, int64_t frames) {
  * allocation and the VRAM budget. `ep` and `pd` are the vision tower's patches a pass and patch
  * width, 0 without one. */
 int64_t carve_video(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64_t pd,
-                    int64_t (*bytes)[2], int n) {
+                    int64_t enc_image_side, int64_t (*bytes)[2], int n) {
     /* A guided model's VCOND carries the negative prompt after the positive. */
     const int64_t prompts = d.guidance ? 2 : 1;
     /* A schedule's steps: a request's, at most max_steps, plus the refinement rungs an upscaling
      * request appends after them (video_schedule). */
     const int64_t sched_cap = (int64_t)d.max_steps + std::max<int32_t>(d.n_refine_rungs, 0);
+    const int64_t enc_img_px = enc_image_side > 0 ? enc_image_side * enc_image_side : 0;
+    const int64_t enc_px = std::max(d.max_enc_frames * d.max_enc_side * d.max_enc_side, enc_img_px);
     const int64_t want[] = {
         prompts * d.max_text * 4,   /* R_TOK */
         prompts * d.max_text * 4,   /* R_POS */
@@ -192,7 +247,7 @@ int64_t carve_video(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64
         16 * 4,                  /* R_SCHED */
         sched_cap * 4,           /* R_TV */
         sched_cap * 4,           /* R_TA */
-        4 * 4,                   /* R_SEED */
+        12 * 4,                  /* R_SEED: the request's, a step's own, er_sde's integers */
         4,                       /* R_LANE */
         4,                       /* R_FIRST */
         kSegCap * 4,             /* R_SEG */
@@ -203,7 +258,7 @@ int64_t carve_video(const RadVideoGenDecl& d, int64_t max_tok, int64_t ep, int64
         ep * pd * 2,             /* R_ENCPIX: [ep, pd] bf16 */
         4 * ep * 4,              /* R_ENCCRD: [4, ep] i32 */
         (ep + 2) * 4,            /* R_ENCCU */
-        d.max_enc_frames * d.max_enc_side * d.max_enc_side * 3 * 4,   /* R_ENCPX: f32 */
+        enc_px * 3 * 4,                                               /* R_ENCPX: f32 */
         d.max_enc_samples * d.audio_channels * 4,                     /* R_ENCSM: f32 */
         kEncGeomCap * 4,         /* R_ENCG */
         d.image_cond ? d.max_area * 3 * 2 : 0,   /* R_IMG: a first frame, bf16 */
@@ -237,7 +292,7 @@ int64_t VideoDriver::device_bytes(const Program& prog) {
     int64_t ep = 0, pd = 0;
     encoder_bounds(prog, &ep, &pd);
     int64_t b[R_N][2];
-    return carve_video(prog.video_gen, prog.ctx.max_tok, ep, pd, b, R_N);
+    return carve_video(prog.video_gen, prog.ctx.max_tok, ep, pd, prog.video_enc_image_side, b, R_N);
 }
 
 int VideoDriver::init(const Program& prog, PositionsFn positions,
@@ -246,6 +301,8 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
     if (!prog.is_video_generator()) return RAD_E_STATE;
     decl_  = prog.video_gen;
     long_  = prog.video_long;
+    samplers_ = video_samplers(decl_, prog.video_samplers);
+    schedulers_ = video_schedulers(decl_, prog.video_samplers);
     rungs_ = prog.vgen_str.rungs;
     decl_.rungs = rungs_.empty() ? nullptr : rungs_.data();
     name_  = prog.vgen_str.name;
@@ -273,7 +330,8 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
         return RAD_E_UNSUPPORTED;
     }
     int64_t b[R_N][2];
-    const int64_t total = carve_video(decl_, max_tok_, max_enc_, patch_dim_, b, R_N);
+    const int64_t total = carve_video(decl_, max_tok_, max_enc_, patch_dim_,
+                                      prog.video_enc_image_side, b, R_N);
     RAD_TRY(init_staging(b, total, ranks, "video generator"));
     frames_bytes_ = frames_bytes_of(decl_);
     audio_bytes_ = samples_of(decl_, (int32_t)(decl_.frames_per_chunk * decl_.max_chunks +
@@ -286,6 +344,7 @@ int VideoDriver::init(const Program& prog, PositionsFn positions,
     if (!frames_host_ || (audio_bytes_ > 0 && !audio_host_) || !duration_host_) {
         RAD_ERR("video generator: no pinned host memory for the outputs (%lld + %lld bytes)",
                 (long long)frames_bytes_, (long long)audio_bytes_);
+        fini();
         return RAD_E_NOMEM;
     }
     vout_.assign(ranks_.size(), VideoGenPass{});
@@ -369,9 +428,23 @@ int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, int32_
         return m.kind == VideoRefMedia::AUDIO || m.kind == VideoRefMedia::VIDEO_AUDIO ||
                m.kind == VideoRefMedia::GUIDE_AUDIO;
     };
+    auto valid_audio_buf = [&](const VideoRefMedia& m) -> bool {
+        if (m.enc_n < 1 || m.enc_channels < 1) return false;
+        if (d.audio_channels > 0 && m.enc_channels > d.audio_channels) return false;
+        if (m.enc_n > std::numeric_limits<int64_t>::max() / m.enc_channels) return false;
+        return m.enc_samples.size() == (size_t)(m.enc_n * m.enc_channels);
+    };
+    auto valid_video_buf = [&](const VideoRefMedia& m) -> bool {
+        if (m.enc_frames < 1 || m.enc_h < 1 || m.enc_w < 1) return false;
+        const int64_t area = (int64_t)m.enc_h * m.enc_w;
+        if (area <= 0 || area > std::numeric_limits<int64_t>::max() / 3) return false;
+        if (m.enc_frames > std::numeric_limits<int64_t>::max() / (area * 3)) return false;
+        return m.enc_pixels.size() == (size_t)(m.enc_frames * area * 3);
+    };
     /* A picture's or video's latent frames or a soundtrack's latents, -1 for media refused. */
     auto latents_for_audio = [&](int64_t n_samples, int32_t ch) -> int64_t {
-        if (d.max_enc_samples <= 0 || n_samples < 1) return -1;
+        if (d.max_enc_samples <= 0 || n_samples < 1 || ch < 1 ||
+            (d.audio_channels > 0 && ch > d.audio_channels)) return -1;
         const int64_t in[4] = { n_samples, 0, 0, ch };
         if (enc_geom_(RAD_GEN_PASS_AENCODE, in, eg, kEncGeomCap) < 0) return -1;
         return eg[12];
@@ -379,7 +452,7 @@ int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, int32_
     auto latents = [&](const VideoRefMedia& m) -> int64_t {
         const bool audio = is_audio(m);
         if (audio ? d.max_enc_samples <= 0 : d.max_enc_side <= 0) return -1;
-        if (audio ? m.enc_samples.empty() : m.enc_pixels.empty()) return -1;
+        if (audio ? !valid_audio_buf(m) : !valid_video_buf(m)) return -1;
         const int64_t in[4] = { audio ? m.enc_n : m.enc_frames, audio ? 0 : m.enc_h,
                                 audio ? 0 : m.enc_w, audio ? m.enc_channels : 3 };
         const int32_t kind = audio ? RAD_GEN_PASS_AENCODE : RAD_GEN_PASS_VENCODE;
@@ -428,7 +501,7 @@ int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, int32_
         if (m.kind == VideoRefMedia::GUIDE_AUDIO) {
             if (seen_guide) return no("a request carries one song guide");
             seen_guide = true;
-            if (d.max_enc_samples <= 0 || m.enc_samples.empty()) return refused(m);
+            if (d.max_enc_samples <= 0 || !valid_audio_buf(m)) return refused(m);
             const double per_frame = (double)d.audio_rate * (double)d.fps_den / (double)d.fps_num;
             if (m.frame < 0 || m.frame >= total_f)
                 return no("'" + m.name + "' starts at frame " + std::to_string(m.frame) +
@@ -561,7 +634,7 @@ int VideoDriver::plan_refs(Job& j, const VideoRequest& r, int32_t frames, int32_
 
 /* A step's packed sequence with the request's references in, at geometry `g`. */
 int VideoDriver::lay_out(const RadVideoGeom& g, const std::vector<int32_t>& tab, Pack* out,
-                         std::string* why) const {
+                         std::string* why, bool* row_overflow) const {
     auto no = [&](const std::string& w) {
         if (why) *why = w;
         return RAD_E_INVAL;
@@ -571,10 +644,12 @@ int VideoDriver::lay_out(const RadVideoGeom& g, const std::vector<int32_t>& tab,
     if (rows <= 0 || n_seg < 2 || n_mod < 3 || n_mod % 2 == 0 || n_seg > kSegCap ||
         n_mod > 2 * kSegCap)
         return no("the model cannot lay these references out");
-    if (rows > max_tok_)
+    if (rows > max_tok_) {
+        if (row_overflow) *row_overflow = true;
         return no("a step with these references is " + std::to_string(rows) + " rows and a pass "
                   "carries " + std::to_string(max_tok_) + "; ask for a shorter or smaller video, "
                   "or fewer references");
+    }
     out->rows = rows;
     out->seg.assign((size_t)n_seg, 0);
     out->mod.assign((size_t)n_mod, 0);
@@ -599,7 +674,10 @@ int VideoDriver::plan_small_keys(Job& j, const VideoRequest& r, std::string* why
         if (it.kind != RAD_ENC_KEYFRAME) continue;
         const VideoRefMedia& m = r.refs[(size_t)it.ref];
         const int64_t in[4] = { m.enc_frames, m.small_h, m.small_w, 3 };
-        if (m.small_pixels.size() != (size_t)m.enc_frames * m.small_h * m.small_w * 3 ||
+        if (m.enc_frames < 1 || m.small_h < 1 || m.small_w < 1 ||
+            (int64_t)m.small_h * m.small_w > std::numeric_limits<int64_t>::max() / 3 ||
+            m.enc_frames > std::numeric_limits<int64_t>::max() / ((int64_t)m.small_h * m.small_w * 3) ||
+            m.small_pixels.size() != (size_t)((int64_t)m.enc_frames * m.small_h * m.small_w * 3) ||
             d.enc_ratio < 1 || m.small_h % d.enc_ratio || m.small_w % d.enc_ratio ||
             m.small_h / d.enc_ratio != j.geom_small.lat_h ||
             m.small_w / d.enc_ratio != j.geom_small.lat_w ||
@@ -622,7 +700,7 @@ int VideoDriver::plan_small_keys(Job& j, const VideoRequest& r, std::string* why
 
 /* Window `win_idx`'s shape: geometry, rows, positions, packed refs, schedule and upscale split. */
 int VideoDriver::shape_window(Job& j, const VideoRequest& r, int32_t win_idx, int32_t steps,
-                              bool update_ticket, std::string* why) {
+                              bool update_ticket, std::string* why, bool* row_overflow) {
     const RadVideoGenDecl& d = decl_;
     auto no = [&](const std::string& w) {
         if (why) *why = w;
@@ -638,14 +716,18 @@ int VideoDriver::shape_window(Job& j, const VideoRequest& r, int32_t win_idx, in
     j.geom.lat_w = s.lat_w;
     j.geom.n_audio = s.n_audio;
     j.rows = j.geom.n_text + s.audio_rows + s.video_rows;
-    if (j.rows > max_tok_)
+    if (j.rows > max_tok_) {
+        if (row_overflow) *row_overflow = true;
         return no("a step of this video is " + std::to_string(j.rows) + " rows and a pass "
                   "carries " + std::to_string(max_tok_) + "; ask for a shorter or smaller video");
+    }
     const int64_t nr = positions_(RAD_VPOS_STEP, &j.geom, nullptr, 0);
     const int64_t nd = positions_(RAD_VPOS_DECODE, &j.geom, nullptr, 0);
-    if (nr != j.rows || nd <= 0 || nd > max_tok_)
+    if (nr != j.rows || nd <= 0 || nd > max_tok_) {
+        if (nd > max_tok_ && row_overflow) *row_overflow = true;
         return no("the model lays this video out in " + std::to_string(nr) + " step rows and " +
                   std::to_string(nd) + " decoder rows, which this server cannot run");
+    }
     j.dec_rows = nd;
     j.pos.assign((size_t)(3 * nr), 0.0f);
     if (positions_(RAD_VPOS_STEP, &j.geom, j.pos.data(), nr) != nr)
@@ -653,7 +735,7 @@ int VideoDriver::shape_window(Job& j, const VideoRequest& r, int32_t win_idx, in
     RAD_TRY(plan_refs(j, r, s.frames, win_idx, why));
     j.pack = Pack{};
     j.pack_small = Pack{};
-    if (!j.ref_tab.empty()) RAD_TRY(lay_out(j.geom, j.ref_tab, &j.pack, why));
+    if (!j.ref_tab.empty()) RAD_TRY(lay_out(j.geom, j.ref_tab, &j.pack, why, row_overflow));
     /* The schedule follows the upscale's split, which needs the small size first. A continuation
      * window runs at the full size throughout: its small steps could only be conditioned on the
      * previous window's small latents, which the refine moves away from the final ones the
@@ -666,8 +748,19 @@ int VideoDriver::shape_window(Job& j, const VideoRequest& r, int32_t win_idx, in
         video_small_size(d, r.width, r.height, r.upscale, &sw, &sh);
         first_tokens = video_shape(d, sw, sh, chunks).video_rows;
     }
-    j.sched = video_schedule(d, steps, first_tokens, own_refine, r.shift_video, r.shift_audio);
+    j.sched = video_schedule(d, steps, first_tokens, own_refine, r.shift_video, r.shift_audio,
+                             r.scheduler);
     if (j.sched.steps < 1) return no("the schedule has no steps");
+    /* er_sde's log SNR is infinite at sigma 1: ComfyUI's offset_first_sigma_for_snr, at each
+     * stream's shift. */
+    if (r.sampler == RAD_SAMPLER_ER_SDE) {
+        auto offset = [&](std::vector<float>& sig, double asked, double own) {
+            if (sig[0] >= 1.0f)
+                sig[0] = flow_percent_to_sigma(asked > 0.0 ? asked : own, 1.0e-4);
+        };
+        offset(j.sched.sig_v, r.shift_video, d.shift_video);
+        if (d.audio_channels > 0) offset(j.sched.sig_a, r.shift_audio, d.shift_audio);
+    }
     int32_t first_w = r.width, first_h = r.height;
     int32_t tk_small_w = 0, tk_small_h = 0, tk_refine = 0;
     bool has_upscale_ticket = false;
@@ -718,7 +811,7 @@ int VideoDriver::shape_window(Job& j, const VideoRequest& r, int32_t win_idx, in
         j.pos_small.assign((size_t)(3 * ns), 0.0f);
         if (positions_(RAD_VPOS_STEP, &j.geom_small, j.pos_small.data(), ns) != ns)
             return no("the model could not lay the small size out");
-        if (!j.ref_tab.empty()) RAD_TRY(lay_out(j.geom_small, j.ref_tab, &j.pack_small, why));
+        if (!j.ref_tab.empty()) RAD_TRY(lay_out(j.geom_small, j.ref_tab, &j.pack_small, why, row_overflow));
         if (!j.ref_tab.empty() && j.ref_tab[1] > 0) RAD_TRY(plan_small_keys(j, r, why));
         j.split = evals - refine;
         j.factor = (float)(((double)r.width / sw + (double)r.height / sh) / 2.0);
@@ -731,7 +824,7 @@ int VideoDriver::shape_window(Job& j, const VideoRequest& r, int32_t win_idx, in
     }
     if (!r.image.empty()) {
         if (!d.image_cond) return no("this model cannot start from a picture");
-        if (r.image.size() != (size_t)first_w * first_h * 3)
+        if (win_idx == 0 && r.image.size() != (size_t)first_w * first_h * 3)
             return no("the first frame is not " + std::to_string(first_w) + "x" +
                       std::to_string(first_h) + " RGB");
     }
@@ -836,10 +929,9 @@ int VideoDriver::plan_windows(Job& j, const VideoRequest& r, int32_t total_chunk
         bool row_overflow = false;
         for (int32_t w = (int32_t)j.windows.size() - 1; w >= 0; --w) {
             std::string w_why;
-            if (shape_window(j, r, w, steps, false, &w_why) < 0) {
+            if (shape_window(j, r, w, steps, false, &w_why, &row_overflow) < 0) {
                 ok = false;
                 last_why = w_why;
-                row_overflow = w_why.find("carries " + std::to_string(max_tok_)) != std::string::npos;
                 break;
             }
             total_steps += j.sched.steps;
@@ -898,15 +990,27 @@ int VideoDriver::submit(std::unique_ptr<VideoRequest> r, std::string* why) {
         if (m.kind == VideoRefMedia::IMAGE && !r->media)
             return no("'" + m.name + "' is a reference picture and the prompt does not show it");
     if (r->media) {
-        int64_t n_patch = 0;
+        int64_t n_patch = 0, n_seg = 0, n_rows = 0;
         for (const mm::Placed& p : r->media->items) {
-            if ((int64_t)p.tok + (int64_t)p.item->expand.size() > T)
+            if (!p.item) return no("a prompt media entry is missing its item");
+            if (p.tok < 0 || (int64_t)p.tok + (int64_t)p.item->expand.size() > T)
                 return no("a reference's placeholder run is placed past the end of the prompt");
             n_patch += p.item->n_patch;
+            n_seg += p.item->n_seg;
+        }
+        for (const mm::RopeLayout::Run& run : r->media->rope.runs) {
+            if (run.n < 0 || run.tok < 0 || (int64_t)run.tok + run.n > T)
+                return no("a reference's rotary run falls outside the prompt");
+            n_rows += run.n;
         }
         if (n_patch > max_enc_)
             return no("the pictures are " + std::to_string(n_patch) + " patches; this model "
                       "encodes at most " + std::to_string(max_enc_) + " in one pass");
+        if (n_seg > max_enc_ + 1)
+            return no("the pictures have " + std::to_string(n_seg) + " encoder segments; this "
+                      "model stages at most " + std::to_string(max_enc_ + 1));
+        if (n_rows > d.max_text)
+            return no("the prompt's media rows exceed the prompt staging limit");
     }
     const int64_t max_chunks = std::max(d.max_chunks, long_.max_long_chunks);
     if (r->chunks != 0 && (r->chunks < d.min_chunks || r->chunks > max_chunks))
@@ -934,9 +1038,11 @@ int VideoDriver::submit(std::unique_ptr<VideoRequest> r, std::string* why) {
 
     const bool unipc = d.sched_kind == RAD_VIDEO_SCHEDULE_UNIPC;
     if (r->sampler == -1) r->sampler = unipc ? RAD_SAMPLER_UNIPC : RAD_SAMPLER_EULER;
-    if (unipc ? r->sampler != RAD_SAMPLER_UNIPC
-              : r->sampler != RAD_SAMPLER_EULER && r->sampler != RAD_SAMPLER_RES_MULTISTEP)
+    if (r->sampler < 0 || r->sampler >= RAD_SAMPLER_COUNT || !(samplers_ & (1u << r->sampler)))
         return no("this model does not support the requested sampler");
+    if (r->scheduler < 0 || r->scheduler >= VIDEO_SCHED_COUNT ||
+        (r->scheduler != VIDEO_SCHED_NORMAL && !schedulers_))
+        return no("this model does not support the requested scheduler");
     auto j = std::make_unique<Job>();
     if (d.audio_channels == 0 && r->shift_audio != 0.0)
         return no("this model has no soundtrack schedule");
@@ -1087,7 +1193,8 @@ void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_to
         V.t_video = dptr<float>(ri, R_TV);
         V.t_audio = dptr<float>(ri, R_TA);
         V.step = j.step;
-        V.sampler = j.req->sampler;
+        V.sampler = j.req->sampler == RAD_SAMPLER_DPMPP_2M ? RAD_SAMPLER_RES_MULTISTEP
+                                                           : j.req->sampler;
         V.sched = dptr<float>(ri, R_SCHED);
         V.pos = dptr<float>(ri, R_ROPE);
         V.seed = dptr<uint32_t>(ri, R_SEED);
@@ -1099,7 +1206,7 @@ void VideoDriver::base_batches(const Job& j, const RadVideoGeom& g, int64_t n_to
         V.ref_tab = j.ref_tab.empty() ? nullptr : j.ref_tab.data();
         V.guidance_h = j.guidance;
         V.guidance = dptr<float>(ri, R_GUIDE);
-        V.has_image = !j.req->image.empty();
+        V.has_image = j.win == 0 && !j.req->image.empty();
         V.decoder = j.req->decoder;
         B.vgen_b = &V;
     }
@@ -1149,7 +1256,7 @@ const RadBatch* VideoDriver::pick_pass_locked(int step) {
 }
 
 const RadBatch* VideoDriver::build_cond(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     /* The prompt, then the negative prompt when the request is guided against one, each its own
      * sequence from position 0. */
     const int64_t T = (int64_t)j.req->tokens.size(), N = j.n_neg;
@@ -1166,9 +1273,11 @@ const RadBatch* VideoDriver::build_cond(Job& j, int step) {
     cu[1] = (int32_t)T;
     cu[2] = (int32_t)(T + N);
     /* The first frame as the reference's image processor hands it to the VAE: x / 255 * 2 - 1 in
-     * f32, then bf16. */
+     * f32, then bf16 (window 0 only; continuation windows start from the previous window's overlap). */
+    const bool tables_only = j.prompt_done;
     const std::vector<uint8_t>& img = j.req->image;
-    if (!img.empty()) {
+    const bool stage_img = j.win == 0 && !tables_only && !img.empty();
+    if (stage_img) {
         uint16_t* px = hptr<uint16_t>(R_IMG);
         for (size_t i = 0; i < img.size(); ++i)
             px[i] = rad_f32_to_bf16(2.0f * ((float)img[i] / 255.0f) - 1.0f);
@@ -1200,25 +1309,36 @@ const RadBatch* VideoDriver::build_cond(Job& j, int step) {
 
     /* The prompt's pictures for the vision tower, and its M-RoPE in R_ROPE (skipped on
      * tables-only continuation VCOND passes, which reuse window 0's prompt rows). */
-    const bool tables_only = j.prompt_done;
     StagedMedia sm;
     if (j.req->media && !tables_only) {
         const mm::PromptMedia& pm = *j.req->media;
+        const int64_t TN = T + N;
         int32_t* rope = hptr<int32_t>(R_ROPE);
         for (int64_t i = 0; i < T; ++i) {
             int32_t p3[3] = { (int32_t)i, (int32_t)i, (int32_t)i };
             pm.rope.at(i, p3);
             rope[i] = p3[0];
-            rope[T + i] = p3[1];
-            rope[2 * T + i] = p3[2];
+            rope[TN + i] = p3[1];
+            rope[2 * TN + i] = p3[2];
         }
-        reg_[R_ROPE].used = 3 * T * 4;
+        for (int64_t i = 0; i < N; ++i) {
+            const int32_t p = pos[T + i];
+            rope[T + i] = p;
+            rope[TN + T + i] = p;
+            rope[2 * TN + T + i] = p;
+        }
+        reg_[R_ROPE].used = 3 * TN * 4;
         sm = stage_media(pm, patch_dim_, hptr<uint16_t>(R_ENCPIX), hptr<int32_t>(R_ENCCRD),
                          hptr<int32_t>(R_ENCCU), hptr<int32_t>(R_MMROW));
         reg_[R_ENCPIX].used = sm.n_patch * patch_dim_ * 2;
         reg_[R_ENCCRD].used = 4 * sm.n_patch * 4;
         reg_[R_ENCCU].used = (sm.n_seg + 1) * 4;
         reg_[R_MMROW].used = sm.n_rows * 4;
+        host_enc_seg_h_ = std::move(sm.seg_h);
+        host_enc_seg_w_ = std::move(sm.seg_w);
+    } else {
+        host_enc_seg_h_.clear();
+        host_enc_seg_w_.clear();
     }
     if (upload() < 0) return nullptr;
     base_batches(j, g, T + N, step);
@@ -1237,6 +1357,8 @@ const RadBatch* VideoDriver::build_cond(Job& j, int step) {
             B.enc_n_seg = sm.n_seg;
             B.enc_cu = sm.n_seg ? dptr<int32_t>(ri, R_ENCCU) : nullptr;
             B.enc_max_seg = sm.max_seg;
+            B.enc_seg_h = sm.n_seg ? host_enc_seg_h_.data() : nullptr;
+            B.enc_seg_w = sm.n_seg ? host_enc_seg_w_.data() : nullptr;
         }
     for (size_t r = 0; r < out_.size(); ++r) {
         RadBatch& B = out_[r];
@@ -1246,13 +1368,18 @@ const RadBatch* VideoDriver::build_cond(Job& j, int step) {
         vout_[r].v.n_neg = (int32_t)N;
         vout_[r].cont.cond_tables_only = tables_only ? 1 : 0;
         vout_[r].cont.cont_has_cond = j.win > 0 ? 1 : 0;
-        if (!img.empty()) vout_[r].v.image = dptr<uint16_t>((int)r, R_IMG);
+        if (stage_img) vout_[r].v.image = dptr<uint16_t>((int)r, R_IMG);
     }
     if (j.auto_len) rb_.assign(1, Readback{ decl_.duration_out, 4, duration_host_ });
     pass_.kind = RAD_GEN_PASS_VCOND;
     pass_.job = j.id;
     pass_.lora_slot = j.req->lora_slot;
     return &out_[0];
+}
+
+/* Evaluation i counted from the first on its size's grid: an upscale starts the history again. */
+static int32_t grid_step(int32_t split, int32_t i) {
+    return split > 0 && i >= split ? i - split : i;
 }
 
 /* Step i's timesteps, sigmas and res_multistep scalars (RadVideoGenBatch::sched). With
@@ -1272,7 +1399,7 @@ void VideoDriver::stage_sched(const Job& j, int32_t i, bool to_clean) {
         s[0] = static_cast<float>(step.timestep);
         s[1] = step.sigma;
         s[2] = j.sched.sig_v[i + 1];
-        static_assert(RAD_VIDEO_UNIPC_COEFF_OFFSET + rad_unipc::COUNT <= 16);
+        static_assert((int)RAD_VIDEO_UNIPC_COEFF_OFFSET + (int)rad_unipc::COUNT <= 16);
         step.coefficients(s + RAD_VIDEO_UNIPC_COEFF_OFFSET);
         reg_[R_SCHED].used = 16 * 4;
         return;
@@ -1307,6 +1434,18 @@ void VideoDriver::stage_sched(const Job& j, int32_t i, bool to_clean) {
     };
     coeffs(j.sched.sig_v, s + 6);
     coeffs(j.sched.sig_a, s + 11);
+    if (j.req->sampler == RAD_SAMPLER_LCM) {
+        s[6] = s[2];
+        s[11] = s[5];
+        s[2] = s[5] = 0.0f;
+    } else if (j.req->sampler == RAD_SAMPLER_ER_SDE) {
+        const int32_t k = grid_step(j.split, i);
+        s[6] = k > 0 ? j.sched.sig_v[(size_t)i - 1] : 0.0f;
+        s[7] = k > 1 ? j.sched.sig_v[(size_t)i - 2] : 0.0f;
+        s[8] = k > 0 ? j.sched.sig_a[(size_t)i - 1] : 0.0f;
+        s[9] = k > 1 ? j.sched.sig_a[(size_t)i - 2] : 0.0f;
+        s[10] = 1.0f;
+    }
     reg_[R_SCHED].used = 16 * 4;
 }
 
@@ -1322,8 +1461,30 @@ void VideoDriver::stage_seed(const Job& j) {
     reg_[R_SEED].used = 4 * 4;
 }
 
+/* After stage_seed: the noise of a step that draws its own (lcm, er_sde), keyed by the window's seed
+ * and the step through SplitMix64 so that it is none of the request's other streams, and
+ * flow_sampler's integers. */
+void VideoDriver::stage_step_noise(const Job& j) {
+    uint32_t* w = hptr<uint32_t>(R_SEED);
+    for (int s = 0; s < 2; ++s) {
+        const uint64_t seed = (uint64_t)w[2 * s] | ((uint64_t)w[2 * s + 1] << 32);
+        uint64_t z = seed + 0x9E3779B97F4A7C15ull * (uint64_t)(j.step + 1);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+        z ^= z >> 31;
+        w[4 + 2 * s] = (uint32_t)z;
+        w[5 + 2 * s] = (uint32_t)(z >> 32);
+    }
+    int32_t* e = hptr<int32_t>(R_SEED) + 8;
+    e[0] = -1;
+    e[1] = 0;
+    e[2] = RAD_GEN_SAMPLER_ER_SDE;
+    e[3] = grid_step(j.split, j.step);
+    reg_[R_SEED].used = 12 * 4;
+}
+
 const RadBatch* VideoDriver::build_step(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     const bool small = small_now(j);
     const RadVideoGeom& g = small ? j.geom_small : j.geom;
     /* With references the step is the plugin's packed sequence at this size. */
@@ -1335,6 +1496,7 @@ const RadBatch* VideoDriver::build_step(Job& j, int step) {
     std::memcpy(hptr<float>(R_ROPE), pos.data(), pos.size() * 4);
     reg_[R_ROPE].used = (int64_t)pos.size() * 4;
     stage_seed(j);
+    stage_step_noise(j);
     /* The packed sequence is one attention document. */
     int32_t* cu = hptr<int32_t>(R_CU);
     cu[0] = 0;
@@ -1378,6 +1540,8 @@ const RadBatch* VideoDriver::build_step(Job& j, int step) {
                         (j.geom.lat_w / (int32_t)decl_.patch);
     for (size_t r = 0; r < out_.size(); ++r) {
         out_[r].gen = RAD_GEN_PASS_VSTEP;
+        vout_[r].v.step_seed = dptr<uint32_t>((int)r, R_SEED) + 4;
+        vout_[r].v.er_sde = dptr<int32_t>((int)r, R_SEED) + 8;
         RadVideoGenCont& C = vout_[r].cont;
         C.cont_has_cond = j.win > 0 ? 1 : 0;
         if (j.step == 0 && j.need_cont_copy) {
@@ -1404,7 +1568,7 @@ const RadBatch* VideoDriver::build_step(Job& j, int step) {
 /* The small latent to the full size, both latents re-noised to the first full-size step's
  * sigmas. */
 const RadBatch* VideoDriver::build_upscale(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     stage_sched(j, j.split, false);
     stage_seed(j);
     *hptr<float>(R_UP) = j.factor;
@@ -1419,7 +1583,7 @@ const RadBatch* VideoDriver::build_upscale(Job& j, int step) {
 }
 
 const RadBatch* VideoDriver::build_audio(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     stage_geom(j, j.geom, j.rows, 0);
     if (upload() < 0) return nullptr;
     base_batches(j, j.geom, 0, step);
@@ -1431,7 +1595,7 @@ const RadBatch* VideoDriver::build_audio(Job& j, int step) {
 }
 
 const RadBatch* VideoDriver::build_chunk(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     stage_geom(j, j.geom, j.rows, j.chunk);
     stage_seed(j);   /* a decoder that denoises draws from the request's seed */
     if (upload() < 0) return nullptr;
@@ -1455,7 +1619,7 @@ const RadBatch* VideoDriver::build_chunk(Job& j, int step) {
 /* The job's next media through its encoder: its frames padded to whole clips by repeating the
  * last, or its samples padded with zeros to the hop, as the plugin's geometry says. */
 const RadBatch* VideoDriver::build_encode(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     const Job::EncItem& it = j.enc_q[j.enc_next];
     const VideoRefMedia& m = j.req->refs[(size_t)it.ref];
     const bool audio = it.kind == RAD_ENC_VAUDIO || it.kind == RAD_ENC_AUDIO ||
@@ -1473,11 +1637,15 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
                             audio ? a_ch : 3 };
     const int64_t ng = enc_geom_(audio ? RAD_GEN_PASS_AENCODE : RAD_GEN_PASS_VENCODE, in, gd,
                                  kEncGeomCap);
+    if (ng <= 0 || ng > kEncGeomCap) {
+        fail_locked(j, RAD_E_STATE, "'" + m.name + "' returned invalid encoder geometry");
+        return nullptr;
+    }
     int64_t stage_frames = 0, stage_samples = 0;
     if (audio) {
         const int64_t n = a_n, ch = a_ch;
-        stage_samples = ng > 0 ? gd[0] : 0;
-        if (stage_samples < n || stage_samples * ch * 4 > reg_[R_ENCSM].bytes) {
+        stage_samples = gd[0];
+        if (ch < 1 || stage_samples < n || stage_samples > reg_[R_ENCSM].bytes / (ch * 4)) {
             fail_locked(j, RAD_E_STATE, "'" + m.name + "' does not fit an encode pass");
             return nullptr;
         }
@@ -1489,7 +1657,8 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
     } else {
         const int64_t nf = m.enc_frames, area = (int64_t)eh * ew * 3;
         stage_frames = ng > 23 ? gd[23] : 0;
-        if (nf < 1 || stage_frames < nf || stage_frames * area * 4 > reg_[R_ENCPX].bytes) {
+        if (nf < 1 || area < 1 || stage_frames < nf ||
+            stage_frames > reg_[R_ENCPX].bytes / (area * 4)) {
             fail_locked(j, RAD_E_STATE, "'" + m.name + "' does not fit an encode pass");
             return nullptr;
         }
@@ -1499,7 +1668,7 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
             std::memcpy(px + f * area, px + (nf - 1) * area, (size_t)area * 4);
         reg_[R_ENCPX].used = stage_frames * area * 4;
     }
-    reg_[R_ENCG].used = ng * 4;
+    /* V.enc_geom_d points directly to pinned host memory (hptr(R_ENCG)), so R_ENCG needs no H2D copy. */
     stage_seed(j);   /* the condition noise draws from the request's seed */
     stage_geom(j, j.geom, j.rows, 0);
     if (upload() < 0) return nullptr;
@@ -1535,7 +1704,6 @@ const RadBatch* VideoDriver::build_encode(Job& j, int step) {
 int VideoDriver::advance_window_locked(Job& j) {
     const int32_t next_win = j.win + 1;
     const int32_t ov_c = j.windows[(size_t)next_win].overlap_chunks;
-    j.prev_lat_frames = j.geom.lat_frames;
     j.prev_n_audio = j.geom.n_audio;
     j.prev_step_chunks = j.emit_chunks;
     j.prev_ov_lat = (int32_t)(decl_.latents_per_chunk * ov_c + decl_.latents_tail);

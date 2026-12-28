@@ -221,8 +221,10 @@ __global__ __launch_bounds__(128) void attend(const uint16_t* q, const K* kv, co
 #pragma unroll
         for (int j = 0; j < 16; ++j) score += query[j] * key[j];
         score = halo_wave_sum(score) * m.scale;
+        if (score == -INFINITY && max_score == -INFINITY) continue;
         const bool higher = score > max_score;
-        const float weight = expf(higher ? max_score - score : score - max_score);
+        const float weight = (score == max_score) ? 1.0f
+                                                  : expf(higher ? max_score - score : score - max_score);
         if (higher) {
 #pragma unroll
             for (int j = 0; j < 16; ++j) value[j] = value[j] * weight + key[j];
@@ -260,7 +262,8 @@ __global__ __launch_bounds__(128) void merge(const float* scratch, uint16_t* out
     for (int s = 0; s < m.splits; ++s) {
         const float part_den = src[s * PART + D + 1];
         if (!(part_den > 0)) continue;
-        const float w = expf(src[s * PART + D] - max_score);
+        const float sm = src[s * PART + D];
+        const float w = (max_score == -INFINITY) ? 0.0f : (sm == max_score ? 1.0f : expf(sm - max_score));
         den += part_den * w;
 #pragma unroll
         for (int j = 0; j < 16; ++j) value[j] += src[s * PART + lane * 16 + j] * w;
@@ -327,8 +330,10 @@ __global__ __launch_bounds__(128) void attend_paged(const uint16_t* q, const uin
 #pragma unroll
         for (int j = 0; j < 16; ++j) score += query[j] * key[j];
         score = halo_wave_sum(score) * m.scale;
+        if (score == -INFINITY && max_score == -INFINITY) continue;
         const bool higher = score > max_score;
-        const float weight = expf(higher ? max_score - score : score - max_score);
+        const float weight = (score == max_score) ? 1.0f
+                                                  : expf(higher ? max_score - score : score - max_score);
         if (higher) {
 #pragma unroll
             for (int j = 0; j < 16; ++j) value[j] = value[j] * weight + key[j];
@@ -364,7 +369,8 @@ __global__ __launch_bounds__(128) void merge_paged(const float* scratch, const u
     for (int s = 0; s < m.splits; ++s) {
         const float part_den = src[s * PART + D + 1];
         if (!(part_den > 0)) continue;
-        const float w = expf(src[s * PART + D] - max_score);
+        const float sm = src[s * PART + D];
+        const float w = (max_score == -INFINITY) ? 0.0f : (sm == max_score ? 1.0f : expf(sm - max_score));
         den += part_den * w;
 #pragma unroll
         for (int j = 0; j < 16; ++j) value[j] += src[s * PART + lane * 16 + j] * w;

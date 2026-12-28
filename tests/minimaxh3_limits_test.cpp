@@ -57,10 +57,46 @@ TEST(h3_probe_reports_deployment_bounds_and_rejects_impossible_canvases) {
     CHECK_EQ(minimaxh3::probe(nullptr, &baseline), RAD_E_INVAL);
     CHECK_EQ(minimaxh3::probe(&meta, nullptr), RAD_E_INVAL);
 }
+
+/* --video-gen-max-frames: the length bound sizes the longest video the step rows (and so the
+ * arena) cover, the way --image-gen-max-pixels does for its size. */
+TEST(h3_probe_reports_the_frame_bound_and_rejects_videos_it_cannot_serve) {
+    using namespace minimaxh3;
+    RadModelMeta meta{};
+    RadArchProbe baseline{};
+    REQUIRE_EQ(minimaxh3::probe(&meta, &baseline), RAD_OK);
+    /* The model's own bound: 362 frames, 21 chunks. */
+    CHECK_EQ(chunks_of_frames(0), kMaxChunks);
+    CHECK_EQ(chunks_of_frames(345), 20);                   /* 345 = 17*20+5, one chunk under the max */
+    CHECK_EQ(chunks_of_frames(362), kMaxChunks);           /* 362 = 17*21+5, the max itself */
+    CHECK_EQ(chunks_of_frames(400), kMaxChunks);           /* past the model's own: clamped */
+    CHECK_EQ(chunks_of_frames(207), 11);
+    CHECK_EQ(chunks_of_frames(124), kMinChunks);
+    RadArchProbe half{};
+    half.gen_max_frames = 207;
+    REQUIRE_EQ(minimaxh3::probe(&meta, &half), RAD_OK);
+    CHECK_EQ(half.gen_rows, std::max<int64_t>(max_step_rows(kMaxArea, 11),
+                                              max_tiles(kMaxArea) * kPeriod));
+    CHECK(half.gen_rows < baseline.gen_rows);
+    RadArchProbe short_clip{};
+    short_clip.gen_max_pixels = 864 * 480;
+    short_clip.gen_max_frames = 124;
+    REQUIRE_EQ(minimaxh3::probe(&meta, &short_clip), RAD_OK);
+    CHECK_EQ(short_clip.gen_rows, std::max<int64_t>(max_step_rows(864 * 480, kMinChunks),
+                                                    max_tiles(864 * 480) * kPeriod));
+    /* A bound below the shortest video (124 frames) cannot be served. */
+    for (const int64_t frames : {int64_t(123), int64_t(100), int64_t(1)}) {
+        RadArchProbe too_short{};
+        too_short.gen_max_frames = frames;
+        CHECK_EQ(minimaxh3::probe(&meta, &too_short), RAD_E_INVAL);
+    }
+}
 namespace {
 RadVideoGenDecl recorded_video{};
 int recorded_video_calls = 0;
+uint32_t recorded_samplers = 0;
 struct { int64_t max_long_chunks; int32_t long_overlap_chunks, keyframes_with_refs; } recorded_long{};
+int64_t recorded_enc_image_side = 0;
 
 std::string repeated_values(int count, int value) {
     std::string out = "[";
@@ -117,6 +153,14 @@ extern "C" int rad_video_long(RadBuilder*, int64_t max_long_chunks, int32_t long
     recorded_long = { max_long_chunks, long_overlap_chunks, keyframes_with_refs };
     return RAD_OK;
 }
+extern "C" int rad_video_enc_image_side(RadBuilder*, int64_t max_enc_image_side) {
+    recorded_enc_image_side = max_enc_image_side;
+    return RAD_OK;
+}
+extern "C" int rad_video_samplers(RadBuilder*, uint32_t samplers) {
+    recorded_samplers = samplers;
+    return RAD_OK;
+}
 
 TEST(h3_declaration_preserves_defaults_and_caps_output_without_capping_reference_encoder) {
     auto meta = h3_fixture();
@@ -130,7 +174,7 @@ TEST(h3_declaration_preserves_defaults_and_caps_output_without_capping_reference
     CHECK_EQ(recorded_video.default_width, 1344);
     CHECK_EQ(recorded_video.default_height, 768);
     CHECK_EQ(recorded_video.default_chunks, 7);
-    CHECK_EQ(recorded_video.max_chunks, 20);
+    CHECK_EQ(recorded_video.max_chunks, minimaxh3::kMaxChunks);
     const RecBuf* full_ref = named_buffer(baseline, "venc.tplan");
     const RecBuf* full_decode = named_buffer(baseline, "vae.x");
     REQUIRE(full_ref); REQUIRE(full_decode);
@@ -143,12 +187,33 @@ TEST(h3_declaration_preserves_defaults_and_caps_output_without_capping_reference
     CHECK(recorded_video.default_width * recorded_video.default_height <= small.gen_max_pixels);
     CHECK_EQ(recorded_video.max_area, small.gen_max_pixels);
     CHECK_EQ(recorded_video.default_chunks, 7);
-    CHECK_EQ(recorded_video.max_chunks, 20);
+    CHECK_EQ(recorded_video.max_chunks, minimaxh3::kMaxChunks);
     const RecBuf* small_ref = named_buffer(capped, "venc.tplan");
     const RecBuf* small_decode = named_buffer(capped, "vae.x");
     REQUIRE(small_ref); REQUIRE(small_decode);
     CHECK_EQ(small_ref->d.shape[0], ref_tiles);
     CHECK(small_decode->d.shape[0] < full_decode_rows);
+}
+
+TEST(h3_a_distilled_release_offers_keyframes_but_no_reference_slots) {
+    auto meta = h3_fixture();
+    RadBuilder base;
+    h3_encodings(base);
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&base, meta.meta(), &ctx), RAD_OK);
+    REQUIRE(recorded_video.max_enc_side > 0);
+    CHECK_EQ(recorded_video.max_ref_videos, 3);
+    const int64_t enc_side = recorded_video.max_enc_side;
+    meta.set("fastvideo_inference.dmd_denoising_steps", "[1000,937,833,700,555,400,250,100]");
+    RadBuilder distilled;
+    h3_encodings(distilled);
+    REQUIRE_EQ(minimaxh3::declare(&distilled, meta.meta(), &ctx), RAD_OK);
+    CHECK_EQ(recorded_video.n_rungs, 8);
+    CHECK_EQ(recorded_video.max_ref_images, 0);
+    CHECK_EQ(recorded_video.max_ref_videos, 0);
+    CHECK_EQ(recorded_video.max_ref_audios, 0);
+    CHECK_EQ(recorded_video.max_enc_side, enc_side);
 }
 
 TEST(h3_declaration_obeys_chunk_thresholds_on_both_tensor_parallel_ranks) {
@@ -181,6 +246,137 @@ TEST(h3_declaration_obeys_chunk_thresholds_on_both_tensor_parallel_ranks) {
     ctx.max_tok = minimaxh3::max_tiles(area) * minimaxh3::kPeriod - 1;
     REQUIRE(ctx.max_tok >= minimaxh3::max_step_rows(area, minimaxh3::kMinChunks));
     CHECK_EQ(minimaxh3::declare(&insufficient, meta.meta(), &ctx), RAD_E_INVAL);
+}
+
+/* The declare side of --video-gen-max-frames: the bound cuts the declared max_chunks (an explicit
+ * longer request is refused by the driver and the server; a predicted duration is held to it), it
+ * never raises what the row budget already allows, and a bound below the shortest video is
+ * refused. */
+TEST(h3_declaration_applies_the_frame_bound_to_max_chunks) {
+    auto meta = h3_fixture();
+    const int64_t area = 864 * 480;
+    /* The bound alone, with rows to spare: 207 frames -> 11 chunks. */
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.gen_max_pixels = area;
+        ctx.max_tok = 1000000;
+        ctx.gen_max_frames = 207;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_chunks, 11);
+        CHECK_EQ(recorded_video.default_chunks, 7);
+    }
+    /* The row budget is tighter than the bound: the budget wins. */
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.gen_max_pixels = area;
+        ctx.max_tok = minimaxh3::max_step_rows(area, 10);
+        ctx.gen_max_frames = 207;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_chunks, 10);
+    }
+    /* A bound past the model's own video changes nothing. */
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.gen_max_pixels = area;
+        ctx.max_tok = 1000000;
+        ctx.gen_max_frames = 1000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_chunks, minimaxh3::kMaxChunks);
+    }
+}
+
+/* --video-gen-max-steps: the step bound caps the declared schedule, so the server and the driver
+ * refuse a longer request (no step indexes past the modulation table's rows), and a bound past the
+ * model's own maximum changes nothing. */
+TEST(h3_declaration_applies_the_step_bound_to_the_schedule) {
+    auto meta = h3_fixture();
+    /* The bound alone: 24 steps cap the schedule at 24 evaluations (25 grid points). */
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        ctx.gen_max_steps = 24;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_steps, 25);
+        CHECK_EQ(recorded_video.default_steps, 25);
+    }
+    /* A bound past the model's own maximum changes nothing. */
+    {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        ctx.gen_max_steps = 1000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_steps, 65);
+        CHECK_EQ(recorded_video.default_steps, 50);
+    }
+}
+
+/* The probe side of --video-gen-max-steps: a bound past the model's 64 steps cannot be served. */
+TEST(h3_probe_rejects_a_step_bound_past_the_model) {
+    RadModelMeta meta{};
+    RadArchProbe at_max{};
+    at_max.gen_max_steps = minimaxh3::kMaxSteps;
+    REQUIRE_EQ(minimaxh3::probe(&meta, &at_max), RAD_OK);
+    for (const int64_t steps : {int64_t(65), int64_t(128), INT64_MAX}) {
+        RadArchProbe past{};
+        past.gen_max_steps = steps;
+        CHECK_EQ(minimaxh3::probe(&meta, &past), RAD_E_UNSUPPORTED);
+    }
+}
+
+/* Bounded 992^2 @ 14 chunks @ 24 steps geometry: pin the arena's row count, the declared
+ * schedule, and the step dimension of the step-sized tables for a single 32 GiB deployment. */
+TEST(h3_the_992_14chunk_24step_geometry_declares_expected_sizes) {
+    using namespace minimaxh3;
+    constexpr int64_t area = 992 * 992;      /* 984064, under the 1344x768 canvas */
+    /* The frame bound: 243 = 17*14+5 frames is exactly 14 chunks. */
+    CHECK_EQ(chunks_of_frames(243), 14);
+    /* The probe: the arena covers the longest step at the bound. The step rows are the binding
+     * term: 8192 text + 2 * 406 soundtrack + 72 latent frames * 961 patch columns = 78196, past
+     * the 25 decode tiles' 25 * 1797 = 44925 rows. */
+    RadModelMeta meta{};
+    RadArchProbe p{};
+    p.gen_max_pixels = area;
+    p.gen_max_frames = 243;
+    p.gen_max_steps = 24;
+    REQUIRE_EQ(minimaxh3::probe(&meta, &p), RAD_OK);
+    CHECK_EQ(p.gen_rows, (int64_t)78196);
+    /* The declare at the same bounds: the schedule the server and the driver serve, and the
+     * step-sized tables' row count at the capped S = 24. */
+    auto fx = h3_fixture();
+    RadBuilder builder;
+    h3_encodings(builder);
+    auto ctx = build_ctx();
+    ctx.gen_max_pixels = area;
+    ctx.gen_max_frames = 243;
+    ctx.gen_max_steps = 24;
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, fx.meta(), &ctx), RAD_OK);
+    CHECK_EQ(recorded_video.max_chunks, 14);
+    CHECK_EQ(recorded_video.max_area, area);
+    CHECK_EQ(recorded_video.max_steps, 25);        /* 24 evaluations + the terminal 0 */
+    CHECK_EQ(recorded_video.default_steps, 25);
+    /* The timestep MLP's buffers: four rows a step (the video's and the soundtrack's schedules,
+     * each at its own and at the pinned timestep); the lane's tables a row a step per lane. */
+    for (const char* name : { "tmb.proj", "tmb.h1", "tmb.h1s", "tmb.emb", "tmb.act" }) {
+        const RecBuf* buf = named_buffer(builder, name);
+        REQUIRE(buf);
+        CHECK_EQ(buf->d.shape[0], (int64_t)96);    /* TT = 4 * 24 */
+    }
+    for (const char* name : { "lane.ada", "lane.nout" }) {
+        const RecBuf* buf = named_buffer(builder, name);
+        REQUIRE(buf);
+        CHECK_EQ(buf->d.shape[0], (int64_t)(kMaxLanes * 24));
+    }
 }
 /* A song guide is a keyframe of the soundtrack alone, after the first and last frames: the plugin
  * lays it out, reads it from the guide's own soundtrack slot, and takes one. */
@@ -1153,6 +1349,353 @@ TEST(h3_continuation_passes_issue_and_lint_cleanly) {
     CHECK_EQ(issues_past_range(builder, r_cond) + issues_past_range(builder, r_s0) +
              issues_past_range(builder, r_s1), (size_t)0);
     CHECK_LINT(builder, &r_cond, &r_s0, &r_s1);
+}
+
+/* A window size cap can leave a long video as two windows of kMinChunks, which then overlap by more
+ * than kLongOverlapChunks: the continuation buffers hold the longest such overlap. */
+TEST(h3_continuation_buffers_hold_two_minimum_windows_overlap) {
+    using namespace minimaxh3;
+    auto meta = h3_fixture();
+    RadBuilder builder;
+    h3_encodings(builder);
+    auto ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    const auto& model = g_model[rad_build_slot(&ctx)];
+    for (int64_t total = kMinChunks + 1; total <= 2 * kMinChunks - kLongOverlapChunks; ++total) {
+        const int64_t ov = 2 * kMinChunks - total;
+        CHECK(model.contMaxV >= max_lat_frames(ov) * (model.max_area / (kMult * kMult)));
+        CHECK(model.contMaxA >= kAudioCh * max_audio(ov));
+    }
+}
+
+TEST(h3_ref_image_resolution_decouples_from_ref_video_and_tiles_cleanly) {
+    using namespace minimaxh3;
+    auto meta = h3_fixture();
+    {
+        recorded_enc_image_side = 0;
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_enc_side, (int64_t)kEncMaxSide);
+        CHECK_EQ(recorded_enc_image_side, (int64_t)kEncMaxImageSide);
+    }
+    {
+        recorded_enc_image_side = -1;
+        RadBuilder builder;
+        builder.encs.push_back({"dit.blk.", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128)});
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        CHECK_EQ(recorded_video.max_enc_side, (int64_t)0);
+        CHECK_EQ(recorded_enc_image_side, (int64_t)-1);   /* not called without video encoder */
+    }
+
+    /* Single-frame ref_image accepts up to kEncMaxImageSide^2 across aspect ratios, while
+     * rejecting pixel areas past the cap and tile-overflowing slivers; multi-frame ref_video
+     * remains bounded by kEncMaxSide^2 (384^2). */
+    for (const auto& [h, w] : std::vector<std::pair<int64_t, int64_t>>{
+             {1024, 1024}, {768, 1344}, {1344, 768}, {512, 2048}, {576, 1760}, {320, 2048}})
+        CHECK(venc_geom(1, h, w, nullptr));
+    CHECK(!venc_geom(1, 1024, 1056, nullptr));
+    CHECK(!venc_geom(1, 32, 32768, nullptr));
+    CHECK(venc_geom(17, 384, 384, nullptr));
+    CHECK(venc_geom(17, 288, 512, nullptr));
+    CHECK(!venc_geom(17, 416, 384, nullptr));
+    CHECK(!venc_geom(5, 416, 384, nullptr));
+
+    /* Full tiled VENCODE pass at 1024x1024 and 512x2048 (33 tiles, the tile cap) stays within
+     * every declared buffer and op range on both TP1 and TP2. */
+    for (int world : {1, 2}) for (int rank = 0; rank < world; ++rank) {
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx(rank, world);
+        ctx.max_tok = 1000000;
+        REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+        const auto& model = g_model[rad_build_slot(&ctx)];
+        for (const auto& [h, w] : std::vector<std::pair<int64_t, int64_t>>{{1024, 1024}, {512, 2048}}) {
+            int32_t geometry[25]{};
+            REQUIRE(venc_geom(1, h, w, geometry));
+            std::vector<float> pixels((size_t)h * w * 3);
+            std::vector<uint32_t> seed = {1, 0, 2, 0};
+            RadVideoGenBatch video{};
+            video.enc_pixels = pixels.data();
+            video.enc_geom_d = geometry;
+            video.enc_frames = geometry[23];
+            video.enc_height = (int32_t)h;
+            video.enc_width = (int32_t)w;
+            video.enc_kind = RAD_ENC_IMAGE;
+            video.enc_slot = 1;
+            video.seed = seed.data();
+            RadBatch batch{};
+            batch.gen = RAD_GEN_PASS_VENCODE;
+            batch.vgen_b = &video;
+            RadCtx call;
+            call.b = &builder;
+            call.batch = &batch;
+            call.rank = rank;
+            call.world = world;
+            minimaxh3::step(&call, &batch);
+            CHECK(call.step_fail.empty());
+            CHECK_EQ(issues_past_range(builder, call), (size_t)0);
+            int joins = 0, folds = 0;
+            for (const auto& issue : call.issues) {
+                joins += issue.op == model.op_vt_join;
+                if (issue.op == model.op_ve_fold) {
+                    ++folds;
+                    CHECK_EQ(issue.n, (h / kMult) * (w / kMult));
+                }
+            }
+            CHECK_EQ(joins, 1);
+            CHECK_EQ(folds, 1);
+            CHECK_LINT(builder, &call);
+        }
+    }
+}
+
+TEST(h3_sol_vae_declares_steps_and_lints_across_tp1_tp2_and_full_canvas) {
+    using namespace minimaxh3;
+    auto make_sol_meta = []() {
+        RadModelMeta base{};
+        base.arch_id = "minimaxh3"; base.name = "synthetic-h3-sol";
+        base.n_layers = 51; base.n_embd = 512; base.n_head = 4; base.n_head_kv = 4;
+        base.head_dim = 128; base.n_ff = 512; base.n_vocab = 512;
+        base.n_ctx_train = 32768; base.rms_eps = 1e-6; base.rope_theta = 10000;
+        MetaKV meta(base);
+        meta.set("pipeline._class_name", "MiniMaxH3Pipeline")
+            .set("transformer.in_channels", "24").set("transformer.audio_in_channels", "32")
+            .set("transformer.rope_freq_dim", "16").set("transformer.num_layers", "2")
+            .set("transformer.hidden_size", "512").set("transformer.text_dim", "512")
+            .set("transformer.num_attention_heads", "4")
+            .set("transformer.attention_head_dim", "128").set("transformer.ffn_dim", "512")
+            .set("vae.sol_decoder", "1")
+            .set("vae.latent_channels", "24").set("vae.clip_length", "17").set("vae.token_drop", "3")
+            .set("vae.decoder_num_register_tokens", "4").set("vae.decoder_num_layers", "24")
+            .set("vae.block_out_channels", "[128,256,256,512,512,1024]")
+            .set("vae.spatial_downsample_factors", "[2,2,2,2,1,1]")
+            .set("vae.temporal_downsample_factors", "[1,2,2,1,1,1]")
+            .set("audio_vae.latent_channels", "32").set("audio_vae.sampling_rate", "32000")
+            .set("audio_vae.decoder_rates", "[2,2,2,2,2,5,5]")
+            .set("audio_vae.decoder_kernel_sizes", "[4,4,4,4,4,10,10]")
+            .set("audio_vae.resblock_kernel_sizes", "[3,7,11]")
+            .set("vae.latents_mean", repeated_values(24, 0).c_str())
+            .set("vae.latents_std", repeated_values(24, 1).c_str())
+            .set("audio_vae.latents_mean", repeated_values(32, 0).c_str())
+            .set("audio_vae.latents_std", repeated_values(32, 1).c_str());
+        return meta;
+    };
+
+    /* A Sol decoder with a non-24 block count is refused explicitly. */
+    {
+        auto bad = make_sol_meta();
+        bad.set("vae.decoder_num_layers", "36");
+        RadBuilder builder;
+        h3_encodings(builder);
+        auto ctx = build_ctx();
+        ctx.max_tok = 1000000;
+        CHECK_EQ(minimaxh3::declare(&builder, bad.meta(), &ctx), RAD_E_UNSUPPORTED);
+    }
+
+    for (int world : {1, 2}) {
+        for (int rank = 0; rank < world; ++rank) {
+            auto meta = make_sol_meta();
+            RadBuilder builder;
+            h3_encodings(builder);
+            auto ctx = build_ctx(rank, world);
+            ctx.max_tok = 1000000;
+            ctx.max_seqs = 1;
+            REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+            const auto& model = g_model[rad_build_slot(&ctx)];
+            CHECK(model.sol);
+            CHECK_EQ(model.vit.size(), (size_t)24);
+
+            /* Issue a last-chunk VDECODE pass at both a small canvas and the default 768x1344
+             * canvas (lat_h=48, lat_w=84 -> 18 even windows, 48 odd windows) to verify every
+             * declared Sol buffer and op range holds across both the 5-latent and 2-latent
+             * tail blocks. */
+            for (const auto& [lh, lw] : std::vector<std::pair<int32_t, int32_t>>{{24, 24}, {48, 84}}) {
+                std::vector<int32_t> geom_d(RAD_VGEOM_N, 0);
+                RadVideoGenBatch vdec{};
+                vdec.lane = 0;
+                vdec.geom = {64, 22, 7, lh, lw, 64};
+                vdec.geom_d = geom_d.data();
+                vdec.chunk = 0;
+                vdec.n_frames_out = 22;
+                RadBatch b_dec{};
+                b_dec.gen = RAD_GEN_PASS_VDECODE;
+                b_dec.n_tok = 5 * (int64_t)lh * lw + 5;
+                b_dec.n_seq = 1;
+                b_dec.vgen_b = &vdec;
+                RadCtx r_dec{}; r_dec.b = &builder; r_dec.batch = &b_dec;
+                r_dec.rank = rank; r_dec.world = world;
+                minimaxh3::step(&r_dec, &b_dec);
+                CHECK(r_dec.step_fail.empty());
+                int cross_calls = 0, wcu_calls = 0, stitch_calls = 0;
+                for (const auto& is : r_dec.issues) {
+                    const std::string& op = builder.op_of(is.op)->op;
+                    if (op == "attn_cross") ++cross_calls;
+                    if (op == "sol_wcu") ++wcu_calls;
+                    if (op == "sol_stitch") ++stitch_calls;
+                }
+                CHECK_EQ(cross_calls, 2 * 24);
+                CHECK_EQ(wcu_calls, 2 * 24);
+                CHECK_EQ(stitch_calls, 2);
+                CHECK_EQ(issues_past_range(builder, r_dec), (size_t)0);
+                CHECK_LINT(builder, &r_dec);
+            }
+        }
+    }
+
+    /* Multi-instance isolation: declaring a Sol model in slot 1 does not alter a tiled model
+     * already declared in slot 0. */
+    {
+        auto tiled_meta = h3_fixture();
+        auto sol_meta = make_sol_meta();
+        RadBuilder b_tiled, b_sol;
+        h3_encodings(b_tiled);
+        h3_encodings(b_sol);
+        auto ctx0 = build_ctx(); ctx0.max_tok = 1000000; ctx0.slot_base = 0;
+        auto ctx1 = build_ctx(); ctx1.max_tok = 1000000; ctx1.slot_base = 1;
+        REQUIRE_EQ(minimaxh3::declare(&b_tiled, tiled_meta.meta(), &ctx0), RAD_OK);
+        REQUIRE_EQ(minimaxh3::declare(&b_sol, sol_meta.meta(), &ctx1), RAD_OK);
+        CHECK(!g_model[0].sol);
+        CHECK(g_model[1].sol);
+
+        std::vector<int32_t> geom_d(RAD_VGEOM_N, 0);
+        RadVideoGenBatch vdec{};
+        vdec.lane = 0;
+        vdec.geom = {64, 22, 7, 24, 24, 64};
+        vdec.geom_d = geom_d.data();
+        vdec.chunk = 0;
+        vdec.n_frames_out = 22;
+        RadBatch b_dec{};
+        b_dec.gen = RAD_GEN_PASS_VDECODE;
+        b_dec.vgen_b = &vdec;
+        RadCtx r_tiled{}; r_tiled.b = &b_tiled; r_tiled.batch = &b_dec; r_tiled.slot_base = 0;
+        minimaxh3::step(&r_tiled, &b_dec);
+        CHECK(r_tiled.step_fail.empty());
+        int vtile_calls = 0, sol_calls = 0;
+        for (const auto& is : r_tiled.issues) {
+            const std::string& op = b_tiled.op_of(is.op)->op;
+            if (op == "vtile_gather") ++vtile_calls;
+            if (op == "sol_gather") ++sol_calls;
+        }
+        CHECK_EQ(vtile_calls, 1);
+        CHECK_EQ(sol_calls, 0);
+    }
+}
+
+/* The video VAE and the audio codec are read once per chunk at the end of the decode, never by a
+ * denoising step, so they declare RAD_ACCESS_PER_REQUEST and --vision-tower-placement ram keeps
+ * them in the pinned host pool while the DiT alone holds the card's static weights. A movement
+ * unit takes its strongest class, so every weight of both groups must carry the class -- biases
+ * and SnakeBeta filters included -- and the DiT trunk must stay per-token. */
+TEST(h3_declaration_marks_the_vae_and_audio_codecs_read_once_per_request) {
+    using namespace minimaxh3;
+    auto meta = h3_fixture();
+    RadBuilder builder;
+    h3_encodings(builder);
+    RadBuildCtx ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    int vae = 0, aud = 0, trunk = 0, ada = 0, wrong = 0;
+    for (const auto& w : builder.weights) {
+        if (w.name.rfind("vae.", 0) == 0) {
+            ++vae;
+            if (w.d.access != RAD_ACCESS_PER_REQUEST ||
+                w.d.group.layer < kGrpVaeHead || w.d.group.layer > kGrpVaePost) ++wrong;
+        } else if (w.name.rfind("aud.", 0) == 0) {
+            ++aud;
+            if (w.d.access != RAD_ACCESS_PER_REQUEST || w.d.group.layer != kGrpAudio) ++wrong;
+        } else if (w.name.rfind("dit.blk.", 0) == 0) {
+            /* A block's modulation projections live in their own group (kGrpAda) and were already
+             * read once per request; the block's trunk (attention, FFN, norms) is read every step
+             * and must stay per-token. */
+            if (w.d.group.layer == kGrpAda) {
+                ++ada;
+                if (w.d.access != RAD_ACCESS_PER_REQUEST) ++wrong;
+            } else {
+                ++trunk;
+                if (w.d.access != RAD_ACCESS_PER_TOKEN) ++wrong;
+            }
+        }
+    }
+    CHECK(vae > 0);
+    CHECK(aud > 0);
+    CHECK(trunk > 0);
+    CHECK(ada > 0);
+    CHECK_EQ(wrong, 0);
+    /* The DiT's model-level weights stay per-token: the input side in kGrpDit, the output side
+     * split into its own group (kGrpDitOut) so a layer_offload cut can spill either end without
+     * dragging the other in. */
+    for (const auto& w : builder.weights) {
+        const bool in = w.name == "dit.audio_in.weight" || w.name == "dit.audio_in.bias" ||
+                        w.name == "dit.video_in.weight" || w.name == "dit.video_in.bias";
+        const bool out = w.name == "dit.nout.norm.weight" || w.name == "dit.video_out.weight" ||
+                         w.name == "dit.video_out.bias" || w.name == "dit.audio_out.weight" ||
+                         w.name == "dit.audio_out.bias";
+        if (!in && !out) continue;
+        CHECK_EQ(w.d.access, (int)RAD_ACCESS_PER_TOKEN);
+        CHECK_EQ(w.d.group.layer, in ? kGrpDit : kGrpDitOut);
+    }
+}
+
+/* A text-to-video step under each sampler: euler's ops alone by default, lcm's noise after the step
+ * to the clean estimate, and er_sde's flow_sampler over the negated velocities of both streams. */
+TEST(h3_steps_each_sampler_with_its_own_ops) {
+    using namespace minimaxh3;
+    auto meta = h3_fixture();
+    RadBuilder builder;
+    h3_encodings(builder);
+    auto ctx = build_ctx();
+    ctx.max_tok = 1000000;
+    REQUIRE_EQ(minimaxh3::declare(&builder, meta.meta(), &ctx), RAD_OK);
+    CHECK_EQ(recorded_samplers, (1u << RAD_SAMPLER_EULER) | (1u << RAD_SAMPLER_RES_MULTISTEP) |
+                                    (1u << RAD_SAMPLER_LCM) | (1u << RAD_SAMPLER_DPMPP_2M) |
+                                    (1u << RAD_SAMPLER_ER_SDE));
+    const auto& model = g_model[rad_build_slot(&ctx)];
+    CHECK_EQ(named_buffer(builder, "lane.video.x0")->d.shape[0],
+             2 * named_buffer(builder, "lane.video")->d.shape[0]);
+
+    const int32_t n_text = 8, lat_frames = 12, lat_h = 8, lat_w = 8, n_audio = 60;
+    const int32_t vrows = lat_frames * (lat_h / kPatch) * (lat_w / kPatch);
+    const int32_t arows = kAudioCh * n_audio, rows = n_text + arows + vrows;
+    const std::vector<int32_t> seg = { 0, n_text, n_text + arows, rows };
+    const std::vector<int32_t> lat_cu = { 0, vrows, 0, arows }, cu = { 0, rows };
+    const std::vector<int32_t> geom_d(RAD_VGEOM_N, 0), lane = { 0 }, first = { 1 };
+    const std::vector<int32_t> er = { -1, 0, RAD_GEN_SAMPLER_ER_SDE, 0 };
+    const std::vector<float> sched(16, 0.5f), pos((size_t)(3 * rows), 0.0f);
+    const std::vector<uint32_t> seed = { 1, 0, 2, 0 }, noise = { 3, 0, 4, 0 };
+    for (const int32_t sampler : { RAD_SAMPLER_EULER, RAD_SAMPLER_RES_MULTISTEP, RAD_SAMPLER_LCM,
+                                   RAD_SAMPLER_ER_SDE }) {
+        RadVideoGenBatch v{};
+        v.geom = RadVideoGeom{ n_text, 39, lat_frames, lat_h, lat_w, n_audio };
+        v.geom_d = geom_d.data(); v.lane_d = lane.data(); v.first_d = first.data();
+        v.seg_cu = v.mod_cu = seg.data(); v.lat_cu = lat_cu.data(); v.n_steps = 2;
+        v.sched = sched.data(); v.pos = pos.data(); v.seed = seed.data();
+        v.step_seed = noise.data(); v.er_sde = er.data(); v.sampler = sampler;
+        RadBatch b{};
+        b.gen = RAD_GEN_PASS_VSTEP; b.n_tok = rows; b.n_seq = 1;
+        b.cu_seqlens = cu.data(); b.vgen_b = &v;
+        RadVideoGenCont w{};
+        RadCtx c{}; c.b = &builder; c.batch = &b; c.vgen_cont = &w;
+        minimaxh3::step(&c, &b);
+        CHECK(c.step_fail.empty());
+        auto count = [&](rad_op op) {
+            int n = 0;
+            for (const auto& i : c.issues) n += i.op == op;
+            return n;
+        };
+        const bool er_sde = sampler == RAD_SAMPLER_ER_SDE, lcm = sampler == RAD_SAMPLER_LCM;
+        const bool first_order = sampler == RAD_SAMPLER_EULER || lcm;
+        for (rad_op op : { model.op_ev, model.op_ea }) CHECK_EQ(count(op), first_order ? 1 : 0);
+        for (rad_op op : { model.op_lcmv, model.op_lcma }) CHECK_EQ(count(op), lcm ? 1 : 0);
+        for (rad_op op : { model.op_negv, model.op_nega, model.op_erv, model.op_era })
+            CHECK_EQ(count(op), er_sde ? 1 : 0);
+        CHECK_EQ(issues_past_range(builder, c), (size_t)0);
+    }
 }
 
 RAD_TEST_MAIN()

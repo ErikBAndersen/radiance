@@ -130,7 +130,6 @@ struct Rig {
         uint32_t z = seed;
         auto rnd = [&] { z = z * 1664525u + 1013904223u; return (z >> 8) / 16777216.0f - 0.5f; };
         /* the input rows (bf16 codes or e4m3 codes with scales), and what the experts read of them */
-        uint8_t* hbuf = nullptr;
         for (int64_t t = r0; t < r0 + rows; ++t) {
             for (int64_t j = 0; j < E; ++j) {
                 const float v = rnd() * 4;
@@ -152,7 +151,6 @@ struct Rig {
                 }
             }
         }
-        (void)hbuf;
         /* routing: the (token, slot) pair's expert, then a stable counting sort by expert */
         std::vector<int32_t> id((size_t)(rows * k));
         for (int64_t i = 0; i < rows * k; ++i) id[(size_t)i] = (int32_t)(((uint32_t)(z = z * 1664525u + 1013904223u)) >> 12) % (int32_t)(ne * world);

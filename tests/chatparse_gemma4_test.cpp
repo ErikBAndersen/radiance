@@ -38,7 +38,6 @@
 #include <map>
 #include <memory>
 #include <random>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -939,6 +938,57 @@ TEST(the_chat_bridge_serves_gemma_from_its_declaration) {
     server::ChatRender rb;
     CHECK(br.apply(msgs, bad, opt, &rb, &why) < 0);
     CHECK(why.find("a{b") != std::string::npos);
+}
+
+TEST(plain_quoted_string_with_dialect_closer_prefix_closes_cleanly) {
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(rad::arch::gemma4_chat_format(), &f, &why));
+    std::shared_ptr<const ReplyFormat> rf;
+    CHECK_OK(ReplyFormat::compile(f, &rf, &why));
+    ReplyOptions ro;
+    ro.tools = &agent_tools();
+    ro.generation_prompt = kOff;
+    ro.extract_reasoning = true;
+    std::shared_ptr<const ReplyParser> rp;
+    CHECK_OK(ReplyParser::create(rf, ro, &rp, &why));
+
+    struct Case {
+        const char* name;
+        std::string reply;
+        std::string expected_args;
+    };
+    const std::vector<Case> cases = {
+        { "ends in <|", G("bash", "command:\"abc<|\""), "{\"command\":\"abc<|\"}" },
+        { "contains <|\"|x before close", G("bash", "command:\"abc<|\"|x\""),
+          "{\"command\":\"abc<|\\\"|x\"}" },
+        { "contains <|\" immediately before close", G("bash", "command:\"abc<|\"\""),
+          "{\"command\":\"abc<|\\\"\"}" },
+        { "contains <|\" followed by dialect closer", G("bash", "command:\"abc<|\"" + Q),
+          "{\"command\":\"abc<|\\\"\"}" },
+        { "plain quote closed directly by dialect closer", G("bash", "command:\"ls" + Q),
+          "{\"command\":\"ls\"}" },
+    };
+    for (const Case& c : cases) {
+        const ReplyMessage oneshot = reply_parse(*rp, c.reply);
+        REQUIRE_EQ(oneshot.calls.size(), (size_t)1);
+        CHECK_EQ(oneshot.calls[0].name, std::string("bash"));
+        CHECK_EQ(oneshot.calls[0].arguments, c.expected_args);
+        CHECK(oneshot.calls[0].closed);
+
+        for (size_t step : { (size_t)1, (size_t)2, (size_t)3 }) {
+            auto s = rp->open();
+            std::vector<ReplyEvent> ev;
+            for (size_t i = 0; i < c.reply.size(); i += step)
+                s->feed(std::string_view(c.reply).substr(i, std::min(step, c.reply.size() - i)),
+                        &ev);
+            s->finish(&ev);
+            const ReplyMessage& m = s->message();
+            REQUIRE_EQ(m.calls.size(), (size_t)1);
+            CHECK_EQ(m.calls[0].arguments, c.expected_args);
+            CHECK(m.calls[0].closed);
+        }
+    }
 }
 
 RAD_TEST_MAIN()

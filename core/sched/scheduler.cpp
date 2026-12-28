@@ -2,6 +2,7 @@
  */
 #include "scheduler.h"
 #include "rad_gdn_anchor.h"
+#include "rad_gdp_anchor.h"
 #include "mem/parcel.h"
 #include "mm/processor.h"
 
@@ -79,7 +80,7 @@ void Scheduler::score_waiting() {
          * cold until it is rescored. */
         const bool encoded = !r.media ||
             std::all_of(r.media->items.begin(), r.media->items.end(),
-                        [](const mm::Placed& p) { return p.item->encoded; });
+                        [](const mm::Placed& p) { return !p.item || p.item->encoded; });
         if (cfg_.prefix_cache && pc_ && r.n_computed == 0 && encoded) {
             const CacheHit h = pc_->probe(r, &off);
             int64_t hit = h.n_attn_tokens;
@@ -198,24 +199,27 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     else RAD_TRY(chunk_geometry_resolve(prog, cfg, &geo_));
 
     /* A verify of more rows than an anchor-form state keeps replay records for is not served:
-     * the recurrent kernel leaves such a sequence's state and output unwritten. Every chain draft
-     * is cut to fit (the step's window, below), and the cut is said once here. */
+     * the gdn kernel leaves such a sequence's state and output unwritten, and a gdp state has no
+     * record to replay for the rows past them. Every chain draft is cut to fit (step(),
+     * expect_draft(), set_draft()), and the cut is said once here. */
     verify_rows_ = RAD_SCHED_MAX_SPEC + 1;
     for (const OpInfo& o : prog.ops) {
-        if (o.op.rfind("gdn_", 0) != 0) continue;
+        const bool gdp = o.op == "gdp_update";
+        if (!gdp && o.op.rfind("gdn_", 0) != 0) continue;
         const char* form = o.base.get_s("state_form");
-        long long hk = 0, hv = 0;
+        long long hk = 0, hv = 0, householder = 0;
         if (!form || std::strcmp(form, "anchor") != 0 || !o.base.get_i("head_k", &hk) ||
-            !o.base.get_i("head_v", &hv))
+            !o.base.get_i("head_v", &hv) || (gdp && !o.base.get_i("householder", &householder)))
             continue;
-        const int64_t tmax = rad_gdn_anchor_tmax(hk, hv);
+        const int64_t tmax = gdp ? rad_gdp_anchor_tmax(hk, hv, householder) : rad_gdn_anchor_tmax(hk, hv);
         if (tmax > 0 && tmax < verify_rows_) verify_rows_ = (int)tmax;
     }
     const int req_spec = std::max(cfg_.n_spec, cfg_.draft_suffix ? cfg_.draft_suffix_max : 0);
     if (req_spec + 1 > verify_rows_)
-        RAD_WARN("speculation: a gated-delta-net state keeps replay records for %d verified row(s) "
-                 "a sequence (abi/rad_gdn_anchor.h), so a step verifies at most %d draft(s); the "
-                 "window of %d (--num-speculative-tokens, --draft-suffix-max) is cut to that",
+        RAD_WARN("speculation: an anchor-form recurrent state keeps replay records for %d verified "
+                 "row(s) a sequence (abi/rad_gdn_anchor.h, abi/rad_gdp_anchor.h), so a step verifies at "
+                 "most %d draft(s); the window of %d (--num-speculative-tokens, --draft-suffix-max) is "
+                 "cut to that",
                  verify_rows_, verify_rows_ - 1, req_spec);
 
     kvgeom_ = KVGeom::of(prog.kv_groups);
@@ -543,18 +547,25 @@ int Scheduler::init(Program& prog, const Config& cfg, IKVManager* kv, IPrefixCac
     }
     RAD_TRY(draft_.configure(dp));
     /* Prompt lookup as the deployment's only drafter verifies a proposal only when it pays
-     * (lookup.h). Not configurable: the one deployment property it needs, the cost of a verify
-     * row, is measured. */
+     * (lookup.h). The one deployment property it needs, the cost of a verify row, is measured
+     * unless --spec-ngram-cost gives it. */
     {
         const RadDrafterDecl& dd = prog.drafter;
         const bool head =
             (dd.kind == RAD_DRAFT_SERIAL || dd.kind == RAD_DRAFT_BLOCK) && dd.depth > 0;
         lookup_gate_on_ = cfg.n_spec > 0 && !head;
-        lookup_.configure(lookup_gate_on_ ? cfg.n_spec : 0);
-        if (lookup_gate_on_)
+        /* A given cost, or the prior's under --deterministic, whose schedule must not follow time. */
+        const int fixed = cfg.spec_ngram_cost > 0 ? cfg.spec_ngram_cost
+                        : cfg.deterministic ? (int)(LookupGate::kRowCost * 100.0 + 0.5) : 0;
+        lookup_.configure(lookup_gate_on_ ? cfg.n_spec : 0, fixed);
+        if (lookup_gate_on_) {
+            const std::string at = fixed > 0 ? "a fixed cost of " + std::to_string(fixed) +
+                                                   "% of a plain step a row"
+                                             : std::string("the measured step cost");
             RAD_INFO("prompt lookup: a proposal is verified when its sequence's record says it "
-                     "pays for its verify rows at the measured step cost; one held back is still "
-                     "scored against the text that follows");
+                     "pays for its verify rows at %s; one held back is still scored against the "
+                     "text that follows", at.c_str());
+        }
     }
     draft_est_.clear();
     draft_est_.reserve((size_t)cfg.max_seqs);
@@ -797,12 +808,14 @@ int Scheduler::add_locked(std::unique_ptr<Request> r) {
     s.entry_next = -1;
     s.pending_free = false;
     s.reap_pending = false;
+    s.reply_copy = false;
     s.ckpt_src = -1;
     s.hit_attn = 0;
     s.hit_owed = false;
     /* Slots are reused: a request that inherited `restore_waited` would never wait for a deferred
      * release and its restore would be cut. */
     s.restore_waited = false;
+    s.restore_wait_free = -1;
     s.restore_cut = false;
     s.media_no_skip = false;
     s.media_skip_checked = false;
@@ -863,12 +876,14 @@ int Scheduler::set_draft(uint64_t id, const int32_t* tokens, int n, const int32_
     if (parents)
         for (int i = 0; i < n && i < RAD_SCHED_MAX_SPEC; ++i) s.draft_par[i] = parents[i];
     s.req->draft_parent = parents ? s.draft_par : nullptr;
+    if (!parents && n > verify_rows_ - 1) n = verify_rows_ - 1;
 
-    /* The step issued ahead already verifies these: it was planned with the drafter's count and
-     * the card has the tokens. The host copy is what its commit emits accepted tokens from, so it
-     * must match that count, unclamped. Under the adaptive window the rounds ran for the deepest
-     * sequence and expect_draft() cut this one's count to its window, so a longer proposal is cut
-     * to the planned count (the window may have moved at the commit since). */
+    /* The step issued ahead already verifies these: it was planned with the drafter's count, cut
+     * to verify_rows_ by expect_draft() as it is here, and the card has the tokens. The host copy
+     * is what its commit emits accepted tokens from, so it must match that count. Under the
+     * adaptive window the rounds ran for the deepest sequence and expect_draft() cut this one's
+     * count to its window, so a longer proposal is cut to the planned count (the window may have
+     * moved at the commit since). */
     if (next_open_ && s.entry_next >= 0) {
         if (draft_.adaptive() && n > s.draft_next) n = s.draft_next;
         if (n != s.draft_next) {
@@ -1133,7 +1148,15 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
      * owned. insert() takes its own KV references, so the blocks survive the free below. Cancelled
      * and failed requests are published too; their prompts were computed, and a client that hangs
      * up mid-answer is likely to ask for that prefix again. */
-    if (publish) (void)publish_prefix(s);
+    const bool published = publish && publish_prefix(s);
+    if (published && (st == ReqState::Finished || st == ReqState::Cancelled)) {
+        if (const int64_t pos = reply_end(s); pos > 0) {
+            replies_.push_back({ s.req->id, pos });
+            reply_due_.store(true, std::memory_order_release);
+            s.reply_copy = true;
+            defer_free = true;
+        }
+    }
 
     if (cfg_.prefix_cache && pc_) pc_->release(*s.req);
     /* The control-vector slot may be written again once no request can reach a step: this one is
@@ -1225,6 +1248,55 @@ void Scheduler::close_request(SchedReq& s, ReqState st, const char* reason, bool
         recent_done_.push_back(ds);
     }
     completed_.push_back(s.req->id);
+}
+
+/* --reply-snapshot: where a closing request's window can be snapshotted, 0 for nowhere. A window is
+ * recycled only below what the last step's first row reads, and a step begins at or before the end
+ * it commits, so the window behind the last quantum boundary is whole when a reply ends; nothing has
+ * to be copied while it is decoded. A drafter's window is whole too (its context pass ran behind the
+ * same steps) unless --draft-max-lanes skipped passes inside it. */
+int64_t Scheduler::reply_end(const SchedReq& s) const {
+    const Request& r = *s.req;
+    /* Decoding, and not prefilling its own reply again behind a preemption. */
+    if (!reply_snap_ || r.output.empty() || r.n_computed + 1 < s.seq_len()) return 0;
+    const int64_t pos = r.n_computed / geo_.quantum * geo_.quantum;
+    if (pos <= (int64_t)r.prompt.size() ||
+        pos < std::min<int64_t>(geo_.checkpoint_interval, kWindowSnapshotMin))
+        return 0;
+    if (block_skip_) return 0;
+    if (const int64_t lo = draft_floor(s, r.n_computed); lo > 0) {
+        const int64_t w = std::max<int64_t>(block_win_, draft_local_window_);
+        if (w <= 0 || pos - w + 1 < lo) return 0;
+    }
+    return pos;
+}
+
+std::vector<Scheduler::ReplyDue> Scheduler::take_replies_locked() {
+    reply_due_.store(false, std::memory_order_release);
+    return std::exchange(replies_, {});
+}
+
+int32_t Scheduler::reserve_reply_locked(const ReplyDue& d) {
+    const auto it = by_id_.find(d.id);
+    int32_t cs = -1;
+    if (it == by_id_.end() ||
+        pc_->reserve_reply_checkpoint(*reqs_[(size_t)it->second]->req, d.pos, &cs) < 0)
+        return -1;
+    ++m_.checkpoints_written;
+    return cs;
+}
+
+void Scheduler::finish_reply_locked(const ReplyDue& d, int32_t slot) {
+    const auto it = by_id_.find(d.id);
+    if (it == by_id_.end()) return;
+    SchedReq& s = *reqs_[(size_t)it->second];
+    if (slot >= 0) {
+        pc_->commit_checkpoint(*s.req, d.pos);
+        RAD_DEBUG("request %llu: a snapshot at %lld, where its reply ends (prompt %zu)",
+                  (unsigned long long)d.id, (long long)d.pos, s.req->prompt.size());
+    }
+    s.reply_copy = false;
+    sweep_deferred();
 }
 
 /* Reserve a checkpoint slot for the state at `pos`, written after the entry's row `tok`. A
@@ -1319,6 +1391,22 @@ int Scheduler::fail_request(uint64_t id, int status, const char* why) {
                   status, why ? why : rad_strerror(status));
     wake();
     return RAD_OK;
+}
+
+int Scheduler::fail_running(int status, const char* why) {
+    std::lock_guard<std::mutex> lk(mu_);
+    int n = 0;
+    const std::vector<int32_t> live(running_);   /* close_request erases from the queue */
+    for (int32_t slot : live) {
+        SchedReq& s = *reqs_[(size_t)slot];
+        if (!s.req || s.req->state != ReqState::Running) continue;
+        const bool in_flight = in_step(s) || block_holds(s.req->id) || s.export_busy();
+        close_request(s, ReqState::Failed, "rows_lost", in_flight, /*publish=*/false, status, why);
+        ++n;
+    }
+    if (pc_ && cfg_.prefix_cache) (void)pc_->reset();
+    wake();
+    return n;
 }
 
 int Scheduler::cancel(uint64_t id) {
@@ -1547,7 +1635,9 @@ void Scheduler::shutdown(const char* reason, int status) {
     /* Nothing will commit again, so no entry of the last step still owns its slot. */
     step_open_ = false;
     next_open_ = false;
-    for (auto& up : reqs_) if (up) { up->entry = -1; up->entry_next = -1; up->export_copy = false; up->export_snap_copy = false; }
+    for (auto& up : reqs_) if (up) { up->entry = -1; up->entry_next = -1; up->export_copy = false; up->export_snap_copy = false; up->reply_copy = false; }
+    replies_.clear();
+    reply_due_.store(false, std::memory_order_release);
     block_.clear();
     serial_.clear();
     for (auto& ip : enc_want_)
@@ -1748,7 +1838,13 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
 
     int64_t want = remaining < budget ? remaining : budget;
 
-    if (geo_.checkpoints() && geo_.exact) {
+    if (geo_.exact && geo_.grid > 0 && !geo_.checkpoints()) {
+        /* --prefix-resume exact without linear checkpoints: when max_tok is not a multiple of the
+         * quantum (budget > grid), cut at the cold-prefill grid boundary so every published prefix
+         * is computed in whole grid chunks rather than a longer unaligned step. */
+        const int64_t gf = geo_.grid_floor(n_computed + want);
+        if (gf > n_computed && n_computed + want > gf) want = gf - n_computed;
+    } else if (geo_.checkpoints() && geo_.exact) {
         /* --prefix-resume exact: checkpoints only where an idle cold prefill of this prompt starts
          * a chunk (ChunkGeometry::grid), so a hit that resumes at one recomputes the cold run's
          * own chunks. Splits at the interval and a span's end as nearest does (below). The tail
@@ -1807,10 +1903,8 @@ int64_t Scheduler::plan_chunk(int64_t n_computed, int64_t n_target, int64_t budg
          * this also handles a suffix that straddles the last two chunks. */
         int64_t editable = -1;
         const int64_t edit_end = chat ? r->history_end : n_target;
-        if (cfg_.prefill_tail_64 && cfg_.prefix_cache && cfg_.prefill_tail_snapshot &&
-            !geo_.window_ckpt && geo_.quantum == 16 && I >= 8192 && geo_.span == 1 &&
-            cfg_.prefill_span == 1 && keep_at <= 0 && r && !r->media &&
-            !r->score && !r->embed && r->output.empty() && edit_end <= n_target &&
+        if (geo_.tail_64 && keep_at <= 0 && r && !r->media && !r->score && !r->embed &&
+            r->output.empty() && edit_end <= n_target &&
             n_target == (int64_t)r->prompt.size() && edit_end >= 2112) {
             // Keep the original minimum prompt size. On shorter intervals a
             // fixed 2048-token gap would suppress one in four 8K tails.
@@ -2324,9 +2418,10 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
      * beside four waiters of 136-202K. Nothing is lost by waiting: the chain stays on the host
      * for the attempt that can fit. An idle engine goes on to the gate, which fails a prompt the
      * empty pool cannot hold. */
+    const bool runners_busy = !(running_.empty() && took_.empty());
     if (cfg_.prefill_room_gate && r.state != ReqState::Preempted &&
         (int64_t)r.n_computed < (int64_t)r.prompt.size() &&
-        !(running_.empty() && took_.empty()) && !fresh_prefill_could_fit(s)) {
+        runners_busy && !fresh_prefill_could_fit(s)) {
         room_wait_ = true;
         return kAdmitWait;
     }
@@ -2339,8 +2434,22 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * A sequence closed while a step issued ahead still read its blocks keeps them until the
          * next commit, and the room a restore makes cannot include them yet: a request right
          * behind another conversation's last turn would come back cut and prefill the rest. Such
-         * a restore waits one step, once, instead of being cut. */
-        const bool whole_only = n_deferred_ > 0 && !s.restore_waited;
+         * a restore waits one step, once, instead of being cut. Likewise, while active runners
+         * hold blocks in the pool, a request that fits in an empty pool asks for a whole restore
+         * and waits for a runner to free room rather than cutting its cached prefix. */
+        const bool defer_wait = n_deferred_ > 0 && !s.restore_waited;
+        const bool hold_for_runners = runners_busy && kv_->can_ever_fit(s.seq_len() + 1);
+        const bool whole_only = defer_wait || hold_for_runners;
+        int64_t avail_free = INT64_MAX;
+        if (hold_for_runners) {
+            const auto& cg = pc_->cached_groups();
+            for (int32_t g : cg) avail_free = std::min(avail_free, kv_->free_blocks(g));
+            if (avail_free == INT64_MAX) avail_free = 0;
+            if (!defer_wait && s.restore_wait_free >= 0 && avail_free <= s.restore_wait_free) {
+                room_wait_ = true;
+                return kAdmitWait;
+            }
+        }
         const RestoreResult rr = pc_->restore(r, whole_only);
         /* Once handoff_import() is done with the parcel (imported == true), drop Request's hold
          * immediately so P2P staging slots and the host snapshot slot return to their pools as
@@ -2348,12 +2457,20 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
          * entire decode generation. */
         if (r.parcel_in && r.parcel_in->imported) r.parcel_in.reset();
         if (rr == RestoreResult::Declined) {
-            s.restore_waited = true;
-            admit_next_step_ = true;
-            RAD_DEBUG("admit %llu: the restore waits a step for %d deferred release(s)",
-                      (unsigned long long)r.id, n_deferred_);
-            return RAD_E_FULL;
+            if (defer_wait) {
+                s.restore_waited = true;
+                admit_next_step_ = true;
+                RAD_DEBUG("admit %llu: the restore waits a step for %d deferred release(s)",
+                          (unsigned long long)r.id, n_deferred_);
+                return RAD_E_FULL;
+            }
+            if (hold_for_runners) s.restore_wait_free = avail_free;
+            room_wait_ = true;
+            RAD_DEBUG("admit %llu: the restore waits for active runner(s) to free KV room",
+                      (unsigned long long)r.id);
+            return kAdmitWait;
         }
+        s.restore_wait_free = -1;
         s.restore_cut = rr == RestoreResult::Cut;
         HitCap cap;
         const bool capped = refill_cap(r, &cap);
@@ -2550,6 +2667,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
     if (r.media) {
         bool need_encoder = false;
         for (const mm::Placed& p : r.media->items) {
+            if (!p.item) continue;
             const mm::Item& it = *p.item;
             if (!it.encoded ||
                 (it.prefix_covered && !media_item_covered(r, it, r.n_computed))) {
@@ -2563,6 +2681,7 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
             s.media_no_skip = true;
             s.media_skip_checked = true;
             for (mm::Placed& p : r.media->items) {
+                if (!p.item) continue;
                 mm::Item& it = *p.item;
                 if (it.prefix_covered) {
                     it.encoded = false;
@@ -3243,6 +3362,7 @@ const RadBatch* Scheduler::step(int* status) {
                 int match = -1;
                 s.n_draft = (int32_t)draft_ngram(s, lookup_adapt_ ? cap : draft_.step_window(),
                                                  &match);
+                s.draft_tree = false;
                 ngram = s.n_draft > 0;
                 /* The verify gate (lookup.h). Every proposal is offered, so a held one is still
                  * scored against the text; the --debug-draft-oracle harness (match < 0) is a
@@ -3270,6 +3390,7 @@ const RadBatch* Scheduler::step(int* status) {
                 if (k > 0 && match >= hybrid_match_) {
                     for (int j = 0; j < k; ++j) s.draft[j] = look[j];
                     s.n_draft = k;
+                    s.draft_tree = false;
                     ngram = true;
                     ++hybrid_lookup_;
                 } else {
@@ -3875,6 +3996,7 @@ bool Scheduler::media_ready(SchedReq& s) {
                            !r.media->rope.runs.empty();
     int64_t reuse = -1;
     for (mm::Placed& p : r.media->items) {
+        if (!p.item) continue;
         mm::Item& it = *p.item;
         if (it.encoded) continue;
         if (can_probe) {
@@ -4014,6 +4136,7 @@ void Scheduler::expect_draft(uint64_t id, int n) {
         const int cap = draft_cap(s);
         if (n > cap) n = cap;
     }
+    if (!tree_ && n > verify_rows_ - 1) n = verify_rows_ - 1;
     s.draft_next = n > 0 ? n : 0;
 }
 
@@ -4426,6 +4549,8 @@ int Scheduler::commit(StepResult& res) {
                 const int32_t d = path ? path[j] - 1 : j;
                 emit(d >= 0 && d < e.n_spec ? s.draft[d] : s.draft[j], j);
             }
+            /* An end token past the budget never reached the client: that reply was cut. */
+            if (room <= 0) eos = false;
             if (res.token) emit(res.token[i], a);
             /* When max_tokens / ctx_limit_ truncates a speculative verify step (a > room), clamp
              * n_computed to the actually stored tokens so close_request()->publish_prefix() does
@@ -4507,6 +4632,8 @@ int Scheduler::commit(StepResult& res) {
         }
         s.n_draft = 0;
         r.n_draft = 0;
+        s.draft_tree = false;
+        r.draft_parent = nullptr;
         s.draft_suffix = false;
         r.draft_suffix = false;
         r.draft_ngram  = false;
@@ -4584,6 +4711,9 @@ int Scheduler::commit(StepResult& res) {
                     }
                 }
             }
+        } else if (eos) {
+            /* Before the limits: a reply whose end token is the last one they allow is complete. */
+            close_request(s, ReqState::Finished, "stop", carried);
         } else if (r.max_tokens > 0 && (int64_t)r.output.size() >= r.max_tokens) {
             r.output.resize((size_t)r.max_tokens);
             close_request(s, ReqState::Finished, "length", carried);
@@ -4591,8 +4721,6 @@ int Scheduler::commit(StepResult& res) {
             /* The context is full: the same finish as max_tokens, since the generation ran out
              * of room. */
             close_request(s, ReqState::Finished, "length", carried);
-        } else if (eos) {
-            close_request(s, ReqState::Finished, "stop", carried);
         }
         /* -v: a request ended with a step issued ahead behind it, which ends_every_request did not
          * predict. */
@@ -4829,6 +4957,10 @@ void Scheduler::step_finished(RadEvent done_ev, bool synced) {
     const int64_t ns =
         std::chrono::duration_cast<std::chrono::nanoseconds>(step_end - step_start_).count();
     m_.step_ns += ns;
+    if (plan_.phase == RAD_PHASE_MIXED) {
+        m_.step_ns_mixed += ns;
+        ++m_.steps_mixed_completed;
+    }
     mixed_target_observe_locked(ns);
     (this->*record_step_)(ns, std::chrono::duration_cast<std::chrono::nanoseconds>(
                                   step_end.time_since_epoch()).count());
@@ -5440,10 +5572,10 @@ const RadBatch* Scheduler::block_context(int step, BatchBuilder::BuildFault* fau
     if (fault) *fault = BatchBuilder::BuildFault{};
     if (block_.empty() || block_skip_) return nullptr;
 
-    /* On long multi-chunk prefills without --checkpoint-draft-window, any mid-prompt chunk whose
+    /* On long multi-chunk prefills without a drafter window snapshot, any mid-prompt chunk whose
      * end lies more than (window + 64) tokens before the prompt's end will have 100% of its
      * drafter KV pages recycled by trim_window before the sequence ever drafts. */
-    if (!cfg_.checkpoint_draft_window && block_win_ > 0) {
+    if (!cfg_.checkpoint_draft_window && !kv_->drafter_window_snapshot() && block_win_ > 0) {
         bool all_evicted = true;
         for (const BlockSeq& d : block_) {
             if (d.mirror) continue;
@@ -5453,7 +5585,10 @@ const RadBatch* Scheduler::block_context(int step, BatchBuilder::BuildFault* fau
             const int64_t rem = (int64_t)rq->prompt.size() - end_pos;
             if (rem < (int64_t)block_win_ + 64) { all_evicted = false; break; }
         }
-        if (all_evicted) return nullptr;
+        if (all_evicted) {
+            block_skip_ = true;
+            return nullptr;
+        }
     }
 
     /* Carry the verify's n_spec so kv_pass_view keeps streamed KV groups on the ring view

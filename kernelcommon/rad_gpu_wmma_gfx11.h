@@ -45,8 +45,13 @@
 #define RAD_GFX11_FP8_DEQ 1
 #endif
 
+#if defined(RAD_HIP_STRICT_BUILTINS)
+typedef short    v16bf __attribute__((ext_vector_type(16)));
+typedef _Float16 v16hf __attribute__((ext_vector_type(16)));  // what the f16 WMMA builtin takes
+#else
 typedef __bf16   v16bf __attribute__((ext_vector_type(16)));
 typedef __fp16   v16hf __attribute__((ext_vector_type(16)));  // what the f16 WMMA builtin takes
+#endif
 typedef float    v8f   __attribute__((ext_vector_type(8)));
 typedef float    v2f   __attribute__((ext_vector_type(2)));
 

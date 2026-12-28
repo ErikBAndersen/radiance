@@ -753,4 +753,40 @@ TEST(audit24_lookbehind_dead_walk_finishes_in_linear_time) {
     CHECK_EQ(spans[0].end, 5u);
 }
 
+TEST(case_insensitive_bare_unicode_property_is_refused) {
+    for (const char* pat : { "(?i)\\p{Lu}", "(?i)\\P{Ll}", "(?i:\\p{L})", "(?i)[\\p{Lu}]" }) {
+        std::unique_ptr<TokRegex> re;
+        std::string why;
+        CHECK_EQ(TokRegex::compile(pat, &re, &why), RAD_E_UNSUPPORTED);
+        CHECK(why.find("(?i)") != std::string::npos);
+    }
+    auto ok_scoped = compile("(?i)a(?-i:\\p{Lu})");
+    REQUIRE(ok_scoped != nullptr);
+    CHECK_EQ(ok_scoped->match_at("AB", 0), 2);
+    CHECK_EQ(ok_scoped->match_at("Ab", 0), -1);
+}
+
+TEST(early_match_with_long_dead_tail_stays_linear) {
+    /* Both plain and lookbehind paths must memoize dead tails even after an early match.
+     * Put the long failing branch first (leftmost-first alternation) so `a` records an early
+     * match while `a+z` keeps scanning to EOF on the dead tail. */
+    for (const char* pat : { "a+z|a", "(?<=x)b|a+z|a" }) {
+        auto re = compile(pat);
+        REQUIRE(re != nullptr);
+        const std::string text = "x" + std::string(20000, 'a');
+        std::vector<TokSpan> spans;
+        const uint64_t t0 = rad_mono_ns();
+        re->find_iter(text, spans);
+        const uint64_t dt_ms = (rad_mono_ns() - t0) / 1000000ull;
+        CHECK_EQ(spans.size(), 20000u);
+        CHECK(dt_ms < 2000ull);
+
+        spans.clear();
+        re->find_iter("xaaaz", spans);
+        REQUIRE_EQ(spans.size(), 1u);
+        CHECK_EQ(spans[0].begin, 1u);
+        CHECK_EQ(spans[0].end, 5u);
+    }
+}
+
 RAD_TEST_MAIN()

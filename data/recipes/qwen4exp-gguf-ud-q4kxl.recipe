@@ -26,6 +26,9 @@ blk.*.ssm_conv1d.weight              cast dtype=bf16
 blk.*.ffn_gate_inp.weight            cast dtype=bf16
 blk.*.ple_conv.weight                cast dtype=bf16
 
+# The MTP head's two entry matrices: the plugin reads them as bf16 (or E4M3 rows), never int8.
+mtp.fc_*.weight                      cast dtype=bf16
+
 # Everything else in the trunk: Q8_0 and the dense F32/BF16 tensors to int8 or leave as stored.
 # `rtn` declines rank-1 tensors, so the norm gains keep their checkpoint encoding.
 blk.*.weight                         rtn  codes=i8 group=128 scale=bf16 clamp=sym

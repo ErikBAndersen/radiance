@@ -17,6 +17,9 @@ void encodings(RadBuilder& b, const RadEncoding& linears) {
     b.encs.push_back({ "", rad_enc_plain(RAD_BF16) });
 }
 
+constexpr seedvr2::Dims k3B{ 32, 10, 2560, 6912, 5120 };
+constexpr seedvr2::Dims k7B{ 36, 36, 3072, 12288, 5120, true };
+
 struct Fixture {
     RadBuilder b{};
     Names nm;
@@ -24,13 +27,13 @@ struct Fixture {
     rad_buf x_t = 0, lq = 0, denoised = 0;
 
     /* A 64-pixel tile (4 x 4 patches) over `frames` latent frames. */
-    int declare(const RadEncoding& linears, int64_t frames = 1) {
+    int declare(const RadEncoding& linears, int64_t frames = 1, const seedvr2::Dims& dims = k3B) {
         encodings(b, linears);
         const int64_t rows = 16 * frames;
         x_t = decl_b(&b, "x_t", RAD_BF16, { 4 * rows, 16 }, RAD_BUF_PERSIST);
         lq = decl_b(&b, "lq", RAD_BF16, { 4 * rows, 16 }, RAD_BUF_PERSIST);
         denoised = decl_b(&b, "denoised", RAD_BF16, { 4 * rows, 16 }, RAD_BUF_PERSIST);
-        return dit.declare(&b, nm, { 32, 10, 2560, 6912, 5120 }, rows, frames, 4, x_t, lq, denoised);
+        return dit.declare(&b, nm, dims, rows, frames, 4, x_t, lq, denoised);
     }
 };
 
@@ -144,6 +147,73 @@ TEST(seedvr2_runs_a_pass_with_the_last_blocks_text_left_out) {
             if (f.b.op_of(issue.op)->op == "gemm_nt_bias" && issue.n == 58)
                 CHECK_EQ(issue.opd.back().offset, rows * f.dit.dims.width);
         CHECK_LINT(f.b, &run);
+    }
+}
+
+TEST(seedvr2_7b_runs_its_own_mlp_head_and_rotary) {
+    for (const bool fp8 : { false, true }) {
+        Fixture f;
+        REQUIRE_OK(f.declare(fp8 ? rad_enc_affine(RAD_F8E4M3, RAD_BF16, 128, 128)
+                                 : rad_enc_plain(RAD_BF16), 2, k7B));
+        CHECK_EQ(count_op(f.b, fp8 ? "gemm_nt_q" : "gemm_nt"), 4 * 2 * 36);
+        CHECK_EQ(count_op(f.b, "act_mul"), 0);
+        CHECK_EQ(count_op(f.b, "gelu_tanh"), 36);
+        const auto* up = find_map(f.b, "dit.blocks.35.txt.gate_up.weight");
+        REQUIRE(up);
+        REQUIRE_EQ(up->src.size(), 1u);
+        CHECK_EQ(up->src[0], std::string("blocks.35.mlp.txt.proj_in.weight"));
+        CHECK(find_w(f.b, "dit.vid_out.norm") == nullptr);
+        const auto* table = find_w(f.b, "dit.rope.table");
+        REQUIRE(table);
+        CHECK_EQ(table->d.shape[0], 8257);
+        CHECK_EQ(table->d.shape[1], 88);
+
+        RadBatch batch{};
+        RadCtx run{};
+        run.b = &f.b;
+        run.batch = &batch;
+        REQUIRE_OK(f.dit.step(&run, { 2, 4, 4 }));
+        REQUIRE(run.step_fail.empty());
+        /* The three axes' pairs sit side by side, then the unrotated tail. */
+        std::vector<int64_t> columns;
+        for (const auto& issue : run.issues)
+            if (f.b.op_of(issue.op)->op == "gather_rows" && issue.opd[0].kind == RAD_OPK_WEIGHT)
+                columns.push_back(issue.opd.back().offset);
+        CHECK(columns == (std::vector<int64_t>{ 0, 20, 40, 0, 20, 40 }));
+        /* The last block modulates its text for the attention, and only for that. */
+        const auto& text = f.dit.blocks.back().txt;
+        int in = 0, mlp = 0;
+        for (const auto& issue : run.issues) {
+            in += issue.op == text.attn_mul || issue.op == text.attn_add;
+            mlp += issue.op == text.mlp_mul || issue.op == text.up_add || issue.op == text.attn_gated;
+        }
+        CHECK_EQ(in, 2);
+        CHECK_EQ(mlp, 0);
+        CHECK_LINT(f.b, &run);
+    }
+}
+
+TEST(seedvr2_7b_places_a_row_along_its_window) {
+    for (const bool shifted : { false, true }) {
+        const std::array<int32_t, 3> grid{ 3, 45, 80 };
+        const auto plain = seedvr2::windows(grid, shifted, 58, 128);
+        const auto axial = seedvr2::windows(grid, shifted, 58, 128, true);
+        REQUIRE_EQ(axial.rows, plain.rows);
+        CHECK(axial.joint == plain.joint);
+        CHECK(axial.restore == plain.restore);
+        for (int32_t w = 0; w < plain.count; ++w)
+            for (int a = 0; a < 3; ++a) {
+                const int32_t first = a ? 0 : 58;
+                int32_t length = 0;
+                for (int32_t j = plain.cu[w]; j < plain.cu[w + 1] - 58; ++j)
+                    length = std::max(length, plain.pos[a][plain.joint[j]] - first + 1);
+                for (int32_t j = plain.cu[w]; j < plain.cu[w + 1] - 58; ++j) {
+                    const int32_t r = plain.joint[j];
+                    CHECK_EQ(axial.pos[a][r], length * (length - 1) / 2 + plain.pos[a][r] - first);
+                }
+            }
+        for (int32_t j = 0; j < 58; ++j)
+            for (int a = 0; a < 3; ++a) CHECK_EQ(axial.pos[a][plain.rows + j], 8256);
     }
 }
 

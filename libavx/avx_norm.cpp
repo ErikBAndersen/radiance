@@ -80,7 +80,7 @@ static int rms_rows(const RadTensor* x, const RadTensor* w, const RadTensor* y, 
 }
 
 AVX_KERNEL(rmsnorm) {
-    if (!a || a->n_t < 3 || !a->t[0].data || !a->t[2].data) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 3 || !a->t[0].data || !a->t[2].data) return RAD_E_INVAL;
     const RadTensor* w = a->t[1].data ? &a->t[1] : nullptr;
     const float wadd = p_f32(a, "wadd", 0.0f);
     if (!w && wadd != 0.0f) return RAD_E_INVAL;
@@ -141,8 +141,8 @@ AVX_KERNEL(rmsnorm_add) {
         /* ...and narrowed for the multiply by a round trip through `sr`, rather than re-reading
          * the operand. `sr` is the only free buffer: `gain` lives in the launching thread's
          * scratch_raw arena, and another scratch_raw call inside the parallel region could
-         * reallocate it under the other threads. `sr` holds 4n bytes, enough for any dtype, and
-         * `rv` (possibly `sr`) is dead once the sum is formed. */
+         * reallocate it under the other threads. `sr` is sized for `ro_dt` (8n bytes for 64-bit
+         * dtypes, 4n otherwise), and `rv` (possibly `sr`) is dead once the sum is formed. */
         if (ro_dt != RAD_F32) {
             row_from_f32(ro_dt, sm, sr, n);
             row_to_f32(ro_dt, sr, sm, n);
@@ -162,7 +162,8 @@ AVX_KERNEL(rmsnorm_add) {
 /* y = (x - mean) * rsqrt(var + eps) * w + b, with the biased variance (divide by n). `b` is
  * optional: a model without a bias passes a null operand. */
 AVX_KERNEL(layernorm) {
-    if (a->n_t < 4 || !a->t[0].data || !a->t[1].data || !a->t[3].data) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 4 || !a->t[0].data || !a->t[1].data || !a->t[3].data)
+        return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *y = &a->t[3];
     const RadTensor* b = rad_arg_in(a, 2);
     const int64_t n = p_int(a, "n", w->rank ? w->shape[w->rank - 1] : 0);
@@ -310,10 +311,12 @@ AVX_KERNEL(grid_embed_pad) { return grid_embed_2x2(a, true); }
  * its window's base, computed as a prefix over windows, so the work is two linear walks over P --
  * nothing to vectorise, and off the step path. */
 AVX_KERNEL(window_order) {
-    if (!rad_args_have(a, 6)) return RAD_E_INVAL;
-    const RadTensor *crd = &a->t[0], *cu = &a->t[1];
+    if (!a || !a->t || a->n_t < 6) return RAD_E_INVAL;
+    const RadTensor* crd = &a->t[0];
+    const RadTensor* cu = a->t[1].data ? &a->t[1] : nullptr;
     RadTensor *idx = const_cast<RadTensor*>(&a->t[2]), *inv = const_cast<RadTensor*>(&a->t[3]),
               *pos = const_cast<RadTensor*>(&a->t[4]), *cuw = const_cast<RadTensor*>(&a->t[5]);
+    if (!crd->data || !idx->data || !inv->data || !pos->data || !cuw->data) return RAD_E_INVAL;
     const int64_t capacity = p_int(a, "M", 0);
     const int64_t win = p_int(a, "window", 0);
     if (capacity <= 0 || crd->rank != 2 || crd->shape[0] < 4 || crd->shape[1] <= 0)
@@ -322,6 +325,7 @@ AVX_KERNEL(window_order) {
     const int64_t M = std::min<int64_t>(capacity, crd->shape[1]);
     const int64_t limit = std::min<int64_t>(numel(cuw), M + 1);
     const int64_t P = crd->shape[1];
+    const int64_t cu_len = cu ? numel(cu) : 2;
     // A [2, patches] view retains the encoder arena's full plane pitch.
     // RoPE reads the second component at that pitch, including on short passes.
     const int64_t pitch = pos->rank == 2 ? pos->stride[0] : P;
@@ -331,50 +335,58 @@ AVX_KERNEL(window_order) {
     } else if (pos->rank != 1 || pos->stride[0] != 1 || numel(pos) < 2 * P) {
         return RAD_E_SHAPE;
     }
-    if (numel(cu) < 2 || numel(idx) < P || numel(inv) < P || numel(pos) < 2 * P ||
+    if ((cu && cu_len < 2) || numel(idx) < P || numel(inv) < P || numel(pos) < 2 * P ||
         limit < 2)
         return RAD_E_SHAPE;
     const int64_t cs = crd->stride[0], ms = crd->stride[1];
     auto gx = [&](int c, int64_t p) { return ldi(crd, (int64_t)c * cs + p * ms); };
-    auto sti = [](const RadTensor* t, int64_t i, int64_t v) { st_int_dt(t->dtype, t->data, i, v); };
+    auto cu_val = [&](int64_t i) -> int64_t {
+        return cu ? ldi(cu, offlin(cu, i)) : (i == 0 ? 0 : M);
+    };
+    auto sti_lin = [](const RadTensor* t, int64_t i, int64_t v) {
+        st_int_dt(t->dtype, t->data, offlin(t, i), v);
+    };
+    auto sti_pos = [](const RadTensor* t, int64_t i, int64_t v) {
+        st_int_dt(t->dtype, t->data, i, v);
+    };
     if (idx->dtype != RAD_I32 || inv->dtype != RAD_I32 || pos->dtype != RAD_I32 ||
         cuw->dtype != RAD_I32)
         return RAD_E_DTYPE;
 
     auto identity = [&]() {
         for (int64_t p = 0; p < P; ++p) {
-            sti(idx, p, p);
-            sti(inv, p, p);
+            sti_lin(idx, p, p);
+            sti_lin(inv, p, p);
             if (p < M) {
-                sti(pos, p, gx(1, p) + 1);
-                sti(pos, pitch + p, gx(0, p) + 1);
+                sti_pos(pos, p, gx(1, p) + 1);
+                sti_pos(pos, pitch + p, gx(0, p) + 1);
             } else {
-                sti(pos, p, 1);
-                sti(pos, pitch + p, 1);
+                sti_pos(pos, p, 1);
+                sti_pos(pos, pitch + p, 1);
             }
         }
         int64_t last = 0;
-        const int64_t k = numel(cu) < M + 1 ? numel(cu) : M + 1;
+        const int64_t k = cu_len < M + 1 ? cu_len : M + 1;
         for (int64_t i = 0; i < k; ++i) {
-            last = ldi(cu, i);
-            sti(cuw, i, last);
+            last = cu_val(i);
+            sti_lin(cuw, i, last);
         }
-        for (int64_t i = k; i < limit; ++i) sti(cuw, i, last);
+        for (int64_t i = k; i < limit; ++i) sti_lin(cuw, i, last);
     };
     if (win <= 0) {
-        if (limit < std::min<int64_t>(numel(cu), M + 1)) return RAD_E_SHAPE;
+        if (limit < std::min<int64_t>(cu_len, M + 1)) return RAD_E_SHAPE;
         identity();
         return RAD_OK;
     }
 
-    std::vector<int64_t> seg((size_t)M, -1), seg_nw, seg_first_win;
+    std::vector<int64_t> seg((size_t)M, -1), seg_nw, seg_gh, seg_gw, seg_first_win;
     std::vector<int64_t> wbase((size_t)M);
     int64_t nwin = 0, slot = 0;
-    const int64_t S = numel(cu) - 1;
+    const int64_t S = cu_len - 1;
     for (int64_t s = 0; s < S; ++s) {
-        const int64_t start = ldi(cu, s);
+        const int64_t start = cu_val(s);
         if (start >= M) break;
-        int64_t end = ldi(cu, s + 1);
+        int64_t end = cu_val(s + 1);
         if (start < 0 || end < start) return RAD_E_SHAPE;
         if (end > M) end = M;
         if (start == end) continue;
@@ -382,46 +394,55 @@ AVX_KERNEL(window_order) {
         const int64_t gw = gx(3, start);
         if (gh <= 0 || gw <= 0) return RAD_E_SHAPE;
         const int64_t nh = (gh + win - 1) / win, nw = (gw + win - 1) / win;
+        const int64_t sid = (int64_t)seg_first_win.size();
         seg_first_win.push_back(nwin);
         seg_nw.push_back(nw);
-        for (int64_t p = start; p < end; ++p) seg[(size_t)p] = (int64_t)seg_first_win.size() - 1;
+        seg_gh.push_back(gh);
+        seg_gw.push_back(gw);
+        for (int64_t p = start; p < end; ++p) seg[(size_t)p] = sid;
         for (int64_t wr = 0; wr < nh; ++wr)
             for (int64_t wc = 0; wc < nw; ++wc) {
                 if (nwin + 1 >= limit) return RAD_E_SHAPE;
                 const int64_t rows_in = std::min(win, gh - wr * win);
                 const int64_t cols_in = std::min(win, gw - wc * win);
-                sti(cuw, nwin, slot);
                 wbase[(size_t)nwin] = slot;
                 ++nwin;
                 slot += rows_in * cols_in;
             }
     }
-    sti(cuw, nwin, slot);
-    for (int64_t i = nwin + 1; i < limit; ++i) sti(cuw, i, slot);
-
-    for (int64_t p = 0; p < P; ++p) {
-        if (p >= M) {
-            sti(idx, p, p);
-            sti(inv, p, p);
-            sti(pos, p, 1);
-            sti(pos, pitch + p, 1);
-            continue;
-        }
+    std::vector<int64_t> at_of((size_t)M, -1);
+    for (int64_t p = 0; p < M; ++p) {
         const int64_t sid = seg[(size_t)p];
         if (sid < 0) return RAD_E_SHAPE;
         const int64_t r = gx(0, p), c = gx(1, p), gw = gx(3, p);
-        int64_t wr = r / win, wc = c / win;
-        if (wr < 0) wr = 0;
-        if (wc < 0) wc = 0;
+        if (r < 0 || r >= seg_gh[(size_t)sid] || c < 0 || c >= seg_gw[(size_t)sid] || gw <= 0)
+            return RAD_E_SHAPE;
+        const int64_t wr = r / win, wc = c / win;
         const int64_t cols_in = std::min(win, gw - wc * win);
         const int64_t wid = seg_first_win[(size_t)sid] + wr * seg_nw[(size_t)sid] + wc;
-        if (wid < 0 || wid >= nwin) return RAD_E_SHAPE;
+        if (wid < 0 || wid >= nwin || cols_in <= 0) return RAD_E_SHAPE;
         const int64_t at = wbase[(size_t)wid] + (r - wr * win) * cols_in + (c - wc * win);
         if (at < 0 || at >= M) return RAD_E_SHAPE;
-        sti(idx, at, p);
-        sti(inv, p, at);
-        sti(pos, at, c + 1);
-        sti(pos, pitch + at, r + 1);
+        at_of[(size_t)p] = at;
+    }
+
+    for (int64_t w = 0; w < nwin; ++w) sti_lin(cuw, w, wbase[(size_t)w]);
+    sti_lin(cuw, nwin, slot);
+    for (int64_t i = nwin + 1; i < limit; ++i) sti_lin(cuw, i, slot);
+    for (int64_t p = 0; p < P; ++p) {
+        if (p >= M) {
+            sti_lin(idx, p, p);
+            sti_lin(inv, p, p);
+            sti_pos(pos, p, 1);
+            sti_pos(pos, pitch + p, 1);
+            continue;
+        }
+        const int64_t at = at_of[(size_t)p];
+        const int64_t r = gx(0, p), c = gx(1, p);
+        sti_lin(idx, at, p);
+        sti_lin(inv, p, at);
+        sti_pos(pos, at, c + 1);
+        sti_pos(pos, pitch + at, r + 1);
     }
     return RAD_OK;
 }
@@ -571,13 +592,15 @@ AVX_KERNEL(grid_embed_sf) {
     if (int rc = grid_embed_init(a, &c)) return rc;
     const RadParam* po = p_find(a, "offset");
     const double offset = !po ? 0.0 : po->kind == RAD_P_F64 ? po->dval
-                        : po->kind == RAD_P_INT ? (double)po->ival : 0.0;
+                        : po->kind == RAD_P_INT ? (double)po->ival
+                        : (po->kind == RAD_P_STR && po->sval) ? std::strtod(po->sval, nullptr)
+                        : 0.0;
     if (!std::isfinite(offset) || offset <= -1.0) return RAD_E_INVAL;
 
     AVX_PARALLEL_FOR_IF(c.rows * c.n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < c.rows; ++r) {
         int64_t g[4];
-        for (int k = 0; k < 4; ++k) g[k] = ldi(c.crd, k * c.cs + r * c.ms);
+        grid_load_crd(c, r, g);
         int64_t th[2], tw[2];
         float wh[2], ww[2];
         sf_taps(g[0], g[2], c.side, offset, th, wh);
@@ -645,7 +668,7 @@ AVX_KERNEL(posemb_resample) {
  * element of the group is stored, and each element is read before it is written, so y may alias
  * x. */
 AVX_KERNEL(l2_clip) {
-    if (!a || a->n_t < 4 || !a->t[0].data || !a->t[3].data) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 4 || !a->t[0].data || !a->t[3].data) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *y = &a->t[3];
     const RadTensor* w = a->t[1].data ? &a->t[1] : nullptr;
     const RadTensor* pos = a->t[2].data ? &a->t[2] : nullptr;

@@ -42,9 +42,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <deque>
 #include <map>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -69,6 +69,7 @@ void usage() {
         "                     rules. Repeatable\n"
         "      --home DIR     $RADIANCE_HOME (its quantizers/)\n"
         "      --plan-only    print what each matched entry becomes, write nothing\n"
+        "      --no-error     skip decode-back error measurement while quantising\n"
         "      --add FILE     every tensor of a .safetensors (plain bf16 / f16 / f32, a name the\n"
         "                     container does not hold) written as stored, an added weight.\n"
         "                     Repeatable\n"
@@ -109,7 +110,8 @@ int main(int argc, char** argv) {
     std::string in, out, home = rad_home();
     std::vector<std::string> recipe_files, quant_flags, add_files;
     std::map<std::string, std::string> copies;   /* SRC -> DST */
-    bool plan_only = false, verbose = false;
+    std::set<std::string> copy_dsts;
+    bool plan_only = false, no_error = false, verbose = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) {
@@ -124,13 +126,19 @@ int main(int argc, char** argv) {
         else if (a == "--copy") {
             const std::string c = next("--copy");
             const size_t eq = c.find('=');
-            if (eq == std::string::npos || eq == 0 || eq + 1 == c.size() || copies.count(c.substr(0, eq))) {
+            if (eq == std::string::npos || eq == 0 || eq + 1 == c.size()) {
                 std::fprintf(stderr, "rad-sidecar: --copy '%s': SRC=DST, each SRC once\n", c.c_str());
                 return 2;
             }
-            copies[c.substr(0, eq)] = c.substr(eq + 1);
+            const std::string src = c.substr(0, eq), dst = c.substr(eq + 1);
+            if (copies.count(src) || !copy_dsts.insert(dst).second) {
+                std::fprintf(stderr, "rad-sidecar: --copy '%s': duplicate SRC or DST\n", c.c_str());
+                return 2;
+            }
+            copies[src] = dst;
         }
         else if (a == "--plan-only") plan_only = true;
+        else if (a == "--no-error") no_error = true;
         else if (a == "-v" || a == "--verbose") { verbose = true; log_set_level(Log::Debug); }
         else if (!a.empty() && a[0] == '-') {
             std::fprintf(stderr, "rad-sidecar: unrecognised argument '%s'. Try --help.\n",
@@ -167,6 +175,11 @@ int main(int argc, char** argv) {
     std::deque<CompiledRule> compiled;
     std::map<const RecipeRule*, const CompiledRule*> by_rule;
     for (const RecipeRule& r : recipe.rules()) {
+        if (r.quantizer == kImportRule || is_rank_pattern(r.pattern)) {
+            RAD_ERR("%s: rule '%s %s' is not supported by rad-sidecar",
+                    r.origin.c_str(), r.pattern.c_str(), r.quantizer.c_str());
+            return 2;
+        }
         compiled.emplace_back();
         std::string why;
         if (compiled.back().build(r, reg, &why) < 0) { RAD_ERR("%s", why.c_str()); return 2; }
@@ -175,7 +188,7 @@ int main(int argc, char** argv) {
 
     /* ---- the plan: every matched entry, its encoding as the quantiser answers it */
     RadFile f;
-    RAD_TRY(f.open(in.c_str()));
+    if (f.open(in.c_str()) < 0) return 1;
     std::vector<Job> jobs;
     int64_t src_bytes = 0, declined = 0;
     int64_t n_copies = 0;
@@ -271,9 +284,9 @@ int main(int argc, char** argv) {
                 RAD_ERR("--add %s: '%s' has rank %zu", af.c_str(), t.name.c_str(), t.shape.size());
                 return 2;
             }
-            if (f.find(t.name)) {
-                RAD_ERR("--add %s: %s already holds '%s'; an added weight is a new one (a recipe rule "
-                        "re-encodes an existing one)", af.c_str(), in.c_str(), t.name.c_str());
+            if (f.find(t.name) || copy_dsts.count(t.name)) {
+                RAD_ERR("--add %s: '%s' collides with an existing or --copy entry", af.c_str(),
+                        t.name.c_str());
                 return 2;
             }
             if (add_names[t.name]++) {
@@ -335,7 +348,7 @@ int main(int argc, char** argv) {
         }
     }
     RadWriter w;
-    RAD_TRY(w.begin(out.c_str()));
+    if (w.begin(out.c_str()) < 0) return 1;
     w.set_arch(f.str(f.header().arch_id));
     w.set_model_name(std::string(f.str(f.header().model_name)) + " (weight sidecar)");
     w.set_quant("sidecar");
@@ -367,28 +380,46 @@ int main(int argc, char** argv) {
         ww.rank = (uint32_t)t->shape.size();
         for (size_t k = 0; k < t->shape.size(); ++k) ww.shape[k] = t->shape[k];
         int l = -1, at = 0;
-        if (std::sscanf(t->name.c_str(), "blk.%d.%n", &l, &at) == 1 && at > 0) ww.layer = l;
+        if (std::sscanf(t->name.c_str(), "blk.%d.%n", &l, &at) == 1 && at > 0 && l >= 0)
+            ww.layer = l;
         add_idx.push_back(w.add_weight(ww));
         if (add_idx.back() < 0) { w.abort(); return 1; }
     }
     if (w.seal() < 0) { w.abort(); return 1; }
     for (size_t i = 0; i < adds.size(); ++i)
         if (w.write_plane(add_idx[i], 0, 0, adds[i]->data, (int64_t)adds[i]->bytes) < 0) { w.abort(); return 1; }
+    /* Defer page-cache drop until the last job reading each source plane finishes (shared by --copy). */
+    std::map<uint64_t, size_t> last_src_use;
+    for (size_t ji = 0; ji < jobs.size(); ++ji)
+        last_src_use[f.plane(*jobs[ji].e, 0).offset] = ji;
+
     int64_t written = 0;
-    for (Job& j : jobs) {
+    /* Run jobs sequentially so libquant's internal OpenMP/OpenBLAS/GPU quantizers own concurrency
+     * without unsynchronized VRAM allocation races or BLAS thread oversubscription. */
+    for (size_t ji = 0; ji < jobs.size(); ++ji) {
+        Job& j = jobs[ji];
         const CompiledRule& c = *j.rule;
         const RadEncoding& se = f.encoding(*j.e);
         const RadFilePlane& sp = f.plane(*j.e, 0);
-        const void* sd = f.data(sp);
-        EncodedView sv;
-        enc_view(se, j.qw.rows, j.qw.cols, &sd, &sv);
         const int64_t C = j.qw.cols;
+        const int64_t src_rb = rad_enc_row_bytes(se.plane[0].dtype, C);
         double num = 0, den = 0;
-        bool decodes = true;
+        bool decodes = !no_error;
+        std::vector<uint8_t> raw_band;
         std::vector<float> dec;
         QuantIo io;
-        io.read = [&](int64_t r0, int64_t n, float* o, std::string* why) {
-            return enc_decode_rows(sv, r0, n, o, why);
+        io.read = [&](int64_t r0, int64_t n, float* o, std::string* why) -> int {
+            const int64_t bytes = n * src_rb;
+            raw_band.resize((size_t)bytes);
+            const int rc = f.read_at(raw_band.data(), bytes, (int64_t)sp.offset + r0 * src_rb);
+            if (rc != RAD_OK) {
+                if (why) *why = rad_strerror(rc);
+                return rc;
+            }
+            const void* sd = raw_band.data();
+            EncodedView sv;
+            enc_view(se, n, C, &sd, &sv);
+            return enc_decode_rows(sv, 0, n, o, why);
         };
         io.write = [&](int k, int64_t off, const void* data, int64_t bytes) {
             return w.write_plane(j.idx, k, off, data, bytes);
@@ -414,6 +445,8 @@ int main(int argc, char** argv) {
         std::string why;
         const int st = quantise_weight(*c.q, c.params.data(), (int)c.params.size(), j.qw, j.enc,
                                        kQuantBandBytes, io, &why);
+        if (last_src_use[sp.offset] == ji)
+            f.drop_range((int64_t)sp.offset, (int64_t)sp.bytes);
         if (st != RAD_OK) {
             RAD_ERR("'%s': %s", j.name.c_str(), why.c_str());
             w.abort();
@@ -423,9 +456,12 @@ int main(int argc, char** argv) {
         j.bytes = 0;
         for (int k = 0; k < j.enc.n_planes; ++k) j.bytes += w.plane_bytes(j.idx, k);
         written += j.bytes;
+    }
+    for (const Job& j : jobs) {
+        const RadEncoding& se = f.encoding(*j.e);
         std::printf("  %-52s %-22s -> %-40s %11lld -> %11lld bytes  rel %.3e  (%s)\n",
                     j.name.c_str(), enc_text(se).c_str(), enc_text(j.enc).c_str(),
-                    (long long)j.e->bytes, (long long)j.bytes, j.err, c.q->name);
+                    (long long)j.e->bytes, (long long)j.bytes, j.err, j.rule->q->name);
     }
     if (w.finish() < 0) return 1;
     double worst = 0;

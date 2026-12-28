@@ -510,7 +510,8 @@ json Server::capabilities() const {
     if (deps_.videos) video_caps(caps, deps_.videos);
     if (deps_.shapes) shape_caps(caps, deps_.shapes);
     if (deps_.filter && !mask) {
-        /* What an upscale request may carry: the scales and strength levels the model serves. */
+        /* What an upscale request may carry: the scales and strength levels the model serves, and
+         * whether it takes a `strength`, on a clip too. */
         const gen::FilterInfo& fi = deps_.filter->info();
         json sc = json::array();
         for (int32_t v : { 1, 2, 4, 8 }) if (fi.serves(v)) sc.push_back(v);
@@ -518,18 +519,20 @@ json Server::capabilities() const {
         caps["upscale_scale"] = fi.scale;
         caps["upscale_levels"] = fi.levels;
         if (fi.levels) caps["upscale_default_level"] = fi.default_level;
+        caps["upscale_strength"] = fi.strength;
     }
     if (clips) {
         /* What a clip may be: up to upscale_max_frames frames, upscaled to at most
          * upscale_max_clip_side a side and a multiple of upscale_clip_size_multiple. */
         const RadRestorationDecl& info = deps_.restoration->info();
         caps["upscale_max_frames"] = gen::restoration_max_frames(info);
-        caps["upscale_max_clip_side"] = info.tile_side;
+        caps["upscale_max_clip_side"] = gen::restoration_max_clip_side(info);
         caps["upscale_clip_size_multiple"] = info.latent_scale;
     }
     /* The efforts a chat request may send, probed from the template at startup; null when it
-     * takes any word. "none" and "minimal" are always served: as enable_thinking = false, or as
-     * the template's own levels where it has them (OaiLimits::template_off_efforts). */
+     * takes any word. "none" and "minimal" are always served: as enable_thinking = false, as the
+     * template's own levels where it has them (OaiLimits::template_off_efforts), or as its lowest
+     * where it cannot turn thinking off (OaiLimits::off_switch). */
     if (lim_.reasoning_efforts.empty()) {
         caps["reasoning_efforts"] = nullptr;
     } else {

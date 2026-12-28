@@ -2030,7 +2030,8 @@ static int build_gdn_kkt(Case& c, const RadOpSchema* s) {
     if (s->n_operands != 5) { fail("gdn_kkt: the schema has %d operands, not 5", s->n_operands);
                               return 1; }
     c.n_p = 0;
-    const RadParam pp[] = { GK_PI("M", M), GK_PI("head_k", K), GK_PI("chunk", C) };
+    const RadParam pp[] = { GK_PI("M", M), GK_PI("head_k", K), GK_PI("chunk", C),
+                            GK_PI("head_ratio", H / Hg) };
     for (const RadParam& q : pp) c.p[c.n_p++] = q;
 
     uint32_t st = 0x5A11CE57u;
@@ -11737,7 +11738,7 @@ static void check_logits_i8_numerics() {
     bool first = true;
     for (const G& g : { G{ 1, 1000, 640 }, G{ 3, 130, 128 }, G{ 4, 1000, 640 }, G{ 16, 257, 256 },
                         G{ 17, 1000, 640 }, G{ 33, 130, 384 }, G{ 64, 513, 256 },
-                        G{ 70, 1000, 640 }, G{ 96, 300, 128 } }) {
+                        G{ 70, 1000, 640 }, G{ 96, 300, 128 }, G{ 1, 65536, 3072 }, G{ 3, 65536, 3072 } }) {
         const long long Gn = g.K / 128;
         std::vector<int8_t> codes;
         std::vector<uint16_t> scales;
@@ -12552,6 +12553,15 @@ static void gdn_had_numerics_common(long long GRP, bool is_tree) {
     const long long V = (long long)cB.t[15].shape[2];
     const size_t qn = (size_t)(T * H * V), sn = (size_t)(T * H * V / GRP);
 
+    // The builder reserves one scale per 128 values. Describe the actual group
+    // width so the comparison reads exactly the unfused scale plane's bytes.
+    if (GRP != 128) {
+        auto set_scale = [&](Case& c) {
+            c.t[17] = dense(c.t[17].data, RAD_F32, T, H * V / GRP);
+        };
+        set_scale(cB);
+        if (!is_tree) { set_scale(cA); set_scale(cC); }
+    }
     R3dDevBuf dq_buf, ds_buf, sc_buf;
     RadTensor qA{}, sA{};
     if (is_tree) {
@@ -12595,9 +12605,9 @@ static void gdn_had_numerics_common(long long GRP, bool is_tree) {
         fail("%s: a launch returned %d %d %d %d %d", tag, rcA, rcA2, rcQ, rcB, rcC);
 
     auto cmp = [&](const char* what, const RadTensor& x, const RadTensor& y) {
-        /* The shorter of the two: the builder describes o_scale at group 128, and the tree
-         * case's own scales (sA) hold only the GRP groups the quantiser writes. */
-        const size_t bytes = std::min(tensor_bytes(x), tensor_bytes(y));
+        const size_t xb = tensor_bytes(x), yb = tensor_bytes(y);
+        if (xb != yb) { fail("%s: %s byte size mismatch (%zu vs %zu)", tag, what, xb, yb); return; }
+        const size_t bytes = xb;
         const long long d = dev_byte_diffs(x.data, y.data, bytes);
         if (d < 0) fail("%s: %s copy failed", tag, what);
         else if (d) fail("%s: %s differs in %lld of %zu bytes", tag, what, d, bytes);
@@ -13593,9 +13603,9 @@ static void check_gemm_bf16_ragged_numerics() {
  * form (the u2 codes in fragment order, a tile-major (scale, zero) dword stream), so the canonical
  * planes are stored through the row's own layout hooks and the same codes, joined as the container
  * joins them, are handed to libref's gemm_nt_q (its w2a8 path, a host kernel, so it reads host
- * copies). Two shapes: the draft head's (N the vocabulary, K 5120) and a small odd N whose 16-row
- * tile does not divide anything. Both outputs are bf16, so the sums differ only by the order of
- * the f32 group adds: 3e-3 relative L2 leaves room for the bf16 store's own rounding on both sides
+ * copies). Cover the full head, a small odd tile count and a TP4 NemoChonk shard. The reference
+ * writes f32 and the device stores bf16, so the sums differ by bf16 rounding and the order of
+ * the f32 group adds: 3e-3 relative L2 leaves room for the bf16 store's own rounding
  * and still separates a misplaced scale, zero or row. */
 static void check_w2a8_halo_numerics() {
     std::printf("== gemm_nt_q_w2a8_halo, by value against libref\n");
@@ -13615,6 +13625,7 @@ static void check_w2a8_halo_numerics() {
     };
     const struct { long long M, N, K; uint32_t seed; const char* what; } cases[] = {
         { 4, 248320, 5120, 0x2A8001u, "the draft head, M 4 N 248320 K 5120" },
+        { 1, 65536, 3072, 0x2A8002u, "TP4 NemoChonk draft head, M 1 N 65536 K 3072" },
         { 5, 48, 640, 0x5A17Au, "a small odd N, M 5 N 48 K 640" },
     };
     for (const auto& cs : cases) {

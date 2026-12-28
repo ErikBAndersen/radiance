@@ -512,4 +512,28 @@ TEST(a_real_checkpoint_named_by_the_environment_reads) {
                  (double)bytes / (1 << 20));
 }
 
+TEST(open_bytes_clears_stale_state_on_error_and_rejects_duplicate_names) {
+    /* A failed open_bytes() after a successful open must clear stale tensors. */
+    const std::string valid = archive(state_dict(two()));
+    TorchZipFile f;
+    std::string why;
+    REQUIRE_EQ(f.open_bytes((const uint8_t*)valid.data(), valid.size(), &why), (int)RAD_OK);
+    REQUIRE_EQ(f.tensors().size(), (size_t)2);
+
+    const std::string bad = "not a zip archive";
+    CHECK(f.open_bytes((const uint8_t*)bad.data(), bad.size(), &why) < 0);
+    CHECK(f.tensors().empty());
+
+    /* Duplicate flattened tensor names (e.g. top-level "generator.x" and nested "generator"["x"])
+     * must be refused rather than silently duplicated. */
+    const std::string dup = archive(state_dict(
+        { Tensor{ "generator.x", "FloatStorage", "0", { 2, 3 }, { 3, 1 }, 0, 6 } },
+        { Tensor{ "x", "FloatStorage", "1", { 2 }, { 1 }, 0, 4 } }));
+    TorchZipFile f2;
+    why.clear();
+    CHECK(f2.open_bytes((const uint8_t*)dup.data(), dup.size(), &why) < 0);
+    CHECK(has(why, "two tensors are named"));
+    CHECK(f2.tensors().empty());
+}
+
 RAD_TEST_MAIN()

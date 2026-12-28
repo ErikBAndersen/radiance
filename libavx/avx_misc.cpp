@@ -106,8 +106,10 @@ AVX_KERNEL(ple_gate) {
                 dot += (double)a1 * (double)b1;
             }
             float s = (float)(dot / std::sqrt((double)n));
-            const float mag = std::sqrt(std::fabs(s) < geps ? geps : std::fabs(s));
-            s = s > 0.0f ? mag : (s < 0.0f ? -mag : 0.0f);
+            if (!std::isnan(s)) {
+                const float mag = std::sqrt(std::fabs(s) < geps ? geps : std::fabs(s));
+                s = s > 0.0f ? mag : (s < 0.0f ? -mag : 0.0f);
+            }
             const float g = 1.0f / (1.0f + sc_exp(-s));
 
             const vf vg = vf_set1(g);
@@ -120,6 +122,7 @@ AVX_KERNEL(ple_gate) {
 
         /* Third norm over gv as stored: round `out` through gv's dtype in scratch. */
         if (gv->dtype != RAD_F32) {
+            if (rad_dtype_bits(gv->dtype) > 32) kv = scratch_f32((size_t)hn * 2);
             row_from_f32(gv->dtype, out, kv, hn);
             row_to_f32(gv->dtype, kv, out, hn);
         }
@@ -127,7 +130,7 @@ AVX_KERNEL(ple_gate) {
             const float r = group_rsqrt_f64(out + c * n, n, eps);
             for (int64_t d = 0; d < n; ++d) {
                 const int64_t j = c * n + d;
-                qv[j] = narrow1(gvn->dtype, out[j] * r * gc[j]);
+                qv[j] = out[j] * r * gc[j];
             }
         }
         out_row(gvn, nb, hn, qv);
@@ -154,6 +157,7 @@ AVX_KERNEL(ple_gate) {
  *
  * One body serves ple_conv and causal_conv1d (LFM2's short convolution: undilated, no activation,
  * no residual), as in libref, so both use the same window layout. */
+namespace {
 struct ConvOps {
     const RadTensor *x, *w, *cs, *cu, *resid, *sidx, *hini, *nacc, *y;
     bool silu;
@@ -164,6 +168,7 @@ struct ConvOps {
     const RadTensor* dyn = nullptr;
     int64_t heads = 0;
 };
+}  // namespace
 
 static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
     const RadTensor *x = o.x, *w = o.w, *cs = o.cs, *cu = o.cu, *resid = o.resid;
@@ -197,9 +202,12 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
     if (cs->data && state_len < hist_len) return RAD_E_SHAPE;
     if ((sidx && numel(sidx) < N) || (hini && numel(hini) < N) || (nacc && numel(nacc) < N))
         return RAD_E_SHAPE;
-    const int64_t cs_slot = n * state_len;
-    const int64_t n_slots = (cs->data && cs_slot > 0)
-                                ? (cs->rank >= 3 ? cs->shape[0] : numel(cs) / cs_slot)
+    const bool cs3 = cs->rank >= 3;
+    const int64_t cs_slot = cs3 ? cs->stride[cs->rank - 3] : n * state_len;
+    const int64_t cs_ch = cs3 ? cs->stride[cs->rank - 2] : state_len;
+    const int64_t cs_t = cs3 ? cs->stride[cs->rank - 1] : 1;
+    const int64_t n_slots = (cs->data && n * state_len > 0)
+                                ? (cs3 ? cs->shape[0] : numel(cs) / (n * state_len))
                                 : 0;
 
     /* Validate every sequence before writing any (an OpenMP body cannot return): the state must
@@ -214,23 +222,18 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
         const int64_t slen = eot - bos;
         if (nacc && cs->data && hist_len > 0 && slen > 0 && hist_len - 1 + slen > state_len)
             return RAD_E_SHAPE;
-        if (cs->data && cs_slot > 0 && slen > 0) {
+        if (cs->data && n * state_len > 0 && slen > 0) {
             const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
             if (slot >= n_slots) return RAD_E_SHAPE;
         }
     }
 
-    const int64_t xrow = rowoff(x, 1, n), xcol = laststride(x);
-    const int64_t yrow = rowoff(y, 1, n), ycol = laststride(y);
-    const int64_t rrow = resid ? rowoff(resid, 1, n) : 0;
+    const int64_t xcol = laststride(x), ycol = laststride(y);
     const int64_t rcol = resid ? laststride(resid) : 0;
-    const int64_t wrow = rowoff(w, 1, wid), wcol = laststride(w);
-    const int64_t drow = dyn ? rowoff(dyn, 1, o.heads * wid) : 0;
+    const int64_t wcol = laststride(w);
     const int64_t dcol = dyn ? laststride(dyn) : 0;
     const int64_t hch = dyn ? n / o.heads : 1;   /* channels a head's taps cover */
     const float sdiv = std::sqrt((float)((dyn ? 2 : 1) * wid + 1));
-    /* [n_slots, n, state_len], dense, the same layout as gdn's conv state. */
-    const int64_t cs_ch = state_len;
 
     AVX_PARALLEL_FOR_IF(N * n >= 64)
     for (int64_t sc = 0; sc < N * n; ++sc) {
@@ -242,67 +245,58 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
         if (slot < 0) continue;
         const bool warm = !hini || ldi(hini, offlin(hini, s)) != 0;
         const int64_t off = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
+        const int64_t cs_base = slot * cs_slot + c * cs_ch;
 
         float hist[kHistMax];
         for (int64_t i = 0; i < hist_len; ++i)
-            hist[i] = (warm && cs->data) ? ldt(cs, slot * cs_slot + c * cs_ch + off + i) : 0.0f;
+            hist[i] = (warm && cs->data) ? ldt(cs, cs_base + (off + i) * cs_t) : 0.0f;
 
         /* Taps read once per channel (libref reads them per output element). Kept in scratch, not
          * on the stack, so `width` needs no bound of its own. */
         float* tap = scratch_f32((size_t)wid);
-        for (int64_t j = 0; j < wid; ++j) tap[j] = ldt(w, c * wrow + j * wcol);
-        const float bias = b ? ldt(b, c * laststride(b)) : 0.0f;
+        const int64_t wb = rowoff(w, c, wid);
+        for (int64_t j = 0; j < wid; ++j) tap[j] = ldt(w, wb + j * wcol);
+        const float bias = b ? ldt(b, offlin(b, c)) : 0.0f;
         const int64_t head = dyn ? c / hch : 0;
 
         for (int64_t t = 0; t < slen; ++t) {
             float acc = bias;
+            const int64_t db = dyn ? rowoff(dyn, bos + t, o.heads * wid) : 0;
             for (int64_t j = 0; j < wid; ++j) {
                 const int64_t src = t - hist_len + j * dil;
-                const float vv = src >= 0 ? ldt(x, (bos + src) * xrow + c * xcol)
+                const float vv = src >= 0 ? ldt(x, rowoff(x, bos + src, n) + c * xcol)
                                           : hist[src + hist_len];
                 float tp = tap[j];
                 /* Tap j is lag wid-1-j; dyn's column head*k + lag holds that lag's extra tap. */
-                if (dyn) tp += ldt(dyn, (bos + t) * drow + (head * wid + (wid - 1 - j)) * dcol);
+                if (dyn) tp += ldt(dyn, db + (head * wid + (wid - 1 - j)) * dcol);
                 acc += vv * tp;
             }
+            const int64_t yo = rowoff(y, bos + t, n) + c * ycol;
             if (o.sconv) {
-                const float r = ldt(x, (bos + t) * xrow + c * xcol);
-                stt(y, (bos + t) * yrow + c * ycol, (r + acc) / sdiv);
+                const float r = ldt(x, rowoff(x, bos + t, n) + c * xcol);
+                stt(y, yo, (r + acc) / sdiv);
                 continue;
             }
-            const float r = resid ? ldt(resid, (bos + t) * rrow + c * rcol) : 0.0f;
-            stt(y, (bos + t) * yrow + c * ycol, r + (o.silu ? acc / (1.0f + sc_exp(-acc)) : acc));
+            const float r = resid ? ldt(resid, rowoff(resid, bos + t, n) + c * rcol) : 0.0f;
+            stt(y, yo, r + (o.silu ? acc / (1.0f + sc_exp(-acc)) : acc));
         }
-    }
 
-    if (cs->data && hist_len > 0) {
-        AVX_PARALLEL_FOR_IF(N * n >= 64)
-        for (int64_t sc = 0; sc < N * n; ++sc) {
-            const int64_t s = sc / n, c = sc % n;
-            const int64_t bos = ldi(cu, offlin(cu, s));
-            const int64_t slen = ldi(cu, offlin(cu, s + 1)) - bos;
-            if (slen <= 0) continue;
-            const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
-            if (slot < 0) continue;
-            const bool warm = !hini || ldi(hini, offlin(hini, s)) != 0;
-            const int64_t off = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
-            const int64_t base = slot * cs_slot + c * cs_ch;
-
-            float win[kHistMax];
-            for (int64_t i = 0; i < hist_len; ++i) win[i] = warm ? ldt(cs, base + off + i) : 0.0f;
-
+        /* Write rolling state window back after all reads of `hist` complete. */
+        if (cs->data && hist_len > 0) {
             if (nacc) {
-                for (int64_t i = 0; i + 1 < hist_len; ++i) stt(cs, base + i, win[i + 1]);
+                for (int64_t i = 0; i + 1 < hist_len; ++i)
+                    stt(cs, cs_base + i * cs_t, hist[i + 1]);
                 for (int64_t t = 0; t < slen; ++t)
-                    stt(cs, base + hist_len - 1 + t, ldt(x, (bos + t) * xrow + c * xcol));
+                    stt(cs, cs_base + (hist_len - 1 + t) * cs_t,
+                        ldt(x, rowoff(x, bos + t, n) + c * xcol));
             } else {
                 float keep[kHistMax];
                 for (int64_t i = 0; i < hist_len; ++i) {
                     const int64_t src = slen - hist_len + i;
-                    keep[i] = src >= 0 ? ldt(x, (bos + src) * xrow + c * xcol)
-                                       : win[src + hist_len];
+                    keep[i] = src >= 0 ? ldt(x, rowoff(x, bos + src, n) + c * xcol)
+                                       : hist[src + hist_len];
                 }
-                for (int64_t i = 0; i < hist_len; ++i) stt(cs, base + i, keep[i]);
+                for (int64_t i = 0; i < hist_len; ++i) stt(cs, cs_base + i * cs_t, keep[i]);
             }
         }
     }
@@ -310,7 +304,7 @@ static int depthwise_causal_conv(const RadArgs* a, const ConvOps& o) {
 }
 
 AVX_KERNEL(ple_conv) {
-    if (a->n_t < 9) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 9) return RAD_E_INVAL;
     return depthwise_causal_conv(a, { rad_arg_in(a, 0), rad_arg_in(a, 1), rad_arg_in(a, 2),
                                       rad_arg_in(a, 3), rad_arg_in(a, 4), rad_arg_in(a, 5),
                                       rad_arg_in(a, 6), rad_arg_in(a, 7), rad_arg_in(a, 8), true });
@@ -319,7 +313,7 @@ AVX_KERNEL(ple_conv) {
 /* ple_conv's operands with `b`, a per-channel bias inside the silu, before `y`: Mamba-2's
  * conv1d at dilation one. */
 AVX_KERNEL(ple_conv_bias) {
-    if (a->n_t < 10 || !rad_arg_in(a, 8)) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 10 || !rad_arg_in(a, 8)) return RAD_E_INVAL;
     return depthwise_causal_conv(a, { rad_arg_in(a, 0), rad_arg_in(a, 1), rad_arg_in(a, 2),
                                       rad_arg_in(a, 3), rad_arg_in(a, 4), rad_arg_in(a, 5),
                                       rad_arg_in(a, 6), rad_arg_in(a, 7), rad_arg_in(a, 9), true,
@@ -328,7 +322,7 @@ AVX_KERNEL(ple_conv_bias) {
 
 /* ple_conv's operands without `resid`, dilation 1, no activation. */
 AVX_KERNEL(causal_conv1d) {
-    if (a->n_t < 8) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 8) return RAD_E_INVAL;
     if (p_int(a, "dilation", 1) != 1) return RAD_E_INVAL;
     return depthwise_causal_conv(a, { rad_arg_in(a, 0), rad_arg_in(a, 1), rad_arg_in(a, 2),
                                       rad_arg_in(a, 3), nullptr, rad_arg_in(a, 4),
@@ -339,7 +333,7 @@ AVX_KERNEL(causal_conv1d) {
 /* Inkling 2's short convolution with its residual: causal_conv1d's operands with `dyn` before the
  * state's optionals, where `heads` 0 means there is none (libref/ref_ple.cpp). */
 AVX_KERNEL(sconv_res) {
-    if (a->n_t < 9) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 9) return RAD_E_INVAL;
     const int64_t heads = p_int(a, "heads", 0);
     /* heads 0 means no dyn: the operand is ignored even when it is filled. */
     const RadTensor* dyn = heads > 0 ? rad_arg_in(a, 4) : nullptr;
@@ -371,7 +365,7 @@ static inline int64_t floor_mod(int64_t x, int64_t y) {   /* y > 0 */
 }
 
 AVX_KERNEL(ngram_ids) {
-    if (a->n_t < 10) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 10) return RAD_E_INVAL;
     const RadTensor* tok = rad_arg_in(a, 0);
     const RadTensor* st = rad_arg_in(a, 1);
     const RadTensor* cu = rad_arg_in(a, 2);
@@ -422,15 +416,17 @@ AVX_KERNEL(ngram_ids) {
         const int64_t eot = ldi(cu, offlin(cu, s + 1));
         if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
         const int64_t T = eot - bos;
+        const int64_t reach = T + (ahead && s + 1 == n_seq ? A : 0);
         if (nacc && T > 0 && ctx - 1 + T > W) return RAD_E_SHAPE;
-        if (T > 0) {
+        if (reach > 0) {
             const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
             if (slot >= n_slots) return RAD_E_SHAPE;
         }
     }
 
-    const int64_t ids_ld = rowoff(ids, 1, heads);
-    const int64_t ahd_ld = ahead ? rowoff(ahead, 1, heads) : 0;
+    const int64_t ids_cs = laststride(ids);
+    const int64_t ahd_cs = ahead ? laststride(ahead) : 0;
+    const int64_t st_cs = laststride(st);
 
     /* Per-head tables read once (libref reads them in the innermost loop). */
     int64_t* tab = (int64_t*)scratch_raw((size_t)(2 * heads + ngram) * sizeof(int64_t) + 64);
@@ -438,11 +434,11 @@ AVX_KERNEL(ngram_ids) {
     int64_t* otab = tab + heads;
     int64_t* mtab = tab + 2 * heads;
     for (int64_t h = 0; h < heads; ++h) {
-        vtab[h] = ldi(vsz, h);
-        otab[h] = ldi(off_, h);
+        vtab[h] = ldi(vsz, offlin(vsz, h));
+        otab[h] = ldi(off_, offlin(off_, h));
         if (vtab[h] <= 0 || otab[h] < 0) return RAD_E_SHAPE;
     }
-    for (int64_t k = 0; k < ngram; ++k) mtab[k] = ldi(mult, k);
+    for (int64_t k = 0; k < ngram; ++k) mtab[k] = ldi(mult, offlin(mult, k));
 
     /* Serial over sequences, as in libref: the per-sequence work is a short integer loop, too
      * little to pay for a parallel region. */
@@ -451,21 +447,22 @@ AVX_KERNEL(ngram_ids) {
         const int64_t eot = ldi(cu, offlin(cu, s + 1));
         if (bos < 0 || eot < bos || eot > M) return RAD_E_SHAPE;
         const int64_t T = eot - bos;
-        if (T <= 0) continue;
+        const int64_t reach = T + (ahead && s + 1 == n_seq ? A : 0);
+        if (reach <= 0) continue;
         const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
         if (slot < 0) continue;
         const bool warm = !hini || ldi(hini, offlin(hini, s)) != 0;
         const int64_t o = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
+        const int64_t st_base = rowoff(st, slot, W);
 
         int64_t prev[8];
         for (int64_t i = 0; i < ctx; ++i)
-            prev[i] = warm ? ldi(st, rowoff(st, slot, W) + o + i) : eos;
+            prev[i] = warm ? ldi(st, st_base + (o + i) * st_cs) : eos;
 
         auto hist = [&](int64_t p) -> int64_t {
             return p < ctx ? prev[p] : ldi(tok, offlin(tok, bos + p - ctx));
         };
 
-        const int64_t reach = T + (ahead && s + 1 == n_seq ? A : 0);
         for (int64_t t = 0; t < reach; ++t) {
             const int64_t p = ctx + t;
             int64_t sh[8];
@@ -480,6 +477,7 @@ AVX_KERNEL(ngram_ids) {
              * term. */
             int64_t mixed = 0;
             int64_t blk = -1;
+            const int64_t dst_row = t < T ? rowoff(ids, bos + t, heads) : rowoff(ahead, t - T, heads);
             for (int64_t k = 0; k < ngram; ++k) {
                 const int64_t term = wrap_mul(sh[k], mtab[k]);
                 mixed = k == 0 ? term : (mixed ^ term);
@@ -488,29 +486,30 @@ AVX_KERNEL(ngram_ids) {
                 for (int64_t j = 0; j < per; ++j) {
                     const int64_t h = blk * per + j;
                     if (t < T)
-                        st_int_dt(ids->dtype, ids->data, (bos + t) * ids_ld + h,
+                        st_int_dt(ids->dtype, ids->data, dst_row + h * ids_cs,
                                   floor_mod(mixed, vtab[h]) + otab[h]);
                     else
-                        st_int_dt(ahead->dtype, ahead->data, (t - T) * ahd_ld + h,
+                        st_int_dt(ahead->dtype, ahead->data, dst_row + h * ahd_cs,
                                   floor_mod(mixed, vtab[h]) + otab[h]);
                 }
             }
         }
 
+        if (T <= 0) continue;
         /* State window, written after all reads, in ple_conv's layout: with `num_accepted`, the
          * history shifted by one followed by every id of the step; without, the last `ctx` ids at
          * offset zero. */
-        const int64_t base = rowoff(st, slot, W);
         if (nacc) {
             for (int64_t i = 0; i + 1 < ctx; ++i)
-                st_int_dt(st->dtype, st->data, base + i, prev[i + 1]);
+                st_int_dt(st->dtype, st->data, st_base + i * st_cs, prev[i + 1]);
             for (int64_t t = 0; t < T; ++t)
-                st_int_dt(st->dtype, st->data, base + ctx - 1 + t, ldi(tok, offlin(tok, bos + t)));
+                st_int_dt(st->dtype, st->data, st_base + (ctx - 1 + t) * st_cs,
+                          ldi(tok, offlin(tok, bos + t)));
         } else {
             for (int64_t i = 0; i < ctx; ++i) {
                 const int64_t src = T - ctx + i;
                 const int64_t vv = src >= 0 ? ldi(tok, offlin(tok, bos + src)) : prev[src + ctx];
-                st_int_dt(st->dtype, st->data, base + i, vv);
+                st_int_dt(st->dtype, st->data, st_base + i * st_cs, vv);
             }
         }
     }
@@ -539,6 +538,7 @@ AVX_KERNEL(all_reduce) {
     if (y && numel(y) < nel) return RAD_E_SHAPE;
 
     const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (world < 1) return RAD_E_INVAL;
     if (world > 1) return RAD_E_UNSUPPORTED;
 
     /* In place: nothing to do. With a separate destination, copy x into it. */
@@ -562,7 +562,10 @@ AVX_KERNEL(all_gather) {
     /* The element count comes from the operand; the `numel` parameter is the band. */
     const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
     const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (world < 1) return RAD_E_INVAL;
     if (nel <= 0 || numel(y) < nel * world) return RAD_E_SHAPE;
+    const int64_t esz = rad_dtype_bytes(x->dtype, 1);
+    if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
     if (world > 1) return RAD_E_UNSUPPORTED;
 
     /* `row` has no effect at world 1 but is still validated, so an invalid graph fails the same
@@ -570,10 +573,12 @@ AVX_KERNEL(all_gather) {
     const int64_t row = p_int(a, "row", 0);
     if (row < 0 || (row > 0 && nel % row)) return RAD_E_SHAPE;
 
-    if (rad_tensor_is_contiguous(x) && rad_tensor_is_contiguous(y) && x->dtype == y->dtype) {
-        std::memcpy(y->data, x->data, (size_t)((nel * rad_dtype_bits(x->dtype) + 7) / 8));
+    if (rad_tensor_is_contiguous(x) && rad_tensor_is_contiguous(y)) {
+        std::memcpy(y->data, x->data, (size_t)(nel * esz));
         return RAD_OK;
     }
-    for (int64_t i = 0; i < nel; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
+    for (int64_t i = 0; i < nel; ++i)
+        std::memcpy((char*)y->data + offlin(y, i) * esz,
+                    (const char*)x->data + offlin(x, i) * esz, (size_t)esz);
     return RAD_OK;
 }

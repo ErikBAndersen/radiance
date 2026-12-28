@@ -22,7 +22,7 @@
       {%- if not loop.last -%}{%- set ns.media = ns.media + 1 -%}{%- endif -%}
       {%- if ((piece | replace('￼', '')) | trim) != '' -%}{%- set ns.text = true -%}{%- endif -%}
     {%- endfor -%}
-  {%- else -%}
+  {%- elif ns.last['content'] is iterable and ns.last['content'] is not mapping -%}
     {#- The OpenAI parts form counts the same way: media from the marker parts, text from any
         non-empty text part (a client's U+FFFC object placeholder is whitespace). -#}
     {%- for part in ns.last['content'] -%}
@@ -45,10 +45,10 @@
         {%- if not loop.last -%}<__media__>{%- endif -%}
       {%- endfor -%}
     {%- endif -%}
-  {%- else -%}
+  {%- elif message['content'] is iterable and message['content'] is not mapping -%}
     {%- for part in message['content'] -%}
       {%- if part['type'] == 'media_marker' -%}<__media__>
-      {%- elif part['type'] == 'text' and mi == ns.at and ns.last is not none -%}{{- part['text'] -}}
+      {%- elif part['type'] == 'text' and mi == ns.at and ns.last is not none -%}{{- part['text'] | default('', true) | replace('￼', '') -}}
       {%- endif -%}
     {%- endfor -%}
   {%- endif -%}

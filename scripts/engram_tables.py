@@ -30,8 +30,6 @@ from pathlib import Path
 
 import numpy as np
 
-SENTINEL = "\ue000"
-
 
 def _is_prime(n: int) -> bool:
     if n < 2 or n % 2 == 0:
@@ -94,7 +92,7 @@ def _byte_level_decode(token: str) -> str:
 
 def _normalize(text: str) -> str:
     """The converter's normaliser sequence, step for step: NFKC, NFD, strip accents, lowercase,
-    collapse whitespace runs, trim, and keep a lone space as a sentinel."""
+    collapse whitespace runs, trim, and preserve a lone space."""
     text = unicodedata.normalize("NFKC", text)
     text = unicodedata.normalize("NFD", text)
     text = "".join(c for c in text if not unicodedata.category(c).startswith("M"))
@@ -109,24 +107,23 @@ def _normalize(text: str) -> str:
             out.append(c)
             prev_space = False
     text = "".join(out)
-    sentinel = False
     if text == " ":
-        text, sentinel = SENTINEL, True
-    stripped = text.strip()
-    if sentinel:
-        return " " if stripped == SENTINEL else stripped.replace(SENTINEL, " ")
-    return stripped
+        return " "
+    return text.strip()
 
 
 def engram_compressed_token_map(release_dir: Path) -> tuple[list[int], int]:
     """token id -> compressed id (tokens that normalize alike collapse)."""
-    tok = json.load(open(Path(release_dir) / "tokenizer.json"))
+    with open(Path(release_dir) / "tokenizer.json") as f:
+        tok = json.load(f)
     vocab = tok["model"]["vocab"]                 # token string -> id
     added = tok.get("added_tokens") or []
     id_str: dict[int, str] = {i: s for s, i in vocab.items()}
     for a in added:
         id_str[a["id"]] = a["content"]
     added_ids = {a["id"] for a in added}
+    if not id_str:
+        raise ValueError("tokenizer.json has no tokens")
     key_to_new: dict[str, int] = {}
     lookup = [0] * (max(id_str) + 1)
     for token_id in range(max(id_str) + 1):
@@ -152,12 +149,15 @@ def main() -> None:
     ap.add_argument("release")
     ap.add_argument("out")
     a = ap.parse_args()
-    cfg = json.load(open(Path(a.release) / "config.json"))
-    hp = {**cfg, **cfg.get("text_config", {})}
+    with open(Path(a.release) / "config.json") as f:
+        cfg = json.load(f)
+    hp = {**cfg, **(cfg.get("text_config") or {})}
     layer_ids = list(hp.get("engram_layer_ids") or [])
     if not layer_ids:
         sys.exit("the release has no Engram layers; nothing to write")
     max_ngram, n_heads = hp["engram_max_ngram_size"], hp["engram_n_heads"]
+    if len(hp.get("engram_num_embeddings") or []) != len(layer_ids):
+        sys.exit("engram_num_embeddings length does not match engram_layer_ids")
     primes = engram_primes(len(layer_ids), max_ngram, n_heads, hp["engram_vocab_size"])
     for li, layer_primes in enumerate(primes):
         if sum(p for per in layer_primes for p in per) != hp["engram_num_embeddings"][li]:

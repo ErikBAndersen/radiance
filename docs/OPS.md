@@ -1,6 +1,6 @@
 # Op Schema Contract
 
-This document is the machine-checked op contract between architecture plugins (`arch/`) and kernel libraries (`libr4d`, `libhalo`, `libr3d`, `libavx`, `libref`, `plugin/*`). `tools/ops_doc_check.sh` (run by `ctest -R ops_doc`) verifies every table row below against `rad-schemas` output from the built plugins.
+This document is the machine-checked op contract between architecture plugins (`arch/`) and kernel libraries (`libr4d`, `libhalo`, `libr3d`, `libr2d`, `libv20`, `libcdna`, `libgeneric`, `libavx`, `libref`, `plugin/*`). `tools/ops_doc_check.sh` (run by `ctest -R ops_doc`) verifies every table row below against `rad-schemas` output from the built plugins.
 
 ## Conventions & Schema Notation
 
@@ -140,6 +140,7 @@ Activation quantisers, FWHT/block rotations, and KV/state packing (see `docs/IQR
 | `gelu_mul_quant_i8` | `M` `n` `dtype` | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `gelu_mul_quant_i8g` | `M` `n` `dtype` | `gate_up` → `q`, `scale`, `out_bf16`? |
 | `dequant_w4` | `N` `K` `group` `dtype` `twos` | `wq`w, `ws`w → `y` |
+| `had_rotate` | `M`(range) `n` `block` `inverse`/opt `dtype` | `x`, `signs`w? → `y` (each row's `block`-wide groups by the orthonormal Walsh-Hadamard transform, the signs before it, or with `inverse` 1 after it: the input of a linear trained in a Walsh-Hadamard basis, as Ternary Bonsai's are, and a row looked up from a token table stored in it; `y` may be `x`) |
 
 ## GEMM
 
@@ -190,7 +191,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `rmsnorm_rope_roundtrip` | `M`(range) `n` `eps`:f64 `n_head` `head_dim` `rot` `off` `mode` `inverse` `block` `format`:str `scale`:str `dtype` `wadd`:f64/opt `mult`:f64/opt | `x`, `w`w → `y`; `cos_sin`, `positions` (device-only: rmsnorm, then rope_rows and quant_roundtrip over y; n = n_head * head_dim) |
 | `softmax_pool` | `M`(range) `n` `ratio` `dtype` | `stage` → `out`; `page`? |
 | `attn_sparse_sink` | `M`(range) `heads` `dim` `window` `ratio` `topk` `scale`:f64 `dtype` `latent_format`/opt | `q`, `window_cache`, `window_bt`, `window_used`, `comp_cache`?, `comp_bt`?, `sel`?, `positions`, `cu_seqlens`, `sinks`w → `out` |
-| `index_score` | `M`(range) `heads` `dim` `ratio` `width` `wscale`:f64 `dtype` `row_part`/opt `key_format`/opt | `q`, `w`, `index_cache`, `bt`, `positions`, `cu_seqlens` → `score` |
+| `index_score` | `M`(range) `heads` `dim` `ratio` `width` `wscale`:f64 `dtype` `row_part`/opt `key_format`/opt `block`/opt | `q`, `w`, `index_cache`, `bt`, `positions`, `cu_seqlens`, `keep`? → `score` |
 | `index_candidates` | `M`(range) `width` `block` `topk_blocks` `ratio` | `score`, `positions` → `keep` |
 | `index_topk` | `M`(range) `width` `topk` `ratio` `block`/opt | `score`, `keep`?, `positions` → `sel` |
 | `entry_store` | `M`(range) `n` `block_size` `dtype` `format`/opt | `x`, `page`, `cache`:inout |
@@ -230,7 +231,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `lane_store` | `M`(range) `n` `stride` `dtype` | `src`, `lane`, `dst`:inout |
 | `randn_lanes` | `M`(range) `n` `stride` `dtype` | `flags`, `seed`, `lane`, `cu_seqlens`, `dst`:inout, `sigma`?, `inp_lat`? |
 | `flow_euler` | `M`(range) `n` `stride` `dtype` `renorm`/opt | `v`, `sigma`, `sigma_next`, `cfg`, `pair`, `lane`, `flags`, `seed`, `cu_seqlens`, `inp_lat`?, `inp_mask`?, `state`:inout, `preview`:inout? |
-| `flow_sampler` | `M`(range) `n` `stride` `dtype` | `v`, `sigma`, `sigma_next`, `sigma_prev`, `sigma_prev2`, `cfg`, `pair`, `lane`, `flags`, `seed`, `sampler`, `step`, `cu_seqlens`, `state`:inout, `hist`:inout, `preview`:inout? |
+| `flow_sampler` | `M`(range) `n` `stride` `dtype` | `v`, `sigma`, `sigma_next`, `sigma_prev`, `sigma_prev2`, `cfg`, `pair`, `lane`, `flags`, `seed`, `sampler`, `step`, `cu_seqlens`, `state`:inout, `hist`:inout, `preview`:inout?, `inp_lat`?, `inp_mask`? |
 | `kd_input` | `M`(range) `n` `stride` `dtype` | `sigma`, `pair`, `lane`, `flags`, `seed`, `cu_seqlens`, `state`:inout → `y` |
 | `kd_step` | `M`(range) `n` `stride` `pred` `dtype` | `out`, `sigma`, `sigma_next`, `sigma_prev`, `cfg`, `pair`, `lane`, `flags`, `seed`, `sampler`, `step`, `cu_seqlens`, `state`:inout, `hist`:inout, `preview`:inout? |
 | `chan_affine` | `M`(range) `n` `mul` `add` `mode` `dtype` `round`/opt | `x` → `y` |
@@ -294,7 +295,7 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 
 ## Video generation
 
-3D VAE, tiled encoding, latent upscaler and video sparse attention ops. `vsa_select` keeps each video query tile's top k tiles (`sparsity`, MiniMax-H3's VSA) or its top-CDF tiles unioned with a sliding-tile window (`cdf` and `sta_*`, Kandinsky's NABLA); `attn_vsa` without `sparsity` reads rows of any length, padded with -1.
+3D VAE, tiled encoding, latent upscaler and video sparse attention ops. `vsa_select` keeps each video query tile's top k tiles (`sparsity`, MiniMax-H3's VSA) or its top-CDF tiles unioned with a sliding-tile window (`cdf` and `sta_*`, Kandinsky's NABLA); `attn_vsa` without `sparsity` reads rows of any length, padded with -1. The `sol_*` ops decode one 5-latent block whole (Sol VAE): gather, window-local rotary positions, one attention segment, window-major permutation and its inverse, window cu boundaries, qkv reordering, and the unpatchify with the block's first 3 frames trimmed.
 
 | op | params | operands |
 |---|---|---|
@@ -310,10 +311,18 @@ Paged decode/prefill attention, MLA, sliding-window/ring/sink attention, KV stor
 | `vtile_crop` | `M`(range) `tile` `overlap` `ratio` `dtype` | `x`, `geom` → `y` |
 | `vtile_join` | `M`(range) `tile` `overlap` `n` `dtype` | `x`, `geom` → `y` |
 | `grid_pos3` | `M`(range) `T` `H` `W` `period` `scale`:f64 | → `y` |
+| `sol_gather` | `M`(range) `n` `dtype` | `x`, `reg`w, `geom` → `y` |
+| `sol_pos3` | `M`(range) `win` `scale`:f64 `shift`/opt `tshift`/opt | `geom` → `y` |
+| `sol_cu` | `M`(range) | `geom` → `y` |
+| `sol_perm` | `M`(range) `n` `win` `dtype` `shift`/opt `tshift`/opt `globals`/opt | `x`, `geom` → `y` |
+| `sol_unperm` | `M`(range) `n` `win` `dtype` `shift`/opt `tshift`/opt `globals`/opt | `x`, `geom` → `y` |
+| `sol_wcu` | `M`(range) `win` `shift`/opt `tshift`/opt `globals`/opt | `geom` → `y` |
+| `sol_qkv_perm` | `M`(range) `head_dim` `n_head` | `x` → `y` |
+| `sol_stitch` | `M`(range) `scale` `pt` `mean` `std` | `x`, `geom` → `y` |
 | `vsa_select` | `M`(range) `head_dim` `tile_t` `tile_h` `tile_w` `patch` `sparsity`:f64/opt `scale`:f64/opt `cdf`:f64/opt `sta_t`/opt `sta_h`/opt `sta_w`/opt | `q`, `k`, `v`?, `segs`, `geom` → `sel`, `coarse`? |
 | `attn_vsa` | `M`(range) `head_dim` `tile_t` `tile_h` `tile_w` `patch` `sparsity`:f64/opt `scale`:f64/opt `qk`/opt `pv`/opt | `q`, `k`, `v`, `segs`, `geom`, `sel`, `coarse`?, `gate`? → `out`, `k_i8`?, `k_scale`?, `v_scale`? |
 | `conv3d_ndhwc` | `M`(range) `cin` `cout` `k` `kt` `dtype` `stride`/opt `stride_t`/opt `causal`/opt `pad`/opt `reflect`/opt `tpad`/opt `tpre`/opt | `x`, `w`w, `b`w, `geom`, `res`? → `y` |
-| `attn_block_select` | `M`(range) `heads` `head_dim` `grid_h` `grid_w` `radius` `topk` | `q`, `k`, `geom?` → `p`, `mask` |
+| `attn_block_select` | `M`(range) `heads` `head_dim` `grid_h` `grid_w` `radius` `topk` | `q`, `k` → `p`, `mask`, `geom`? (positional slots: `q`, `k`, `p`, `mask`, `geom`?) |
 | `attn_block_sparse` | `M`(range) `heads` `head_dim` `block` `dtype` | `q`, `k`, `v`, `mask`? → `out` |
 | `group_norm` | `M`(range) `n` `groups` `eps`:f64 `act` `dtype` | `x`, `w`w, `b`w, `mod`?, `stats`:inout → `y` |
 | `tconv_dw` | `M`(range) `n` `k` `dtype` | `x`, `w`w, `b`w, `geom` → `y` |
@@ -397,7 +406,7 @@ Short causal convolution, recurrent/chunked delta-net state update and checkpoin
 | `ssd_update` | `M`(range) `heads` `head_dim` `d_state` `groups` `mode` `dtype` `state_form`/opt | `x`, `B`, `C`, `dt`, `A_log`w, `dt_bias`w, `D`w, `state`:inout, `state_idx`, `cu`, `num_accepted`?, `has_init`? → `o` |
 | `gdn_conv_prep` | `M`(range) `head_k` `head_v` `chunk`/der `conv_width` `l2_eps`:f64/opt `softplus_thr`:f64/opt | `x`, `w`w, `b`w?, `A_log`w, `dt_bias`w, `conv_state`:inout, `cu`, `a`?, `b_gate`?, `cache_idx`?, `has_init`? → `q`,`k`,`v`,`g`,`beta` |
 | `gdn_conv_update` | `q_len`(range) `head_k` `head_v` `conv_width` `max_query_len`/opt | `x`, `w`w, `b`w?, `conv_state`:inout, `state_idx`, `num_accepted`, `cu` → `q`,`k`,`v` |
-| `gdn_kkt_solve` | `M`(range) `head_k` `chunk`/der | `k`, `beta`, `g`, `cu` → `A` |
+| `gdn_kkt_solve` | `M`(range) `head_k` `chunk`/der `head_ratio`/opt | `k`, `beta`, `g`, `cu` → `A` (`head_ratio`: value heads per key head) |
 | `gdn_chunk_scan` | `M`(range) `head_k` `head_v` `chunk`/der `scale`:f64/opt `state_fp16`/opt | `q`,`k`,`v`,`A`,`g`,`beta`,`h0`?,`cu` → `o`, `ht`?; `state_idx`? |
 | `gdn_recurrent_update` | `q_len`(range) `head_k` `head_v` `n_head_v`/opt `scale`:f64/opt `eps`:f64/opt `l2_eps`:f64/opt `softplus_thr`:f64/opt `act`:str/opt `state_fp16`/opt `state_form`:str/opt | `q`,`k`,`v`,`a`,`b`,`A_log`w,`dt_bias`w,`state`:inout,`state_idx`,`num_accepted`,`cu`,`z`?,`norm_w`w? → `o`,`o_q`?,`o_scale`? |
 | `gdn_conv_recurrent_update` | `q_len`(range) `head_k` `head_v` `conv_width` `n_head_v`/opt `scale`:f64/opt `eps`:f64/opt `l2_eps`:f64/opt `softplus_thr`:f64/opt `act`:str/opt `state_fp16`/opt `state_form`:str/opt | `x`, `conv_w`w, `conv_b`w?, `conv_state`:inout, `conv_idx`, `a`,`b`,`A_log`w,`dt_bias`w,`state`:inout,`state_idx`,`num_accepted`,`cu`,`z`,`norm_w`w → `o`,`o_q`?,`o_scale`? |

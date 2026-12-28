@@ -453,25 +453,37 @@ static int gemm_ntq_parts(const RadTensor* A, const RadTensor* as_, const RadTen
     const int64_t parts = e2 < N ? 3 : (e1 < N ? 2 : 1);
     if (acols != parts * K || (e1 % 16) || (e2 % 16)) return RAD_E_SHAPE;
     if (!as_ || as_->rank < 2 || !bs_ || bs_->rank < 1) return RAD_E_INVAL;
+    if (as_->shape[as_->rank - 2] < M) return RAD_E_SHAPE;
+    const bool bs1 = bs_->rank == 1;
+    if (bs1 ? bs_->shape[0] < N : bs_->shape[bs_->rank - 2] < N) return RAD_E_SHAPE;
     const int64_t sa_cols = as_->shape[as_->rank - 1];
     if (sa_cols % parts) return RAD_E_SHAPE;
     const int64_t sa_part = sa_cols / parts;                 /* K / 128 */
-    const int64_t bs_cols = bs_->shape[bs_->rank - 1];
+    const int64_t bs_cols = bs1 ? 1 : bs_->shape[bs_->rank - 1];
+    if (laststride(A) != 1 || laststride(as_) != 1 || laststride(B) != 1 ||
+        laststride(bs_) != 1 || laststride(Y) != 1)
+        return RAD_E_STRIDE;
+    const int64_t a_rs = row_stride(A, acols);
+    const int64_t sa_rs = row_stride(as_, sa_cols);
+    const int64_t b_rs = row_stride(B, K);
+    const int64_t bs_rs = bs1 ? 1 : row_stride(bs_, bs_cols);
     const int64_t ys = row_stride(Y, N);
+    if ((b_rs & 1) != 0) return RAD_E_STRIDE;
     for (int p = 0; p < 3; ++p) {
         const int64_t n0 = bound[p], n1 = bound[p + 1];
         if (n1 <= n0) continue;
         RadTensor Ap = *A, Sp = *as_, Bp = *B, Bsp = *bs_, Yp = *Y;
         Ap.data = (uint8_t*)A->data + rad_dtype_bytes(A->dtype, p * K);
         Ap.rank = 2; Ap.shape[0] = M; Ap.shape[1] = K;
-        Ap.stride[0] = row_stride(A, acols); Ap.stride[1] = 1;
+        Ap.stride[0] = a_rs; Ap.stride[1] = 1;
         Sp.data = (uint8_t*)as_->data + rad_dtype_bytes(as_->dtype, p * sa_part);
-        Sp.shape[Sp.rank - 1] = sa_part;
-        Bp.data = (uint8_t*)B->data + rad_dtype_bytes(B->dtype, n0 * K);
-        Bp.rank = 2; Bp.shape[0] = n1 - n0; Bp.shape[1] = K; Bp.stride[0] = K; Bp.stride[1] = 1;
-        Bsp.data = (uint8_t*)bs_->data + rad_dtype_bytes(bs_->dtype, n0 * bs_cols);
+        Sp.rank = 2; Sp.shape[0] = M; Sp.shape[1] = sa_part;
+        Sp.stride[0] = sa_rs; Sp.stride[1] = 1;
+        Bp.data = (uint8_t*)B->data + rad_dtype_bytes(B->dtype, n0 * b_rs);
+        Bp.rank = 2; Bp.shape[0] = n1 - n0; Bp.shape[1] = K; Bp.stride[0] = b_rs; Bp.stride[1] = 1;
+        Bsp.data = (uint8_t*)bs_->data + rad_dtype_bytes(bs_->dtype, n0 * bs_rs);
         Bsp.rank = 2; Bsp.shape[0] = n1 - n0; Bsp.shape[1] = bs_cols;
-        Bsp.stride[0] = bs_cols; Bsp.stride[1] = 1;
+        Bsp.stride[0] = bs_rs; Bsp.stride[1] = 1;
         Yp.data = (uint8_t*)Y->data + rad_dtype_bytes(Y->dtype, n0);
         Yp.rank = 2; Yp.shape[0] = M; Yp.shape[1] = n1 - n0; Yp.stride[0] = ys; Yp.stride[1] = 1;
         const Scales SAp = make_scales(&Sp, M, K, false);
@@ -519,71 +531,71 @@ static void zp_planes_a(const int8_t* a, int64_t K, int cpb, int8_t* out) {
             for (int64_t j = 0; j < 32; ++j) out[c0 + t * 32 + j] = a[c0 + cpb * j + t];
 }
 
-/* At AVX-512 the integer path is compiled for VNNI as well, and the VNNI instantiations run only
- * where the CPU reports it; the others use no VNNI instruction. */
-#if AVX_LEVEL == 3
-#define AVX_ZP_I8_TARGET __attribute__((target("avx512vnni,avx512vl")))
-#else
-#define AVX_ZP_I8_TARGET
-#endif
-
-/* One plane's products into the int32 lanes: vpmaddubsw then vpmaddwd, or with VNNI the one
- * vpdpbusd that does both, exactly (u8 times s8, four products a lane, no saturation either way at
- * these code widths). */
-template <bool VNNI>
-AVX_ZP_I8_TARGET static inline __m256i zp_dot_plane(__m256i acc, __m256i w, __m256i a,
-                                                    __m256i ones) {
-#if AVX_LEVEL == 3
-    if constexpr (VNNI) return _mm256_dpbusd_epi32(acc, w, a);
-#endif
+/* One plane's products into the int32 lanes: baseline vpmaddubsw+vpmaddwd without VNNI target
+ * attributes (preventing the compiler from emitting vpdpbusd on non-VNNI AVX-512 CPUs), and a
+ * dedicated AVX512-VNNI variant used only when __builtin_cpu_supports("avx512vnni") is true. */
+static inline __m256i zp_dot_plane_base(__m256i acc, __m256i w, __m256i a, __m256i ones) {
     return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(w, a), ones));
 }
 
-template <int MB, int BITS, bool VNNI>
-AVX_ZP_I8_TARGET
-static void zp_rows_i8(const int8_t* ap, int64_t K, const uint8_t* codes, int64_t rb,
-                       const avxp::JPlane& sc, const avxp::JPlane& zp, const float* sa,
-                       const float* asum, int64_t asum_ld, int64_t n0, int64_t n1, int64_t m0,
-                       const RadTensor* Y, int64_t ys_r, int64_t ys_c) {
-    constexpr int CPB = 8 / BITS;                         /* codes a byte */
-    constexpr int64_t SPAN = 32 * CPB;                    /* codes a 32-byte chunk */
-    const int64_t G = K / 128;
-    const __m256i mask = _mm256_set1_epi8((char)((1 << BITS) - 1));
-    const __m256i ones = _mm256_set1_epi16(1);
-    for (int64_t n = n0; n < n1; ++n) {
-        const uint8_t* cr = codes + n * rb;
-        __m256 acc[MB];
-        for (int i = 0; i < MB; ++i) acc[i] = _mm256_setzero_ps();
-        float corr[MB] = {};
-        for (int64_t g = 0; g < G; ++g) {
-            const float s = zp_scale_at(sc, n, g);
-            const float zs = (float)zp_zero_at(zp, n, g) * s;
-            const __m256 vs = _mm256_set1_ps(s);
-            for (int i = 0; i < MB; ++i) corr[i] += zs * asum[g * asum_ld + m0 + i];
-            for (int64_t c0 = g * 128; c0 < (g + 1) * 128; c0 += SPAN) {
-                const __m256i x = _mm256_loadu_si256((const __m256i*)(cr + c0 / CPB));
-                __m256i w[CPB];
-                for (int t = 0; t < CPB; ++t)
-                    w[t] = _mm256_and_si256(_mm256_srli_epi16(x, BITS * t), mask);
-                for (int i = 0; i < MB; ++i) {
-                    const int8_t* ar = ap + (m0 + i) * K + c0;
-                    __m256i d = _mm256_setzero_si256();
-                    for (int t = 0; t < CPB; ++t)
-                        d = zp_dot_plane<VNNI>(
-                            d, w[t], _mm256_loadu_si256((const __m256i*)(ar + 32 * t)), ones);
-                    acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), vs, acc[i]);
-                }
-            }
-        }
-        for (int i = 0; i < MB; ++i) {
-            __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc[i]),
-                                  _mm256_extractf128_ps(acc[i], 1));
-            h = _mm_add_ps(h, _mm_movehl_ps(h, h));
-            h = _mm_add_ss(h, _mm_movehdup_ps(h));
-            stt(Y, (m0 + i) * ys_r + n * ys_c, (_mm_cvtss_f32(h) - corr[i]) * sa[m0 + i]);
-        }
+#define AVX_DEFINE_ZP_ROWS_I8(NAME, ATTR, DOT_FN)                                                 \
+    template <int MB, int BITS>                                                                   \
+    ATTR static void NAME(const int8_t* ap, int64_t K, const uint8_t* codes, int64_t rb,          \
+                          const avxp::JPlane& sc, const avxp::JPlane& zp, const float* sa,        \
+                          const float* asum, int64_t asum_ld, int64_t n0, int64_t n1,             \
+                          int64_t m0, const RadTensor* Y, int64_t ys_r, int64_t ys_c) {           \
+        constexpr int CPB = 8 / BITS;                                                             \
+        constexpr int64_t SPAN = 32 * CPB;                                                        \
+        const int64_t G = K / 128;                                                                \
+        const __m256i mask = _mm256_set1_epi8((char)((1 << BITS) - 1));                           \
+        const __m256i ones = _mm256_set1_epi16(1);                                                \
+        for (int64_t n = n0; n < n1; ++n) {                                                       \
+            const uint8_t* cr = codes + n * rb;                                                   \
+            __m256 acc[MB];                                                                       \
+            for (int i = 0; i < MB; ++i) acc[i] = _mm256_setzero_ps();                            \
+            float corr[MB] = {};                                                                  \
+            for (int64_t g = 0; g < G; ++g) {                                                     \
+                const float s = zp_scale_at(sc, n, g);                                            \
+                const float zs = (float)zp_zero_at(zp, n, g) * s;                                 \
+                const __m256 vs = _mm256_set1_ps(s);                                              \
+                for (int i = 0; i < MB; ++i) corr[i] += zs * asum[g * asum_ld + m0 + i];          \
+                for (int64_t c0 = g * 128; c0 < (g + 1) * 128; c0 += SPAN) {                      \
+                    const __m256i x = _mm256_loadu_si256((const __m256i*)(cr + c0 / CPB));        \
+                    __m256i w[CPB];                                                               \
+                    for (int t = 0; t < CPB; ++t)                                                 \
+                        w[t] = _mm256_and_si256(_mm256_srli_epi16(x, BITS * t), mask);            \
+                    for (int i = 0; i < MB; ++i) {                                                \
+                        const int8_t* ar = ap + (m0 + i) * K + c0;                                \
+                        __m256i d = _mm256_setzero_si256();                                       \
+                        for (int t = 0; t < CPB; ++t)                                             \
+                            d = DOT_FN(d, w[t],                                                   \
+                                       _mm256_loadu_si256((const __m256i*)(ar + 32 * t)), ones);  \
+                        acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(d), vs, acc[i]);              \
+                    }                                                                             \
+                }                                                                                 \
+            }                                                                                     \
+            for (int i = 0; i < MB; ++i) {                                                        \
+                __m128 h = _mm_add_ps(_mm256_castps256_ps128(acc[i]),                             \
+                                      _mm256_extractf128_ps(acc[i], 1));                          \
+                h = _mm_add_ps(h, _mm_movehl_ps(h, h));                                           \
+                h = _mm_add_ss(h, _mm_movehdup_ps(h));                                            \
+                stt(Y, (m0 + i) * ys_r + n * ys_c, (_mm_cvtss_f32(h) - corr[i]) * sa[m0 + i]);    \
+            }                                                                                     \
+        }                                                                                         \
     }
+
+AVX_DEFINE_ZP_ROWS_I8(zp_rows_i8_base, , zp_dot_plane_base)
+
+#if AVX_LEVEL == 3
+__attribute__((target("avx512vnni,avx512vl")))
+static inline __m256i zp_dot_plane_vnni(__m256i acc, __m256i w, __m256i a, __m256i ones) {
+    (void)ones;
+    return _mm256_dpbusd_epi32(acc, w, a);
 }
+AVX_DEFINE_ZP_ROWS_I8(zp_rows_i8_vnni, __attribute__((target("avx512vnni,avx512vl"))),
+                      zp_dot_plane_vnni)
+#endif
+#undef AVX_DEFINE_ZP_ROWS_I8
 
 /* y for rows [0, M) of the integer path; false when it does not apply (M over 16, a group other
  * than 128, codes other than u2 / u4). `a` is column-order int8 [M, K]. */
@@ -598,6 +610,7 @@ static bool zp_small_i8(int bits, const int8_t* a, int64_t lda, const float* sa,
     ap.resize((size_t)(M * K));
     for (int64_t m = 0; m < M; ++m) zp_planes_a(a + m * lda, K, cpb, ap.data() + m * K);
     const float* as = (const float*)asum->data;
+    const int64_t asum_ld = row_stride(asum, mpad);
     const int64_t ys_r = row_stride(Y, N), ys_c = laststride(Y);
     /* Rows a thread takes at a time: enough to amortise the scheduling, few enough to spread a
      * 5120-row projection over every core. */
@@ -606,14 +619,21 @@ static bool zp_small_i8(int bits, const int8_t* a, int64_t lda, const float* sa,
                         const avxp::JPlane&, const float*, const float*, int64_t, int64_t,
                         int64_t, int64_t, const RadTensor*, int64_t, int64_t);
     static const Fn kFn[2][2][4] = {
-        { { zp_rows_i8<1, 2, false>, zp_rows_i8<2, 2, false>, zp_rows_i8<4, 2, false>,
-            zp_rows_i8<8, 2, false> },
-          { zp_rows_i8<1, 4, false>, zp_rows_i8<2, 4, false>, zp_rows_i8<4, 4, false>,
-            zp_rows_i8<8, 4, false> } },
-        { { zp_rows_i8<1, 2, true>, zp_rows_i8<2, 2, true>, zp_rows_i8<4, 2, true>,
-            zp_rows_i8<8, 2, true> },
-          { zp_rows_i8<1, 4, true>, zp_rows_i8<2, 4, true>, zp_rows_i8<4, 4, true>,
-            zp_rows_i8<8, 4, true> } },
+        { { zp_rows_i8_base<1, 2>, zp_rows_i8_base<2, 2>, zp_rows_i8_base<4, 2>,
+            zp_rows_i8_base<8, 2> },
+          { zp_rows_i8_base<1, 4>, zp_rows_i8_base<2, 4>, zp_rows_i8_base<4, 4>,
+            zp_rows_i8_base<8, 4> } },
+#if AVX_LEVEL == 3
+        { { zp_rows_i8_vnni<1, 2>, zp_rows_i8_vnni<2, 2>, zp_rows_i8_vnni<4, 2>,
+            zp_rows_i8_vnni<8, 2> },
+          { zp_rows_i8_vnni<1, 4>, zp_rows_i8_vnni<2, 4>, zp_rows_i8_vnni<4, 4>,
+            zp_rows_i8_vnni<8, 4> } },
+#else
+        { { zp_rows_i8_base<1, 2>, zp_rows_i8_base<2, 2>, zp_rows_i8_base<4, 2>,
+            zp_rows_i8_base<8, 2> },
+          { zp_rows_i8_base<1, 4>, zp_rows_i8_base<2, 4>, zp_rows_i8_base<4, 4>,
+            zp_rows_i8_base<8, 4> } },
+#endif
     };
     /* AVX512-VNNI is not in the level's flags (many AVX-512 parts lack it) and is checked here. */
 #if AVX_LEVEL == 3
@@ -630,7 +650,7 @@ static bool zp_small_i8(int bits, const int8_t* a, int64_t lda, const float* sa,
         for (int64_t m0 = 0; m0 < M;) {
             const int64_t left = M - m0;
             const int lv = left >= 8 ? 3 : left >= 4 ? 2 : left >= 2 ? 1 : 0;
-            fn[lv](apd, K, codes, rb, sc, zp, sa, as, mpad, n0, n1, m0, Y, ys_r, ys_c);
+            fn[lv](apd, K, codes, rb, sc, zp, sa, as, asum_ld, n0, n1, m0, Y, ys_r, ys_c);
             m0 += (int64_t)1 << lv;
         }
     }
@@ -971,6 +991,8 @@ static int gemm_zp(const avxp::ZpGrid& zg, const RadTensor* A, const RadTensor* 
             /* The scaled activation, f32 [M, Kw], which the driver reads in place. */
             aw.resize((size_t)(M * Kw));
             const int8_t* ar = (const int8_t*)A->data;
+            const int64_t asum_rs = aug ? row_stride(asum, mpad) : 0;
+            const int64_t asum_cs = aug ? laststride(asum) : 0;
             for (int64_t m = 0; m < M; ++m) {
                 float* d = aw.data() + m * Kw;
                 const int64_t ab = m * ars + p * K * acs;
@@ -981,7 +1003,7 @@ static int gemm_zp(const avxp::ZpGrid& zg, const RadTensor* A, const RadTensor* 
                     float* dg = d + g * (aug ? group + 1 : group);
                     for (int64_t k = 0; k < group; ++k)
                         dg[k] = (float)ar[ab + (g * group + k) * acs] * sa;
-                    if (aug) dg[group] = ldt(asum, (g * mpad + m) * laststride(asum)) * sa;
+                    if (aug) dg[group] = ldt(asum, g * asum_rs + m * asum_cs) * sa;
                 }
             }
             Ap.data = aw.data();
@@ -1086,7 +1108,10 @@ static int gemm_ntq_impl(const RadArgs* a, bool bias_operand) {
     /* `group` is what the selector matches on; the loop uses the group the scale stream implies.
      * A disagreement is refused. */
     const int64_t gp = p_int(a, "group", 0);
-    if (gp > 0 && SB.p && SB.group != gp) return RAD_E_SHAPE;
+    if (gp > 0 && SB.p) {
+        const int64_t sg = SB.group > 0 ? SB.group : K;
+        if ((K + sg - 1) / sg != (K + gp - 1) / gp) return RAD_E_SHAPE;
+    }
 
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
     return gemm_q_drive(ma, mb, &SA, &SB, Y, bias, M, N, K);
@@ -1135,13 +1160,39 @@ AVX_KERNEL(gemm_nt_multi) {
 AVX_KERNEL(gemm_nt_q)      { return gemm_ntq_impl(a, false); }
 AVX_KERNEL(gemm_nt_q_bias) { return gemm_ntq_impl(a, true); }
 
+/* Shared quantised GEMM into one thread-local f32 plane reused by the non-reentrant fused ops. */
+static int gemm_q_into_plane(const RadTensor* A, const RadTensor* as_, const RadTensor* B,
+                             const RadTensor* bs_, int64_t M, int64_t N, int64_t K,
+                             const float** out) {
+    int64_t mn = 0;
+    if (!mul2_ok(M, N, &mn)) return RAD_E_SHAPE;
+    const bool mx = B->dtype == RAD_FP4E2M1;
+    const Scales SA = make_scales(as_, M, K, false);
+    const Scales SB = make_scales(bs_, N, K, mx);
+    const Mat ma = as_mat(A, K), mb = as_mat(B, K);
+    static thread_local std::vector<float> plane;
+    constexpr size_t kTrimCap = 2u << 20;  /* 8 MiB steady-state TLS cap */
+    if (plane.capacity() > kTrimCap && (size_t)mn <= kTrimCap) std::vector<float>().swap(plane);
+    if (plane.size() < (size_t)mn) plane.resize((size_t)mn);
+    RadTensor Y{};
+    Y.data = plane.data();
+    Y.dtype = RAD_F32;
+    Y.rank = 2;
+    Y.shape[0] = M; Y.shape[1] = N;
+    Y.stride[0] = N; Y.stride[1] = 1;
+    const int rc = gemm_q_drive(ma, mb, &SA, &SB, &Y, nullptr, M, N, K);
+    *out = plane.data();
+    return rc;
+}
+
 /* ------------------------------------------------------------------ gemm_nt_q_gated */
 /* gemm_nt_q over an [N, K] gate_up weight (N is twice the fused width, gate half first), with
  * gated_quant_fp8 as the epilogue; output [M, N/2].
  *
  * Byte-identical to gemm_nt_q into a bf16 [M, N] tensor followed by gated_quant_fp8: same driver
  * and blocking, both halves narrowed to bf16 with the ABI's converter (as gemm_nt_q's bf16 store
- * does), then avx_had.h's gate and codes.
+ * does), then avx_had.h's gate and codes. At dtype i8a8h the epilogue is gated_had_quant_i8g's: a
+ * width-128 FWHT of the product before the int8 codes, what a rotated weight reads.
  *
  * The f32 plane between the two is materialised whole in a thread-kept buffer, since the driver
  * parallelises over columns and the epilogue over rows. `act` is required here (the quantiser
@@ -1163,29 +1214,19 @@ AVX_KERNEL(gemm_nt_q_gated) {
     if (act != 0 && act != 1) return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
+    const bool rot = std::strcmp(p_str(a, "dtype", ""), "i8a8h") == 0;
+    if (rot && q->dtype != RAD_I8) return RAD_E_DTYPE;
+    if (rot && ((g != 128 && g != 256) || n % g != 0)) return RAD_E_SHAPE;
     const int64_t ngrp = (n + g - 1) / g;
     const int64_t M = numel(q) / n;
     if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
     if (numel(s) < M * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < M * n) return RAD_E_SHAPE;
 
-    const bool mx = B->dtype == RAD_FP4E2M1;
-    const Scales SA = make_scales(as_, M, K, false);
-    const Scales SB = make_scales(bs_, N, K, mx);
-    const Mat ma = as_mat(A, K), mb = as_mat(B, K);
-
-    static thread_local std::vector<float> plane;
-    if (plane.size() < (size_t)(M * N)) plane.resize((size_t)(M * N));
-    RadTensor Y{};
-    Y.data = plane.data();
-    Y.dtype = RAD_F32;
-    Y.rank = 2;
-    Y.shape[0] = M; Y.shape[1] = N;
-    Y.stride[0] = N; Y.stride[1] = 1;
-    const int rc = gemm_q_drive(ma, mb, &SA, &SB, &Y, nullptr, M, N, K);
+    const float* P = nullptr;
+    const int rc = gemm_q_into_plane(A, as_, B, bs_, M, N, K, &P);
     if (rc != RAD_OK) return rc;
 
-    const float* P = plane.data();
     AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         float* row = scratch_f32((size_t)N);
@@ -1193,7 +1234,11 @@ AVX_KERNEL(gemm_nt_q_gated) {
         float* tmp = scratch_f32_c((size_t)n);
         for (int64_t j = 0; j < N; ++j) row[j] = rad_bf16_to_f32(rad_f32_to_bf16(P[m * N + j]));
         gate_bf16(row, row + n, out, n, act, tmp);
-        fp8_emit(out, tmp, n, g, q, s, ob, m);
+        if (rot) {   /* `out_bf16` is the product before the rotation */
+            if (ob) out_row(ob, rowoff(ob, m, n), n, out);
+            fwht_row(out, n, 128);
+        }
+        fp8_emit(out, tmp, n, g, q, s, rot ? nullptr : ob, m);
     }
     return RAD_OK;
 }
@@ -1219,23 +1264,10 @@ AVX_KERNEL(gemm_nt_q_quant_fp8) {
     if (numel(s) < M * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < M * N) return RAD_E_SHAPE;
 
-    const bool mx = B->dtype == RAD_FP4E2M1;
-    const Scales SA = make_scales(as_, M, K, false);
-    const Scales SB = make_scales(bs_, N, K, mx);
-    const Mat ma = as_mat(A, K), mb = as_mat(B, K);
-
-    static thread_local std::vector<float> plane;
-    if (plane.size() < (size_t)(M * N)) plane.resize((size_t)(M * N));
-    RadTensor Y{};
-    Y.data = plane.data();
-    Y.dtype = RAD_F32;
-    Y.rank = 2;
-    Y.shape[0] = M; Y.shape[1] = N;
-    Y.stride[0] = N; Y.stride[1] = 1;
-    const int rc = gemm_q_drive(ma, mb, &SA, &SB, &Y, nullptr, M, N, K);
+    const float* P = nullptr;
+    const int rc = gemm_q_into_plane(A, as_, B, bs_, M, N, K, &P);
     if (rc != RAD_OK) return rc;
 
-    const float* P = plane.data();
     AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
         float* row = scratch_f32((size_t)N);
@@ -1269,23 +1301,10 @@ AVX_KERNEL(gemm_nt_q_relu2_had_i8g) {
     if (numel(s) < M * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < M * N) return RAD_E_SHAPE;
 
-    const bool mx = B->dtype == RAD_FP4E2M1;
-    const Scales SA = make_scales(as_, M, K, false);
-    const Scales SB = make_scales(bs_, N, K, mx);
-    const Mat ma = as_mat(A, K), mb = as_mat(B, K);
-
-    static thread_local std::vector<float> plane;
-    if (plane.size() < (size_t)(M * N)) plane.resize((size_t)(M * N));
-    RadTensor Y{};
-    Y.data = plane.data();
-    Y.dtype = RAD_F32;
-    Y.rank = 2;
-    Y.shape[0] = M; Y.shape[1] = N;
-    Y.stride[0] = N; Y.stride[1] = 1;
-    const int rc = gemm_q_drive(ma, mb, &SA, &SB, &Y, nullptr, M, N, K);
+    const float* P = nullptr;
+    const int rc = gemm_q_into_plane(A, as_, B, bs_, M, N, K, &P);
     if (rc != RAD_OK) return rc;
 
-    const float* P = plane.data();
     const int64_t rw = g > 128 ? 128 : g;
     AVX_PARALLEL_FOR_IF(M * N >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
@@ -1293,7 +1312,7 @@ AVX_KERNEL(gemm_nt_q_relu2_had_i8g) {
         float* tmp = scratch_f32_b((size_t)N);
         for (int64_t j = 0; j < N; ++j) {
             const float x = rad_bf16_to_f32(rad_f32_to_bf16(P[m * N + j]));
-            float t = limit * std::tanh(x / limit);
+            float t = limit * sc_tanh(x / limit);
             if (round) t = rad_bf16_to_f32(rad_f32_to_bf16(t));
             if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
             row[j] = rad_bf16_to_f32(rad_f32_to_bf16(t * t));
@@ -1582,23 +1601,6 @@ static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, co
             if (rs.dtype == RAD_BF16) return rad_bf16_to_f32(((const uint16_t*)rs.scale)[idx]);
             return rad_load_f32(rs.scale, rs.dtype, idx);
         };
-#if AVX_LEVEL == 3
-        const __m512i c7f   = _mm512_set1_epi32(0x7f);
-        const __m512i cbias = _mm512_set1_epi32(120 << 23);
-        const __m512i c8    = _mm512_set1_epi32(8);
-        const __m512i c80   = _mm512_set1_epi32(0x80);
-        const __m512  chalf = _mm512_set1_ps(0.0078125f);
-        const __m512  ctwo  = _mm512_set1_ps(2.0f);
-        const __m512  cnan  = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fc00000));
-#elif AVX_LEVEL == 2
-        const __m256i c7f   = _mm256_set1_epi32(0x7f);
-        const __m256i cbias = _mm256_set1_epi32(120 << 23);
-        const __m256i c8    = _mm256_set1_epi32(8);
-        const __m256i c80   = _mm256_set1_epi32(0x80);
-        const __m256  chalf = _mm256_set1_ps(0.0078125f);
-        const __m256  ctwo  = _mm256_set1_ps(2.0f);
-        const __m256  cnan  = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fc00000));
-#endif
         for (int64_t r = 0; r < count; ++r) {
             if (r + kAhead < count) {
                 const uintptr_t p = (uintptr_t)src[r + kAhead];
@@ -1615,31 +1617,16 @@ static void decode_e4m3_rows(const uint8_t* const* src, uint16_t* const* dst, co
 #if AVX_LEVEL == 3
             const __m512 vsc = _mm512_set1_ps(sc);
             for (; i + 16 <= n; i += 16) {
-                const __m512i b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(s + i)));
-                const __m512i mag = _mm512_and_si512(b, c7f);
-                const __m512i u = _mm512_add_epi32(_mm512_slli_epi32(mag, 20), cbias);
-                __m512 f = _mm512_castsi512_ps(u);
-                const __mmask16 sub = _mm512_cmplt_epi32_mask(mag, c8);
-                f = _mm512_mask_blend_ps(sub, f, _mm512_mul_ps(_mm512_sub_ps(f, chalf), ctwo));
-                f = _mm512_mask_blend_ps(_mm512_cmpeq_epi32_mask(mag, c7f), f, cnan);
-                const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(b, c80), 24);
-                f = _mm512_mul_ps(_mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(f), sign)), vsc);
+                const __m512 f = _mm512_mul_ps(
+                    fp8e4m3_to_f32_16(_mm_loadu_si128((const __m128i*)(s + i))), vsc);
                 const __m512i w = bf16_round_bits(f);
                 _mm256_storeu_si256((__m256i*)(d + i), _mm512_cvtepi32_epi16(w));
             }
 #elif AVX_LEVEL == 2
             const __m256 vsc = _mm256_set1_ps(sc);
             for (; i + 8 <= n; i += 8) {
-                const __m256i b = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(s + i)));
-                const __m256i mag = _mm256_and_si256(b, c7f);
-                const __m256i u = _mm256_add_epi32(_mm256_slli_epi32(mag, 20), cbias);
-                __m256 f = _mm256_castsi256_ps(u);
-                const __m256i sub = _mm256_cmpgt_epi32(c8, mag);
-                f = _mm256_blendv_ps(f, _mm256_mul_ps(_mm256_sub_ps(f, chalf), ctwo),
-                                     _mm256_castsi256_ps(sub));
-                f = _mm256_blendv_ps(f, cnan, _mm256_castsi256_ps(_mm256_cmpeq_epi32(mag, c7f)));
-                const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(b, c80), 24);
-                f = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_or_si256(_mm256_castps_si256(f), sign)), vsc);
+                const __m256 f = _mm256_mul_ps(
+                    fp8e4m3_to_f32_8(_mm_loadl_epi64((const __m128i*)(s + i))), vsc);
                 const __m256i w = bf16_round_bits(f);
                 _mm_storeu_si128((__m128i*)(d + i),
                                  _mm_packus_epi32(_mm256_castsi256_si128(w),

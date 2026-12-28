@@ -20,7 +20,6 @@
  * and optionally a sliding window around it, and `sel` rows end in -1.
  */
 #include "ref_common.h"
-#include "ref_gemm.h"   /* row_stride */
 #include "ref_ops.h"
 #include "rad_runtime.h"   /* RAD_VGEOM_* */
 
@@ -137,10 +136,22 @@ struct Heads {
 };
 Heads heads_of(const RadTensor* t, int64_t nh, int64_t hd) {
     Heads v{ t, 0, 0, 0 };
-    v.ds = t->rank >= 2 ? t->stride[t->rank - 1] : 1;
+    v.ds = laststride(t);
     v.hs = t->rank >= 3 ? t->stride[t->rank - 2] : hd * v.ds;
     v.rs = row_stride(t, nh * hd);
     return v;
+}
+
+bool heads_fit(const RadTensor* t, int64_t R, int64_t nh, int64_t hd) {
+    if (!t || t->rank < 1) return false;
+    if (t->rank >= 3) {
+        if (t->shape[t->rank - 1] < hd || t->shape[t->rank - 2] < nh) return false;
+        int64_t rows = 1;
+        for (uint32_t i = 0; i < t->rank - 2; ++i) rows *= t->shape[i];
+        return rows >= R;
+    }
+    if (t->rank == 2) return t->shape[0] >= R && t->shape[1] >= nh * hd;
+    return t->shape[0] >= R * nh * hd;
 }
 
 /* The head count `q` carries, or 0 when its shape is not [rows, n_head, head_dim] or
@@ -216,13 +227,12 @@ int ref_vsa_select(const RadArgs* a, RadStream) {
     Tiles g;
     RAD_REF_TRY(tiles_of(a, segs, geom, numel(q) / (nh * hd), &g));
     if (g.padded != topcdf) return RAD_E_INVAL;
-    const int64_t need = g.R * nh * hd;
-    if (numel(k) < need || (v && numel(v) < need)) return RAD_E_SHAPE;
+    if (!heads_fit(k, g.R, nh, hd) || (v && !heads_fit(v, g.R, nh, hd))) return RAD_E_SHAPE;
     const int64_t kc = sel->rank ? sel->shape[sel->rank - 1] : 0;
     const int64_t scap = tiles_cap(sel, kc, nh);
     if (kc < g.k || scap < g.N) return RAD_E_SHAPE;
     const int64_t ccap = co ? tiles_cap(co, hd, nh) : 0;
-    if (co && (co->shape[co->rank - 1] != hd || ccap < g.N)) return RAD_E_SHAPE;
+    if (co && (co->rank < 1 || co->shape[co->rank - 1] != hd || ccap < g.N)) return RAD_E_SHAPE;
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)hd));
     const Heads Q = heads_of(q, nh, hd), K = heads_of(k, nh, hd);
     const Heads Vh = v ? heads_of(v, nh, hd) : Heads{ nullptr, 0, 0, 0 };
@@ -258,89 +268,106 @@ int ref_vsa_select(const RadArgs* a, RadStream) {
         }
     }
 
-    REF_PAR_FOR(nh * N * N * hd)
-    for (int64_t u = 0; u < nh * N; ++u) {
-        const int64_t h = u / N, i = u % N;
-        if (i < P && !co) continue;
-        /* Scores against every tile when the coarse branch needs them, else the video tiles. */
-        const int64_t j0 = co ? 0 : P;
-        std::vector<float> S((size_t)N, 0.0f);
-        const float* qs = &qp[(size_t)(u * hd)];
-        for (int64_t j = j0; j < N; ++j) {
-            const float* ks = &kp[(size_t)((h * N + j) * hd)];
-            float dot = 0.0f;
-            for (int64_t d = 0; d < hd; ++d) dot += qs[d] * ks[d];
-            S[(size_t)j] = rd(rd(dot) * scale);
-        }
-        if (i >= P && topcdf) {
-            const int64_t V = g.V;
-            float mx = -INFINITY;
-            for (int64_t j = P; j < N; ++j) mx = std::max(mx, S[(size_t)j]);
-            float sum = 0.0f;
-            for (int64_t j = P; j < N; ++j) {
-                S[(size_t)j] = ref_exp(S[(size_t)j] - mx);
-                sum += S[(size_t)j];
+    REF_PAR_REGION(nh * N * N * hd)
+    {
+        float* const ws = ws_get((size_t)(N + hd));
+        float* const S = ws;
+        float* const acc = S + N;
+        std::vector<int64_t> ord_i;
+        std::vector<uint8_t> kept;
+        std::vector<float> ord_f;
+        REF_FOR
+        for (int64_t u = 0; u < nh * N; ++u) {
+            const int64_t h = u / N, i = u % N;
+            if (i < P && !co) continue;
+            /* Scores against every tile when the coarse branch needs them, else the video tiles. */
+            const int64_t j0 = co ? 0 : P;
+            std::fill(S, S + N, 0.0f);
+            const float* qs = &qp[(size_t)(u * hd)];
+            for (int64_t j = j0; j < N; ++j) {
+                const float* ks = &kp[(size_t)((h * N + j) * hd)];
+                float dot = 0.0f;
+                for (int64_t d = 0; d < hd; ++d) dot += qs[d] * ks[d];
+                S[j] = rd(rd(dot) * scale);
             }
-            std::vector<int64_t> ord((size_t)V);
-            for (int64_t j = 0; j < V; ++j) {
-                S[(size_t)(P + j)] = rd(S[(size_t)(P + j)] / sum);
-                ord[(size_t)j] = j;
-            }
-            const float* p = &S[(size_t)P];
-            std::stable_sort(ord.begin(), ord.end(),
-                             [p](int64_t x, int64_t y) { return above(p[y], p[x]); });
-            std::vector<uint8_t> kept((size_t)V, 0);
-            const float cut = rd((float)(1.0 - cdf));
-            float c = 0.0f;
-            for (int64_t j : ord) {
-                c += p[j];
-                kept[(size_t)j] = rd(c) >= cut;
-            }
-            if (sta) {
-                const Box b = box_of(g, i);
+            if (i >= P && topcdf) {
+                const int64_t V = g.V;
+                float mx = -INFINITY;
+                for (int64_t j = P; j < N; ++j) mx = std::max(mx, S[j]);
+                float sum = 0.0f;
+                if (mx > -INFINITY) {
+                    for (int64_t j = P; j < N; ++j) {
+                        S[j] = ref_exp(S[j] - mx);
+                        sum += S[j];
+                    }
+                } else {
+                    for (int64_t j = P; j < N; ++j) S[j] = 0.0f;
+                }
+                ord_i.resize((size_t)V);
                 for (int64_t j = 0; j < V; ++j) {
-                    const Box x = box_of(g, P + j);
-                    kept[(size_t)j] |= std::abs(x.t0 / g.tt - b.t0 / g.tt) <= wt / 2 &&
-                                       std::abs(x.h0 / g.th - b.h0 / g.th) <= wh / 2 &&
-                                       std::abs(x.w0 / g.tw - b.w0 / g.tw) <= ww / 2;
+                    S[P + j] = sum > 0.0f ? rd(S[P + j] / sum) : 0.0f;
+                    ord_i[(size_t)j] = j;
+                }
+                const float* p = S + P;
+                std::stable_sort(ord_i.begin(), ord_i.end(),
+                                 [p](int64_t x, int64_t y) { return above(p[y], p[x]); });
+                kept.assign((size_t)V, 0);
+                const float cut = rd((float)(1.0 - cdf));
+                float c = 0.0f;
+                for (int64_t j : ord_i) {
+                    c += p[j];
+                    kept[(size_t)j] = rd(c) >= cut;
+                }
+                if (sta) {
+                    const Box b = box_of(g, i);
+                    for (int64_t j = 0; j < V; ++j) {
+                        const Box x = box_of(g, P + j);
+                        kept[(size_t)j] |= std::abs(x.t0 / g.tt - b.t0 / g.tt) <= wt / 2 &&
+                                           std::abs(x.h0 / g.th - b.h0 / g.th) <= wh / 2 &&
+                                           std::abs(x.w0 / g.tw - b.w0 / g.tw) <= ww / 2;
+                    }
+                }
+                const int64_t sb = rowoff(sel, h * scap + i, kc), ss = laststride(sel);
+                int64_t n = 0;
+                for (int64_t j = 0; j < V; ++j)
+                    if (kept[(size_t)j]) st_int(sel->dtype, sel->data, sb + (n++) * ss, P + j);
+                for (; n < kc; ++n) st_int(sel->dtype, sel->data, sb + n * ss, -1);
+            } else if (i >= P) {
+                const int64_t V = g.V, kk = g.k;
+                ord_f.assign(S + P, S + N);
+                std::nth_element(ord_f.begin(), ord_f.begin() + (kk - 1), ord_f.end(), above);
+                const float thr = ord_f[(size_t)(kk - 1)];
+                int64_t ties = kk;
+                for (int64_t j = 0; j < V; ++j) ties -= above(S[P + j], thr);
+                const int64_t sb = rowoff(sel, h * scap + i, kc), ss = laststride(sel);
+                int64_t n = 0;
+                for (int64_t j = 0; j < V; ++j) {
+                    const float s = S[P + j];
+                    const bool take = above(s, thr) || (!above(thr, s) && ties-- > 0);
+                    if (take) st_int(sel->dtype, sel->data, sb + (n++) * ss, P + j);
                 }
             }
-            const int64_t sb = rowoff(sel, h * scap + i, kc), ss = laststride(sel);
-            int64_t n = 0;
-            for (int64_t j = 0; j < V; ++j)
-                if (kept[(size_t)j]) st_int(sel->dtype, sel->data, sb + (n++) * ss, P + j);
-            for (; n < kc; ++n) st_int(sel->dtype, sel->data, sb + n * ss, -1);
-        } else if (i >= P) {
-            const int64_t V = g.V, kk = g.k;
-            std::vector<float> ord(S.begin() + P, S.end());
-            std::nth_element(ord.begin(), ord.begin() + (kk - 1), ord.end(), above);
-            const float thr = ord[(size_t)(kk - 1)];
-            int64_t ties = kk;
-            for (int64_t j = 0; j < V; ++j) ties -= above(S[(size_t)(P + j)], thr);
-            const int64_t sb = rowoff(sel, h * scap + i, kc), ss = laststride(sel);
-            int64_t n = 0;
-            for (int64_t j = 0; j < V; ++j) {
-                const float s = S[(size_t)(P + j)];
-                const bool take = above(s, thr) || (!above(thr, s) && ties-- > 0);
-                if (take) st_int(sel->dtype, sel->data, sb + (n++) * ss, P + j);
+            if (co) {
+                float mx = -INFINITY;
+                for (int64_t j = 0; j < N; ++j) if (S[j] > mx) mx = S[j];
+                float sum = 0.0f;
+                if (mx > -INFINITY) {
+                    for (int64_t j = 0; j < N; ++j) {
+                        S[j] = ref_exp(S[j] - mx);
+                        sum += S[j];
+                    }
+                }
+                std::fill(acc, acc + hd, 0.0f);
+                if (sum > 0.0f) {
+                    for (int64_t j = 0; j < N; ++j) {
+                        const float p = S[j] / sum;
+                        const float* vs = &vp[(size_t)((h * N + j) * hd)];
+                        for (int64_t d = 0; d < hd; ++d) acc[d] += p * vs[d];
+                    }
+                }
+                const int64_t cb = rowoff(co, h * ccap + i, hd), cs = laststride(co);
+                for (int64_t d = 0; d < hd; ++d) stt(co, cb + d * cs, acc[d]);
             }
-        }
-        if (co) {
-            float mx = -INFINITY;
-            for (int64_t j = 0; j < N; ++j) if (S[(size_t)j] > mx) mx = S[(size_t)j];
-            float sum = 0.0f;
-            for (int64_t j = 0; j < N; ++j) {
-                S[(size_t)j] = ref_exp(S[(size_t)j] - mx);
-                sum += S[(size_t)j];
-            }
-            std::vector<float> acc((size_t)hd, 0.0f);
-            for (int64_t j = 0; j < N; ++j) {
-                const float p = S[(size_t)j] / sum;
-                const float* vs = &vp[(size_t)((h * N + j) * hd)];
-                for (int64_t d = 0; d < hd; ++d) acc[(size_t)d] += p * vs[d];
-            }
-            const int64_t cb = rowoff(co, h * ccap + i, hd), cs = laststride(co);
-            for (int64_t d = 0; d < hd; ++d) stt(co, cb + d * cs, acc[(size_t)d]);
         }
     }
     return RAD_OK;
@@ -392,15 +419,16 @@ int ref_attn_vsa(const RadArgs* a, RadStream) {
     if (nh <= 0) return RAD_E_SHAPE;
     Tiles g;
     RAD_REF_TRY(tiles_of(a, segs, geom, numel(q) / (nh * hd), &g));
-    const int64_t need = g.R * nh * hd;
-    if (numel(k) < need || numel(v) < need || numel(o) < need || (gt && numel(gt) < need))
+    if (!heads_fit(k, g.R, nh, hd) || !heads_fit(v, g.R, nh, hd) || !heads_fit(o, g.R, nh, hd) ||
+        (gt && !heads_fit(gt, g.R, nh, hd)))
         return RAD_E_SHAPE;
+    if (pv8 && numel(vsc) < nh * hd) return RAD_E_SHAPE;
     const int64_t kc = sel->rank ? sel->shape[sel->rank - 1] : 0;
     const int64_t scap = tiles_cap(sel, kc, nh);
     /* Padded rows may be of any length. */
     if (kc < (g.padded ? 1 : g.k) || scap < g.N) return RAD_E_SHAPE;
     const int64_t ccap = co ? tiles_cap(co, hd, nh) : 0;
-    if (co && (co->shape[co->rank - 1] != hd || ccap < g.N)) return RAD_E_SHAPE;
+    if (co && (co->rank < 1 || co->shape[co->rank - 1] != hd || ccap < g.N)) return RAD_E_SHAPE;
     const int64_t N = g.N, P = g.P, ss = laststride(sel);
     /* A row's slots: k tiles, or up to k_cap padded ones. */
     const int64_t kk = g.padded ? kc : g.k;
@@ -421,7 +449,8 @@ int ref_attn_vsa(const RadArgs* a, RadStream) {
     const Heads G = gt ? heads_of(gt, nh, hd) : Heads{ nullptr, 0, 0, 0 };
     const Heads K8 = i8 ? heads_of(k8, nh, hd) : Heads{ nullptr, 0, 0, 0 };
     const int64_t ks_rs = i8 ? row_stride(ks, nh) : 0;
-    if (i8 && (numel(k8) < need || numel(ks) < g.R * nh)) return RAD_E_SHAPE;
+    const int64_t ks_cs = i8 ? laststride(ks) : 0;
+    if (i8 && (!heads_fit(k8, g.R, nh, hd) || rows_of(ks, nh) < g.R)) return RAD_E_SHAPE;
 
     REF_PAR_REGION(nh * g.R * hd * 64)
     {
@@ -459,7 +488,7 @@ int ref_attn_vsa(const RadArgs* a, RadStream) {
                             /* Integers below 2^24 in magnitude: the f32 sum is exact. */
                             const int64_t kb = c * K8.rs + h * K8.hs;
                             for (int64_t d = 0; d < hd; ++d) dot += qf[d] * ldt(k8, kb + d * K8.ds);
-                            dot = dot * qs * ldt(ks, c * ks_rs + h);
+                            dot = dot * qs * ldt(ks, c * ks_rs + h * ks_cs);
                         } else {
                             const int64_t kb = c * K.rs + h * K.hs;
                             for (int64_t d = 0; d < hd; ++d) dot += qf[d] * ldt(k, kb + d * K.ds);
@@ -468,22 +497,20 @@ int ref_attn_vsa(const RadArgs* a, RadStream) {
                         sc[n++] = dot;
                         if (dot > mx) mx = dot;
                     });
-                if (mx == -INFINITY) {
-                    for (int64_t d = 0; d < hd; ++d) stt(o, ob + d * O.ds, 0.0f);
-                    return;
-                }
                 /* Pass two: exponentiate and accumulate in the same order. */
                 for (int64_t d = 0; d < hd; ++d) acc[d] = 0.0f;
                 float sum = 0.0f;
-                n = 0;
-                for (int64_t j : vis)
-                    tile_rows(g, j, [&](int64_t c) {
-                        const float p = ref_exp(sc[n++] - mx);
-                        sum += p;
-                        const float w = pv8 ? round_dt(RAD_F8E4M3, 448.0f * p) : p;
-                        const int64_t vb = c * Vh.rs + h * Vh.hs;
-                        for (int64_t d = 0; d < hd; ++d) acc[d] += w * ldt(v, vb + d * Vh.ds);
-                    });
+                if (mx > -INFINITY) {
+                    n = 0;
+                    for (int64_t j : vis)
+                        tile_rows(g, j, [&](int64_t c) {
+                            const float p = ref_exp(sc[n++] - mx);
+                            sum += p;
+                            const float w = pv8 ? round_dt(RAD_F8E4M3, 448.0f * p) : p;
+                            const int64_t vb = c * Vh.rs + h * Vh.hs;
+                            for (int64_t d = 0; d < hd; ++d) acc[d] += w * ldt(v, vb + d * Vh.ds);
+                        });
+                }
                 const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
                 const float inv8 = sum > 0.0f ? 1.0f / (448.0f * sum) : 0.0f;
                 for (int64_t d = 0; d < hd; ++d) {

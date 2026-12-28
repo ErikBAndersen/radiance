@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace lq {
@@ -112,6 +113,25 @@ int rtn_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
  * groups are runs of that order, and the reader gets the permutation ("perm", a t.perm table of one
  * i32 per column) to undo it. It cannot combine with the grid's rotation, since an encoding carries
  * one transform. */
+/* Up-front trellis geometry check shared by gptq_encoding and gptqsim_encoding so short final runs
+ * or invalid tcq_colf grids are refused before reading weights or factoring Hessians. */
+int check_tcq_encoding(const Grid& g, const RadQuantWeight* w) {
+    if (!g.tcq_L) return RAD_OK;
+    if (g.tcq_colf && (!g.row_scaled() || g.tcq_rb))
+        return refuse(w, "tcq_colf=1 takes one static scale a row (block=1x*, no dyn, scale2 or "
+                         "row blocks)");
+    const int64_t c = (g.tcq_L + g.tcq_k - 1) / g.tcq_k;
+    const int64_t tail = w->rows - (w->rows - 1) / g.tcq_rows * g.tcq_rows;
+    if (tail < c) {
+        std::fprintf(stderr, "libquant: %s: the last trellis run is %lld row(s) of %lld "
+                             "(tcq_rows %lld), shorter than the %lld a seam state needs\n",
+                     w->name ? w->name : "?", (long long)tail, (long long)w->rows,
+                     (long long)g.tcq_rows, (long long)c);
+        return RAD_E_SHAPE;
+    }
+    return RAD_OK;
+}
+
 int gptq_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncoding* out) {
     if (declines(w)) return RAD_E_UNSUPPORTED;
     Grid g;
@@ -120,6 +140,13 @@ int gptq_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncodi
     if (g.tcq_wide)
         return refuse(w, "tcq_code=mad16's values are wider than int8, and no reader decodes them "
                          "yet (the 16-bit path): quantise it with gptqsim");
+    const double damp = rad_param_getf(o, n_o, "damp", 0.01);
+    if (!std::isfinite(damp) || damp < 0.0)
+        return refuse(w, "damp= must be finite and non-negative");
+    const int tcq_st = check_tcq_encoding(g, w);
+    if (tcq_st != RAD_OK) return tcq_st;
+    if (g.tcq_L && g.tcq_colf && rad_param_geti(o, n_o, "tcq_order", 0))
+        return refuse(w, "tcq_order=1 runs columns out of order and cannot combine with tcq_colf=1");
     *out = grid_encoding(g);
     if (rad_param_geti(o, n_o, "act_order", 0)) {
         if (g.fwht) return refuse(w, "act_order=1 and transform= are two transforms, and an "
@@ -162,6 +189,8 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
 
     const char* dir = rad_param_gets(o, n_o, "calib", nullptr);
     const double damp = rad_param_getf(o, n_o, "damp", 0.01);
+    if (!std::isfinite(damp) || damp < 0.0)
+        return refuse(w, "damp= must be finite and non-negative");
     const bool act = rad_param_geti(o, n_o, "act_order", 0) != 0;
     /* A trellis's columns are independent codes, so GPTQ may take them in any order while they
      * stay stored in column order: the order is the quantiser's alone. */
@@ -169,15 +198,16 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
     std::vector<int32_t> perm;
     std::vector<float> imp_p;
     const float* imp = w->importance;
-    auto permute = [&](float* m, bool inverse) {
-        std::vector<float> row((size_t)K);
+    auto permute = [&](auto* m, bool inverse) {
+        using T = std::remove_pointer_t<decltype(m)>;
+        std::vector<T> row((size_t)K);
         for (int64_t r = 0; r < N; ++r) {
-            float* wr = m + r * K;
+            T* wr = m + r * K;
             for (int64_t j = 0; j < K; ++j) {
                 if (inverse) row[(size_t)perm[(size_t)j]] = wr[j];
                 else row[(size_t)j] = wr[perm[(size_t)j]];
             }
-            std::memcpy(wr, row.data(), (size_t)K * sizeof(float));
+            std::memcpy(wr, row.data(), (size_t)K * sizeof(T));
         }
     };
     Gram uf;
@@ -205,9 +235,9 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
     if (dyn && !gptq_dynamic_ok(g, sc))
         return refuse(w, "dyn=1 chooses a 128-column group's scale as GPTQ reaches it, which needs "
                          "one scale level per row and 128 columns");
-    if (tord && (dyn || sc.bc < K || g.lv2 || g.tcq_rb))
+    if (tord && (dyn || sc.bc < K || g.lv2 || g.tcq_rb || g.tcq_colf))
         return refuse(w, "tcq_order=1 runs the columns out of order, so it takes one static scale a "
-                         "row (block=1x*, no dyn, scale2 or row blocks)");
+                         "row (block=1x*, no dyn, scale2, row blocks or tcq_colf)");
 
     if (!tord) uf = gptq_factor(dir, w->name, K, g.fwht, damp, act ? perm.data() : nullptr);
     const float* u = uf ? uf->data() : nullptr;
@@ -231,12 +261,7 @@ int gptq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
     if (tord) {
         permute(src, true);
         if (!x0.empty()) permute(x0.data(), true);
-        std::vector<int32_t> row((size_t)K);
-        for (int64_t r = 0; r < N; ++r) {
-            int32_t* cr = codes.data() + r * K;
-            for (int64_t j = 0; j < K; ++j) row[(size_t)perm[(size_t)j]] = cr[j];
-            std::memcpy(cr, row.data(), (size_t)K * sizeof(int32_t));
-        }
+        permute(codes.data(), true);
     }
     if (!x0.empty() && rescale) {
         const Gram h = calib_gram(dir, w->name, K, g.fwht, "gptq rescale");
@@ -322,6 +347,13 @@ int gptqsim_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEnc
     Grid g;
     const int st = grid_of(o, n_o, w, &g, true);
     if (st != RAD_OK) return st;
+    const double damp = rad_param_getf(o, n_o, "damp", 0.01);
+    if (!std::isfinite(damp) || damp < 0.0)
+        return refuse(w, "damp= must be finite and non-negative");
+    const int tcq_st = check_tcq_encoding(g, w);
+    if (tcq_st != RAD_OK) return tcq_st;
+    if (g.tcq_L && g.tcq_colf && rad_param_geti(o, n_o, "tcq_order", 0))
+        return refuse(w, "tcq_order=1 runs columns out of order and cannot combine with tcq_colf=1");
     if (rad_param_geti(o, n_o, "act_order", 0))
         return refuse(w, "gptqsim stores the values in column order: tcq_order=1, not act_order=1");
     *out = rad_enc_plain(RAD_BF16);
@@ -410,6 +442,9 @@ extern "C" const RadQuantizerInfo* rad_quant_at(int i) {
     return (i >= 0 && i < rad_quant_count()) ? table()[(size_t)i] : nullptr;
 }
 extern "C" int rad_quant_devices(const int* ids, int n) { return lq::gpu_set_devices(ids, n); }
+extern "C" int rad_quant_calib_rows(const char* name, int64_t K, int64_t n, const float* rows) {
+    return lq::calib_put_rows(name, K, n, rows);
+}
 extern "C" int rad_quant_calib_misses(const char** out, int n, int* n_out) {
     if (n_out) *n_out = (int)lq::calib_miss_names(out, (size_t)(out && n > 0 ? n : 0));
     return (int)lq::calib_miss_count();
