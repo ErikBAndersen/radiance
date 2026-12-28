@@ -310,7 +310,7 @@ static void step(RadCtx* c, const RadBatch* batch) {                            
     const int64_t T = batch->n_tok;                                                                \
     RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_tok), brows(m.b_x, T)); \
     m.mrows.step(c, batch, m.b_x, T);                                                              \
-    if (m.op_embed_ar && !ar_wire_is_exact(m.g, T))                                                \
+    if (m.op_embed_ar && (!m.embed_ar_folded || !ar_wire_is_exact(m.g, T)))                        \
         RAD_ISSUE_N(c, m.op_embed_ar, T * m.g.n_embd, brows(m.b_x, T), RAD_NONE);                  \
     if (m.op_rope_cs && T <= qk_fuse_rows(m.g) && !rope_mixed(batch))                              \
         RAD_ISSUE_N(c, m.op_rope_cs, T, rope_pos1(batch, T), RAD_B(m.b_rope_cs));                  \
@@ -319,6 +319,7 @@ static void step(RadCtx* c, const RadBatch* batch) {                            
         if (l.full) l.attn.step(c, batch);                                                         \
         else        l.gdn.step(c, batch);                                                          \
         l.mlp.step(c, batch);                                                                      \
+        trunk::step_relay(c, m, li, T);                                                            \
         l.proj.step(c, batch, 0, T);                                                               \
     });                                                                                            \
     g_head[rad_slot(c)].step(c, batch, m.b_x);                                                     \

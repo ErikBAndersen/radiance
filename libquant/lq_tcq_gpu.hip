@@ -97,6 +97,9 @@ struct Lut {
  * land and invalidates the vector cache. */
 __device__ inline void lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
@@ -314,16 +317,17 @@ __attribute__((amdgpu_waves_per_eu(WPE))) tcq_block(TcqArgs a) {
 constexpr int kTailRows = 32, kTailCols = 256;
 __global__ void __launch_bounds__(kTailCols) tcq_tail(float* w, const float* err, const float* u,
                                                       int64_t K, int64_t nl, int64_t j0, int64_t j1,
-                                                      int64_t b0, int nb) {
+                                                      int64_t b0, int nb, unsigned gx) {
     __shared__ float e[kTailRows][128];
-    const int64_t r0 = (int64_t)blockIdx.y * kTailRows;
+    const unsigned bx = blockIdx.x % gx, by = blockIdx.x / gx;
+    const int64_t r0 = (int64_t)by * kTailRows;
     const int rows = (int)(nl - r0 < kTailRows ? nl - r0 : kTailRows);
     for (int x = (int)threadIdx.x; x < kTailRows * 128; x += kTailCols) {
         const int r = x / 128, t = x % 128;
         e[r][t] = r < rows && t < nb ? err[(r0 + r) * 128 + t] : 0.0f;
     }
     __syncthreads();
-    const int64_t jj = j0 + (int64_t)blockIdx.x * kTailCols + threadIdx.x;
+    const int64_t jj = j0 + (int64_t)bx * kTailCols + threadIdx.x;
     if (jj >= j1) return;
     float acc[kTailRows];
 #pragma unroll
@@ -557,11 +561,12 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
              * applies the rest. The rest of block bi and the next block's run touch different
              * columns; the next block's first part waits for it. */
             const int64_t c1 = std::min(K, b1 + 128);
-            const dim3 tb((unsigned)((c1 - b1 + kTailCols - 1) / kTailCols),
-                          (unsigned)((nl + kTailRows - 1) / kTailRows));
+            const unsigned tgx = (unsigned)((c1 - b1 + kTailCols - 1) / kTailCols);
+            const unsigned tgy = (unsigned)((nl + kTailRows - 1) / kTailRows);
             if (rest_pending) LQ_HIP(hipStreamWaitEvent(st.s0, st.rest, 0));
-            hipLaunchKernelGGL(tcq_tail, tb, dim3(kTailCols), 0, st.s0, dw.p, a.err, du.p, K, nl, b1,
-                               c1, b0, (int)(b1 - b0));
+            (void)hipGetLastError();
+            hipLaunchKernelGGL(tcq_tail, dim3(tgx * tgy), dim3(kTailCols), 0, st.s0, dw.p, a.err,
+                               du.p, K, nl, b1, c1, b0, (int)(b1 - b0), tgx);
             LQ_HIP(hipGetLastError());
             LQ_HIP(hipEventRecord(st.next, st.s0));
             LQ_HIP(hipStreamWaitEvent(st.s1, st.next, 0));
@@ -574,10 +579,11 @@ int run_rows(const Grid& g, const Form& f, float* w, int32_t* codes, Scales& sca
                 down_c1 = c1;
             }
             if (c1 < K) {
-                const dim3 rbk((unsigned)((K - c1 + kTailCols - 1) / kTailCols),
-                               (unsigned)((nl + kTailRows - 1) / kTailRows));
-                hipLaunchKernelGGL(tcq_tail, rbk, dim3(kTailCols), 0, st.s1, dw.p, a.err, du.p, K, nl,
-                                   c1, K, b0, (int)(b1 - b0));
+                const unsigned rgx = (unsigned)((K - c1 + kTailCols - 1) / kTailCols);
+                const unsigned rgy = (unsigned)((nl + kTailRows - 1) / kTailRows);
+                (void)hipGetLastError();
+                hipLaunchKernelGGL(tcq_tail, dim3(rgx * rgy), dim3(kTailCols), 0, st.s1, dw.p,
+                                   a.err, du.p, K, nl, c1, K, b0, (int)(b1 - b0), rgx);
                 LQ_HIP(hipGetLastError());
             }
             LQ_HIP(hipEventRecord(st.rest, st.s1));
@@ -655,35 +661,44 @@ static void merge_scales(Scales& full, const Scales& part, int64_t ra) {
 
 int gptq_tcq_gpu(const Grid& g, float* w, int32_t* codes, Scales& scales, int64_t N, int64_t K,
                  const float* u, bool dynamic, std::string* why) {
+    if (!w || !codes || N <= 0 || K <= 0 || g.tcq_rows <= 0 || g.tcq_k <= 0) {
+        if (why) *why = "invalid trellis dimensions or null buffer";
+        return RAD_E_INVAL;
+    }
     const Form* f = pick_form(g.tcq_L, g.tcq_k, g.tcq_wide);
     const int64_t T = g.tcq_rows;
     if (!f) {
-        *why = "the card has no trellis kernel for tcq=" + std::to_string(g.tcq_L) + " with " +
-               std::to_string(g.tcq_k) + "-bit codes";
+        if (why) *why = "the card has no trellis kernel for tcq=" + std::to_string(g.tcq_L) + " with " +
+                        std::to_string(g.tcq_k) + "-bit codes";
         return RAD_E_UNSUPPORTED;
     }
     const int Q = 1 << (g.tcq_L - g.tcq_k);
     if ((size_t)(f->nb * Q + 5 * T + 64) * sizeof(float) > 65536) {
-        *why = "a run's working set does not fit the card's 64 KB of LDS (tcq_rows=" +
-               std::to_string(T) + ")";
+        if (why) *why = "a run's working set does not fit the card's 64 KB of LDS (tcq_rows=" +
+                        std::to_string(T) + ")";
         return RAD_E_UNSUPPORTED;
     }
-    if (N % T == 1) {
-        *why = "a run of one row (rows " + std::to_string(N) + ", tcq_rows " + std::to_string(T) +
-               ") has no seam";
+    const int64_t min_run = (g.tcq_L + g.tcq_k - 1) / g.tcq_k;
+    if (N % T != 0 && N % T < min_run) {
+        if (why) *why = "a short trailing run of " + std::to_string(N % T) + " rows (rows " +
+                        std::to_string(N) + ", tcq_rows " + std::to_string(T) + ") has no seam";
         return RAD_E_UNSUPPORTED;
     }
     /* A 128-column block's scale is one per row (gptq_tcq_col_scales at the block's first
      * column stands for all its columns). */
     if (!(scales.bc % 128 == 0 || scales.bc >= K)) {
-        *why = "the card takes scale groups of a multiple of 128 columns, not " +
-               std::to_string(scales.bc);
+        if (why) *why = "the card takes scale groups of a multiple of 128 columns, not " +
+                        std::to_string(scales.bc);
         return RAD_E_UNSUPPORTED;
     }
 
     /* A weight of many runs is split across the cards; a small one goes whole to the next card
      * in turn, so weights quantised side by side spread over them. */
     const std::vector<int>& dv = devices();
+    if (dv.empty()) {
+        if (why) *why = "no GPU devices configured";
+        return RAD_E_UNSUPPORTED;
+    }
     const int64_t runs = (N + T - 1) / T;
     std::vector<std::pair<int64_t, int64_t>> part;
     std::vector<int> on;

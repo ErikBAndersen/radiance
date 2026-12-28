@@ -256,23 +256,26 @@ inline RadOperand rope_pos_of(const Shape& s, const RadBatch* batch, int64_t T) 
  * int8 and its f32 scales, declared at the first one of that K (`Codes`, one a builder; a pair is
  * read at its declared width, so linears of different K cannot share one). Each linear decides
  * by its own encoding (`Lin`), so a bf16 container declares exactly what it did before and any
- * mix of bf16 and int8 linears is served. Other quantised forms (block fp8 or MXFP4, which read
- * E4M3 codes a producer would have to write) are refused by name. */
+ * mix of bf16 and int8 linears is served. A block-fp8 linear (fp8_e4m3*bf16[128x128], as
+ * Hy4.1-flash-INT4 ships its gates, output projections and q_b) reads E4M3 codes the same way: a
+ * pair of their own a width (`Pair::fp8`), written by quant_act_fp8 in front of each GEMM and fed
+ * to no other linear. MXFP4 is refused by name. */
 struct Codes {
     RadBuilder* b = nullptr;
     Names* nm = nullptr;
     int64_t rows = 0;
-    struct Pair { int64_t k = 0, g8 = 0; std::string tag; rad_buf q8 = 0, s8 = 0; };
+    struct Pair { int64_t k = 0, g8 = 0; std::string tag; rad_buf q8 = 0, s8 = 0; bool fp8 = false; };
     std::vector<Pair> pairs;
     int n_linear = 0;              /* int8 linears reading a pair */
     int n_fed = 0;                 /* of them, those reading codes another op wrote (Lin::feed) */
+    int n_fp8 = 0;                 /* block-fp8 linears, each behind its own quantiser */
     /* The pair at width `k` and scale group `g8` (128, IQ8R 256), declared on first use. A `tag`
      * names a pair of its own, which only the linears and producers of that role write: the codes
      * of a shared input must survive until its last reader (Lin::feed), whatever other linear of
      * the same width runs between. */
     const Pair* get(int64_t k, int64_t g8, const char* tag = "") {
         for (const Pair& p : pairs)
-            if (p.k == k && p.g8 == g8 && p.tag == tag) return &p;
+            if (!p.fp8 && p.k == k && p.g8 == g8 && p.tag == tag) return &p;
         Pair p;
         p.k = k;
         p.g8 = g8;
@@ -286,7 +289,27 @@ struct Codes {
         pairs.push_back(p);
         return &pairs.back();
     }
+    /* The E4M3 pair at width `k` for the block-fp8 linears, a scale per (row, 128). */
+    const Pair* get_fp8(int64_t k) {
+        for (const Pair& p : pairs)
+            if (p.fp8 && p.k == k) return &p;
+        Pair p;
+        p.k = k;
+        p.g8 = RAD_SCALE_GROUP;
+        p.fp8 = true;
+        p.q8 = decl_b(b, nm->f("trunk_codes.e4m3.%lld.q", (long long)k), RAD_F8E4M3, { rows, k });
+        p.s8 = decl_b(b, nm->f("trunk_codes.e4m3.%lld.s", (long long)k), RAD_F32,
+                      { rows, (k + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP });
+        if (!p.q8 || !p.s8) return nullptr;
+        pairs.push_back(p);
+        return &pairs.back();
+    }
 };
+/* Block fp8: E4M3 codes under one bf16 (or f32) scale a 128x128 block, unrotated. */
+inline bool linear_is_fp8_block(const RadEncoding& e) {
+    const char* r = linear_retired(e);
+    return r && std::strcmp(r, "block fp8") == 0;
+}
 inline std::mutex& codes_mu() {
     static std::mutex m;
     return m;
@@ -344,8 +367,15 @@ inline CodeForm code_form(RadBuilder* b, const char* wn) {
 }
 
 /* A trunk linear: LinearQ at the encoding its weight is stored in (a plain bf16 GEMM, or the
- * int8 forms above over the rank's scratch pair), with LinearQ's declare and step. */
+ * int8 or block-fp8 forms above over the rank's scratch pair), with LinearQ's declare and step. */
 struct Lin : LinearQ {
+    /* A block-fp8 weight: its E4M3 code pair and the quantiser that writes it, issued by every step
+     * right in front of the GEMM. `own_rows` (set before declare) gives this linear a persistent
+     * pair of its own of that many rows, for an op issued out of its declaration's order. */
+    bool fp8 = false;
+    rad_buf qf = 0, sf = 0;
+    rad_op op_qf = 0;
+    int64_t own_rows = 0;
     rad_buf q8 = 0, s8 = 0;
     int64_t g8 = RAD_SCALE_GROUP;
     CodeForm form{};
@@ -372,6 +402,11 @@ struct Lin : LinearQ {
             r.q8_fed = true;
             r.q8_rot = form.rot;
         }
+        if (fp8) {
+            r.q = qf;
+            r.s = sf;
+            r.group = RAD_SCALE_GROUP;
+        }
         return r;
     }
     int declare(RadBuilder* b, Names& nm, const Geom& g, const char* base, int64_t n_out,
@@ -389,12 +424,32 @@ struct Lin : LinearQ {
         Geom gl = g;
         gl.w_bf16 = plain;
         fed = false;
-        if (!plain) {
+        fp8 = !plain && linear_is_fp8_block(e);
+        if (fp8) {
+            Codes* c = codes_of(b);
+            if (!c || !a.x) return RAD_E_INVAL;
+            gl.native_fp = true;
+            if (own_rows > 0) {
+                qf = decl_b(b, nm.f("%s.act_q", base), RAD_F8E4M3, { own_rows, n_in }, RAD_BUF_PERSIST);
+                sf = decl_b(b, nm.f("%s.act_s", base), RAD_F32,
+                            { own_rows, (n_in + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP },
+                            RAD_BUF_PERSIST);
+            } else if (const Codes::Pair* pr = c->get_fp8(n_in)) {
+                qf = pr->q8;
+                sf = pr->s8;
+            }
+            if (!qf || !sf) return RAD_E_INVAL;
+            op_qf = decl_quant_act(b, "quant_act_fp8", max_rows > 0 ? max_rows : g.max_tok, n_in,
+                                   RAD_SCALE_GROUP, a.x, qf, sf);
+            HY4_NEED(op_qf, "quant_act_fp8");
+            ++c->n_fp8;
+        } else if (!plain) {
             if (!linear_is_w8(e) && !linear_is_w8h(e) && !linear_is_wnh(e)) {
                 char en[256];
                 rad_enc_format(&e, en, sizeof en);
                 fprintf(stderr, "radiance: hyv4flash: '%s' is %s; a trunk linear is served bf16, "
-                                "int8 (i8*bf16[1x128], optionally /fwht128, or IQ8R) or in a form "
+                                "int8 (i8*bf16[1x128], optionally /fwht128, or IQ8R), block fp8 "
+                                "(fp8_e4m3*bf16[128x128]) or in a form "
                                 "the rotated int8 GEMM decodes (the IQR trellis, rotated u4/u5 "
                                 "with a zero point)\n", wn, en);
                 return RAD_E_DTYPE;
@@ -402,7 +457,12 @@ struct Lin : LinearQ {
             form = code_form(b, wn);
             Codes* c = codes_of(b);
             if (!c) return RAD_E_INVAL;
-            if (fed_codes && fed_codes->q8 && fed_codes->s8 && fed_codes->g8 == form.g8 &&
+            if (a.q8 && a.s8) {
+                q8 = a.q8;
+                s8 = a.s8;
+                g8 = a.g8;
+                fed = a.q8_fed;
+            } else if (fed_codes && fed_codes->q8 && fed_codes->s8 && fed_codes->g8 == form.g8 &&
                 fed_codes->q8_rot == form.rot) {
                 q8 = fed_codes->q8;
                 s8 = fed_codes->s8;
@@ -430,6 +490,11 @@ struct Lin : LinearQ {
     void step(RadCtx* c, const ActQ& a, rad_buf y, int64_t T, int64_t r0 = 0, int64_t rows = 0,
               int64_t y0 = -1, bool codes_ready = false) const {
         const ActQ in = with_codes(a);
+        if (fp8) {
+            const int64_t n = rows > 0 ? rows : T - r0;
+            RAD_ISSUE_N(c, op_qf, n, brow_slice(a.x, r0, n, K), brow_slice(qf, r0, n, K),
+                        brow_slice(sf, r0, n, (K + RAD_SCALE_GROUP - 1) / RAD_SCALE_GROUP));
+        }
         LinearQ::step(c, in, y, T, r0, rows, y0, codes_ready);
     }
     /* The input's codes alone, for a caller whose epilogue reads them (the gated GEMM of a gated
@@ -574,7 +639,7 @@ struct Trunk {
 enum { kjRows4 = 8 };
 inline int64_t junction_ar_rows(int world, int64_t max_tok) {
     if (world != 4) return 0;
-    return kjRows4 < max_tok ? kjRows4 : max_tok;
+    return (int64_t)kjRows4 < max_tok ? (int64_t)kjRows4 : max_tok;
 }
 
 struct Junction {

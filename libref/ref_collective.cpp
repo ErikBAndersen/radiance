@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include <chrono>
 #include <cstring>
+#include <vector>
 
 using namespace ref;
 
@@ -38,7 +39,6 @@ struct Group {
     std::mutex              m;
     std::condition_variable cv;
     int          world   = 0;
-    int          members = 0;   /* initialised instances not yet finalised (see join) */
     int          arrived = 0;
     unsigned     gen     = 0;
     const void*  slot[REF_MAX_RANKS] = {};
@@ -74,16 +74,13 @@ static bool barrier(Group& g) {
     return met;
 }
 
-/* The world size is fixed while it is in use: while an initialised instance is alive or a rank is
- * mid-collective. Otherwise the next join may state another one, so a process can run one group
- * after another (a re-initialised engine, a test). `member` counts an init, which fini releases. */
-static int join(int rank, int world, bool member) {
+/* Validates (rank, world) and ensures the per-world-size Group records its participant count. */
+static int join(int rank, int world) {
     if (world <= 0 || world > REF_MAX_RANKS) return RAD_E_UNSUPPORTED;
     if (rank < 0 || rank >= world) return RAD_E_INVAL;
     Group& g = group(world);
     std::lock_guard<std::mutex> lk(g.m);
     g.world = world;
-    if (member) ++g.members;
     return RAD_OK;
 }
 
@@ -91,7 +88,7 @@ static int join(int rank, int world, bool member) {
  * each other's input as `nel` contiguous elements, since only the pointer is published. */
 static int publish(int rank, int world, const RadTensor* x, int64_t nel) {
     if (!rad_tensor_is_contiguous(x)) return RAD_E_STRIDE;
-    RAD_REF_TRY(join(rank, world, false));
+    RAD_REF_TRY(join(rank, world));
     Group& g = group(world);
     {
         std::lock_guard<std::mutex> lk(g.m);
@@ -99,7 +96,11 @@ static int publish(int rank, int world, const RadTensor* x, int64_t nel) {
         g.nel [rank] = nel;
         g.dt  [rank] = x->dtype;
     }
-    if (!barrier(g)) return RAD_E_DEVICE;
+    if (!barrier(g)) {
+        std::lock_guard<std::mutex> lk(g.m);
+        g.slot[rank] = nullptr;
+        return RAD_E_DEVICE;
+    }
     for (int r = 0; r < world; ++r) {
         if (!g.slot[r] || g.nel[r] != nel) return RAD_E_SHAPE;
         if (g.dt[r] != x->dtype) return RAD_E_DTYPE;
@@ -127,28 +128,23 @@ int ref_collective_init(const RadParam* p, int n_p, int rank, int world_size,
             ws = (int)p[i].ival;
     if (out) *out = nullptr;
     if (ws <= 1) return RAD_OK;
-    RAD_REF_TRY(join(rank, ws, true));
+    RAD_REF_TRY(join(rank, ws));
     if (out) *out = &group(ws);
     return RAD_OK;
 }
 
-/* Pairs with an init that joined (its instance is the group); one that did not has none. */
-void ref_collective_fini(void* inst) {
-    if (!inst) return;
-    Group& g = *static_cast<Group*>(inst);
-    std::lock_guard<std::mutex> lk(g.m);
-    if (g.members > 0) --g.members;
-}
+void ref_collective_fini(void*) {}
 
 /* Test hook, exported beside the ABI entry points: how long a rank waits for its peers before
  * the collective returns RAD_E_DEVICE. A non-positive value restores the default. */
 extern "C" void ref_collective_timeout_ms(int ms) { g_timeout_ms.store(ms > 0 ? ms : 30000); }
 
 int64_t ref_all_reduce_scratch(const RadArgs* a) {
+    if (!a) return 0;
     const int64_t ws = p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
     if (ws <= 1) return 0;
-    const int64_t nel = p_int(a, "numel", a->n_t > 0 ? numel(&a->t[0]) : 0);
-    return nel * (int64_t)sizeof(float);
+    const int64_t nel = p_int(a, "numel", (a->t && a->n_t > 0) ? numel(&a->t[0]) : 0);
+    return nel > 0 ? nel * (int64_t)sizeof(float) : 0;
 }
 
 /* ------------------------------------------------------------------ all_reduce */
@@ -166,7 +162,8 @@ int ref_all_reduce(const RadArgs* a, RadStream) {
     const RadTensor* dst = y ? y : x;
 
     const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
-    if (world <= 1) {
+    if (world < 1) return RAD_E_INVAL;
+    if (world == 1) {
         /* x already holds the answer; copy it to a separate destination if one was given. */
         if (y) for (int64_t i = 0; i < nel; ++i) stt(y, offlin(y, i), ldt(x, offlin(x, i)));
         return RAD_OK;
@@ -200,13 +197,19 @@ int ref_all_gather(const RadArgs* a, RadStream) {
     /* The contribution is the operand; `numel` is the band. See band_rows in ref_common.h. */
     const int64_t nel = band_rows(numel(x), p_int(a, "numel", 0));
     const int world = (int)p_int(a, "world_size", a->world_size > 0 ? a->world_size : 1);
+    if (world < 1) return RAD_E_INVAL;
     if (nel <= 0 || numel(y) < nel * world) return RAD_E_SHAPE;
     /* A byte copy needs whole-byte elements; sub-byte codes are refused (no caller gathers packed
      * weights). */
     const int64_t esz = rad_dtype_bytes(x->dtype, 1);
     if (esz <= 0 || y->dtype != x->dtype) return RAD_E_DTYPE;
 
-    if (world <= 1) {
+    /* Validate row-interleaving before any barrier so peers cannot deadlock on a bad geometry. */
+    const int64_t row = p_int(a, "row", 0);
+    if (row < 0 || (row > 0 && nel % row)) return RAD_E_SHAPE;
+
+    if (world == 1) {
+        if (y->data == x->data) return RAD_OK;
         for (int64_t i = 0; i < nel; ++i)
             std::memcpy((char*)y->data + offlin(y, i) * esz,
                         (const char*)x->data + offlin(x, i) * esz, (size_t)esz);
@@ -215,22 +218,22 @@ int ref_all_gather(const RadArgs* a, RadStream) {
 
     RAD_REF_TRY(publish(a->rank, world, x, nel));
     Group& g = group(world);
-    /* Placement. `row` absent (or the whole message) is plain concatenation; present, it is
-     * row-interleaved, x [rows][row] into y [rows][world][row], the form the vocab-parallel
-     * candidate merge reads (one row of candidates per sampled position at one stride). */
-    const int64_t row = p_int(a, "row", 0);
-    if (row < 0 || (row > 0 && nel % row)) return RAD_E_SHAPE;
+    /* Stage peer bytes before the second barrier so y aliasing x cannot corrupt peer reads. */
+    static thread_local std::vector<char> stage;
+    stage.resize((size_t)((int64_t)world * nel * esz));
+    for (int r = 0; r < world; ++r)
+        std::memcpy(stage.data() + (size_t)((int64_t)r * nel * esz), g.slot[r],
+                    (size_t)(nel * esz));
+
+    /* Every rank finishes reading before any writes to y or starts the next collective. */
+    if (!barrier(g)) return RAD_E_DEVICE;
     for (int r = 0; r < world; ++r)
         for (int64_t i = 0; i < nel; ++i) {
             const int64_t o = (row > 0 && row < nel)
                                   ? (i / row) * (world * row) + (int64_t)r * row + (i % row)
                                   : (int64_t)r * nel + i;
             std::memcpy((char*)y->data + offlin(y, o) * esz,
-                        (const char*)g.slot[r] + i * esz, (size_t)esz);
+                        stage.data() + (size_t)(((int64_t)r * nel + i) * esz), (size_t)esz);
         }
-
-    /* y is separate from x, but ranks must not start the next collective while a peer still reads
-     * this one's input; the barrier also keeps call sequences paired. */
-    if (!barrier(g)) return RAD_E_DEVICE;
     return RAD_OK;
 }

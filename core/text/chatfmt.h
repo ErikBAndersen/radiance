@@ -43,16 +43,24 @@
  *   Gemma 4              <|tool_call>call:NAME{key:<|"|>text<|"|>,n:3}<tool_call|>
  *   Inkling 2            <|message_model|>NAME<|content_invoke_tool_json|>
  *                        {"name":"NAME","args":{"key":"text"}}<|end_message|>
+ *   Hermes, Qwen3        <tool_call>\n{"name": "NAME", "arguments": {"key": "text"}}\n
+ *                        </tool_call>
+ *   Llama 3              {"name": "NAME", "parameters": {"key": "text"}}
  *
  * Inkling 2's object is an envelope around the arguments (object_args_key), and its call is a
  * message opening with the header every message of the reply opens with (message_open).
+ *
+ * Where the whole call is one JSON object with its name first (Hermes, Llama 3), the text up to the
+ * name is name_prefix (`{"name": "`), what stands before the arguments is name_suffix
+ * (`", "arguments": `) and the outer brace is call_end. Without tags around it (Llama 3) only a
+ * declared tool's name makes such an object a call: an answer in JSON may begin alike.
  *
  * The object is JSON or a dialect of it (strings verbatim between two declared delimiters, bare
  * keys), and the client receives it as JSON. Values carry their own types, so no schema is
  * consulted; a bare word that is not a JSON literal or number is read as a string.
  *
- * The analyser also recognises formats outside these families (a JSON object per call with the
- * name inside it, call ids). For those, chat_format_from_template keeps the reasoning split and
+ * The analyser also recognises formats outside these families (an array of calls, call ids, a
+ * JSON object of another shape). For those, chat_format_from_template keeps the reasoning split and
  * names why tool calls are refused; supporting one means adding the shape to the parser. */
 #pragma once
 #include "rad_internal.h"

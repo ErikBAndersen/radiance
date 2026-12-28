@@ -296,13 +296,13 @@ std::atomic<int64_t> g_vmem_committed{0};
  * park (paging.cpp) finds them. */
 std::mutex                 g_page_mu;
 std::map<VMem*, int>       g_vmem_owner;
-}  /* namespace */
 
-static int vmem_owner_of(const VMem* v) {
+int vmem_owner_of(const VMem* v) {
     std::lock_guard<std::mutex> lk(g_page_mu);
     auto it = g_vmem_owner.find(const_cast<VMem*>(v));
     return it == g_vmem_owner.end() ? 0 : it->second;
 }
+}  /* namespace */
 
 int64_t rad_dev_vmem_committed(void) { return g_vmem_committed.load(std::memory_order_relaxed); }
 
@@ -330,6 +330,7 @@ int VMem::reserve(int64_t bytes, int64_t align) {
     }
     const int64_t g = granularity();
     if (g <= 0) return RAD_E_UNSUPPORTED;
+    if (bytes > INT64_MAX - g) return RAD_E_INVAL;
     if (align <= 0) align = g;
     /* Round up to a granule: a partial last granule could never be committed. */
     const int64_t want = align_up(bytes, g);
@@ -418,7 +419,7 @@ int64_t VMem::committed_suffix() const {
 
 bool VMem::is_committed(int64_t off, int64_t bytes) const {
     if (bytes <= 0) return true;
-    if (off < 0 || off + bytes > size_) return false;
+    if (off < 0 || off > size_ || bytes > size_ - off) return false;
     for (const auto& e : ext_)
         if (off >= e.first && off + bytes <= e.first + e.second) return true;
     return false;                       /* extents are merged, so one of them covers it or none does */
@@ -453,9 +454,18 @@ int VMem::commit(int64_t off, int64_t bytes) {
     if (!base_ || bytes <= 0) return bytes <= 0 ? RAD_OK : RAD_E_INVAL;
     const int64_t g = granularity();
     if (g <= 0) return RAD_E_UNSUPPORTED;
+    int64_t end = 0;
+    if (off < 0) {
+        if (off + bytes <= 0) return RAD_OK;
+        end = off + bytes;
+        off = 0;
+    } else {
+        if (off >= size_) return RAD_OK;
+        end = bytes > size_ - off ? size_ : off + bytes;
+    }
     /* Round outward: every requested byte must be committed. */
-    const int64_t lo = (off < 0 ? 0 : off / g * g);
-    int64_t hi = align_up(off + bytes, g);
+    const int64_t lo = off / g * g;
+    int64_t hi = align_up(end, g);
     if (hi > size_) hi = size_;
     if (lo >= hi) return RAD_OK;
 
@@ -518,10 +528,18 @@ int VMem::decommit(int64_t off, int64_t bytes) {
     if (!base_ || bytes <= 0) return bytes <= 0 ? RAD_OK : RAD_E_INVAL;
     const int64_t g = granularity();
     if (g <= 0) return RAD_E_UNSUPPORTED;
+    int64_t end = 0;
+    if (off < 0) {
+        if (off + bytes <= 0) return RAD_OK;
+        end = off + bytes;
+        off = 0;
+    } else {
+        if (off >= size_) return RAD_OK;
+        end = bytes > size_ - off ? size_ : off + bytes;
+    }
     /* Round inward: a granule holding any byte outside the range stays. */
-    const int64_t lo = align_up(off < 0 ? 0 : off, g);
-    int64_t hi = (off + bytes) / g * g;
-    if (hi > size_) hi = size_;
+    const int64_t lo = align_up(off, g);
+    const int64_t hi = end / g * g;
     if (lo >= hi) return RAD_OK;
 
     /* Gathered first; each contiguous run of granules (a mapping each) goes in one unmap. */
@@ -574,10 +592,18 @@ int64_t VMem::page_out(RadStream s, bool discard) {
     for (const auto& e : ext_) total += e.second;
     if (discard) {
         /* Nothing in the range is kept: back it again on page_in with whatever the pages hold. */
+        const int64_t before = committed_;
         parked_ = ext_;
         discarded_ = true;
-        for (const auto& e : parked_)
-            if (const int rc = decommit(e.first, e.second); rc < 0) return rc;
+        for (const auto& e : parked_) {
+            if (const int rc = decommit(e.first, e.second); rc < 0) {
+                if (committed_ == before) {
+                    parked_.clear();
+                    discarded_ = false;
+                }
+                return rc;
+            }
+        }
         return 0;
     }
     discarded_ = false;
@@ -595,9 +621,17 @@ int64_t VMem::page_out(RadStream s, bool discard) {
     if (const int rc = rad_stream_sync(s); rc < 0)
         fatal("vmem: page-out copy stream did not drain (%s); refusing to free its host buffer",
               rad_strerror(rc));
+    const int64_t before = committed_;
     parked_ = ext_;
-    for (const auto& e : parked_)
-        if (const int rc = decommit(e.first, e.second); rc < 0) return rc;
+    for (const auto& e : parked_) {
+        if (const int rc = decommit(e.first, e.second); rc < 0) {
+            if (committed_ == before) {
+                parked_.clear();
+                copy_.release();
+            }
+            return rc;
+        }
+    }
     return total;
 }
 
@@ -607,10 +641,18 @@ int64_t dev_vmem_trim(int device) {
     return dev()->vmem_trim ? dev()->vmem_trim(device) : 0;
 }
 
+int64_t dev_vmem_trim_bytes(int device, int64_t want) {
+    return dev()->vmem_trim_bytes ? dev()->vmem_trim_bytes(device, want) : 0;
+}
+
 void dev_stream_counts(int device, int* open, int* idle) {
     if (open) *open = 0;
     if (idle) *idle = 0;
     if (dev()->stream_counts) dev()->stream_counts(device, open, idle);
+}
+
+int dev_cp_queues(int device) {
+    return dev()->cp_queues ? dev()->cp_queues(device) : 0;
 }
 
 int dev_stream_trim(int device, int keep) {
@@ -1059,7 +1101,7 @@ void rad_dev_host_wrote(void)                     { dev()->host_wrote(); }
  * speculative step and kept it, 150 MiB with a larger segment. Left out of the budget, it is
  * taken from the margin: serving ran with 27-65 MiB of a card free. 5 MiB a CU (the R9700 reports
  * 32), 160 MiB, over the measured. */
-extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
+int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
     if (!p || p->is_host_backend || p->unified) return 0;
     return (int64_t)p->n_cu * (5LL * 1024 * 1024);
 }
@@ -1128,13 +1170,15 @@ int  rad_event_elapsed_ms(RadEvent a, RadEvent b, float* out) {
 
 int rad_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream s) {
     /* One address space (unified memory, or a host view of a device allocation): a copy
-     * onto itself is already done. */
-    if (dst == src) return RAD_OK;
+     * onto itself is already done, provided the arguments are valid. */
+    if (dst == src && s && bytes >= 0 && (bytes == 0 || dst != nullptr)) return RAD_OK;
     return dev()->memcpy_async(dst, src, bytes, s);
 }
 int rad_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch,
                         int64_t width, int64_t height, RadStream s) {
-    if (dst == src && dpitch == spitch) return RAD_OK;
+    if (dst == src && dpitch == spitch && s &&
+        (width == 0 || height == 0 || (dst != nullptr && width > 0 && height > 0 && dpitch >= width)))
+        return RAD_OK;
     return dev()->memcpy_2d_async(dst, dpitch, src, spitch, width, height, s);
 }
 int rad_memset_async(void* dst, int value, int64_t bytes, RadStream s) {

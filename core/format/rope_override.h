@@ -15,6 +15,8 @@
 #pragma once
 
 #include <algorithm>
+#include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -35,14 +37,17 @@ inline bool rope_spec_parse(const char* s, RopeSpec* out) {
     RopeSpec r;
     if (!s || !*s) { *out = r; return true; }
     if (!std::strcmp(s, "none")) { r.kind = RopeSpec::None; *out = r; return true; }
-    if (std::strncmp(s, "yarn:", 5)) return false;
+    if (std::strncmp(s, "yarn:", 5) != 0) return false;
     char* e = nullptr;
     r.factor = std::strtod(s + 5, &e);
     if (e == s + 5 || !(r.factor > 1.0) || r.factor > 1e6) return false;
     if (*e == ':') {
+        const char* p = e + 1;
+        if (*p < '0' || *p > '9') return false;
         char* e2 = nullptr;
-        const long long o = std::strtoll(e + 1, &e2, 10);
-        if (e2 == e + 1 || *e2 || o <= 0) return false;
+        errno = 0;
+        const long long o = std::strtoll(p, &e2, 10);
+        if (errno == ERANGE || e2 == p || *e2 || o <= 0) return false;
         r.orig = o;
     } else if (*e) {
         return false;
@@ -155,8 +160,15 @@ inline bool rope_override_group(std::vector<std::string>& k, std::vector<std::st
      * are erased so the reader derives them for the new one. */
     int64_t orig = spec.orig;
     if (!orig && type == "yarn")
-        if (const std::string* o = kv.get(home + "original_max_position_embeddings"))
-            orig = std::atoll(o->c_str());
+        if (const std::string* o = kv.get(home + "original_max_position_embeddings")) {
+            char* oe = nullptr;
+            errno = 0;
+            const double od = std::strtod(o->c_str(), &oe);
+            if (errno != ERANGE && oe && oe != o->c_str() && *oe == '\0' &&
+                std::isfinite(od) && od >= 1.0 && od < 9223372036854775808.0 &&
+                std::floor(od) == od)
+                orig = (int64_t)od;
+        }
     if (!orig) orig = trained;
     if (orig <= 0) {
         *why = "no trained length to scale from; give one: yarn:FACTOR:ORIG";

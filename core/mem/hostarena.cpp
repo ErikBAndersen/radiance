@@ -11,6 +11,7 @@ int HostArena::open(int64_t slot_bytes, int64_t cap_bytes) {
     close();
     if (slot_bytes <= 0 || cap_bytes < slot_bytes) return RAD_E_INVAL;
     const int64_t n = cap_bytes / slot_bytes;
+    if (n > INT32_MAX) return RAD_E_INVAL;
     /* Pinned or nothing: an async copy to pageable memory serialises against the stream, so a
      * pageable fallback would run the store at a fraction of its budgeted rate. */
     base_ = rad_dev_alloc(n * slot_bytes, RAD_MEM_HOST_PINNED);
@@ -41,17 +42,22 @@ void HostArena::close() {
  * compare, so a nearly full arena costs one bitmap scan. The cursor makes consecutive calls hand
  * out consecutive slots, so a batch transfers as one copy per run. */
 int32_t HostArena::alloc_run(int32_t want, int32_t* got) {
-    *got = 0;
+    if (got) *got = 0;
     if (want <= 0 || !base_ || full()) return -1;
     int64_t s = -1;
     for (int pass = 0; pass < 2 && s < 0; ++pass) {
         const int64_t lo = pass == 0 ? cursor_ : 0;
         const int64_t hi = pass == 0 ? cap_slots_ : cursor_;
         for (int64_t i = lo; i < hi;) {
-            const uint64_t w = bits_[(size_t)(i >> 6)];
-            if ((i & 63) == 0 && w == ~0ull) { i += 64; continue; }
-            if (!is_used(i)) { s = i; break; }
-            ++i;
+            const int bit = (int)(i & 63);
+            const uint64_t free_mask = ~bits_[(size_t)(i >> 6)] >> bit;
+            if (free_mask == 0) {
+                i += 64 - bit;
+                continue;
+            }
+            const int64_t cand = i + __builtin_ctzll(free_mask);
+            if (cand < hi) s = cand;
+            break;
         }
     }
     if (s < 0) return -1;
@@ -62,7 +68,7 @@ int32_t HostArena::alloc_run(int32_t want, int32_t* got) {
     }
     used_ += n;
     cursor_ = s + n >= cap_slots_ ? 0 : s + n;
-    *got = (int32_t)n;
+    if (got) *got = (int32_t)n;
     return (int32_t)s;
 }
 

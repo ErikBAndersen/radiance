@@ -51,11 +51,6 @@ namespace rad {
 enum XsKind : int { kXsPrefill = 0, kXsDecode = 1, kXsMixed = 2, kXsDraft = 3 };
 constexpr int kXsKinds = 4;
 
-/* A trunk pass's kind from its batch shape (RadBatch::n_seq_decode). */
-inline int xs_trunk_kind(int64_t n_seq, int64_t n_seq_decode) {
-    return n_seq_decode <= 0 ? kXsPrefill : n_seq_decode >= n_seq ? kXsDecode : kXsMixed;
-}
-
 /* Which model-wide expert each index of each rank's histogram row is. */
 struct XsMap {
     static constexpr int32_t kElsewhere = -1;   /* a lower rank holds and counts this expert */
@@ -139,8 +134,6 @@ public:
      * of all (`issued`). Takes the lock. */
     void snapshot_into(XsSnapshot* s, const std::vector<int32_t>& token_rank, bool issued);
 
-    uint64_t credited() const { return credited_; }
-
 private:
     struct Rec {
         int32_t  step = -1;
@@ -164,9 +157,8 @@ private:
     uint64_t credited_ = 0, unmapped_ = 0, unclassified_ = 0, dropped_ = 0;
 };
 
-/* Renders a snapshot as the file's JSON. */
-std::string xs_json(const XsSnapshot& s);
-/* Writes `text` to `path` through `path`.tmp and a rename, so a reader never sees half a file. */
+/* Writes `text` to `path` through a unique temporary file and rename, so a reader never sees
+ * half a file. */
 int xs_write_atomic(const std::string& path, const std::string& text);
 
 /* The engine's side: the map, one tally a rank, and a thread that writes the file every
@@ -182,7 +174,6 @@ public:
         return rank >= 0 && (size_t)rank < tallies_.size() && counts_on_[(size_t)rank]
                    ? tallies_[(size_t)rank].get() : nullptr;
     }
-    const XsMap& map() const { return map_; }
     const std::string& path() const { return path_; }
 
     void start();

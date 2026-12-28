@@ -356,14 +356,15 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                  RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", g.head_dim),
                                             RAD_INT("n_head", g.n_head),
                                             RAD_INT("n_head_kv", g.n_head_kv),
-                                            RAD_F64("theta", meta->rope_theta), RAD_F64("scale", 1.0),
+                                            RAD_F64("theta", g.theta), RAD_F64("scale", 1.0),
                                             RAD_STR("mode", "neox")),
                                  RAD_NOWEIGHTS),
                        {m.b_qkv}, {m.b_qkv});
         y.op_attn = rw(b, RAD_OP(b, "attn_dense",
                                  RAD_PARAMS(RAD_RANGE("M", 1, T), RAD_INT("head_dim", g.head_dim),
                                             RAD_INT("gqa", 1), RAD_INT("causal", 0),
-                                            RAD_STR("dtype", "bf16"), RAD_F64("scale", 0.125),
+                                            RAD_STR("dtype", "bf16"),
+                                            RAD_F64("scale", 1.0 / std::sqrt((double)g.head_dim)),
                                             RAD_INT("max_seqlen", T)),
                                  RAD_NOWEIGHTS),
                        {m.b_qkv}, {m.b_att});

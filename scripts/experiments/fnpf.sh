@@ -2,8 +2,8 @@
 # Prefill throughput of the server already running on $P.
 #
 # Prefill speed depends on the deployment's flags (chunk, tensor-parallel width, expert/cache
-# split), so this attaches to a running server instead of starting its own; scripts/fnserve.sh
-# starts one.
+# split), so this attaches to a running server instead of starting its own;
+# scripts/experiments/fnserve.sh starts one.
 #
 # The prompt is the repository's markdown, repeated to length. Random-letter words tokenize at
 # about three tokens each and route through the experts differently from real text, which skews a
@@ -16,7 +16,7 @@
 # Prefill slows as the card heats, within and across runs, so temperature and sclk are printed
 # beside every rep; a number without them is not comparable across runs.
 #
-#   P=8100 N=8000 REPS=3 scripts/fnpf.sh
+#   P=8100 N=8000 REPS=3 scripts/experiments/fnpf.sh
 #
 # N is a token target reached through an assumed bytes-per-token; the rate uses the server's
 # reported `prompt_tokens`, so the approximation does not affect it.
@@ -39,8 +39,6 @@ card() {
     rocm-smi --showtemp --showclocks --csv 2>/dev/null |
         awk -F, 'NR>1 && $1 ~ /card/ { printf "%s ", $2 }' | head -c 48
 }
-
-stats() { curl -s --max-time 5 "$URL/stats"; }
 
 echo "server $URL, target $N tokens, $REPS reps, corpus $(wc -c < "$CORPUS") bytes"
 for r in $(seq 0 "$REPS"); do

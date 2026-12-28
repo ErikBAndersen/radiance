@@ -249,3 +249,62 @@ TEST(speech_word_times_are_refused_where_they_cannot_be_served) {
     CHECK(r.body.find("aligner 'aligner'") != std::string::npos);
     CHECK_EQ(p.tts->srv->in_flight(), (int64_t)0);
 }
+
+TEST(align_prompt_validates_slots_route_rejects_bad_utf8_and_stream_honors_close) {
+    FakeTokenizer tok;
+    auto item = std::make_shared<mm::Item>();
+    item->expand = { 7, 7, 7 };
+    PromptInput out;
+    std::vector<int32_t> markers;
+    SpeechFormat f;
+    f.align_marker = 300;
+    f.align_unit_ms = 80;
+
+    /* Missing/duplicate placeholders and null item must all return RAD_E_INVAL. */
+    f.align_prompt = "{audio}";
+    CHECK_EQ(align_prompt(f, tok, item, { "hello" }, &out, &markers), RAD_E_INVAL);
+    f.align_prompt = "{words}";
+    CHECK_EQ(align_prompt(f, tok, item, { "hello" }, &out, &markers), RAD_E_INVAL);
+    f.align_prompt = "{audio}{words}{words}";
+    CHECK_EQ(align_prompt(f, tok, item, { "hello" }, &out, &markers), RAD_E_INVAL);
+    f.align_prompt = "{audio}{audio}{words}";
+    CHECK_EQ(align_prompt(f, tok, item, { "hello" }, &out, &markers), RAD_E_INVAL);
+    f.align_prompt = "{audio}{words}";
+    CHECK_EQ(align_prompt(f, tok, nullptr, { "hello" }, &out, &markers), RAD_E_INVAL);
+    CHECK_EQ(align_prompt(f, tok, item, { "hello", "world" }, &out, &markers), RAD_OK);
+    CHECK_EQ(markers.size(), (size_t)4);
+
+    /* Route rejects invalid UTF-8 in text and language with 400. */
+    Aligner a;
+    CHECK_EQ(align_form(*a.f->srv, std::string("\xff\xfe", 2), tone(1600)).status, 400);
+    {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/audio/align";
+        q.form.push_back(FormPart{ "file", "a.wav", "audio/wav", tone(1600) });
+        q.form.push_back(FormPart{ "text", "", "", "hello" });
+        q.form.push_back(FormPart{ "language", "", "", std::string("\xff", 1) });
+        const HttpResponse bad = a.f->srv->router().dispatch(std::move(q));
+        CHECK_EQ(bad.status, 400);
+        CHECK_EQ(str_at(json::parse(bad.body)["error"], "param"), std::string("language"));
+    }
+
+    /* Streaming TTS with word alignment honors peer close cleanly. */
+    Pair p;
+    auto closed = std::make_shared<std::atomic<bool>>(false);
+    HttpRequest req;
+    req.method = "POST";
+    req.path = "/v1/audio/speech";
+    req.closed = [closed] { return closed->load(); };
+    req.body = json({ { "input", "one two three, four five six, seven." },
+                      { "instructions", "pop" },
+                      { "timestamp_granularities", { "word" } },
+                      { "stream", true } }).dump();
+    HttpResponse sr = p.tts->srv->router().dispatch(std::move(req));
+    REQUIRE_EQ(sr.status, 200);
+    closed->store(true);
+    std::string chunk;
+    while (sr.next(chunk)) {}
+    if (sr.on_close) sr.on_close(false);
+    CHECK_EQ(p.tts->srv->in_flight(), (int64_t)0);
+}

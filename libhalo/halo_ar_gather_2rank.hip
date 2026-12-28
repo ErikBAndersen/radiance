@@ -102,7 +102,7 @@ __global__ void halo_ar_gather_2rank_kernel(
   // see the flag before the data.
   halo_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s);
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+  else if (drain == 3) asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");  // gfx10/11 store wait
   __syncthreads();
   if (tid == 0) {
     if (drain == 2) __threadfence_system();

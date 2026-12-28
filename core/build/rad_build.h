@@ -150,6 +150,8 @@ public:
     int         declare_video_generator(const RadVideoGenDecl* d);
     int         video_long(int64_t max_long_chunks, int32_t long_overlap_chunks,
                            int32_t keyframes_with_refs);
+    int         video_enc_image_side(int64_t max_enc_image_side);
+    int         video_samplers(uint32_t samplers);
     int         gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg);
     int         declare_shape_generator(const RadShapeGenDecl* d);
     int         declare_image_filter(const RadImageFilterDecl* d);

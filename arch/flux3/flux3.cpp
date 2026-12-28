@@ -64,12 +64,7 @@
 #include <string>
 #include <vector>
 
-#ifndef FLUX3_NS
-#define FLUX3_NS flux3
-#define FLUX3_ID "flux3"
-#endif
-
-namespace FLUX3_NS {
+namespace flux3 {
 
 using namespace rad::arch;
 
@@ -429,7 +424,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Names& nm = m.nm;
     const int64_t T = g.max_tok, S = g.max_seqs, D = g.n_embd, C = m.C;
     const int gx = kGrpDit;
-    const int64_t NI = std::min<int64_t>(T, 2 * m.max_img);
+    const int64_t NI = std::min<int64_t>(T, S * m.max_img);
     const int64_t te = rad_meta_geti(meta, "transformer.timestep_channels", 256);
     m.t_ch = te;
 
@@ -577,11 +572,13 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                            { m.b_sum, m.b_early[0], m.b_early[1], m.b_early[2], m.b_xc }, m.b_xc);
     m.op_join = rows_op(b, "scatter_rows", T, D, { m.b_xc, m.b_h }, { m.b_h });
     m.single.resize((size_t)ns);
-    for (int64_t i = 0; i < ns; ++i)
+    for (int64_t i = 0; i < ns; ++i) {
+        if (i == 0) m.single[0].qkv = m.qkv0;
         RAD_ARCH_TRY(declare_block(b, m, m.single[(size_t)i],
                                    nm.ckpt("transformer.single_transformer_blocks.%d", (int)i),
                                    nm.f("dit.single.%d", (int)i), grp++, T, i > 0, sections,
                                    m.b_single));
+    }
     /* The joint stack's last sum gated in. */
     m.op_g3 = dit_gate_add(b, T, D, "none", { m.b_sum, m.b_single, m.b_h }, m.b_h);
     if (!m.op_g3) return RAD_E_INVAL;
@@ -1016,7 +1013,7 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     return RAD_OK;
 }
 
-}  /* namespace FLUX3_NS */
+}  /* namespace flux3 */
 
 #ifndef RAD_ARCH_NO_EXPORTS
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */

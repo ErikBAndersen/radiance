@@ -5,6 +5,7 @@
 #include "engine_priv.h"
 #include "device/device.h"
 #include "sched/scheduler.h"
+#include "util/rowpool.h"
 
 #include <algorithm>
 #include <atomic>
@@ -637,21 +638,18 @@ void Engine::export_run_one(Export& x) {
  * yet timed on that host. */
 static void copy_wide(void* dst, const void* src, size_t n) {
     constexpr size_t kPiece = (size_t)32 << 20;
-    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
-    const size_t want = std::min<size_t>({ (size_t)8, hw, n / kPiece });
+    const size_t want = std::min<size_t>({ (size_t)8, (size_t)row_pool_workers() + 1, n / kPiece });
     if (want <= 1) {
         std::memcpy(dst, src, n);
         return;
     }
     const size_t each = n / want;
-    std::vector<std::thread> th;
-    th.reserve(want - 1);
-    for (size_t i = 1; i < want; ++i) {
-        const size_t off = i * each, len = i + 1 == want ? n - off : each;
-        th.emplace_back([=] { std::memcpy((char*)dst + off, (const char*)src + off, len); });
-    }
-    std::memcpy(dst, src, each);
-    for (std::thread& t : th) t.join();
+    row_pool_run((int64_t)want, (int)want, [&](int64_t i) {
+        const size_t idx = (size_t)i;
+        const size_t off = idx * each;
+        const size_t len = idx + 1 == want ? n - off : each;
+        std::memcpy(static_cast<char*>(dst) + off, static_cast<const char*>(src) + off, len);
+    });
 }
 
 /* Reserve all KV block ids for an imported chunk/parcel, or none: a cut reservation is given back

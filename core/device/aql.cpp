@@ -58,6 +58,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -67,6 +68,7 @@
 #include <map>
 #include <mutex>
 #include <new>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -251,6 +253,8 @@ struct Dev {
     uint32_t    kfd_id = 0;             /* the driver's gpu_id: its sysfs and ioctls name it so */
     int         process_vram_fd = -1;   /* passive KFD counter, held for the backend's lifetime */
     uint32_t    n_cu = 0;               /* compute unit count (HSA_AMD_AGENT_INFO_COMPUTE_UNIT_COUNT) */
+    int         cp_queues = 0;          /* hardware compute HQDs (KFD topology `num_cp_queues`) */
+    int         sdma_engines = 0;       /* hardware SDMA engines (KFD topology `num_sdma_engines`) */
     bool        host_kargs = false;     /* no large BAR: the argument ring lives in host memory */
     /* The card's host data path flush register (HSA_AMD_AGENT_INFO_HDP_FLUSH), where the host
      * writes arguments into VRAM; see host_writes_out. */
@@ -355,6 +359,24 @@ int vram_host_writable(uint32_t gpu_id) {
     return banks == 0 ? -1 : priv ? 0 : 1;
 }
 
+/* Integer property `want` of card `gpu_id` from KFD topology (`properties`), or 0 when unreadable
+ * or non-positive. Used for hardware queue counts (`num_cp_queues`, `num_sdma_engines`). */
+int topo_prop(uint32_t gpu_id, const char* want) {
+    const int n = gpu_id ? topo_node(gpu_id) : -1;
+    if (n < 0) return 0;
+    char path[96];
+    std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/topology/nodes/%d/properties", n);
+    FILE* f = std::fopen(path, "r");
+    if (!f) return 0;
+    char key[128];
+    unsigned long long v = 0;
+    int val = 0;
+    while (std::fscanf(f, "%127s %llu", key, &v) == 2)
+        if (!std::strcmp(key, want)) { val = (int)v; break; }
+    std::fclose(f);
+    return val > 0 ? val : 0;
+}
+
 hsa_status_t collect_gpu(hsa_agent_t a, void* data) {
     hsa_device_type_t t;
     if (hsa_agent_get_info(a, HSA_AGENT_INFO_DEVICE, &t) != HSA_STATUS_SUCCESS) return HSA_STATUS_SUCCESS;
@@ -405,7 +427,7 @@ bool interrupts(hsa_signal_t s) {
     return s.handle && reinterpret_cast<const amd_signal_t*>(s.handle)->event_mailbox_ptr != 0;
 }
 
-hsa_status_t on_system_event(const hsa_amd_event_t* e, void*);   /* the memory-fault report */
+hsa_status_t on_system_event(const hsa_amd_event_t* e, void*);   /* memory faults and resets */
 
 /* HIP's ordinals and HSA's agents are matched by PCI address rather than by position: the CPU's
  * integrated graphics is an HSA agent too, and HIP's visible-device mask can hide any of them. */
@@ -466,6 +488,8 @@ bool init_devices() {
             return false;
         }
         Dev& dev = g.dev[(size_t)i];
+        dev.cp_queues = dev.kfd_id ? topo_prop(dev.kfd_id, "num_cp_queues") : 0;
+        dev.sdma_engines = dev.kfd_id ? topo_prop(dev.kfd_id, "num_sdma_engines") : 0;
         if (host_pid && dev.kfd_id) {
             char path[128];
             std::snprintf(path, sizeof path, "/sys/class/kfd/kfd/proc/%ld/vram_%u",
@@ -505,11 +529,12 @@ bool init_devices() {
                          "which leaves them the time they had", i, bus);
         }
     }
-    /* Without the handler a fault falls back to the runtime's own handling, which the
-     * memory-fault report below replaces; warn at startup. */
+    /* Without the handler a fault or a card reset falls back to the runtime's own handling, which
+     * the reports below replace; warn at startup. */
     if (hsa_amd_register_system_event_handler(on_system_event, nullptr) != HSA_STATUS_SUCCESS)
         RAD_WARN("device: the runtime refused the memory-fault report's handler; a GPU memory "
-                 "fault will not be reported, and may hang the server instead of ending it");
+                 "fault or a card reset will not be reported, and may hang the server instead of "
+                 "ending it");
     return true;
 }
 
@@ -621,6 +646,12 @@ KernelRec* resolve(Func* fn, int ord) {
     }
     for (int h = 0; h < 16; ++h) { k->hid[h] = -1; k->hid_size[h] = 0; }
     for (const KernelArg& a : meta.args) {
+        if (a.offset > k->kernarg_size || a.size > k->kernarg_size - a.offset ||
+            (a.hidden != Hidden::None && a.hidden != Hidden::Pad && a.size > sizeof(uint64_t))) {
+            fn->err[ord] = fmt("malformed kernel argument metadata (offset=%u size=%u, segment=%u)",
+                               a.offset, a.size, k->kernarg_size);
+            return nullptr;
+        }
         if (a.hidden == Hidden::None) {
             k->ex_off.push_back(a.offset);
             k->ex_size.push_back(a.size);
@@ -717,13 +748,18 @@ struct Stream {
     uint64_t        epoch = 0;                /* host epoch at the last system acquire */
     hsa_signal_t    ride{};                   /* rad_ride: the next dispatch's completion signal */
     uint8_t         link_hold = 0;            /* rad_link_hold: 0=none, 1=owns card gate, 2=shared/secondary */
+    /* Creation parity on the card (0 or 1): MES assigns consecutive compute queues across CP pipes
+     * in order, and hsa_amd_queue_set_priority does not migrate an existing queue between pipes.
+     * Matching high_priority != 0 (lane 1) to parity 1 and normal streams (lane 0) to parity 0
+     * keeps dual-lane queues on separate CP pipes instead of colliding on one pipe. */
+    uint8_t         pipe_hint = 0;
     bool            agent_only = false;       /* rad_xp_stream_create: never a system-scope acquire */
     bool            high = false;             /* created or last reused at high priority */
     bool            profiler = false;         /* HSA CP profiling enabled on `q` */
     std::atomic<int> gates{0};                /* closed gates (rad_stream_gate) on this queue */
     std::atomic<int> fault{0};
-    std::atomic<bool> in_spare{false};        /* sitting in g_spare (excluded from a_cards_claim) */
-    std::atomic<int> drain_refs{0};           /* live a_cards_claim() drains holding this Stream* */
+    std::atomic<bool> in_spare{false};        /* sitting in g_spare (excluded from live stream scans) */
+    std::atomic<int> drain_refs{0};           /* live drains holding this Stream* (a_cards_claim, hipMemset) */
     char*           bounce = nullptr;         /* pinned, for pageable copies */
     std::mutex      bounce_mu;
     /* Chained launches (RadKernelChainFn): the completion counter every block of a chained kernel
@@ -798,6 +834,7 @@ uint32_t                  g_queue_gen[kMaxQueues];
  * the second lane being nearly idle in decode there. */
 std::mutex                g_spare_mu;
 std::vector<Stream*>      g_spare[kMaxDevices];
+std::atomic<uint32_t>     g_queue_seq[kMaxDevices];
 
 /* The queue an id names, or null once it is destroyed. The slot's id is stored before its queue
  * (release), so a queue read here that belongs to a later generation is seen with that
@@ -827,7 +864,7 @@ std::mutex                        g_stuck_mu;
 std::unordered_map<int, StuckRec> g_stuck;
 std::atomic<uint64_t>             g_fault_at{0};
 
-void report_running(int card);
+void report_running(int card, bool args = true);
 
 /* A queue the runtime stopped stays stopped, and `faulted` ends every wait in the process, so
  * nothing can serve after this: the report, then the exit a GPU memory fault takes. */
@@ -1084,13 +1121,45 @@ std::string runtime_view(uintptr_t a) {
 /* A word that could be an address in this process: canonical user space, past the null page. */
 bool looks_like_pointer(uint64_t w) { return w >= 0x10000 && w < 0x0000800000000000ull; }
 
+int card_of(hsa_agent_t a) {
+    for (size_t i = 0; i < G().dev.size(); ++i)
+        if (G().dev[i].agent.handle == a.handle) return (int)i;
+    return -1;
+}
+
+/* The driver resets a card, or this process's queues on it, after a hang or an uncorrectable ECC
+ * error. Work on the card is lost, so this ends as a memory fault does. The runtimes would not:
+ * with the core size limit at 0 HIP's handler claims the event and the server stays up on a dead
+ * card, with any other limit ROCr aborts. The kernel sends the event before it resets the card, so
+ * the report leaves out the kernels' arguments, which can be in VRAM behind the BAR. The event can
+ * be about a card this process does not drive, whose reset takes nothing from it. */
+hsa_status_t on_card_reset(const hsa_amd_gpu_hw_exception_info_t& x) {
+    const int card = card_of(x.agent);
+    const char* why = x.reset_cause == HSA_AMD_HW_EXCEPTION_CAUSE_ECC ? "an ECC error" : "a GPU hang";
+    if (card < 0) {
+        RAD_WARN("device: the driver reports the reset of a card this process does not use, after %s",
+                 why);
+        return HSA_STATUS_SUCCESS;
+    }
+    RAD_ERR("device %d: the driver reports a reset after %s", card, why);
+    report_running(card, false);
+    fatal("the reset of device %d after %s ended its queues for good (the report is above); "
+          "exiting so a restart can bring the server back", card, why);
+}
+
 hsa_status_t on_system_event(const hsa_amd_event_t* e, void*) {
-    if (!e || e->event_type != HSA_AMD_GPU_MEMORY_FAULT_EVENT) return HSA_STATUS_ERROR;
+    if (!e) return HSA_STATUS_ERROR;
+    if (e->event_type == HSA_AMD_GPU_HW_EXCEPTION_EVENT) return on_card_reset(e->hw_exception);
+    if (e->event_type == HSA_AMD_SYSTEM_SHUTDOWN_EVENT) return HSA_STATUS_SUCCESS;
+    if (e->event_type != HSA_AMD_GPU_MEMORY_FAULT_EVENT) {
+        /* A failed free (HSA_AMD_GPU_MEMORY_ERROR_EVENT) or a type newer than this code. */
+        RAD_ERR("device: the runtime reported system event type %d, which has no handling here; "
+                "the runtime decides whether the process goes on", (int)e->event_type);
+        return HSA_STATUS_ERROR;
+    }
     const hsa_amd_gpu_memory_fault_info_t& f = e->memory_fault;
     const uintptr_t va = (uintptr_t)f.virtual_address;
-    int card = -1;
-    for (size_t i = 0; i < G().dev.size(); ++i)
-        if (G().dev[i].agent.handle == f.agent.handle) card = (int)i;
+    const int card = card_of(f.agent);
     std::string why;
     const uint32_t m = f.fault_reason_mask;
     if (m & HSA_AMD_MEMORY_FAULT_PAGE_NOT_PRESENT) why += " page-not-present";
@@ -1098,12 +1167,23 @@ hsa_status_t on_system_event(const hsa_amd_event_t* e, void*) {
     if (m & HSA_AMD_MEMORY_FAULT_NX)               why += " execute";
     if (m & HSA_AMD_MEMORY_FAULT_HOST_ONLY)        why += " host-only";
     if (m & HSA_AMD_MEMORY_FAULT_IMPRECISE)        why += " imprecise-address";
+    if (m & HSA_AMD_MEMORY_FAULT_DRAMECC)          why += " dram-ecc";
+    if (m & HSA_AMD_MEMORY_FAULT_SRAMECC)          why += " sram-ecc";
+    if (m & HSA_AMD_MEMORY_FAULT_HANG)             why += " gpu-hang";
+    /* An ECC error or a hang reported this way comes with a reset (on_card_reset). */
+    const bool reset = m & (HSA_AMD_MEMORY_FAULT_DRAMECC | HSA_AMD_MEMORY_FAULT_SRAMECC |
+                            HSA_AMD_MEMORY_FAULT_HANG);
+    if (card < 0 && reset) {
+        RAD_WARN("device: the driver reports a memory fault (%s ) on a card this process does not use",
+                 why.c_str());
+        return HSA_STATUS_SUCCESS;
+    }
     {
         std::lock_guard<std::mutex> lk(g_alloc_mu);
         RAD_ERR("device %d: GPU memory fault at %#" PRIxPTR " (%s ): %s; %s", card, va,
                 why.empty() ? " ?" : why.c_str(), where_is(va).c_str(), runtime_view(va).c_str());
     }
-    report_running(card);
+    report_running(card, !reset);
     fatal("a GPU memory fault on device %d stopped its queue for good (the report is above); "
           "exiting so a restart can bring the server back", card);
 }
@@ -1111,8 +1191,9 @@ hsa_status_t on_system_event(const hsa_amd_event_t* e, void*) {
 /* The running kernel and its arguments. A queue's read index stays on a packet until it
  * completes, so the packet there is in flight. Every pointer-shaped argument word is located
  * like the address, which names the operand that got a stale or short buffer. Only card
- * `card`'s queues; the host reads the arguments at the packet's kernarg_address. */
-void report_running(int card) {
+ * `card`'s queues; the host reads the arguments at the packet's kernarg_address, unless `args` is
+ * false. */
+void report_running(int card, bool args) {
     std::lock_guard<std::mutex> sl(G().streams_mu);
     for (Stream* s : G().streams) {
         if (s->ord != card) continue;
@@ -1131,7 +1212,7 @@ void report_running(int card) {
         RAD_ERR("device %d: queue %p packet %" PRIu64 " (of %" PRIu64 " written) ran kernel %s", card,
                 (void*)s->q, rd, wr, name.c_str());
         const uint64_t* ka = static_cast<const uint64_t*>(p->kernarg_address);
-        if (!ka) continue;
+        if (!ka || !args) continue;
         std::lock_guard<std::mutex> lk(g_alloc_mu);
         for (uint32_t i = 0; i < kKargMax / 8; ++i) {
             const uint64_t w = ka[i];
@@ -1550,11 +1631,13 @@ inline bool chain_bare(const Stream* s) {
  * once. Nothing advances from there: Qwen3.8-27B prefilling beside Gemma 4 12B decoding, both on
  * the same two R9700, stopped within 12 s.
  *
- * So a chained packet keeps its barrier bit while a collective's packet may be running on its
- * queue. Only the collectives' own blocks then wait on the card for another card; everything else
- * waiting there waits for kernels that finish by themselves. Those need no bound on how many slots
- * the waiting blocks take: the packet processor launches a queue's packets in order, so by the time
- * a chained block holds a slot, every block it waits for already holds one or has finished. */
+ * So on a shared card (`card_shared(s)`), a chained packet keeps its barrier bit while a
+ * collective's packet may be running on its queue. Only the collectives' own blocks then wait on
+ * the card for another card; everything else waiting there waits for kernels that finish by
+ * themselves. Those need no bound on how many slots the waiting blocks take: the packet processor
+ * launches a queue's packets in order, so by the time a chained block holds a slot, every block it
+ * waits for already holds one or has finished. On a lone-engine card each rank's collective is
+ * launched FIFO before anything waits behind it, so no barrier is needed behind it. */
 std::atomic<int> g_card_claims[kMaxDevices];
 inline bool card_shared(const Stream* s) {
     return s->ord < kMaxDevices && g_card_claims[s->ord].load(std::memory_order_relaxed) > 1;
@@ -1692,7 +1775,7 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     /* A pass that may not chain (rad_dev_chain_pass) is recorded as one that may: a play decides
      * again for the pass it serves. */
     const bool chain = can && !rad_dev_chain_paused();
-    if (k->chained) chain_record(s, slot, chain, s->chain_issued);
+    if (k->chained && n <= RAD_CHAIN_KARG_OFF) chain_record(s, slot, chain, s->chain_issued);
     const bool bare = can && chain_bare(s);
     if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence, can, bare);
     /* Attach the ride after the tape copied the packet: a recorded packet carries no signal, and
@@ -1708,12 +1791,13 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
     const int rel = ((fence & kFenceReleaseSystem) || has_ride) ? HSA_FENCE_SCOPE_SYSTEM
                                                                 : HSA_FENCE_SCOPE_AGENT;
     /* Behind another chained kernel a chained one waits in its prologue; a completion signal keeps
-     * the bit, since its completion must cover everything before it. Also keep the bit behind a
-     * peer collective (so downstream spinning blocks cannot starve a collective waiting on peers),
-     * or once `unbarred` reaches kChainUnbarredMax so reserve() never wraps onto a live kernarg
-     * slot. */
+     * the bit, since its completion must cover everything before it. On a shared card, also keep
+     * the bit behind a peer collective so downstream spinning blocks cannot starve another engine's
+     * collective waiting on peers (a lone engine's queues launch each rank's collective FIFO before
+     * anything waits behind it); or once `unbarred` reaches kChainUnbarredMax so reserve() never
+     * wraps onto a live kernarg slot. */
     const bool keep = !(chain && s->prev_chained && !s->plain_inflight && !p->completion_signal.handle &&
-                        !s->peer_inflight && s->unbarred < kChainUnbarredMax);
+                        !(s->peer_inflight && card_shared(s)) && s->unbarred < kChainUnbarredMax);
     /* Without the bit, a kernel that acquires for itself takes none from the packet processor,
      * unless the ring or the host asked for this one. */
     publish(s, idx,
@@ -1847,7 +1931,7 @@ struct PlayRun {
                 /* An overlap waits for the blocks before the packet it runs beside, and adds its
                  * own, so the next dependent chained kernel waits for it too. */
                 chain_record(s, slot, true, dependent ? s->chain_issued : s->chain_frontier);
-            } else if (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF) {
+            } else if (r.karg_len <= RAD_CHAIN_KARG_OFF) {
                 /* Clear any stale chain record in this recycled queue slot so a non-chained play
                  * of a chain-capable kernel does not spin on or touch s->chain_ctr. */
                 chain_record(s, slot, false, 0);
@@ -1867,9 +1951,10 @@ struct PlayRun {
          * kernel that reads its output and sits behind a chained one (a cache read beside a
          * collective, say) would wait for the chained blocks only. */
         if (chain && s->prev_chained && !s->plain_inflight && !foreign && !done.handle) ordered = false;
-        /* Keep a barrier behind any peer collective (single- or multi-engine) so downstream
-         * spinning blocks cannot starve it. */
-        if (chain && s->peer_inflight) ordered = true;
+        /* On a shared card, keep a barrier behind a peer collective so downstream spinning blocks
+         * cannot starve another engine's collective waiting on peers; a lone engine's queues stay
+         * FIFO-ordered without a barrier. */
+        if (chain && s->peer_inflight && card_shared(s)) ordered = true;
         if (s->unbarred >= kChainUnbarredMax) ordered = true;
         if (stamp) {
             stamp->ordered = ordered;
@@ -2220,9 +2305,17 @@ int a_stream_create(RadStream* out, int high_priority) {
     if (ord < kMaxDevices) {
         Stream* r = nullptr;
         {
+            const uint8_t want_pipe = high_priority ? 1u : 0u;
             std::lock_guard<std::mutex> lk(g_spare_mu);
             auto& v = g_spare[ord];
-            if (!v.empty()) { r = v.front(); v.erase(v.begin()); }
+            if (!v.empty()) {
+                size_t pick = 0;
+                for (size_t i = 0; i < v.size(); ++i) {
+                    if (v[i]->pipe_hint == want_pipe) { pick = i; break; }
+                }
+                r = v[pick];
+                v.erase(v.begin() + (long)pick);
+            }
         }
         if (r) {
             while (r->drain_refs.load(std::memory_order_acquire) > 0)
@@ -2321,6 +2414,8 @@ int a_stream_create(RadStream* out, int high_priority) {
         device_set_error("rad_stream_create: hsa_queue_create failed on device %d", ord);
         return RAD_E_DEVICE;
     }
+    if (ord < kMaxDevices)
+        s->pipe_hint = (uint8_t)(g_queue_seq[ord].fetch_add(1, std::memory_order_relaxed) & 1u);
     s->mask = s->q->size - 1;
     /* The queue may arrive with packets in it: a tool that intercepts queue creation can submit
      * its own first (rocprofv3 counter collection and thread trace put a PM4 packet at index 0).
@@ -2406,10 +2501,23 @@ void a_stream_destroy(RadStream rs) {
                  "argument ring stay allocated", rad_strerror(rc));
         return;
     }
-    /* Kept for the card's next stream (see g_spare); a faulted queue is not handed on. Its id
-     * stops naming it at once, as a destroyed queue's would. */
+    /* Kept for the card's next stream (see g_spare); a faulted queue is not handed on. Mark
+     * in_spare under G().streams_mu and wait for any concurrent drain_refs (a_cards_claim,
+     * hipMemset) before clearing g_queue_by_id or pushing onto g_spare. */
     if (s->ord < kMaxDevices && s->fault.load(std::memory_order_acquire) == 0 &&
         s->gates.load(std::memory_order_acquire) == 0) {
+        {
+            std::lock_guard<std::mutex> lk(G().streams_mu);
+            s->in_spare.store(true, std::memory_order_release);
+        }
+        while (s->drain_refs.load(std::memory_order_acquire) > 0)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        if (s->fault.load(std::memory_order_acquire) != 0 ||
+            s->gates.load(std::memory_order_acquire) != 0) {
+            RAD_WARN("device: a stream faulted or gated during drain_refs wait; its queue and "
+                     "argument ring stay allocated");
+            return;
+        }
         {
             std::lock_guard<Stream> qlk(*s);
             s->owner.store(-1, std::memory_order_release);
@@ -2418,10 +2526,12 @@ void a_stream_destroy(RadStream rs) {
         g_queue_by_id[s->id % kMaxQueues].store(nullptr, std::memory_order_release);
         tape_reap();
         std::lock_guard<std::mutex> lk(g_spare_mu);
-        s->in_spare.store(true, std::memory_order_release);
         g_spare[s->ord].push_back(s);
         return;
     }
+    if (s->fault.load(std::memory_order_acquire) != 0 ||
+        s->gates.load(std::memory_order_acquire) != 0)
+        return;
     stream_close(s);
 }
 
@@ -2439,6 +2549,11 @@ void a_stream_counts(int ord, int* open, int* idle) {
     }
     if (open) *open = n;
     if (idle) *idle = k;
+}
+
+int a_cp_queues(int ord) {
+    if (ord < 0 || ord >= (int)G().dev.size()) return 0;
+    return G().dev[(size_t)ord].cp_queues;
 }
 
 /* Card `ord`'s kept queues destroyed until `keep` are left, the number destroyed. A queue takes
@@ -2471,11 +2586,17 @@ int a_stream_trim(int ord, int keep) {
         }
         left = g_spare[ord].size();
         auto& v = g_spare[ord];
+        size_t parity_cnt[2] = { 0, 0 };
+        for (const Stream* s : v) ++parity_cnt[s->pipe_hint & 1u];
+        const bool keep_both_pipes = keep >= 2 && parity_cnt[0] > 0 && parity_cnt[1] > 0;
         for (size_t i = v.size(); i > 0 && left > (size_t)std::max(keep, 0); --i) {
             Stream* cand = v[i - 1];
             if (cand->drain_refs.load(std::memory_order_acquire) > 0) continue;
+            const uint8_t p = cand->pipe_hint & 1u;
+            if (keep_both_pipes && parity_cnt[p] <= 1) continue;
             go.push_back(cand);
             v.erase(v.begin() + (long)(i - 1));
+            --parity_cnt[p];
             --left;
         }
     }
@@ -2521,13 +2642,12 @@ struct Sig {
     /* Threads currently inside host_wait(g->h) in a_event_sync(): keeps the signal out of the free
      * list even if another thread re-records or destroys the event after g->h reaches 0. */
     std::atomic<int>      host_waiters{0};
-    /* A DMA list polls it (a_xp_list, a_memcpy_list_event, a_xp_after): the queue, null for none,
-     * and the list number the queue writes to its finish word once the engine is past the poll. A
-     * DMA poll is no queue packet, so `waiters` cannot hold it. One mark per kind of DMA queue
-     * (mark_slot): the copy lists' engine and the prefetch engine may poll one signal at the same
-     * time (a stage list's completion), and either may get past its poll first. */
-    std::atomic<const DmaQueue*> poll_q[2] = {nullptr, nullptr};
-    std::atomic<uint32_t>        poll_list[2] = {0u, 0u};
+    /* A DMA list polls it (a_xp_list, a_memcpy_list_event, a_xp_after): one slot per device and
+     * DMA queue kind so multi-GPU polls on the same signal never overwrite one another. */
+    static constexpr int kPollSlots = 2 * kMaxDevices;
+    std::atomic<uint64_t>        poll_mask[2] = {0u, 0u};
+    std::atomic<const DmaQueue*> poll_q[kPollSlots] = {};
+    std::atomic<uint32_t>        poll_list[kPollSlots] = {};
 };
 
 struct SigPool {
@@ -2551,6 +2671,7 @@ void set_mark(Sig* g, const DmaQueue* q, uint32_t k) {
     const int i = mark_slot(q);
     g->poll_list[i].store(k, std::memory_order_relaxed);
     g->poll_q[i].store(q, std::memory_order_release);
+    g->poll_mask[i >> 6].fetch_or(1ull << (i & 63), std::memory_order_release);
 }
 
 /* A signal at 0 can still be awaited: by a queue packet not yet consumed (`waiters`), by a host
@@ -2565,9 +2686,16 @@ bool reusable(const Sig* g) {
         hsa_queue_t* q = queue_of(w.first);
         if (q && hsa_queue_load_read_index_relaxed(q) <= w.second) return false;
     }
-    for (int i = 0; i < 2; ++i) {
-        const DmaQueue* dq = g->poll_q[i].load(std::memory_order_acquire);
-        if (dq && !dma_list_finished(dq, g->poll_list[i].load(std::memory_order_relaxed))) return false;
+    for (int w = 0; w < 2; ++w) {
+        uint64_t mask = g->poll_mask[w].load(std::memory_order_acquire);
+        while (mask) {
+            const int bit = __builtin_ctzll(mask);
+            const int i = (w << 6) + bit;
+            const DmaQueue* dq = g->poll_q[i].load(std::memory_order_acquire);
+            if (dq && !dma_list_finished(dq, g->poll_list[i].load(std::memory_order_relaxed)))
+                return false;
+            mask &= mask - 1;
+        }
     }
     return true;
 }
@@ -2576,7 +2704,14 @@ bool reusable(const Sig* g) {
 void sig_free(SigPool& p, Sig* g) {
     g->dma = false;
     g->waiters.clear();
-    for (auto& q : g->poll_q) q.store(nullptr, std::memory_order_relaxed);
+    for (int w = 0; w < 2; ++w) {
+        uint64_t mask = g->poll_mask[w].exchange(0u, std::memory_order_relaxed);
+        while (mask) {
+            const int bit = __builtin_ctzll(mask);
+            g->poll_q[(w << 6) + bit].store(nullptr, std::memory_order_relaxed);
+            mask &= mask - 1;
+        }
+    }
     p.free[g->irq].push_back(g);
 }
 
@@ -3324,7 +3459,11 @@ int a_event_elapsed_ms(RadEvent ra, RadEvent rb, float* out) {
     Event* a = ev_of(ra);
     Event* b = ev_of(rb);
     if (!a || !b || !out) return RAD_E_INVAL;
-    if (a == b) { *out = 0.0f; return a->cur ? RAD_OK : RAD_E_INVAL; }
+    if (a == b) {
+        std::lock_guard<std::mutex> lk(a->mu);
+        *out = 0.0f;
+        return a->cur ? RAD_OK : RAD_E_INVAL;
+    }
     hsa_amd_profiling_dispatch_time_t ta{}, tb{};
     {
         std::scoped_lock lk(a->mu, b->mu);
@@ -3359,6 +3498,7 @@ int pageable_copy(Stream* s, void* dst, Loc ld, const void* src, Loc ls, int64_t
     for (int64_t off = 0; off < bytes; off += (int64_t)kBounceBytes) {
         const int64_t n = std::min<int64_t>((int64_t)kBounceBytes, bytes - off);
         if (ls == kPageable && ld == kPageable) {
+            if (off == 0) RAD_TRY(stream_drain(s));
             std::memcpy((char*)dst + off, (const char*)src + off, (size_t)n);
         } else if (ls == kPageable) {
             /* The previous chunk's copy out of the bounce buffer must finish before the host
@@ -3382,7 +3522,7 @@ int a_memcpy_async(void* dst, const void* src, int64_t bytes, RadStream rs) {
     Stream* s = ours(rs);
     if (!s) { device_set_error("rad_memcpy_async: not a stream of this backend"); return RAD_E_INVAL; }
     if (bytes == 0) return RAD_OK;
-    if (bytes < 0) return RAD_E_INVAL;
+    if (bytes < 0 || !dst || !src) return RAD_E_INVAL;
     const void* gd = nullptr;
     const void* gs = nullptr;
     const Loc ld = locate(dst, s, &gd);
@@ -3400,7 +3540,7 @@ int a_memcpy_2d_async(void* dst, int64_t dpitch, const void* src, int64_t spitch
     Stream* s = ours(rs);
     if (!s) { device_set_error("rad_memcpy_2d_async: not a stream of this backend"); return RAD_E_INVAL; }
     if (width == 0 || height == 0) return RAD_OK;
-    if (width < 0 || height < 0 || dpitch < width || spitch < width) return RAD_E_INVAL;
+    if (width < 0 || height < 0 || dpitch < width || spitch < width || !dst || !src) return RAD_E_INVAL;
     const void* gd = nullptr;
     const void* gs = nullptr;
     const Loc ld = locate(dst, s, &gd);
@@ -3592,7 +3732,11 @@ constexpr uint32_t kDmaEnds = 4096;
 DmaQueue g_dma[kMaxDevices];
 DmaQueue g_dma_xp[kMaxDevices];   /* the expert prefetch's, on the card's second engine */
 
-int mark_slot(const DmaQueue* q) { return q >= g_dma_xp && q < g_dma_xp + kMaxDevices ? 1 : 0; }
+int mark_slot(const DmaQueue* q) {
+    if (q >= g_dma_xp && q < g_dma_xp + kMaxDevices)
+        return kMaxDevices + (int)(q - g_dma_xp);
+    return (int)(q - g_dma);
+}
 
 /* Minor of the render node (/dev/dri/renderD<minor>) a card's buffers are CPU-mapped through, from
  * the driver's topology entry for its gpu_id. */
@@ -3710,6 +3854,11 @@ DmaQueue* dma_queue_open(int ord) {
 }
 
 bool dma_open(int ord, DmaQueue* q, std::string* why, uint32_t engine = 0, bool gated = true) {
+    const int n_sdma = G().dev[(size_t)ord].sdma_engines;
+    if (n_sdma > 0 && engine >= (uint32_t)n_sdma) {
+        *why = fmt("card %d has only %d SDMA engine(s)", ord, n_sdma);
+        return false;
+    }
     const uint32_t gpu_id = G().dev[(size_t)ord].kfd_id;
     const int minor = gpu_id ? render_minor(gpu_id) : -1;
     if (G().kfd < 0 || !gpu_id || minor < 0) {
@@ -4086,16 +4235,17 @@ int a_stream_gate(RadStream rs, void** out) {
     Sig* g = sig_get(true);
     if (!g) { device_set_error("rad_stream_gate: no signal could be made"); return RAD_E_DEVICE; }
     hsa_signal_silent_store_relaxed(g->h, 1);
+    s->gates.fetch_add(1, std::memory_order_acq_rel);
     uint64_t idx = 0;
     const int rc = barrier(s, g->h, hsa_signal_t{0}, HSA_FENCE_SCOPE_SYSTEM, HSA_FENCE_SCOPE_NONE,
                            &idx);
     if (rc < 0) {
+        s->gates.fetch_sub(1, std::memory_order_acq_rel);
         hsa_signal_silent_store_relaxed(g->h, 0);
         sig_retire(g);
         return rc;
     }
     g->waiters.emplace_back(s->id, idx);
-    s->gates.fetch_add(1, std::memory_order_acq_rel);
     Gate* gt = new Gate();
     gt->s = s;
     gt->g = g;
@@ -4577,10 +4727,17 @@ int a_memcpy_list_event(const RadCopySeg* segs, int n, unsigned flags, const Rad
             }
         }
     }
-    if (rc != RAD_OK)   /* nothing may wait forever on a list the ring refused */
-        for (Sig* g : fin) hsa_signal_store_screlease(g->h, 0);
+    if (rc != RAD_OK) {
+        /* Nothing was submitted: leave done[] untouched so a fallback path sees their prior state,
+         * and disarm + retire the unused signals. */
+        for (Sig* g : fin) {
+            hsa_signal_store_screlease(g->h, 0);
+            sig_retire(g);
+        }
+        return rc;
+    }
     for (int i = 0; i < n_done; ++i) record_adopt(ev_of(done[i]), fin[(size_t)i]);
-    return rc;
+    return RAD_OK;
 }
 
 /* rad_xp_after: a list of one poll on the prefetch queue, so the lists put there later, which the
@@ -4901,6 +5058,34 @@ int64_t release_spares(int ord) {
     }
     int64_t n = 0;
     for (const Spare& sp : v) {
+        (void)hsa_amd_vmem_handle_release(sp.h);
+        n += sp.bytes;
+    }
+    return n;
+}
+
+/* Gives back enough of card `ord`'s spares (smallest first) to reach `want` bytes; returns the
+ * bytes released while leaving the remaining spares pooled for a following page-in. */
+int64_t release_spares_bytes(int ord, int64_t want) {
+    if (want <= 0) return 0;
+    std::vector<Spare> drop;
+    {
+        std::lock_guard<std::mutex> lk(g_spare_mu);
+        auto& s = g_spares[ord];
+        std::sort(s.begin(), s.end(),
+                  [](const Spare& a, const Spare& b) { return a.bytes < b.bytes; });
+        int64_t got = 0;
+        size_t take = 0;
+        while (take < s.size() && got < want) {
+            got += s[take].bytes;
+            ++take;
+        }
+        drop.assign(s.begin(), s.begin() + (ptrdiff_t)take);
+        s.erase(s.begin(), s.begin() + (ptrdiff_t)take);
+        g_spare_bytes[ord].fetch_sub(got, std::memory_order_relaxed);
+    }
+    int64_t n = 0;
+    for (const Spare& sp : drop) {
         (void)hsa_amd_vmem_handle_release(sp.h);
         n += sp.bytes;
     }
@@ -5327,6 +5512,7 @@ int a_vmem_commit_host(void* addr, int64_t bytes) {
 
 int a_vmem_swap(void* a, void* b, int64_t bytes) {
     if (!a || !b || bytes <= 0) return RAD_E_INVAL;
+    if (a == b) return RAD_OK;
     const int da = vres_ord(a), db = vres_ord(b);
     if (da < 0 || db < 0) return RAD_E_INVAL;
     VMap ma, mb;
@@ -5339,6 +5525,11 @@ int a_vmem_swap(void* a, void* b, int64_t bytes) {
         }
         ma = ia->second;
         mb = ib->second;
+        if (ma.bytes != bytes || mb.bytes != bytes) {
+            device_set_error("vmem: swap size %lld does not match mapped sizes (%lld, %lld)",
+                             (long long)bytes, (long long)ma.bytes, (long long)mb.bytes);
+            return RAD_E_INVAL;
+        }
     }
     loc_forget();
     bool u_a = false, u_b = false, m_a = false, m_b = false;
@@ -5462,6 +5653,17 @@ bool a_trim_idle(int ord) {
     RAD_INFO("device: card %d idle, closed %d queue(s), released %s of cached mappings",
              ord, open, humanb(bytes).c_str());
     return true;
+}
+
+/* Like a_vmem_trim, releasing only enough spares (smallest first) to free `want` bytes on card
+ * `ord` (or every card for -1). */
+int64_t a_vmem_trim_bytes(int ord, int64_t want) {
+    tape_reap();
+    if (want <= 0) return 0;
+    int64_t n = 0;
+    for (int d = 0; d < kMaxDevices; ++d)
+        if (ord < 0 || ord == d) n += release_spares_bytes(d, want);
+    return n;
 }
 
 /* The runtime's figures, with the spares counted as free: they are this process's to map again,
@@ -5756,6 +5958,7 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
                  const char* who) {
     const int pieces = (int)((len + kPinPiece - 1) / kPinPiece);
     int done = 0;
+    bool ok = true;
     for (; done < pieces; ++done) {
         const int64_t off = (int64_t)done * kPinPiece;
         const int64_t n = std::min(kPinPiece, len - off);
@@ -5764,6 +5967,7 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
                                                             (int)cards.size(), G().host_fine, 0,
                                                             &on_card);
         if (st != HSA_STATUS_SUCCESS) {
+            ok = false;
             device_set_error("%s(%s): locking piece %d of %d (%s at +%s): %s", who,
                              humanb(bytes).c_str(), done + 1, pieces, humanb(n).c_str(),
                              humanb(off).c_str(), hsa_why(st));
@@ -5771,6 +5975,7 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
         }
         if (on_card != p + off) {
             ++done;
+            ok = false;
             device_set_error("%s(%s): piece %d of %d is mapped on the cards at %p, not "
                              "at its host address %p, so the pieces are not one range there, "
                              "although the kernel driver reports the SVM API that maps a lock in "
@@ -5779,11 +5984,20 @@ bool lock_pieces(char* p, int64_t len, int64_t bytes, std::vector<hsa_agent_t>& 
             break;
         }
     }
-    if (done < pieces) {
+    if (!ok) {
         for (int i = 0; i < done; ++i) (void)hsa_amd_memory_unlock(p + (int64_t)i * kPinPiece);
         return false;
     }
     return true;
+}
+
+/* Take a pinned range off khugepaged's scan list once its pages are faulted in and locked.
+ * Leaving MADV_HUGEPAGE set lets khugepaged wake periodically and collapse 4 KiB stretches into
+ * 2 MiB huge pages; because the pages are HMM-mirrored rather than kernel-pinned, each move
+ * forces the driver to evict and restore every queue of the process, stalling all cards. Huge
+ * pages already allocated stay intact. */
+static void keep_from_khugepaged(void* p, int64_t len) {
+    (void)::madvise(p, (size_t)len, MADV_NOHUGEPAGE);
 }
 
 void* pin_pieces(int64_t bytes) {
@@ -5821,6 +6035,7 @@ void* pin_pieces(int64_t bytes) {
         ::munmap(p, (size_t)len);
         return nullptr;
     }
+    keep_from_khugepaged(p, len);
     std::lock_guard<std::mutex> lk(g_pinned_mu);
     g_pinned.emplace((uintptr_t)p, Pinned{len, nullptr, target_node});
     return p;
@@ -5907,6 +6122,97 @@ void unpin_pieces(void* p) {
     ::munmap(p, (size_t)len);
 }
 
+/* Lock the shared anonymous host mappings ROCr creates for its own use ("/dev/zero (deleted)",
+ * rw-s in /proc/self/maps). The thunk leaves them unlocked; because the driver mirrors them
+ * through HMM like a pinned range, Linux compaction migrating any page stops every GPU queue in
+ * the process. With vm.compact_unevictable_allowed=0, locking these ranges keeps compaction off
+ * them. New ranges appear as streams and queues are created, so a background thread scans every
+ * two seconds and joins cleanly at process teardown. */
+static void lock_runtime_ranges(std::set<std::pair<uintptr_t, uintptr_t>>* known) {
+    std::FILE* f = std::fopen("/proc/self/maps", "re");
+    if (!f) return;
+    std::set<std::pair<uintptr_t, uintptr_t>> now;
+    char line[512];
+    while (std::fgets(line, sizeof line, f)) {
+        unsigned long lo = 0, hi = 0;
+        char perm[8] = {0};
+        if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, perm) != 3 || hi <= lo ||
+            std::strcmp(perm, "rw-s") != 0 || !std::strstr(line, "/dev/zero (deleted)"))
+            continue;
+        now.insert({ (uintptr_t)lo, (uintptr_t)hi });
+    }
+    std::fclose(f);
+    for (const auto& r : now) {
+        if (known->count(r)) continue;
+        const size_t len = (size_t)(r.second - r.first);
+        if (::mlock2((void*)r.first, len, MLOCK_ONFAULT) == 0) continue;
+        const int e = errno;
+        struct rlimit rl{};
+        const bool lim = ::getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY;
+        /* A mapping may be unmapped between reading /proc/self/maps and calling mlock2, returning
+         * ENOMEM; ignore ENOMEM when RLIMIT_MEMLOCK is unlimited so a transient unmap never emits
+         * a false memlock warning or suppresses lock_against_swap's own warning. */
+        if (e == ENOMEM && !lim) continue;
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) {
+            RAD_WARN("device: a runtime range %p (%s) could not be locked against swap "
+                     "(mlock2: %s)%s; Docker: --ulimit memlock=-1; systemd: LimitMEMLOCK=infinity",
+                     (void*)r.first, humanb((int64_t)len).c_str(), std::strerror(e),
+                     lim ? fmt(", RLIMIT_MEMLOCK is %s", humanb((int64_t)rl.rlim_cur).c_str()).c_str()
+                         : "");
+        }
+    }
+    *known = std::move(now);
+}
+
+static void keep_runtime_locked() {
+    struct RuntimeLocker {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool stop = false;
+        std::thread th;
+
+        RuntimeLocker() {
+            th = std::thread([this] {
+                std::set<std::pair<uintptr_t, uintptr_t>> known;
+                for (int n = 0;; ++n) {
+                    if (n % 30 == 0) known.clear(); /* once a minute: a range may be remapped in place */
+                    lock_runtime_ranges(&known);
+                    std::unique_lock<std::mutex> lk(mu);
+                    if (cv.wait_for(lk, std::chrono::seconds(2), [this] { return stop; }))
+                        break;
+                }
+            });
+        }
+        ~RuntimeLocker() {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv.notify_one();
+            if (th.joinable()) th.join();
+        }
+    };
+    static RuntimeLocker locker;
+    (void)locker;
+}
+
+/* Warn once when a large range is pinned if the host kernel allows compaction to migrate locked
+ * pages (vm.compact_unevictable_allowed=1), as each migration stalls every GPU queue. */
+static void warn_if_locked_pages_move(int64_t len) {
+    static std::atomic<bool> said{false};
+    if (len < ((int64_t)16 << 30) || said.exchange(true)) return;
+    std::FILE* f = std::fopen("/proc/sys/vm/compact_unevictable_allowed", "re");
+    if (!f) return;
+    const int c = std::fgetc(f);
+    std::fclose(f);
+    if (c == '1')
+        RAD_WARN("device: %s of host memory pinned, and the kernel may move locked pages when it compacts memory "
+                 "(vm.compact_unevictable_allowed is 1): every card stops for as long as that takes, seconds where "
+                 "free memory is short. sysctl vm.compact_unevictable_allowed=0 keeps them in place",
+                 humanb(len).c_str());
+}
+
 bool pinned_kind(int kind) { return kind == RAD_MEM_HOST_PINNED || kind == RAD_MEM_HOST_MAPPED; }
 
 /* Device and pageable memory come from HIP's allocation calls; the pinned kinds are locked in
@@ -5929,8 +6235,10 @@ void* a_alloc(int64_t bytes, int kind) {
         device_set_error("rad_dev_alloc(%lld): size must be positive", (long long)bytes);
         return nullptr;
     }
+    keep_runtime_locked();
     void* p = pin_pieces(bytes);
     note_alloc(p, bytes, kind);
+    if (p) warn_if_locked_pages_move(bytes);
     return p;
 }
 
@@ -6188,7 +6496,9 @@ const DeviceBackend* aql_backend_if_present(void) {
         g_hip_integrated = hip->integrated;
         g_aql.props = a_props;
         g_aql.vmem_trim = a_vmem_trim;
+        g_aql.vmem_trim_bytes = a_vmem_trim_bytes;
         g_aql.stream_counts = a_stream_counts;
+        g_aql.cp_queues = a_cp_queues;
         g_aql.stream_trim = a_stream_trim;
         g_aql.trim_idle = a_trim_idle;
         g_aql.process_vram = a_process_vram;
@@ -6448,13 +6758,48 @@ hipError_t hipMemsetAsync(void* dst, int value, size_t bytes, hipStream_t st) {
  * them: extra hardware queues that make the card time-slice, so every kernel pays a switch and a
  * rank's two lanes stop overlapping.
  *
- * The fill runs on the first queue this process made on the device (the owning rank's compute
- * stream) and is waited for. A device with no queue yet (a peer's buffers set up before its rank
- * starts) gets a temporary one for the call. Never recorded into a tape: it runs once. */
+ * Reuses a pooled spare queue when one is available (no new HQD and no stall on a live stream).
+ * Otherwise submits on an existing live normal-priority stream of the current engine on the device
+ * so late calls do not open an extra hardware queue, falling back to a temporary stream only when
+ * the device has no live stream yet. Never recorded into a tape: it runs once. */
 hipError_t hipMemset(void* dst, int value, size_t bytes) {
     if (!G().ok) return real().memset_sync ? real().memset_sync(dst, value, bytes) : hipErrorNotSupported;
     int dev = -1;
-    if (hipGetDevice(&dev) != hipSuccess) return ret(hipErrorInvalidDevice);
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= (int)G().dev.size())
+        return ret(hipErrorInvalidDevice);
+    bool has_spare = false;
+    if (dev < kMaxDevices) {
+        std::lock_guard<std::mutex> lk(g_spare_mu);
+        has_spare = !g_spare[dev].empty();
+    }
+    if (!has_spare) {
+        Stream* live = nullptr;
+        const int eng = rad::engine_owner();
+        {
+            std::lock_guard<std::mutex> lk(G().streams_mu);
+            for (Stream* c : G().streams) {
+                if (!c || c->ord != dev || c->high || c->agent_only ||
+                    c->in_spare.load(std::memory_order_acquire) ||
+                    c->fault.load(std::memory_order_acquire) != 0 ||
+                    c->gates.load(std::memory_order_acquire) != 0)
+                    continue;
+                const int so = c->owner.load(std::memory_order_acquire);
+                if (eng > 0 ? (so == eng) : (so >= 0)) {
+                    c->drain_refs.fetch_add(1, std::memory_order_acq_rel);
+                    live = c;
+                    break;
+                }
+            }
+        }
+        if (live) {
+            ++t_tape_pause;
+            int rc = rad_memset_async(dst, value, (int64_t)bytes, (RadStream)live);
+            if (rc >= 0) rc = stream_drain(live);
+            --t_tape_pause;
+            live->drain_refs.fetch_sub(1, std::memory_order_acq_rel);
+            return ret(rc < 0 ? hipErrorInvalidValue : hipSuccess);
+        }
+    }
     RadStream own = nullptr;
     if (rad_stream_create(&own, 0) < 0) return ret(hipErrorOutOfMemory);
     Stream* s = ours(own);

@@ -357,13 +357,33 @@ typedef struct RadBuildCtx {
     int64_t  kv_host_tokens;
     int      trunk_shard;   /* --shard-trunk resolved: shard replicated FFN across ranks */
     int      attn_shard;    /* --shard-attn resolved: shard attention heads across attn_world */
+
+    /* ---- appended in ABI 54 (a video generator's length and step bounds) */
+    /* --video-gen-max-frames as RadArchProbe::gen_max_frames carries it to declare: the most
+     * frames one video may run, which bounds the longest a packed step carries and sizes the
+     * step-sized activation buffers with it. 0 is the model's own (its longest video); the engine
+     * sizes max_tok from the plugin's probe, which reads the same bound. A video generator whose
+     * geometry cannot serve the bound refuses in declare. */
+    int64_t  gen_max_frames;
+
+    /* --video-gen-max-steps as RadArchProbe::gen_max_steps carries it to declare: the most
+     * denoising steps one video may run, which bounds the step dimension of the precomputed
+     * modulation table and the other step-sized persistent buffers with it. 0 is the model's own
+     * (its trained schedule, else the plugin's maximum); a request asking for more steps than the
+     * bound is refused. */
+    int64_t  gen_max_steps;
 } RadBuildCtx;
 
 /* The most instances (engine ranks) one process holds at once; every slot is below it. */
 #define RAD_MAX_SLOTS 32
 
-/* The declaring instance's slot (see RadBuildCtx::slot_base). */
-static inline int rad_build_slot(const RadBuildCtx* c) { return c->slot_base + c->rank; }
+/* The declaring instance's slot (see RadBuildCtx::slot_base); -1 on invalid bounds. */
+static inline int rad_build_slot(const RadBuildCtx* c) {
+    if (!c || c->slot_base < 0 || c->slot_base >= RAD_MAX_SLOTS ||
+        c->rank < 0 || c->rank >= RAD_MAX_SLOTS - c->slot_base)
+        return -1;
+    return c->slot_base + c->rank;
+}
 
 /* Whether a declare should include the container's draft head: the deployment speculates and
  * does not draft by prompt lookup alone. */
@@ -1351,7 +1371,8 @@ typedef struct RadGeneratorDecl {
     /* The three below are shared with a flow-matching model (train_steps 0), which may declare
      * `samplers` and the two defaults too: its step op then reads the request's sampler and step
      * per entry the same way, and the request's scheduler places the steps on the flow schedule
-     * (RAD_GEN_SCHED_SIMPLE or RAD_GEN_SCHED_BETA; see schedule_flow_beta). */
+     * (RAD_GEN_SCHED_SIMPLE or RAD_GEN_SCHED_BETA; see schedule_flow_beta), or its default the
+     * model's own schedule (`simple` then reads a table of 1000 when `sigma_grid` is 0). */
     uint32_t    samplers;
     int32_t     default_sampler;
     int32_t     default_scheduler;
@@ -1472,8 +1493,8 @@ enum {
  * sigma), "karras" (rho 7), "exponential", "sgm_uniform" (normal without its last point),
  * "simple" (the table read at even strides) and "beta" (ComfyUI's beta_scheduler: rint of the
  * beta(0.6, 0.6) quantile times the table's length, so its steps are indices into the model's
- * sigma_grid table, generally not among "simple"'s points; a flow-matching model serves "simple"
- * and "beta" alone). Additive: the ids and names only grow. */
+ * sigma_grid table, generally not among "simple"'s points; a flow-matching model serves "simple",
+ * "beta" and its default alone). Additive: the ids and names only grow. */
 enum {
     RAD_GEN_SCHED_NORMAL      = 0,
     RAD_GEN_SCHED_KARRAS      = 1,
@@ -1497,7 +1518,9 @@ int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
  * `clip_output`, a device U8 buffer of at least [clip_frames * tile_side * tile_side, 3] the decoder
  * writes those frames to; 0 for both restores stills only. A window of the clip runs through the video
  * passes, staged by rad_arch_encode_geom (below); a longer clip is cut into windows that overlap by
- * at least a quarter and cross-fade.
+ * at least a quarter and cross-fade. A clip whose scaled frames are wider or taller than tile_side
+ * runs in tiles of at most tile_side a side, the same in every frame, that overlap by at least a
+ * quarter and blend; every tile of one window runs before the next window's.
  *
  * A model that streams declares `clip_history` > 0 and keeps its state from one window to the
  * next. Window w (RadVideoGenBatch::chunk, from 0 of n_chunks) then stages the encode geometry's
@@ -1505,7 +1528,7 @@ int rad_declare_generator(RadBuilder* b, const RadGeneratorDecl* d);
  * the last standing in for it; its decoder writes the clip_frames frames from
  * w clip_frames - clip_delay, those outside the clip dropped. The windows are consecutive,
  * ceil((frames + clip_delay) / clip_frames) of them, and window w draws its noise from the
- * request's seed plus w. */
+ * request's seed plus w. Every window of one tile runs, from chunk 0, before the next tile's. */
 typedef struct RadRestorationDecl {
     int32_t tile_side;
     int32_t latent_scale;
@@ -1981,6 +2004,19 @@ int rad_declare_video_generator(RadBuilder* b, const RadVideoGenDecl* d);
 int rad_video_long(RadBuilder* b, int64_t max_long_chunks, int32_t long_overlap_chunks,
                    int32_t keyframes_with_refs);
 
+/* Separate area/side cap for single-frame reference pictures (`ref_image_N`), when a video
+ * generator encodes 1-frame pictures at a larger area than multi-frame reference videos
+ * (`RadVideoGenDecl::max_enc_side`). 0: use `max_enc_side`. Optional, after the generator's
+ * declaration. Additive export; RAD_ABI_VERSION does not move. */
+int rad_video_enc_image_side(RadBuilder* b, int64_t max_enc_image_side);
+
+/* The samplers the video generator this program declares steps with, 1 << RAD_SAMPLER_* each, euler
+ * among them, for a schedule of form 0; without it euler and res_multistep, or unipc under
+ * RAD_VIDEO_SCHEDULE_UNIPC. A model with no trained rungs that states them also serves ComfyUI's
+ * simple, beta and beta_57 schedules beside its own. Optional, after the generator's declaration.
+ * Additive export; RAD_ABI_VERSION does not move. */
+int rad_video_samplers(RadBuilder* b, uint32_t samplers);
+
 /* The step and guidance ranges the model's authors recommend for the image or video generator
  * this program declares, which its card states (image_recommended_steps and
  * image_recommended_guidance, or the video_ pair) for a client to offer: `min_steps` to
@@ -2382,6 +2418,17 @@ typedef struct RadArchProbe {
      * to the format's reader rules (core/cvec.h). Null: the llama.cpp `controlvector` format,
      * projected after each layer's write. */
     const char* control_vector_glp;
+
+    /* ---- appended in ABI 54 (a video generator's length and step bounds) */
+    /* Set by the core before the call: --video-gen-max-frames, as RadBuildCtx carries it to
+     * declare (0: the model's own). A video generator's gen_rows answers for it, and its declare
+     * bounds the longest video with it. */
+    int64_t gen_max_frames;
+
+    /* Set by the core before the call: --video-gen-max-steps, as RadBuildCtx carries it to
+     * declare (0: the model's own). A video generator's declare caps its step-sized persistent
+     * buffers with it, and a bound past the model's own maximum is refused here. */
+    int64_t gen_max_steps;
 } RadArchProbe;
 
 int rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);

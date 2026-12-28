@@ -38,15 +38,30 @@ using namespace avx;
  * [rows, sizeof(RadSampleParams)/4] u32 (the builder's only way to say "this many bytes a row"), so
  * the dtype must be a 32-bit one; a 16-bit view would pass a byte-count check and misread every
  * row. */
-struct Rows { const RadSampleParams* p; int64_t n; };
+struct Rows {
+    const void* data;
+    int64_t n;
+    RadSampleParams at(int64_t m) const {
+        RadSampleParams sp;
+        std::memcpy(&sp, (const uint8_t*)data + (size_t)m * sizeof(RadSampleParams), sizeof(sp));
+        return sp;
+    }
+};
 
 static inline int rows_of_params(const RadTensor* t, int64_t M, Rows* out) {
     if (!t || !t->data) return RAD_E_INVAL;
     if (t->dtype != RAD_U32 && t->dtype != RAD_I32 && t->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(t)) return RAD_E_STRIDE;
     if (numel(t) * 4 < M * (int64_t)sizeof(RadSampleParams)) return RAD_E_SHAPE;
-    out->p = (const RadSampleParams*)t->data;
+    out->data = t->data;
     out->n = M;
     return RAD_OK;
+}
+
+static inline float cand_exp(float v, float mx) {
+    if (std::isnan(v) || !(v > -INFINITY)) return 0.0f;
+    if (std::isinf(mx)) return v == mx ? 1.0f : 0.0f;
+    return sc_exp(v - mx);
 }
 
 #define AVX_TRY(expr) do { const int _s = (expr); if (_s < 0) return _s; } while (0)
@@ -122,10 +137,11 @@ AVX_KERNEL(sample_penalties) {
 
     AVX_PARALLEL_FOR_IF(M >= 2)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = R.p[m];
+        const RadSampleParams sp = R.at(m);
         if (!(sp.flags & RAD_SP_PENALTY)) continue;
         const float rep = sp.rep_penalty, freq = sp.freq_penalty, pres = sp.pres_penalty;
-        if (rep == 1.0f && freq == 0.0f && pres == 0.0f) continue;
+        const bool use_rep = std::isfinite(rep) && rep > 0.0f && rep != 1.0f;
+        if (!use_rep && freq == 0.0f && pres == 0.0f) continue;
 
         int64_t ho = 0, hl = 0;
         if (!hist_window(sp, sp.penalty_last_n, hmax, &ho, &hl)) continue;
@@ -150,7 +166,7 @@ AVX_KERNEL(sample_penalties) {
             }
             if (!first) continue;
             float v = ldt(lg, lb + col * ls);
-            v = v > 0.0f ? v / rep : v * rep;
+            if (use_rep) v = v > 0.0f ? v / rep : v * rep;
             v -= (float)count * freq;
             v -= pres;
             stt(lg, lb + col * ls, v);
@@ -194,7 +210,7 @@ AVX_KERNEL(sample_dry) {
 
     AVX_PARALLEL_FOR_IF(M >= 2)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = R.p[m];
+        const RadSampleParams sp = R.at(m);
         if (!(sp.flags & RAD_SP_DRY) || !(sp.dry_multiplier > 0.0f)) continue;
         const int64_t allowed = sp.dry_allowed_length > 0 ? sp.dry_allowed_length : 2;
 
@@ -280,7 +296,7 @@ AVX_KERNEL(sample_ngram_ban) {
 
     AVX_PARALLEL_FOR_IF(M >= 2)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = R.p[m];
+        const RadSampleParams sp = R.at(m);
         const int64_t nb = rowoff(ng, m, 2), ns = laststride(ng);
         const int64_t n = ldi(ng, nb);
         const int64_t win_req = ldi(ng, nb + ns);
@@ -336,8 +352,8 @@ AVX_KERNEL(sample_temp) {
 
     AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
-        const float t = R.p[m].temp;
-        if (!(t > 0.0f) || t == 1.0f) continue;
+        const float t = R.at(m).temp;
+        if (!std::isfinite(t) || !(t > 0.0f) || t == 1.0f) continue;
         const float inv = 1.0f / t;
         const int64_t lb = rowoff(lg, m, n_vocab), ls = laststride(lg);
         if (ls != 1) {
@@ -378,9 +394,10 @@ AVX_KERNEL(sample_topk) {
     for (int64_t m = 0; m < M; ++m) {
         /* The row's top_k, clamped to the buffer; <= 0 means the full width. A greedy row takes
          * none and its logits are not read. */
-        int64_t k = R.p[m].top_k;
+        const RadSampleParams sp = R.at(m);
+        int64_t k = sp.top_k;
         if (k <= 0 || k > n_cand) k = n_cand;
-        if (R.p[m].flags & RAD_SP_GREEDY) k = 0;
+        if (sp.flags & RAD_SP_GREEDY) k = 0;
 
         const int64_t lb = rowoff(lg, m, n_vocab);
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
@@ -426,7 +443,7 @@ static int narrow(const RadArgs* a, Narrow which) {
 
     AVX_PARALLEL_FOR_IF(M >= 2)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = R.p[m];
+        const RadSampleParams sp = R.at(m);
         if (sp.flags & RAD_SP_GREEDY) continue;
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
         const int64_t vb = rowoff(cv, m, n_cand), vs = laststride(cv);
@@ -456,16 +473,16 @@ static int narrow(const RadArgs* a, Narrow which) {
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!alive[i]) continue;
                 if (val[i] == mx) continue;                  /* the max always survives */
-                if (sc_exp(val[i] - mx) < p) drop(i);
+                if (cand_exp(val[i], mx) < p) drop(i);
             }
             continue;
         }
 
         float sum = 0.0f;
-        for (int64_t i = 0; i < n_cand; ++i) if (alive[i]) sum += sc_exp(val[i] - mx);
+        for (int64_t i = 0; i < n_cand; ++i) if (alive[i]) sum += cand_exp(val[i], mx);
         const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
         for (int64_t i = 0; i < n_cand; ++i)
-            prob[i] = alive[i] ? sc_exp(val[i] - mx) * inv : 0.0f;
+            prob[i] = alive[i] ? cand_exp(val[i], mx) * inv : 0.0f;
 
         if (which == NR_TOPP) {
             const float p = sp.top_p;
@@ -476,6 +493,7 @@ static int narrow(const RadArgs* a, Narrow which) {
             bool done = false;
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!alive[i]) continue;
+                if (std::isnan(val[i])) { drop(i); continue; }
                 if (done) { drop(i); continue; }
                 cum += prob[i];
                 if (cum >= p) done = true;
@@ -566,7 +584,7 @@ AVX_KERNEL(sample_mask) {
 
     AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = R.p[m];
+        const RadSampleParams sp = R.at(m);
         if (!(sp.flags & RAD_SP_MASK)) continue;
         const int64_t row = sp.mask_row;
         if (row < 0 || row >= mask_rows) continue;
@@ -622,16 +640,14 @@ AVX_KERNEL(sample_logit_bias) {
     }
     if (M <= 0 || numel(cols) < M || numel(boosts) < M) return RAD_E_SHAPE;
 
-    const int32_t* cp = static_cast<const int32_t*>(cols->data);
-    const float* bp = static_cast<const float*>(boosts->data);
     const int64_t ls = laststride(lg);
     for (int64_t m = 0; m < M; ++m) {
-        const int32_t c = cp[m];
-        const float b = bp[m];
+        const int64_t c = ldi(cols, offlin(cols, m));
+        const float b = ldt(boosts, offlin(boosts, m));
         if (c < 0 || c >= n_vocab || !std::isfinite(b) || b <= 0.0f) continue;
-        const int64_t idx = rowoff(lg, m, n_vocab) + (int64_t)c * ls;
+        const int64_t idx = rowoff(lg, m, n_vocab) + c * ls;
         const double v = ldt(lg, idx);
-        if (std::isfinite(v)) stt(lg, idx, v + (double)b);
+        if (std::isfinite(v)) stt(lg, idx, (float)(v + (double)b));
     }
     return RAD_OK;
 }
@@ -653,7 +669,8 @@ AVX_KERNEL(sample_pick) {
 
     AVX_PARALLEL_FOR_IF(M >= 2)
     for (int64_t m = 0; m < M; ++m) {
-        if (R.p[m].flags & RAD_SP_GREEDY) continue;
+        const RadSampleParams sp = R.at(m);
+        if (sp.flags & RAD_SP_GREEDY) continue;
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
         const int64_t vb = rowoff(cv, m, n_cand), vs = laststride(cv);
 
@@ -668,10 +685,10 @@ AVX_KERNEL(sample_pick) {
         float sum = 0.0f;
         for (int64_t i = 0; i < n_cand; ++i) {
             if (ldi(ci, ib + i * is) < 0) continue;
-            sum += sc_exp(ldt(cv, vb + i * vs) - mx);
+            sum += cand_exp(ldt(cv, vb + i * vs), mx);
         }
         const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-        const float u = rad_sample_uniform01(R.p[m].seed ^ RAD_SAMPLE_KEY_PICK, R.p[m].pos);
+        const float u = rad_sample_uniform01(sp.seed ^ RAD_SAMPLE_KEY_PICK, sp.pos);
 
         float cum = 0.0f;
         int64_t chosen = -1, last = -1;
@@ -679,8 +696,10 @@ AVX_KERNEL(sample_pick) {
             const int64_t id = ldi(ci, ib + i * is);
             if (id < 0) continue;
             const float v = ldt(cv, vb + i * vs);
-            if (v > -INFINITY) last = id;
-            cum += sc_exp(v - mx) * inv;
+            const float e = cand_exp(v, mx);
+            if (!(e >= 0.0f)) continue;
+            if (v > -INFINITY && (!std::isinf(mx) || e > 0.0f)) last = id;
+            cum += e * inv;
             if (u < cum) { chosen = id; break; }
         }
         st_int_dt(tok->dtype, tok->data, offlin(tok, m), chosen >= 0 ? chosen : last);
@@ -739,7 +758,7 @@ AVX_KERNEL(sample_logprobs) {
 
     AVX_PARALLEL_FOR_IF(M * n_vocab >= AVX_PAR_MIN)
     for (int64_t m = 0; m < M; ++m) {
-        if (pr->data && !(R.p[m].flags & RAD_SP_LOGPROBS)) continue;
+        if (pr->data && !(R.at(m).flags & RAD_SP_LOGPROBS)) continue;
         float* buf = scratch_f32((size_t)n_vocab + 2 * (size_t)k);
         const float* v = in_row(lg, rowoff(lg, m, n_vocab), n_vocab, buf);
         float* tv = buf + n_vocab;                 /* the set's values, descending */
@@ -747,20 +766,25 @@ AVX_KERNEL(sample_logprobs) {
 
         const float mx = row_max(v, n_vocab);
         float sum = 0.0f;
-        {
-            const vf vmx = vf_set1(mx);
-            vf s0 = vf_zero(), s1 = vf_zero(), s2 = vf_zero(), s3 = vf_zero();
-            int64_t i = 0;
-            for (; i + 4 * VF_N <= n_vocab; i += 4 * VF_N) {
-                s0 = vf_add(s0, vf_exp(vf_sub(vf_loadu(v + i), vmx)));
-                s1 = vf_add(s1, vf_exp(vf_sub(vf_loadu(v + i + VF_N), vmx)));
-                s2 = vf_add(s2, vf_exp(vf_sub(vf_loadu(v + i + 2 * VF_N), vmx)));
-                s3 = vf_add(s3, vf_exp(vf_sub(vf_loadu(v + i + 3 * VF_N), vmx)));
+        if (mx != -INFINITY) {
+            if (std::isinf(mx)) {
+                for (int64_t i = 0; i < n_vocab; ++i)
+                    sum += std::isnan(v[i]) ? v[i] : (v[i] == mx ? 1.0f : 0.0f);
+            } else {
+                const vf vmx = vf_set1(mx);
+                vf s0 = vf_zero(), s1 = vf_zero(), s2 = vf_zero(), s3 = vf_zero();
+                int64_t i = 0;
+                for (; i + 4 * VF_N <= n_vocab; i += 4 * VF_N) {
+                    s0 = vf_add(s0, vf_exp(vf_sub(vf_loadu(v + i), vmx)));
+                    s1 = vf_add(s1, vf_exp(vf_sub(vf_loadu(v + i + VF_N), vmx)));
+                    s2 = vf_add(s2, vf_exp(vf_sub(vf_loadu(v + i + 2 * VF_N), vmx)));
+                    s3 = vf_add(s3, vf_exp(vf_sub(vf_loadu(v + i + 3 * VF_N), vmx)));
+                }
+                for (; i + VF_N <= n_vocab; i += VF_N)
+                    s0 = vf_add(s0, vf_exp(vf_sub(vf_loadu(v + i), vmx)));
+                sum = vf_hsum(vf_add(vf_add(s0, s1), vf_add(s2, s3)));
+                for (; i < n_vocab; ++i) sum += sc_exp(v[i] - mx);
             }
-            for (; i + VF_N <= n_vocab; i += VF_N)
-                s0 = vf_add(s0, vf_exp(vf_sub(vf_loadu(v + i), vmx)));
-            sum = vf_hsum(vf_add(vf_add(s0, s1), vf_add(s2, s3)));
-            for (; i < n_vocab; ++i) sum += sc_exp(v[i] - mx);
         }
 
         /* Insert (x, id) into the sorted set of n entries, the set at most k long. */
@@ -771,9 +795,9 @@ AVX_KERNEL(sample_logprobs) {
             tv[j] = x;
             ti[j] = id;
         };
-        const int64_t seed = std::min(k, n_vocab);
-        for (int64_t i = 0; i < seed; ++i) insert(v[i], (int32_t)i);
-        int64_t i = seed;
+        int64_t i = 0;
+        for (; i < n_vocab && n < k; ++i)
+            if (!std::isnan(v[i])) insert(v[i], (int32_t)i);
 #if AVX_LEVEL > 0
         for (; i + VF_N <= n_vocab; i += VF_N) {
             const vf x = vf_loadu(v + i);
@@ -838,8 +862,9 @@ AVX_KERNEL(sample_merge_topk) {
         const int64_t gb = rowoff(gt, m, per_row), gs = laststride(gt);
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
         const int64_t vb = rowoff(cv, m, n_cand), vs = laststride(cv);
-        const int32_t tk = R.p[m].top_k;
-        const int64_t keep = (R.p[m].flags & RAD_SP_GREEDY) ? 0
+        const RadSampleParams sp = R.at(m);
+        const int32_t tk = sp.top_k;
+        const int64_t keep = (sp.flags & RAD_SP_GREEDY) ? 0
                            : (tk > 0 && (int64_t)tk < n_cand) ? (int64_t)tk : n_cand;
 
         /* Unpack the pairs once (libref reads them inside the O(n_cand * n_in) selection). The
@@ -1098,8 +1123,8 @@ AVX_KERNEL(dflash_tree) {
             if (mx == -INFINITY) return;
             float sum = 0.0f;
             for (int64_t k = 0; k < c.K; ++k)
-                if (x[(size_t)k] > -INFINITY) sum += std::exp(x[(size_t)k] - mx);
-            const float lse = mx + std::log(sum);
+                if (x[(size_t)k] > -INFINITY) sum += sc_exp(x[(size_t)k] - mx);
+            const float lse = mx + sc_log(sum);
             for (int64_t k = 0; k < c.K; ++k) {
                 if (!(x[(size_t)k] > -INFINITY)) continue;
                 front.push_back({ nd.lp + (x[(size_t)k] - lse), n, l,

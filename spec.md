@@ -364,7 +364,7 @@ are optional:
 ```c
 const char* rad_arch_id(void);
 const char* rad_arch_quant(void);     /* the other half of the selection key; "" if unquantised */
-int  rad_arch_claims(const RadArchClaim** out); /* multi-claim table (replaces single id/quant) */
+const RadArchClaim* rad_arch_claims(int* n_out); /* multi-claim table (replaces single id/quant) */
 int  rad_arch_probe(const RadModelMeta* meta, RadArchProbe* out);
 const RadChatFormat* rad_arch_chat_format(const RadModelMeta* meta);       /* §12 */
 int  rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx);
@@ -919,7 +919,8 @@ Only an identity-layout weight can be mapped, since the mapping holds the canoni
 the file tier has the same rule (§4.3).
 
 `embedding-placement: ram` and `vision-tower-placement: ram` put the token embedding and the
-encoder towers in pinned host memory beside the host pool, read over the link in place.
+encoder towers in pinned host memory beside the host pool, read over the link in place (eligible
+tall image `gemm_nt` launches may stage a temporary copy into idle device scratch).
 
 ### 5.2 Access classes
 
@@ -1853,7 +1854,9 @@ It does not give bit-exactness. The fp8 GEMM's split-K finisher sums in index or
 repeats, but the split count is chosen from `M`, so a row computed at `M = 1` and at `M = 8` can
 differ in the last bits. A speculative decode can therefore diverge from a non-speculative one on a
 near-tie, and a request at a different batch position can take a different reduction order. Nothing
-pins it (§19.7). Under `prefix-resume: exact` a prefix hit is held to the cold run's chunks
+pins it (§19.7). Prompt lookup alone verifies a proposal only when it pays, and `deterministic: true`
+prices its rows at a fixed cost (`spec-ngram-cost`) instead of the measured one, so that a repeated
+run issues the same `M`. Under `prefix-resume: exact` a prefix hit is held to the cold run's chunks
 (§7.3), so on an idle server it repeats the cold run's output.
 
 ---

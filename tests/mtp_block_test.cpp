@@ -56,7 +56,7 @@ struct Chain {
 };
 
 /* The chain drafted by the real propose row, round by round, over the head's law at the chain's own
- * prefix (x ~ Q at the draw's (seed, base, KEY_DRAFT + round)). */
+ * prefix (x ~ Q at the draw's (seed, base) and its round). */
 void draft_chain(Chain* t, uint64_t seed, uint64_t base, int g, double noise, uint64_t h0 = 1) {
     uint64_t h = h0;
     t->g = g;
@@ -497,7 +497,9 @@ TEST(the_lane_ordered_residual_draw_over_a_wide_plane_is_exact) {
     for (int j = 0; j < N; ++j) if (ids[(size_t)j] >= 0) ref += std::exp((double)val[(size_t)j] - top);
     CHECK(std::fabs(t.sum - ref) <= 1e-12 * ref);
     const double p = 0.8;
-    std::map<int32_t, double> want;
+    const int max_id = 2 * N + 4;
+    std::vector<double> want((size_t)max_id, 0.0);
+    std::vector<uint8_t> has_want((size_t)max_id, 0);
     double tot = 0;
     for (int j = 0; j < N; ++j) {
         if (ids[(size_t)j] < 0) continue;
@@ -505,31 +507,37 @@ TEST(the_lane_ordered_residual_draw_over_a_wide_plane_is_exact) {
         double Q = 0;
         for (int k = 0; k < st.count; ++k) if (st.ids[k] == ids[(size_t)j]) Q = st.q[k];
         const double m = std::max(p * P - Q, 0.0);
-        want[ids[(size_t)j]] = m; tot += m;
+        want[(size_t)ids[(size_t)j]] = m;
+        has_want[(size_t)ids[(size_t)j]] = 1;
+        tot += m;
     }
     const int D = 400000;
-    std::map<int32_t, double> got, bad;
+    std::vector<double> got((size_t)max_id, 0.0), bad((size_t)max_id, 0.0);
     for (int d = 0; d < D; ++d) {
         const double u = (double)(H((uint64_t)d * 2654435761ull + 11) >> 11) / 9007199254740992.0;
         int32_t y = -1;
         CHECK(rad_mtp_block_resid_draw(r, st, t, p, u, &y));
-        got[y] += 1;
+        REQUIRE(y >= 0 && y < max_id);
+        got[(size_t)y] += 1;
         /* control: the walk with the uniform skewed (a wrong law) */
         int32_t yb = -1;
         CHECK(rad_mtp_block_resid_draw(r, st, t, p, u * u, &yb));
-        bad[yb] += 1;
+        REQUIRE(yb >= 0 && yb < max_id);
+        bad[(size_t)yb] += 1;
     }
-    auto chi = [&](std::map<int32_t, double>& c) {
+    auto chi = [&](const std::vector<double>& c) {
         double x = 0, pc = 0, pe = 0; int cells = 0;
-        for (auto& kv : want) {
-            const double e = D * kv.second / tot, o = c.count(kv.first) ? c[kv.first] : 0;
+        for (int id = 0; id < max_id; ++id) {
+            if (!has_want[(size_t)id]) continue;
+            const double e = D * want[(size_t)id] / tot, o = c[(size_t)id];
             if (e < 5) { pc += o; pe += e; continue; }
             x += (o - e) * (o - e) / e; ++cells;
         }
         if (pe >= 5) { x += (pc - pe) * (pc - pe) / pe; ++cells; }
         return (x - (cells - 1)) / std::sqrt(2.0 * (cells - 1));   /* z of chi-square */
     };
-    for (auto& kv : got) CHECK(want.count(kv.first) && want[kv.first] > 0);
+    for (int id = 0; id < max_id; ++id)
+        if (got[(size_t)id] > 0) CHECK(has_want[(size_t)id] && want[(size_t)id] > 0);
     const double z = chi(got), zb = chi(bad);
     fprintf(stderr, "  wide plane residual draw: z=%.2f   negative control z=%.1f\n", z, zb);
     CHECK(std::fabs(z) < 4.5);

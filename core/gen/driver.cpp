@@ -58,7 +58,7 @@ int64_t carve_image(const Sizes& z, int64_t pixel_ch, int64_t (*bytes)[2], int n
         z.T * I,                 /* R_MMROW */
         z.EP * z.PD * H,         /* R_ENCPIX */
         4 * z.EP * I,            /* R_ENCCRD */
-        (z.R + 2) * I,           /* R_ENCCU */
+        (z.EP + 2) * I,          /* R_ENCCU */
         rope_rows * I,           /* R_SRC: a COND's rows, or a joint DENOISE's */
         3 * rope_rows * I,       /* R_GROPE */
         (12 * z.R + 24) * I,     /* R_SEG: offsets; per segment a {0, length} pair and a start; per picture a {0, tokens} pair */
@@ -174,6 +174,7 @@ int Driver::init(const Program& prog, IKVManager* kv, const std::vector<RankIO>&
     if (!img_host_) {
         RAD_ERR("image generator: no pinned host memory for the output image (%lld bytes)",
                 (long long)img_bytes_);
+        fini();
         return RAD_E_NOMEM;
     }
     gout_.assign(ranks_.size(), RadGenBatch{});
@@ -284,13 +285,28 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
         if ((int64_t)b->tokens.size() > max_tok_)
             return no("the prompt is " + std::to_string(b->tokens.size()) + " tokens with its "
                       "pictures; a conditioning pass carries " + std::to_string(max_tok_));
-        int64_t np = 0;
-        if (b->media)
-            for (const mm::Placed& p : b->media->items) np += p.item ? p.item->n_patch : 0;
+        int64_t np = 0, ns = 0, nr = 0;
+        if (b->media) {
+            for (const mm::Placed& p : b->media->items) {
+                if (!p.item) return no("a prompt media entry is missing its item");
+                np += p.item->n_patch;
+                ns += p.item->n_seg;
+            }
+            for (const mm::RopeLayout::Run& run : b->media->rope.runs) {
+                if (run.n < 0 || run.tok < 0 || (int64_t)run.tok + run.n > (int64_t)b->tokens.size())
+                    return no("a picture's rotary run falls outside the prompt");
+                nr += run.n;
+            }
+        }
         if (np > max_enc_)
             return no("the pictures are " + std::to_string(np) + " patches together and a "
                       "conditioning pass encodes " + std::to_string(max_enc_) +
                       " (--mm-max-patches)");
+        if (ns > max_enc_ + 1)
+            return no("the pictures have " + std::to_string(ns) + " encoder segments, which "
+                      "exceeds the staging limit");
+        if (nr > max_tok_)
+            return no("the prompt's media rows exceed the step limit");
     }
     if (r->inpaint) {
         if ((int64_t)r->inp_mask.size() != tokens || r->inp_src.w != r->width ||
@@ -311,17 +327,31 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
         return no("the sampler or scheduler is not one this model serves");
     if (!discrete() && decl_.samplers != 0) {
         /* A flow-matching model that declares samplers serves the request's on its flow schedule:
-         * any declared sampler, the `simple` or `beta` scheduler (gen.cpp's schedule_flow_beta). */
+         * any declared sampler, the `simple` or `beta` scheduler (gen.cpp's schedule_flow_beta),
+         * or its default (its own schedule). */
         if (r->sampler < 0 || r->sampler >= RAD_GEN_SAMPLER_COUNT ||
             !(decl_.samplers & (1u << r->sampler)) ||
-            (r->scheduler != RAD_GEN_SCHED_SIMPLE && r->scheduler != RAD_GEN_SCHED_BETA))
+            (r->scheduler != RAD_GEN_SCHED_SIMPLE && r->scheduler != RAD_GEN_SCHED_BETA &&
+             r->scheduler != decl_.default_scheduler))
             return no("the sampler or scheduler is not one this model serves");
     }
+    if (r->shift_terminal >= 0.0 &&
+        (discrete() || !fixed_.empty() || d.n_sigmas > 0 || d.ln_std > 0.0 ||
+         r->scheduler == RAD_GEN_SCHED_BETA || !(r->shift_terminal < 1.0)))
+        return no("shift_terminal needs a shifted flow-matching schedule, and a value in [0, 1)");
     if ((uint32_t)r->cond_opts & ~decl_.cond_opts)
         return no("a conditioning option (rebalance or a mask) this model does not serve");
+    if (r->steps < 0 || r->steps > 1000)
+        return no("num_inference_steps must be 0..1000");
     if (!(r->strength > 0.0 && r->strength <= 1.0) ||
         (r->strength < 1.0 && (!r->inpaint || !(r->cond_opts & RAD_GEN_COND_INIT))))
         return no("strength must be in (0, 1], below 1 with a picture to start from");
+    const bool fixed = !fixed_.empty() || d.n_sigmas > 0;
+    if (r->strength < 1.0 && !fixed && !outfill) {
+        const int32_t eff_steps = r->steps ? r->steps : (int32_t)d.default_steps;
+        if (eff_steps < 1 || (double)eff_steps / r->strength > 10000.0)
+            return no("strength is too small for the requested step count");
+    }
     r->ticket->t_submit_ns = (int64_t)rad_mono_ns();
     auto j = std::make_unique<Job>();
     j->n_branch = nb;
@@ -334,7 +364,7 @@ int Driver::submit(std::unique_ptr<Request> r, std::string* why) {
 void Driver::release_kv_locked(Job& j) {
     for (int b = 0; b < 2; ++b)
         if (j.cond[b].have_kv) {
-            kv_->free_sequence(j.cond[b].seq);
+            if (kv_) kv_->free_sequence(j.cond[b].seq);
             j.cond[b].have_kv = false;
         }
 }
@@ -448,7 +478,8 @@ int Driver::admit_locked() {
         const bool fixed = !fixed_.empty() || decl_.n_sigmas > 0;
         const int32_t steps = r.steps ? r.steps : (int32_t)decl_.default_steps;
         const int32_t all = r.strength < 1.0 && !fixed && !r.outfill.w
-                                ? std::max(steps, (int32_t)((double)steps / r.strength))
+                                ? std::max(steps,
+                                           (int32_t)std::min(10000.0, (double)steps / r.strength))
                                 : r.steps;
         if (discrete()) {
             j.sigmas = schedule_discrete(decl_, table_, r.scheduler, all);
@@ -467,19 +498,37 @@ int Driver::admit_locked() {
             sampling.shift_terminal = 0;
             j.sigmas = schedule(sampling, {}, r.steps ? r.steps : 8, j.tokens);
         } else {
+            /* `simple` asked of a model whose own schedule is not off a table (MOSS-Image's or
+             * Qwen-Image 2.1's): ComfyUI's over ModelSamplingDiscreteFlow's 1000 timesteps, as
+             * schedule_flow_beta reads them, without diffusers' shift_terminal stretch unless the
+             * request asked for one. */
+            RadGeneratorDecl sampling = decl_;
+            if (r.scheduler == RAD_GEN_SCHED_SIMPLE && r.scheduler != decl_.default_scheduler &&
+                !sampling.sigma_grid) {
+                sampling.sigma_grid = 1000;
+                sampling.shift_terminal = 0.0;
+            }
+            if (r.shift_terminal >= 0.0) sampling.shift_terminal = r.shift_terminal;
             j.sigmas = r.scheduler == RAD_GEN_SCHED_BETA
-                           ? schedule_flow_beta(decl_, all)
-                           : schedule(decl_, fixed_, all, j.tokens);
+                           ? schedule_flow_beta(decl_, all, j.tokens)
+                           : schedule(sampling, fixed_, all, j.tokens);
             /* ComfyUI's er_sde offsets a schedule that starts at 1 the way its CONST models'
              * offset_first_sigma_for_snr does (a flow model's model_sampling composes with
              * CONST): percent_to_sigma(1e-4), in f64, then f32 -- the schedule's unit. */
             if (r.sampler == RAD_GEN_SAMPLER_ER_SDE && !j.sigmas.empty() && j.sigmas[0] >= 1.0f)
-                j.sigmas[0] = flow_percent_to_sigma(decl_.shift, 1.0e-4);
+                j.sigmas[0] = flow_percent_to_sigma(
+                    flow_shift(decl_, all ? all : (int32_t)decl_.default_steps, j.tokens), 1.0e-4);
+        }
+        if (j.sigmas.size() < 2) {
+            release_kv_locked(j);
+            fail_locked(j, RAD_E_INVAL, "the schedule has no denoising steps");
+            continue;
         }
         if (r.strength < 1.0) {
             const size_t n = j.sigmas.size() - 1;
-            const size_t keep = fixed ? std::max<size_t>(1, (size_t)((double)n * r.strength))
-                                      : std::min<size_t>(n, (size_t)steps);
+            const size_t keep = fixed
+                                    ? std::max<size_t>(1, (size_t)((double)n * r.strength))
+                                    : std::max<size_t>(1, std::min<size_t>(n, (size_t)std::max<int32_t>(steps, 1)));
             j.sigmas.erase(j.sigmas.begin(), j.sigmas.end() - (ptrdiff_t)(keep + 1));
             if (discrete())
                 j.tsteps.erase(j.tsteps.begin(), j.tsteps.end() - (ptrdiff_t)(keep + 1));
@@ -679,7 +728,7 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
         pos[i] = i < T_valid || decl_.pad_positions ? (int32_t)i : 1;
     for (int64_t i = 0; i < T; ++i) {
         int32_t p3[3] = { pos[i], pos[i], pos[i] };
-        if (br.media) br.media->rope.at(i, p3);
+        if (br.media && (i < T_valid || decl_.pad_positions)) br.media->rope.at(i, p3);
         rope[i] = p3[0];
         rope[T + i] = p3[1];
         rope[2 * T + i] = p3[2];
@@ -803,6 +852,7 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
         if (lane_bytes > reg_[R_LANE].bytes) {
             RAD_ERR("image generator: %zu lanes exceed R_LANE staging (%lld bytes)",
                     host_lanes_.size(), (long long)reg_[R_LANE].bytes);
+            fail_locked(j, RAD_E_STATE, "the request's lanes exceed the pass staging buffer");
             return nullptr;
         }
         std::memcpy(hptr<int32_t>(R_LANE), host_lanes_.data(), (size_t)lane_bytes);
@@ -877,7 +927,7 @@ const RadBatch* Driver::build_cond(Job& j, int branch, int step) {
 }
 
 const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     /* Two passes: collect the entries and their rows, then fill the per-entry arrays. */
     struct E { const Job* j; int32_t lane; int branch; };
     std::vector<E> es;
@@ -1115,7 +1165,7 @@ const RadBatch* Driver::build_denoise(const std::vector<int32_t>& take, int step
 }
 
 const RadBatch* Driver::build_decode(int32_t l, bool preview, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     const Lane& ln = lanes_[(size_t)l];
     const Job* j = job_locked(ln.job_id);
     if (!j) return nullptr;

@@ -54,7 +54,7 @@ Scheduler::SerialRow row(uint64_t seq, int32_t card) {
  * size as the coordinate, the request's seed and whether it samples. Cards the plan does not use
  * stay zero, so a row landing on one of them is refused rather than served a stale draw. */
 TEST(the_staged_draw_names_the_plan_entry_on_the_rows_card) {
-    Request a, b, c;
+    Request a, b;
     StepPlan plan;
     plan.e.push_back(entry(&a, 11, 3, 7, false));
     plan.e.push_back(entry(&b, 22, 5, 9, true));
@@ -77,7 +77,6 @@ TEST(the_staged_draw_names_the_plan_entry_on_the_rows_card) {
     /* Card 0 carried no entry: zeroed, so its seq names nothing a row could match. */
     CHECK_EQ(by_card[0].seq, (uint64_t)0);
     CHECK_EQ(by_card[7].seq, (uint64_t)0);
-    (void)c;
 }
 
 /* THE FIRST-DRAFT REGRESSION: a plane sized for fewer slots than the step can use would make every

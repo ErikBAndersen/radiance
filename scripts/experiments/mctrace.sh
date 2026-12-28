@@ -2,7 +2,7 @@
 # MiniCPM5-2B decode under rocprofv3 kernel tracing, mainly for the BLOCKS column: a 2B dense
 # model at tp2 has small N per rank, so a decode GEMM may launch too few workgroups (2048/tile_n
 # on a 64-CU card leaves most of it idle).
-#   N=<decode tokens> OUT=<trace dir> scripts/mctrace.sh
+#   N=<decode tokens> OUT=<trace dir> scripts/experiments/mctrace.sh
 P=8102
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/mctrace.XXXXXX"); trap 'rm -rf "$WORK"' EXIT INT TERM
 M="${M:-$HOME/models/rad/minicpm5-2b-dspark.v2.rad}"

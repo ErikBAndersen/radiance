@@ -147,4 +147,15 @@ TEST(units_pack_into_pieces_within_a_budget_of_words) {
     CHECK(pack_text_units({}, 5).empty());
 }
 
+/* Trailing Unicode whitespace (NBSP U+00A0, ideographic space U+3000) trims symmetrically, and
+ * abbreviations preceded by Unicode whitespace do not falsely split a sentence. */
+TEST(unicode_whitespace_trims_and_preserves_abbreviations) {
+    CHECK(units("\xC2\xA0Hello world.\xC2\xA0", TextSplit::None, true) == Units({ "Hello world." }));
+    CHECK(units("\xE3\x80\x80Hello.\xE3\x80\x80", TextSplit::None, true) == Units({ "Hello." }));
+    CHECK(units("Hi\xC2\xA0" "Dr. Smith. Next", TextSplit::Sentence, true) ==
+          Units({ "Hi\xC2\xA0" "Dr. Smith.", "Next" }));
+    CHECK(units("Hi\xE3\x80\x80" "Mr. Jones. Next", TextSplit::Sentence, true) ==
+          Units({ "Hi\xE3\x80\x80" "Mr. Jones.", "Next" }));
+}
+
 RAD_TEST_MAIN()

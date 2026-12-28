@@ -167,7 +167,7 @@ __global__ __launch_bounds__(kBlockThreads) R3D_WAVES(8) void gemm_i8a8_wmma_ker
                     : [ga] "v"(ga),
                       [t0] "v"(t[0]), [t1] "v"(t[1]), [t2] "v"(t[2]), [t3] "v"(t[3]),
                       [t4] "v"(t[4]), [t5] "v"(t[5]), [t6] "v"(t[6]), [t7] "v"(t[7])
-                    : "v20", "v21");
+                    : "v20", "v21", "memory");
             }
         }
         group_barrier();                      // the next tile's stage must not race this one's reads

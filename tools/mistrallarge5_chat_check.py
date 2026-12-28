@@ -2,7 +2,7 @@
 """Check deploy/chat-templates/mistrallarge5.jinja against mistral_common's v15 rendering.
 
 mistral_common is not installed here, so its v15 path is restated below as a string renderer,
-rule by rule from its source (mistral_common main, read 2026-12-17):
+rule by rule from its source:
 
   normalize.py   InstructRequestNormalizerV15: consecutive same-role messages aggregate (text
                  joined "\\n\\n" across messages, "" across chunks of one message), each system

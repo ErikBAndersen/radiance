@@ -48,16 +48,16 @@
  * with one binary search, making a restrictive state cheap even at the widest node.
  *
  * Refusal. A grammar whose keys cannot be made small within kMaxKeyDepth frames (token reach
- * depends on unbounded parse depth), or whose plan exceeds kMaxCompileWork, kMaxPlanBytes or the
+ * depends on unbounded parse depth), or whose plan exceeds its PlanLimits or the
  * stack-set bound, is refused at compile time, naming the rule where possible, rather than served
  * with slow masks. Grammars from chat templates and the JSON Schema converter are not affected.
  */
 #include "gbnf_internal.h"
 #include "rad_internal.h"
+#include "../util/simd.h"
 
 #include <bit>
 #include <chrono>
-#include <cstring>
 #include <deque>
 #include <iterator>
 #include <mutex>
@@ -151,9 +151,8 @@ static void trie_build(TokenTrie& t, const uint32_t* cps, std::vector<TrieEntry>
                        int32_t unique_over) {
     const uint32_t n = (uint32_t)ents.size();
     /* Sort by a packed key of the first three code points (21 bits each; the terminator is 0, as
-     * is the padding past a shorter sequence, which is exactly the comparison's own rule), and
-     * walk the strings only where the keys tie: a vocabulary's 48k entries nearly all differ
-     * inside three code points, so the sort compares integers where it walked both strings. */
+     * is the padding past a shorter sequence, matching the lexicographic order), and walk the
+     * strings only where the keys tie: most vocabulary entries differ within three code points. */
     {
         struct Keyed { uint64_t key; TrieEntry e; };
         std::vector<Keyed> keyed;
@@ -296,10 +295,14 @@ std::shared_ptr<const VocabIndex> vocab_index_build(const VocabView& v) {
         if (piece.empty() || piece.find('\0') != std::string::npos) continue;
 
         const auto dec = decode_utf8(piece, PartialUtf8{});
-        x->off[(size_t)id]  = (uint32_t)x->cps.size();
         x->tail[(size_t)id] = dec.second;
-        x->cps.insert(x->cps.end(), dec.first.begin(), dec.first.end());
-        ents.push_back({ x->off[(size_t)id], dec.second, id });
+        /* Invalid raw-byte sequences (n_remain < 0) are rejected at every clean-start state, so
+         * omit them from the vocabulary trie; valid continuation pieces still enter resume[]. */
+        if (dec.second.n_remain >= 0) {
+            x->off[(size_t)id] = (uint32_t)x->cps.size();
+            x->cps.insert(x->cps.end(), dec.first.begin(), dec.first.end());
+            ents.push_back({ x->off[(size_t)id], dec.second, id });
+        }
 
         /* Leading continuation bytes and their bits. */
         const size_t len = piece.size();
@@ -368,7 +371,6 @@ public:
         std::vector<uint32_t>           cstk;       /* ctop[i] is stacks[cstk[i]]'s top */
         std::vector<const GbnfElement*> ttop;
         bool                            has_empty = false;
-        size_t                          elems = 0;
         uint64_t                        match_cost = 0;   /* one match_char over every ctop */
 
         bool                            parted = false;
@@ -464,7 +466,6 @@ public:
                 n.match_cost += char_range_len(top);
             }
         }
-        n.elems  = elems;
         n.stacks = std::move(s);
         ids_.emplace(h, id);
         return id;
@@ -871,7 +872,6 @@ struct KeyNode {
     int32_t  up       = -1;
     uint16_t depth    = 1;
     bool     extended = false;
-    bool     can_end  = false;
     int32_t  mask     = -1;
     int32_t  rem      = -1;
     std::vector<std::pair<uint32_t, int32_t>> kids;     /* by class, sorted */
@@ -1138,8 +1138,9 @@ static std::vector<uint32_t> canonical_rules(const Grammar& G, const std::vector
         while (!is_end_of_sequence(&R.elems[alt_end])) ++alt_end;
         const bool two_alts = R.elems[alt_end].type == GRE_ALT &&
                               R.elems[alt_end + 1].type == GRE_END;
-        const bool self_ref = alt_end > a && R.elems[alt_end - 1].type == GRE_RULE_REF &&
-                              R.elems[alt_end - 1].value == r;
+        bool self_ref = false;
+        for (uint32_t i = a; i < alt_end; ++i)
+            if (R.elems[i].type == GRE_RULE_REF && R.elems[i].value == r) { self_ref = true; break; }
         if (two_alts && alt_end > a && !self_ref && !has_token_elem(a, alt_end)) {
             const GbnfElement& last = R.elems[alt_end - 1];
             uint32_t op_end = alt_end, below = kNone;
@@ -1270,11 +1271,11 @@ static void compute_classes(Grammar& G, MaskPlan& P, const std::vector<char>& nu
                 auto ins = ids.emplace(key, (uint32_t)G.rep.size());
                 if (ins.second) {
                     G.rep.push_back(units[u]);
-                    const uint32_t r = umin > 0 && nextc != 0 && lead[nextc] == unit
-                                           ? (run[nextc] + umin >= cap ? cap : run[nextc] + umin)
-                                           : (umin >= cap ? cap : umin);
+                    const uint32_t run_len = umin > 0 && nextc != 0 && lead[nextc] == unit
+                                                 ? (run[nextc] + umin >= cap ? cap : run[nextc] + umin)
+                                                 : (umin >= cap ? cap : umin);
                     lead.push_back(unit);
-                    run.push_back(r);
+                    run.push_back(run_len);
                 }
                 P.cls[units[u]] = ins.first->second;
                 nextc = ins.first->second;
@@ -1609,7 +1610,7 @@ private:
                     const int32_t id = X_.trie.lex[i];
                     if (test_bit(bits_.data(), id)) continue;
                     const PartialUtf8 tail = X_.tail[(size_t)id];
-                    if (i < a + tend && tail.n_remain == 0) continue;
+                    if (i < a + tend && tail.n_remain <= 0) continue;
                     rents_.push_back({ X_.off[(size_t)id] + d, tail, id });
                 }
                 if (rents_.size() > kMaxRemEntries) { too_many = true; break; }
@@ -1654,8 +1655,8 @@ private:
 }  /* namespace */
 
 int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const VocabIndex>& vxp,
-               const std::vector<std::string>* rule_names, MaskPlanPtr* out, PlanStats* stats,
-               std::string* err) {
+               const std::vector<std::string>* rule_names, const PlanLimits& limits,
+               MaskPlanPtr* out, PlanStats* stats, std::string* err) {
     const auto t0 = std::chrono::steady_clock::now();
     MaskPlanPtr pp(new MaskPlan());
     MaskPlan& P = *pp;
@@ -1665,8 +1666,9 @@ int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const 
     PlanStats& st = P.stats;
 
     OpWork work;
-    work.limit = kMaxCompileWork;
+    work.limit = limits.work;
     work.compile = true;
+    work.plan_bytes = limits.bytes;
 
     Grammar G(R, root);
     /* The longest token in code points: how far any mask can see into the grammar. */
@@ -1694,11 +1696,21 @@ int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const 
     std::vector<std::pair<uint32_t, uint32_t>> preds;
 
     P.top_key.assign(G.rep.size(), -1);
-    std::vector<int32_t> todo;
+    std::deque<int32_t> todo;
+    size_t kpos_bytes = 0;
+    auto over_plan_bytes = [&]() {
+        if (err)
+            *err = "the grammar's precomputed masks need more than " +
+                   std::to_string(limits.bytes >> 20) + " MiB" + mask_limit_hint(limits.bytes);
+        return RAD_E_UNSUPPORTED;
+    };
     for (uint32_t c = 1; c < G.rep.size(); ++c) {
         if (G.tops[c].empty()) continue;
         KeyNode k;
         k.cls = c;
+        kpos_bytes += G.tops[c].size() * sizeof(uint32_t);
+        st.bytes += sizeof(KeyNode);
+        if (st.bytes + kpos_bytes > limits.bytes) return over_plan_bytes();
         P.keys.push_back(std::move(k));
         kpos.push_back(std::move(G.tops[c]));
         P.top_key[c] = (int32_t)P.keys.size() - 1;
@@ -1706,8 +1718,9 @@ int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const 
     }
 
     GbnfStack local;
-    for (size_t qi = 0; qi < todo.size(); ++qi) {
-        const int32_t ki = todo[qi];
+    while (!todo.empty()) {
+        const int32_t ki = todo.front();
+        todo.pop_front();
         /* The compile automaton is a memo, dropped between keys (never during a walk) once large.
          * Each key counts as one operation for the growth bound, as each mask does at run time. */
         if (dfa.elems() > kMaxDfaElems) dfa = SetDfa(&R);
@@ -1720,7 +1733,6 @@ int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const 
             local.push_back(&R.elems[G.rep[P.keys[(size_t)k].cls]]);
         preds_of(G, P, kpos[(size_t)ki], &preds, work);
         const bool ends = can_end(G, kpos[(size_t)ki]);
-        P.keys[(size_t)ki].can_end = ends;
         st.max_depth = std::max<size_t>(st.max_depth, P.keys[(size_t)ki].depth);
 
         const int32_t s0 = dfa.intern(GbnfStacks{ local });
@@ -1753,6 +1765,9 @@ int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const 
                 for (; i < preds.size() && preds[i].first == k.cls; ++i)
                     at.push_back(preds[i].second);
                 const uint32_t c = k.cls;
+                kpos_bytes += at.size() * sizeof(uint32_t);
+                st.bytes += sizeof(KeyNode) + sizeof(std::pair<uint32_t, int32_t>);
+                if (st.bytes + kpos_bytes > limits.bytes) return over_plan_bytes();
                 P.keys.push_back(std::move(k));
                 kpos.push_back(std::move(at));
                 const int32_t id = (int32_t)P.keys.size() - 1;
@@ -1760,14 +1775,9 @@ int plan_build(const GbnfRuleSet& R, uint32_t root, const std::shared_ptr<const 
                 todo.push_back(id);
             }
         }
+        kpos_bytes -= kpos[(size_t)ki].size() * sizeof(uint32_t);
         kpos[(size_t)ki] = {};
-        st.bytes += sizeof(KeyNode);
-        if (st.bytes > kMaxPlanBytes) {
-            if (err)
-                *err = "the grammar's precomputed masks need more than " +
-                       std::to_string(kMaxPlanBytes >> 20) + " MiB";
-            return RAD_E_UNSUPPORTED;
-        }
+        if (st.bytes + kpos_bytes > limits.bytes) return over_plan_bytes();
     }
 
     st.keys  = P.keys.size();
@@ -1807,8 +1817,16 @@ static int32_t key_of(const MaskPlan& P, const GbnfStack& S, size_t* depth, OpWo
 static void or_mask(const KeyMask& m, uint32_t* bits, OpWork& work) {
     work.add(m.v.size() / (m.dense ? 8 : 1) + 1);
     if (m.dense) {
+        const size_t n = m.v.size();
+        if (n >= 16 && simd::level() >= simd::kAvx2) {
+            simd::or3_u8(reinterpret_cast<uint8_t*>(bits),
+                         reinterpret_cast<const uint8_t*>(bits),
+                         reinterpret_cast<const uint8_t*>(m.v.data()),
+                         nullptr, n * sizeof(uint32_t));
+            return;
+        }
         const uint32_t* src = m.v.data();
-        for (size_t w = 0, n = m.v.size(); w < n; ++w) bits[w] |= src[w];
+        for (size_t w = 0; w < n; ++w) bits[w] |= src[w];
     } else {
         for (uint32_t id : m.v) bits[id >> 5] |= 1u << (id & 31u);
     }
@@ -1992,7 +2010,7 @@ int plan_fill(const MaskPlan& P, const GbnfStacks& stacks, PartialUtf8 partial, 
     OpWork work;
     SetDfa& dfa = plan_dfa(P, work);
 
-    if (allow_eog)
+    if (allow_eog && partial.n_remain <= 0)
         for (int32_t id : P.vx->eog) set_bit(bitmask, id);
 
     if (partial.n_remain < 0) {

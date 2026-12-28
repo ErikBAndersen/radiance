@@ -8,7 +8,11 @@
 
 namespace {
 
+#if defined(RAD_HIP_STRICT_BUILTINS)
+typedef short  lv_bf162 __attribute__((ext_vector_type(2)));
+#else
 typedef __bf16 lv_bf162 __attribute__((ext_vector_type(2)));
+#endif
 
 constexpr int kThreads = 256, kWaves = 8, kWave = 32, kKC = 512, kCPW = 4;
 

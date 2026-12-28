@@ -208,6 +208,35 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
         }
     }
 
+    /* --prefill-tail-64: what it needs and this deployment lacks, for the warning below. The cut
+     * may cost a prompt one more step, so it is taken only where the interval snapshot it improves
+     * on can lie thousands of tokens back. */
+    constexpr int64_t kTail64Interval = 8192, kTail64Quantum = 16;
+    std::string lacks;
+    if (cfg.prefill_tail_64) {
+        auto need = [&](bool met, const std::string& what) {
+            if (!met) lacks += (lacks.empty() ? "" : "; ") + what;
+        };
+        if (g.checkpoint_interval <= 0 || g.window_ckpt) {
+            need(false, has_linear ? "linear-state checkpoints (--checkpoint-interval is 0)"
+                                   : "linear-state checkpoints (this model keeps no linear state)");
+        } else {
+            need(g.checkpoint_interval >= kTail64Interval,
+                 fmt("a checkpoint interval of at least %lld tokens (--checkpoint-interval "
+                     "resolves to %lld)",
+                     (long long)kTail64Interval, (long long)g.checkpoint_interval));
+            need(g.quantum == kTail64Quantum,
+                 fmt("a chunk quantum of %lld tokens (this model's is %lld)",
+                     (long long)kTail64Quantum, (long long)g.quantum));
+        }
+        need(cfg.prefix_cache, "the prefix cache (--no-prefix-cache is given)");
+        need(!g.exact, "--prefix-resume nearest (it is exact)");
+        need(cfg.prefill_tail_snapshot, "--prefill-tail-snapshot on (it is off)");
+        need(cfg.prefill_span == 1, fmt("--prefill-span 1 (it is %lld)",
+                                        (long long)cfg.prefill_span));
+        g.tail_64 = lacks.empty();
+    }
+
     *out = g;
 
     /* Log the effective chunk length. `plan_chunk` splits at the checkpoint interval first, so
@@ -232,6 +261,8 @@ int chunk_geometry_resolve(const Program& prog, const Config& cfg, ChunkGeometry
                  "run's own chunks and answers bit-identically; a turn re-prefills up to one chunk "
                  "more than --prefix-resume nearest", (long long)g.grid,
                  g.grid_origin > 0 ? fmt(" from %lld", (long long)g.grid_origin).c_str() : "");
+    if (!lacks.empty())
+        RAD_WARN("--prefill-tail-64 does nothing here: it needs %s", lacks.c_str());
     if (cfg.prefill_span > 1) {
         /* What the span does here, said once: the intervals the budget holds can be fewer than
          * the flag asks for, and a model without an interval grid spans nothing. */

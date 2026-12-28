@@ -43,6 +43,7 @@ static bool parse_head_mat_f(const RadTensor* t, int64_t M, int64_t heads, int64
 }
 
 static inline float dsa_ceil_pow2_bits(float x) {
+    if (!(x > 0.0f) || !std::isfinite(x)) return x;
     uint32_t u;
     std::memcpy(&u, &x, 4);
     u = (u + 0x7FFFFFu) & 0x7F800000u;
@@ -181,11 +182,13 @@ int ref_dsa_index_store(const RadArgs* a, RadStream) {
         }
 
         const float sc = dsa_ceil_pow2_bits(amax / 448.0f);
-        const float inv = sc == 0.0f ? 0.0f : 1.0f / sc;
+        const float inv = (sc > 0.0f && std::isfinite(sc)) ? 1.0f / sc : 0.0f;
         const int64_t page = slot / bs, off = slot % bs;
         uint8_t* dst = (uint8_t*)cache->data + page * cp + off * ct;
-        for (int64_t i = 0; i < n; ++i)
-            dst[i] = f32_to_fp8e4m3(std::clamp(row[(size_t)i] * inv, -448.0f, 448.0f));
+        for (int64_t i = 0; i < n; ++i) {
+            const float qv = row[(size_t)i] * inv;
+            dst[i] = f32_to_fp8e4m3(std::isnan(qv) ? qv : std::clamp(qv, -448.0f, 448.0f));
+        }
         std::memcpy(dst + n, &sc, 4);
     }
     return RAD_OK;
@@ -322,7 +325,7 @@ int ref_dsa_token_score(const RadArgs* a, RadStream) {
                     (const uint8_t*)q.data + r * q.stride[0] + head * q.stride[1];
                 float dot = 0.0f;
                 for (int64_t d = 0; d < n; ++d)
-                    dot += rad_fp8e4m3_to_f32(qp[d]) * rad_fp8e4m3_to_f32(kp[d]);
+                    dot += fp8e4m3_lut(qp[d]) * fp8e4m3_lut(kp[d]);
                 const float qsv = ((const float*)qs.data)[r * qs.stride[0] + head * qs.stride[1]];
                 const float gv =
                     ((const float*)gate.data)[r * gate.stride[0] + head * gate.stride[1]];
@@ -391,11 +394,10 @@ int ref_dsa_token_select(const RadArgs* a, RadStream) {
 
     struct Cand {
         uint32_t key;
-        int64_t  tok;
         int32_t  slot;
     };
 
-    REF_PAR_FOR(M * (topk + win))
+    REF_PAR_FOR(M * std::max<int64_t>(topk + win, sc_cols))
     for (int64_t m = 0; m < M; ++m) {
         int64_t seq = -1;
         for (int64_t s = 0; s < seqs; ++s) {
@@ -431,7 +433,7 @@ int ref_dsa_token_select(const RadArgs* a, RadStream) {
                 const int32_t sl = slot_of(t);
                 const float   v  = srow ? srow[t] : 0.0f;
                 const uint32_t k = dsa_key_f32(v, sl);
-                if (k != 0u) live.push_back({ k, t, sl });
+                if (k != 0u) live.push_back({ k, sl });
             }
         }
 
@@ -593,18 +595,18 @@ int ref_mla_attn_sparse(const RadArgs* a, RadStream) {
         if (sinks) {
             const float sk = ldt(sinks, h * sk_ds);
             if (sk > mx) mx = sk;
-            den = ref_exp(sk - mx);
+            den = mx > -INFINITY ? ref_exp(sk - mx) : 0.0f;
         }
         std::vector<float> acc((size_t)L, 0.0f);
         for (size_t i = 0; i < kv_off.size(); ++i) {
-            const float w = ref_exp(scores[i] - mx);
+            const float w = mx > -INFINITY ? ref_exp(scores[i] - mx) : 0.0f;
             den += w;
             const int64_t kb = kv_off[i];
             float s[2] = { 1.0f, 1.0f };
             kv_scales(kb, s);
             for (int64_t c = 0; c < L; ++c) acc[(size_t)c] += w * kv_at(kb, c, s);
         }
-        const float inv = 1.0f / den;
+        const float inv = den > 0.0f ? 1.0f / den : 0.0f;
         for (int64_t c = 0; c < L; ++c) stt(out, obase + c, acc[(size_t)c] * inv);
     }
     return RAD_OK;

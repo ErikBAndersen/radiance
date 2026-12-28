@@ -39,12 +39,16 @@ int parse_floats(const char* s, std::vector<float>* out) {
 }
 
 inline int64_t at_i(const RadTensor* t, int64_t i) {
-    return (int64_t)ld_elem(t->data, t->dtype, i * laststride(t));
+    return ldi(t, offlin(t, i));
 }
 
 float pos_at(const RadTensor* p, int64_t d, int64_t r) {
     const int64_t off = p->rank >= 2 ? d * p->stride[0] + r * p->stride[1] : r * laststride(p);
     return ldt(p, off);
+}
+
+inline int64_t patch_col(int64_t c, int64_t ph, int64_t pw, int64_t p, bool wh) {
+    return c * p * p + (wh ? pw * p + ph : ph * p + pw);
 }
 
 }  /* namespace */
@@ -57,12 +61,18 @@ AVX_KERNEL(rope_split) {
     const int64_t dim = p_int(a, "dim", 0), nd = p_int(a, "n_dims", 0), h0 = p_int(a, "head0", 0);
     const double theta = (double)p_f32(a, "theta", 10000.0f);
     std::vector<float> mx;
-    if (nh <= 0 || hd <= 0 || (hd & 1) || nd <= 0 || dim < (h0 + nh) * hd ||
+    if (nh <= 0 || hd <= 0 || (hd & 1) || nd <= 0 || h0 < 0 || dim < (h0 + nh) * hd ||
+        !(theta > 0.0) || !std::isfinite(theta) ||
         parse_floats(p_str(a, "max", ""), &mx) != (int)nd)
         return RAD_E_SHAPE;
+    for (float v : mx)
+        if (!(v > 0.0f) || !std::isfinite(v)) return RAD_E_SHAPE;
     const int64_t P2 = dim / 2, steps = P2 / nd, pad = P2 - steps * nd, half = hd / 2;
     const int64_t rows = rows_of(X, nh * hd);
-    if (rows <= 0 || P->rank < 1) return RAD_E_SHAPE;
+    if (rows <= 0 || P->rank < 1 ||
+        (P->rank >= 2 ? (P->shape[0] < nd || P->shape[1] < rows)
+                      : (nd != 1 || numel(P) < rows)))
+        return RAD_E_SHAPE;
     std::vector<float> freq((size_t)steps);
     for (int64_t k = 0; k < steps; ++k)
         freq[(size_t)k] = (float)(std::pow(theta, linspace01(k, steps)) * M_PI / 2.0);
@@ -124,13 +134,13 @@ AVX_KERNEL(ltx_guide) {
     if (rows <= 0 || rows_of(Vc, n) < rows || (Vu && rows_of(Vu, n) < rows) ||
         (Vs && rows_of(Vs, n) < rows) || (Vm && rows_of(Vm, n) < rows))
         return RAD_E_SHAPE;
-    const int64_t ss = laststride(Sc);
-    const float gs = ldt(Sc, 0), stg = ldt(Sc, ss), ms = ldt(Sc, 2 * ss), rr = ldt(Sc, 3 * ss);
-    const float sig = ldt(Sh, 0), sig_n = ldt(Sh, laststride(Sh));
+    const float gs = ldt(Sc, offlin(Sc, 0)), stg = ldt(Sc, offlin(Sc, 1));
+    const float ms = ldt(Sc, offlin(Sc, 2)), rr = ldt(Sc, offlin(Sc, 3));
+    const float sig = ldt(Sh, offlin(Sh, 0)), sig_n = ldt(Sh, offlin(Sh, 1));
     const bool use_u = Vu && gs != 1.0f, use_s = Vs && stg != 0.0f, use_m = Vm && ms != 1.0f;
     const float cu = gs - 1.0f, cm = ms - 1.0f;
     const int64_t N = rows * n;
-    std::vector<float> x0c((size_t)N), g((size_t)N);
+    std::vector<float> x0c(rr > 0.0f ? (size_t)N : 0), g((size_t)N);
     auto x0 = [&](const RadTensor* V, int64_t r, int64_t c, float x) {
         return x - keep(ldt(V, rowoff(V, r, n) + c * laststride(V)) * sig);
     };
@@ -143,7 +153,7 @@ AVX_KERNEL(ltx_guide) {
             if (use_u) v = v + keep(cu * (xc - x0(Vu, r, c, x)));
             if (use_s) v = v + keep(stg * (xc - x0(Vs, r, c, x)));
             if (use_m) v = v + keep(cm * (xc - x0(Vm, r, c, x)));
-            x0c[(size_t)(r * n + c)] = xc;
+            if (rr > 0.0f) x0c[(size_t)(r * n + c)] = xc;
             g[(size_t)(r * n + c)] = v;
         }
     float fac = 1.0f, kept = 1.0f;
@@ -179,10 +189,9 @@ AVX_KERNEL(pixel_norm) {
     const RadTensor *X = &a->t[0], *Y = &a->t[1];
     const int64_t n = p_int(a, "n", 0), L = p_int(a, "ileave", 1);
     const float eps = p_f32(a, "eps", 1e-6f), mult = p_f32(a, "mult", 1.0f);
-    const char* fs = p_str(a, "form", "rsqrt");
-    const char* as = p_str(a, "act", "none");
-    const int form = !std::strcmp(fs, "rsqrt") ? 0 : !std::strcmp(fs, "div") ? 1 : -1;
-    const int act = !std::strcmp(as, "none") ? 0 : !std::strcmp(as, "silu") ? 1 : -1;
+    static const char* const kForms[] = { "rsqrt", "div" };
+    static const char* const kActs[] = { "none", "silu" };
+    const int form = p_enum(a, "form", kForms, 2, 0), act = p_enum(a, "act", kActs, 2, 0);
     if (form < 0 || act < 0 || n <= 0 || L <= 0) return RAD_E_INVAL;
     const int64_t rows = rows_of(Y, n * L) * L;
     if (rows <= 0 || rows_of(X, n) < rows) return RAD_E_SHAPE;
@@ -242,8 +251,8 @@ AVX_KERNEL(s2d3d) {
     const int64_t C = p_int(a, "C", 0), st = p_int(a, "st", 1), sh = p_int(a, "sh", 1);
     const int64_t sw = p_int(a, "sw", 1), tpre = p_int(a, "tpre", 0), grp = p_int(a, "group", 1);
     const bool add = p_int(a, "add", 0) != 0;
-    const char* ms = p_str(a, "mode", "copy");
-    const int mode = !std::strcmp(ms, "copy") ? 0 : !std::strcmp(ms, "mean") ? 1 : -1;
+    static const char* const kModes[] = { "copy", "mean" };
+    const int mode = p_enum(a, "mode", kModes, 2, 0);
     if (mode < 0) return RAD_E_INVAL;
     if (C <= 0 || st <= 0 || sh <= 0 || sw <= 0 || tpre < 0 || grp <= 0 || numel(G) < 3)
         return RAD_E_SHAPE;
@@ -283,10 +292,6 @@ AVX_KERNEL(s2d3d) {
 }
 
 /* ------------------------------------------------------------------ pix_patch */
-static inline int64_t patch_col(int64_t c, int64_t ph, int64_t pw, int64_t p, bool wh) {
-    return c * p * p + (wh ? pw * p + ph : ph * p + pw);
-}
-
 AVX_KERNEL(pix_patch) {
     if (!rad_args_have(a, 2)) return RAD_E_INVAL;
     const RadTensor *X = &a->t[0], *Y = &a->t[1];
@@ -297,14 +302,18 @@ AVX_KERNEL(pix_patch) {
     if (H <= 0 || W <= 0 || H % p || W % p || Y->shape[0] != H / p ||
         Y->shape[1] != (W / p) * C * p * p)
         return RAD_E_SHAPE;
-    const int64_t xr = X->stride[0], yr = Y->stride[0];
+    const int64_t xr = X->stride[0], yr = Y->stride[0], xs = laststride(X), ys = laststride(Y);
+    const int64_t py_n = H / p;
     AVX_PARALLEL_FOR_IF(H * W * C >= AVX_PAR_MIN)
-    for (int64_t y = 0; y < H; ++y)
-        for (int64_t x = 0; x < W; ++x)
-            for (int64_t c = 0; c < C; ++c)
-                st_elem(Y->data, Y->dtype,
-                        (y / p) * yr + (x / p) * C * p * p + patch_col(c, y % p, x % p, p, wh),
-                        ldt(X, y * xr + x * C + c));
+    for (int64_t py = 0; py < py_n; ++py)
+        for (int64_t dy = 0; dy < p; ++dy) {
+            const int64_t y = py * p + dy;
+            for (int64_t x = 0; x < W; ++x)
+                for (int64_t c = 0; c < C; ++c)
+                    st_elem(Y->data, Y->dtype,
+                            py * yr + ((x / p) * C * p * p + patch_col(c, dy, x % p, p, wh)) * ys,
+                            ldt(X, y * xr + (x * C + c) * xs));
+        }
     return RAD_OK;
 }
 
@@ -406,26 +415,38 @@ AVX_KERNEL(tile_crop) {
 namespace {
 struct TileStore {
     TileCut cs, ct;
-    int64_t T, H, W, sc, st, nt, ni, nj, hsum, wsum;
+    int64_t T, H, W, sc, st, nt, ni, nj, hsum, wsum, total_rows;
+    std::vector<int64_t> flen, hlen, wlen, offs;
     TileStore(const TileCut& s, const TileCut& t, int64_t T_, int64_t H_, int64_t W_, int64_t sc_,
               int64_t st_)
         : cs(s), ct(t), T(T_), H(H_), W(W_), sc(sc_), st(st_), nt(t.count(T_)), ni(s.count(H_)),
-          nj(s.count(W_)), hsum(0), wsum(0) {
-        for (int64_t i = 0; i < ni; ++i) hsum += cs.len(H, i);
-        for (int64_t j = 0; j < nj; ++j) wsum += cs.len(W, j);
-    }
-    int64_t frames(int64_t kt) const {
-        return st * ct.len(T, kt) - (kt == 0 ? st - 1 : 0);
-    }
-        int64_t offset(int64_t kt, int64_t i, int64_t j) const {
+          nj(s.count(W_)), hsum(0), wsum(0), total_rows(0), flen((size_t)nt), hlen((size_t)ni),
+          wlen((size_t)nj), offs((size_t)(nt * ni * nj)) {
+        for (int64_t i = 0; i < ni; ++i) { hlen[(size_t)i] = cs.len(H, i); hsum += hlen[(size_t)i]; }
+        for (int64_t j = 0; j < nj; ++j) { wlen[(size_t)j] = cs.len(W, j); wsum += wlen[(size_t)j]; }
         int64_t before = 0;
-        for (int64_t q = 0; q < kt; ++q) before += frames(q);
-        int64_t left = 0, above = 0;
-        for (int64_t q = 0; q < j; ++q) left += cs.len(W, q);
-        for (int64_t q = 0; q < i; ++q) above += cs.len(H, q);
-        return sc * sc * (before * hsum * wsum + frames(kt) * (above * wsum + cs.len(H, i) * left));
+        for (int64_t kt = 0; kt < nt; ++kt) {
+            const int64_t fk = st * ct.len(T, kt) - (kt == 0 ? st - 1 : 0);
+            flen[(size_t)kt] = fk;
+            int64_t above = 0;
+            for (int64_t i = 0; i < ni; ++i) {
+                int64_t left = 0;
+                for (int64_t j = 0; j < nj; ++j) {
+                    offs[(size_t)((kt * ni + i) * nj + j)] =
+                        sc * sc * (before * hsum * wsum + fk * (above * wsum + hlen[(size_t)i] * left));
+                    left += wlen[(size_t)j];
+                }
+                above += hlen[(size_t)i];
+            }
+            before += fk;
+        }
+        total_rows = sc * sc * before * hsum * wsum;
     }
-    int64_t rows() const { return offset(nt, 0, 0); }
+    int64_t frames(int64_t kt) const { return flen[(size_t)kt]; }
+    int64_t offset(int64_t kt, int64_t i, int64_t j) const {
+        return offs[(size_t)((kt * ni + i) * nj + j)];
+    }
+    int64_t rows() const { return total_rows; }
 };
 }  /* namespace */
 
@@ -451,7 +472,7 @@ AVX_KERNEL(tile_stitch) {
     const int64_t Et = (ct.tile - ct.stride) * st, xs = laststride(X);
     const uint32_t dt = X->dtype;
     auto R = [&](int64_t kt, int64_t i, int64_t j, int64_t f, int64_t yy, int64_t xx, int64_t c) {
-        const int64_t wp = cs.len(W, j) * sc, hp = cs.len(H, i) * sc;
+        const int64_t wp = ts.wlen[(size_t)j] * sc, hp = ts.hlen[(size_t)i] * sc;
         const int64_t row = ts.offset(kt, i, j) + (f * hp + yy / p) * wp + xx / p;
         return ldt(X, rowoff(X, row, P) + patch_col(c, yy % p, xx % p, p, wh) * xs);
     };
@@ -459,13 +480,13 @@ AVX_KERNEL(tile_stitch) {
         const float wa = (float)(1.0 - (double)k / (double)e), wb = (float)((double)k / (double)e);
         return narrow1(dt, narrow1(dt, keep(va * wa)) + narrow1(dt, keep(vb * wb)));
     };
-        auto S = [&](int64_t kt, int64_t f, int64_t Yp, int64_t Xp, int64_t c) {
+    auto S = [&](int64_t kt, int64_t f, int64_t Yp, int64_t Xp, int64_t c) {
         const int64_t i = std::min(Yp / s, ts.ni - 1), ly = Yp - i * s;
         const int64_t j = std::min(Xp / s, ts.nj - 1), lx = Xp - j * s;
-        const int64_t ha = i > 0 ? cs.len(H, i - 1) * sc * p : 0;
-        const int64_t ev = i > 0 ? std::min(std::min(ha, cs.len(H, i) * sc * p), E) : 0;
-        const int64_t wl = j > 0 ? cs.len(W, j - 1) * sc * p : 0;
-        const int64_t eh = j > 0 ? std::min(std::min(wl, cs.len(W, j) * sc * p), E) : 0;
+        const int64_t ha = i > 0 ? ts.hlen[(size_t)(i - 1)] * sc * p : 0;
+        const int64_t ev = i > 0 ? std::min(std::min(ha, ts.hlen[(size_t)i] * sc * p), E) : 0;
+        const int64_t wl = j > 0 ? ts.wlen[(size_t)(j - 1)] * sc * p : 0;
+        const int64_t eh = j > 0 ? std::min(std::min(wl, ts.wlen[(size_t)j] * sc * p), E) : 0;
         const bool vb = i > 0 && ly < ev, hb = j > 0 && lx < eh;
         float V = R(kt, i, j, f, ly, lx, c);
         if (vb) {
@@ -482,7 +503,7 @@ AVX_KERNEL(tile_stitch) {
         return V;
     };
     uint8_t* yb = (uint8_t*)Y->data;
-    const int64_t yr = Y->stride[0], band = ct.stride * st;
+    const int64_t yr = Y->stride[0], ys = laststride(Y), band = ct.stride * st;
     AVX_PARALLEL_FOR_IF(nf * Hpx * Wpx * C >= AVX_PAR_MIN)
     for (int64_t r = 0; r < nf * Hpx; ++r) {
         const int64_t n = f0 + r / Hpx, Yp = r % Hpx;
@@ -494,10 +515,11 @@ AVX_KERNEL(tile_stitch) {
                 float v = S(kt, f, Yp, Xp, c);
                 if (kt > 0 && f < et)
                     v = mix(S(kt - 1, ts.frames(kt - 1) - et + f, Yp, Xp, c), v, f, et);
-                const float cl = std::min(std::max(v, -1.0f), 1.0f);
+                const float cl = std::isfinite(v) ? std::min(std::max(v, -1.0f), 1.0f)
+                                                  : (v > 0.0f ? 1.0f : -1.0f);
                 float u = narrow1(dt, narrow1(dt, cl / 2.0f) + 0.5f);
-                u = std::min(std::max(u, 0.0f), 1.0f);
-                yb[r * yr + Xp * C + c] = (uint8_t)std::nearbyint(u * 255.0f);
+                u = !(u > 0.0f) ? 0.0f : (u > 1.0f ? 1.0f : u);
+                yb[r * yr + (Xp * C + c) * ys] = (uint8_t)std::nearbyint(u * 255.0f);
             }
     }
     return RAD_OK;
@@ -515,33 +537,39 @@ AVX_KERNEL(stft_logmel) {
         return RAD_E_SHAPE;
     const uint32_t dt = Y->dtype;
     const int64_t pad = nfft - hop, xs = laststride(X), ys = laststride(Y);
+    const bool b_contig = rad_tensor_is_contiguous(B), mb_contig = rad_tensor_is_contiguous(Mb);
     const float floor_v = narrow1(dt, 1e-5f);
     AVX_PARALLEL_FOR_IF(frames * ch * F * nfft >= AVX_PAR_MIN)
-    for (int64_t t = 0; t < frames; ++t)
+    for (int64_t t = 0; t < frames; ++t) {
+        float* const mag = scratch_f32((size_t)F);
         for (int64_t h = 0; h < ch; ++h) {
-            std::vector<float> mag((size_t)F);
             for (int64_t k = 0; k < F; ++k) {
                 float re = 0.0f, im = 0.0f;
                 for (int64_t j = 0; j < nfft; ++j) {
                     const int64_t s = t * hop + j - pad;
                     if (s < 0) continue;
                     const float v = ldt(X, rowoff(X, s, ch) + h * xs);
-                    re += keep(ldt(B, k * nfft + j) * v);
-                    im += keep(ldt(B, (F + k) * nfft + j) * v);
+                    const int64_t ro = k * nfft + j, io = (F + k) * nfft + j;
+                    re += keep(ldt(B, b_contig ? ro : offlin(B, ro)) * v);
+                    im += keep(ldt(B, b_contig ? io : offlin(B, io)) * v);
                 }
                 re = narrow1(dt, re);
                 im = narrow1(dt, im);
-                mag[(size_t)k] = narrow1(dt, std::sqrt(narrow1(dt, narrow1(dt, re * re) +
-                                                                   narrow1(dt, im * im))));
+                mag[k] = narrow1(dt, std::sqrt(narrow1(dt, narrow1(dt, re * re) +
+                                                           narrow1(dt, im * im))));
             }
             const int64_t yb = rowoff(Y, t, ch * nm);
             for (int64_t m = 0; m < nm; ++m) {
                 float s = 0.0f;
-                for (int64_t k = 0; k < F; ++k) s += keep(ldt(Mb, m * F + k) * mag[(size_t)k]);
+                for (int64_t k = 0; k < F; ++k) {
+                    const int64_t mo = m * F + k;
+                    s += keep(ldt(Mb, mb_contig ? mo : offlin(Mb, mo)) * mag[k]);
+                }
                 const float mel = std::max(narrow1(dt, s), floor_v);
                 st_elem(Y->data, dt, yb + (h * nm + m) * ys, std::log(mel));
             }
         }
+    }
     return RAD_OK;
 }
 

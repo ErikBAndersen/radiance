@@ -92,12 +92,13 @@ extern "C" int gen_rad_dflash_conv(const RadArgs* a, RadStream s) {
     if (x->rank != 2 || o->rank != 2 || d->rank < 2) return GEN_NO(RAD_E_SHAPE);
     if (!gen_contig(x) || !gen_contig(o) || !gen_contig(bs)) return GEN_NO(RAD_E_STRIDE);
 
-    /* out must not alias x (the kernel reads x while writing out); nothing downstream checks it. */
-    if (x->data == o->data) return GEN_NO(RAD_E_INVAL);
-
+    /* out must not overlap x (the kernel reads x while writing out); nothing downstream checks it. */
     const long long T = x->shape[0];
     const long long H = x->shape[1];
     if (o->shape[0] != T || o->shape[1] != H) return GEN_NO(RAD_E_SHAPE);
+    const size_t x_bytes = (size_t)T * (size_t)H * 2u;
+    const uintptr_t x_lo = (uintptr_t)x->data, o_lo = (uintptr_t)o->data;
+    if (x_lo < o_lo + x_bytes && o_lo < x_lo + x_bytes) return GEN_NO(RAD_E_INVAL);
 
     /* delta is a slice of the [T, 2, taps, NG] projection: its row pitch (from stride[0]) is
      * 2*taps*NG, not the slice width. */

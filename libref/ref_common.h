@@ -60,6 +60,7 @@ using rad_host::laststride;
 using rad_host::offlin;
 using rad_host::rowoff;
 using rad_host::rows_of;
+using rad_host::rows_pitch;
 using rad_host::band_rows;
 using rad_host::grid_block;
 using rad_host::row_stride;
@@ -104,10 +105,7 @@ inline const Fp8Table kFp8Table;
 static inline float fp8e4m3_lut(uint8_t b) { return kFp8Table.v[b]; }
 
 /* OCP e8m0 block scale: a raw exponent byte, value 2^(e-127). 255 is NaN by definition. */
-static inline float e8m0_to_f32(uint8_t e) {
-    if (e == 0xff) return std::nanf("");
-    return std::ldexp(1.0f, (int)e - 127);
-}
+static inline float e8m0_to_f32(uint8_t e) { return rad_e8m0_to_f32(e); }
 
 /* ================================================================== element access
  * One switch per element, the price of being generic. The GEMM family hoists it with the templated
@@ -293,8 +291,9 @@ static inline bool have(const RadArgs* a, int n) { return rad_args_have(a, n) !=
 #define REF_PAR_FOR_DYN(work) \
     REF_PRAGMA(omp parallel for schedule(dynamic) if((int64_t)(work) >= REF_PAR_MIN))
 #define REF_PAR_REGION(work) REF_PRAGMA(omp parallel if((int64_t)(work) >= REF_PAR_MIN))
-#define REF_FOR     REF_PRAGMA(omp for schedule(static))
-#define REF_FOR_DYN REF_PRAGMA(omp for schedule(dynamic))
+#define REF_FOR        REF_PRAGMA(omp for schedule(static))
+#define REF_FOR_STATIC REF_FOR
+#define REF_FOR_DYN    REF_PRAGMA(omp for schedule(dynamic))
 
 /* ================================================================== per-thread workspace
  * The gated-delta-net ops carry state too big for a stack frame: a [128,128] fp32 recurrent state
@@ -424,10 +423,11 @@ static inline float q8_group(const V& v, int64_t n, float top, const RadTensor* 
                              int64_t qs, bool ue8m0 = false) {
     float amax = 0.0f;
     for (int64_t i = 0; i < n; ++i) { const float m = std::fabs(v(i)); if (m > amax) amax = m; }
-    const float sc = amax > 0.0f
+    float sc = amax > 0.0f
         ? (ue8m0 ? ue8m0_ceil(amax * (1.0f / top)) : amax * (1.0f / top))
         : 1.0f;
-    const float inv = 1.0f / sc;
+    float inv = (sc > 0.0f && std::isfinite(sc)) ? 1.0f / sc : 0.0f;
+    if (!std::isfinite(inv)) { sc = 1.0f; inv = 0.0f; }
     for (int64_t i = 0; i < n; ++i) {
         float c = v(i) * inv;
         if (c >  top) c =  top;
@@ -483,7 +483,9 @@ static inline int64_t ref_row_i8_bytes(int64_t L, int64_t R) {
 }
 static inline float ref_row_i8_col(const void* row, int64_t c, int64_t L) {
     const uint8_t* const d = (const uint8_t*)row;
-    return ((const float*)(d + L))[c >> 7] * (float)((const int8_t*)d)[c];
+    float sc = 0.0f;
+    std::memcpy(&sc, d + L + (c >> 7) * 4, sizeof sc);
+    return sc * (float)((const int8_t*)d)[c];
 }
 static inline void ref_row_unrot(float* v, int64_t L) {
     const RowRot& M = row_rot();

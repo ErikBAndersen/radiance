@@ -23,14 +23,18 @@ int ref_pixtral_rope(const RadArgs* a, RadStream) {
         for (int64_t p = 0; p < M; ++p)
             if (ld_int(rc->dtype, rc->data, r * rc->stride[0] + p * rc->stride[1]) < 0)
                 return RAD_E_INVAL;
+    std::vector<float> inv((size_t)(D / 2));
+    for (int64_t i = 0; i < D / 2; ++i) {
+        const int64_t axis = i / (D / 4), j = i % (D / 4);
+        inv[(size_t)i] = 1.0f / ref_pow(theta, (float)(4 * j + 2 * axis) / D);
+    }
     REF_PAR_FOR(M * H * D)
     for (int64_t p = 0; p < M; ++p) {
         for (int64_t i = 0; i < D / 2; ++i) {
-            const int64_t axis = i / (D / 4), j = i % (D / 4);
+            const int64_t axis = i / (D / 4);
             const float pos =
                 (float)ld_int(rc->dtype, rc->data, axis * rc->stride[0] + p * rc->stride[1]);
-            const float inv = 1.0f / ref_pow(theta, (float)(4 * j + 2 * axis) / D);
-            const float angle = pos * inv;
+            const float angle = pos * inv[(size_t)i];
             const float c = round_dt(x->dtype, ref_cos(angle)),
                         s = round_dt(x->dtype, ref_sin(angle));
             for (int64_t h = 0; h < 2 * H; ++h) {
@@ -155,38 +159,48 @@ int ref_embed_attn(const RadArgs* a, RadStream) {
             return RAD_E_INVAL;
     const float scale = p_f32(a, "scale", 1.0f / std::sqrt((float)D));
     if (!std::isfinite(scale) || !(scale > 0)) return RAD_E_INVAL;
-    REF_PAR_FOR(M * H * D)
-    for (int64_t sh = 0; sh < S * H; ++sh) {
-        const int64_t s = sh / H, h = sh % H, kh = h / G;
-        const int64_t begin = boundary(s), end = boundary(s + 1);
-        float scores[32768], accum[2048];
-        for (int64_t i = begin; i < end; ++i) {
-            const int64_t qb = rowoff(q, i, H * D) + h * D * laststride(q);
-            float maximum = -INFINITY;
-            for (int64_t j = begin; j < end; ++j) {
-                const int64_t kb = rowoff(k, j, H / G * D) + kh * D * laststride(k);
-                float dot = 0;
+    REF_PAR_REGION(M * H * D)
+    {
+        REF_FOR
+        for (int64_t sh = 0; sh < S * H; ++sh) {
+            const int64_t s = sh / H, h = sh % H, kh = h / G;
+            const int64_t begin = boundary(s), end = boundary(s + 1);
+            const int64_t len = end - begin;
+            float* const ws = ws_get((size_t)(len + D));
+            float* const scores = ws;
+            float* const accum = ws + len;
+            for (int64_t i = begin; i < end; ++i) {
+                const int64_t qb = rowoff(q, i, H * D) + h * D * laststride(q);
+                float maximum = -INFINITY;
+                for (int64_t j = begin; j < end; ++j) {
+                    const int64_t kb = rowoff(k, j, H / G * D) + kh * D * laststride(k);
+                    float dot = 0;
+                    for (int64_t d = 0; d < D; ++d)
+                        dot += ldt(q, qb + d * laststride(q)) * ldt(k, kb + d * laststride(k));
+                    const float score = round_dt(q->dtype, round_dt(q->dtype, dot) * scale);
+                    scores[j - begin] = score;
+                    maximum = std::max(maximum, score);
+                }
+                float sum = 0;
+                if (maximum > -INFINITY) {
+                    for (int64_t j = begin; j < end; ++j) {
+                        scores[j - begin] = std::exp(scores[j - begin] - maximum);
+                        sum += scores[j - begin];
+                    }
+                }
+                std::fill_n(accum, D, 0.0f);
+                if (sum > 0.0f) {
+                    for (int64_t j = begin; j < end; ++j) {
+                        const float probability = round_dt(q->dtype, scores[j - begin] / sum);
+                        const int64_t vb = rowoff(v, j, H / G * D) + kh * D * laststride(v);
+                        for (int64_t d = 0; d < D; ++d)
+                            accum[d] += probability * ldt(v, vb + d * laststride(v));
+                    }
+                }
+                const int64_t ob = rowoff(out, i, H * D) + h * D * laststride(out);
                 for (int64_t d = 0; d < D; ++d)
-                    dot += ldt(q, qb + d * laststride(q)) * ldt(k, kb + d * laststride(k));
-                const float score = round_dt(q->dtype, round_dt(q->dtype, dot) * scale);
-                scores[j - begin] = score;
-                maximum = std::max(maximum, score);
+                    stt(out, ob + d * laststride(out), accum[d]);
             }
-            float sum = 0;
-            for (int64_t j = begin; j < end; ++j) {
-                scores[j - begin] = std::exp(scores[j - begin] - maximum);
-                sum += scores[j - begin];
-            }
-            std::fill_n(accum, D, 0.0f);
-            for (int64_t j = begin; j < end; ++j) {
-                const float probability = round_dt(q->dtype, scores[j - begin] / sum);
-                const int64_t vb = rowoff(v, j, H / G * D) + kh * D * laststride(v);
-                for (int64_t d = 0; d < D; ++d)
-                    accum[d] += probability * ldt(v, vb + d * laststride(v));
-            }
-            const int64_t ob = rowoff(out, i, H * D) + h * D * laststride(out);
-            for (int64_t d = 0; d < D; ++d)
-                stt(out, ob + d * laststride(out), accum[d]);
         }
     }
     return RAD_OK;
@@ -222,6 +236,7 @@ int ref_seg_mean_bf16_sum(const RadArgs* a, RadStream) {
     for (int64_t s = 0; s < S; ++s)
         if (at(s) < 0 || at(s + 1) <= at(s) || at(s + 1) > M)
             return RAD_E_INVAL;
+    REF_PAR_FOR(M * N)
     for (int64_t s = 0; s < S; ++s)
         for (int64_t c = 0; c < N; ++c) {
             float sum = 0;
@@ -256,14 +271,15 @@ int ref_ds41_vit_rope2d(const RadArgs* a, RadStream) {
         for (int64_t p = 0; p < M; ++p)
             if (ld_int(rc->dtype, rc->data, r * rc->stride[0] + p * rc->stride[1]) < 0)
                 return RAD_E_INVAL;
+    std::vector<float> inv((size_t)quad);
+    for (int64_t j = 0; j < quad; ++j) inv[(size_t)j] = 1.0f / ref_pow(theta, (float)(2 * j) / (float)rot);
     REF_PAR_FOR(M * rot)
     for (int64_t p = 0; p < M; ++p)
         for (int64_t i = 0; i < rot; ++i) {
             const int64_t axis = i / quad, j = i % quad;
             const float pos = (float)ld_int(rc->dtype, rc->data,
                                             axis * rc->stride[0] + p * rc->stride[1]);
-            const float inv = 1.0f / ref_pow(theta, (float)(2 * j) / (float)rot);
-            const float ang = pos * inv;
+            const float ang = pos * inv[(size_t)j];
             const float c = ref_cos(ang), s = ref_sin(ang);
             /* q is heads [0, H), k is heads [H, 2H); v is untouched. */
             for (int64_t h = 0; h < 2 * H; ++h) {
@@ -296,15 +312,23 @@ int ref_ds41_pack3x3(const RadArgs* a, RadStream) {
     const auto coord = [&](int axis, int64_t p) {
         return ld_int(rc->dtype, rc->data, axis * rc->stride[0] + p * rc->stride[1]);
     };
+    struct Seg { int64_t p, r0, h, w, oh, ow; };
+    std::vector<Seg> segs;
     int64_t r0 = 0;
     for (int64_t p = 0; p < M;) {
         const int64_t h = coord(2, p), w = coord(3, p);
-        if (h <= 0 || w <= 0 || h * w > M - p) return RAD_E_INVAL;
+        if (h <= 0 || w <= 0 || h > (M - p) / w) return RAD_E_INVAL;
         const int64_t oh = (h + K - 1) / K, ow = (w + K - 1) / K;
-        if (r0 + oh * ow > y->shape[0]) return RAD_E_SHAPE;
-        for (int64_t oy = 0; oy < oh; ++oy)
-            for (int64_t ox = 0; ox < ow; ++ox) {
-                const int64_t r = r0 + oy * ow + ox;
+        if (oh > (y->shape[0] - r0) / ow) return RAD_E_SHAPE;
+        segs.push_back({ p, r0, h, w, oh, ow });
+        r0 += oh * ow;
+        p += h * w;
+    }
+    if (r0 != y->shape[0]) return RAD_E_SHAPE;
+    for (const Seg& sg : segs) {
+        for (int64_t oy = 0; oy < sg.oh; ++oy)
+            for (int64_t ox = 0; ox < sg.ow; ++ox) {
+                const int64_t r = sg.r0 + oy * sg.ow + ox;
                 /* `conv2d_unfold` column order: (channel, kernel row, kernel column), so the
                  * block's row is pixel-major over the K x K patches. */
                 for (int64_t j = 0; j < N; ++j)
@@ -313,18 +337,15 @@ int ref_ds41_pack3x3(const RadArgs* a, RadStream) {
                             const int64_t yy = oy * K + dy, xx = ox * K + dx;
                             const int64_t dst =
                                 rowoff(y, r, N * K * K) + (j * K * K + dy * K + dx) * laststride(y);
-                            if (yy < h && xx < w) {
-                                const int64_t src = rowoff(x, p + yy * w + xx, N);
+                            if (yy < sg.h && xx < sg.w) {
+                                const int64_t src = rowoff(x, sg.p + yy * sg.w + xx, N);
                                 stt(y, dst, ldt(x, src + j * laststride(x)));
                             } else {
                                 stt(y, dst, 0.0f);
                             }
                         }
             }
-        r0 += oh * ow;
-        p += h * w;
     }
-    if (r0 != y->shape[0]) return RAD_E_SHAPE;
     return RAD_OK;
 }
 
@@ -345,8 +366,9 @@ int ref_ds41_span_rows(const RadArgs* a, RadStream) {
     const RadTensor* src[3] = { s, nl, e };
     const int64_t row[3] = { 0, 2, 3 };
     for (int k = 0; k < 3; ++k) {
-        const int64_t sb = src[k]->stride[0], yb = rowoff(y, row[k], n);
-        for (int64_t i = 0; i < n; ++i) stt(y, yb + i * laststride(y), ldt(src[k], i * sb));
+        const int64_t yb = rowoff(y, row[k], n);
+        for (int64_t i = 0; i < n; ++i)
+            stt(y, yb + i * laststride(y), ldt(src[k], offlin(src[k], i)));
     }
     return RAD_OK;
 }

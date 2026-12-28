@@ -9,7 +9,6 @@
 #include "llama/common/chat-auto-parser.h"
 #include "llama/common/chat-auto-parser-helpers.h"
 #include "llama/common/json-schema-to-grammar.h"
-#include "shim/log.h"
 
 #include "util/json.h"
 
@@ -20,6 +19,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <unordered_set>
 
 namespace rad {
 
@@ -39,6 +39,111 @@ bool occurs_inside(const std::string& inner, const std::string& outer) {
     return !inner.empty() && outer.size() > inner.size() && outer.find(inner, 1) != std::string::npos;
 }
 
+/* Pre-flight validation for JSON Schema depth and local `#/...` `$ref` expansion before calling
+ * vendor resolve_refs(), avoiding unbounded error target dumps and deep-copy fanout. */
+bool validate_schema_refs(const ojson& schema, std::string* err) {
+    constexpr size_t kMaxSchemaDepth = 512;
+    constexpr size_t kMaxTotalRefs = 4096;
+    constexpr size_t kMaxDistinctRefs = 512;
+    constexpr size_t kMaxRefNodes = 262144;
+    size_t total_refs = 0;
+    size_t copied_nodes = 0;
+    std::unordered_set<std::string> seen;
+
+    auto count_nodes = [&](const ojson& root) -> bool {
+        std::vector<const ojson*> q{ &root };
+        while (!q.empty()) {
+            const ojson* cur = q.back();
+            q.pop_back();
+            if (++copied_nodes > kMaxRefNodes) return false;
+            if (cur->is_object()) {
+                for (auto it = cur->begin(); it != cur->end(); ++it) q.push_back(&it.value());
+            } else if (cur->is_array()) {
+                for (const auto& c : *cur) q.push_back(&c);
+            }
+        }
+        return true;
+    };
+
+    std::vector<std::pair<const ojson*, size_t>> st{ { &schema, 1 } };
+    while (!st.empty()) {
+        const auto [n, d] = st.back();
+        st.pop_back();
+        if (d > kMaxSchemaDepth) {
+            if (err) *err = "the schema nests more than " + std::to_string(kMaxSchemaDepth) +
+                            " levels deep";
+            return false;
+        }
+        if (n->is_object()) {
+            auto rit = n->find("$ref");
+            if (rit != n->end() && rit->is_string()) {
+                if (++total_refs > kMaxTotalRefs) {
+                    if (err) *err = "the schema contains too many $ref entries";
+                    return false;
+                }
+                const std::string& ref = rit->get_ref<const std::string&>();
+                if (ref.size() >= 2 && ref[0] == '#' && ref[1] == '/') {
+                    if (seen.insert(ref).second) {
+                        if (seen.size() > kMaxDistinctRefs) {
+                            if (err) *err = "the schema contains too many distinct $ref targets";
+                            return false;
+                        }
+                        const ojson* target = &schema;
+                        size_t pos = 2;
+                        for (;;) {
+                            const size_t slash = ref.find('/', pos);
+                            const std::string sel =
+                                slash == std::string::npos ? ref.substr(pos)
+                                                           : ref.substr(pos, slash - pos);
+                            if (target->is_object()) {
+                                auto tit = target->find(sel);
+                                if (tit == target->end()) {
+                                    if (err) *err = "unresolved schema $ref: " + ref;
+                                    return false;
+                                }
+                                target = &tit.value();
+                            } else if (target->is_array()) {
+                                if (sel.empty()) {
+                                    if (err) *err = "unresolved schema $ref: " + ref;
+                                    return false;
+                                }
+                                size_t idx = 0;
+                                bool ok = true;
+                                for (char ch : sel) {
+                                    if (ch < '0' || ch > '9') { ok = false; break; }
+                                    const size_t digit = (size_t)(ch - '0');
+                                    if (idx > (~size_t(0) - digit) / 10) { ok = false; break; }
+                                    idx = idx * 10 + digit;
+                                    if (idx >= target->size()) { ok = false; break; }
+                                }
+                                if (!ok || idx >= target->size()) {
+                                    if (err) *err = "unresolved schema $ref: " + ref;
+                                    return false;
+                                }
+                                target = &(*target)[idx];
+                            } else {
+                                if (err) *err = "unresolved schema $ref: " + ref;
+                                return false;
+                            }
+                            if (slash == std::string::npos) break;
+                            pos = slash + 1;
+                        }
+                        if (!count_nodes(*target)) {
+                            if (err) *err = "schema $ref expansion exceeds node limit";
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                for (auto it = n->begin(); it != n->end(); ++it) st.push_back({ &it.value(), d + 1 });
+            }
+        } else if (n->is_array()) {
+            for (const auto& c : *n) st.push_back({ &c, d + 1 });
+        }
+    }
+    return true;
+}
+
 /* Two delimiters an automaton scanning for both cannot report in start order: one begins or
  * occurs inside the other. */
 bool confusable(const std::string& a, const std::string& b) {
@@ -55,6 +160,12 @@ int refuse(std::string* why, const std::string& s) {
 /* A byte that begins a bare word or a JSON value, or is the object's own punctuation. */
 bool object_byte(unsigned char c) {
     return c == 0 || std::isalnum(c) || is_ws(c) || std::strchr("-+._'\"{}[],:", (int)c) != nullptr;
+}
+
+/* A call that is itself a JSON object, `{"name": "NAME", "arguments": {...}}`: its own brace ends
+ * it, and is looked for only once the argument object has closed. */
+bool outer_brace_ends_call(const ChatFormat& f) {
+    return f.name_prefix[0] == '{' && trim_ws(f.call_end) == "}";
 }
 
 /* Checks an argument object against how chatparse.cpp reads it. Where a key or value may begin,
@@ -81,6 +192,7 @@ int object_check(const ChatFormat& f, std::string* why) {
     const std::string cc = trim_ws(f.call_close), ce = trim_ws(f.call_end);
     for (const std::string* s : { &cc, &ce }) {
         if (s->empty()) continue;
+        if (s == &ce && outer_brace_ends_call(f)) continue;
         for (char c : *s)
             if (std::strchr(",:{}[]\"", c))
                 return refuse(why, "the call's close " + show(*s) + " holds " +
@@ -159,16 +271,15 @@ int content_close_check(const ChatFormat& f, std::string* why) {
     return RAD_OK;
 }
 
-/* Does the template write an argument's value on lines of its own? Then one newline at each end
- * is the tags' (ChatFormat::value_newlines). A template that writes it flush against its tags
- * (`<arg_value>VALUE</arg_value>`) leaves those newlines to the value; reading them as the tags'
- * would drop a written file's last line break. A render that fails counts as own lines. */
-bool value_on_own_lines(const common_chat_template& tmpl, const ChatFormat& c) {
-    static const char* const kValue = "RADIANCE_VALUE_PROBE";
+constexpr const char* kProbeValue = "RADIANCE_VALUE_PROBE";
+
+/* A conversation that ends in `n` calls, each probe(arg=kProbeValue), as the template writes it. */
+std::string render_probe_calls(const common_chat_template& tmpl, int n) {
     ojson call = { { "id", "call_0" }, { "type", "function" } };
-    call["function"] = { { "name", "probe" }, { "arguments", { { "arg", kValue } } } };
+    call["function"] = { { "name", "probe" }, { "arguments", { { "arg", kProbeValue } } } };
     ojson reply = { { "role", "assistant" }, { "content", "" } };
-    reply["tool_calls"] = ojson::array({ call });
+    reply["tool_calls"] = ojson::array();
+    for (int i = 0; i < n; ++i) reply["tool_calls"].push_back(call);
     ojson params = { { "type", "object" } };
     params["properties"]["arg"]["type"] = "string";
     ojson tool = { { "type", "function" } };
@@ -177,9 +288,89 @@ bool value_on_own_lines(const common_chat_template& tmpl, const ChatFormat& c) {
     template_params tp;
     tp.messages = ojson::array({ ojson{ { "role", "user" }, { "content", "hi" } }, reply });
     tp.tools = ojson::array({ tool });
-    const std::string r = autoparser::apply_template(tmpl, tp);
-    const std::string flush = c.arg_name_suffix + c.arg_value_prefix + kValue + c.arg_value_suffix;
+    return autoparser::apply_template(tmpl, tp);
+}
+
+/* Does the template write an argument's value on lines of its own? Then one newline at each end
+ * is the tags' (ChatFormat::value_newlines). A template that writes it flush against its tags
+ * (`<arg_value>VALUE</arg_value>`) leaves those newlines to the value; reading them as the tags'
+ * would drop a written file's last line break. A render that fails counts as own lines. */
+bool value_on_own_lines(const common_chat_template& tmpl, const ChatFormat& c) {
+    const std::string r = render_probe_calls(tmpl, 1);
+    const std::string flush = c.arg_name_suffix + c.arg_value_prefix + kProbeValue +
+                              c.arg_value_suffix;
     return r.find(flush) == std::string::npos;
+}
+
+std::string without_ws(std::string s) {
+    s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return is_ws((unsigned char)c); }),
+            s.end());
+    return s;
+}
+
+/* A call written as one JSON object, `{"name": "NAME", "arguments": {...}}` (Hermes and Qwen3
+ * inside `<tool_call>` tags, Llama 3 with none), is a call of the object family: the text around
+ * the name up to the arguments is its name tag, and the outer object's brace closes it. The
+ * analysis finds the fields but not how they are spelled, and the grammar writes them as the
+ * template does, so they are read from a rendered call. `c` has call_open and call_close; sets
+ * the rest. Returns why not, or empty. */
+std::string json_object_call(const common_chat_template& tmpl, ChatFormat* c) {
+    static const std::string kName = "probe", kValue = kProbeValue;
+    std::string r = render_probe_calls(tmpl, 1);
+    const std::string shape = "the template writes each call as a JSON object other than "
+                              "{\"name\": NAME, KEY: {arguments}}";
+    const size_t v = r.rfind(kValue);
+    const size_t n = v == std::string::npos ? v : r.rfind(kName, v);
+    const size_t o = n == std::string::npos ? n : r.rfind('{', n);
+    if (o == std::string::npos) return shape;
+    const size_t a = r.find('{', n);
+    if (a >= v) return shape;
+    c->name_prefix = r.substr(o, n - o);
+    c->name_suffix = r.substr(n + kName.size(), a - n - kName.size());
+    const std::string key = without_ws(c->name_suffix);   /* `","KEY":` */
+    if (without_ws(c->name_prefix) != "{\"name\":\"" || key.size() < 6 ||
+        key.compare(0, 3, "\",\"") != 0 || key.compare(key.size() - 2, 2, "\":") != 0 ||
+        key.substr(3, key.size() - 5).find_first_of("\"\\,:") != std::string::npos ||
+        without_ws(r.substr(a, v - a)) != "{\"arg\":\"")
+        return shape;
+    size_t at = v + kValue.size();
+    auto next = [&] {
+        while (at < r.size() && is_ws((unsigned char)r[at])) ++at;
+        return at < r.size() ? r[at++] : '\0';
+    };
+    if (next() != '"' || next() != '}' || next() != '}') return shape;
+    c->call_end = "}";
+    if (!c->call_open.empty()) {
+        const char tail_ch = next();
+        const size_t close_pos = tail_ch ? at - 1 : r.size();
+        c->call_close = trim_ws(c->call_close);
+        if (!trim_ws(r.substr(0, o)).ends_with(trim_ws(c->call_open)) ||
+            close_pos + c->call_close.size() > r.size() ||
+            r.compare(close_pos, c->call_close.size(), c->call_close) != 0)
+            return "the template writes more than " + show(c->call_open) + " and " +
+                   show(c->call_close) + " around a call";
+        return {};
+    }
+    /* Without tags, calls must follow each other with nothing between them. A template that
+     * takes one call at a time refuses two, or renders the first. */
+    r = render_probe_calls(tmpl, 2);
+    const size_t first_v = r.find(kValue);
+    const size_t second = r.rfind(kValue);
+    if (first_v == std::string::npos || second == std::string::npos || second <= first_v)
+        return {};
+    size_t first_end = first_v + kValue.size();
+    auto next2 = [&] {
+        while (first_end < r.size() && is_ws((unsigned char)r[first_end])) ++first_end;
+        return first_end < r.size() ? r[first_end++] : '\0';
+    };
+    if (next2() != '"' || next2() != '}' || next2() != '}') return shape;
+    const size_t n2 = r.rfind(kName, second);
+    const size_t o2 = n2 == std::string::npos ? n2 : r.rfind('{', n2);
+    if (o2 == std::string::npos || o2 < first_end) return shape;
+    const std::string between = r.substr(first_end, o2 - first_end);
+    if (!trim_ws(between).empty())
+        return "the template writes " + show(between) + " between two calls";
+    return {};
 }
 
 }  /* namespace */
@@ -252,9 +443,11 @@ int chat_format_check(const ChatFormat& f, std::string* why) {
                                       &f.call_close, &f.name_prefix, &f.name_suffix,
                                       &f.call_end, &f.arg_prefix, &f.arg_name_suffix,
                                       &f.arg_value_prefix, &f.arg_value_suffix }) {
-            if (!d->empty() && confusable(so, trim_ws(*d)))
+            const std::string td = trim_ws(*d);
+            if (td.empty()) continue;
+            if (confusable(so, td))
                 return no("section_open " + show(so) + " overlaps delimiter " + show(*d));
-            if (!d->empty() && confusable(sc, trim_ws(*d)))
+            if (confusable(sc, td))
                 return no("section_close " + show(sc) + " overlaps delimiter " + show(*d));
         }
     }
@@ -489,9 +682,15 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
         const bool calls = t.format.mode != autoparser::tool_format::NONE &&
                            a.jinja_caps.supports_tool_calls;
         std::string refuse;
+        const bool json_calls = calls && t.format.mode == autoparser::tool_format::JSON_NATIVE;
         if (calls) {
-            if (t.format.mode == autoparser::tool_format::JSON_NATIVE)
-                refuse = "the template writes each call as a JSON object";
+            if (json_calls && t.format.tools_array_wrapped)
+                refuse = "the template writes its calls as a JSON array";
+            else if (json_calls && !t.format.section_start.empty())
+                refuse = "the template writes its calls, each a JSON object, in one section " +
+                         show(t.format.section_start);
+            else if (json_calls && !t.format.id_field.empty())
+                refuse = "the template writes a call id";
             else if (t.format.mode == autoparser::tool_format::TAG_WITH_JSON)
                 refuse = "the template writes a call's arguments as one JSON object inside a tag";
             else if (t.call_id.pos != autoparser::call_id_position::NONE)
@@ -515,6 +714,10 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
             c.arg_name_suffix  = t.arguments.name_suffix;
             c.arg_value_prefix = t.arguments.value_prefix;
             c.arg_value_suffix = t.arguments.value_suffix;
+            if (json_calls) {
+                c.args_form = ChatArgs::Object;
+                refuse = json_object_call(tmpl, &c);
+            }
             /* A name the per-call opener itself opens, with no tag of its own around it
              * (GLM's `<tool_call>NAME<arg_key>`): the opener is the name's prefix and the
              * per-call close the call's own, so the name ends at the first argument or close. */
@@ -526,7 +729,7 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
             }
             c.string_value     = ChatValue::Cdata;
             c.other_value      = ChatValue::Json;
-            c.value_newlines   = value_on_own_lines(tmpl, c);
+            c.value_newlines   = !json_calls && value_on_own_lines(tmpl, c);
             /* The section or per-call opener both triggers the lazy grammar and ends an
              * unclosed reasoning block. A format with neither gets no grammar and no break,
              * since its calls open with the name prefix, which a model also writes in prose. */
@@ -536,9 +739,11 @@ int chat_format_from_template(const std::string& jinja, const std::string& bos,
                 c.triggers.push_back(marker);
                 if (c.has_reasoning()) c.reasoning_breaks.push_back(marker);
             }
-            std::string bad;
-            if (chat_format_check(c, &bad) == RAD_OK) f = std::move(c);
-            else refuse = bad;
+            if (refuse.empty()) {
+                std::string bad;
+                if (chat_format_check(c, &bad) == RAD_OK) f = std::move(c);
+                else refuse = bad;
+            }
         }
         if (!refuse.empty()) *tools_refused = refuse;
     } catch (const std::exception& e) {
@@ -612,7 +817,8 @@ std::vector<std::string> chat_format_markers(const ChatFormat& f) {
                                   &f.arg_value_prefix, &f.arg_json_value_prefix,
                                   &f.arg_value_suffix, &f.object_string_open,
                                   &f.object_string_close, &f.message_open,
-                                  &f.content_close }) {
+                                  &f.content_close, &f.call_channel_open,
+                                  &f.call_channel_close }) {
         const std::string t = trim_ws(*s);
         if (!t.empty() && std::find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
     }
@@ -802,6 +1008,10 @@ std::string until_pattern(const std::vector<std::string>& delims) {
  * document. Nothing references them (the schema's own rules constrain), but they are emitted so
  * the output compares byte for byte with the vendored grammar. */
 void add_json_rules(const common_grammar_builder& b, uint8_t mask = COMMON_SCHEMA_TYPE_ALL) {
+    static constexpr const char* kJsonBool   = "(\"true\" | \"false\") space";
+    static constexpr const char* kJsonNull   = "\"null\" space";
+    static constexpr const char* kJsonNumber =
+        "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") [+-]? [0-9]+)? space";
     /* json-object and json-array reference json-value, which pulls in every json-* rule. */
     const bool structured =
         mask == COMMON_SCHEMA_TYPE_ALL ||
@@ -809,10 +1019,9 @@ void add_json_rules(const common_grammar_builder& b, uint8_t mask = COMMON_SCHEM
     if (structured) {
         b.add_rule("json-array", "\"[\" space (\"]\" | json-value (\",\" space json-value)* space "
                                  "\"]\") space");
-        b.add_rule("json-bool", "(\"true\" | \"false\") space");
-        b.add_rule("json-null", "\"null\" space");
-        b.add_rule("json-number", "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") "
-                                  "[+-]? [0-9]+)? space");
+        b.add_rule("json-bool", kJsonBool);
+        b.add_rule("json-null", kJsonNull);
+        b.add_rule("json-number", kJsonNumber);
         b.add_rule("json-object", "\"{\" space (\"}\" | json-string space \":\" space json-value "
                                   "(space \",\" space json-string space \":\" space json-value)* "
                                   "space \"}\") space");
@@ -822,13 +1031,9 @@ void add_json_rules(const common_grammar_builder& b, uint8_t mask = COMMON_SCHEM
                                  "json-null");
         return;
     }
-    if (mask & COMMON_SCHEMA_TYPE_BOOLEAN)
-        b.add_rule("json-bool", "(\"true\" | \"false\") space");
-    if (mask & COMMON_SCHEMA_TYPE_NULL)
-        b.add_rule("json-null", "\"null\" space");
-    if (mask & COMMON_SCHEMA_TYPE_NUMBER)
-        b.add_rule("json-number", "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ((\"e\" | \"E\") "
-                                  "[+-]? [0-9]+)? space");
+    if (mask & COMMON_SCHEMA_TYPE_BOOLEAN) b.add_rule("json-bool", kJsonBool);
+    if (mask & COMMON_SCHEMA_TYPE_NULL)    b.add_rule("json-null", kJsonNull);
+    if (mask & COMMON_SCHEMA_TYPE_NUMBER)  b.add_rule("json-number", kJsonNumber);
     /* COMMON_SCHEMA_TYPE_INTEGER alone adds no named rule: the vendored generator writes it inline. */
 }
 
@@ -843,8 +1048,8 @@ void add_object_rules(const common_grammar_builder& b, const ChatFormat& f) {
                                  until_pattern({ f.object_string_close }) + " " +
                                  gbnf_format_literal(f.object_string_close));
     else
-        b.add_rule("obj-string", "\"\\\"\" ( [^\"\\\\] | \"\\\\\" ( [\"\\\\/ bfnrt] | \"u\" "
-                                 "[0-9a-fA-F]{4} ) )* \"\\\"\"");
+        b.add_rule("obj-string", "\"\\\"\" ( [^\"\\\\\\x00-\\x1F] | \"\\\\\" ( [\"\\\\/bfnrt] | "
+                                 "\"u\" [0-9a-fA-F]{4} ) )* \"\\\"\"");
     b.add_rule("obj-number", "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ([eE] [+-]? [0-9]+)?");
     /* A dialect with its own strings also admits Python-quoted `'...'` values, which Gemma 4
      * writes for arguments it was given as JSON. Without this the model takes the next allowed
@@ -921,6 +1126,27 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                           : "a tool call is required, but there are no tools this format can call";
         return RAD_E_INVAL;
     }
+    if (has_tools) {
+        for (const auto& tool : tools) {
+            if (!chat_function_tool(tool)) continue;
+            const auto& fn = tool.at("function");
+            if (fn.contains("parameters") && !validate_schema_refs(fn.at("parameters"), why))
+                return RAD_E_INVAL;
+        }
+    }
+    if (has_rf && !validate_schema_refs(*req.json_schema, why)) return RAD_E_INVAL;
+    auto resolve_all_refs = [&](const common_grammar_builder& b) {
+        for (const auto& tool : tools) {
+            if (!chat_function_tool(tool)) continue;
+            const auto& fn = tool.at("function");
+            auto schema = fn.contains("parameters") ? fn.at("parameters") : ojson::object();
+            b.resolve_refs(schema);
+        }
+        if (has_rf) {
+            auto schema = *req.json_schema;
+            b.resolve_refs(schema);
+        }
+    };
     if (f.harmony()) {
         if (!has_rf && !req.require_call) return RAD_OK;
         try {
@@ -945,16 +1171,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 }
             }
             out->text = build_grammar([&](const common_grammar_builder& b) {
-                for (const auto& tool : tools) {
-                    if (!chat_function_tool(tool)) continue;
-                    const auto& fn = tool.at("function");
-                    auto schema = fn.contains("parameters") ? fn.at("parameters") : ojson::object();
-                    b.resolve_refs(schema);
-                }
-                if (has_rf) {
-                    auto schema = *req.json_schema;
-                    b.resolve_refs(schema);
-                }
+                resolve_all_refs(b);
                 add_json_rules(b);
                 G until_end = leaf(until_pattern({ "<|end|>" }));
                 G analysis = seq({ lit("<|channel|>analysis<|message|>"), until_end, lit("<|end|>"),
@@ -999,9 +1216,14 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
     /* Unconstrained: no response format, no call required, and no trigger to arm a lazy call
      * grammar. A format without triggers (a plugin that runs unconstrained, or a template whose
      * calls open with a bare name) still gets the whole-reply grammar when tool_choice requires a
-     * call or names a tool: that grammar is active from the first token, so nothing has to find a
-     * trigger in the model's text, and without it the choice is silently ignored. */
-    if (!has_rf && !req.require_call && !(has_tools && !f.triggers.empty())) return RAD_OK;
+     * call or names a tool, or when tools are declared on a call-channel format (call_channel_open
+     * with no lazy triggers): that grammar is active from the first token (non-lazy), so nothing
+     * has to find a trigger in the model's text, and tool channels and invoke names stay bound to
+     * declared tools. */
+    const bool auto_channels = has_tools && !has_rf && !req.require_call &&
+                               !f.call_channel_open.empty() && f.triggers.empty();
+    if (!has_rf && !req.require_call && !(has_tools && !f.triggers.empty()) && !auto_channels)
+        return RAD_OK;
 
     const std::string opener = f.call_open.empty() ? f.name_prefix : f.call_open;
     std::vector<std::string> breaks;
@@ -1009,25 +1231,21 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
 
     try {
         out->text = build_grammar([&](const common_grammar_builder& b) {
-            for (const auto& tool : tools) {
-                if (!chat_function_tool(tool)) continue;
-                const auto& fn = tool.at("function");
-                auto schema = fn.contains("parameters") ? fn.at("parameters") : ojson::object();
-                b.resolve_refs(schema);
-            }
-            if (has_rf) {
-                auto schema = *req.json_schema;
-                b.resolve_refs(schema);
-            }
+            resolve_all_refs(b);
 
+            auto prompt_prefix = [&]() {
+                std::string gp = req.generation_prompt;
+                if (f.has_reasoning() && !f.reasoning_open.empty()) {
+                    const std::string open = f.message_open + f.reasoning_open;
+                    const size_t at = gp.find(open);
+                    if (at != std::string::npos) gp = gp.substr(0, at);
+                }
+                return gp;
+            };
             /* A grammar that is the whole reply starts where the generation prompt does, so the
              * prompt's assistant prefix and the reasoning block come first. */
             auto whole_reply = [&]() {
-                std::string gp = req.generation_prompt;
-                if (f.has_reasoning() && !f.reasoning_open.empty()) {
-                    const size_t at = gp.find(f.reasoning_open);
-                    if (at != std::string::npos) gp = gp.substr(0, at);
-                }
+                const std::string gp = prompt_prefix();
                 std::vector<G> root{ gp.empty() ? eps() : lit(gp), space() };
                 /* A reasoning block's message opens with the format's message header. */
                 ChatFormat rf = f;
@@ -1052,8 +1270,13 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             }
 
             /* The lazy call grammar: only what follows a trigger. */
-            const std::string name_end = f.arg_name_suffix.empty() ? f.arg_value_prefix
-                                                                   : f.arg_name_suffix;
+            std::vector<std::string> name_ends;
+            if (!f.arg_name_suffix.empty()) {
+                name_ends.push_back(f.arg_name_suffix);
+            } else {
+                name_ends.push_back(f.arg_value_prefix);
+                if (f.typed_tags()) name_ends.push_back(f.arg_json_value_prefix);
+            }
             /* A text value: to its suffix, or, where values sit on lines of their own (Qwen's
              * format) and the request takes several calls, over any suffix too (value-text,
              * below). With one call allowed, a value that could run on over its suffix could
@@ -1067,7 +1290,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
              * to call otherwise repeats the named one (Muse Glimmer, named get_time and asked
              * for the weather, called it for up to a dozen made-up time zones). */
             const bool parallel = req.parallel_tool_calls && req.only_tool.empty();
-            const bool widen = f.value_newlines && parallel && !req.require_call;
+            const bool widen = f.value_newlines && parallel && !req.require_call && !auto_channels;
             const std::string value_text = widen ? "value-text" : "until-suffix";
             std::vector<G> choices;
             std::vector<std::string> names;   /* the tools a call may name, in order */
@@ -1107,9 +1330,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 for (const auto& [pname, pschema] : properties.items()) {
                     /* An optional argument no value satisfies (`false`, or the `not` of an
                      * always-true schema, e.g. Arktype or TypeBox `never`) gets no arm; a model
-                     * that writes it reaches the undeclared arm. The template path does the same
-                     * (vendor/patches/0012, 0014). A required one goes through the schema and is
-                     * refused there by name. */
+                     * that writes it reaches the undeclared arm, matching the template path. A
+                     * required one goes through the schema and is refused there by name. */
                     if (!required.count(pname) && info.unsatisfiable(pschema)) continue;
                     const uint8_t types = f.other_value == ChatValue::Json
                                               ? info.allowed_types(pschema)
@@ -1169,7 +1391,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                                                    lit(f.arg_json_value_prefix) })
                                            : lit(f.arg_value_prefix);
                     G arm = wrap(seq({ wrap(seq({ lit(f.arg_prefix),
-                                                  wrap(leaf(until_pattern({ name_end }))),
+                                                  wrap(leaf(until_pattern(name_ends))),
                                                   lit(f.arg_name_suffix) })),
                                        tag, wrap(rule_ref(value_text)),
                                        wrap(lit(f.arg_value_suffix)) }));
@@ -1196,12 +1418,12 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 return;
             }
             if (json_rules != COMMON_SCHEMA_TYPE_NONE) add_json_rules(b, json_rules);
-            if (!choices.empty() && f.object_args()) {
+            if (f.object_args()) {
                 add_object_rules(b, f);
-            } else if (!choices.empty()) {
+            } else {
                 std::string value = until_pattern({ f.arg_value_suffix });
                 if (f.string_value == ChatValue::Cdata && f.value_newlines) {
-                    const bool separator = f.value_newlines &&
+                    const bool separator =
                         f.arg_value_suffix.front() != '\n' &&
                         f.arg_value_suffix.compare(0, 2, "\r\n") != 0;
                     value = "(\"<![CDATA[\" " + until_pattern({ "]]>" }) +
@@ -1240,26 +1462,34 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             }
             if (!f.section_open.empty())
                 calls = seq({ lit(f.section_open), space(), calls, space(), lit(f.section_close) });
-            /* Calls that are messages of their own, in a reply that must call: the reply runs on
-             * a declared tool's channel from its first message on. Reasoning, if it reasons, runs
-             * to the boundary between messages (it cannot close into the answer's channel, where
-             * a section is text, or open commentary); then a tool's header and its section, and
-             * for parallel calls more of the same, one message each. */
-            const bool channels = req.require_call && !f.call_channel_open.empty();
+            /* Calls that are messages of their own, in a reply that must call or on a call-channel
+             * format under tool_choice "auto": each tool call runs on a declared tool's channel
+             * header followed by its call section, and for parallel calls more of the same, one
+             * message each. */
+            const bool channels = (req.require_call || auto_channels) && !f.call_channel_open.empty();
             std::string boundary;
             if (channels) {
                 boundary = f.reasoning_close.substr(0, f.reasoning_close.size() -
                                                            f.content_open.size());
-                std::vector<G> heads;
-                for (const std::string& n : names)
-                    heads.push_back(lit(f.call_channel_open + n + f.call_channel_close));
-                const G head = alt(heads);
-                const G section = calls;
+                /* Pair each tool's channel header with its own invoke rule so a declared channel
+                 * header cannot smuggle a different tool's invoke body. */
+                std::vector<G> paired;
+                paired.reserve(names.size());
+                for (size_t i = 0; i < names.size(); ++i) {
+                    G body = choices[i];
+                    if (!f.call_open.empty())
+                        body = seq({ lit(f.call_open), space(), body, space(), lit(f.call_close) });
+                    if (!f.section_open.empty())
+                        body = seq({ lit(f.section_open), space(), body, space(),
+                                     lit(f.section_close) });
+                    paired.push_back(seq({ lit(f.call_channel_open + names[i] + f.call_channel_close),
+                                           space(), body }));
+                }
+                const G one_msg = alt(paired);
                 calls = parallel
-                            ? seq({ head, space(), section,
-                                    rep(seq({ space(), lit(boundary), head, space(), section }),
-                                        0, -1) })
-                            : seq({ head, space(), section });
+                            ? seq({ one_msg,
+                                    rep(seq({ space(), lit(boundary), one_msg }), 0, -1) })
+                            : one_msg;
             }
             b.add_rule("tool-call", render(calls));
             if (req.require_call) {
@@ -1267,11 +1497,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                  * so the reply stops at the last call's closer. */
                 std::vector<G> root;
                 if (channels) {
-                    std::string gp = req.generation_prompt;
-                    if (f.has_reasoning() && !f.reasoning_open.empty()) {
-                        const size_t at = gp.find(f.reasoning_open);
-                        if (at != std::string::npos) gp = gp.substr(0, at);
-                    }
+                    const std::string gp = prompt_prefix();
                     root = { gp.empty() ? eps() : lit(gp), space() };
                     if (f.has_reasoning() && req.extract_reasoning && !f.reasoning_open.empty())
                         root.push_back(opt(seq({ optspace(f.reasoning_open),
@@ -1282,6 +1508,28 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 }
                 root.push_back(rule_ref("tool-call"));
                 b.add_rule("root", render(seq(std::move(root))));
+            } else if (auto_channels) {
+                /* Whole-reply non-lazy grammar for call-channel formats under tool_choice "auto":
+                 * optional reasoning / commentary channels followed by either an unconstrained
+                 * user reply on content_open or declared tool call(s) on their own channels. */
+                const std::string gp = prompt_prefix();
+                std::vector<G> root{ gp.empty() ? eps() : lit(gp), space() };
+                std::vector<G> pre_heads;
+                if (!f.reasoning_open.empty()) pre_heads.push_back(optspace(f.reasoning_open));
+                const std::string commentary =
+                    f.call_channel_open + "commentary" + f.call_channel_close;
+                if (commentary != f.reasoning_open && commentary != f.content_open)
+                    pre_heads.push_back(optspace(commentary));
+                if (!pre_heads.empty()) {
+                    G pre_msg = seq({ alt(std::move(pre_heads)),
+                                      wrap(leaf(until_pattern({ boundary }))),
+                                      lit(boundary), space() });
+                    root.push_back(rep(pre_msg, 0, -1));
+                }
+                G user_reply = seq({ optspace(f.content_open),
+                                     wrap(leaf(until_pattern({ boundary }))) });
+                root.push_back(alt({ user_reply, rule_ref("tool-call") }));
+                b.add_rule("root", render(seq(std::move(root))));
             } else {
                 b.add_rule("root", "tool-call");
             }
@@ -1290,7 +1538,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
         if (why) *why = e.what();
         return RAD_E_INVAL;
     }
-    out->lazy = !has_rf && !req.require_call;
+    out->lazy = !has_rf && !req.require_call && !auto_channels;
     if (out->lazy) out->trigger_words = f.triggers;
     return RAD_OK;
 }

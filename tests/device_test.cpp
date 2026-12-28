@@ -66,10 +66,24 @@ template <class T> struct DevBuf {
 
 /* Deterministic filler, so a torn copy shows up as a mismatch at a known index. */
 void fill(uint8_t* p, int64_t n, uint32_t seed) {
-    uint32_t x = seed | 1u;
-    for (int64_t i = 0; i < n; ++i) {
-        x = x * 1664525u + 1013904223u;
-        p[i] = (uint8_t)(x >> 24);
+    /* Counter-based 64-bit mixer: prefix-consistent across lengths, independent across words so
+     * multi-GiB paging buffers fill at memory bandwidth instead of serial LCG latency. */
+    const uint64_t base = ((uint64_t)(seed | 1u) * 0x9e3779b97f4a7c15ull) ^ 0xbf58476d1ce4e5b9ull;
+    auto mix = [base](uint64_t idx) -> uint64_t {
+        uint64_t z = base + idx * 0x9e3779b97f4a7c15ull;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        return z ^ (z >> 31);
+    };
+    const int64_t words = n >> 3;
+    for (int64_t w = 0; w < words; ++w) {
+        const uint64_t v = mix((uint64_t)w);
+        std::memcpy(p + (w << 3), &v, sizeof(v));
+    }
+    const int64_t rem = n & 7;
+    if (rem > 0) {
+        const uint64_t v = mix((uint64_t)words);
+        std::memcpy(p + (words << 3), &v, (size_t)rem);
     }
 }
 
@@ -1645,38 +1659,39 @@ TEST(a_ranged_copy_refuses_what_the_cards_kernel_cannot_copy) {
  * must return while the pusher is still running, with every pair issued before it landed. */
 TEST(stream_sync_returns_while_another_thread_keeps_issuing) {
     const int64_t piece = 64 << 10;
-    const int64_t slots = 4096;          /* more pairs than the ring holds, so a slot is retired
-                                          * before the pusher writes it again */
+    const int64_t kMaxPairs = 100000;
     Stream st;
     DevBuf<uint8_t> a(piece, RAD_MEM_HOST_PINNED);
     DevBuf<uint8_t> b(piece, RAD_MEM_HOST_PINNED);
-    DevBuf<uint32_t> seq(slots * 4, RAD_MEM_HOST_PINNED);
-    DevBuf<uint32_t> last(64, RAD_MEM_HOST_PINNED);
-    REQUIRE(a && b && seq && last);
+    DevBuf<uint32_t> seq(kMaxPairs * 4, RAD_MEM_HOST_PINNED);
+    DevBuf<uint32_t> done(kMaxPairs * 4, RAD_MEM_HOST_PINNED);
+    REQUIRE(a && b && seq && done);
     std::memset(a, 1, (size_t)piece);
-    last[0] = 0;
+    std::memset(done, 0, (size_t)(kMaxPairs * 4));
     std::atomic<bool> stop{ false }, running{ true };
     std::atomic<int64_t> pushed{ 0 };
     std::thread pusher([&] {
         /* Bounded, so a sync that waits for an empty queue fails the checks below instead of
-         * hanging: the pusher gives up after 100k pairs. */
-        for (int64_t k = 1; !stop.load() && k <= 100000; ++k) {
-            seq[k % slots] = (uint32_t)k;
+         * hanging: the pusher gives up after kMaxPairs pairs. Each pair writes its own slot in
+         * `done` once so reading `done[before - 1]` after rad_stream_sync never races later pairs. */
+        for (int64_t k = 1; !stop.load(std::memory_order_acquire) && k <= kMaxPairs; ++k) {
+            seq[k - 1] = (uint32_t)k;
             if (rad_memcpy_async(b, a, piece, st.s) < 0) break;
-            if (rad_memcpy_async(last, seq + k % slots, 4, st.s) < 0) break;
-            pushed.store(k);
+            if (rad_memcpy_async(done + (k - 1), seq + (k - 1), 4, st.s) < 0) break;
+            pushed.store(k, std::memory_order_release);
         }
-        running.store(false);
+        running.store(false, std::memory_order_release);
     });
-    while (pushed.load() < 2048 && running.load()) std::this_thread::yield();
+    while (pushed.load(std::memory_order_acquire) < 2048 && running.load(std::memory_order_acquire))
+        std::this_thread::yield();
     int while_running = 0, behind = 0;
     for (int i = 0; i < 10; ++i) {
-        const int64_t before = pushed.load();
+        const int64_t before = pushed.load(std::memory_order_acquire);
         CHECK_OK(rad_stream_sync(st.s));
-        while_running += running.load();
-        behind += (int64_t)*(volatile uint32_t*)last.p < before;
+        while_running += running.load(std::memory_order_acquire);
+        behind += (before > 0 && done[before - 1] != (uint32_t)before);
     }
-    stop.store(true);
+    stop.store(true, std::memory_order_release);
     pusher.join();
     CHECK_OK(rad_stream_sync(st.s));
     CHECK_EQ(while_running, 10);
@@ -2435,6 +2450,10 @@ struct Paged {
             return -2;
         }
         const uint8_t* got = static_cast<const uint8_t*>(h);
+        if (std::memcmp(got, want.data(), (size_t)n) == 0) {
+            rad_dev_free(h, RAD_MEM_HOST_PINNED);
+            return -1;
+        }
         int64_t first = -1, count = 0;
         for (int64_t i = 0; i < n; ++i)
             if (got[(size_t)i] != want[(size_t)i]) {
@@ -3255,6 +3274,189 @@ TEST(a_stalled_engine_trips_stuck_ms_while_another_advances) {
     rad_stream_destroy(sb);
     rad::dev_engine_ready.store(saved_ready, std::memory_order_release);
     rad::dev_stuck_exit_ms.store(saved_exit, std::memory_order_release);
+}
+
+TEST(failed_event_record_behind_full_gate_does_not_deadlock) {
+    if (!need_host_backend()) return;
+    Stream st;
+    DevBuf<uint8_t> buf(64, RAD_MEM_DEVICE);
+    REQUIRE(buf);
+    Event ev;
+    REQUIRE(ev.e);
+
+    /* First verify a previously completed event stays completed when a later record fails. */
+    REQUIRE_EQ(rad_event_record(ev.e, st.s), RAD_OK);
+    REQUIRE_EQ(rad_event_sync(ev.e), RAD_OK);
+    CHECK_EQ(rad_event_query(ev.e), 1);
+
+    void* gate = nullptr;
+    REQUIRE_EQ(rad_stream_gate(st.s, &gate), RAD_OK);
+    while (rad_memset_async(buf, 0x11, 64, st.s) == RAD_OK) {}
+    CHECK_EQ(rad_event_record(ev.e, st.s), RAD_E_STATE);
+    /* Must NOT stay permanently pending or deadlock rad_event_sync. */
+    CHECK_EQ(rad_event_query(ev.e), 1);
+    CHECK_EQ(rad_event_sync(ev.e), RAD_OK);
+
+    /* Same check for a fresh never-recorded event. */
+    Event fresh;
+    REQUIRE(fresh.e);
+    CHECK_EQ(rad_event_record(fresh.e, st.s), RAD_E_STATE);
+    CHECK_EQ(rad_event_query(fresh.e), 1);
+    CHECK_EQ(rad_event_sync(fresh.e), RAD_OK);
+
+    CHECK_OK(rad_gate_open(gate));
+    CHECK_OK(rad_stream_sync(st.s));
+}
+
+TEST(memcpy_self_still_validates_arguments) {
+    Stream st;
+    DevBuf<uint8_t> buf(64, RAD_MEM_HOST_PINNED);
+    REQUIRE(buf);
+    CHECK_EQ(rad_memcpy_async(nullptr, nullptr, 16, st.s), RAD_E_INVAL);
+    CHECK_EQ(rad_memcpy_async(buf, buf, -1, st.s), RAD_E_INVAL);
+    CHECK_EQ(rad_memcpy_async(buf, buf, 16, nullptr), RAD_E_INVAL);
+    CHECK_EQ(rad_memcpy_async(buf, buf, 16, st.s), RAD_OK);
+    CHECK_EQ(rad_memcpy_async(nullptr, nullptr, 0, st.s), RAD_OK);
+
+    CHECK_EQ(rad_memcpy_2d_async(nullptr, 16, nullptr, 16, 16, 2, st.s), RAD_E_INVAL);
+    CHECK_EQ(rad_memcpy_2d_async(buf, 8, buf, 8, 16, 2, st.s), RAD_E_INVAL);
+    CHECK_EQ(rad_memcpy_2d_async(buf, 16, buf, 16, 16, 2, nullptr), RAD_E_INVAL);
+    CHECK_EQ(rad_memcpy_2d_async(buf, 16, buf, 16, 16, 2, st.s), RAD_OK);
+    CHECK_OK(rad_stream_sync(st.s));
+}
+
+TEST(converting_copy_rejects_misaligned_bases_and_pitches) {
+    Stream st;
+    DevBuf<uint8_t> a(4096, RAD_MEM_HOST_PINNED);
+    DevBuf<uint8_t> b(4096, RAD_MEM_HOST_PINNED);
+    REQUIRE(a && b);
+    /* Misaligned f32 source base / pitch */
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 64, RAD_BF16, a + 2, 128, RAD_F32, 16, 2, st.s),
+             RAD_E_INVAL);
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 64, RAD_BF16, a, 130, RAD_F32, 16, 2, st.s),
+             RAD_E_INVAL);
+    /* Misaligned bf16 destination base / pitch */
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b + 1, 64, RAD_BF16, a, 128, RAD_F32, 16, 2, st.s),
+             RAD_E_INVAL);
+    CHECK_EQ(rad_memcpy_2d_cvt_async(b, 65, RAD_BF16, a, 128, RAD_F32, 16, 2, st.s),
+             RAD_E_INVAL);
+    CHECK_OK(rad_stream_sync(st.s));
+}
+
+TEST(vmem_overflow_ranges_do_not_wrap) {
+    if (!need_vmem()) return;
+    const int64_t g = rad::VMem::granularity();
+    rad::VMem vm;
+    CHECK_EQ(vm.reserve(INT64_MAX, g), RAD_E_INVAL);
+    REQUIRE_EQ(vm.reserve(2 * g, g), RAD_OK);
+    REQUIRE_EQ(vm.commit(0, g), RAD_OK);
+    CHECK(!vm.is_committed(g, INT64_MAX));
+    CHECK(!vm.is_committed(INT64_MAX, g));
+    CHECK_EQ(vm.commit(g, INT64_MAX), RAD_OK);
+    CHECK_EQ(vm.committed(), 2 * g);
+    CHECK_EQ(vm.decommit(g, INT64_MAX), RAD_OK);
+    CHECK_EQ(vm.committed(), g);
+    CHECK(vm.is_committed(0, g));
+    CHECK(!vm.is_committed(g, g));
+}
+
+TEST(vmem_swap_partial_mremap_failure_preserves_first_mapping) {
+    if (!need_host_backend() || !need_vmem_host()) return;
+    const int64_t g = rad::VMem::granularity();
+    const auto* be = rad::active_backend();
+    void* a = be->vmem_reserve(g, g);
+    REQUIRE(a != nullptr);
+    REQUIRE_EQ(be->vmem_commit(a, g), RAD_OK);
+    fill((uint8_t*)a, g, 0xABCD1234u);
+    std::vector<uint8_t> expected((size_t)g);
+    std::memcpy(expected.data(), a, (size_t)g);
+
+    /* Reserve and immediately unmap a range so mremap(b -> a) fails after mremap(a -> t). */
+    void* hole = be->vmem_reserve(g, g);
+    REQUIRE(hole != nullptr);
+    be->vmem_release(hole, g);
+
+    CHECK(be->vmem_swap(a, hole, g) < 0);
+    /* a must still be mapped with its exact original bytes intact. */
+    CHECK_EQ(std::memcmp(a, expected.data(), (size_t)g), 0);
+
+    CHECK_EQ(be->vmem_decommit(a, g), RAD_OK);
+    be->vmem_release(a, g);
+}
+
+TEST(directfile_read_covering_and_unaligned_credit_progress) {
+    const std::string path = temp_path("dio_prog");
+    const int64_t A = DirectFile::alignment();
+    const int64_t total = 2 * A + 333;
+    DirectFile f;
+    REQUIRE_EQ(f.open(path.c_str(), RAD_DIO_READ | RAD_DIO_WRITE | RAD_DIO_CREATE | RAD_DIO_TRUNC |
+                                    RAD_DIO_ALLOW_BUFFERED), RAD_OK);
+    std::vector<uint8_t> src((size_t)total);
+    fill(src.data(), total, 0x55AA1234u);
+    REQUIRE_EQ(f.write_at(src.data(), 0, total), RAD_OK);
+
+    const uint64_t p0 = rad::dio_progress.load(std::memory_order_relaxed);
+    uint8_t slice[500] = {};
+    REQUIRE_EQ(f.read_at(slice, 100, sizeof slice), RAD_OK);
+    CHECK_EQ(std::memcmp(slice, src.data() + 100, sizeof slice), 0);
+    const uint64_t p1 = rad::dio_progress.load(std::memory_order_relaxed);
+    CHECK(p1 > p0);
+
+    DevBuf<uint8_t> buf(3 * A, RAD_MEM_HOST_PINNED);
+    REQUIRE(buf);
+    REQUIRE_EQ(f.read_covering(buf, 0, 3 * A, total), RAD_OK);
+    CHECK_EQ(std::memcmp(buf, src.data(), (size_t)total), 0);
+    const uint64_t p2 = rad::dio_progress.load(std::memory_order_relaxed);
+    CHECK(p2 >= p1 + (uint64_t)total);
+
+    f.close();
+    ::unlink(path.c_str());
+}
+
+TEST(page_out_full_disk_write_clears_dirty_and_vmem_spill_counts_once) {
+    if (!need_host_backend() || !need_vmem_host()) return;
+    const std::string dir = rad::fmt("./rad_page_fix_%d", (int)getpid());
+    ::mkdir(dir.c_str(), 0700);
+    constexpr int kOwner = 7711;
+    const int64_t g = rad::VMem::granularity();
+    {
+        rad::EngineScope es(kOwner, "page-fix-test");
+        DevBuf<uint8_t> buf(g, RAD_MEM_DEVICE);
+        REQUIRE(buf);
+        fill(buf, g, 0x11223344u);
+        rad::dev_page_seal(buf, 0, g);
+
+        /* Park to host, restore (keeps kAtShadow), mark dirty, drop host copy, park to disk. */
+        rad::PageOut out_host;
+        out_host.host_budget = g;
+        REQUIRE_EQ(rad::dev_page_out(kOwner, out_host, nullptr), RAD_OK);
+        REQUIRE_EQ(rad::dev_page_in(kOwner, nullptr, true), RAD_OK);
+
+        buf[0] ^= 0xFF;
+        rad::dev_page_invalidate(buf, 4096);
+        CHECK_EQ(rad::dev_page_drop_copies(kOwner), g);
+
+        rad::PageOut out_disk;
+        out_disk.host_budget = 0;
+        out_disk.dir = dir;
+        REQUIRE_EQ(rad::dev_page_out(kOwner, out_disk, nullptr), RAD_OK);
+        REQUIRE_EQ(rad::dev_page_in(kOwner, nullptr, true), RAD_OK);
+        /* Full disk write cleared dirty bits so chunk now has an exact clean disk copy. */
+        CHECK_EQ(rad::dev_page_uncopied(kOwner), (int64_t)0);
+
+        /* Elastic VMem spill must count bytes only on the first spill, not repeated calls. */
+        rad::VMem vm;
+        REQUIRE_EQ(vm.reserve(g, g), RAD_OK);
+        REQUIRE_EQ(vm.commit(0, g), RAD_OK);
+        fill((uint8_t*)vm.base(), g, 0x99887766u);
+        Stream st;
+        REQUIRE_EQ(vm.page_out(st.s, false), g);
+        CHECK_EQ(rad::dev_page_spill(kOwner, dir), g);
+        CHECK_EQ(rad::dev_page_spill(kOwner, dir), (int64_t)0);
+        REQUIRE_EQ(vm.page_in(st.s), RAD_OK);
+    }
+    (void)rad::dev_page_trim_scratch();
+    ::rmdir(dir.c_str());
 }
 
 RAD_TEST_MAIN_HOST_KARGS()

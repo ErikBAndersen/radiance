@@ -1,5 +1,5 @@
 /* diagnose.cpp -- see diag/diagnose.h. */
-#include "diagnose.h"
+#include "diag/diagnose.h"
 
 #include "diag/diag.h"
 
@@ -39,12 +39,18 @@ uint64_t StepRing::copy_since(uint64_t from, std::vector<StepRecord>* out) const
 
 /* ================================================================== statistics */
 
+namespace {
+
 /* Nearest rank: the smallest sample with at least p of the samples at or below it. No
  * interpolation, so every reported value is one that was measured. */
-static size_t nearest_rank(size_t n, double p) {
+size_t nearest_rank(size_t n, double p) {
     const size_t k = (size_t)std::ceil(p * (double)n);
     return k == 0 ? 0 : std::min(k - 1, n - 1);
 }
+
+double round3(double x) { return std::round(x * 1000.0) / 1000.0; }
+
+}  /* namespace */
 
 Quantiles quantiles(std::vector<double> v) {
     Quantiles q;
@@ -68,19 +74,16 @@ json to_json(const Quantiles& q) {
         for (const char* k : { "min", "p50", "p90", "p99", "max", "mean" }) j[k] = nullptr;
         return j;
     }
-    auto r = [](double x) { return std::round(x * 1000.0) / 1000.0; };
-    j["min"] = r(q.min);
-    j["p50"] = r(q.p50);
-    j["p90"] = r(q.p90);
-    j["p99"] = r(q.p99);
-    j["max"] = r(q.max);
-    j["mean"] = r(q.mean);
+    j["min"] = round3(q.min);
+    j["p50"] = round3(q.p50);
+    j["p90"] = round3(q.p90);
+    j["p99"] = round3(q.p99);
+    j["max"] = round3(q.max);
+    j["mean"] = round3(q.mean);
     return j;
 }
 
 namespace {
-
-double round3(double x) { return std::round(x * 1000.0) / 1000.0; }
 
 /* A ratio that has no denominator is not a number to report. */
 json ratio(double num, double den) {
@@ -226,16 +229,14 @@ json phase_report(const PhaseInput& in) {
 
     /* ---- requests: what a client of this phase saw ---- */
     int ok = 0, stopped = 0;
-    int64_t tokens = 0, drafted = 0, accepted = 0, cached = 0;
+    int64_t tokens = 0, cached = 0;
     std::vector<double> ttft_ms, queue_ms, stream_tps, prefill_tps;
-    int64_t first_min = INT64_MAX, last_max = INT64_MIN, first_max = INT64_MIN;
+    int64_t first_min = INT64_MAX, last_max = INT64_MIN;
     for (const RequestTiming& r : in.requests) {
         ok += r.ok;
         stopped += r.stopped;
         cached += r.cached;
         tokens += r.tokens;
-        drafted += r.drafted;
-        accepted += r.accepted;
         if (r.admitted_ns >= 0 && r.first_ns >= 0) {
             ttft_ms.push_back((double)(r.first_ns - r.admitted_ns) / 1e6);
             if (r.start_ns >= 0) queue_ms.push_back((double)(r.admitted_ns - r.start_ns) / 1e6);
@@ -245,10 +246,7 @@ json phase_report(const PhaseInput& in) {
         }
         if (r.first_ns >= 0 && r.last_ns > r.first_ns && r.tokens > 1)
             stream_tps.push_back((double)(r.tokens - 1) * 1e9 / (double)(r.last_ns - r.first_ns));
-        if (r.first_ns >= 0) {
-            first_min = std::min(first_min, r.first_ns);
-            first_max = std::max(first_max, r.first_ns);
-        }
+        if (r.first_ns >= 0) first_min = std::min(first_min, r.first_ns);
         if (r.last_ns >= 0) last_max = std::max(last_max, r.last_ns);
     }
     json req;
@@ -282,10 +280,12 @@ json phase_report(const PhaseInput& in) {
     /* THE AGGREGATE DECODE RATE: every token after each stream's own first, over the span from the
      * earliest first token to the last token. The first tokens are left out because they are the
      * prefill's; a stream whose first token came late lowers the rate, as it would for a client. */
-    if (in.kind == PhaseKind::Decode && first_max > INT64_MIN && last_max > first_max) {
+    if (in.kind == PhaseKind::Decode && first_min < INT64_MAX && last_max > first_min) {
         int64_t after_first = 0;
         for (const RequestTiming& r : in.requests) after_first += std::max<int64_t>(r.tokens - 1, 0);
-        req["aggregate_tok_s"] = round3((double)after_first * 1e9 / (double)(last_max - first_min));
+        req["aggregate_tok_s"] = after_first > 0
+            ? json(round3((double)after_first * 1e9 / (double)(last_max - first_min)))
+            : json(nullptr);
     } else {
         req["aggregate_tok_s"] = nullptr;
     }
@@ -513,9 +513,11 @@ json conditions_report(const Facts& f, const RunFacts& r, const std::vector<Find
     return c;
 }
 
+namespace {
+
 /* A tree's leaves keyed by their JSON Pointer ("/cards/0/power_cap_w"); an empty array or object
  * is a leaf of its own, so a field that became empty still differs. */
-static void flatten_into(const json& v, const std::string& at, json* out) {
+void flatten_into(const json& v, const std::string& at, json* out) {
     if (v.is_object() && !v.empty()) {
         for (auto it = v.begin(); it != v.end(); ++it) flatten_into(it.value(), at + "/" + it.key(), out);
     } else if (v.is_array() && !v.empty()) {
@@ -524,6 +526,8 @@ static void flatten_into(const json& v, const std::string& at, json* out) {
         (*out)[at] = v;
     }
 }
+
+}  /* namespace */
 
 json conditions_differences(const json& now, const json& base) {
     json out = json::array();
@@ -548,6 +552,36 @@ json conditions_differences(const json& now, const json& base) {
             out.push_back(json{ { "field", it.key() }, { "now", nullptr }, { "baseline", it.value() } });
     return out;
 }
+
+namespace {
+
+const json& empty_array() {
+    static const json k = json::array();
+    return k;
+}
+
+const json& empty_object() {
+    static const json k = json::object();
+    return k;
+}
+
+const json& field_array(const json& obj, const char* key) {
+    if (obj.is_object()) {
+        const auto it = obj.find(key);
+        if (it != obj.end() && it->is_array()) return *it;
+    }
+    return empty_array();
+}
+
+const json& field_object(const json& obj, const char* key) {
+    if (obj.is_object()) {
+        const auto it = obj.find(key);
+        if (it != obj.end() && it->is_object()) return *it;
+    }
+    return empty_object();
+}
+
+}  /* namespace */
 
 json stability_report(const json& rep, double max_spread_pct) {
     struct Point { const char* section; const char* key; std::vector<const char*> metrics; };
@@ -574,22 +608,20 @@ json stability_report(const json& rep, double max_spread_pct) {
                                  { "median", m["median"] }, { "min", m["min"] }, { "max", m["max"] },
                                  { "runs", sum.value("runs", json()) } });
     };
-    if (rep.contains("categories") && rep["categories"].is_array())
-        for (const json& c : rep["categories"])
-            for (const json& p : c.value("prompts_summary", json::array()))
-                for (const char* m : kDecode)
-                    look("categories " + c.value("category", std::string("?")) + " #" + p["prompt"].dump(),
-                         p.value("summary", json()), m);
+    for (const json& c : field_array(rep, "categories"))
+        for (const json& p : field_array(c, "prompts_summary"))
+            for (const char* m : kDecode)
+                look("categories " + c.value("category", std::string("?")) + " #" + p["prompt"].dump(),
+                     field_object(p, "summary"), m);
     for (const Point& p : kPoints) {
-        if (!rep.contains(p.section) || !rep[p.section].is_array()) continue;
-        for (const json& x : rep[p.section]) {
+        for (const json& x : field_array(rep, p.section)) {
             const std::string point = std::string(p.section) + " " +
                                       (x[p.key].is_string() ? x[p.key].get<std::string>() : x[p.key].dump());
-            for (const char* m : p.metrics) look(point, x.value("summary", json()), m);
+            for (const char* m : p.metrics) look(point, field_object(x, "summary"), m);
         }
     }
     if (rep.contains("interference") && rep["interference"].is_object())
-        look("interference", rep["interference"].value("summary", json()), "arrival_ttft_ms");
+        look("interference", field_object(rep["interference"], "summary"), "arrival_ttft_ms");
     json j;
     j["threshold_pct"] = max_spread_pct;
     j["judged"] = judged;
@@ -614,7 +646,7 @@ json thermal_report(const json& rep) {
         if (!run.is_object() || !run.contains("cards") || !run["cards"].is_object()) return;
         const json& cs = run["cards"];
         for (const char* side : { "start", "end" })
-            for (const json& c : cs.value(side, json::array())) {
+            for (const json& c : field_array(cs, side)) {
                 Card& k = cards[c.value("bdf", std::string("?"))];
                 const double t = temp(c);
                 if (std::isfinite(t)) (std::strcmp(side, "start") == 0 ? k.start : k.end).push_back(t);
@@ -626,11 +658,11 @@ json thermal_report(const json& rep) {
             }
     };
     for (const char* sec : { "categories", "concurrency", "prefill" })
-        if (rep.contains(sec) && rep[sec].is_array())
-            for (const json& p : rep[sec])
-                for (const json& r : p.value("runs", json::array())) take(r);
+        for (const json& p : field_array(rep, sec))
+            for (const json& r : field_array(p, "runs")) take(r);
     if (rep.contains("interference") && rep["interference"].is_object())
-        for (const json& r : rep["interference"].value("runs", json::array())) take(r.value("phase", json()));
+        for (const json& r : field_array(rep["interference"], "runs"))
+            take(field_object(r, "phase"));
 
     auto range = [](const std::vector<double>& v) -> json {
         if (v.empty()) return nullptr;
@@ -711,7 +743,7 @@ int compare_outputs(const json& now, const json& base, json* out, std::string* w
              * show beyond a binomial one, and a drop is that z below -3. */
             auto pooled = [](const json& p) {
                 int64_t n = 0, k = 0;
-                for (const json& r : p.value("runs", json::array()))
+                for (const json& r : field_array(p, "runs"))
                     if (r.contains("counters")) {
                         n += r["counters"].value("draft_tokens", (int64_t)0);
                         k += r["counters"].value("draft_accepted", (int64_t)0);
@@ -720,11 +752,11 @@ int compare_outputs(const json& now, const json& base, json* out, std::string* w
             };
             std::vector<double> diffs;
             {
-                const json& ra = pa.value("runs", json::array());
-                const json& rb = (*pb).value("runs", json::array());
+                const json& ra = field_array(pa, "runs");
+                const json& rb = field_array(*pb, "runs");
                 for (size_t r = 0; r < std::min(ra.size(), rb.size()); ++r) {
-                    const json da = ra[r].contains("requests") ? ra[r]["requests"].value("drafts", json::array()) : json::array();
-                    const json db = rb[r].contains("requests") ? rb[r]["requests"].value("drafts", json::array()) : json::array();
+                    const json& da = field_array(field_object(ra[r], "requests"), "drafts");
+                    const json& db = field_array(field_object(rb[r], "requests"), "drafts");
                     for (size_t k = 0; k < std::min(da.size(), db.size()); ++k) {
                         const double n1 = da[k][0].get<double>(), k1 = da[k][1].get<double>();
                         const double n0 = db[k][0].get<double>(), k0 = db[k][1].get<double>();
@@ -768,8 +800,8 @@ int compare_outputs(const json& now, const json& base, json* out, std::string* w
                 if (drop) dropped.push_back(x);
             }
             {
-                const json pn = pa.value("draft_by_position", json::array());
-                const json pbp = (*pb).value("draft_by_position", json::array());
+                const json& pn = field_array(pa, "draft_by_position");
+                const json& pbp = field_array(*pb, "draft_by_position");
                 for (size_t q = 0; q < std::min(pn.size(), pbp.size()); ++q) {
                     const int64_t a1 = pn[q].value("reached", (int64_t)0), b1 = pn[q].value("accepted_n", (int64_t)0);
                     const int64_t a0 = pbp[q].value("reached", (int64_t)0), b0 = pbp[q].value("accepted_n", (int64_t)0);
@@ -783,15 +815,15 @@ int compare_outputs(const json& now, const json& base, json* out, std::string* w
                     if (std::isfinite(z) && z < -3.0) dropped.push_back(x);
                 }
             }
-            const json& ra = pa.value("runs", json::array());
-            const json& rb = (*pb).value("runs", json::array());
+            const json& ra = field_array(pa, "runs");
+            const json& rb = field_array(*pb, "runs");
             for (size_t r = 0; r < std::max(ra.size(), rb.size()); ++r) {
                 if (r >= ra.size() || r >= rb.size()) {
                     missing.push_back(point + " run " + std::to_string(r + 1) + ": only one side has it");
                     continue;
                 }
-                const json& oa = ra[r]["requests"].value("outputs", json::array());
-                const json& ob = rb[r]["requests"].value("outputs", json::array());
+                const json& oa = field_array(field_object(ra[r], "requests"), "outputs");
+                const json& ob = field_array(field_object(rb[r], "requests"), "outputs");
                 for (size_t k = 0; k < std::max(oa.size(), ob.size()); ++k) {
                     if (k >= oa.size() || k >= ob.size()) {
                         missing.push_back(point + " run " + std::to_string(r + 1) + " request " +
@@ -807,7 +839,7 @@ int compare_outputs(const json& now, const json& base, json* out, std::string* w
                     }
                     size_t i = 0;
                     while (i < ta.size() && i < tb.size() && ta[i] == tb[i]) ++i;
-                    const json pt = ra[r]["requests"].value("prompt_tokens", json::array());
+                    const json& pt = field_array(field_object(ra[r], "requests"), "prompt_tokens");
                     differing.push_back({ { "point", point }, { "run", (int64_t)r + 1 }, { "request", (int64_t)k + 1 },
                                           { "prompt_tokens", k < pt.size() ? pt[k] : json(nullptr) },
                                           { "first_different_token", (int64_t)i },
@@ -857,6 +889,7 @@ std::string synthetic_document(int64_t chars, uint32_t salt) {
         "series are compared line by line. Where they disagree by more than the stated tolerance "
         "the entry is kept, flagged and discussed rather than averaged away.",
     };
+    if (chars <= 0) return {};
     std::string s;
     s.reserve((size_t)chars + 512);
     uint32_t x = salt * 2654435761u + 12345u;
@@ -1019,7 +1052,6 @@ json salt_messages(const json& messages, const std::string& tag) {
 
 namespace {
 
-
 /* "12.3 (11.9–12.8)": the median of a summarised number with its range, or the median alone. */
 std::string cell(const json& summary, const char* key) {
     if (!summary.contains(key) || summary[key].is_null()) return "–";
@@ -1036,12 +1068,15 @@ std::vector<std::string> env_allowlist(char* const* env) {
      * with it, so `RADIANCE_API_KEY_<anything>` would be reported by name. Nothing outside the
      * list is, and no value is ever read. */
     static const char* const kNames[] = {
-        "HIP_VISIBLE_DEVICES",    "OMP_NUM_THREADS",       "OMP_WAIT_POLICY",
-        "RADIANCE_CALIB_DIR",     "RADIANCE_CALIB_TOKENS", "RADIANCE_HOME",
+        "HALO_AR_MAX_BLOCKS",     "HIP_VISIBLE_DEVICES",    "OMP_NUM_THREADS",
+        "OMP_WAIT_POLICY",        "R4D_AR_MAX_BLOCKS",      "RADIANCE_AQL_CHAIN",
+        "RADIANCE_AQL_CHAIN_FENCE", "RADIANCE_CALIB_DIR",   "RADIANCE_CALIB_TOKENS",
+        "RADIANCE_CPU_TAIL",      "RADIANCE_DS41_VISION_MIB", "RADIANCE_HOME",
         "RADIANCE_HOST_DEVICES",  "RADIANCE_HOST_VRAM_MIB", "RADIANCE_KERNELS",
-        "RADIANCE_LOG",           "RADIANCE_LOG_STEPS",    "RADIANCE_PINNED_NUMA_NODE",
-        "RADIANCE_PINNED_NUMA_POLICY",
-        "RADIANCE_PROFILE_EVERY", "RADIANCE_TUNE",         "ROCR_VISIBLE_DEVICES",
+        "RADIANCE_KV_I4R_ROTATE", "RADIANCE_LOG",           "RADIANCE_LOG_STEPS",
+        "RADIANCE_OP_ORACLE",     "RADIANCE_PINNED_NUMA_NODE", "RADIANCE_PINNED_NUMA_POLICY",
+        "RADIANCE_PROFILE_EVERY", "RADIANCE_R4D_CHAIN_SKIP", "RADIANCE_TUNE",
+        "ROCR_VISIBLE_DEVICES",
     };
     std::vector<std::string> out;
     for (char* const* e = env; e && *e; ++e) {
@@ -1107,7 +1142,7 @@ std::string render_markdown(const json& rep) {
              "| Category | Runs | Stream tok/s | ms/step | Tok/step | Draft acceptance | TTFT ms | 1% low tok/s | Ended on EOS |\n"
              "|---|---|---|---|---|---|---|---|---|\n";
         for (const auto& c : rep["categories"]) {
-            const json s = c.value("summary", json::object());
+            const json& s = field_object(c, "summary");
             m += "| " + c.value("category", std::string("?")) + " | " + num(s.value("runs", json())) + " | " +
                  cell(s, "requests.stream_tok_s.p50") + " | " + cell(s, "counters.ms_per_decode_step") + " | " +
                  cell(s, "steps.decode_tok_per_step") + " | " + cell(s, "counters.draft_acceptance") + " | " +
@@ -1116,7 +1151,7 @@ std::string render_markdown(const json& rep) {
         }
         m += "\nDraft acceptance by position (conditional, pooled over the runs):\n\n";
         for (const auto& c : rep["categories"]) {
-            const json pos = c.value("draft_by_position", json::array());
+            const json& pos = field_array(c, "draft_by_position");
             if (pos.empty()) continue;
             m += "- " + c.value("category", std::string("?")) + ":";
             for (const auto& p : pos)
@@ -1130,7 +1165,7 @@ std::string render_markdown(const json& rep) {
              "| Streams | Runs | Aggregate tok/s | Per stream tok/s | ms/step | Tok/step | Draft acceptance | "
              "Emission p50 ms | Emission p99/p50 | 1% low tok/s |\n|---|---|---|---|---|---|---|---|---|---|\n";
         for (const auto& c : rep["concurrency"]) {
-            const json s = c.value("summary", json::object());
+            const json& s = field_object(c, "summary");
             m += "| " + num(c.value("streams", json())) + " | " + num(s.value("runs", json())) + " | " + cell(s, "requests.aggregate_tok_s") +
                  " | " + cell(s, "requests.stream_tok_s.p50") + " | " + cell(s, "counters.ms_per_decode_step") +
                  " | " + cell(s, "steps.decode_tok_per_step") + " | " + cell(s, "counters.draft_acceptance") +
@@ -1144,7 +1179,7 @@ std::string render_markdown(const json& rep) {
              "| Prompt tokens | Runs | TTFT ms | Prefill tok/s | Chunk ms p50 | Decode ms/step at depth | "
              "Decode tok/s at depth |\n|---|---|---|---|---|---|---|\n";
         for (const auto& c : rep["prefill"]) {
-            const json s = c.value("summary", json::object());
+            const json& s = field_object(c, "summary");
             m += "| " + num(c.value("prompt_tokens", json())) + " | " + num(s.value("runs", json())) + " | " + cell(s, "requests.ttft_ms.p50") +
                  " | " + cell(s, "requests.prefill_tok_s.p50") + " | " + cell(s, "steps.prefill_chunk_ms.p50") +
                  " | " + cell(s, "counters.ms_per_decode_step") + " | " + cell(s, "requests.stream_tok_s.p50") + " |\n";
@@ -1153,7 +1188,7 @@ std::string render_markdown(const json& rep) {
     }
     if (rep.contains("interference") && rep["interference"].is_object()) {
         const json& i = rep["interference"];
-        const json s = i.value("summary", json::object());
+        const json& s = field_object(i, "summary");
         m += "## A prompt arriving into running streams\n\n" + num(i.value("streams", json())) + " streams decoding, then one prompt of " +
              num(i.value("prompt_tokens", json())) + " tokens.\n\n| Measure | Value |\n|---|---|\n";
         m += "| TTFT of the arriving prompt | " + cell(s, "arrival_ttft_ms") + " ms |\n";
@@ -1167,7 +1202,7 @@ std::string render_markdown(const json& rep) {
         m += "## Parity against " + p.value("baseline", std::string("the baseline")) + "\n\n**" +
              p.value("verdict", std::string()) + "**: " + num(p.value("identical", json())) + " of " +
              num(p.value("compared", json())) + " requests produced identical tokens.\n\n";
-        const json& d = p.value("differing", json::array());
+        const json& d = field_array(p, "differing");
         if (!d.empty()) {
             m += "| Point | Run | Request | Prompt tokens | First different token | Tokens (now / baseline) |\n|---|---|---|---|---|---|\n";
             for (const auto& x : d)
@@ -1176,7 +1211,7 @@ std::string render_markdown(const json& rep) {
                      num(x["tokens"]) + " / " + num(x["tokens_baseline"]) + " |\n";
             m += "\n";
         }
-        const json acc = p.value("acceptance", json::array());
+        const json& acc = field_array(p, "acceptance");
         if (!acc.empty()) {
             m += "Draft acceptance against the baseline (**" + p.value("acceptance_verdict", std::string()) +
                  "**): overall by a paired t test over the requests, positions by the pooled z corrected for "
@@ -1199,15 +1234,16 @@ std::string render_markdown(const json& rep) {
             }
             m += "\n";
         }
-        for (const auto& x : p.value("missing", json::array())) m += "- missing: " + x.get<std::string>() + "\n";
-        if (!p.value("missing", json::array()).empty()) m += "\n";
+        const json& miss = field_array(p, "missing");
+        for (const auto& x : miss) m += "- missing: " + x.get<std::string>() + "\n";
+        if (!miss.empty()) m += "\n";
     }
     {
         const bool any = (rep.contains("conditions") && rep["conditions"].is_object()) ||
                          (rep.contains("stability") && rep["stability"].is_object());
         if (any) m += "## Reproducibility\n\n";
         if (rep.contains("stability") && rep["stability"].is_object()) {
-            const json& u = rep["stability"].value("unstable", json::array());
+            const json& u = field_array(rep["stability"], "unstable");
             if (!u.empty()) {
                 m += "| Point | Number | Spread | Median | Runs |\n|---|---|---|---|---|\n";
                 for (const json& x : u)
@@ -1218,13 +1254,13 @@ std::string render_markdown(const json& rep) {
         }
         if (rep.contains("conditions") && rep["conditions"].is_object()) {
             const json& c = rep["conditions"];
-            const json h = c.value("host", json::object());
-            const json e = c.value("engine", json::object());
+            const json& h = field_object(c, "host");
+            const json& e = field_object(c, "engine");
             m += "Conditions `" + c.value("fingerprint", std::string()) + "`: radiance " + num(e.value("version", json())) +
                  ", CPU governor " + num(h.value("cpu_governor", json())) + " (energy preference " +
                  num(h.value("cpu_epp", json())) + "), kernel " + num(h.value("kernel", json())) + ", runtime " +
                  num(h.value("runtime", json())) + ".\n\n";
-            const json& cards = c.value("cards", json::array());
+            const json& cards = field_array(c, "cards");
             if (!cards.empty()) {
                 m += "| Rank | Card | sclk | mclk | Power cap (default) | Voltage offset | Runtime PM |\n"
                      "|---|---|---|---|---|---|---|\n";
@@ -1237,7 +1273,7 @@ std::string render_markdown(const json& rep) {
             }
         }
         if (rep.contains("thermal") && rep["thermal"].is_object()) {
-            const json& t = rep["thermal"].value("cards", json::array());
+            const json& t = field_array(rep["thermal"], "cards");
             if (!t.empty()) {
                 m += "| Card | Runs | Start temperature | End temperature | Performance level |\n|---|---|---|---|---|\n";
                 auto rg = [](const json& r) {
@@ -1245,7 +1281,7 @@ std::string render_markdown(const json& rep) {
                 };
                 for (const json& k : t) {
                     std::string lv;
-                    for (const json& l : k.value("perf_levels", json::array()))
+                    for (const json& l : field_array(k, "perf_levels"))
                         lv += (lv.empty() ? "" : ", ") + l.get<std::string>();
                     m += "| " + k.value("bdf", std::string()) + " | " + num(k["runs"]) + " | " + rg(k["start_c"]) + " | " +
                          rg(k["end_c"]) + " | " + (lv.empty() ? std::string("–") : lv) + " |\n";
@@ -1253,8 +1289,9 @@ std::string render_markdown(const json& rep) {
                 m += "\n";
             }
         }
-        for (const json& n : rep.value("reproducibility", json::array())) m += "- " + n.get<std::string>() + "\n";
-        if (!rep.value("reproducibility", json::array()).empty()) m += "\n";
+        const json& repro = field_array(rep, "reproducibility");
+        for (const json& n : repro) m += "- " + n.get<std::string>() + "\n";
+        if (!repro.empty()) m += "\n";
     }
     if (rep.contains("not_measured")) {
         m += "## Not measured\n\n";

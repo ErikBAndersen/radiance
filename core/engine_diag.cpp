@@ -16,6 +16,17 @@ namespace rad {
 namespace {
 /* How long /diagnostics reuses a reading of the machine. */
 constexpr uint64_t kDiagReuseNs = 1000000000ull;
+
+void build_diag_rows(const Config& cfg, const std::vector<diag::Decision>& decisions,
+                     int64_t max_in_flight, std::vector<diag::ConfigRow>* rows,
+                     std::vector<diag::Decision>* derived) {
+    *rows = diag::config_rows(cfg);
+    diag::merge(rows, decisions, derived);
+    if (cfg.max_seqs > 0)
+        derived->push_back({ "max-in-flight", std::to_string(max_in_flight),
+                             fmt("live concurrency cap (ceiling --max-num-seqs %lld)",
+                                 (long long)cfg.max_seqs) });
+}
 }  /* namespace */
 
 void Engine::identify_devices(const std::vector<std::string>& names) {
@@ -190,13 +201,9 @@ void Engine::print_startup_report(int status) {
         io_uring_ = h.io_uring;
         probed_ = true;
     }
-    std::vector<diag::ConfigRow> rows = diag::config_rows(cfg_);
+    std::vector<diag::ConfigRow> rows;
     std::vector<diag::Decision> derived;
-    diag::merge(&rows, decisions_, &derived);
-    if (cfg_.max_seqs > 0)
-        derived.push_back({ "max-in-flight", std::to_string(max_in_flight()),
-                            fmt("live concurrency cap (ceiling --max-num-seqs %lld)",
-                                (long long)cfg_.max_seqs) });
+    build_diag_rows(cfg_, decisions_, max_in_flight(), &rows, &derived);
     const diag::Facts f = hardware_facts(false);
     const diag::RunFacts r = run_facts(status < 0);
     const std::vector<diag::Finding> found = diag::check(f, r);
@@ -229,13 +236,9 @@ void Engine::print_startup_report(int status) {
 }
 
 std::string Engine::diagnostics_json() const {
-    std::vector<diag::ConfigRow> rows = diag::config_rows(cfg_);
+    std::vector<diag::ConfigRow> rows;
     std::vector<diag::Decision> derived;
-    diag::merge(&rows, decisions_, &derived);
-    if (cfg_.max_seqs > 0)
-        derived.push_back({ "max-in-flight", std::to_string(max_in_flight()),
-                            fmt("live concurrency cap (ceiling --max-num-seqs %lld)",
-                                (long long)cfg_.max_seqs) });
+    build_diag_rows(cfg_, decisions_, max_in_flight(), &rows, &derived);
     diag::Facts f;
     {
         std::lock_guard<std::mutex> lk(diag_mu_);

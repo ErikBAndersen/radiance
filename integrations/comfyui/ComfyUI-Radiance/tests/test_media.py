@@ -81,6 +81,24 @@ class T(unittest.TestCase):
         im = Image.open(io.BytesIO(rgba_png(img)))
         self.assertEqual(im.getpixel((0, 0))[3], 255)
 
+    def test_rgba_png_composes_mask_with_existing_alpha_and_rejects_two_channels(self):
+        img = np.full((1, 1, 2, 4), 0.5, dtype=np.float32)
+        img[0, 0, 0, 3] = 0.5
+        img[0, 0, 1, 3] = 0.5
+        mask = np.array([[[1.0, 0.0]]], dtype=np.float32)
+        im = Image.open(io.BytesIO(rgba_png(img, mask)))
+        self.assertEqual(im.getpixel((0, 0))[3], 0)
+        self.assertEqual(im.getpixel((1, 0))[3], 128)
+        gray = np.full((1, 2, 2, 1), 0.5, dtype=np.float32)
+        im_gray = Image.open(io.BytesIO(rgba_png(gray)))
+        self.assertEqual(im_gray.mode, "RGBA")
+        self.assertEqual(im_gray.getpixel((0, 0)), (128, 128, 128, 255))
+        bad = np.zeros((1, 2, 2, 2), dtype=np.float32)
+        with self.assertRaises(ValueError):
+            png_from_image_tensor(bad)
+        with self.assertRaises(ValueError):
+            rgba_png(bad)
+
     def test_stereo_wav_from_server(self):
         pcm = np.zeros((480, 2), dtype="<i2")  # [N, C]: interleaved, as a WAV stores it
         pcm[10, 0] = 16384
