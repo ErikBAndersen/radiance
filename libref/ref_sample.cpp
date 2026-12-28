@@ -42,18 +42,25 @@ using namespace ref;
 namespace {
 
 /* The params operand, checked once. */
-static inline int param_rows(const RadTensor* t, int64_t M, const RadSampleParams** out) {
+static inline int param_rows(const RadTensor* t, int64_t M, const void** out) {
     if (!t || !t->data) return RAD_E_INVAL;
     /* The row array is a byte blob declared as [rows, sizeof(RadSampleParams)/4] u32, the only way
      * the builder can express a per-row byte size. The dtype must be 32-bit: a 16-bit view could
      * pass a byte-count check and then misread every row. */
     if (t->dtype != RAD_U32 && t->dtype != RAD_I32 && t->dtype != RAD_F32) return RAD_E_DTYPE;
+    if (!rad_tensor_is_contiguous(t)) return RAD_E_STRIDE;
     if (numel(t) * 4 < M * (int64_t)sizeof(RadSampleParams)) return RAD_E_SHAPE;
-    *out = (const RadSampleParams*)t->data;
+    *out = t->data;
     return RAD_OK;
 }
 
-struct LogitsCtx { const RadTensor* lg; int64_t n_vocab, M, hmax, voff; const RadSampleParams* p; };
+static inline RadSampleParams load_param_row(const void* base, int64_t m) {
+    RadSampleParams sp;
+    std::memcpy(&sp, (const uint8_t*)base + (size_t)m * sizeof(RadSampleParams), sizeof(sp));
+    return sp;
+}
+
+struct LogitsCtx { const RadTensor* lg; int64_t n_vocab, M, hmax, voff; const void* p; };
 
 static inline int logits_ctx(const RadArgs* a, int min_t, bool with_pr, bool with_hist,
                              LogitsCtx* o) {
@@ -69,7 +76,7 @@ static inline int logits_ctx(const RadArgs* a, int min_t, bool with_pr, bool wit
     return RAD_OK;
 }
 
-struct CandCtx { const RadTensor *ci, *cv; int64_t n_cand, M; const RadSampleParams* p; };
+struct CandCtx { const RadTensor *ci, *cv; int64_t n_cand, M; const void* p; };
 
 static inline int cand_ctx(const RadArgs* a, int min_t, int ci_i, int cv_i, int pr_i,
                            const RadTensor* tok, CandCtx* o) {
@@ -148,15 +155,16 @@ int ref_sample_penalties(const RadArgs* a, RadStream) {
     /* Named copies, not a structured binding: clang's OpenMP cannot capture one in the loop below. */
     const RadTensor* const lg = C.lg;
     const int64_t n_vocab = C.n_vocab, M = C.M, hmax = C.hmax, voff = C.voff;
-    const RadSampleParams* const rp = C.p;
+    const void* const rp = C.p;
     const RadTensor* hist = &a->t[2];
 
     REF_PAR_FOR(M * (n_vocab + hmax))
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = rp[m];
+        const RadSampleParams sp = load_param_row(rp, m);
         if (!(sp.flags & RAD_SP_PENALTY)) continue;
         const float rep = sp.rep_penalty, freq = sp.freq_penalty, pres = sp.pres_penalty;
-        if (rep == 1.0f && freq == 0.0f && pres == 0.0f) continue;
+        const bool use_rep = std::isfinite(rep) && rep > 0.0f && rep != 1.0f;
+        if (!use_rep && freq == 0.0f && pres == 0.0f) continue;
 
         int64_t ho = 0, hl = 0;
         if (!hist_window(sp, sp.penalty_last_n, hmax, &ho, &hl)) continue;
@@ -180,7 +188,7 @@ int ref_sample_penalties(const RadArgs* a, RadStream) {
             }
             if (!first) continue;
             float v = ldt(lg, lb + col * ls);
-            v = v > 0.0f ? v / rep : v * rep;
+            if (use_rep) v = v > 0.0f ? v / rep : v * rep;
             v -= (float)count * freq;
             v -= pres;
             stt(lg, lb + col * ls, v);
@@ -223,14 +231,14 @@ int ref_sample_dry(const RadArgs* a, RadStream) {
     /* Named copies, not a structured binding: clang's OpenMP cannot capture one in the loop below. */
     const RadTensor* const lg = C.lg;
     const int64_t n_vocab = C.n_vocab, M = C.M, hmax = C.hmax, voff = C.voff;
-    const RadSampleParams* const rp = C.p;
+    const void* const rp = C.p;
     const RadTensor *hist = &a->t[2], *brk = t_in(a, 3);
     /* The breaker plane matches the history position for position. */
     if (brk && numel(brk) < M * hmax) return RAD_E_SHAPE;
 
     REF_PAR_FOR(M * (n_vocab + hmax * hmax))
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = rp[m];
+        const RadSampleParams sp = load_param_row(rp, m);
         if (!(sp.flags & RAD_SP_DRY) || !(sp.dry_multiplier > 0.0f)) continue;
         const int64_t allowed = sp.dry_allowed_length > 0 ? sp.dry_allowed_length : 2;
 
@@ -309,7 +317,7 @@ int ref_sample_ngram_ban(const RadArgs* a, RadStream) {
     /* Named copies, not a structured binding: clang's OpenMP cannot capture one in the loop below. */
     const RadTensor* const lg = C.lg;
     const int64_t n_vocab = C.n_vocab, M = C.M, hmax = C.hmax, voff = C.voff;
-    const RadSampleParams* const rp = C.p;
+    const void* const rp = C.p;
     const RadTensor *hist = &a->t[2], *ng = &a->t[3];
     const RadTensor* wl = a->n_t > 4 && a->t[4].data ? &a->t[4] : nullptr;
     /* One {n, window} pair a row. At least M pairs, so a plane shared by sparser row sets is not
@@ -321,7 +329,7 @@ int ref_sample_ngram_ban(const RadArgs* a, RadStream) {
 
     REF_PAR_FOR(M * hmax)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = rp[m];
+        const RadSampleParams sp = load_param_row(rp, m);
         const int64_t nb = rowoff(ng, m, 2), ns = laststride(ng);
         const int64_t n = ld_int(ng->dtype, ng->data, nb);
         const int64_t win_req = ld_int(ng->dtype, ng->data, nb + ns);
@@ -382,8 +390,8 @@ int ref_sample_temp(const RadArgs* a, RadStream) {
 
     REF_PAR_FOR(C.M * C.n_vocab)
     for (int64_t m = 0; m < C.M; ++m) {
-        const float t = C.p[m].temp;
-        if (!(t > 0.0f) || t == 1.0f) continue;
+        const float t = load_param_row(C.p, m).temp;
+        if (!std::isfinite(t) || !(t > 0.0f) || t == 1.0f) continue;
         const float inv = 1.0f / t;
         const int64_t lb = rowoff(C.lg, m, C.n_vocab), ls = laststride(C.lg);
         for (int64_t i = 0; i < C.n_vocab; ++i) stt(C.lg, lb + i * ls, ldt(C.lg, lb + i * ls) * inv);
@@ -411,9 +419,10 @@ int ref_sample_topk(const RadArgs* a, RadStream) {
     for (int64_t m = 0; m < M; ++m) {
         /* The row's top_k, clamped to the buffer; <= 0 means the whole width. A greedy row takes
          * none. */
-        int64_t k = C.p[m].top_k;
+        const RadSampleParams sp = load_param_row(C.p, m);
+        int64_t k = sp.top_k;
         if (k <= 0 || k > n_cand) k = n_cand;
-        if (C.p[m].flags & RAD_SP_GREEDY) k = 0;
+        if (sp.flags & RAD_SP_GREEDY) k = 0;
 
         const int64_t lb = rowoff(lg, m, n_vocab), ls = laststride(lg);
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
@@ -449,11 +458,11 @@ static int narrow(const RadArgs* a, Narrow which) {
     /* Named copies, not a structured binding: clang's OpenMP cannot capture one in a loop. */
     const RadTensor *const ci = C.ci, *const cv = C.cv;
     const int64_t n_cand = C.n_cand, M = C.M;
-    const RadSampleParams* const rp = C.p;
+    const void* const rp = C.p;
 
     REF_PAR_FOR(M * n_cand * 4)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = rp[m];
+        const RadSampleParams sp = load_param_row(rp, m);
         if (sp.flags & RAD_SP_GREEDY) continue;
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
         const int64_t vb = rowoff(cv, m, n_cand), vs = laststride(cv);
@@ -495,8 +504,10 @@ static int narrow(const RadArgs* a, Narrow which) {
             bool done = false;
             for (int64_t i = 0; i < n_cand; ++i) {
                 if (!live(i)) continue;
+                const float v = ldt(cv, vb + i * vs);
+                if (std::isnan(v)) { drop(i); continue; }
                 if (done) { drop(i); continue; }
-                cum += cand_exp(ldt(cv, vb + i * vs), mx) * inv;
+                cum += cand_exp(v, mx) * inv;
                 if (cum >= p) done = true;
             }
             continue;
@@ -589,7 +600,7 @@ int ref_sample_mask(const RadArgs* a, RadStream) {
 
     REF_PAR_FOR(M * n_vocab)
     for (int64_t m = 0; m < M; ++m) {
-        const RadSampleParams& sp = C.p[m];
+        const RadSampleParams sp = load_param_row(C.p, m);
         if (!(sp.flags & RAD_SP_MASK)) continue;
         const int64_t row = sp.mask_row;
         if (row < 0 || row >= mask_rows) continue;
@@ -626,16 +637,14 @@ int ref_sample_logit_bias(const RadArgs* a, RadStream) {
     }
     if (M <= 0 || numel(cols) < M || numel(boosts) < M) return RAD_E_SHAPE;
 
-    const int32_t* cp = static_cast<const int32_t*>(cols->data);
-    const float* bp = static_cast<const float*>(boosts->data);
     const int64_t ls = laststride(lg);
     for (int64_t m = 0; m < M; ++m) {
-        const int32_t c = cp[m];
-        const float b = bp[m];
+        const int64_t c = ld_int(cols->dtype, cols->data, offlin(cols, m));
+        const float b = ldt(boosts, offlin(boosts, m));
         if (c < 0 || c >= n_vocab || !std::isfinite(b) || b <= 0.0f) continue;
-        const int64_t idx = rowoff(lg, m, n_vocab) + (int64_t)c * ls;
+        const int64_t idx = rowoff(lg, m, n_vocab) + c * ls;
         const double v = ldt(lg, idx);
-        if (std::isfinite(v)) stt(lg, idx, v + (double)b);
+        if (std::isfinite(v)) stt(lg, idx, (float)(v + (double)b));
     }
     return RAD_OK;
 }
@@ -647,13 +656,14 @@ int ref_sample_pick(const RadArgs* a, RadStream) {
     /* Named copies, not a structured binding: clang's OpenMP cannot capture one in a loop. */
     const RadTensor *const ci = C.ci, *const cv = C.cv;
     const int64_t n_cand = C.n_cand, M = C.M;
-    const RadSampleParams* const rp = C.p;
+    const void* const rp = C.p;
     const RadTensor* tok = &a->t[3];
 
     REF_PAR_FOR(M * n_cand * 4)
     for (int64_t m = 0; m < M; ++m) {
         /* A greedy row's token is the argmax's, already written. */
-        if (rp[m].flags & RAD_SP_GREEDY) continue;
+        const RadSampleParams sp = load_param_row(rp, m);
+        if (sp.flags & RAD_SP_GREEDY) continue;
         const int64_t ib = rowoff(ci, m, n_cand), is = laststride(ci);
         const int64_t vb = rowoff(cv, m, n_cand), vs = laststride(cv);
 
@@ -661,7 +671,7 @@ int ref_sample_pick(const RadArgs* a, RadStream) {
         if (mx == -INFINITY) { st_int(tok->dtype, tok->data, offlin(tok, m), -1); continue; }
 
         const float inv = cand_softmax_inv(ci, cv, ib, is, vb, vs, n_cand, mx);
-        const float u = rad_sample_uniform01(rp[m].seed ^ RAD_SAMPLE_KEY_PICK, rp[m].pos);
+        const float u = rad_sample_uniform01(sp.seed ^ RAD_SAMPLE_KEY_PICK, sp.pos);
 
         /* Inverse CDF in candidate order, accumulating in f32. The f32 probabilities may sum to
          * less than u < 1, so a draw that falls through takes the last candidate above
@@ -723,25 +733,35 @@ int ref_sample_logprobs(const RadArgs* a, RadStream) {
     const int64_t n_vocab = C.n_vocab, M = C.M, voff = C.voff;
     const int64_t k = p_int(a, "k", 0), w = 2 + 2 * k;
     if (k <= 0 || numel(st) < M * w) return RAD_E_SHAPE;
-    const RadSampleParams* rp = nullptr;
+    const void* rp = nullptr;
     if (pr->data) RAD_REF_TRY(param_rows(pr, M, &rp));
 
     REF_PAR_FOR(M * n_vocab * (k + 2))
     for (int64_t m = 0; m < M; ++m) {
-        if (rp && !(rp[m].flags & RAD_SP_LOGPROBS)) continue;
+        if (rp && !(load_param_row(rp, m).flags & RAD_SP_LOGPROBS)) continue;
         const int64_t lb = rowoff(lg, m, n_vocab), ls = laststride(lg);
         const int64_t sb = rowoff(st, m, w), ss = laststride(st);
         float mx = -INFINITY;
         for (int64_t i = 0; i < n_vocab; ++i) mx = std::max(mx, ldt(lg, lb + i * ls));
         double sum = 0.0;
-        for (int64_t i = 0; i < n_vocab; ++i) sum += std::exp((double)ldt(lg, lb + i * ls) - mx);
+        if (mx != -INFINITY) {
+            for (int64_t i = 0; i < n_vocab; ++i) {
+                const float v = ldt(lg, lb + i * ls);
+                if (std::isinf(mx))
+                    sum += std::isnan(v) ? (double)v : (v == mx ? 1.0 : 0.0);
+                else
+                    sum += std::exp((double)v - (double)mx);
+            }
+        }
         std::vector<std::pair<float, int64_t>> top;
         top.reserve((size_t)k + 1);
         auto above = [](const std::pair<float, int64_t>& x, const std::pair<float, int64_t>& y) {
             return x.first > y.first || (x.first == y.first && x.second < y.second);
         };
         for (int64_t i = 0; i < n_vocab; ++i) {
-            const std::pair<float, int64_t> e{ ldt(lg, lb + i * ls), i };
+            const float v = ldt(lg, lb + i * ls);
+            if (std::isnan(v)) continue;
+            const std::pair<float, int64_t> e{ v, i };
             if ((int64_t)top.size() == k && !above(e, top.back())) continue;
             top.insert(std::upper_bound(top.begin(), top.end(), e, above), e);
             if ((int64_t)top.size() > k) top.pop_back();
@@ -771,7 +791,7 @@ int ref_sample_merge_topk(const RadArgs* a, RadStream) {
     /* Named copies, not a structured binding: clang's OpenMP cannot capture one in a loop. */
     const RadTensor *const ci = C.ci, *const cv = C.cv;
     const int64_t n_cand = C.n_cand, M = C.M;
-    const RadSampleParams* const rp = C.p;
+    const void* const rp = C.p;
     const RadTensor* gt = &a->t[0];
     /* Each entry packs a u32 id and an f32 logit in a u32 buffer, so the logit is read by bit
      * pattern (`ldt` would convert 0x40800000 to 1.08e9, not 4.0). */
@@ -798,8 +818,9 @@ int ref_sample_merge_topk(const RadArgs* a, RadStream) {
          * The row's own top_k is re-applied: the gather holds up to world_size * k candidates and
          * nothing later narrows them, which at top_k 1 would let sample_pick draw among several
          * instead of returning the argmax. <= 0 means the whole width. */
-        const int32_t tk = rp[m].top_k;
-        const int64_t keep = (rp[m].flags & RAD_SP_GREEDY) ? 0
+        const RadSampleParams sp = load_param_row(rp, m);
+        const int32_t tk = sp.top_k;
+        const int64_t keep = (sp.flags & RAD_SP_GREEDY) ? 0
                            : (tk > 0 && (int64_t)tk < n_cand) ? (int64_t)tk : n_cand;
 
         float taken_v = INFINITY;

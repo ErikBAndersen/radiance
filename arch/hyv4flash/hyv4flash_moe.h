@@ -138,21 +138,6 @@ struct GatedMlp {
         gate(c, in, T, 0, T);
         down.step(c, ff, y, T);
     }
-    /* Stage `k` of step() (SharedSide issues them apart): 0 the fold where it serves the T rows,
-     * gate_up otherwise; 1 the gate, nothing after the fold; 2 down. The three in turn issue what
-     * step() issues, launch for launch. */
-    void stage(RadCtx* c, rad_buf x, rad_buf y, int64_t T, int k) const {
-        ActQ in{};
-        in.x = x;
-        if (k == 0) {
-            if (folds(T)) gate(c, in, T, 0, T);
-            else gate_up.step(c, in, gu, T, 0, T);
-        } else if (k == 1) {
-            if (!folds(T)) act.step(c, gu, T, 0, T);
-        } else {
-            down.step(c, ff, y, T);
-        }
-    }
     /* Whether the arm writes only buffers of its own: neither linear quantises for itself, which
      * would write a width's shared code pair (Codes) that another linear in between may use. Fed
      * (or bf16) gate_up -- the fold's quantiser then issues nothing -- and a down fed by the
@@ -162,7 +147,7 @@ struct GatedMlp {
     }
     /* Every buffer the arm writes (gate_up's product, the gate's code planes -- the fold's too --
      * its product, the output, and gate_up's input codes where it quantises them): excluded from
-     * sharing when it is issued ahead of its declared place (SharedSide). */
+     * sharing when the shared arm is issued ahead of its declared place. */
     int mark_concurrent(RadBuilder* b, rad_buf y) const {
         const rad_buf gq8 = gate_up.fed ? 0 : gate_up.q8, gs8 = gate_up.fed ? 0 : gate_up.s8;
         for (rad_buf v : { gu, y, ff.x, ff.q, ff.s, ff.q8, ff.s8, act.a.x, act.a.q, act.a.s,
@@ -170,28 +155,13 @@ struct GatedMlp {
             if (v) RAD_ARCH_TRY(rad_buf_concurrent(b, v));
         return RAD_OK;
     }
-    /* Rows [r0, r0 + n): the pipelined prefill runs the arm a piece at a time. */
+    /* Rows [r0, r0 + n): runs the arm over a row slice. */
     void step(RadCtx* c, rad_buf x, rad_buf y, int64_t T, int64_t r0, int64_t n) const {
         ActQ in{};
         in.x = x;
         gate(c, in, T, r0, n);
         down.step(c, ff, y, T, r0, n);
     }
-};
-
-/* Shared arm stages for MoeQ's `side` (SideOps): through stage k at at(k), whatever is
- * left at flush(). */
-struct SharedSide {
-    RadCtx*         c = nullptr;
-    const GatedMlp* m = nullptr;
-    rad_buf         x = 0, y = 0;
-    int64_t         T = 0;
-    int             next = 0;
-    void upto(int k) {
-        while (next <= k && next < 3) m->stage(c, x, y, T, next++);
-    }
-    void flush() { upto(2); }
-    static void at(void* u, int k) { ((SharedSide*)u)->upto(k); }
 };
 
 /* The routed arm's activation codes (MoeWire::declare). */
@@ -290,9 +260,18 @@ struct Ffn {
     /* MoE */
     MoeWire w{};
     Lin lat_in{}, lat_out{};
+    /* The latent's E4M3 codes for unrotated 4-bit experts (w4a8, Hy4.1-flash-INT4), written behind
+     * lat_in: MoeQ writes the rotated pair itself (`hr`) and reads this one as its producer's. */
+    rad_op op_lat_q = 0;
+    void quant_latent(RadCtx* c, int64_t r0, int64_t n) const {
+        const int64_t L = lat_in.N;
+        if (op_lat_q && n > 0)
+            RAD_ISSUE_N(c, op_lat_q, n, brow_slice(w.lat.x, r0, n, L), brow_slice(w.lat.q, r0, n, L),
+                        brow_slice(w.lat.s, r0, n, scale_groups(L)));
+    }
     MoeQ moe{};
     GatedMlp shared{};
-    /* The shared arm rides MoeQ's pass (SharedSide): its buffers are marked
+    /* When true, the shared arm is issued ahead of lat_out and its buffers are marked
      * concurrent at declare. */
     bool shared_side = false;
     rad_op op_join = 0, op_ar = 0;
@@ -442,6 +421,12 @@ struct Ffn {
                                         { nm.ckpt("%s.routed_expert_down_proj.weight", mp) },
                                         act(xf), w.lat.x));
             lat_in.fed_codes = nullptr;
+            op_lat_q = 0;
+            if (!src->cfg.expert_bf16 && !src->cfg.expert_rot) {
+                op_lat_q = decl_quant_act(b, "quant_act_fp8", T, s.latent, RAD_SCALE_GROUP, w.lat.x,
+                                          w.lat.q, w.lat.s);
+                HY4_NEED(op_lat_q, "quant_act_fp8");
+            }
             Geom ge = g;
             ge.n_embd = s.latent;
             ge.n_ff_all = s.n_ff_exp;
@@ -520,31 +505,6 @@ struct Ffn {
     /* `fused_tail`: stop in front of the join; the layer's Junction runs it, the reduction and
      * the sandwich norm (and tail_taps() the tap behind them). */
     void tail_taps(RadCtx* c, int64_t T) const { t_out.step(c, brows(yf, T), T); }
-    /* Rows [r0, r0 + n) of the arm, up to (not including) the join: what the pipelined prefill
-     * runs on the compute lane beside the other piece's Junction. The debug taps are declared at
-     * the step's height and not per piece, so the pipeline runs only with taps off; the reduction
-     * and the sandwich norm stay the layer's Junction, exactly as in `step(c, batch, true)`. */
-    void body(RadCtx* c, int64_t T, int64_t r0, int64_t n) const {
-        auto act = [](rad_buf v) {
-            ActQ a{};
-            a.x = v;
-            return a;
-        };
-        if (!moe_layer) {
-            mlp.step(c, xf, mo, T, r0, n);
-            return;
-        }
-        lat_in.step(c, act(xf), w.lat.x, T, r0, n);
-        moe.pass(c, T, r0, n, false);
-        lat_out.step(c, w.lat, w.routed, T, r0, n);
-        shared.step(c, xf, w.sout, T, r0, n);
-    }
-    /* The step's routing histogram for the heat engine, once after the last piece: `step` ends its
-     * passes with it, and without it the expert tiers have nothing to promote on (measured: 12% of
-     * a 4K prefill step). */
-    void route_report(RadCtx* c) const {
-        if (moe_layer) moe.route_report(c);
-    }
     bool step(RadCtx* c, const RadBatch* batch, bool fused_tail = false) const {
         const int64_t T = batch->n_tok;
         auto act = [](rad_buf v) {
@@ -558,6 +518,7 @@ struct Ffn {
             if (fused_tail) return true;
         } else {
             lat_in.step(c, act(xf), w.lat.x, T);
+            quant_latent(c, 0, T);
             t_routed_in.step(c, brows(w.lat.x, T), T);
             if (shared_side) {
                 /* The shared arm behind the router's and the routed GEMMs' launches. */

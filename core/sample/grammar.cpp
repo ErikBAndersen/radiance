@@ -12,6 +12,7 @@
 #include <mutex>
 #include <new>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace rad {
 
@@ -35,6 +36,111 @@ static size_t json_depth(const Json& root) {
         for (const auto& c : *j) todo.push_back({ &c, d + 1 });
     }
     return deepest;
+}
+
+/* Iterative pre-flight validator for local `#/...` JSON Schema `$ref` targets. Rejects
+ * unresolved local refs fail-fast (avoiding huge target dumps in vendor error messages) and
+ * bounds total/distinct refs and cumulative referenced subtree nodes before deep copies run. */
+static bool validate_schema_refs(const Json& schema, std::string* err) {
+    constexpr size_t kMaxTotalRefs = 4096;
+    constexpr size_t kMaxDistinctRefs = 512;
+    constexpr size_t kMaxRefNodes = 262144;
+    size_t total_refs = 0;
+    size_t copied_nodes = 0;
+    std::unordered_set<std::string> seen;
+
+    auto count_nodes = [&](const Json& root) -> bool {
+        std::vector<const Json*> q{ &root };
+        while (!q.empty()) {
+            const Json* cur = q.back();
+            q.pop_back();
+            if (++copied_nodes > kMaxRefNodes) return false;
+            if (cur->is_object()) {
+                for (auto it = cur->begin(); it != cur->end(); ++it) q.push_back(&it.value());
+            } else if (cur->is_array()) {
+                for (const auto& c : *cur) q.push_back(&c);
+            }
+        }
+        return true;
+    };
+
+    std::vector<std::pair<const Json*, size_t>> st{ { &schema, 1 } };
+    while (!st.empty()) {
+        const auto [n, d] = st.back();
+        st.pop_back();
+        if (d > kMaxSchemaDepth) {
+            if (err) *err = "the schema nests more than " + std::to_string(kMaxSchemaDepth) +
+                            " levels deep";
+            return false;
+        }
+        if (n->is_object()) {
+            auto rit = n->find("$ref");
+            if (rit != n->end() && rit->is_string()) {
+                if (++total_refs > kMaxTotalRefs) {
+                    if (err) *err = "the schema contains too many $ref entries";
+                    return false;
+                }
+                const std::string& ref = rit->get_ref<const std::string&>();
+                if (ref.size() >= 2 && ref[0] == '#' && ref[1] == '/') {
+                    if (seen.insert(ref).second) {
+                        if (seen.size() > kMaxDistinctRefs) {
+                            if (err) *err = "the schema contains too many distinct $ref targets";
+                            return false;
+                        }
+                        const Json* target = &schema;
+                        size_t pos = 2;
+                        for (;;) {
+                            const size_t slash = ref.find('/', pos);
+                            const std::string sel =
+                                slash == std::string::npos ? ref.substr(pos)
+                                                           : ref.substr(pos, slash - pos);
+                            if (target->is_object()) {
+                                auto tit = target->find(sel);
+                                if (tit == target->end()) {
+                                    if (err) *err = "unresolved schema $ref: " + ref;
+                                    return false;
+                                }
+                                target = &tit.value();
+                            } else if (target->is_array()) {
+                                if (sel.empty()) {
+                                    if (err) *err = "unresolved schema $ref: " + ref;
+                                    return false;
+                                }
+                                size_t idx = 0;
+                                bool ok = true;
+                                for (char ch : sel) {
+                                    if (ch < '0' || ch > '9') { ok = false; break; }
+                                    const size_t digit = (size_t)(ch - '0');
+                                    if (idx > (~size_t(0) - digit) / 10) { ok = false; break; }
+                                    idx = idx * 10 + digit;
+                                    if (idx >= target->size()) { ok = false; break; }
+                                }
+                                if (!ok || idx >= target->size()) {
+                                    if (err) *err = "unresolved schema $ref: " + ref;
+                                    return false;
+                                }
+                                target = &(*target)[idx];
+                            } else {
+                                if (err) *err = "unresolved schema $ref: " + ref;
+                                return false;
+                            }
+                            if (slash == std::string::npos) break;
+                            pos = slash + 1;
+                        }
+                        if (!count_nodes(*target)) {
+                            if (err) *err = "schema $ref expansion exceeds node limit";
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                for (auto it = n->begin(); it != n->end(); ++it) st.push_back({ &it.value(), d + 1 });
+            }
+        } else if (n->is_array()) {
+            for (const auto& c : *n) st.push_back({ &c, d + 1 });
+        }
+    }
+    return true;
 }
 
 namespace {
@@ -70,8 +176,9 @@ struct SchemaCache {
         return true;
     }
     void put(const std::string& schema, const std::string& gbnf) {
-        std::lock_guard<std::mutex> lk(mu);
         const size_t entry_bytes = schema.size() + gbnf.size();
+        if (entry_bytes > kMaxBytes) return;
+        std::lock_guard<std::mutex> lk(mu);
         auto it = by_schema.find(schema);
         if (it != by_schema.end()) {
             std::string copy = gbnf;  /* allocate before mutating */
@@ -146,6 +253,7 @@ int grammar_from_json_schema(const std::string& schema_json, const std::string& 
                             " levels deep";
             return RAD_E_INVAL;
         }
+        if (!validate_schema_refs(schema, err)) return RAD_E_INVAL;
         *out_gbnf = json_schema_to_grammar(schema);
     } catch (const std::exception& e) {
         if (err) *err = e.what();
@@ -176,7 +284,7 @@ public:
     /* The state is a stack set and a carried UTF-8 partial, both copyable, so a rewind is a copy
      * whose cost does not depend on how far the window went. */
     bool can_speculate() const override { return true; }
-    int  push_state() override { g_->push_state(); return RAD_OK; }
+    int  push_state() override { return g_->push_state(); }
     int  rollback() override   { return g_->rollback(); }
 
 private:

@@ -340,4 +340,17 @@ TEST(qwen25_vit_model_prefix_padded_weights_map_cleanly) {
     }
 }
 
+TEST(qwen25_vit_refuses_unresolved_op_without_setting_active) {
+    for (const char* bad_op : { "attn_dense", "rope", "gather_rows" }) {
+        RadBuilder b;
+        b.refuse.insert(bad_op);
+        RadModelMeta m = make_meta();
+        RadBuildCtx ctx = make_ctx(256);
+        rad::arch::Names nm(ctx.scope);
+        rad::arch::VisionTowerQwen25 vt;
+        CHECK_EQ(vt.declare(&b, &m, &ctx, nm), RAD_E_INVAL);
+        CHECK(!vt.active);
+    }
+}
+
 RAD_TEST_MAIN()

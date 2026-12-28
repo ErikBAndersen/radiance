@@ -265,4 +265,10 @@ void kf_reduce(const float* v, int64_t n, uint64_t seed, double* sumsq, int64_t*
  * thread count. */
 void kf_sketch(const float* v, int64_t n, uint64_t seed, std::vector<double>* out);
 
+/* Fused widen + kf_reduce + optional kf_sketch directly over raw output bytes, avoiding a full
+ * float copy and reading each element once. Bit-identical to rad_widen + kf_reduce + kf_sketch. */
+void kf_digest_raw(const void* raw, uint32_t dtype, int64_t n, uint64_t seed, bool with_sketch,
+                   double* sumsq, int64_t* nonfinite, std::vector<float>* sample,
+                   std::vector<double>* sketch);
+
 }  /* namespace rad */

@@ -34,8 +34,6 @@
 #include "device/device.h"
 #include "mem/kv.h"
 #include "mem/kvtier.h"
-
-namespace rad { class P2PParcelArena; }
 #include "plugin/registry.h"
 #include "rad_core.h"
 
@@ -46,6 +44,8 @@ namespace rad { class P2PParcelArena; }
 #include <vector>
 
 namespace rad {
+
+class P2PParcelArena;
 
 class TierExec {
     friend struct EngineMemoryTestAccess;
@@ -90,8 +90,8 @@ public:
     std::string report() const { return report_; }
 
     /* configure()'s sizes from one entry's bytes on this rank, the longest context and the block
-     * size, and the VRAM device_init() takes for them. The VRAM budget reserves device_bytes() and
-     * bringup configures with sizes(), so the two cannot drift apart. */
+     * size, and the VRAM alloc_buffers() takes for them. The VRAM budget reserves device_bytes()
+     * and bringup configures with sizes(), so the two cannot drift apart. */
     struct Sizes { int max_batch = 0; int64_t max_copy = 0, max_chain = 0; };
     /* `whole_copy`: a copy out may be a whole chain, as a restore is. A handoff's prefill end
      * copies a prompt out in one pass (the request's first token waits on it), where the idle
@@ -264,8 +264,12 @@ private:
     /* Builds the events and transfer stream lazily on the first pass with a job, never at bringup
      * (creating an extra hardware queue eagerly slows decode even when nothing moves). */
     int  device_init();
-    /* Frees what device_init() allocated; the stream is the caller's to drain first. */
+    /* Frees events created by device_init(). */
+    void release_events();
+    /* Frees what alloc_buffers() and device_init() allocated; the stream is the caller's to drain first. */
     void release_device();
+    /* Returns any reserved block ids held by `j` to `kv_` and clears `j.blocks`. */
+    void release_job_blocks(TierJob& j);
     /* Whether every id this rank is about to address belongs to the cache. The kernels only bound
      * ids by the carve, [0, n_blocks), but blocks above live_blocks() are lent to the expert slab,
      * and a restore into one overwrites weights in use. That corrupts output silently, so it is

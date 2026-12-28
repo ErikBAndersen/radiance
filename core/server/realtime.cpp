@@ -40,6 +40,7 @@
 #include "ws_pump.h"
 #include "server_priv.h"
 #include "oai.h"
+#include "trace_context.h"
 
 #include "mm/processor.h"
 #include "mm/resample.h"
@@ -54,7 +55,6 @@
 #include <ctime>
 #include <deque>
 #include <mutex>
-#include <thread>
 
 namespace rad {
 namespace server {
@@ -73,7 +73,6 @@ constexpr double kFirstPassSeconds = 0.5;
 constexpr double kSettleAfterSeconds = 1.0;
 /* The most one pass may decode. Thirty seconds of the fastest speech is a few hundred tokens. */
 constexpr int32_t kMaxTokensPerPass = 512;
-/* The client messages a session may have queued and not yet taken in. */
 /* Frame queue caps are shared in ws_pump.h (kWsMaxQueuedMessages, kWsMaxQueuedBytes). */
 /* Committed turns not yet transcribed: past either bound the session has fallen behind its
  * audio for good, and is closed with an error rather than left to grow. */
@@ -121,6 +120,8 @@ struct RtTurn {
     int64_t start_ms = 0;               /* on the session's clock */
     bool    committed = false;
     bool    dropped = false;            /* cleared before it was committed */
+    bool    lang_locked = false;        /* language captured on first pass so settled stays valid */
+    std::string language;
     Clock::time_point committed_at;
     std::vector<int32_t> settled;       /* reply tokens every later pass is held to */
     std::string sent;                   /* transcript text sent as deltas */
@@ -133,6 +134,7 @@ struct RtTurn {
 struct Server::RealtimeSession {
     std::string id;
     std::string peer;
+    std::string trace;
 
     /* The connection's thread to the session's: messages, and whether the peer is gone. */
     std::mutex m;
@@ -243,6 +245,7 @@ void Server::handle_realtime(const HttpRequest& req, WsConn& ws) {
     RealtimeSession s;
     s.id = random_id("sess_");
     s.peer = req.peer;
+    s.trace = parse_traceparent(req.header("traceparent"));
     s.model = opt_.model_id;
     s.model_rate = deps_.mm->audio_rate();
     ws_pump_session(s, ws, [this] { release(1); },
@@ -291,7 +294,13 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
         max_clip > 0 ? std::min<int64_t>(max_clip / 2, 5 * (int64_t)s.model_rate) : 0;
     s.rs.reset(new mm::Resampler(s.rate, s.model_rate));
 
-    auto send = [&](const ojson& o) { ws.send(json_dump(o)); };
+    bool send_failed = false;
+    auto send = [&](const ojson& o) {
+        if (!send_failed && !ws.send(json_dump(o))) {
+            send_failed = true;
+            ws.close(1011, "write failed");
+        }
+    };
     auto error = [&](const char* type, const std::string& code, const std::string& why,
                      const std::string& param, const ojson& client_event) {
         ojson o = event("error");
@@ -498,55 +507,84 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
         const ojson* td = nullptr;
         bool has_td = false;
         if (!beta) {
-            if (se.contains("type") && se["type"] != "transcription")
+            if (se.contains("type") && !se["type"].is_null() && se["type"] != "transcription")
                 return bad("session.type", "this server's realtime sessions transcribe: "
                                            "session.type is \"transcription\"");
-            if (se.contains("audio") && se["audio"].is_object() && se["audio"].contains("input") &&
-                se["audio"]["input"].is_object()) {
-                const ojson& in = se["audio"]["input"];
-                if (in.contains("format") && in["format"].is_object()) {
-                    const ojson& fo = in["format"];
-                    if (str_or(fo, "type", "audio/pcm") != "audio/pcm")
-                        return bad("session.audio.input.format.type",
-                                   "the audio is \"audio/pcm\": 16-bit little-endian mono");
-                    if (fo.contains("rate")) {
-                        const ojson& rv = fo["rate"];
-                        const bool in_i32 = rv.is_number_integer() &&
-                                            (rv.is_number_unsigned()
-                                                 ? rv.get<uint64_t>() <= (uint64_t)INT32_MAX
-                                                 : (rv.get<int64_t>() >= 0 &&
-                                                    rv.get<int64_t>() <= INT32_MAX));
-                        if (!in_i32 || !mm::Resampler::takes((int32_t)rv.get<int64_t>()))
-                            return bad("session.audio.input.format.rate",
-                                       "the rate is one of " + mm::Resampler::rates() + " Hz");
-                        rate = (int32_t)rv.get<int64_t>();
+            if (se.contains("audio") && !se["audio"].is_null()) {
+                if (!se["audio"].is_object())
+                    return bad("session.audio", "expected an object");
+                if (se["audio"].contains("input") && !se["audio"]["input"].is_null()) {
+                    if (!se["audio"]["input"].is_object())
+                        return bad("session.audio.input", "expected an object");
+                    const ojson& in = se["audio"]["input"];
+                    if (in.contains("format") && !in["format"].is_null()) {
+                        if (!in["format"].is_object())
+                            return bad("session.audio.input.format", "expected an object");
+                        const ojson& fo = in["format"];
+                        if (fo.contains("type") && !fo["type"].is_null() &&
+                            (!fo["type"].is_string() || fo["type"] != "audio/pcm"))
+                            return bad("session.audio.input.format.type",
+                                       "the audio is \"audio/pcm\": 16-bit little-endian mono");
+                        if (fo.contains("rate") && !fo["rate"].is_null()) {
+                            const ojson& rv = fo["rate"];
+                            const bool in_i32 = rv.is_number_integer() &&
+                                                (rv.is_number_unsigned()
+                                                     ? rv.get<uint64_t>() <= (uint64_t)INT32_MAX
+                                                     : (rv.get<int64_t>() >= 0 &&
+                                                        rv.get<int64_t>() <= INT32_MAX));
+                            if (!in_i32 || !mm::Resampler::takes((int32_t)rv.get<int64_t>()))
+                                return bad("session.audio.input.format.rate",
+                                           "the rate is one of " + mm::Resampler::rates() + " Hz");
+                            rate = (int32_t)rv.get<int64_t>();
+                        }
                     }
+                    if (in.contains("transcription") && !in["transcription"].is_null()) {
+                        if (!in["transcription"].is_object())
+                            return bad("session.audio.input.transcription", "expected an object");
+                        tr = &in["transcription"];
+                    }
+                    if (in.contains("turn_detection")) { td = &in["turn_detection"]; has_td = true; }
                 }
-                if (in.contains("transcription") && in["transcription"].is_object())
-                    tr = &in["transcription"];
-                if (in.contains("turn_detection")) { td = &in["turn_detection"]; has_td = true; }
             }
         } else {
-            if (se.contains("input_audio_format") && se["input_audio_format"] != "pcm16")
+            if (se.contains("input_audio_format") && !se["input_audio_format"].is_null() &&
+                se["input_audio_format"] != "pcm16")
                 return bad("session.input_audio_format",
                            "the audio is \"pcm16\": 16-bit little-endian mono at 24 kHz");
-            if (se.contains("input_audio_format")) rate = 24000;
+            if (se.contains("input_audio_format") && !se["input_audio_format"].is_null())
+                rate = 24000;
             if (se.contains("input_audio_transcription") &&
-                se["input_audio_transcription"].is_object())
+                !se["input_audio_transcription"].is_null()) {
+                if (!se["input_audio_transcription"].is_object())
+                    return bad("session.input_audio_transcription", "expected an object");
                 tr = &se["input_audio_transcription"];
+            }
             if (se.contains("turn_detection")) { td = &se["turn_detection"]; has_td = true; }
         }
         if (tr) {
             const ojson& t = *tr;
-            model = str_or(t, "model", model);
-            std::string want = str_or(t, "language", "");
-            bool detect = t.contains("language") && t["language"].is_null();
+            const std::string tr_pfx = beta ? "session.input_audio_transcription."
+                                            : "session.audio.input.transcription.";
+            if (t.contains("model") && !t["model"].is_null()) {
+                if (!t["model"].is_string()) return bad(tr_pfx + "model", "expected a string");
+                model = t["model"].get<std::string>();
+            }
+            std::string want;
+            bool detect = false;
+            if (t.contains("language")) {
+                if (t["language"].is_null()) detect = true;
+                else if (t["language"].is_string()) want = t["language"].get<std::string>();
+                else return bad(tr_pfx + "language", "expected a string or null");
+            }
             /* The live models' `languages`: one is a forced language; several, detection. */
-            if (t.contains("languages") && t["languages"].is_array()) {
-                if (t["languages"].size() == 1 && t["languages"][0].is_string())
-                    want = t["languages"][0].get<std::string>();
-                else
-                    detect = true;
+            if (t.contains("languages") && !t["languages"].is_null()) {
+                if (!t["languages"].is_array())
+                    return bad(tr_pfx + "languages", "expected an array of strings");
+                for (const auto& lv : t["languages"])
+                    if (!lv.is_string())
+                        return bad(tr_pfx + "languages", "expected an array of strings");
+                if (t["languages"].size() == 1) want = t["languages"][0].get<std::string>();
+                else detect = true;
             }
             if (detect && want.empty()) {
                 code.clear();
@@ -564,14 +602,25 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
                 code = want;
                 name = n;
             }
-            prompt = str_or(t, "prompt", prompt);
-            if (t.contains("keywords") && t["keywords"].is_array()) {
-                keywords.clear();
-                for (const auto& k : t["keywords"])
-                    if (k.is_string()) keywords.push_back(k.get<std::string>());
+            if (t.contains("prompt") && !t["prompt"].is_null()) {
+                if (!t["prompt"].is_string()) return bad(tr_pfx + "prompt", "expected a string");
+                prompt = t["prompt"].get<std::string>();
             }
-            if (t.contains("delay") && t["delay"].is_string()) {
-                delay = str_or(t, "delay", "");
+            if (t.contains("keywords") && !t["keywords"].is_null()) {
+                if (!t["keywords"].is_array())
+                    return bad(tr_pfx + "keywords", "expected an array of strings");
+                keywords.clear();
+                for (const auto& k : t["keywords"]) {
+                    if (!k.is_string())
+                        return bad(tr_pfx + "keywords", "expected an array of strings");
+                    keywords.push_back(k.get<std::string>());
+                }
+            }
+            if (t.contains("delay") && !t["delay"].is_null()) {
+                if (!t["delay"].is_string())
+                    return bad("session.audio.input.transcription.delay",
+                               "delay is minimal, low, medium, high or xhigh");
+                delay = t["delay"].get<std::string>();
                 if (delay != "minimal" && delay != "low" && delay != "medium" && delay != "high" &&
                     delay != "xhigh")
                     return bad("session.audio.input.transcription.delay",
@@ -583,13 +632,17 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
             if (t.is_null()) {
                 vad = false;
             } else if (t.is_object()) {
-                const std::string type = str_or(t, "type", "server_vad");
-                if (type != "server_vad")
+                if (t.contains("type") && !t["type"].is_null() &&
+                    (!t["type"].is_string() || t["type"] != "server_vad"))
                     return bad("turn_detection.type",
                                "turn detection is server_vad, or null for turns the client "
-                               "commits; not '" + type + "'");
+                               "commits; not '" +
+                                   (t["type"].is_string() ? t["type"].get<std::string>()
+                                                          : t["type"].dump()) + "'");
                 vad = true;
-                if (t.contains("threshold") && t["threshold"].is_number()) {
+                if (t.contains("threshold") && !t["threshold"].is_null()) {
+                    if (!t["threshold"].is_number())
+                        return bad("turn_detection.threshold", "threshold is between 0 and 1");
                     threshold = t["threshold"].get<double>();
                     if (!(threshold >= 0.0 && threshold <= 1.0))
                         return bad("turn_detection.threshold", "threshold is between 0 and 1");
@@ -600,11 +653,16 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
                     const int64_t v = j.get<int64_t>();
                     return (int)std::clamp<int64_t>(v, lo, hi);
                 };
-                if (t.contains("prefix_padding_ms") && t["prefix_padding_ms"].is_number_integer())
+                if (t.contains("prefix_padding_ms") && !t["prefix_padding_ms"].is_null()) {
+                    if (!t["prefix_padding_ms"].is_number_integer())
+                        return bad("turn_detection.prefix_padding_ms", "expected an integer");
                     prefix = clamp_ms(t["prefix_padding_ms"], 0, 2000);
-                if (t.contains("silence_duration_ms") &&
-                    t["silence_duration_ms"].is_number_integer())
+                }
+                if (t.contains("silence_duration_ms") && !t["silence_duration_ms"].is_null()) {
+                    if (!t["silence_duration_ms"].is_number_integer())
+                        return bad("turn_detection.silence_duration_ms", "expected an integer");
                     silence = clamp_ms(t["silence_duration_ms"], 100, 5000);
+                }
             } else {
                 return bad("turn_detection", "turn detection is an object or null");
             }
@@ -678,7 +736,15 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
         }
         if (type == "input_audio_buffer.clear") {
             if (s.open) s.open->dropped = true;
+            if (s.pass.running && s.pass.turn == s.open && !s.pass.final) {
+                cancel_all(s.pass.gens, /*count_disconnect=*/false);
+                record(s.pass.r, s.pass.gens, Finish::Cancelled, /*quiet=*/true);
+                retire(s.pass.gens);
+                s.pass.running = false;
+                s.pass.turn.reset();
+            }
             s.open.reset();
+            s.rs.reset(new mm::Resampler(s.rate, s.model_rate));
             s.frame.clear();
             s.recent.clear();
             s.speaking = false;
@@ -752,13 +818,18 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
 
     auto start_pass = [&](const std::shared_ptr<RtTurn>& t, bool final) {
         const size_t n = t->audio.size();
+        if (!t->lang_locked) {
+            t->language = s.language;
+            t->lang_locked = true;
+        }
         std::shared_ptr<mm::Item> item;
         std::string why;
         PromptInput p;
         const int st = deps_.mm->prepare_audio(t->audio, &item, &why);
         if (st < 0 || !item ||
             speech_prompt(f, *deps_.tok, s.context(),
-                          s.language.empty() ? std::string() : speech_language_text(f, s.language),
+                          t->language.empty() ? speech_language_auto(f)
+                                              : speech_language_text(f, t->language),
                           item, &p) < 0) {
             t->heard = n;
             if (final) {
@@ -777,6 +848,7 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
         r.id = random_id("rt-");
         r.created = (int64_t)std::time(nullptr);
         r.peer = s.peer;
+        r.trace = s.trace;
         r.n = 1;
         r.sp = SamplingParams{};
         r.sp.temp = 0.0f;
@@ -833,7 +905,7 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
         s.pass.running = false;
         s.pass.turn.reset();
         if (t->dropped) return;
-        const bool forced = !s.language.empty();
+        const bool forced = !t->language.empty();
         if (fin == Finish::Error) {
             if (s.pass.final) {
                 failed(*t, why);
@@ -897,6 +969,7 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
         ojson o = event("session.created");
         o["session"] = session_json();
         send(o);
+        if (send_failed) return false;
     }
     for (;;) {
         std::deque<std::pair<std::string, bool>> got;
@@ -921,8 +994,11 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
             ws.close(1008, "buffer overflow");
             return true;
         }
-        for (const auto& m : got) handle(m.first, m.second);
-        if (gone) return false;
+        for (const auto& m : got) {
+            handle(m.first, m.second);
+            if (send_failed) return false;
+        }
+        if (gone || send_failed) return false;
         {
             double behind = 0.0;
             for (const auto& t : s.turns) behind += (double)t->audio.size() / s.model_rate;
@@ -945,6 +1021,7 @@ bool Server::realtime_loop(RealtimeSession& s, WsConn& ws) {
             pump(s.pass.gens, s.pass.r);
             if (all_done(s.pass.gens)) {
                 finish_pass();
+                if (send_failed) return false;
                 continue;
             }
             bool idle;

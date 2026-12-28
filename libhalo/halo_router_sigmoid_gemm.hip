@@ -1100,11 +1100,14 @@ __device__ __forceinline__ void rsg_arrive_and_scatter(
     unsigned int* __restrict__ ctr, long lp, long bp, long ip, long wp, RsgGeom g, Protect prot,
     uint32_t tid, uint32_t wave, uint32_t lane) {
     using Rsl = RouterScatterLds<NW, MULTI>;
-    static_assert(offsetof(Rsl, cnt) >= sizeof(unsigned int),
+    static_assert(offsetof(Rsl, off) >= offsetof(Rsl, work) + sizeof(Rsl::work),
+                  "s_last must not overlap RouterScatterLds::work");
+    static_assert(offsetof(Rsl, off) >= offsetof(Rsl, cnt) + sizeof(Rsl::cnt),
                   "s_last must not overlap RouterScatterLds::cnt");
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     lds_barrier();
-    unsigned int* const s_last = reinterpret_cast<unsigned int*>(rsg_smem);
+    unsigned int* const s_last =
+        reinterpret_cast<unsigned int*>(&reinterpret_cast<Rsl*>(rsg_smem)->off[0]);
     if (tid == 0u) {
         const unsigned int prev =
             __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);

@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -438,6 +439,101 @@ TEST(m2xfp4_libref_gemm_reads_the_planes_as_the_decode_does) {
 TEST(m2xfp4_libref_gemm_gives_each_part_its_own_activation) {
     libref_m2xfp4_gemm(13, 48, 384, 16, 0);
     libref_m2xfp4_gemm(13, 48, 384, 16, 32);
+}
+
+/* Overflow-safe row bounds in m2xfp_quantize and exact bit-equivalence of saved winning subgroup
+ * k indices against an independent brute-force search. */
+TEST(m2xfp4_guards_row_overflow_and_matches_bruteforce_search_exact) {
+    NEED_LIBQUANT();
+    const RadQuantizerInfo* q = quantizer("m2xfp4");
+    REQUIRE(q != nullptr);
+
+    /* Overflow-safe row0 + rows check. */
+    {
+        Opts o;
+        m2xfp_opts(o, 1);
+        const RadQuantWeight qw = weight_of(kName, 4, 32);
+        std::vector<float> src(4 * 32, 0.5f);
+        std::vector<uint8_t> codes(4 * 16), scale(4), meta(4);
+        void* pp[3] = { codes.data(), scale.data(), meta.data() };
+        CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), 1, INT64_MAX, pp), RAD_E_SHAPE);
+        CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), 5, 0, pp), RAD_E_SHAPE);
+    }
+
+    /* Independent reference of the hierarchical search over adaptive=0/1 and wide=0/1, including
+     * a non-multiple column tail (C = 101). */
+    const int64_t R = 6, C = 101;
+    const std::vector<float> w = octave_groups(R, C, 901);
+    auto e2m1_ref = [](float v) -> uint8_t {
+        static const float k[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+        const uint8_t sign = (v < 0.0f) ? 0x8u : 0x0u;
+        const float a = v < 0.0f ? -v : v;
+        int best = 0;
+        float bd = -1.0f;
+        for (int i = 0; i < 8; ++i) {
+            const float d = a > k[i] ? a - k[i] : k[i] - a;
+            if (bd < 0.0f || d < bd || (d == bd && (i & 1) == 0)) { bd = d; best = i; }
+        }
+        return (uint8_t)(sign | (uint8_t)best);
+    };
+    const int64_t ng = (C + 31) / 32;
+    for (const auto& [adaptive, wide] : std::vector<std::pair<int, int>>{ { 0, 0 }, { 1, 0 }, { 1, 1 } }) {
+        Opts o;
+        m2xfp_opts(o, adaptive, wide);
+        const Quantised got = quantise(q, o, kName, R, C, w);
+        REQUIRE_EQ(got.status, RAD_OK);
+        const int lo = adaptive ? (wide ? -2 : -1) : 0;
+        const int hi = adaptive ? (wide ? 2 : 1) : 0;
+        for (int64_t r = 0; r < R; ++r) {
+            for (int64_t g = 0; g < ng; ++g) {
+                const int64_t c0 = g * 32, c1 = std::min(c0 + 32, C);
+                float amax = 0.0f;
+                for (int64_t c = c0; c < c1; ++c) amax = std::max(amax, std::fabs(w[(size_t)(r * C + c)]));
+                int e0 = -127;
+                if (amax > 0.0f) {
+                    uint32_t u;
+                    std::memcpy(&u, &amax, 4);
+                    e0 = (int)((u >> 23) & 0xFFu) - 129;
+                }
+                int best_b = 0;
+                double best_err = -1.0;
+                uint8_t best_mb = 0;
+                for (int b = lo; b <= hi; ++b) {
+                    const int e8 = std::min(254, std::max(0, e0 + b + 127));
+                    const float s = std::ldexp(1.0f, e8 - 127);
+                    double err = 0.0;
+                    uint8_t mb = 0;
+                    for (int sl = 0; sl < 4; ++sl) {
+                        const int64_t b0 = c0 + 8 * sl, b1 = std::min(b0 + 8, c1);
+                        if (b0 >= c1) break;
+                        double bsse = -1.0;
+                        int bk = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            const float sm = s * (1.0f + 0.25f * (float)k);
+                            double sse = 0.0;
+                            for (int64_t j = b0; j < b1; ++j) {
+                                const float x = w[(size_t)(r * C + j)];
+                                const float dq = rad_fp4e2m1_to_f32(e2m1_ref(x / sm)) * sm;
+                                const double d = (double)dq - (double)x;
+                                sse += d * d;
+                            }
+                            if (bsse < 0.0 || sse < bsse) { bsse = sse; bk = k; }
+                        }
+                        err += bsse;
+                        mb |= (uint8_t)bk << (2 * sl);
+                    }
+                    if (best_err < 0.0 || err < best_err) {
+                        best_err = err;
+                        best_b = b;
+                        best_mb = mb;
+                    }
+                }
+                const uint8_t want_e8 = (uint8_t)std::min(254, std::max(0, e0 + best_b + 127));
+                CHECK_EQ((int)got.planes[1][(size_t)(r * ng + g)], (int)want_e8);
+                CHECK_EQ((int)got.planes[2][(size_t)(r * ng + g)], (int)best_mb);
+            }
+        }
+    }
 }
 
 RAD_TEST_MAIN()

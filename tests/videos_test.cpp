@@ -1364,6 +1364,34 @@ TEST(a_video_only_model_refuses_soundtrack_options_and_finishes_an_mp4) {
     CHECK_EQ(str_at(done, "status"), std::string("completed"));
 }
 
+/* The samplers and schedulers a model states are on its card, reach the request and echo; one it
+ * does not serve is refused by name. */
+TEST(stated_samplers_and_schedulers_reach_the_request) {
+    Videos v;
+    const auto caps = [&] { return json::parse(v.f->get("/v1/models").body)["data"][0]["capabilities"]; };
+    CHECK_EQ(caps()["video_samplers"], json::array({ "euler", "res_multistep" }));
+    CHECK(!caps().contains("video_schedulers"));
+    CHECK_EQ(v.refused(Videos::body({ { "sampler", "lcm" } })), std::string("sampler"));
+    CHECK_EQ(v.refused(Videos::body({ { "scheduler", "beta_57" } })), std::string("scheduler"));
+    v.gen.inf.samplers |= (1u << RAD_SAMPLER_LCM) | (1u << RAD_SAMPLER_DPMPP_2M) |
+                          (1u << RAD_SAMPLER_ER_SDE);
+    v.gen.inf.schedulers = true;
+    CHECK_EQ(caps()["video_samplers"],
+             json::array({ "euler", "res_multistep", "lcm", "dpmpp_2m", "er_sde" }));
+    CHECK_EQ(caps()["video_schedulers"], json::array({ "normal", "simple", "beta", "beta_57" }));
+    CHECK_EQ(v.refused(Videos::body({ { "sampler", "unipc" } })), std::string("sampler"));
+    CHECK_EQ(v.refused(Videos::body({ { "scheduler", "karras" } })), std::string("scheduler"));
+    if (!mm::decoder_available()) SKIP("video codec unavailable");
+    const HttpResponse r = v.create(Videos::body({ { "sampler", "lcm" }, { "scheduler", "beta_57" } }));
+    REQUIRE_EQ(r.status, 200);
+    CHECK_EQ(v.gen.last().sampler, (int32_t)RAD_SAMPLER_LCM);
+    CHECK_EQ(v.gen.last().scheduler, (int32_t)gen::VIDEO_SCHED_BETA_57);
+    const json o = json::parse(r.body, nullptr, false);
+    CHECK_EQ(str_at(o, "sampler"), std::string("lcm"));
+    CHECK_EQ(str_at(o, "scheduler"), std::string("beta_57"));
+    v.wait(str_at(o, "id"));
+}
+
 TEST(a_unipc_model_reports_its_sampler_and_refuses_other_samplers) {
     Videos v;
     v.gen.inf.channels = v.gen.inf.sample_rate = 0;
@@ -1422,10 +1450,27 @@ TEST(stop_videos_cancels_inflight_jobs_cleanly_after_delete) {
     REQUIRE_EQ(r2.status, 200);
     const std::string id1 = str_at(json::parse(r1.body), "id");
     REQUIRE(!id1.empty());
+
+    /* Simulate VideoDriver completing cancelled tickets promptly so video_work drains cleanly. */
+    std::atomic<bool> stop_drain{ false };
+    std::thread drainer([&] {
+        while (!stop_drain.load()) {
+            {
+                std::lock_guard<std::mutex> lk(v.gen.got_m);
+                for (const auto& req : v.gen.got)
+                    if (req->ticket->cancel.load() && !req->ticket->finished())
+                        req->ticket->finish(RAD_E_CANCELLED);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
     CHECK_EQ(v.f->srv->router().call("DELETE", "/v1/videos/" + id1).status, 200);
 
     /* stop() must cancel all remaining jobs and join cleanly without concurrent join/terminate. */
     v.f->srv->stop();
+    stop_drain.store(true);
+    drainer.join();
     CHECK_EQ(v.f->srv->in_flight(), 0);
     std::lock_guard<std::mutex> lk(v.gen.got_m);
     for (const auto& req : v.gen.got) CHECK(req->ticket->cancel.load());
@@ -1637,6 +1682,178 @@ TEST(multi_window_progress_stays_monotonic_and_finishes_valid_mp4) {
     const HttpResponse mp4 = f.get(("/v1/videos/" + id + "/content").c_str());
     CHECK_EQ(mp4.status, 200);
     CHECK(!mp4.body.empty());
+}
+
+TEST(cancelled_video_job_holds_background_lease_until_ticket_finishes) {
+    FakeVideoGen gen;
+    gen.hold_completion = true;
+    std::atomic<int64_t> bg{ 0 };
+    Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+        d.videos = &gen;
+        d.background = &bg;
+        o.video_model = true;
+    } });
+    const HttpResponse r = f.post("/v1/videos", Videos::body().dump());
+    REQUIRE_EQ(r.status, 200);
+    const std::string id = str_at(json::parse(r.body), "id");
+    REQUIRE(!id.empty());
+    REQUIRE(eventually([&] { return bg.load() == 1; }, 2000));
+
+    CHECK_EQ(f.srv->router().call("DELETE", "/v1/videos/" + id).status, 200);
+    REQUIRE(eventually([&] {
+        std::lock_guard<std::mutex> lk(gen.got_m);
+        return !gen.got.empty() && gen.got[0]->ticket->cancel.load();
+    }, 2000));
+    /* Background lease and admission place remain held while the driver is still finishing. */
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    CHECK_EQ(bg.load(), (int64_t)1);
+    CHECK_EQ(f.srv->in_flight(), (int64_t)1);
+
+    {
+        std::lock_guard<std::mutex> lk(gen.got_m);
+        gen.got[0]->ticket->finish(RAD_E_CANCELLED);
+    }
+    CHECK(eventually([&] { return bg.load() == 0 && f.srv->in_flight() == 0; }, 3000));
+}
+
+TEST(video_template_without_prompt_placeholder_returns_500) {
+    Videos v;
+    v.gen.inf.tmpl = "<v>static_template_without_slot";
+    const HttpResponse r = v.create(Videos::body());
+    CHECK_EQ(r.status, 500);
+    CHECK(v.gen.got.empty());
+    CHECK_EQ(v.f->srv->in_flight(), (int64_t)0);
+}
+
+TEST(video_content_caches_thumbnail_and_sweeps_expired_jobs) {
+    if (!mm::decoder_available()) SKIP("video codec unavailable");
+    {
+        Videos v;
+        const HttpResponse r = v.create(Videos::body());
+        REQUIRE_EQ(r.status, 200);
+        const std::string id = str_at(json::parse(r.body), "id");
+        const json done = v.wait(id);
+        if (str_at(done, "status") == "failed" &&
+            has(str_at(done["error"], "message"), "no libavcodec"))
+            SKIP("video encoder unavailable");
+        REQUIRE_EQ(str_at(done, "status"), std::string("completed"));
+        const HttpResponse c1 = v.f->get(("/v1/videos/" + id + "/content").c_str());
+        const HttpResponse c2 = v.f->get(("/v1/videos/" + id + "/content").c_str());
+        REQUIRE_EQ(c1.status, 200);
+        REQUIRE_EQ(c2.status, 200);
+        CHECK_EQ(c1.body, c2.body);
+        const HttpResponse t1 = v.f->get(("/v1/videos/" + id + "/content?variant=thumbnail").c_str());
+        const HttpResponse t2 = v.f->get(("/v1/videos/" + id + "/content?variant=thumbnail").c_str());
+        REQUIRE_EQ(t1.status, 200);
+        REQUIRE_EQ(t2.status, 200);
+        CHECK(!t1.body.empty());
+        CHECK_EQ(t1.body, t2.body);
+    }
+    /* Expired completed job (video_ttl_s = -1) is swept on GET, content, and holds_video. */
+    {
+        FakeVideoGen gen;
+        Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            d.videos = &gen;
+            o.video_model = true;
+            o.video_ttl_s = -1;
+        } });
+        const HttpResponse r = f.post("/v1/videos", Videos::body().dump());
+        REQUIRE_EQ(r.status, 200);
+        const std::string id = str_at(json::parse(r.body), "id");
+        CHECK(eventually([&] { return !f.srv->holds_video(id); }, 5000));
+        CHECK_EQ(f.get(("/v1/videos/" + id).c_str()).status, 404);
+        CHECK_EQ(f.get(("/v1/videos/" + id + "/content").c_str()).status, 404);
+    }
+}
+
+TEST(video_request_rejects_nonstring_modes_and_malformed_numbers) {
+    Videos v;
+    v.gen.inf.step_evals = true;
+    CHECK_EQ(v.refused(Videos::body({ { "first_frame_mode", 123 } })),
+             std::string("first_frame_mode"));
+    CHECK_EQ(v.refused(Videos::body({ { "first_frame_mode", true } })),
+             std::string("first_frame_mode"));
+    CHECK_EQ(v.refused(Videos::body({ { "sampler", 123 } })), std::string("sampler"));
+    CHECK_EQ(v.refused(Videos::body({ { "sampler", false } })), std::string("sampler"));
+    CHECK_EQ(v.refused(Videos::body({ { "size", "+256x256" } })), std::string("size"));
+    CHECK_EQ(v.refused(Videos::body({ { "size", " 256x256" } })), std::string("size"));
+    CHECK_EQ(v.refused(Videos::body({ { "size", "256x+256" } })), std::string("size"));
+    CHECK_EQ(v.refused(Videos::body({ { "seed", "+5" } })), std::string("seed"));
+    CHECK_EQ(v.refused(Videos::body({ { "seed", " 5" } })), std::string("seed"));
+    CHECK_EQ(v.refused(Videos::body({ { "seed", "99999999999999999999999999999" } })),
+             std::string("seed"));
+    CHECK(v.gen.got.empty());
+}
+
+TEST(auto_len_bounds_guide_frame_and_audio_and_merge_wait_honors_peer_gone) {
+    {
+        MmVideos s(256);
+        s.gen.inf.length_head = true;
+        s.gen.inf.max_long_chunks = 40;
+        /* Negative guide_frame requires explicit length under auto_len -> 400. */
+        CHECK_EQ(s.refused({ kSong, FormPart{ "guide_frame", "", "", "-1" } }),
+                 std::string("guide_frame"));
+        /* Out-of-range positive guide_frame (>= frame_count(max_long_chunks) = 17*40+5 = 685) -> 400. */
+        CHECK_EQ(s.refused({ kSong, FormPart{ "guide_frame", "", "", "685" } }),
+                 std::string("guide_frame"));
+        /* Valid guide_frame under auto_len succeeds and sizes guide_audio against max_frames. */
+        const HttpResponse ok = s.post({ kSong, FormPart{ "guide_frame", "", "", "10" } });
+        REQUIRE_EQ(ok.status, 200);
+        CHECK_EQ(s.gen.last().chunks, 0);
+        CHECK(s.mm.aenc_max > 500000);
+    }
+
+    /* --lora-merge condvar waiter honors peer_gone immediately (499) and acquires once free. */
+    {
+        FakeVideoGen gen;
+        std::atomic<int> calls{ 0 };
+        Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            d.videos = &gen;
+            o.video_model = true;
+            o.gen_lora_merge = true;
+            o.gen_max_loras = 1;
+            o.gen_max_lora_rank = 64;
+            o.gen_lora_acquire = [&](const auto&, int32_t* slot, std::shared_ptr<void>*,
+                                     std::string*, std::string*) {
+                if (calls.fetch_add(1) < 1) return RAD_E_FULL;
+                *slot = 0;
+                return RAD_OK;
+            };
+        } });
+        HttpRequest gone;
+        gone.method = "POST";
+        gone.path = "/v1/videos";
+        gone.body = Videos::body().dump();
+        gone.closed = [] { return true; };
+        const HttpResponse r_gone = f.srv->router().dispatch(std::move(gone));
+        CHECK_EQ(r_gone.status, 499);
+        CHECK_EQ(calls.load(), 0);
+
+        const HttpResponse r_ok = f.post("/v1/videos", Videos::body().dump());
+        CHECK_EQ(r_ok.status, 200);
+        CHECK(calls.load() >= 2);
+    }
+}
+
+TEST(ref2va_uses_separate_image_and_video_encoder_side_caps) {
+    MmVideos s(384);
+    s.gen.inf.max_enc_image_side = 1024;
+    HttpResponse r = s.post({ FormPart{ "task", "", "", "ref2va" },
+                              FormPart{ "ref_image_1", "a.png", "image/png", "PA" },
+                              FormPart{ "ref_video_1", "v.mp4", "video/mp4", "ftyp" } });
+    REQUIRE_EQ(r.status, 200);
+    CHECK_EQ(s.mm.ienc_max_side, 1024);
+    CHECK_EQ(s.mm.venc_max_side, 384);
+
+    /* Without a separate image cap, ref_image falls back to max_enc_side. */
+    s.gen.inf.max_enc_image_side = 0;
+    s.mm.ienc_max_side = s.mm.venc_max_side = 0;
+    HttpResponse r2 = s.post({ FormPart{ "task", "", "", "ref2va" },
+                               FormPart{ "ref_image_1", "a.png", "image/png", "PA" },
+                               FormPart{ "ref_video_1", "v.mp4", "video/mp4", "ftyp" } });
+    REQUIRE_EQ(r2.status, 200);
+    CHECK_EQ(s.mm.ienc_max_side, 384);
+    CHECK_EQ(s.mm.venc_max_side, 384);
 }
 
 RAD_TEST_MAIN()

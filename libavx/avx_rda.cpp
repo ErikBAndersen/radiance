@@ -5,7 +5,6 @@
  * elementwise product over the head_v run. */
 #include "avx_common.h"
 #include "avx_vec.h"
-#include "avx_isa.h"
 
 using namespace avx;
 

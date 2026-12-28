@@ -37,11 +37,14 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -64,7 +67,11 @@ void write_all(const void* p, size_t n) {
     const char* c = (const char*)p;
     while (n > 0) {
         const ssize_t w = ::write(1, c, n);
-        if (w < 0) die(1, "write failed");   // the server went away; nothing to tell it
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            die(1, "write failed");   // the server went away; nothing to tell it
+        }
+        if (w == 0) die(1, "short write");
         c += w;
         n -= (size_t)w;
     }
@@ -198,6 +205,12 @@ bool crosses(const Line& l, double x) {
     return false;
 }
 
+size_t utf8_codepoints(const std::string& s) {
+    size_t n = 0;
+    for (unsigned char c : s) n += (c & 0xc0u) != 0x80u;
+    return n;
+}
+
 /* How many of the lines [a, b), none crossing x, have text on both sides of x, when those are
  * three or more and a quarter of them and both sides read as prose; else 0. */
 size_t columns_at(const std::vector<Line>& ls, size_t a, size_t b, double x) {
@@ -209,8 +222,8 @@ size_t columns_at(const std::vector<Line>& ls, size_t a, size_t b, double x) {
             if (r->r <= x) lr = r;
             else if (!rr) rr = r;
         gaps += lr && rr;
-        if (lr) left.push_back({ lr->text.size(), starts_lower(lr->text) });
-        if (rr) right.push_back({ rr->text.size(), starts_lower(rr->text) });
+        if (lr) left.push_back({ utf8_codepoints(lr->text), starts_lower(lr->text) });
+        if (rr) right.push_back({ utf8_codepoints(rr->text), starts_lower(rr->text) });
     }
     if (gaps < 3 || gaps * 4 < b - a || !prose(std::move(left)) || !prose(std::move(right))) return 0;
     return gaps;
@@ -425,10 +438,25 @@ void picture_size(double wpt, double hpt, int64_t px, int64_t step, int64_t min_
 
 int64_t arg_int(int argc, char** argv, int* i) {
     if (*i + 1 >= argc) die(1, std::string("missing value for ") + argv[*i]);
+    const char* s = argv[++*i];
+    if (!s || !*s) die(1, std::string("bad value for ") + argv[*i - 1]);
+    errno = 0;
     char* end = nullptr;
-    const long long v = std::strtoll(argv[++*i], &end, 10);
-    if (!end || *end || v < 0) die(1, std::string("bad value for ") + argv[*i - 1]);
+    const long long v = std::strtoll(s, &end, 10);
+    if (errno == ERANGE || !end || *end || v < 0)
+        die(1, std::string("bad value for ") + argv[*i - 1]);
     return v;
+}
+
+void apply_rlimit(int res, rlim_t soft, rlim_t hard, const char* name) {
+    struct rlimit cur{};
+    if (::getrlimit(res, &cur) == 0 && cur.rlim_max != RLIM_INFINITY) {
+        if (hard > cur.rlim_max) hard = cur.rlim_max;
+        if (soft > hard) soft = hard;
+    }
+    const struct rlimit rl = { soft, hard };
+    if (::setrlimit(res, &rl) != 0)
+        die(1, std::string("setrlimit(") + name + ") failed: " + std::strerror(errno));
 }
 
 }  // namespace
@@ -455,23 +483,40 @@ int main(int argc, char** argv) {
     if (max_pages <= 0) die(1, "--max-pages is required");
 
     /* The limits go on before a byte of the document is read. */
-    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    prctl(PR_SET_PDEATHSIG, 9 /* SIGKILL */, 0, 0, 0);
-    const struct rlimit as = { (rlim_t)mem_mib << 20, (rlim_t)mem_mib << 20 };
-    /* Soft limit delivers SIGXCPU so parent reports Timeout; hard limit backstops with SIGKILL. */
-    const struct rlimit cpu = { (rlim_t)cpu_s, (rlim_t)(cpu_s + 2) };
-    const struct rlimit fsize = { 0, 0 };
-    if (mem_mib > 0) setrlimit(RLIMIT_AS, &as);
-    if (cpu_s > 0) setrlimit(RLIMIT_CPU, &cpu);
-    setrlimit(RLIMIT_FSIZE, &fsize);
+    if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+        die(1, std::string("prctl(PR_SET_NO_NEW_PRIVS) failed: ") + std::strerror(errno));
+    if (::prctl(PR_SET_PDEATHSIG, 9 /* SIGKILL */, 0, 0, 0) != 0)
+        die(1, std::string("prctl(PR_SET_PDEATHSIG) failed: ") + std::strerror(errno));
+    if (mem_mib > 0) {
+        if ((uint64_t)mem_mib > (uint64_t)std::numeric_limits<rlim_t>::max() >> 20)
+            die(1, "--max-mem-mib overflows rlim_t");
+        const rlim_t bytes = (rlim_t)mem_mib << 20;
+        apply_rlimit(RLIMIT_AS, bytes, bytes, "RLIMIT_AS");
+    }
+    if (cpu_s > 0) {
+        if ((uint64_t)cpu_s > (uint64_t)std::numeric_limits<rlim_t>::max() - 2)
+            die(1, "--max-cpu-s overflows rlim_t");
+        /* Soft limit delivers SIGXCPU so parent reports Timeout; hard limit backstops with SIGKILL. */
+        apply_rlimit(RLIMIT_CPU, (rlim_t)cpu_s, (rlim_t)(cpu_s + 2), "RLIMIT_CPU");
+    }
+    apply_rlimit(RLIMIT_FSIZE, 0, 0, "RLIMIT_FSIZE");
 
+    constexpr size_t kMaxPdfCap = 512u << 20;
+    const size_t max_pdf_bytes =
+        mem_mib > 0 ? std::min<size_t>(kMaxPdfCap, (size_t)std::max<int64_t>(1, mem_mib / 2) << 20)
+                    : kMaxPdfCap;
     std::vector<uint8_t> pdf;
     {
         uint8_t buf[1 << 16];
         for (;;) {
             const ssize_t r = ::read(0, buf, sizeof buf);
-            if (r < 0) die(1, "read failed");
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                die(1, "read failed");
+            }
             if (r == 0) break;
+            if ((size_t)r > max_pdf_bytes - pdf.size())
+                die(4, "format PDF exceeds input byte limit");
             pdf.insert(pdf.end(), buf, buf + r);
         }
     }
@@ -527,10 +572,13 @@ int main(int argc, char** argv) {
             if (form) FPDF_FFLDraw(form, bmp, page, 0, 0, w, h, 0, FPDF_ANNOT);
             const uint8_t* src = (const uint8_t*)FPDFBitmap_GetBuffer(bmp);
             const int stride = FPDFBitmap_GetStride(bmp);
-            rgb.resize((size_t)w * h * 3);
+            if (!src || stride <= 0 || (int64_t)stride < (int64_t)w * 4 ||
+                (uint64_t)w > (uint64_t)SIZE_MAX / 3 / std::max<uint64_t>(1, (uint64_t)h))
+                die(1, "page " + std::to_string(i + 1) + ": invalid bitmap buffer or stride");
+            rgb.resize((size_t)w * (size_t)h * 3);
             for (int32_t y = 0; y < h; ++y) {
-                const uint8_t* s = src + (size_t)y * stride;
-                uint8_t* d = rgb.data() + (size_t)y * w * 3;
+                const uint8_t* s = src + (size_t)y * (size_t)stride;
+                uint8_t* d = rgb.data() + (size_t)y * (size_t)w * 3;
                 for (int32_t x = 0; x < w; ++x, s += 4, d += 3) {
                     d[0] = s[2];
                     d[1] = s[1];

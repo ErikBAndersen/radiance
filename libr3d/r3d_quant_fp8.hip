@@ -350,8 +350,15 @@ __global__ __launch_bounds__(kThreads) R3D_WAVES(8) void gated_quant_fp8_kernel(
                 if (c < n) {
                     const float gt = ld_bf(gr, c);
                     const float up = ld_bf(gr, n + c);
-                    const float sg = 1.0f / (1.0f + expf(-gt));
-                    const uint16_t h = f32_to_bf16((ACT == R3D_ACT_SILU ? gt * sg : sg) * up);
+                    float actv;
+                    if constexpr (ACT == R3D_ACT_GELU_TANH) {
+                        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                        actv = 0.5f * gt * (1.0f + tanhf(k0 * (gt + k1 * gt * gt * gt)));
+                    } else {
+                        const float sg = 1.0f / (1.0f + expf(-gt));
+                        actv = ACT == R3D_ACT_SILU ? gt * sg : sg;
+                    }
+                    const uint16_t h = f32_to_bf16(actv * up);
                     if (yr) yr[c] = h;
                     v[sb][j] = bf16_to_f32(h);
                 } else {
@@ -390,7 +397,7 @@ extern "C" int r3d_gated_quant_fp8(long gate_up, long q, long s, long out_bf16, 
     if (!gate_up || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % (int)kColsPerLane) return -3;
-    if (act != R3D_ACT_SILU && act != R3D_ACT_SIGMOID) return -2;
+    if (act != R3D_ACT_SILU && act != R3D_ACT_SIGMOID && act != R3D_ACT_GELU_TANH) return -2;
     if (group < 4 || group > 512 || (group & (group - 1))) return -2;
     const int ngrp = (n + group - 1) / group;
 
@@ -413,8 +420,9 @@ extern "C" int r3d_gated_quant_fp8(long gate_up, long q, long s, long out_bf16, 
         default:  return -2;                                                                        \
     }
     /* The activation is a template argument, so the inner loop has no branch on it. */
-    if (act == R3D_ACT_SILU) { R3D_GQ_ACT(R3D_ACT_SILU); }
-    else                     { R3D_GQ_ACT(R3D_ACT_SIGMOID); }
+    if (act == R3D_ACT_SILU)         { R3D_GQ_ACT(R3D_ACT_SILU); }
+    else if (act == R3D_ACT_SIGMOID) { R3D_GQ_ACT(R3D_ACT_SIGMOID); }
+    else                             { R3D_GQ_ACT(R3D_ACT_GELU_TANH); }
 #undef R3D_GQ_ACT
 #undef R3D_GQ
     return hipGetLastError() == hipSuccess ? 0 : -4;
@@ -630,7 +638,10 @@ extern "C" int r3d_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
     /* "silu" (down_proj's input) or "sigmoid" (a gated attention o_proj's); `mode` is the integer
      * spelling and `act` wins when both are given. libref defines only these two, so a gelu gate
      * is unsupported. */
-    const int act = r3d_act_code(a, "act", "mode", R3D_ACT_SILU);
+    const char* acts = r3d_gets(a, "act");
+    const int act = (acts && !std::strcmp(acts, "gelu_tanh"))
+                        ? R3D_ACT_GELU_TANH
+                        : r3d_act_code(a, "act", "mode", R3D_ACT_SILU);
     if (act < 0) return R3D_NO(RAD_E_UNSUPPORTED);
 
     const long long n = r3d_geti_or(a, "n", r3d_dim(q, (int)q->rank - 1));

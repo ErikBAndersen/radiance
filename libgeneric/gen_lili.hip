@@ -57,24 +57,34 @@ __global__ __launch_bounds__(kThr) void cand_kernel(CandArgs A) {
         float mx = -__builtin_inff();
         for (int r = 0; r < A.world; ++r) mx = __builtin_fmaxf(mx, row[r * w]);
         float sum = 0.0f;
-        for (int r = 0; r < A.world; ++r)
-            if (row[r * w] > -__builtin_inff()) sum += row[r * w + 1] * expf(row[r * w] - mx);
-        const float lse = mx + logf(sum);
+        if (!isinf(mx)) {
+            for (int r = 0; r < A.world; ++r)
+                if (row[r * w] > -__builtin_inff()) sum += row[r * w + 1] * expf(row[r * w] - mx);
+        } else if (mx > 0.0f) {
+            for (int r = 0; r < A.world; ++r)
+                if (row[r * w] == mx) sum += row[r * w + 1];
+        }
+        const float lse = (sum > 0.0f) ? (mx + logf(sum)) : -__builtin_inff();
         /* A world-way merge of lists sorted by value, ties to the lower id. */
         int at[kMaxW];
         for (int r = 0; r < A.world; ++r) at[r] = 0;
         float lp[kMaxK];
         for (int j = 0; j < k; ++j) {
             int br = -1, bid = 0;
-            float bv = 0.0f;
+            float bv = -__builtin_inff();
             for (int r = 0; r < A.world; ++r) {
-                while (at[r] < k && (int)row[r * w + 2 + 2 * at[r]] < 0) ++at[r];
+                while (at[r] < k) {
+                    const float fid = row[r * w + 2 + 2 * at[r]];
+                    if (isfinite(fid) && fid >= 0.0f && fid <= 2147483647.0f) break;
+                    ++at[r];
+                }
                 if (at[r] >= k) continue;
                 const float v = row[r * w + 3 + 2 * at[r]];
                 const int id = (int)row[r * w + 2 + 2 * at[r]];
+                if (isnan(v)) continue;
                 if (br < 0 || v > bv || (v == bv && id < bid)) { br = r; bv = v; bid = id; }
             }
-            lp[j] = br < 0 ? -1e4f : bv - lse;
+            lp[j] = (br < 0 || !isfinite(lse)) ? -1e4f : bv - lse;
             if (br >= 0) ++at[br];
             A.cand[m * A.cand_rs + j] = br < 0 ? 0 : bid;
         }
@@ -145,17 +155,23 @@ __global__ __launch_bounds__(kThr) void attn_kernel(AttnArgs A) {
         }
         __syncthreads();
         if (tid == 0) {
-            float mx = s_sc[0];
-            for (int j = 1; j < L; ++j) mx = __builtin_fmaxf(mx, s_sc[j]);
+            float mx = -__builtin_inff();
+            for (int j = 0; j < L; ++j) mx = __builtin_fmaxf(mx, s_sc[j]);
             float sum = 0.0f;
-            for (int j = 0; j < L; ++j) { s_sc[j] = expf(s_sc[j] - mx); sum += s_sc[j]; }
+            if (isfinite(mx)) {
+                for (int j = 0; j < L; ++j) { s_sc[j] = expf(s_sc[j] - mx); sum += s_sc[j]; }
+            } else if (mx > 0.0f) {
+                for (int j = 0; j < L; ++j) { s_sc[j] = (s_sc[j] == mx) ? 1.0f : 0.0f; sum += s_sc[j]; }
+            } else {
+                for (int j = 0; j < L; ++j) s_sc[j] = 0.0f;
+            }
             s_sum = sum;
         }
         __syncthreads();
         if (tid < hd) {
             float acc = 0.0f;
             for (int j = 0; j < L; ++j) acc += s_sc[j] * bf(s_v[j][tid]);
-            A.out[(r0 + i) * A.o_rs + h * hd + tid] = tobf(acc / s_sum);
+            A.out[(r0 + i) * A.o_rs + h * hd + tid] = tobf(s_sum > 0.0f ? acc / s_sum : 0.0f);
         }
     }
 }
@@ -234,8 +250,12 @@ __global__ __launch_bounds__(kThr) void walk_kernel(WalkArgs A) {
         int prev = 0;
         for (int s = 0; s < A.steps; ++s) {
             const float* row = s_sc + (s * k + prev) * k;
-            int best = 0;
-            for (int j = 1; j < k; ++j) if (row[j] > row[best]) best = j;
+            int best = -1;
+            for (int j = 0; j < k; ++j) {
+                if (isnan(row[j])) continue;
+                if (best < 0 || row[j] > row[best]) best = j;
+            }
+            if (best < 0) best = 0;
             A.tok[m * A.t_rs + s] = A.cand[(m * A.steps + s) * A.c_rs + best];
             prev = best;
         }

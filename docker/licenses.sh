@@ -81,19 +81,21 @@ pdfium (bblanchon/pdfium-binaries' build, unmodified; rad-pdf loads it)
 EOF
   fi
   for p in $(cut -d' ' -f1 "$W/owned" | sort -u); do
-    files=$(grep "^$p " "$W/owned" | cut -d' ' -f2 | sort -u | tr '\n' ' ' | sed 's/ $//')
+    files=$(awk -v p="$p" '$1 == p { print $2 }' "$W/owned" | sort -u | tr '\n' ' ' | sed 's/ $//')
     lic=$(licfiles "$p")
     [ -n "$lic" ] || { echo "licenses.sh: package $p ships no license file" >&2; exit 1; }
     mkdir -p "$D/$p"
+    printf '%s\n' "$lic" > "$W/lic"
     dest=""
-    for l in $lic; do
+    while IFS= read -r l; do
+      [ -n "$l" ] || continue
       t="$D/$p/$(basename "$l")"
       if [ -e "$t" ] && ! cmp -s "$l" "$t"; then
         t="$D/$p/$(basename "$(dirname "$l")")-$(basename "$l")"
       fi
       cp "$l" "$t"
       dest="$dest${dest:+, }${t#"$R"}"
-    done
+    done < "$W/lic"
     ver=$(dpkg-query -W -f='${Version}' "$p")
     src=$(dpkg-query -W -f='${source:Package} ${source:Version}' "$p")
     echo

@@ -110,19 +110,19 @@ inline rad_op dit_s2d_pack(RadBuilder* b, int64_t rows, int64_t cin, int64_t cou
 
 /* `b_inp`, the lanes' picture latents (RAD_GEN_COND_INIT), starts an image from its picture. */
 inline rad_op dit_randn_lanes(RadBuilder* b, int64_t rows, int64_t C, int64_t stride,
-                              rad_buf b_state, rad_buf b_inp = 0) {
+                              rad_buf b_state, rad_buf b_inp = 0, const char* dtype = "bf16") {
     rad_op op = RAD_OP(b, "randn_lanes",
                        RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", C),
-                                  RAD_INT("stride", stride), RAD_STR("dtype", "bf16")),
+                                  RAD_INT("stride", stride), RAD_STR("dtype", dtype)),
                        RAD_NOWEIGHTS);
     return b_inp ? rw(b, op, { b_state, b_inp }, { b_state }) : rw(b, op, { b_state }, { b_state });
 }
 
 inline rad_op dit_lane_gather(RadBuilder* b, int64_t rows, int64_t C, int64_t stride,
-                              rad_buf b_state, rad_buf b_lat) {
+                              rad_buf b_state, rad_buf b_lat, const char* dtype = "bf16") {
     return rw(b, RAD_OP(b, "lane_gather",
                         RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", C),
-                                   RAD_INT("stride", stride), RAD_STR("dtype", "bf16")),
+                                   RAD_INT("stride", stride), RAD_STR("dtype", dtype)),
                         RAD_NOWEIGHTS),
               { b_state }, { b_lat });
 }

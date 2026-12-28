@@ -86,6 +86,35 @@ TEST(two_stats_objects_yield_rates_over_the_time_between_them) {
     CHECK_EQ(of(idle, "reqRate"), 0.0);
 }
 
+/* Tokens per step over one pure-decode step and two mixed steps, six requests in flight: the
+ * accepted draft tokens came from all three steps, so the denominator is all three, and the base
+ * token is per decode row (position 0 reached once per verify), not per step. */
+TEST(tokens_per_step_counts_mixed_steps_and_base_tokens_per_row) {
+    json a = stats(7, 0, 0, 10), b = stats(7, 1, 2.2e7, 10);
+    /* The draft_positions arrays must have the same length on both samples. */
+    a["draft_positions"] = json::parse(
+        R"([{"reached": 0, "accepted": 0}, {"reached": 0, "accepted": 0},
+            {"reached": 0, "accepted": 0}, {"reached": 0, "accepted": 0},
+            {"reached": 0, "accepted": 0}, {"reached": 0, "accepted": 0},
+            {"reached": 0, "accepted": 0}, {"reached": 0, "accepted": 0}])");
+    b["steps"] = 3;
+    b["steps_mixed"] = 2;
+    b["rows_unspec"] = 0;
+    /* Deltas: 18 verifies (6 requests x 3 steps), 125 reached, 121 accepted. */
+    b["draft_positions"] = json::parse(
+        R"([{"reached": 18, "accepted": 18}, {"reached": 18, "accepted": 17},
+            {"reached": 17, "accepted": 16}, {"reached": 16, "accepted": 14},
+            {"reached": 14, "accepted": 14}, {"reached": 14, "accepted": 14},
+            {"reached": 14, "accepted": 14}, {"reached": 14, "accepted": 14}])");
+    const History::Row r = History::model_row(b, &a, 1.0);
+    CHECK_NEAR(of(r, "accept"), 121.0 / 125.0, 1e-12);
+    CHECK_NEAR(of(r, "tokStep"), 139.0 / 3.0, 1e-12);   /* (121 accepted + 18 rows) / 3 steps */
+    /* Rows that took no draft count as base tokens too. */
+    json c = b;
+    c["rows_unspec"] = 3;
+    CHECK_NEAR(of(History::model_row(c, &a, 1.0), "tokStep"), 142.0 / 3.0, 1e-12);
+}
+
 /* The engine's decode rate is its own recent average and holds its last value when the device stops
  * advancing: while requests decode and no decode step finished, the rate is a gap, not that value. */
 TEST(a_frozen_decode_rate_is_a_gap_not_a_stale_number) {
@@ -479,6 +508,84 @@ TEST(closed_models_and_absent_fleet_columns_expire_after_kKeepS) {
     REQUIRE(f["c"].contains("s:a"));
     CHECK_EQ(f["c"]["s:a"].back().get<double>(), 3.0);
     CHECK(f["c"]["s:a"][0].is_null());
+}
+
+/* Direct body streaming produces the exact JSON structure and rounded values as DOM serialization
+ * across NaN gaps, quoted/escaped model names, finished requests, and partial `since` slices. */
+TEST(model_body_and_fleet_body_match_dom_serialization_across_edge_cases) {
+    History h;
+    const std::string mid = "m\"\\x";
+    json s1 = stats(7, 100, 2.2e9, 10);
+    s1["decode_tps"] = 0.000123456;
+    s1["prefill_tps"] = 123456.78;
+    s1["requests"] = json::parse(
+        R"([{"id":"r1","state":"decode","prompt":400,"cached":100,"output":20,"ctx":420,"tps":55.5}])");
+    h.model_sample(mid, s1, 1000.25, R"({"ok":1})");
+
+    json s2 = stats(7, 150, 3.3e9, 14);
+    s2["decode_tps"] = -0.0;
+    s2["requests"] = json::parse(
+        R"([{"id":"r1","state":"done","prompt":400,"cached":100,"output":90,"ctx":490,"ttft_s":0.125,"prefill_s":0.5,"tps":61.2345}])");
+    h.model_sample(mid, s2, 1001.5, R"({"ok":2})");
+
+    const json fl = json::parse(R"({"models":[{"id":"m\"\\x","state":"resident","cards":[0],"vram_bytes_per_card":12345678}],
+        "cards":[{"card":0,"busy":0.75,"temp_c":62.345,"free_bytes":999}]})");
+    h.fleet_sample(fl, 1000.25, R"({"cards":1})");
+    h.fleet_sample(fl, 1001.5, R"({"cards":2})");
+
+    for (double since : { 0.0, 1000.5, 2000.0 }) {
+        json want_m = h.model_since(mid, since);
+        want_m["live"] = json::parse(R"({"ok":2})");
+        const json got_m = json::parse(h.model_body(mid, since));
+        CHECK_EQ(got_m, want_m);
+
+        json want_f = h.fleet_since(since);
+        want_f["live"] = json::parse(R"({"cards":2})");
+        const json got_f = json::parse(h.fleet_body(since));
+        CHECK_EQ(got_f, want_f);
+    }
+}
+
+/* Integration: the mixed-step timing (steps_mixed_completed / step_ns_mixed) and the
+ * tokens-per-step denominator (steps_mixed) are independent counters over the same
+ * interval. Both figures must come out of one model_row call, and the absence of
+ * completed mixed steps must not suppress tokStep. */
+TEST(mixed_timing_and_tokens_per_step_read_independent_counters) {
+    json a = stats(7, 0, 0, 10), b = stats(7, 1, 2.2e7, 10);
+    a["draft_positions"] = json::parse(
+        R"([{"reached": 0, "accepted": 0}, {"reached": 0, "accepted": 0},
+            {"reached": 0, "accepted": 0}, {"reached": 0, "accepted": 0},
+            {"reached": 0, "accepted": 0}, {"reached": 0, "accepted": 0},
+            {"reached": 0, "accepted": 0}, {"reached": 0, "accepted": 0}])");
+    b["steps"] = 3;
+    b["steps_mixed"] = 2;
+    b["rows_unspec"] = 0;
+    b["draft_positions"] = json::parse(
+        R"([{"reached": 18, "accepted": 18}, {"reached": 18, "accepted": 17},
+            {"reached": 17, "accepted": 16}, {"reached": 16, "accepted": 14},
+            {"reached": 14, "accepted": 14}, {"reached": 14, "accepted": 14},
+            {"reached": 14, "accepted": 14}, {"reached": 14, "accepted": 14}])");
+    const History::Row r0 = History::model_row(b, &a, 1.0);
+    CHECK(!has(r0, "stepMixed"));
+    CHECK_NEAR(of(r0, "tokStep"), 139.0 / 3.0, 1e-12);
+    b["steps_mixed_completed"] = 2;
+    b["step_ns_mixed"] = 2400000000;
+    const History::Row r = History::model_row(b, &a, 1.0);
+    CHECK_EQ(of(r, "stepMixed"), 1200.0);
+    CHECK_NEAR(of(r, "tokStep"), 139.0 / 3.0, 1e-12);
+    CHECK_NEAR(of(r, "accept"), 121.0 / 125.0, 1e-12);
+}
+
+TEST(mixed_step_time_uses_completions_not_issues) {
+    json a = stats(7, 100, 2.2e9, 10, 4, 2), b = stats(7, 100, 2.2e9, 10, 4, 3);
+    a["steps_mixed_completed"] = 2;
+    a["step_ns_mixed"] = 300000000;
+    b["steps_mixed_completed"] = 2;
+    b["step_ns_mixed"] = 300000000;
+    CHECK(!has(History::model_row(b, &a, 1.0), "stepMixed"));
+    b["steps_mixed_completed"] = 3;
+    b["step_ns_mixed"] = 1080000000;
+    CHECK_EQ(of(History::model_row(b, &a, 1.0), "stepMixed"), 780.0);
 }
 
 RAD_TEST_MAIN()

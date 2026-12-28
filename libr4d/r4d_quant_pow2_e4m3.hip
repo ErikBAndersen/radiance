@@ -44,11 +44,17 @@ __device__ __forceinline__ float ceil_pow2_bits(float x) {
 
 /* scale and its inverse for a group's amax (libref group_scale) */
 __device__ __forceinline__ float pow2_scale(float amax, float floor_amax, float* inv) {
-    const float s = ceil_pow2_bits(__fdiv_rn(fmaxf(amax, floor_amax), kE4m3Max));
+    if (isnan(amax)) { *inv = 0.0f; return 0.0f; }
+    const float q = __fdiv_rn(fmaxf(amax, floor_amax), kE4m3Max);
+    if (!(q > 0.0f)) { *inv = 0.0f; return 0.0f; }
+    if (!isfinite(q)) { *inv = 0.0f; return INFINITY; }
+    const float s = ceil_pow2_bits(q);
     const uint32_t u = __builtin_bit_cast(uint32_t, s);
+    if (!(s > 0.0f)) { *inv = 0.0f; return 0.0f; }
+    if (!isfinite(s)) { *inv = 0.0f; return INFINITY; }
     *inv = (u >= 0x00800000u && u <= 0x7E800000u)
         ? __builtin_bit_cast(float, 0x7F000000u - u)
-        : (s == 0.0f ? 0.0f : __fdiv_rn(1.0f, s));
+        : __fdiv_rn(1.0f, s);
     return s;
 }
 
@@ -69,7 +75,9 @@ __device__ __forceinline__ int64_t kv_vldg_slot(const void* sm, long idx, int sm
     return (int64_t)__builtin_amdgcn_readfirstlane(raw);
 }
 
-__device__ __forceinline__ float clamp448(float x) { return fminf(fmaxf(x, -kE4m3Max), kE4m3Max); }
+__device__ __forceinline__ float clamp448(float x) {
+    return isnan(x) ? 0.0f : fminf(fmaxf(x, -kE4m3Max), kE4m3Max);
+}
 
 /* four values to four E4M3 codes, little-endian in a dword */
 __device__ __forceinline__ uint32_t code4(float a, float b, float c, float d, float inv) {
@@ -87,9 +95,19 @@ struct Rows {
     __host__ __device__ long off(long i) const { return (i / per) * rs + (i % per) * piece; }
 };
 
-/* Rows of n from a rank-2 tensor, as libref's rows_of_n; rows 0 when the shape fits neither. */
+/* Rows of n from a rank-2 or rank-3 [T, 1, n] tensor, as libref's rows_of_n; 0 when neither. */
 long rows_of_n(const RadTensor* t, long n, Rows* r) {
-    if (!t || t->rank != 2 || t->shape[0] < 1 || t->shape[1] < n || t->shape[1] % n ||
+    if (!t) return 0;
+    if (t->rank == 3) {
+        if (t->shape[0] < 1 || t->shape[1] != 1 || t->shape[2] != n ||
+            t->stride[2] != 1 || t->stride[0] < n)
+            return 0;
+        r->per = 1;
+        r->rs = (long)t->stride[0];
+        r->piece = n;
+        return (long)t->shape[0];
+    }
+    if (t->rank != 2 || t->shape[0] < 1 || t->shape[1] < n || t->shape[1] % n ||
         t->stride[1] != 1 || t->stride[0] < t->shape[1])
         return 0;
     r->per = (long)(t->shape[1] / n);

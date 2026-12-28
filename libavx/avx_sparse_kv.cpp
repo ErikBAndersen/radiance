@@ -34,6 +34,7 @@ int ceil_log2_bits(float v) {
     return (int)((u >> 23) & 0xffu) - 127 + ((u & 0x7fffffu) ? 1 : 0);
 }
 float pow2_bits(int e) {
+    e = std::clamp(e, -126, 127);
     const uint32_t u = (uint32_t)(e + 127) << 23;
     float f;
     std::memcpy(&f, &u, 4);
@@ -44,6 +45,8 @@ enum class QFmt { Fp8E4m3, Fp4E2m1 };
 enum class QScale { Ue8m0, E4m3, F32 };
 
 float block_scale(float amax, QFmt f, QScale s) {
+    if (!(amax >= 0.0f)) amax = 0.0f;
+    if (!std::isfinite(amax)) amax = 3.402823466e38f;
     if (f == QFmt::Fp8E4m3) {
         amax = std::max(amax, 1e-4f);
         const float inv = 1.0f / 448.0f;
@@ -117,7 +120,7 @@ AVX_KERNEL(quant_roundtrip) {
     else if (!std::strcmp(ss, "e4m3") && f == QFmt::Fp4E2m1) s = QScale::E4m3;
     else if (!std::strcmp(ss, "f32") && f == QFmt::Fp8E4m3) s = QScale::F32;
     else return RAD_E_UNSUPPORTED;
-    if (n < 1 || block < 1 || n % block || !x.data || x.rank != 2 || x.shape[0] < 1 ||
+    if (n < 1 || block < 1 || n % block || x.rank != 2 || x.shape[0] < 1 ||
         x.shape[1] != n)
         return RAD_E_SHAPE;
     AVX_PARALLEL_FOR_IF(x.shape[0] * n >= AVX_PAR_MIN)
@@ -144,7 +147,7 @@ AVX_KERNEL(softmax_pool) {
     const RadTensor &st = a->t[0], &out = a->t[1];
     const RadTensor* page = a->n_t > 2 && a->t[2].data ? &a->t[2] : nullptr;
     const int64_t n = p_int(a, "n", 0), ratio = p_int(a, "ratio", 0);
-    if (n < 1 || ratio < 1 || ratio > 64 || !st.data || !out.data || st.rank != 2 ||
+    if (n < 1 || ratio < 1 || ratio > 64 || st.rank != 2 ||
         out.rank != 2 || out.shape[0] < 1 || out.shape[1] != n ||
         st.shape[0] != out.shape[0] * ratio || st.shape[1] != 2 * n ||
         (page && numel(page) < out.shape[0]))
@@ -161,10 +164,29 @@ AVX_KERNEL(softmax_pool) {
             const float* in = in_row(&st, rowoff(&st, w * ratio + i, 2 * n), 2 * n, r);
             if (in != r) std::memcpy(r, in, (size_t)(2 * n) * sizeof(float));
         }
+        auto scalar_col = [&](int64_t col) {
+            float mx = -INFINITY, d = 0, s = 0;
+            for (int64_t i = 0; i < ratio; ++i) mx = std::max(mx, buf[i * 2 * n + n + col]);
+            if (mx > -INFINITY) {
+                for (int64_t i = 0; i < ratio; ++i) {
+                    float& sp = buf[i * 2 * n + n + col];
+                    sp = std::exp(sp - mx);
+                    d += sp;
+                }
+                if (d > 0.0f)
+                    for (int64_t i = 0; i < ratio; ++i)
+                        s += buf[i * 2 * n + n + col] / d * buf[i * 2 * n + col];
+            }
+            acc[col] = s;
+        };
         int64_t c = 0;
         for (; c + VF_N <= n; c += VF_N) {
             vf mx = vf_set1(-INFINITY);
             for (int64_t i = 0; i < ratio; ++i) mx = vf_max(vf_loadu(buf + i * 2 * n + n + c), mx);
+            if (!std::isfinite(vf_hmax(vf_abs(mx)))) {
+                for (int64_t k = 0; k < VF_N; ++k) scalar_col(c + k);
+                continue;
+            }
             vf d = vf_zero();
             for (int64_t i = 0; i < ratio; ++i) {
                 float* sp = buf + i * 2 * n + n + c;
@@ -178,18 +200,7 @@ AVX_KERNEL(softmax_pool) {
                                      vf_loadu(buf + i * 2 * n + c)));
             vf_storeu(acc + c, s);
         }
-        for (; c < n; ++c) {
-            float mx = -INFINITY, d = 0, s = 0;
-            for (int64_t i = 0; i < ratio; ++i) mx = std::max(mx, buf[i * 2 * n + n + c]);
-            for (int64_t i = 0; i < ratio; ++i) {
-                float& sp = buf[i * 2 * n + n + c];
-                sp = std::exp(sp - mx);
-                d += sp;
-            }
-            for (int64_t i = 0; i < ratio; ++i)
-                s += buf[i * 2 * n + n + c] / d * buf[i * 2 * n + c];
-            acc[c] = s;
-        }
+        for (; c < n; ++c) scalar_col(c);
         out_row(&out, rowoff(&out, w, n), n, acc);
     }
     return RAD_OK;
@@ -246,9 +257,14 @@ AVX_KERNEL(attn_sparse_sink) {
                  cbt->rank != 2 || sel->rank != 2 || sel->shape[0] != q.shape[0] ||
                  sel->shape[1] != topk || cbt->shape[0] != wbt.shape[0]))
         return RAD_E_SHAPE;
-    if (comp && lf && (cc->dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(cc)))
-        return RAD_E_SHAPE;
+    if (comp && lf && cc->dtype != RAD_F8E4M3) return RAD_E_SHAPE;
+    if (!rad_tensor_is_contiguous(&wc) || (comp && !rad_tensor_is_contiguous(cc)))
+        return RAD_E_STRIDE;
     const int64_t M = q.shape[0], S = numel(&cu) - 1, bs = wc.shape[2];
+    if (wbt.shape[0] < S) return RAD_E_SHAPE;
+    if (ldi(&cu, offlin(&cu, 0)) != 0 || ldi(&cu, offlin(&cu, S)) != M) return RAD_E_SHAPE;
+    for (int64_t s = 0; s < S; ++s)
+        if (ldi(&cu, offlin(&cu, s)) > ldi(&cu, offlin(&cu, s + 1))) return RAD_E_SHAPE;
     const int64_t nkeys = win + (comp ? topk : 0);
     const int64_t qs = laststride(&q), os = laststride(&out);
     AVX_PARALLEL_FOR_IF(M * H * nkeys * D >= AVX_PAR_MIN)
@@ -310,22 +326,30 @@ AVX_KERNEL(attn_sparse_sink) {
                 for (; d < D; ++d) acc[d] += pk * kv[d];
             }
             den += std::exp(ldt(&sink, h * laststride(&sink)) - mx);
-            const vf vd = vf_set1(den);
-            int64_t d = 0;
-            for (; d + VF_N <= D; d += VF_N) vf_storeu(acc + d, vf_div(vf_loadu(acc + d), vd));
-            for (; d < D; ++d) acc[d] = acc[d] / den;
+            if (den > 0.0f) {
+                const vf vd = vf_set1(den);
+                int64_t d = 0;
+                for (; d + VF_N <= D; d += VF_N) vf_storeu(acc + d, vf_div(vf_loadu(acc + d), vd));
+                for (; d < D; ++d) acc[d] = acc[d] / den;
+            } else {
+                for (int64_t d = 0; d < D; ++d) acc[d] = 0.0f;
+            }
             out_row(&out, rowoff(&out, m, H * D) + h * D * os, D, acc);
         }
     }
     return RAD_OK;
 }
 
+namespace {
+int64_t keep_words(int64_t width, int64_t block);   /* below, by index_candidates */
+}  // namespace
+
 /* The indexer's score of each compressed position for each row (libref's index_score): per head
  * the dot q_h . k_j rounded to q's dtype, relu(dot) times w_h = round(w * wscale) rounded, the head
  * sum in f32 rounded. The row's queries and head weights are read once; each live position's key
  * is widened once and dotted with every head. With `row_part` p, score holds one run of R rows:
  * score row i is step row p R + i of q, w, positions and cu_seqlens, and a row past the step
- * scores -inf, as in libref. */
+ * scores -inf, as in libref. So does a position outside `keep`, a row of bits a score row. */
 AVX_KERNEL(index_score) {
     if (!rad_args_have(a, 7)) return RAD_E_INVAL;
     const RadTensor &q = a->t[0], &w = a->t[1], &kc = a->t[2], &bt = a->t[3];
@@ -345,11 +369,21 @@ AVX_KERNEL(index_score) {
         sc.rank != 2 || sc.shape[0] < 1 || (part < 0 && sc.shape[0] != q.shape[0]) ||
         sc.shape[1] < 1 || sc.dtype != RAD_F32)
         return RAD_E_SHAPE;
-    if (kf && (kc.dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(&kc))) return RAD_E_SHAPE;
+    if (kf && kc.dtype != RAD_F8E4M3) return RAD_E_SHAPE;
+    if (!rad_tensor_is_contiguous(&kc)) return RAD_E_STRIDE;
     const int64_t Mq = q.shape[0], M = sc.shape[0], C = sc.shape[1], S = numel(&cu) - 1;
-    const int64_t cbs = kc.shape[2], row0 = part > 0 ? part * M : 0;
+    if (bt.shape[0] < S) return RAD_E_SHAPE;
+    if (ldi(&cu, offlin(&cu, 0)) < 0 || ldi(&cu, offlin(&cu, S)) > Mq) return RAD_E_SHAPE;
+    for (int64_t s = 0; s < S; ++s)
+        if (ldi(&cu, offlin(&cu, s)) > ldi(&cu, offlin(&cu, s + 1))) return RAD_E_SHAPE;
+    const int64_t cbs = kc.shape[2], row0 = part > 0 ? (part > Mq / M + 1 ? Mq : part * M) : 0;
     const uint32_t dt = q.dtype;
     const bool exact = dt == RAD_F32;
+    const RadTensor* kp = a->n_t > 7 && a->t[7].data ? &a->t[7] : nullptr;
+    const int64_t kblk = p_int(a, "block", 0);
+    if (kp && (kblk < 1 || kp->rank != 2 || kp->shape[0] < std::min(M, Mq - row0) ||
+               kp->shape[1] != keep_words(C, kblk)))
+        return RAD_E_SHAPE;
     AVX_PARALLEL_FOR_IF(M * C * H * Dm >= AVX_PAR_MIN)
     for (int64_t i = 0; i < M; ++i) {
         const int64_t m = row0 + i;
@@ -372,8 +406,10 @@ AVX_KERNEL(index_score) {
         const int64_t reach = (ldi(&pos, offlin(&pos, m)) + 1) / ratio;
         for (int64_t j = 0; j < C; ++j) {
             float v = -INFINITY;
-            const int64_t col = (j * ratio) / cbs;
-            if (j < reach && col < bt.shape[1]) {
+            const int64_t col = (j * ratio) / cbs, b = kp ? j / kblk : 0;
+            const bool in = !kp || ((uint32_t)ldi(kp, rowoff(kp, i, kp->shape[1]) +
+                                                          b / 32 * laststride(kp)) >> (b % 32) & 1u);
+            if (in && j < reach && col < bt.shape[1]) {
                 const int64_t blk = ldi(&bt, rowoff(&bt, s, bt.shape[1]) + col * laststride(&bt));
                 if (blk >= 0 && blk < kc.shape[0]) {
                     const int64_t ko = (blk * cbs + (j * ratio) % cbs) * (kslots / ratio);
@@ -406,7 +442,11 @@ namespace {
 struct ByScore {
     const float* v;
     bool operator()(int64_t x, int64_t y) const {
-        return v[x] > v[y] || (v[x] == v[y] && x < y);
+        const float vx = v[x], vy = v[y];
+        const bool nx = vx != vx, ny = vy != vy;
+        if (nx != ny) return !nx;
+        if (nx) return x < y;
+        return vx > vy || (vx == vy && x < y);
     }
 };
 /* The k first indices of [0, n) under ByScore, in that order (fewer when n < k). */
@@ -531,7 +571,8 @@ AVX_KERNEL(entry_store) {
         numel(&page) < x.shape[0] || cache.rank != 4 || cache.shape[2] != bs ||
         cache.shape[1] * cache.shape[2] * cache.shape[3] != ne)
         return RAD_E_SHAPE;
-    if (f && (cache.dtype != RAD_F8E4M3 || !rad_tensor_is_contiguous(&cache))) return RAD_E_SHAPE;
+    if (f && cache.dtype != RAD_F8E4M3) return RAD_E_SHAPE;
+    if (!rad_tensor_is_contiguous(&cache)) return RAD_E_STRIDE;
     const int64_t W = x.shape[0];
     for (int64_t w = 0; w < W; ++w)
         if (ldi(&page, offlin(&page, w)) >= cache.shape[0]) return RAD_E_INVAL;
@@ -567,6 +608,7 @@ AVX_KERNEL(token_map) {
 AVX_KERNEL(stream_gate_add) {
     if (!rad_args_have(a, 5)) return RAD_E_INVAL;
     const RadTensor &h = a->t[0], &k = a->t[1], &v = a->t[2], &w = a->t[3], &out = a->t[4];
+    const RadTensor* mask = a->n_t >= 6 && a->t[5].data ? &a->t[5] : nullptr;
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0);
     const float eps = p_f32(a, "eps", -1.0f), ge = p_f32(a, "gate_eps", -1.0f);
     if (n < 1 || hc < 1 || hc > 16 || !(eps >= 0) || !(ge >= 0) || h.rank != 2 || h.shape[0] < 1 ||
@@ -574,6 +616,10 @@ AVX_KERNEL(stream_gate_add) {
         v.rank != 2 || v.shape[0] != h.shape[0] || v.shape[1] != n || numel(&w) != hc * n ||
         w.dtype != RAD_F32 || out.rank != 2 || out.shape[0] != h.shape[0] || out.shape[1] != hc * n)
         return RAD_E_SHAPE;
+    if (mask) {
+        if (mask->dtype != RAD_I32) return RAD_E_DTYPE;
+        if (numel(mask) < h.shape[0]) return RAD_E_SHAPE;
+    }
     const int64_t M = h.shape[0], width = hc * n;
     const bool wdense = laststride(&w) == 1;
     AVX_PARALLEL_FOR_IF(M * width >= AVX_PAR_MIN)
@@ -585,6 +631,10 @@ AVX_KERNEL(stream_gate_add) {
         float* wv = vv + n;
         float* ov = wv + width;
         const float* hr = in_row(&h, rowoff(&h, m, width), width, hv);
+        if (mask && ldi(mask, offlin(mask, m)) != 0) {
+            out_row(&out, rowoff(&out, m, width), width, hr);
+            continue;
+        }
         const float* kr = in_row(&k, rowoff(&k, m, width), width, kv);
         const float* vr = in_row(&v, rowoff(&v, m, n), n, vv);
         const float* wr = wdense ? (const float*)w.data : wv;

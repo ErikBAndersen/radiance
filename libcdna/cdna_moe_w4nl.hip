@@ -600,6 +600,7 @@ __global__ void moe_zero_tail_kernel(const int32_t* __restrict__ off, int ne, ui
 extern "C" int cdna_rad_moe_gemm_w4nl(const RadArgs* a, RadStream s)
 {
     if (!a || a->n_t < 9) return CDNA_NO(RAD_E_INVAL);
+    if (cdna_geti_or(a, "no_zero_tail", 0) != 0) return CDNA_NO(RAD_E_UNSUPPORTED);
     const RadTensor* A   = cdna_opt(a, 0);
     const RadTensor* AS  = cdna_opt(a, 1);
     const RadTensor* W0  = cdna_opt(a, 2);

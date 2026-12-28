@@ -583,6 +583,10 @@ public:
      * below its tip). RAD_E_FULL when nothing can be given up. */
     int  reserve_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
                             int32_t* slot_out);
+    /* The same for the end of the session's reply (--reply-snapshot), without costing the prompt
+     * its own snapshot, which a retry or a client that rewrites the reply resumes from. */
+    int  reserve_reply_checkpoint(uint64_t session, int64_t pos, const BlockHash& prefix,
+                                  int32_t* slot_out);
     /* The state for `prefix` is now in its slot; lookup() offers it only after this (Ckpt::valid). */
     void commit_checkpoint(const BlockHash& prefix);
     /* Retire an uncommitted reservation whose step save was skipped (request cancelled, missing
@@ -670,9 +674,8 @@ private:
     int64_t trim_sparing(int64_t n_entries,
                          const std::unordered_set<BlockHash, BlockHashHash>* spare,
                          bool lossless = false);
-    /* Incremental root-group sweep (budget == 0 sweeps every root group to completion). */
+    /* Incremental per-session dead sweep (budget == 0 drains every root and phase to completion). */
     int64_t sweep_dead_budget(int64_t hash_budget);
-    int64_t sweep_root(const BlockHash& root, int64_t* hashes_done, bool* deferred);
     /* A live sequence also holds one of this entry's blocks, so releasing it frees nothing. */
     bool shared_with_live(const Entry& e) const;
     /* Whether `e` holds the block_size_ token ids at `src`, so a hash collision is a miss. */
@@ -695,7 +698,12 @@ private:
      * each earlier turn's deepest snapshot would stay a protected tip, and a running turn would be
      * a second session beside its conversation, two ladders where retention should keep one.
      * The admission's lookup and the publish both call it. */
-    void take_over(uint64_t session, const std::vector<BlockHash>& hs, int64_t upto) const;
+    void take_over(uint64_t session, const std::vector<BlockHash>& hs, int64_t upto,
+                   uint64_t now) const;
+    /* Stamp every valid non-doomed snapshot on the chain `hs` at or below `upto` tokens with one
+     * recency clock and timestamp, keeping an active conversation's whole ladder fresher than idle
+     * sessions under checkpoint-slot LRU eviction. */
+    void stamp_chain(const std::vector<BlockHash>& hs, int64_t upto, uint64_t now) const;
     /* Take one key out of a session's index entry, and the entry when it empties. */
     void unindex_ckpt(uint64_t session, const BlockHash& key);
     /* For the debug lines: whether `c` is its session's deepest snapshot, and seconds since a
@@ -708,6 +716,17 @@ private:
     std::unordered_map<BlockHash, Ckpt, BlockHashHash>::iterator
     deepest_ckpt(const std::vector<BlockHash>& hs, int64_t limit) const;
     static double idle_s(uint64_t used_ns);
+    void collect_save_entries_locked(uint64_t now, SaveSnapshot* out,
+                                     std::unordered_set<BlockHash, BlockHashHash>* want,
+                                     std::unordered_map<uint64_t, uint64_t>* sid_map,
+                                     uint64_t* next_sid) const;
+    void collect_save_ckpts(uint64_t now, const HostArena* ck_store,
+                            const std::unordered_set<BlockHash, BlockHashHash>& want,
+                            bool skip_reserved,
+                            const std::unordered_set<int32_t>* skip_ck_slots,
+                            std::unordered_map<uint64_t, uint64_t>* sid_map,
+                            uint64_t* next_sid,
+                            std::vector<SaveSnapshot::Ck>* out) const;
 
     KVManager*  kv_ = nullptr;
     IdleTiers*  tiers_ = nullptr;
@@ -715,11 +734,48 @@ private:
     static constexpr int64_t  kDeadSweepStepBudget = 32768;
     static constexpr uint64_t kDeadSweepMinNs      = 200000000ull;   /* 200 ms */
     static constexpr uint64_t kDeadSweepMaxNs      = 2000000000ull;  /* 2 s */
+    struct DeadDamagedRow {
+        uint64_t id = 0;
+        std::vector<BlockHash> chain;
+        int64_t reach = 0;
+        int64_t resume = 0;
+        bool deferred_past_reach = false;
+    };
+    struct DeadRootState {
+        enum class Phase { Idle, Scan, MarkOwners, ReclaimA, ReclaimB };
+        Phase phase = Phase::Idle;
+        bool yielded = false;
+        uint64_t start_ns = 0;
+        std::vector<uint64_t> sids;
+        size_t pos = 0;
+        std::vector<DeadDamagedRow> damaged;
+        std::unordered_map<uint64_t, size_t> damaged_need;
+        std::unordered_map<BlockHash, unsigned char, BlockHashHash> owners;
+        size_t min_resume = SIZE_MAX;
+        int64_t root_gone = 0;
+        int64_t root_ck_gone = 0;
+
+        void reset() {
+            phase = Phase::Idle;
+            yielded = false;
+            start_ns = 0;
+            sids.clear();
+            pos = 0;
+            damaged.clear();
+            damaged_need.clear();
+            owners.clear();
+            min_resume = SIZE_MAX;
+            root_gone = 0;
+            root_ck_gone = 0;
+        }
+    };
+
     bool                   dead_pending_ = false;
     uint64_t               dead_swept_ns_ = 0;
     uint64_t               dead_interval_ns_ = kDeadSweepMinNs;
     std::vector<BlockHash> dead_roots_;
     size_t                 dead_root_pos_ = 0;
+    DeadRootState          dead_root_;
     int64_t                dead_pass_freed_ = 0;
     bool                   dead_pass_deferred_ = false;
     bool        enabled_ = false;

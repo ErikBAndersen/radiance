@@ -124,6 +124,11 @@ public:
         const RadKVStream* const* kv_streams = nullptr;
     };
 
+    BatchBuilder() = default;
+    ~BatchBuilder() { fini(); }
+    BatchBuilder(const BatchBuilder&) = delete;
+    BatchBuilder& operator=(const BatchBuilder&) = delete;
+
     /* `prog` is non-const because derived buffers are written into its arena, whose pointer lands
      * in BufferInfo::ptr after the buffer plan runs. */
     int  init(Program& prog, const Config& cfg, const ChunkGeometry& geo,
@@ -337,6 +342,8 @@ private:
         int64_t     capacity = 0;       /* elements */
         int64_t     produced = 0;
         BufferInfo* buf = nullptr;
+        /* Each rank's own handle for the buffer; `handle` is the first rank's. */
+        std::vector<rad_buf> rank_handle;
     };
 
     Program*      prog_ = nullptr;
@@ -364,6 +371,8 @@ private:
     int  out_last_ = -1;    /* the Out build() just filled */
     /* Per group, this build's block-table pitch: sized before the span is reserved. */
     std::vector<int64_t> pitch_;
+    /* Per (group, seq) KV views gathered once in build() and reused by build_groups(). */
+    std::vector<SeqGroupView> seq_views_;
 
     /* What every rank's slab holds in its block-table region, so a build stages only what changed.
      * At long context a table is thousands of entries per group, too many to restage every build.

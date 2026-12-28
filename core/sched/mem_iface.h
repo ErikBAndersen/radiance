@@ -158,6 +158,8 @@ struct IKVManager {
     /* A checkpoint slot carries this group's window (KVGroupPlan::win_snap): a prefix hit, which
      * resumes from such a slot, restores it whole. */
     virtual bool window_snapshot(int32_t group) const { (void)group; return false; }
+    /* Whether any drafter group rides in the window snapshot (KVManager::drafter_window_snapshot). */
+    virtual bool drafter_window_snapshot() const { return false; }
 
     /* Speculative rejection rollback (spec §10). A verify writes KV for 1 + n_spec positions and
      * the sampler accepts a prefix; this shrinks the sequence to `n_tokens` and frees blocks past
@@ -330,6 +332,11 @@ struct IPrefixCache {
      * about 9 GiB), so RAD_E_FULL is ordinary: no checkpoint is written at that boundary and a
      * later hit replays from the previous one. */
     virtual int reserve_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) = 0;
+    /* One taken at the end of the request's reply (--reply-snapshot): it must not cost the prompt
+     * its own snapshot. */
+    virtual int reserve_reply_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) {
+        return reserve_checkpoint(r, pos, slot_out);
+    }
 
     /* The reserved state is now in its slot. Reservation happens at planning, before the step
      * computes the state, so lookup does not offer the slot until this is called. */
@@ -371,8 +378,9 @@ struct KVGeom {
      * group and the position its first block covers. */
     int32_t slot(int gi, const std::vector<int32_t>& bt, int64_t first_pos, int64_t pos) const {
         const G& e = g[(size_t)gi];
+        if (pos < first_pos) return -1;
         int64_t bi = (pos - first_pos) / e.block_size;
-        if (bi < 0 || bi >= (int64_t)bt.size()) return -1;
+        if (bi < 0 || bi >= (int64_t)bt.size() || bt[(size_t)bi] < 0) return -1;
         return (int32_t)(bt[(size_t)bi] * e.block_size + (pos % e.block_size));
     }
 
@@ -384,12 +392,13 @@ struct KVGeom {
                       const SeqWindow& w) const {
         const G& e = g[(size_t)gi];
         int64_t bi;
-        if (w.set && pos >= w.ring_pos) {
+        if (w.set && w.ring_blocks > 0 && pos >= w.ring_pos) {
             bi = w.ring_pos / e.block_size + ((pos - w.ring_pos) / e.block_size) % w.ring_blocks;
         } else {
+            if (pos < first_pos) return -1;
             bi = (pos - first_pos) / e.block_size;
         }
-        if (bi < 0 || bi >= (int64_t)bt.size()) return -1;
+        if (bi < 0 || bi >= (int64_t)bt.size() || bt[(size_t)bi] < 0) return -1;
         return (int32_t)(bt[(size_t)bi] * e.block_size + (pos % e.block_size));
     }
 
@@ -403,10 +412,10 @@ struct KVGeom {
     }
 
     /* The `len` slots of one affine run starting at position `pos` in block index `bi`, or -1
-     * throughout when the index is outside the table. */
+     * throughout when the index is outside the table or names an unallocated sentinel block. */
     static void fill_run(const int32_t* bt, size_t bt_n, int64_t bi, int64_t pos, int64_t len,
                          int64_t bs, int32_t* out) {
-        if (bi < 0 || (size_t)bi >= bt_n) {
+        if (bi < 0 || (size_t)bi >= bt_n || bt[(size_t)bi] < 0) {
             for (int64_t k = 0; k < len; ++k) out[k] = -1;
             return;
         }
@@ -423,6 +432,10 @@ struct KVGeom {
                int64_t n, int32_t* out) const {
         const int64_t bs = g[(size_t)gi].block_size;
         int64_t done = 0;
+        if (pos0 < first_pos) {
+            done = first_pos - pos0 < n ? first_pos - pos0 : n;
+            for (int64_t k = 0; k < done; ++k) out[k] = -1;
+        }
         while (done < n) {
             const int64_t pos = pos0 + done;
             const int64_t rel = pos - first_pos;
@@ -542,6 +555,7 @@ struct KVBinding final : IKVManager {
         const KVGroupPlan* p = m->plan(g);
         return p && p->win_snap;
     }
+    bool drafter_window_snapshot() const override { return m->drafter_window_snapshot(); }
     int     rollback(uint64_t s, int64_t n) override { return m->rollback(s, n); }
     int64_t first_block_pos(uint64_t s, int32_t g) const override {
         return m->first_block_pos(s, g);
@@ -589,13 +603,38 @@ inline void media_keys(const Request& r, std::vector<MMContentKey>* out,
     }
     if (!r.media) return;
     const mm::PromptMedia& pm = *r.media;
+    uint64_t in_runs_lo = 0;
     for (const mm::RopeLayout::Run& run : pm.rope.runs) {
+        if (run.item >= 0 && run.item < 64) in_runs_lo |= 1ull << (unsigned)run.item;
         const mm::Item& it = *pm.items[(size_t)run.item].item;
         MMContentKey k;
         k.tok_begin = run.tok;
         k.tok_end = run.tok + run.n;
         k.hash = it.key_hi ^ (it.key_lo * 0x9e3779b97f4a7c15ull) ^
                  ((uint64_t)(uint32_t)run.row0 * 0xc2b2ae3d27d4eb4full);
+        out->push_back(k);
+    }
+    /* Cross-attending items (RadEncoderDecl::cross) carry no placeholder run in pm.rope.runs, yet
+     * every decoder layer cross-attends to them. Key every block of the sequence with their content
+     * hashes so distinct clips never alias in the prefix cache. */
+    for (size_t idx = 0; idx < pm.items.size(); ++idx) {
+        if (idx < 64) {
+            if (in_runs_lo & (1ull << idx)) continue;
+        } else {
+            bool covered = false;
+            for (const mm::RopeLayout::Run& run : pm.rope.runs)
+                if ((size_t)run.item == idx) { covered = true; break; }
+            if (covered) continue;
+        }
+        const mm::Placed& p = pm.items[idx];
+        if (!p.item) continue;
+        const mm::Item& it = *p.item;
+        if (!it.expand.empty() || !it.row_tokens.empty() || !it.seg_at.empty()) continue;
+        MMContentKey k;
+        k.tok_begin = 0;
+        k.tok_end = INT32_MAX;
+        k.hash = it.key_hi ^ (it.key_lo * 0x9e3779b97f4a7c15ull) ^
+                 (((uint64_t)idx + 1ull) * 0x517cc1b727220a95ull) ^ 0x43524f53534d4dull;
         out->push_back(k);
     }
 }
@@ -611,7 +650,7 @@ struct PCBinding final : IPrefixCache {
     uint64_t salt_id = 0;
     /* Scratch for a request's media keys, reused so a text request's lookup allocates nothing. */
     mutable std::vector<MMContentKey> mm_;
-    explicit PCBinding(PC* p) : m(p) {}
+    explicit PCBinding(PC* p) : m(p) { hash_cache_.reserve(kHashCacheCap); }
 
     CacheHit lookup(const Request& r, std::vector<std::vector<int32_t>>* out,
                     const HitCap* cap) const override {
@@ -679,7 +718,10 @@ struct PCBinding final : IPrefixCache {
         media_keys(r, &mm_, salt_id);
         m->hold(r.id, r.prompt, mm_);
     }
-    void release(const Request& r) override { m->release(r.id); }
+    void release(const Request& r) override {
+        erase_hash_memo(r.id);
+        m->release(r.id);
+    }
     const std::vector<int32_t>& cached_groups() const override { return m->cached_groups(); }
     void set_drafter_floor(int64_t tokens) override { m->set_drafter_floor(tokens); }
 
@@ -687,15 +729,15 @@ struct PCBinding final : IPrefixCache {
      * prompt alone would stop hitting at the first assistant token. */
     int insert(const Request& r, const std::vector<std::vector<int32_t>>& blocks,
                int64_t n_tokens) override {
-        std::vector<int32_t> toks;
-        toks.reserve(r.prompt.size() + r.output.size());
-        toks.insert(toks.end(), r.prompt.begin(), r.prompt.end());
-        toks.insert(toks.end(), r.output.begin(), r.output.end());
-        if (n_tokens > (int64_t)toks.size()) n_tokens = (int64_t)toks.size();
+        toks_.clear();
+        toks_.reserve(r.prompt.size() + r.output.size());
+        toks_.insert(toks_.end(), r.prompt.begin(), r.prompt.end());
+        toks_.insert(toks_.end(), r.output.begin(), r.output.end());
+        if (n_tokens > (int64_t)toks_.size()) n_tokens = (int64_t)toks_.size();
         /* r.id is the session, the same id reserve_checkpoint keys its snapshots by.
          * The slot rides along so the session row knows which adapter answered last. */
         media_keys(r, &mm_, salt_id);
-        return m->insert(r.id, toks, mm_, blocks, n_tokens, r.session_label, r.lora_slot);
+        return m->insert(r.id, toks_, mm_, blocks, n_tokens, r.session_label, r.lora_slot);
     }
     /* Installed by the engine when the idle tiers are on: lands every pending host copy now and
      * returns whether any landed. Runs on the step thread under the scheduler's lock. */
@@ -727,18 +769,19 @@ struct PCBinding final : IPrefixCache {
         if (n <= 0 || n_tokens <= 0) return m->trim(n);
         const size_t total = r.prompt.size() + r.output.size();
         const size_t want = (size_t)std::min<int64_t>(n_tokens, (int64_t)total);
-        std::vector<int32_t> toks;
-        toks.reserve(want);
+        toks_.clear();
+        toks_.reserve(want);
         const size_t from_prompt = std::min(want, r.prompt.size());
-        toks.insert(toks.end(), r.prompt.begin(), r.prompt.begin() + (ptrdiff_t)from_prompt);
+        toks_.insert(toks_.end(), r.prompt.begin(), r.prompt.begin() + (ptrdiff_t)from_prompt);
         if (want > from_prompt) {
             const size_t from_out = want - from_prompt;
-            toks.insert(toks.end(), r.output.begin(), r.output.begin() + (ptrdiff_t)from_out);
+            toks_.insert(toks_.end(), r.output.begin(), r.output.begin() + (ptrdiff_t)from_out);
         }
         media_keys(r, &mm_, salt_id);
-        return m->trim_sparing(toks, mm_, (int64_t)want, n);
+        return m->trim_sparing(toks_, mm_, (int64_t)want, n);
     }
     int64_t reset() override {
+        hash_cache_.clear();
         const int64_t n = m->size();
         m->clear();
         return n;
@@ -775,6 +818,9 @@ struct PCBinding final : IPrefixCache {
          * share a snapshot; whole blocks only, since a partial block's key would change. */
         return m->reserve_checkpoint(r.id, pos, prefix_hash(r, pos), slot_out);
     }
+    int reserve_reply_checkpoint(const Request& r, int64_t pos, int32_t* slot_out) override {
+        return m->reserve_reply_checkpoint(r.id, pos, prefix_hash(r, pos), slot_out);
+    }
 
     void commit_checkpoint(const Request& r, int64_t pos) override {
         m->commit_checkpoint(prefix_hash(r, pos));
@@ -785,11 +831,47 @@ struct PCBinding final : IPrefixCache {
     }
 
 private:
+    struct HashMemo {
+        uint64_t req_id = 0;
+        const Request* req_ptr = nullptr;
+        const int32_t* prompt_ptr = nullptr;
+        size_t prompt_sz = 0;
+        int64_t bs = 0;
+        std::vector<MMContentKey> mm;
+        int64_t n_blocks = 0;
+        int32_t tok0 = 0;
+        int32_t tok_last = 0;
+        BlockHash h{};
+    };
+    static constexpr size_t kHashCacheCap = 64;
+
     uint64_t lost_warned_ns_ = 0;
     mutable std::vector<int32_t> blk_;   /* prefix_hash's block of tokens, kept for its capacity */
+    std::vector<int32_t> toks_;          /* scratch for insert/trim_sparing, kept for its capacity */
+    mutable std::vector<HashMemo> hash_cache_;
+
+    static bool mm_same(const std::vector<MMContentKey>& a, const std::vector<MMContentKey>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (a[i].tok_begin != b[i].tok_begin || a[i].tok_end != b[i].tok_end ||
+                a[i].hash != b[i].hash)
+                return false;
+        return true;
+    }
+
+    void erase_hash_memo(uint64_t req_id) const {
+        for (size_t i = 0; i < hash_cache_.size(); ++i) {
+            if (hash_cache_[i].req_id == req_id) {
+                hash_cache_[i] = std::move(hash_cache_.back());
+                hash_cache_.pop_back();
+                return;
+            }
+        }
+    }
 
     /* The chain reserve_checkpoint and commit_checkpoint both key on; shared so they cannot
-     * drift apart. */
+     * drift apart. Resumes incrementally from the previous checkpoint's block hash for the same
+     * request when the prefix and media keys match. */
     BlockHash prefix_hash(const Request& r, int64_t pos) const {
         media_keys(r, &mm_, salt_id);
         const int64_t bs = m->block_size();
@@ -798,15 +880,48 @@ private:
         const int64_t np = (int64_t)r.prompt.size(), no = (int64_t)r.output.size();
         const int64_t have = np + no;
         const int64_t n_blocks = (pos < have ? pos : have) / bs;
+        if (n_blocks <= 0) return h;
+        auto tok_at = [&](int64_t k) -> int32_t {
+            return k < np ? r.prompt[(size_t)k] : r.output[(size_t)(k - np)];
+        };
+        const int32_t t0 = tok_at(0);
+
+        HashMemo* memo = nullptr;
+        for (HashMemo& e : hash_cache_) {
+            if (e.req_id == r.id) { memo = &e; break; }
+        }
+        int64_t start_b = 0;
+        if (memo && memo->req_ptr == &r && memo->prompt_ptr == r.prompt.data() &&
+            memo->prompt_sz == r.prompt.size() && memo->bs == bs &&
+            memo->n_blocks > 0 && memo->n_blocks <= n_blocks &&
+            memo->tok0 == t0 &&
+            tok_at(memo->n_blocks * bs - 1) == memo->tok_last &&
+            mm_same(memo->mm, mm_)) {
+            if (memo->n_blocks == n_blocks) return memo->h;
+            start_b = memo->n_blocks;
+            h = memo->h;
+        }
         blk_.resize((size_t)bs);
-        for (int64_t b = 0; b < n_blocks; ++b) {
+        for (int64_t b = start_b; b < n_blocks; ++b) {
             const int64_t base = b * bs;
-            for (int64_t j = 0; j < bs; ++j) {
-                const int64_t k = base + j;
-                blk_[(size_t)j] = k < np ? r.prompt[(size_t)k] : r.output[(size_t)(k - np)];
-            }
+            for (int64_t j = 0; j < bs; ++j) blk_[(size_t)j] = tok_at(base + j);
             h = chain_block_hash(h, blk_.data(), (int32_t)bs, mm_.data(), (int32_t)mm_.size(), base);
         }
+        if (!memo) {
+            if (hash_cache_.size() >= kHashCacheCap) hash_cache_.erase(hash_cache_.begin());
+            hash_cache_.emplace_back();
+            memo = &hash_cache_.back();
+        }
+        memo->req_id = r.id;
+        memo->req_ptr = &r;
+        memo->prompt_ptr = r.prompt.data();
+        memo->prompt_sz = r.prompt.size();
+        memo->bs = bs;
+        memo->mm = mm_;
+        memo->n_blocks = n_blocks;
+        memo->tok0 = t0;
+        memo->tok_last = tok_at(n_blocks * bs - 1);
+        memo->h = h;
         return h;
     }
 };

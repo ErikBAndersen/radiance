@@ -108,13 +108,37 @@ bool no_stop(std::string word) {
     return false;
 }
 
+/* Step backward one UTF-8 code point before `pos` (bounded below by `lo`), returning its byte
+ * offset and decoded value. An isolated continuation or invalid sequence steps back one byte. */
+size_t prev_cp(const std::string& s, size_t lo, size_t pos, uint32_t* cp) {
+    size_t p = pos - 1;
+    size_t back = 0;
+    while (p > lo && back < 3 && ((unsigned char)s[p] & 0xC0) == 0x80) {
+        --p;
+        ++back;
+    }
+    size_t len = 1;
+    const uint32_t c = cp_at(s, p, &len);
+    if (p + len == pos) {
+        *cp = c;
+        return p;
+    }
+    *cp = (unsigned char)s[pos - 1];
+    return pos - 1;
+}
+
 std::string trim(const std::string& s, size_t a, size_t b) {
     while (a < b) {
         size_t n = 1;
         if (!space_cp(cp_at(s, a, &n))) break;
         a += n;
     }
-    while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
+    while (b > a) {
+        uint32_t cp = 0;
+        const size_t p = prev_cp(s, a, b, &cp);
+        if (!space_cp(cp)) break;
+        b = p;
+    }
     return s.substr(a, b - a);
 }
 
@@ -167,7 +191,12 @@ std::vector<std::string> take_text_units(std::string* pending, TextSplit mode, b
             bool boundary = ascii ? space_cp(next) : true;
             if (boundary && c == '.') {
                 size_t w = i;
-                while (w > start && !std::isspace((unsigned char)s[w - 1])) --w;
+                while (w > start) {
+                    uint32_t prev = 0;
+                    const size_t p = prev_cp(s, start, w, &prev);
+                    if (space_cp(prev)) break;
+                    w = p;
+                }
                 boundary = !no_stop(s.substr(w, i + 1 - w));
             }
             if (!boundary) { i = j; continue; }

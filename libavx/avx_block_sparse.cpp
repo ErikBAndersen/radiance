@@ -63,9 +63,18 @@ bool rows_view(const RadTensor* t, int64_t cols, int64_t rows, Rows* v) {
 AVX_KERNEL(attn_block_select) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *k = &a->t[1], *p = &a->t[2], *mask = &a->t[3];
+    const RadTensor* geom = rad_arg_in(a, 4);
     const int64_t heads = p_int(a, "heads", 0), hd = p_int(a, "head_dim", 0);
-    const int64_t gh = p_int(a, "grid_h", 0), gw = p_int(a, "grid_w", 0);
-    const int64_t radius = p_int(a, "radius", -1), topk = p_int(a, "topk", -1);
+    int64_t gh = p_int(a, "grid_h", 0), gw = p_int(a, "grid_w", 0);
+    const int64_t radius = p_int(a, "radius", -1);
+    int64_t topk = p_int(a, "topk", -1);
+    if (geom) {
+        if (geom->dtype != RAD_I32) return RAD_E_DTYPE;
+        if (numel(geom) < 3) return RAD_E_SHAPE;
+        gh = ldi(geom, offlin(geom, 0));
+        gw = ldi(geom, offlin(geom, 1));
+        topk = ldi(geom, offlin(geom, 2));
+    }
     if (heads <= 0 || hd <= 0 || gh <= 0 || gw <= 0 || radius < 0 || topk < 0)
         return RAD_E_SHAPE;
     if (p->dtype != RAD_F32 || mask->dtype != RAD_U8) return RAD_E_DTYPE;
@@ -92,43 +101,50 @@ AVX_KERNEL(attn_block_select) {
     AVX_PARALLEL_FOR_IF(heads * nq * nk * hd >= AVX_PAR_MIN)
     for (int64_t hi = 0; hi < heads * nq; ++hi) {
         const int64_t h = hi / nq, i = hi % nq;
-        std::vector<float> qr((size_t)hd), s((size_t)nk);
-        for (int64_t d = 0; d < hd; ++d) qr[(size_t)d] = Q.at(i, h * hd + d);
+        float* buf = scratch_f32((size_t)(hd + nk) + 16);
+        float* qr = buf;
+        float* s = buf + hd;
+        for (int64_t d = 0; d < hd; ++d) qr[d] = Q.at(i, h * hd + d);
         const float* kh = kt.data() + h * hd * nk;
         int64_t j = 0;
         for (; j + VF_N <= nk; j += VF_N) {
             vf dot = vf_zero();
             for (int64_t d = 0; d < hd; ++d)
-                dot = keep(vf_add(dot, keep(vf_mul(vf_set1(qr[(size_t)d]),
-                                                   vf_loadu(kh + d * nk + j)))));
-            vf_storeu(s.data() + j, vf_div(dot, vf_set1(root)));
+                dot = keep(vf_add(dot, keep(vf_mul(vf_set1(qr[d]), vf_loadu(kh + d * nk + j)))));
+            vf_storeu(s + j, vf_div(dot, vf_set1(root)));
         }
         for (; j < nk; ++j) {
             float dot = 0.0f;
-            for (int64_t d = 0; d < hd; ++d) dot = keep(dot + keep(qr[(size_t)d] * kh[d * nk + j]));
-            s[(size_t)j] = dot / root;
+            for (int64_t d = 0; d < hd; ++d) dot = keep(dot + keep(qr[d] * kh[d * nk + j]));
+            s[j] = dot / root;
         }
         float peak = -INFINITY;
         for (j = 0; j < nk; ++j)
-            if (near(i, j)) peak = std::max(peak, s[(size_t)j]);
+            if (near(i, j)) peak = std::max(peak, s[j]);
         float sum = 0.0f;
         for (j = 0; j < nk; ++j)
-            if (near(i, j)) sum += sc_exp(s[(size_t)j] - peak);
-        const float norm = peak + std::log(sum);
+            if (near(i, j)) sum += peak > -INFINITY ? sc_exp(s[j] - peak) : 0.0f;
+        const float norm = peak + sc_log(sum);
         for (j = 0; j < nk; ++j)
-            pf[P.off(hi, j)] = near(i, j) ? sc_exp(s[(size_t)j] - norm) : -1.0f;
+            pf[P.off(hi, j)] = near(i, j) ? (peak > -INFINITY ? sc_exp(s[j] - norm) : 0.0f) : -1.0f;
     }
 
+    auto gt_f = [](float x, float y) {
+        const bool nx = std::isnan(x), ny = std::isnan(y);
+        if (nx != ny) return !nx;
+        return x > y;
+    };
     AVX_PARALLEL_FOR_IF(heads * nq * nk >= AVX_PAR_MIN)
     for (int64_t h = 0; h < heads; ++h) {
-        std::vector<float> all;
+        float* all = scratch_f32((size_t)(nq * nk));
+        int64_t nall = 0;
         for (int64_t i = 0; i < nq; ++i)
             for (int64_t j = 0; j < nk; ++j)
-                if (near(i, j)) all.push_back(pf[P.off(h * nq + i, j)]);
+                if (near(i, j)) all[nall++] = pf[P.off(h * nq + i, j)];
         float threshold = -INFINITY;
-        if (topk < (int64_t)all.size()) {
-            std::nth_element(all.begin(), all.begin() + topk, all.end(), std::greater<float>());
-            threshold = all[(size_t)topk];
+        if (topk < nall) {
+            std::nth_element(all, all + topk, all + nall, gt_f);
+            threshold = all[topk];
         }
         for (int64_t i = 0; i < nq; ++i) {
             const int64_t r = h * nq + i;
@@ -174,7 +190,8 @@ AVX_KERNEL(attn_block_sparse) {
     for (int64_t u = 0; u < nb * heads; ++u) {
         const int64_t b = u / heads, h = u % heads;
         /* The keys this query block sees, ascending. */
-        std::vector<int64_t> keys;
+        static thread_local std::vector<int64_t> keys;
+        keys.clear();
         if (m) {
             for (int64_t j = 0; j < nk; ++j)
                 if (m[Mk.off(h * nq + b, j)])
@@ -183,40 +200,40 @@ AVX_KERNEL(attn_block_sparse) {
             for (int64_t key = 0; key < N; ++key) keys.push_back(key);
         }
         const int64_t n = (int64_t)keys.size();
-        std::vector<float> kw((size_t)(n * hd)), vw((size_t)(n * hd)), qr((size_t)hd),
-            e((size_t)n), acc((size_t)hd);
+        float* buf = scratch_f32((size_t)(2 * n * hd + 2 * hd + n) + 32);
+        float* kw = buf;
+        float* vw = kw + n * hd;
+        float* qr = vw + n * hd;
+        float* e = qr + hd;
+        float* acc = e + n;
         for (int64_t s = 0; s < n; ++s)
             for (int64_t d = 0; d < hd; ++d) {
-                kw[(size_t)(s * hd + d)] = K.at(keys[(size_t)s], h * hd + d);
-                vw[(size_t)(s * hd + d)] = V.at(keys[(size_t)s], h * hd + d);
+                kw[s * hd + d] = K.at(keys[(size_t)s], h * hd + d);
+                vw[s * hd + d] = V.at(keys[(size_t)s], h * hd + d);
             }
         for (int64_t r = b * block; r < std::min(M, (b + 1) * block); ++r) {
-            for (int64_t d = 0; d < hd; ++d) qr[(size_t)d] = Q.at(r, h * hd + d);
+            for (int64_t d = 0; d < hd; ++d) qr[d] = Q.at(r, h * hd + d);
             float peak = -INFINITY;
             for (int64_t s = 0; s < n; ++s) {
-                const float* kr = kw.data() + s * hd;
-                vf dv = vf_zero();
-                int64_t d = 0;
-                for (; d + VF_N <= hd; d += VF_N)
-                    dv = vf_fma(vf_loadu(qr.data() + d), vf_loadu(kr + d), dv);
-                float dot = vf_hsum(dv);
-                for (; d < hd; ++d) dot += qr[(size_t)d] * kr[d];
-                e[(size_t)s] = dot / root;
-                peak = std::max(peak, e[(size_t)s]);
+                e[s] = dotf(qr, kw + s * hd, hd) / root;
+                peak = std::max(peak, e[s]);
             }
             float sum = 0.0f;
-            for (int64_t s = 0; s < n; ++s) sum += e[(size_t)s] = sc_exp(e[(size_t)s] - peak);
-            std::fill(acc.begin(), acc.end(), 0.0f);
             for (int64_t s = 0; s < n; ++s) {
-                const float w = e[(size_t)s] / sum;
-                const float* vr = vw.data() + s * hd;
+                e[s] = peak > -INFINITY ? sc_exp(e[s] - peak) : 0.0f;
+                sum += e[s];
+            }
+            std::memset(acc, 0, (size_t)hd * sizeof(float));
+            const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+            for (int64_t s = 0; s < n; ++s) {
+                const float w = e[s] * inv;
+                const float* vr = vw + s * hd;
                 int64_t d = 0;
                 for (; d + VF_N <= hd; d += VF_N)
-                    vf_storeu(acc.data() + d, vf_fma(vf_set1(w), vf_loadu(vr + d),
-                                                     vf_loadu(acc.data() + d)));
-                for (; d < hd; ++d) acc[(size_t)d] += w * vr[d];
+                    vf_storeu(acc + d, vf_fma(vf_set1(w), vf_loadu(vr + d), vf_loadu(acc + d)));
+                for (; d < hd; ++d) acc[d] += w * vr[d];
             }
-            for (int64_t d = 0; d < hd; ++d) stt(o, O.off(r, h * hd + d), acc[(size_t)d]);
+            for (int64_t d = 0; d < hd; ++d) stt(o, O.off(r, h * hd + d), acc[d]);
         }
     }
     return RAD_OK;

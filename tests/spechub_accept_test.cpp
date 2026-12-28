@@ -65,7 +65,7 @@ Rates measure(const std::vector<float>& pval, const std::vector<float>& qval, in
         for (int i = 0; i < 8; ++i) qv[i] = qval[(size_t)i];
         CHECK(rad_mtp_couple_build_q(ids.data(), qv, 8, &s));
         s.x = s.ids[rad_mtp_couple_pick(
-            s, rad_spechub_uniform(seed, pos, RAD_MTP_COUPLE_KEY_DRAFT + 1))];
+            s, rad_mtp_couple_draft_uniform(seed, pos, 1))];
         int32_t out = -1;
         CHECK(rad_mtp_couple_decide(s, ids.data(), pval.data(), 8, 8,
                                     rad_spechub_uniform(seed, pos, RAD_SAMPLE_KEY_ACCEPT),
@@ -132,7 +132,7 @@ TEST(the_drafted_token_is_sampled_from_the_heads_own_law) {
         s.status = 1;
         CHECK(rad_mtp_couple_build_q(qidx, qv, 8, &s));
         const int32_t x = s.ids[rad_mtp_couple_pick(
-            s, rad_spechub_uniform(7, (uint64_t)k, RAD_MTP_COUPLE_KEY_DRAFT + 1))];
+            s, rad_mtp_couple_draft_uniform(7, (uint64_t)k, 1))];
         CHECK(x >= 0 && x < 4);
         ++seen[x];
     }

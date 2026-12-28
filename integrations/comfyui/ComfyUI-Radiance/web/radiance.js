@@ -31,23 +31,23 @@ const capsOf = (card) => (card && typeof card.capabilities === "object" && card.
 function parseJson(text) {
   try {
     return JSON.parse(text);
-  } catch (e) {
+  } catch {
     return null;  // not JSON: the caller shows the text
   }
 }
 
 // GET one of ComfyUI's Radiance routes. Resolves to { ok, status, body, text } for any HTTP answer
-// (body is null when it is not JSON), or to null when no answer comes within FETCH_TIMEOUT_MS.
-// Never rejects.
-function getJson(route) {
-  const ctl = new AbortController();
+// (body is null when it is not JSON), or to null when no answer comes within FETCH_TIMEOUT_MS
+// or the request is aborted. Never rejects.
+function getJson(route, externalCtl) {
+  const ctl = externalCtl || new AbortController();
   const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
   return api.fetchApi(route, { signal: ctl.signal })
     .then((r) => r.text().then((text) => ({
       ok: r.ok, status: r.status, body: parseJson(text), text,
     })))
     .catch((e) => {
-      console.warn(`${LOG} cannot fetch ${route}:`, e);
+      if (e?.name !== "AbortError") console.warn(`${LOG} cannot fetch ${route}:`, e);
       return null;
     })
     .finally(() => clearTimeout(timer));
@@ -56,10 +56,10 @@ function getJson(route) {
 // One of the server's lists ("models", or "loras" for a model), asked through ComfyUI's routes
 // /radiance/models and /radiance/loras, which reach the server from the ComfyUI host. A refusal
 // that comes back is the answer.
-function getList(kind, base, model) {
+function getList(kind, base, model, ctl) {
   let route = `/radiance/${kind}?server_url=${encodeURIComponent(base)}`;
   if (kind === "loras") route += `&model=${encodeURIComponent(model)}`;
-  return getJson(route);
+  return getJson(route, ctl);
 }
 
 // The server's own words for a refusal, as radiance_client.Client reads them.
@@ -70,24 +70,34 @@ function serverMessage(res) {
 }
 
 // The server's model cards, kept on the node for the title; null when they cannot be read, with
-// the reason in node._radianceFailure.
+// the reason in node._radianceFailure. Aborts any prior in-flight request for the same node so
+// slow responses from an older server_url cannot overwrite newer results.
 function fetchCards(node) {
   const base = baseUrl(node);
-  if (!base) return Promise.resolve(null);
-  return getList("models", base).then((res) => {
+  node._radianceCtl?.abort();
+  const seq = (node._radianceSeq = (node._radianceSeq || 0) + 1);
+  if (!base) {
+    node._radianceCtl = null;
+    return Promise.resolve({ stale: false, cards: null });
+  }
+  const ctl = new AbortController();
+  node._radianceCtl = ctl;
+  return getList("models", base, undefined, ctl).then((res) => {
+    if (node._radianceSeq !== seq) return { stale: true, cards: null };
+    if (node._radianceCtl === ctl) node._radianceCtl = null;
     if (!res) {
       node._radianceFailure =
         `no answer (unreachable, or nothing within ${FETCH_TIMEOUT_MS / 1000} s)`;
-      return null;
+      return { stale: false, cards: null };
     }
     if (!res.ok || !Array.isArray(res.body?.data)) {
       node._radianceFailure = `HTTP ${res.status}: ${serverMessage(res)}`;
       console.warn(`${LOG} ${base}/v1/models answered ${node._radianceFailure}`);
-      return null;
+      return { stale: false, cards: null };
     }
     node._radianceFailure = "";
     node._radianceCards = res.body.data;
-    return node._radianceCards;
+    return { stale: false, cards: node._radianceCards };
   });
 }
 
@@ -111,7 +121,8 @@ function setOptions(w, values) {
 function refreshModels(node, announce) {
   const base = baseUrl(node);
   return fetchCards(node)
-    .then((cards) => {
+    .then(({ stale, cards }) => {
+      if (stale) return;
       const w = widget(node, "model");
       let ids = [];
       if (cards && w) {
@@ -140,7 +151,8 @@ function showModelInfo(node) {
   const base = baseUrl(node);
   const id = widget(node, "model")?.value;
   fetchCards(node)
-    .then((cards) => {
+    .then(({ stale, cards }) => {
+      if (stale) return;
       refreshTitle(node);
       if (!cards) {
         alert(base
@@ -317,6 +329,15 @@ app.registerExtension({
       const r = onConfigured?.apply(this, arguments);
       setup(this, kind, display);
       return r;
+    };
+    const onRemoved = nodeType.prototype.onRemoved;
+    nodeType.prototype.onRemoved = function () {
+      clearTimeout(this._radianceTimer);
+      this._radianceTimer = null;
+      this._radianceCtl?.abort();
+      this._radianceCtl = null;
+      this._radianceSeq = (this._radianceSeq || 0) + 1;
+      return onRemoved?.apply(this, arguments);
     };
   },
 });

@@ -51,13 +51,11 @@ inline std::string conversation(const Json& body) {
     return {};
 }
 
-inline std::optional<Scope> identity(const server::HttpRequest& req) noexcept {
-    if (req.raw_peer.empty() || req.peer.empty() || req.body.empty()) return {};
+inline std::optional<Scope> identity_from_body(const server::HttpRequest& req,
+                                               const Json& body) noexcept {
+    if (req.raw_peer.empty() || req.peer.empty() || !body.is_object()) return {};
     try {
         // Use original, untruncated identity fields. Log labels are sanitized and can collide.
-        bool over = false, deep = false;
-        const Json body = server::parse_json_bounded(req.body, 0, &over, &deep);
-        if (over || deep || !body.is_object()) return {};
         std::string input;
         auto put = [&](const std::string& value) {
             const uint64_t n = value.size();
@@ -116,20 +114,32 @@ inline std::optional<Scope> identity(const server::HttpRequest& req) noexcept {
     } catch (...) { return {}; }
 }
 
+inline std::optional<Scope> identity(const server::HttpRequest& req) noexcept {
+    if (req.raw_peer.empty() || req.peer.empty() || req.body.empty()) return {};
+    try {
+        bool over = false, deep = false;
+        const Json body = server::parse_json_bounded(req.body, 0, &over, &deep);
+        if (over || deep || !body.is_object()) return {};
+        return identity_from_body(req, body);
+    } catch (...) { return {}; }
+}
+
 // Tag only media submitted by the HTTP handler. No request reference or raw
-// authorization field travels to the engine.
-inline void mark(mm::PromptMedia& media, const server::HttpRequest& req) noexcept {
+// authorization field travels to the engine. When `parsed_body` is provided,
+// reuse it instead of re-parsing the full request JSON.
+inline void mark(mm::PromptMedia& media, const server::HttpRequest& req,
+                 const Json* parsed_body = nullptr) noexcept {
     if (!budget() || media.items.empty()) return;
-    bool typed = false;
+    bool cacheable = false;
     for (const auto& p : media.items) {
-        if (p.item && p.item->kind == mm::Kind::Image && !p.item->types.empty() &&
-            p.item->patch_dim == 592) {
-            typed = true;
+        if (p.item && p.item->kind == mm::Kind::Image && p.item->n_seg == 1 &&
+            p.item->grid_t == 1) {
+            cacheable = true;
             break;
         }
     }
-    if (!typed) return;
-    if (auto s = identity(req)) {
+    if (!cacheable) return;
+    if (auto s = (parsed_body ? identity_from_body(req, *parsed_body) : identity(req))) {
         try {
             for (auto& p : media.items) attach(p.item, *s);
         } catch (...) { /* Optional reuse never blocks ordinary admission. */ }

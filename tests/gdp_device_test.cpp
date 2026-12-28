@@ -12,7 +12,7 @@
  *
  * Usage: gdp_device_test libr4d.so libref.so [--perf]. Exits 77 when no gfx12 card is visible;
  * libr3d.so in libr4d.so's place runs its rows of the same names on gfx110x.
- * --perf adds the timing table at NemoChonk's shapes (24 heads, TP1; 12, TP2; 40, Flash) and
+ * --perf adds the timing table at NemoChonk's shapes (24 heads, TP1; 12, TP2; 6, TP4; 40, Flash) and
  * libr4d's gdn_chunk_scan at the equivalent expanded-step count for comparison. */
 #include "rad_abi.h"
 #include "rad_plugin.h"
@@ -354,7 +354,8 @@ void check_chunk_vs_update(const Case& c, const KernelPlugin& r4d) {
  * accepts c1.accepted; step two verifies two tokens a sequence and replays step one's records. libref
  * runs both steps from the same initial state; the device runs step two from its own step-one state.
  * Step two's outputs and the whole state must agree. */
-void check_anchor_two_steps(const Case& c1, const KernelPlugin& r4d, const KernelPlugin& ref) {
+void check_anchor_two_steps(const Case& c1, const KernelPlugin& r4d, const KernelPlugin& ref,
+                            const std::vector<int>& step2_acc = {}) {
     const RadKernelInfo* rk = ref.row("ref_gdp_update");
     const RadKernelInfo* dk = r4d.row("gdp_update_k128_bf16");
     if (!rk || !dk) { std::printf("  missing rows\n"); ++g_fail; return; }
@@ -371,7 +372,8 @@ void check_anchor_two_steps(const Case& c1, const KernelPlugin& r4d, const Kerne
     Case c2 = c1;
     c2.len.assign(c1.len.size(), 2);
     c2.accepted.assign(c1.len.size(), 1);
-    for (size_t s = 0; s < c2.accepted.size(); ++s) c2.accepted[s] = 1 + (int)(s % 4);
+    for (size_t s = 0; s < c2.accepted.size(); ++s)
+        c2.accepted[s] = s < step2_acc.size() ? step2_acc[s] : (1 + (int)(s % 4));
     Data d2 = make(c2);
     d2.idx = d1.idx;
     d2.alog = d1.alog;
@@ -422,6 +424,8 @@ void check_fused_gate_norm_quant(const KernelPlugin& r4d, const KernelPlugin& re
           { 1, 1, 1, 1 }, { 1, 1, 1, 1 }, { 1, 0, 1, 1 }, 12, 1, 2, 0, false },
         { "fused gate+quant: anchor H=12 unaligned o/o_q pitch",
           { 3, 2 }, { 2, 1 }, { 1, 1 }, 12, 6, -1, 2, true },
+        { "fused gate+quant: TP4 anchor H=6 verify three, replay two",
+          { 3 }, { 2 }, { 1 }, 6, 6, -1, 0, true },
     };
     const int V = 64, n = 3, K_in = 256, cslen = 8;
     const double norm_eps = 1e-5;
@@ -763,10 +767,10 @@ float time_ms(const std::function<void()>& f, int iters) {
 }
 
 void perf(const KernelPlugin& r4d) {
-    std::printf("\ntiming (us a launch, mean of 20 after one warm-up):\n");
+    std::printf("\ntiming (us a launch, mean of 20 after one warm-up, 100 for anchor):\n");
     const RadKernelInfo* ck = r4d.row("gdp_chunk_k128_c64_bf16");
     const RadKernelInfo* uk = r4d.row("gdp_update_k128_bf16");
-    for (int H : { 24, 12, 40 }) {
+    for (int H : { 24, 12, 40, 6 }) {
         for (int M : { 512, 2048 }) {
             Case c{ "perf", true, { M } };
             c.H = H;
@@ -779,6 +783,23 @@ void perf(const KernelPlugin& r4d) {
                 (void)launch_gdp(c, d, dd.bufs(), ck->launch, nullptr, scr.p, scr.bytes); }, 20);
             std::printf("  gdp_chunk   heads %2d  prefill M=%4d (one sequence)  fused %9.1f us  split %9.1f us"
                         "  (%.2f us a token, scratch %.1f MB)\n", H, M, uf, us, us / M, scr.bytes / 1e6);
+        }
+        if (H == 6) {
+            Case c{ "TP4 verify", false, { 3 } };
+            c.H = H;
+            c.width = 6;
+            c.anchor = true;
+            c.edges = false;
+            c.accepted = { 2 };
+            const Data d = make(c);
+            DevData dd(d);
+            int brc = RAD_OK;
+            const float us = 1e3f * time_ms([&] {
+                const int rc = launch_gdp(c, d, dd.bufs(), uk->launch);
+                if (rc != RAD_OK) brc = rc;
+            }, 100);
+            if (brc != RAD_OK) { std::printf("  gdp_update  heads  6  anchor bench failed (%d)\n", brc); ++g_fail; }
+            else std::printf("  gdp_update  heads  6  anchor, verify three, accept two      %9.1f us\n", us);
         }
         for (int N : { 1, 8, 32 }) {
             Case c{ "perf", false, std::vector<int>(N, 1) };
@@ -881,6 +902,68 @@ int main(int argc, char** argv) {
 
     std::printf("\nthe rest of the mixer (libgeneric rows the selector reaches on gfx1201) against libref:\n");
     check_mixer_ops(r4d, ref, 24);
+
+    { Case c{ "chunk: TP4, 6 heads, ragged", true, { 64, 257 } };
+      c.H = 6; check_case(c, r4d, ref, false); }
+    { Case c{ "anchor: TP4, 6 heads, verify three, replay two", false, { 3 } };
+      c.H = 6; c.width = 6; c.anchor = true; c.accepted = { 2 };
+      check_case(c, r4d, ref, false); }
+
+    { Case c{ "anchor: TP4, 6 heads, eight-token window", false, { 8 } };
+      // libref checks the width against the window even for an anchor (slots 0 and 3).
+      c.H = 6; c.width = 8; c.anchor = true; c.accepted = { 8 };
+      check_case(c, r4d, ref, false); }
+
+    { Case c{ "anchor: TP4, replay nonzero records, cold and dead slots", false, { 4, 4, 4, 4 } };
+      c.H = 6; c.width = 6; c.anchor = true; c.accepted = { 1, 2, 3, 4 };
+      c.init = { 1, 1, 0, 1 }; c.dead = 3; check_anchor_two_steps(c, r4d, ref); }
+    { Case c{ "anchor: TP4, lower_bound -2.0", false, { 4, 4 } };
+      c.H = 6; c.width = 6; c.anchor = true; c.accepted = { 2, 3 };
+      c.init = { 1, 1 }; c.lower_bound = -2.0; check_anchor_two_steps(c, r4d, ref); }
+    { Case c{ "anchor: TP4, multi-window replay (>4 accepted)", false, { 7, 7 } };
+      c.H = 6; c.width = 7; c.anchor = true; c.accepted = { 2, 2 };
+      c.init = { 1, 1 }; check_anchor_two_steps(c, r4d, ref, { 6, 5 }); }
+    { Case c{ "anchor: TP4, oversized 16-row verify window", false, { 16 } };
+      c.H = 6; c.width = 16; c.anchor = true; c.accepted = { 16 };
+      const RadKernelInfo* dk = r4d.row("gdp_update_k128_bf16");
+      const RadKernelInfo* rk = ref.row("ref_gdp_update");
+      const Data d = make(c);
+      /* Compare all 16 output rows against libref's prefill mode because
+       * libref/ref_gdp.cpp rejects anchor windows past 14 records with RAD_E_SHAPE. */
+      Case cp = c; cp.anchor = false;
+      std::vector<uint16_t> ro = d.o;
+      std::vector<float> rs = d.state;
+      Bufs hb{ d.qkv.data(), d.ab.data(), d.alog.data(), d.dtb.data(), d.idx.data(), d.cu.data(),
+               d.acc.data(), d.init.data(), rs.data(), ro.data() };
+      const int rc = launch_gdp_prefill(cp, d, hb, rk->launch);
+      /* Zero initial factor records so accepted=16 (clamped to 14) replays identity. */
+      Data dd_in = d;
+      const long anc = dd_in.idx[0], fac = dd_in.idx[3];
+      for (int h = 0; h < c.H; ++h)
+          std::fill_n(dd_in.state.data() + ((fac * c.H + h) * c.V) * K, c.V * K, 0.0f);
+      DevData dd(dd_in);
+      const int dc = launch_gdp(c, dd_in, dd.bufs(), dk->launch);
+      hipcheck(hipDeviceSynchronize(), "sync");
+      const auto got_s = dd.state.get();
+      const long R = 1 + c.n * (K + c.V + 1), max_rec = (long)c.V * K / R;
+      bool tail_ok = true;
+      for (int sl = 0; sl < dd_in.slots; ++sl) {
+          for (int h = 0; h < c.H; ++h) {
+              const size_t base = (size_t)((sl * c.H + h) * c.V) * K;
+              const size_t span = (size_t)c.V * K;
+              if (sl == anc) continue;
+              const size_t from = (sl == fac) ? (size_t)(max_rec * R) : 0;
+              if (std::memcmp(got_s.data() + base + from, dd_in.state.data() + base + from,
+                              (span - from) * sizeof(float)) != 0)
+                  tail_ok = false;
+          }
+      }
+      double onorm = 0;
+      const double eo = rel_l2_bf(ro, dd.o.get(), &onorm);
+      const bool ok = rc == RAD_OK && dc == RAD_OK && eo < kOutTol && onorm > 0 && tail_ok;
+      std::printf("  %-70s o rel_l2 %.2e  tail %s  %s\n", c.name, eo,
+                  tail_ok ? "ok" : "DIRTY", ok ? "PASS" : "FAIL");
+      if (!ok) ++g_fail; }
 
     if (want_perf) perf(r4d);
     std::printf("\ngdp device test: %d failure(s)\n", g_fail);

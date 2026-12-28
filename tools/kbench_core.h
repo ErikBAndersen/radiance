@@ -117,6 +117,8 @@ struct Digest {
 /* The kernel side of a recorded operand: the same reduction the recorder ran, with the sketch only
  * when `sketch` (a version-4 recording has none to compare with). */
 void digest_of(const float* v, int64_t n, uint64_t seed, bool sketch, Digest* out);
+void digest_of_raw(const void* raw, uint32_t dtype, int64_t n, uint64_t seed, bool sketch,
+                   Digest* out);
 
 /* The recorded reference of `rec` as a digest. */
 Digest digest_of(const KfOperand& rec);

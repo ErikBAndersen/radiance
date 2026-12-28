@@ -40,13 +40,15 @@ static inline float sc_pow(float b, float e) { return rad_host::pow(b, e); }
 
 #ifdef _OPENMP
 #include <omp.h>
-#include <sched.h>
 #include <atomic>
 #include <cstdio>
 /* The checker's override, set through avx_par_force (avx_isa.h): 0, or the team size every
  * parallel region takes whatever its work threshold. Defined in avx_dispatch.cpp; one relaxed load
  * per region. */
 extern std::atomic<int> avx_par_threads;
+/* Process-wide physical core count cached once in avx_dispatch.cpp (0 when OMP_NUM_THREADS is set
+ * or topology cannot be read). */
+extern int avx_physical_cores();
 static inline bool avx_par_forced() {
     return avx_par_threads.load(std::memory_order_relaxed) > 0;
 }
@@ -60,31 +62,7 @@ static inline bool avx_par_forced() {
 static inline int avx_team_size() {
     if (const int forced = avx_par_threads.load(std::memory_order_relaxed); forced > 0)
         return forced;
-    /* The core count is per process and computed once; the OpenMP request is per calling thread
-     * and read on every call (the benchmark lowers it for single-thread figures). */
-    static const int cores = [] {
-        if (const char* e = std::getenv("OMP_NUM_THREADS"); e && *e) return 0;
-        cpu_set_t set;
-        if (sched_getaffinity(0, sizeof set, &set) != 0) return 0;
-        int n = 0;
-        for (int c = 0; c < CPU_SETSIZE; ++c) {
-            if (!CPU_ISSET(c, &set)) continue;
-            /* A CPU counts when it is the first of its core's siblings that is in the mask. */
-            char path[96];
-            std::snprintf(path, sizeof path,
-                          "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", c);
-            int first = c;
-            if (FILE* f = std::fopen(path, "r")) {
-                int v = -1;
-                if (std::fscanf(f, "%d", &v) == 1 && v >= 0 && v < CPU_SETSIZE &&
-                    CPU_ISSET(v, &set))
-                    first = v;
-                std::fclose(f);
-            }
-            n += first == c;
-        }
-        return n;
-    }();
+    const int cores = avx_physical_cores();
     const int asked = omp_get_max_threads();
     return cores > 0 && cores < asked ? cores : asked;
 }
@@ -126,6 +104,7 @@ using rad_host::laststride;
 using rad_host::offlin;
 using rad_host::rowoff;
 using rad_host::rows_of;
+using rad_host::rows_pitch;
 using rad_host::band_rows;
 using rad_host::grid_block;
 using rad_host::row_stride;

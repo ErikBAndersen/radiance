@@ -785,7 +785,11 @@ void halo_attn_prefill_kernel(const HaloArgs a)
                 #pragma unroll
                 for (int e = 0; e < 8; e += 2) pw[e >> 1] = D::pk(pf[e], pf[e + 1]);
                 if (DOT2) {
+#if defined(RAD_HIP_STRICT_BUILTINS)
+                    typedef _Float16 v2hf_attn __attribute__((ext_vector_type(2)));
+#else
                     typedef __fp16 v2hf_attn __attribute__((ext_vector_type(2)));
+#endif
                     const v2hf_attn one = {(__fp16)1.0f, (__fp16)1.0f};
                     #pragma unroll
                     for (int e = 0; e < 4; ++e)

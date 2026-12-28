@@ -20,8 +20,9 @@ struct TimeConditioning {
         sinusoid = decl_b(b, names.f("time.sinusoid"), RAD_F32, {2, frequency_width});
         hidden = decl_b(b, names.f("time.hidden"), RAD_F32, {2, width});
         activated = decl_b(b, names.f("time.activated"), RAD_F32, {2, width});
-        embedding = decl_b(b, names.f("time.embedding"), RAD_F32, {2, width});
-        modulation = decl_b(b, names.f("time.modulation"), RAD_F32, {2, modulation_width});
+        embedding = decl_b(b, names.f("time.embedding"), RAD_F32, {2, width}, RAD_BUF_PERSIST);
+        modulation = decl_b(b, names.f("time.modulation"), RAD_F32, {2, modulation_width},
+                            RAD_BUF_PERSIST);
         if (!timestep || !sinusoid || !hidden || !activated || !embedding || !modulation)
             return RAD_E_INVAL;
 

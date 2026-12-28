@@ -429,18 +429,7 @@ struct LingMla {
                                                            RAD_STR("dtype", "bf16")),
                                                 RAD_NOWEIGHTS);
             if (resolved(op_attn_partial_causal))
-                op_attn_partial_noncausal = RAD_OP(b, "attn_partial",
-                                                   RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
-                                                              RAD_INT("heads", heads),
-                                                              RAD_INT("head_dim", 256),
-                                                              RAD_INT("block_size", kBlock),
-                                                              RAD_INT("n_seq", slots),
-                                                              RAD_INT("causal", 0),
-                                                              RAD_F64("scale", scale),
-                                                              RAD_STR("dtype", "bf16")),
-                                                   RAD_NOWEIGHTS);
-            if (resolved(op_attn_partial_noncausal))
-                op_expand_paged = RAD_OP(b, "mla_expand_paged",
+                op_expand_paged = RAD_OP_OPT(b, "mla_expand_paged",
                                          RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
                                                     RAD_INT("heads", heads),
                                                     RAD_INT("latent_dim", s.latent),
@@ -452,7 +441,18 @@ struct LingMla {
                                                     RAD_STR("dtype", "bf16")),
                                          RAD_WEIGHTS(kv_b));
             if (resolved(op_expand_paged))
-                op_partial_merge = RAD_OP(b, "attn_partial_merge",
+                op_attn_partial_noncausal = RAD_OP_OPT(b, "attn_partial",
+                                                   RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
+                                                              RAD_INT("heads", heads),
+                                                              RAD_INT("head_dim", 256),
+                                                              RAD_INT("block_size", kBlock),
+                                                              RAD_INT("n_seq", slots),
+                                                              RAD_INT("causal", 0),
+                                                              RAD_F64("scale", scale),
+                                                              RAD_STR("dtype", "bf16")),
+                                                   RAD_NOWEIGHTS);
+            if (resolved(op_attn_partial_noncausal))
+                op_partial_merge = RAD_OP_OPT(b, "attn_partial_merge",
                                           RAD_PARAMS(RAD_RANGE("M", 1, kScratchRows),
                                                      RAD_INT("heads", heads),
                                                      RAD_INT("head_dim", 256),
@@ -495,9 +495,9 @@ struct LingMla {
                 rw(b, op_q_pack, { w.q_nope, w.q_rope }, { w.q_padded });
                 rw(b, op_expand_rows, { w.row }, { w.scratch, w.mla_pages });
                 rw(b, op_attn_partial_causal, { w.q_padded, w.scratch, w.mla_pages }, { w.mla_run });
+                rw(b, op_expand_paged, {}, { w.scratch, w.mla_extent });
                 rw(b, op_attn_partial_noncausal,
                    { w.q_padded, w.scratch, w.mla_pages, w.mla_extent }, { w.mla_blk });
-                rw(b, op_expand_paged, {}, { w.scratch, w.mla_extent });
                 rw(b, op_partial_merge, { w.mla_run, w.mla_blk }, { w.mla_run });
                 rw(b, op_combine, { w.mla_run }, { w.mla_out });
                 rw(b, op_gate_slice, { w.mla_out, w.gate }, { w.value.x });
@@ -983,7 +983,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- each routed layer's expert format, read before any buffer is declared: rotated experts
      * need the rotated activation pair, sized here. The MTP layer follows the trunk's. */
-    const bool mtp = ctx->max_spec > 0 && cfg(meta, "num_nextn_predict_layers", 0) == 1;
+    const bool mtp = rad_ctx_draft_head(ctx) && cfg(meta, "num_nextn_predict_layers", 0) == 1;
     std::vector<MoeQ::Src> msrc((size_t)s.n_layer + 1);
     for (int l = (int)s.dense_layers; l < (int)s.n_layer + (mtp ? 1 : 0); ++l) {
         const char* pre = nm.ckpt("model.layers.%d", l);
@@ -1011,11 +1011,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(MoeQ::probe(b, nm, l, ms, &ms.cfg));
         if (ms.cfg.expert_rot) mc.expert_rot = 1;
         if (ms.cfg.expert_bf16) mc.expert_bf16 = 1;
+        if (ms.cfg.expert_ggml) mc.expert_ggml = 1;
     }
-    /* ---- whole experts per rank for a calibration run and for bf16 experts (a slice of a bf16
-     * expert is not one container run), as qwen4exp does: rank r owns experts [r E/W, (r+1) E/W).
-     * Served to calibrate and compare, not for decode speed. */
-    if (world > 1 && (mc.calib || mc.expert_bf16)) {
+    /* ---- whole experts per rank for a calibration run, bf16 experts, and GGML experts
+     * (a width slice of those formats is not one container run): rank r owns experts
+     * [r E/W, (r+1) E/W). Served to calibrate and compare, not for decode speed. */
+    if (world > 1 && (mc.calib || mc.expert_bf16 || mc.expert_ggml)) {
         int64_t per = 0;
         RAD_ARCH_TRY(divide_or_fail(s.experts, world, "num_experts", &per));
         for (int l = (int)s.dense_layers; l < (int)s.n_layer + (mtp ? 1 : 0); ++l) {
@@ -1135,7 +1136,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  {}, { m.x });
     m.embed_ar = GlmTp::reduce(b, g, m.x, true);
 
-    m.layers.resize((size_t)s.n_layer);
     for (int l = 0; l < (int)s.n_layer; ++l) {
         Layer& lay = m.layers[(size_t)l];
         lay.mla = is_mla(s, l);

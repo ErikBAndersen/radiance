@@ -11,6 +11,9 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <list>
+#include <mutex>
+#include <new>
 #include <numeric>
 #include <unordered_set>
 
@@ -103,23 +106,31 @@ static size_t best_index(const CandidateSet& s) {
 }
 
 void host_temp(CandidateSet& s, float temp) {
-    if (s.c.empty()) return;
+    if (s.c.empty() || temp == 1.0f) return;
 
     /* temp <= 0 is greedy, so a temperature-0 request matches a greedy run. */
     if (temp <= 0.0f) {
         const size_t max_i = best_index(s);
         for (size_t i = 0; i < s.c.size(); ++i)
             if (i != max_i) s.c[i].logit = -INFINITY;
+        s.sorted = false;
         return;
     }
 
     for (auto& e : s.c) e.logit /= temp;
+    /* Scaling can tie distinct logits, overflow to +/-inf, or turn NaN, invalidating id order. */
+    s.sorted = false;
 }
 
 void host_top_k(CandidateSet& s, int32_t k) {
     if (k <= 0) return;
     if ((size_t)k >= s.c.size()) { s.sort_desc(); return; }
-    s.sort_desc();
+    if (!s.sorted) {
+        auto mid = s.c.begin() + (std::ptrdiff_t)k;
+        std::nth_element(s.c.begin(), mid, s.c.end(), candidate_better);
+        std::sort(s.c.begin(), mid, candidate_better);
+        s.sorted = true;
+    }
     s.c.resize((size_t)k);
 }
 
@@ -142,16 +153,17 @@ void host_top_p(CandidateSet& s, float p, size_t min_keep) {
 }
 
 void host_min_p(CandidateSet& s, float p, size_t min_keep) {
-    if (p <= 0.0f || s.c.empty()) return;
+    if (!(p > 0.0f) || s.c.empty()) return;
 
     /* Upstream also has an unsorted fast path. It selects the same set but leaves a different
      * order, which a device kernel cannot reproduce, so the reference always sorts. */
     s.sort_desc();
+    if (!(s.c[0].logit > -INFINITY)) return;
 
     const float min_logit = s.c[0].logit + std::log(p);   /* p_i >= p * p_max */
     size_t i = 1;                                          /* the mode always survives */
     for (; i < s.c.size(); ++i)
-        if (s.c[i].logit < min_logit && i >= min_keep) break;
+        if (!(s.c[i].logit >= min_logit) && i >= min_keep) break;
 
     s.c.resize(i);
 }
@@ -210,7 +222,7 @@ void host_penalties(CandidateSet& s, const int32_t* history, int64_t n_history,
 
     const int64_t window = last_n < 0 ? n_history : std::min<int64_t>(last_n, n_history);
     std::unordered_map<int32_t, int> count;
-    count.reserve((size_t)window * 2);
+    count.reserve((size_t)std::min<int64_t>(window, (int64_t)s.c.size()));
     for (int64_t i = n_history - window; i < n_history; ++i) count[history[i]]++;
 
     for (auto& e : s.c) {
@@ -234,11 +246,15 @@ void DryBreakers::index(int32_t n_vocab) {
     const size_t words = n_vocab > 0 ? ((size_t)n_vocab + 31) / 32 : 0;
     heads.assign(words, 0u);
     singles.assign(words, 0u);
+    multi_heads.assign(words, 0u);
     for (const auto& e : seqs) {
         const int32_t t = e.first;
         if (t < 0 || t >= n_vocab) continue;
-        heads[(size_t)(t >> 5)] |= 1u << ((uint32_t)t & 31u);
-        if (e.second.empty()) singles[(size_t)(t >> 5)] |= 1u << ((uint32_t)t & 31u);
+        const size_t w = (size_t)(t >> 5);
+        const uint32_t mask = 1u << ((uint32_t)t & 31u);
+        heads[w] |= mask;
+        if (e.second.empty()) singles[w] |= mask;
+        else                  multi_heads[w] |= mask;
     }
 }
 
@@ -257,6 +273,16 @@ bool DryBreakers::is_single(int32_t t) const {
     return bit(singles, t);
 }
 
+bool DryBreakers::has_multi_tail(int32_t t) const {
+    if (heads.empty()) {
+        auto range = seqs.equal_range(t);
+        for (auto it = range.first; it != range.second; ++it)
+            if (!it->second.empty()) return true;
+        return false;
+    }
+    return bit(multi_heads, t);
+}
+
 /* The longest prefix of `s` of at most `max` bytes that does not end inside a UTF-8 sequence.
  * Upstream cuts at the byte, which can leave a tail the tokeniser refuses, failing the request. */
 static std::string utf8_prefix(const std::string& s, size_t max) {
@@ -272,6 +298,7 @@ int dry_prepare_breakers(const VocabView& vocab, const std::vector<std::string>&
     out->seqs.clear();
     out->heads.clear();
     out->singles.clear();
+    out->multi_heads.clear();
     if (breakers.empty()) return RAD_OK;
     if (breakers.size() > kDryMaxBreakers) {
         RAD_WARN("dry: %zu sequence breakers, more than the %zu the breaker scan accepts",
@@ -280,7 +307,7 @@ int dry_prepare_breakers(const VocabView& vocab, const std::vector<std::string>&
     }
 
     /* Upstream: get_overlapping_token_sequences. A full vocabulary scan per breaker, so this runs
-     * once per request, never on the step path. */
+     * once per request (or cached on the vocabulary), never on the step path. */
     const int32_t n = vocab.n_tokens();
     for (const std::string& given : breakers) {
         const std::string str = utf8_prefix(given, kDryBreakerMaxBytes);
@@ -295,7 +322,11 @@ int dry_prepare_breakers(const VocabView& vocab, const std::vector<std::string>&
         for (int32_t id = 0; id < n; ++id) {
             const std::string& word = vocab.token_piece(id);
             if (word.find(str) != std::string::npos) {
-                out->seqs.emplace(id, std::vector<int32_t>());
+                bool dup = false;
+                auto range = out->seqs.equal_range(id);
+                for (auto it = range.first; it != range.second; ++it)
+                    if (it->second.empty()) { dup = true; break; }
+                if (!dup) out->seqs.emplace(id, std::vector<int32_t>());
                 continue;
             }
             size_t pos = std::string::npos;
@@ -322,6 +353,9 @@ int dry_prepare_breakers(const VocabView& vocab, const std::vector<std::string>&
                     have[i] = 1;
                 }
                 const std::vector<int32_t>& tail = tail_at[i];
+                /* Never turn a partial-prefix match into a whole-breaker singleton when the
+                 * suffix tokenises empty or max_tail_len is 0. */
+                if (tail.empty()) continue;
 
                 bool dup = false;
                 auto range = out->seqs.equal_range(id);
@@ -335,16 +369,138 @@ int dry_prepare_breakers(const VocabView& vocab, const std::vector<std::string>&
     return RAD_OK;
 }
 
+namespace {
+
+struct DryCacheKey {
+    int32_t                  n_tokens     = 0;
+    int                      max_tail_len = kDryBreakerMaxTail;
+    std::vector<std::string> breakers;
+
+    bool operator==(const DryCacheKey& o) const {
+        return n_tokens == o.n_tokens && max_tail_len == o.max_tail_len &&
+               breakers == o.breakers;
+    }
+};
+
+struct DryCacheKeyHash {
+    size_t operator()(const DryCacheKey& k) const noexcept {
+        uint64_t h = kFnv1a64Basis;
+        auto mix = [&h](uint64_t v) { h ^= v; h *= kFnv1a64Prime; };
+        mix((uint64_t)(uint32_t)k.n_tokens);
+        mix((uint64_t)(uint32_t)k.max_tail_len);
+        mix((uint64_t)k.breakers.size());
+        for (const std::string& s : k.breakers) {
+            mix((uint64_t)s.size());
+            if (!s.empty()) h = fnv1a64(s.data(), s.size(), h);
+        }
+        return (size_t)splitmix64(h);
+    }
+};
+
+struct VocabDryCache {
+    static constexpr size_t kMaxEntries = 32;
+
+    std::mutex mu;
+    using LruList = std::list<const DryCacheKey*>;
+    struct Entry {
+        std::shared_ptr<const DryBreakers> val;
+        LruList::iterator                  lru_it;
+    };
+    using Map = std::unordered_map<DryCacheKey, Entry, DryCacheKeyHash>;
+
+    Map     by_key;
+    LruList lru;
+};
+
+VocabDryCache& dry_cache_for(const VocabView& v) {
+    static std::mutex m;
+    std::lock_guard<std::mutex> lk(m);
+    if (!v.dry_cache) v.dry_cache = std::make_shared<VocabDryCache>();
+    return *static_cast<VocabDryCache*>(v.dry_cache.get());
+}
+
+}  /* namespace */
+
+int dry_prepare_breakers_cached(const VocabView& vocab, const std::vector<std::string>& breakers,
+                                std::shared_ptr<const DryBreakers>* out, int max_tail_len) {
+    if (!out) return RAD_E_INVAL;
+    out->reset();
+    if (breakers.empty()) return RAD_OK;
+    if (breakers.size() > kDryMaxBreakers) {
+        RAD_WARN("dry: %zu sequence breakers, more than the %zu the breaker scan accepts",
+                 breakers.size(), kDryMaxBreakers);
+        return RAD_E_INVAL;
+    }
+    try {
+        DryCacheKey key;
+        key.n_tokens     = vocab.n_tokens();
+        key.max_tail_len = max_tail_len;
+        key.breakers     = breakers;
+
+        VocabDryCache& C = dry_cache_for(vocab);
+        {
+            std::lock_guard<std::mutex> lk(C.mu);
+            auto it = C.by_key.find(key);
+            if (it != C.by_key.end()) {
+                C.lru.splice(C.lru.begin(), C.lru, it->second.lru_it);
+                *out = it->second.val;
+                return RAD_OK;
+            }
+        }
+
+        /* Resolve outside the lock so concurrent callers do not serialise behind one scan. */
+        auto built = std::make_shared<DryBreakers>();
+        const int st = dry_prepare_breakers(vocab, breakers, built.get(), max_tail_len);
+        if (st < 0) return st;
+        std::shared_ptr<const DryBreakers> val = std::move(built);
+
+        std::lock_guard<std::mutex> lk(C.mu);
+        auto it = C.by_key.find(key);
+        if (it != C.by_key.end()) {
+            C.lru.splice(C.lru.begin(), C.lru, it->second.lru_it);
+            *out = it->second.val;
+            return RAD_OK;
+        }
+        VocabDryCache::LruList node(1, nullptr);
+        auto ins = C.by_key.emplace(std::move(key), VocabDryCache::Entry{ val, {} });
+        *node.begin() = &ins.first->first;
+        C.lru.splice(C.lru.begin(), node);
+        ins.first->second.lru_it = C.lru.begin();
+        while (C.lru.size() > VocabDryCache::kMaxEntries) {
+            const DryCacheKey* victim = C.lru.back();
+            C.lru.pop_back();
+            C.by_key.erase(*victim);
+        }
+        *out = std::move(val);
+        return RAD_OK;
+    } catch (const std::bad_alloc&) {
+        out->reset();
+        return RAD_E_NOMEM;
+    }
+}
+
 int dry_rep_limit(const DryBreakers& breakers, const int32_t* window, int n) {
     if (!window || n <= 0) return n > 0 ? n : 0;
     if (breakers.empty()) return n;
 
     /* rat(i): the i-th token counting back from the end of the window. */
     auto rat = [&](int i) -> int32_t { return window[n - 1 - i]; };
+    const bool indexed = !breakers.heads.empty();
 
     for (int i = 0; i < n; ++i) {
         const int32_t tok = rat(i);
         if (!breakers.is_head(tok)) continue;
+
+        /* Fast path when indexed: single-token breakers without multi-token tails (and any token
+         * at i == 0, where no multi-token tail can fit) need no hash-table probe. */
+        if (indexed) {
+            const bool single = breakers.is_single(tok);
+            if (i == 0) {
+                if (single) return 0;
+                continue;
+            }
+            if (single && !breakers.has_multi_tail(tok)) return i;
+        }
 
         int longest = -1;
         auto its = breakers.seqs.equal_range(tok);
@@ -362,9 +518,22 @@ int dry_rep_limit(const DryBreakers& breakers, const int32_t* window, int n) {
     return n;
 }
 
+static float dry_penalty(float multiplier, float base, int64_t e) {
+    float pen = multiplier;
+    if (base <= 1.0f) return pen;
+    const float lim = FLT_MAX / base;
+    for (int64_t i = 0; i < e; ++i) {
+        if (pen > lim) break;
+        const float next = pen * base;
+        if (next == pen) break;
+        pen = next;
+    }
+    return pen;
+}
+
 void host_dry(CandidateSet& s, const int32_t* history, int64_t n_history,
               int64_t total_context, const DryParams& p, const DryBreakers& breakers) {
-    if (p.multiplier == 0.0f || p.base < 1.0f || p.penalty_last_n == 0) return;
+    if (!(p.multiplier > 0.0f) || !(p.base >= 1.0f) || p.penalty_last_n == 0) return;
     if (!history || n_history <= 0) return;
     if (total_context <= 0) total_context = n_history;
 
@@ -421,12 +590,9 @@ void host_dry(CandidateSet& s, const int32_t* history, int64_t n_history,
         if (it == max_token_repeat.end() || it->second < len) max_token_repeat[tok] = len;
     }
 
-    /* Step 4: a penalty exponential in the excess length, with the exponent clamped so pow()
-     * cannot overflow a float (log(FLT_MAX) = 88.72). */
-    const float kFloatMaxLog = 88.7228391f;
-    int max_exponent = 0;
-    if (p.base > 1.000001f) max_exponent = (int)(kFloatMaxLog / std::log(p.base));
-
+    /* Step 4: a penalty exponential in the excess length, built by bounded repeated
+     * multiplication matching sample_dry so host and device agree to the bit and never overflow
+     * multiplier * base^exp to +inf. */
     for (auto& e : s.c) {
         auto it = max_token_repeat.find(e.id);
         if (it == max_token_repeat.end()) continue;
@@ -434,9 +600,8 @@ void host_dry(CandidateSet& s, const int32_t* history, int64_t n_history,
         /* A single-token breaker is exempt: it is what ends the repetition. */
         if (breakers.is_single(e.id)) continue;
 
-        int exp_n = it->second - p.allowed_length;
-        if (max_exponent > 0 && exp_n > max_exponent) exp_n = max_exponent;
-        e.logit -= p.multiplier * std::pow(p.base, (float)exp_n);
+        const int64_t exp_n = (int64_t)it->second - (int64_t)p.allowed_length;
+        e.logit -= dry_penalty(p.multiplier, p.base, exp_n);
     }
     s.sorted = false;
 }
@@ -447,7 +612,7 @@ void host_xtc(CandidateSet& s, float probability, float threshold, size_t min_ke
               uint64_t seed, uint64_t pos) {
     /* threshold <= 0 is off, as in sample_xtc. Upstream fires and keeps only the least probable
      * candidate, since every candidate is at or above 0. */
-    if (probability <= 0.0f || !(threshold > 0.0f) || threshold > 0.5f || s.c.size() < 2) return;
+    if (!(probability > 0.0f) || !(threshold > 0.0f) || threshold > 0.5f || s.c.size() < 2) return;
 
     /* A separate RNG stream, so the pick is not correlated with XTC firing. Fires when the
      * uniform is below the probability, the comparison `sample_xtc` makes, so a draw exactly on
@@ -472,6 +637,7 @@ void host_xtc(CandidateSet& s, float probability, float threshold, size_t min_ke
 void host_mask(CandidateSet& s, const uint32_t* bitmask, int64_t n_words) {
     if (!bitmask) return;
     for (auto& e : s.c) {
+        if (e.id < 0) { e.logit = -INFINITY; continue; }
         const int64_t w = (int64_t)e.id >> 5;
         if (w >= n_words) { e.logit = -INFINITY; continue; }
         if (!(bitmask[w] & (1u << ((uint32_t)e.id & 31u)))) e.logit = -INFINITY;
@@ -485,8 +651,12 @@ int32_t host_pick(CandidateSet& s, uint64_t seed, uint64_t pos) {
     if (s.c.empty()) { s.selected = -1; return -1; }
 
     float max_l = -INFINITY;
-    for (const auto& e : s.c)
-        if (!std::isnan(e.logit) && e.logit > max_l) max_l = e.logit;
+    if (s.sorted) {
+        if (!std::isnan(s.c[0].logit)) max_l = s.c[0].logit;
+    } else {
+        for (const auto& e : s.c)
+            if (!std::isnan(e.logit) && e.logit > max_l) max_l = e.logit;
+    }
     if (!(max_l > -INFINITY)) {
         /* Fully masked: the grammar admits nothing. The caller fails the request. */
         s.selected = -1;
@@ -495,12 +665,17 @@ int32_t host_pick(CandidateSet& s, uint64_t seed, uint64_t pos) {
     if (s.c.size() == 1) { s.selected = 0; s.c[0].p = 1.0f; return s.c[0].id; }
 
     /* Walk in descending logit, ties to the lower id, independent of the set's current order.
-     * This is the order sample_pick walks, since sample_topk leaves its candidates in it. */
-    std::vector<size_t> order(s.c.size());
-    std::iota(order.begin(), order.end(), (size_t)0);
-    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return candidate_better(s.c[a], s.c[b]);
-    });
+     * This is the order sample_pick walks, since sample_topk leaves its candidates in it. When
+     * the set is already sorted in that order, walk directly without allocating or sorting. */
+    std::vector<size_t> order;
+    if (!s.sorted) {
+        order.resize(s.c.size());
+        std::iota(order.begin(), order.end(), (size_t)0);
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return candidate_better(s.c[a], s.c[b]);
+        });
+    }
+    auto at = [&](size_t k) -> size_t { return s.sorted ? k : order[k]; };
 
     const bool inf_max = std::isinf(max_l);
     auto weight = [&](float logit) -> double {
@@ -508,8 +683,9 @@ int32_t host_pick(CandidateSet& s, uint64_t seed, uint64_t pos) {
         if (inf_max) return logit == max_l ? 1.0 : 0.0;
         return std::exp((double)logit - (double)max_l);
     };
+    const size_t n = s.c.size();
     double total = 0.0;
-    for (size_t i : order) total += weight(s.c[i].logit);
+    for (size_t k = 0; k < n; ++k) total += weight(s.c[at(k)].logit);
     if (!(total > 0.0)) { s.selected = -1; return -1; }
 
     const double want = (double)rng_uniform(seed, pos, RAD_RNG_PICK) * total;
@@ -517,8 +693,9 @@ int32_t host_pick(CandidateSet& s, uint64_t seed, uint64_t pos) {
     /* A -inf or NaN candidate is never chosen. A draw at the top of the range can pass every
      * comparison in floating point, so the fall-through is the last finite candidate. */
     double  acc = 0.0;
-    size_t  chosen = order.front();
-    for (size_t i : order) {
+    size_t  chosen = at(0);
+    for (size_t k = 0; k < n; ++k) {
+        const size_t i = at(k);
         const double w = weight(s.c[i].logit);
         if (!(s.c[i].logit > -INFINITY) || (inf_max && w == 0.0)) continue;
         chosen = i;
@@ -526,7 +703,7 @@ int32_t host_pick(CandidateSet& s, uint64_t seed, uint64_t pos) {
         if (acc >= want) break;
     }
 
-    for (size_t i = 0; i < s.c.size(); ++i)
+    for (size_t i = 0; i < n; ++i)
         s.c[i].p = (float)(weight(s.c[i].logit) / total);
 
     s.selected = (int)chosen;
@@ -540,7 +717,7 @@ int32_t host_argmax(const float* logits, int64_t n_vocab) {
         if (std::isnan(logits[i])) continue;
         if (best < 0 || logits[i] > logits[best]) best = i; /* strict >, so a tie keeps the lowest id */
     }
-    return best < 0 ? 0 : (int32_t)best;
+    return (int32_t)best;
 }
 
 void host_ngram_ban(CandidateSet& s, const int32_t* history, int64_t n_history, int32_t n,

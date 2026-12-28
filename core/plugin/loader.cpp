@@ -51,6 +51,15 @@ bool target_covers(const std::string& declared, const char* arch) {
     return false;
 }
 
+const char* param_req_name(int r) {
+    switch (r) {
+        case RAD_OPTIONAL: return "optional";
+        case RAD_REQUIRED: return "required";
+        case RAD_DERIVED:  return "derived";
+        default:           return "unknown";
+    }
+}
+
 /* Two schemas for one op are the same when every positional slot means the same thing: parameter
  * keys, types, requiredness (what the selector matches on) and roles (the core reads the first
  * registrant's: a chunk or a capacity named by one plugin applies to every plugin's rows), and
@@ -75,7 +84,7 @@ bool schema_same(const RadOpSchema& a, const RadOpSchema& b, std::string* diff) 
         }
         if (x.required != y.required) {
             *diff = fmt("parameter '%s' is %s vs %s", or_empty(x.key),
-                        x.required ? "required" : "optional", y.required ? "required" : "optional");
+                        param_req_name(x.required), param_req_name(y.required));
             return false;
         }
         if (x.role != y.role) {
@@ -389,6 +398,12 @@ int Registry::commit_(Staged& s, int order) {
         /* All schemas are checked before any is committed, so a plugin refused on one op leaves
          * nothing registered. */
         n_declared_schemas = sc_n();
+        if (n_declared_schemas < 0) {
+            err_("kernel plugin '%s' reports a negative schema count (%d)",
+                 p.name.c_str(), n_declared_schemas);
+            unstage_(s);
+            return RAD_E_INVAL;
+        }
         for (int i = 0; i < n_declared_schemas; ++i) {
             const RadOpSchema* sch = sc_at(i);
             if (!sch || !sch->op || !sch->op[0]) {
@@ -414,6 +429,34 @@ int Registry::commit_(Staged& s, int order) {
                     ps.role > RAD_PROLE_CAPACITY) {
                     err_("kernel plugin '%s': op '%s' parameter %d has no key or an unknown role "
                          "(%d)", p.name.c_str(), sch->op, q, ps.role);
+                    unstage_(s);
+                    return RAD_E_INVAL;
+                }
+                if (ps.type != RAD_P_INT && ps.type != RAD_P_STR && ps.type != RAD_P_F64) {
+                    err_("kernel plugin '%s': op '%s' parameter '%s' has unknown type (%d)",
+                         p.name.c_str(), sch->op, ps.key, ps.type);
+                    unstage_(s);
+                    return RAD_E_INVAL;
+                }
+                if (ps.required < RAD_OPTIONAL || ps.required > RAD_DERIVED) {
+                    err_("kernel plugin '%s': op '%s' parameter '%s' has unknown requiredness (%d)",
+                         p.name.c_str(), sch->op, ps.key, ps.required);
+                    unstage_(s);
+                    return RAD_E_INVAL;
+                }
+                for (int w = 0; w < q; ++w) {
+                    if (std::strcmp(sch->params[w].key, ps.key) == 0) {
+                        err_("kernel plugin '%s': op '%s' declares parameter '%s' twice",
+                             p.name.c_str(), sch->op, ps.key);
+                        unstage_(s);
+                        return RAD_E_INVAL;
+                    }
+                }
+            }
+            for (int q = 0; q < sch->n_operands; ++q) {
+                if (sch->operands[q].role < RAD_OPD_IN || sch->operands[q].role > RAD_OPD_WTAB) {
+                    err_("kernel plugin '%s': op '%s' operand %d has unknown role (%d)",
+                         p.name.c_str(), sch->op, q, sch->operands[q].role);
                     unstage_(s);
                     return RAD_E_INVAL;
                 }
@@ -445,7 +488,14 @@ int Registry::commit_(Staged& s, int order) {
             staged_schemas.push_back(sch);
         }
 
-        for (int i = 0, n = k_n(); i < n; ++i) {
+        const int n_kernels = k_n();
+        if (n_kernels < 0) {
+            err_("kernel plugin '%s' reports a negative kernel count (%d)",
+                 p.name.c_str(), n_kernels);
+            unstage_(s);
+            return RAD_E_INVAL;
+        }
+        for (int i = 0; i < n_kernels; ++i) {
             const RadKernelInfo* k = k_at(i);
             if (!k || !k->name || !k->op || !k->op[0]) {
                 err_("kernel plugin '%s' declares a kernel with no name or op at index %d",
@@ -474,14 +524,18 @@ int Registry::commit_(Staged& s, int order) {
                 unstage_(s);
                 return RAD_E_INVAL;
             }
-            for (int c = 0; c < k->n_constraints; ++c)
-                if (!k->constraints[c].key || !k->constraints[c].key[0] ||
-                    (k->constraints[c].op == RAD_C_IN && !k->constraints[c].sval)) {
-                    err_("kernel '%s' in plugin '%s' declares constraint %d with no key, or an IN "
-                         "with no set", k->name, p.name.c_str(), c);
+            for (int c = 0; c < k->n_constraints; ++c) {
+                const RadConstraint& con = k->constraints[c];
+                if (!con.key || !con.key[0] || con.op < RAD_C_EQ || con.op > RAD_C_IN ||
+                    (con.op == RAD_C_IN && !con.sval) ||
+                    (con.op == RAD_C_DIV && con.ival <= 0)) {
+                    err_("kernel '%s' in plugin '%s' declares invalid constraint %d (missing key, "
+                         "unknown operator, missing IN set, or non-positive DIV divisor)",
+                         k->name, p.name.c_str(), c);
                     unstage_(s);
                     return RAD_E_INVAL;
                 }
+            }
             /* Every tunable axis must carry a default that is one of its own values. Untuned
              * shapes (no cache, an unmeasured shape, another card's cache) run the defaults, with
              * no other fallback (spec §15). Checked at load rather than first use so a bad axis
@@ -543,7 +597,14 @@ int Registry::commit_(Staged& s, int order) {
             return RAD_E_INVAL;
         }
         /* All checked before any is registered, as with kernel schemas. */
-        for (int i = 0, n = q_n(); i < n; ++i) {
+        const int n_quants = q_n();
+        if (n_quants < 0) {
+            err_("quantiser plugin '%s' reports a negative quantiser count (%d)",
+                 p.name.c_str(), n_quants);
+            unstage_(s);
+            return RAD_E_INVAL;
+        }
+        for (int i = 0; i < n_quants; ++i) {
             const RadQuantizerInfo* q = q_at(i);
             if (!q || !q->name || !q->name[0] || !q->encoding || !q->quantize) {
                 err_("quantiser plugin '%s' declares a quantiser with no name, no encoding hook or "
@@ -627,7 +688,6 @@ int Registry::commit_(Staged& s, int order) {
         const int chains = chainable ? chainable(sr.second) : 0;
         row.chain        = chains != 0;
         row.chain_fenced = chains == 2;
-        row.chain        = chainable && chainable(sr.second) != 0;
         row.fetches_rows = fetches && fetches(sr.second) != 0;
         set_->rows.push_back(row);
     }
@@ -982,7 +1042,8 @@ int Registry::load_dirs(const std::vector<std::string>& dirs,
     for (size_t h = 0; h < hierarchy.size(); ++h) {
         bool hit = false;
         for (size_t i = 0; i < staged.size(); ++i) {
-            if (names(hierarchy[h], staged[i])) {
+            if (staged[i].info && staged[i].info->kind == RAD_PLUGIN_KERNEL &&
+                names(hierarchy[h], staged[i])) {
                 rank[i] = { h, 0 };
                 if (staged[i].uses_generic) last_importer = h;
                 hit = true;

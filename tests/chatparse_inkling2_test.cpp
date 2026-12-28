@@ -520,4 +520,56 @@ TEST(the_grammar_writes_the_envelope) {
     CHECK_EQ(admits(g.text, reply), 1);
 }
 
+TEST(obj_string_rejects_invalid_escapes_and_whole_reply_handles_message_open) {
+    ChatFormat f = inkling();
+    f.triggers = { "<|message_model|>" };
+
+    /* obj-string must admit valid JSON escapes and refuse `\ ` and raw control bytes (< 0x20). */
+    ChatGrammar g;
+    std::string why;
+    ChatGrammarRequest rq;
+    rq.tools = &tools();
+    CHECK_OK(chat_format_grammar(f, rq, &g, &why));
+    REQUIRE(!g.text.empty());
+
+    SimpleVocab all_ascii;
+    for (int c = 1; c < 127; ++c) all_ascii.add(std::string(1, (char)c));
+    auto admits_all = [&](const std::string& gbnf, const std::string& text) {
+        std::unique_ptr<GbnfGrammar> gr;
+        std::string err;
+        if (GbnfGrammar::create(gbnf, "root", &all_ascii, false, {}, {}, &gr, &err) < 0) return -1;
+        if (gr->accept_str(text) < 0) return 0;
+        return gr->complete() ? 1 : 0;
+    };
+
+    CHECK_EQ(admits_all(g.text,
+                        call_of("get_weather",
+                                R"({"name":"get_weather","args":{"city":"Lehi\n\"UT\"\u0021"}})")),
+             1);
+    CHECK_EQ(admits_all(g.text,
+                        call_of("get_weather",
+                                R"({"name":"get_weather","args":{"city":"Lehi\ Utah"}})")),
+             0);
+    CHECK_EQ(admits_all(g.text,
+                        call_of("get_weather",
+                                "{\"name\":\"get_weather\",\"args\":{\"city\":\"Lehi\x01Utah\"}}")),
+             0);
+    CHECK_EQ(admits_all(g.text,
+                        call_of("get_weather",
+                                "{\"name\":\"get_weather\",\"args\":{\"city\":\"Lehi\nUtah\"}}")),
+             0);
+
+    /* A generation_prompt that already opened `<|message_model|><|content_thinking|>` must not
+     * duplicate `<|message_model|>` in the whole-reply grammar prefix. */
+    const std::string gp = "<|message_model|><|content_thinking|>";
+    rq.require_call = true;
+    rq.generation_prompt = gp;
+    CHECK_OK(chat_format_grammar(f, rq, &g, &why));
+    REQUIRE(!g.text.empty());
+    const std::string one = call_of("get_weather",
+                                    R"({"name":"get_weather","args":{"city":"Lehi, Utah"}})");
+    CHECK_EQ(admits_all(g.text, gp + "Plan.<|end_message|>" + one), 1);
+    CHECK_EQ(admits_all(g.text, "<|message_model|>" + gp + "Plan.<|end_message|>" + one), 0);
+}
+
 RAD_TEST_MAIN()

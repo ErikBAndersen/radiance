@@ -46,10 +46,14 @@ struct Ds41Vision {
     Norm post;
     std::vector<Layer> layers;
 
+    static bool present(const RadModelMeta* meta) {
+        return meta && rad_meta_geti(meta, "vision_config.hidden_size", 0) > 0;
+    }
+
     int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx, Names& nm,
                 int64_t model_embd, int first_group) {
         on = false;
-        if (ctx->max_enc_patches <= 0) return RAD_OK;
+        if (ctx->max_enc_patches <= 0 || !present(meta)) return RAD_OK;
         auto vi = [&](const char* k) {
             return rad_meta_geti(meta, (std::string("vision_config.") + k).c_str(), 0);
         };

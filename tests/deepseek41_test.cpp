@@ -369,6 +369,39 @@ TEST(ds41_sizing_declares_keep_the_real_model_and_the_work_rows) {
     }
 }
 
+/* rank_split: the ranks' runs cover a step's rows once and in order, stay within the runs declared, the
+ * gather and index_sel, and score a prompt's rows with the kernel the whole step takes. */
+TEST(ds41_rank_split_covers_every_row_once) {
+    for (const int64_t aw : { 2, 3, 4, 6 }) for (const int64_t max_tok : { 256, 1024, 4096, 8192 }) {
+        deepseek41::Model m;
+        m.g.world = (int)aw;
+        m.aw = (int)aw;
+        m.irows = std::min<int64_t>(max_tok, 256);
+        m.iparts = (max_tok + m.irows - 1) / m.irows;
+        m.sel_rows = max_tok;
+        for (int64_t T = 1; T <= max_tok; ++T) {
+            int64_t k = -1, R = -1;
+            deepseek41::rank_split(m, T, 1 << 20, &k, &R);
+            if (!k) {
+                CHECK_EQ(R, 0);
+                continue;
+            }
+            REQUIRE(R >= 1 && R <= m.irows);
+            CHECK(T >= 2 && k * R * aw >= T && k * aw <= m.iparts);
+            CHECK(k * R <= 1024 && k * R * aw <= m.sel_rows);
+            CHECK_EQ(R > deepseek41::kIndexDecodeRows, T > deepseek41::kIndexDecodeRows);
+        }
+        int64_t k = -1, R = -1;
+        deepseek41::rank_split(m, 200, 100, &k, &R);      /* less work than a gather */
+        CHECK_EQ(k, 0);
+        if (max_tok >= 4096) {
+            deepseek41::rank_split(m, 12, 230000, &k, &R);   /* a decode step, long context */
+            CHECK_EQ(k, 1);
+            CHECK_EQ(R, (12 + aw - 1) / aw);
+        }
+    }
+}
+
 TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
     for (int world : { 2, 3, 4, 6 }) for (int rank = 0; rank < world; ++rank) {
         Ds41Meta dm(1);
@@ -398,21 +431,25 @@ TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
         ds41_encs(small);
         REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &probe), RAD_OK);
         CHECK_EQ(ops_differing(b, small, 256), 0);
-        for (int t : { 1024, 2048, 2049, 4096, 8192 }) {
+        for (int t : { 700, 1024, 2048, 2049, 4096, 8192 }) {
             auto k = kit(b, {}, { t });
             const auto steps = run_passes(b, deepseek41::step, { k.get() }, rank, world);
             REQUIRE(steps_ok(steps));
-            const int passes = (t == 2048 || t == 4096 || t == 8192)
-                                   ? (t + aw * 1024 - 1) / (aw * 1024)
-                                   : 0;
-            const int part = passes ? t / (aw * passes) : 0;
+            /* One gather of equal runs a rank up to 1024 rows each, the last ranks short; past it
+             * whole runs in several gathers; an uneven taller step on every rank. */
+            const bool one = t <= aw * 1024, even = !one && (t == 4096 || t == 8192);
+            const int k_one = (t + aw * 256 - 1) / (aw * 256);
+            const int R = one ? (t + aw * k_one - 1) / (aw * k_one) : 256;
+            const int passes = one ? 1 : even ? (t + aw * 1024 - 1) / (aw * 1024) : 0;
+            const int part = one ? k_one * R : even ? t / (aw * passes) : 0;
+            const int mine = one ? std::max(0, std::min(part, t - rank * part)) : part;
             int joins = 0, scores = 0, selected = 0;
             for (const auto& issue : steps[0]->issues) {
                 if (issue.op == L.i_join) {
                     CHECK_EQ(issue.n, part * 512);
                     CHECK_EQ(issue.opd[1].offset, joins * part * aw * 512);
                     CHECK_EQ(issue.opd[1].rows, world * part);
-                    if (rank < aw) CHECK_EQ(selected, (joins + 1) * part);
+                    if (rank < aw) CHECK_EQ(selected, (joins + 1) * mine);
                     ++joins;
                 }
                 if (passes && rank < aw && issue.op == L.i_topk) {
@@ -422,7 +459,7 @@ TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
                 }
                 if (std::find(L.i_runs.begin(), L.i_runs.end(), issue.op) != L.i_runs.end()) {
                     if (passes) {
-                        const int p = (joins * aw + rank) * (part / 256) + scores % (part / 256);
+                        const int p = (joins * aw + rank) * (part / R) + scores % (part / R);
                         REQUIRE(p < (int)L.i_runs.size());
                         CHECK_EQ(issue.op, L.i_runs[(size_t)p]);
                     }
@@ -430,7 +467,8 @@ TEST(ds41_split_index_preserves_run_ownership_and_gather_order) {
                 }
             }
             CHECK_EQ(joins, passes);
-            CHECK_EQ(scores, rank >= aw ? 0 : passes ? t / (256 * aw) : (t + 255) / 256);
+            CHECK_EQ(scores, rank >= aw ? 0 : one ? (mine + R - 1) / R
+                                            : even ? t / (256 * aw) : (t + 255) / 256);
         }
     }
 }
@@ -1929,4 +1967,196 @@ TEST(ds41_glp_vector_is_refused_beside_the_dspark_drafter) {
             CHECK_OK(drafter.rc);
             CHECK(deepseek41::models[(size_t)rank]->dsp.on);
         }
+}
+
+/* Text-only DeepSeek-V4.1 checkpoints (no vision_config.*) declare cleanly even when
+ * max_enc_patches > 0, and TP deployments with no attention-zero ranks mark all paged n_head_kv=1
+ * KV groups replicated while leaving TP worlds with attention-zero ranks non-replicated. */
+TEST(ds41_text_only_with_max_enc_patches_and_tp2_replicated_kv_groups) {
+    {
+        Ds41Meta dm(2, false);
+        RadBuilder b;
+        b.kv_block = 2;
+        ds41_encs(b);
+        RadBuildCtx build = ds41_ctx(RAD_BF16, 0, 1);
+        build.max_enc_patches = 81;
+        REQUIRE_EQ(stderr_of_rc([&] { return deepseek41::declare(&b, &dm.meta, &build); }), RAD_OK);
+        const auto& m = *deepseek41::models[0];
+        CHECK(!m.vl);
+        CHECK(!m.vis.on);
+        for (const auto& w : b.weights)
+            CHECK(w.name.find("v.patch") == std::string::npos);
+    }
+
+    for (int world : { 2, 3 }) {
+        for (int rank = 0; rank < world; ++rank) {
+            Ds41Meta dm(2, false, true);
+            RadBuilder b;
+            b.kv_block = 2;
+            ds41_encs(b);
+            RadBuildCtx build = ds41_ctx(RAD_BF16, rank, world);
+            build.max_spec = 3;
+            REQUIRE_EQ(stderr_of_rc([&] { return deepseek41::declare(&b, &dm.meta, &build); }),
+                       RAD_OK);
+            int n_paged = 0, n_rep = 0;
+            for (const auto& k : b.kv_groups) {
+                const bool paged = k.d.kind == RAD_KV_FULL || k.d.kind == RAD_KV_WINDOW;
+                if (!paged) {
+                    CHECK(!k.replicated);
+                    continue;
+                }
+                ++n_paged;
+                if (k.replicated) ++n_rep;
+            }
+            CHECK(n_paged >= 4);
+            CHECK_EQ(n_rep, world == 2 ? n_paged : 0);
+        }
+    }
+}
+
+/* Causal encoder-decoder prefill split: shape gate, band geometry, pass_key, and two-pass
+ * execution where encoder layers run over all T rows, the cut layer runs its KV/index duty over
+ * all T rows then re-enters over the staged trailing band [R0, R0 + ced_tail), and decoder layers
+ * run only over ced_tail rows. Also verifies shape_probe op parity and TP3 refusal. */
+TEST(ds41_ced_prefill_splits_encoder_and_decoder_passes) {
+    /* 4-layer CED checkpoint: kv_source at layer 2 (half depth), ratios 0, 0, 1, 1, Engram at
+     * layer 1 (< cut). */
+    Ds41Meta dm(1, false, false, 4, true);
+    for (size_t i = 0; i < dm.k.size(); ++i) {
+        if (dm.k[i] == "deepseek41.attention.compress_ratios") dm.vp[i] = "0,0,1,1";
+        if (dm.k[i] == "deepseek41.attention.kv_source_layers") dm.vp[i] = "2";
+        if (dm.k[i] == "deepseek41.attention.indexer.source_layers") dm.vp[i] = "2";
+    }
+    int cut = -1;
+    deepseek41::Cfg cfg{};
+    REQUIRE_EQ(deepseek41::read_cfg(cfg, &dm.meta), RAD_OK);
+    CHECK(deepseek41::ced_shape_gate(cfg, &cut));
+    CHECK_EQ(cut, 2);
+
+    /* Reject CED when an Engram layer or compressing layer sits at or past the cut. */
+    {
+        deepseek41::Cfg bad = cfg;
+        bad.ple.push_back(2);
+        CHECK(!deepseek41::ced_shape_gate(bad, nullptr));
+        bad = cfg;
+        bad.ratio[2] = 2;
+        CHECK(!deepseek41::ced_shape_gate(bad, nullptr));
+    }
+
+    /* Declare at TP1 with max_tok = 640 (window = 128, 2 decoder layers => band_rows = 256,
+     * R0c = 384 >= 256 = ced_tail). */
+    RadBuilder b;
+    b.kv_block = 1;
+    ds41_encs(b);
+    RadBuildCtx ctx = ds41_ctx(RAD_BF16, 0, 1);
+    ctx.max_tok = 640;
+    ctx.max_ctx = 4096;
+    REQUIRE_EQ(deepseek41::declare(&b, &dm.meta, &ctx), RAD_OK);
+    const auto& m = *deepseek41::models[0];
+    CHECK(m.ced);
+    CHECK_EQ(m.ced_cut, 2);
+    CHECK(m.ced_h_in != 0 && m.ced_p_in != 0 && m.ced_h_out != 0);
+    CHECK(m.ced_cu != 0 && m.ced_used != 0);
+
+    /* Sizing probe must match the real graph's ops identically. */
+    {
+        RadBuildCtx probe = ctx;
+        probe.max_tok = 128;
+        probe.shape_probe = 1;
+        RadBuilder small;
+        small.kv_block = 1;
+        ds41_encs(small);
+        REQUIRE_EQ(deepseek41::declare(&small, &dm.meta, &probe), RAD_OK);
+        CHECK_EQ(ops_differing(b, small, 128), 0);
+    }
+
+    /* Build a 640-token single-sequence prefill with host seqused_h and sufficient block table. */
+    auto k = kit(b, {}, { 640 });
+    const int64_t pitch = 64;
+    k->table.resize((size_t)pitch, 0);
+    for (int64_t i = 0; i < pitch; ++i) k->table[(size_t)i] = (int32_t)i;
+    for (auto& g : k->kv) {
+        g.block_table = k->table.data();
+        g.block_table_pitch = pitch;
+        g.max_blocks = pitch;
+        g.seqused_h = k->used.data();
+    }
+
+    RadCtx dummy{};
+    dummy.rank = 0;
+    CHECK_EQ(deepseek41::pass_key(&dummy, &k->b, nullptr), 0ULL);
+
+    /* Refusal gates keep pass_key == 1: short prefill, multi-seq, decode, enc, n_out > 1,
+     * score_only, control_vector, and missing seqused_h. */
+    {
+        auto ks = kit(b, {}, { 400 });
+        for (auto& g : ks->kv) g.seqused_h = ks->used.data();
+        CHECK_EQ(deepseek41::pass_key(&dummy, &ks->b, nullptr), 1ULL);
+
+        auto km = kit(b, {}, { 320, 320 });
+        for (auto& g : km->kv) g.seqused_h = km->used.data();
+        CHECK_EQ(deepseek41::pass_key(&dummy, &km->b, nullptr), 1ULL);
+
+        auto kd = kit(b, { 1 }, {});
+        for (auto& g : kd->kv) g.seqused_h = kd->used.data();
+        CHECK_EQ(deepseek41::pass_key(&dummy, &kd->b, nullptr), 1ULL);
+
+        RadBatch b_enc = k->b;
+        b_enc.enc = 1;
+        CHECK_EQ(deepseek41::pass_key(&dummy, &b_enc, nullptr), 1ULL);
+
+        RadBatch b_out = k->b;
+        b_out.n_out = 2;
+        CHECK_EQ(deepseek41::pass_key(&dummy, &b_out, nullptr), 1ULL);
+
+        RadBatch b_score = k->b;
+        b_score.score_only = 1;
+        CHECK_EQ(deepseek41::pass_key(&dummy, &b_score, nullptr), 1ULL);
+
+        RadBatch b_cv = k->b;
+        b_cv.control_vector = 1;
+        CHECK_EQ(deepseek41::pass_key(&dummy, &b_cv, nullptr), 1ULL);
+
+        auto k_noh = kit(b, {}, { 640 });
+        CHECK_EQ(deepseek41::pass_key(&dummy, &k_noh->b, nullptr), 1ULL);
+    }
+
+    /* Run the split prefill step and check issued row counts per layer and staging copies. */
+    const auto steps = run_passes(b, deepseek41::step, { k.get() }, 0, 1);
+    REQUIRE(steps_ok(steps));
+    const auto& iss = steps[0]->issues;
+    int h_in = 0, p_in = 0, h_out = 0;
+    int64_t attn_rows[4] = {}, kvst_full = 0, kvst_band = 0;
+    for (const auto& is : iss) {
+        if (is.op == m.ced_h_in) { ++h_in; CHECK_EQ(is.n, 256); }
+        if (is.op == m.ced_p_in) { ++p_in; CHECK_EQ(is.n, 256); }
+        if (is.op == m.ced_h_out) { ++h_out; CHECK_EQ(is.n, 256); }
+        for (int l = 0; l < 4; ++l) {
+            if (is.op == m.layers[(size_t)l].attn) attn_rows[l] = is.n;
+        }
+        if (is.op == m.layers[2].kv_st) {
+            if (is.n == 640) ++kvst_full;
+            if (is.n == 256) ++kvst_band;
+        }
+    }
+    CHECK_EQ(h_in, 1);
+    CHECK_EQ(p_in, 1);
+    CHECK_EQ(h_out, 1);
+    CHECK_EQ(attn_rows[0], 640);
+    CHECK_EQ(attn_rows[1], 640);
+    CHECK_EQ(attn_rows[2], 256);
+    CHECK_EQ(attn_rows[3], 256);
+    CHECK_EQ(kvst_full, 1);
+    CHECK_EQ(kvst_band, 1);
+
+    /* TP3 has an attention-zero rank (aw = 2 < world = 3), so CED stays disabled on all ranks. */
+    for (int rank = 0; rank < 3; ++rank) {
+        RadBuilder b3;
+        b3.kv_block = 1;
+        ds41_encs(b3);
+        RadBuildCtx c3 = ds41_ctx(RAD_BF16, rank, 3);
+        c3.max_tok = 640;
+        REQUIRE_EQ(deepseek41::declare(&b3, &dm.meta, &c3), RAD_OK);
+        CHECK(!deepseek41::models[rank]->ced);
+    }
 }
