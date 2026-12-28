@@ -39,6 +39,13 @@ enum class Seen { Fresh, Partial, Ready, Foreign };
 
 std::string errno_text() { return std::strerror(errno); }
 
+int flock_retry(int fd, int op) {
+    while (::flock(fd, op) != 0) {
+        if (errno != EINTR) return -1;
+    }
+    return 0;
+}
+
 /* What the open data file holds. A fresh file and a half-filled one have a zero header; a header
  * that is not this protocol's or not for this table is Foreign. */
 Seen classify(int fd, const std::string& id, int64_t n, std::string* why) {
@@ -121,7 +128,7 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
             *out = TableShare{};
             return RAD_E_IO;
         }
-        if (::flock(out->fd, LOCK_SH) != 0) {
+        if (flock_retry(out->fd, LOCK_SH) != 0) {
             *why = fmt("locking %s: %s", out->path.c_str(), errno_text().c_str());
             fail(out);
             return RAD_E_IO;
@@ -174,7 +181,7 @@ int table_share_open(const std::string& dir, const std::string& id, int64_t n, T
         fail(out);
         return RAD_E_INVAL;
     }
-    if (::flock(out->lock_fd, LOCK_EX) != 0) {
+    if (flock_retry(out->lock_fd, LOCK_EX) != 0) {
         *why = fmt("locking %s: %s", out->lock_path.c_str(), errno_text().c_str());
         fail(out);
         return RAD_E_IO;

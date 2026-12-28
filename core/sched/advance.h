@@ -63,7 +63,7 @@ struct StepSlot {
     int32_t cvec_rc_st;       /* ReasoningCount::State (0=Lead, 1=Think, 2=Done) */
     int32_t cvec_rc_body;     /* ReasoningCount::body */
     int32_t cvec_skip_answer; /* 1: bypass Answer-phase (phase 4) steering (e.g. tools present) */
-    int32_t pad[1];
+    int32_t cvec_frame_plus1; /* ReasoningSpan::frame + 1 when >= 0, else 0 (none) */
 };
 
 /* Initial CAST state for host-staged rows (rows[i] == 0), carved into the step slab. */
@@ -79,6 +79,7 @@ struct AdvCvecInit {
     int32_t rc_st;
     int32_t rc_body;
     int32_t skip_answer;
+    int32_t frame_plus1;
 };
 
 enum AdvMode : int32_t {

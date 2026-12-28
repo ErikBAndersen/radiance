@@ -142,7 +142,7 @@ struct W8Policy {
   }
 };
 
-template <typename WPolicy, int MT, int NPW, bool NT, bool HasBf>
+template <typename WPolicy, int MT, int NPW, bool NT, bool HasBf, bool ROT>
 __global__ __launch_bounds__(1024) void halo_gemm_wa16_nt_m64_kernel(
     const unsigned short* __restrict__ A, const unsigned* __restrict__ Wq,
     const unsigned* __restrict__ Whi, const unsigned* __restrict__ Wsz,
@@ -170,8 +170,10 @@ __global__ __launch_bounds__(1024) void halo_gemm_wa16_nt_m64_kernel(
     for (int i = 0; i < MT; i++)
       aoff[i] = rowGo((unsigned)lda, (mt0 + i) * 16, M - 1, lane) + (unsigned)kbase;
     halo_gu2 pa[MT];
+    if constexpr (!ROT) {
 #pragma unroll
-    for (int i = 0; i < MT; i++) pa[i] = (halo_gu2)(const unsigned long long*)(A + aoff[i]);
+      for (int i = 0; i < MT; i++) pa[i] = (halo_gu2)(const unsigned long long*)(A + aoff[i]);
+    }
 
     const int kpb = K / WPolicy::kKpb;
     const int nsz = K / WPolicy::kGroup;
@@ -193,13 +195,28 @@ __global__ __launch_bounds__(1024) void halo_gemm_wa16_nt_m64_kernel(
     }
 
     constexpr int bpg = WPolicy::kGroup / WPolicy::kKpb;
+    // Small-window power-of-two channel rotation across the 4 KiB (16 ch x 256 B) Strix Halo
+    // DRAM interleave period while keeping activation A L2-local. Instantiated only when
+    // (groups % 2 == 0) and K hits a 4 KiB tile-stride alias so non-conflict shapes keep zero
+    // register/instruction overhead.
+    int gswz = 0;
+    if constexpr (ROT) {
+      constexpr int max_gmask = (WPolicy::kKpb == 32) ? 1 : 3;
+      const int gpow = (groups & -groups) - 1;
+      const int gmask = gpow < max_gmask ? gpow : max_gmask;
+      const int ksh = (WPolicy::kKpb == 32) ? 0 : (gmask == 1 ? 1 : 0);
+      gswz = __builtin_amdgcn_readfirstlane(((nt0 / NPW) ^ (ksplit >> ksh)) & gmask);
+    }
 
     for (int g = 0; g < groups; g++) {
+      const int gp = ROT ? (g ^ gswz) : g;
+      const unsigned goff = ROT ? (unsigned)gp * (unsigned)WPolicy::kGroup : 0u;
+
       float sc[NPW];
       __half2 nz[NPW];
 #pragma unroll
       for (int j = 0; j < NPW; j++) {
-        const unsigned sz = ps[j][(size_t)g * 16];
+        const unsigned sz = ps[j][(size_t)gp * 16];
         sc[j] = __half2float(__ushort_as_half((unsigned short)(sz & 0xFFFFu)));
         nz[j] = __half2half2(__ushort_as_half((unsigned short)(sz >> 16)));
       }
@@ -211,7 +228,7 @@ __global__ __launch_bounds__(1024) void halo_gemm_wa16_nt_m64_kernel(
         unsigned hv[NPW];
 #pragma unroll
         for (int j = 0; j < NPW; j++) {
-          const size_t o = (size_t)(g * bpg + b) * WAVE32;
+          const size_t o = (size_t)(gp * bpg + b) * WAVE32;
           wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
           if constexpr (WPolicy::kHasHi)
             hv[j] = NT ? __builtin_nontemporal_load(&ph[j][o]) : ph[j][o];
@@ -223,7 +240,11 @@ __global__ __launch_bounds__(1024) void halo_gemm_wa16_nt_m64_kernel(
           const int u = b * WPolicy::kStepsPerBlk + s;
           v16h afrag[MT];
 #pragma unroll
-          for (int i = 0; i < MT; i++) afrag[i] = fragA(pa[i], u, HasBf ? bf : 0);
+          for (int i = 0; i < MT; i++) {
+            const halo_gu2 pi = ROT ? (halo_gu2)(const unsigned long long*)(A + (aoff[i] + goff))
+                                    : pa[i];
+            afrag[i] = fragA(pi, u, HasBf ? bf : 0);
+          }
 #pragma unroll
           for (int j = 0; j < NPW; j++) {
             const v16h bfrag = WPolicy::dequant(wv[j], hv[j], s, nz[j], lane);
@@ -240,8 +261,10 @@ __global__ __launch_bounds__(1024) void halo_gemm_wa16_nt_m64_kernel(
         for (int i = 0; i < MT; i++)
 #pragma unroll
           for (int e = 0; e < 8; e++) acc[j][i][e] = fmaf(g_acc[j][i][e], sc[j], acc[j][i][e]);
+      if constexpr (!ROT) {
 #pragma unroll
-      for (int i = 0; i < MT; i++) pa[i] += (WPolicy::kGroup / 16) * 4;
+        for (int i = 0; i < MT; i++) pa[i] += (WPolicy::kGroup / 16) * 4;
+      }
     }
   }
 
@@ -301,13 +324,17 @@ void launch_wa16_m64(const char* tag, long a, long wq, long whi, long wsz, long 
   auto Sp = (const unsigned*)wsz;
   auto Cp = (__hip_bfloat16*)c;
   hipStream_t st = (hipStream_t)stream;
-#define LAUNCH(MT, NP, TT) hipLaunchKernelGGL((halo_gemm_wa16_nt_m64_kernel<WPolicy, MT, NP, TT, HasBf>), \
+  const int groups = (K / SK) / WPolicy::kGroup;
+  constexpr int kAlign = (WPolicy::kKpb == 32) ? 256 : 512;
+  const bool rot = ((groups & 1) == 0) && (K % kAlign == 0);
+#define LAUNCH(MT, NP, TT, RT) hipLaunchKernelGGL((halo_gemm_wa16_nt_m64_kernel<WPolicy, MT, NP, TT, HasBf, RT>), \
     grid, block, smem, st, Ap, Wp, Hp, Sp, Cp, M, K, N, WV, SK, lda, ldc, bf)
+#define LAUNCH_RT(MT, NP, TT) do { if (rot) { LAUNCH(MT, NP, TT, true); } else { LAUNCH(MT, NP, TT, false); } } while (0)
 #define LAUNCH_MB(NP, TT) switch (MB) { \
-    case 1: LAUNCH(1, NP, TT); break; \
-    case 2: LAUNCH(2, NP, TT); break; \
-    case 3: LAUNCH(3, NP, TT); break; \
-    case 4: LAUNCH(4, NP, TT); break; \
+    case 1: LAUNCH_RT(1, NP, TT); break; \
+    case 2: LAUNCH_RT(2, NP, TT); break; \
+    case 3: LAUNCH_RT(3, NP, TT); break; \
+    case 4: LAUNCH_RT(4, NP, TT); break; \
     default: throw std::runtime_error(std::string(tag) + ": MB unsupported"); }
   if (NPW == 1) {
     if (NT) { LAUNCH_MB(1, true); } else { LAUNCH_MB(1, false); }
@@ -319,6 +346,7 @@ void launch_wa16_m64(const char* tag, long a, long wq, long whi, long wsz, long 
     if (NT) { LAUNCH_MB(4, true); } else { LAUNCH_MB(4, false); }
   }
 #undef LAUNCH_MB
+#undef LAUNCH_RT
 #undef LAUNCH
 }
 

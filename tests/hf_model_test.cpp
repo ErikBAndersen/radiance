@@ -149,14 +149,24 @@ TEST(unwritable_home_falls_back_to_tmpdir) {
 
     TempDir ro_home;
     TempDir wr_tmp;
+    const std::string uid_sub = "/radiance-" + std::to_string((unsigned long)::geteuid()) + "/hf";
     CHECK_EQ(::chmod(ro_home.path.c_str(), 0555), 0);
     unsetenv("XDG_CACHE_HOME");
     setenv("HOME", ro_home.path.c_str(), 1);
     setenv("TMPDIR", wr_tmp.path.c_str(), 1);
-    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + "/radiance/hf");
+    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + uid_sub);
 
     setenv("HOME", "/", 1);
-    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + "/radiance/hf");
+    CHECK_EQ(hf_default_download_dir(), wr_tmp.path + uid_sub);
+
+    /* A symlinked UID root under TMPDIR must be refused rather than followed. */
+    TempDir link_tmp;
+    TempDir target_dir;
+    const std::string link_root =
+        link_tmp.path + "/radiance-" + std::to_string((unsigned long)::geteuid());
+    fs::create_symlink(target_dir.path, link_root);
+    setenv("TMPDIR", link_tmp.path.c_str(), 1);
+    CHECK_EQ(hf_default_download_dir(), std::string("/.cache/radiance/hf"));
 
     ::chmod(ro_home.path.c_str(), 0755);
     if (x) setenv("XDG_CACHE_HOME", sx.c_str(), 1);
@@ -495,6 +505,18 @@ TEST(a_repo_id_with_nowhere_to_fetch_to_is_refused) {
     CHECK_EQ(c.model, std::string("radiance-test-owner/radiance-test-model"));
     if (x) setenv("XDG_CACHE_HOME", sx.c_str(), 1);
     if (h) setenv("HOME", sh.c_str(), 1);
+}
+
+TEST(hf_served_path_allows_null_why_on_error_paths) {
+    CHECK_EQ(hf_served_path("/nonexistent/radiance_hf_dir_xyz", nullptr), std::string());
+    TempDir t;
+    t.touch("a.rad");
+    t.touch("b.rad");
+    CHECK_EQ(hf_served_path(t.path, nullptr), std::string());
+    TempDir m;
+    m.touch("a.rad");
+    m.touch("w.safetensors");
+    CHECK_EQ(hf_served_path(m.path, nullptr), std::string());
 }
 
 RAD_TEST_MAIN()

@@ -689,6 +689,10 @@ static void step_aligner(RadCtx* c, const RadBatch* batch) {
                          "tokens");
         return;
     }
+    if (mark[(size_t)S] <= 0 || mark[(size_t)S] > g.max_tok) {
+        rad_step_fail(c, "qwen3asr aligner: total marker count exceeds the declared step bound");
+        return;
+    }
 
     const auto pos = praw(batch->positions, RAD_I32, T);
     const auto cu = praw(batch->cu_seqlens, RAD_I32, S + 1);
@@ -734,7 +738,8 @@ static void step_aligner(RadCtx* c, const RadBatch* batch) {
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) < 0 ||
+        rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
     g_aligns[rad_build_slot(ctx)] = is_aligner(meta);
     if (g_aligns[rad_build_slot(ctx)]) return declare_aligner(b, meta, ctx);
@@ -936,7 +941,7 @@ static const RadAudioFormat* audio_format(const RadModelMeta* meta) {
     /* The aligner transcribes nothing: its turn is the clip and the words with their markers, as
      * the reference's chat template writes it (no system or user turn around them). */
     if (is_aligner(meta)) {
-        static RadAudioFormat a{};
+        static thread_local RadAudioFormat a{};
         a.struct_size   = (uint32_t)sizeof(RadAudioFormat);
         a.audio_open    = "<|audio_start|>";
         a.audio_close   = "<|audio_end|>";

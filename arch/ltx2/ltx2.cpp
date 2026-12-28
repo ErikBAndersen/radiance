@@ -577,6 +577,10 @@ struct Model {
     Act     a_hv{}, a_ha{}, a_ctxv{}, a_ctxa{}, a_nv{}, a_nv2{}, a_na{}, a_na2{};
     Act     a_aov{}, a_aoa{}, a_xv{}, a_xa{}, a_ffv{}, a_ffa{}, a_fv{}, a_fa{};
     std::vector<DitBlock> dit;
+    /* Block-28 checkpoint shared from kPassCond into kPassStg (blocks 0..27 are identical). */
+    rad_buf b_stg_hv = 0, b_stg_ha = 0, b_stg_ov = 0, b_stg_oa = 0;
+    rad_op  op_stg_save_hv = 0, op_stg_save_ha = 0, op_stg_save_ov = 0, op_stg_save_oa = 0;
+    rad_op  op_stg_load_hv = 0, op_stg_load_ha = 0, op_stg_load_ov = 0, op_stg_load_oa = 0;
     rad_op  op_fnv = 0, op_fna = 0;
     rad_buf b_vel_v[kPasses] = {}, b_vel_a[kPasses] = {};   /* PERSIST: each evaluation's */
     rad_buf b_gst = 0;
@@ -1170,7 +1174,6 @@ static int ada_declare(RadBuilder* b, Model& m, Ada& A, const char* dn, const ch
     const char* lw = nm.f("%s.lin.weight", dn);
     const char* lb = nm.f("%s.lin.bias", dn);
     if (perm.size()) {
-        std::vector<RowPiece> pw, pb;
         const char* sw = nm.ckpt("%s.linear.weight", src);
         const char* sb = nm.ckpt("%s.linear.bias", src);
         RadNameMap mw = map_base(lw, RAD_MAP_ROWS), mb = map_base(lb, RAD_MAP_ROWS);
@@ -1337,6 +1340,15 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
              { &m.b_upv, "dit.up_v", S, m.ffv },     { &m.b_upa, "dit.up_a", A, m.ffa } })
         *s.dst = decl_b(b, nm.f("%s", s.name), RAD_BF16, { s.r, s.c });
 
+    const bool have_stg_ckpt = L > kStgBlock;
+    if (have_stg_ckpt) {
+        m.b_stg_hv = decl_b(b, nm.f("dit.stg_hv"), RAD_BF16, { S, D });
+        m.b_stg_ha = decl_b(b, nm.f("dit.stg_ha"), RAD_BF16, { A, Da });
+        m.b_stg_ov = decl_b(b, nm.f("dit.stg_ov"), RAD_BF16, { S, D });
+        m.b_stg_oa = decl_b(b, nm.f("dit.stg_oa"), RAD_BF16, { A, Da });
+        if (!m.b_stg_hv || !m.b_stg_ha || !m.b_stg_ov || !m.b_stg_oa) return RAD_E_INVAL;
+    }
+
     /* ---- the blocks */
     const Rope rv{ 3, D, "20 2048 2048" }, ra{ 1, Da, "20" }, rx{ 1, Dc, "20" }, none{};
     m.dit.resize((size_t)L);
@@ -1397,6 +1409,14 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         B.op_tcag = table_op(B.t_cag, 1, Da, 1, m.ad_cag.temb, m.b_mcag);
 
         /* Self-attention (block 0's q|k|v was mapped by declare's format probe). */
+        if (have_stg_ckpt && l == kStgBlock) {
+            m.op_stg_save_hv = cast_op(b, S, D, "bf16", "bf16", m.b_hv, m.b_stg_hv);
+            m.op_stg_save_ha = cast_op(b, A, Da, "bf16", "bf16", m.b_ha, m.b_stg_ha);
+            m.op_stg_save_ov = cast_op(b, S, D, "bf16", "bf16", m.b_ov, m.b_stg_ov);
+            m.op_stg_save_oa = cast_op(b, A, Da, "bf16", "bf16", m.b_oa, m.b_stg_oa);
+            if (!m.op_stg_save_hv || !m.op_stg_save_ha || !m.op_stg_save_ov || !m.op_stg_save_oa)
+                return RAD_E_INVAL;
+        }
         if (l == 0) B.sv.qkv.mapped = true;
         B.m1v = mod_op(b, S, D, eps, l > 0, "rms", m.b_mv, m.b_mv, m.b_hv, m.b_ov, m.a_hv.a.x);
         B.m1a = mod_op(b, A, Da, eps, l > 0, "rms", m.b_ma, m.b_ma, m.b_ha, m.b_oa, m.a_ha.a.x);
@@ -1477,6 +1497,14 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
         RAD_ARCH_TRY(rad_op_writes(b, m.pout_v.op, &m.b_vel_v[p], 1));
         RAD_ARCH_TRY(rad_op_writes(b, m.pout_a.op, &m.b_vel_a[p], 1));
     }
+    if (have_stg_ckpt) {
+        m.op_stg_load_hv = cast_op(b, S, D, "bf16", "bf16", m.b_stg_hv, m.b_hv);
+        m.op_stg_load_ha = cast_op(b, A, Da, "bf16", "bf16", m.b_stg_ha, m.b_ha);
+        m.op_stg_load_ov = cast_op(b, S, D, "bf16", "bf16", m.b_stg_ov, m.b_ov);
+        m.op_stg_load_oa = cast_op(b, A, Da, "bf16", "bf16", m.b_stg_oa, m.b_oa);
+        if (!m.op_stg_load_hv || !m.op_stg_load_ha || !m.op_stg_load_ov || !m.op_stg_load_oa)
+            return RAD_E_INVAL;
+    }
 
     /* ---- the guided step: each modality's latent from its evaluations */
     m.b_gst = decl_b(b, nm.f("dit.guide_stats"), RAD_F32, { 8200 });
@@ -1486,9 +1514,9 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                                       RAD_STR("dtype", "bf16")),
                            RAD_NOWEIGHTS);
         if (!op) return op;
-        rad_buf rd[6] = { vel[0], vel[1], vel[2], vel[3], m.b_gst, x };
+        rad_buf rd[5] = { vel[0], vel[1], vel[2], vel[3], x };
         rad_buf wr[2] = { m.b_gst, x };
-        rad_op_reads(b, op, rd, 6);
+        rad_op_reads(b, op, rd, 5);
         rad_op_writes(b, op, wr, 2);
         return op;
     };
@@ -2967,7 +2995,8 @@ static const double kStage2[] = { 0.909375, 0.725, 0.421875 };
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
     if (ctx->is_draft) {
         fprintf(stderr, "radiance: ltx2: this plugin has no draft scope\n");
@@ -3380,7 +3409,7 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
  * the negative), `stg` bypassing block 28's self-attentions, `iso` without the cross-modal
  * attentions. */
 static void dit_eval(RadCtx* c, const RadVideoGenBatch* V, const Model& m, int p, int branch, bool stg,
-                     bool iso) {
+                     bool iso, bool save_stg = false, bool load_stg = false) {
     const RadVideoGeom& gm = V->geom;
     const int64_t lane = V->lane, ppf = (int64_t)gm.lat_h * gm.lat_w;
     const int64_t S = (int64_t)gm.lat_frames * ppf, A = gm.n_audio, R = kTextRows, L = m.nb;
@@ -3402,15 +3431,30 @@ static void dit_eval(RadCtx* c, const RadVideoGenBatch* V, const Model& m, int p
         return tab(m.b_ma, 0, 1, L * 9 * Da, l * 9 * Da + k * Da, n * Da);
     };
 
-    RAD_ISSUE_N(c, m.op_lv, S, brow_slice(m.b_vstate, lane * m.maxS, S, kC), brows(m.a_lv.a.x, S));
-    RAD_ISSUE_N(c, m.op_la, A, brow_slice(m.b_astate, lane * m.maxA, A, kAudioC), brows(m.a_la.a.x, A));
-    m.pin_v.step(c, m.a_lv, m.b_hv, S);
-    m.pin_a.step(c, m.a_la, m.b_ha, A);
+    int64_t l0 = 0;
+    if (load_stg && m.op_stg_load_hv) {
+        RAD_ISSUE_N(c, m.op_stg_load_hv, S, brows(m.b_stg_hv, S), brows(m.b_hv, S));
+        RAD_ISSUE_N(c, m.op_stg_load_ha, A, brows(m.b_stg_ha, A), brows(m.b_ha, A));
+        RAD_ISSUE_N(c, m.op_stg_load_ov, S, brows(m.b_stg_ov, S), brows(m.b_ov, S));
+        RAD_ISSUE_N(c, m.op_stg_load_oa, A, brows(m.b_stg_oa, A), brows(m.b_oa, A));
+        l0 = kStgBlock;
+    } else {
+        RAD_ISSUE_N(c, m.op_lv, S, brow_slice(m.b_vstate, lane * m.maxS, S, kC), brows(m.a_lv.a.x, S));
+        RAD_ISSUE_N(c, m.op_la, A, brow_slice(m.b_astate, lane * m.maxA, A, kAudioC), brows(m.a_la.a.x, A));
+        m.pin_v.step(c, m.a_lv, m.b_hv, S);
+        m.pin_a.step(c, m.a_la, m.b_ha, A);
+    }
     const RadOperand tv = brow_slice(m.cv.b_text, (lane * 2 + branch) * R, R, D);
     const RadOperand ta = brow_slice(m.ca.b_text, (lane * 2 + branch) * R, R, Da);
 
-    for (int64_t l = 0; l < L; ++l) {
+    for (int64_t l = l0; l < L; ++l) {
         const DitBlock& B = m.dit[(size_t)l];
+        if (save_stg && l == kStgBlock && m.op_stg_save_hv) {
+            RAD_ISSUE_N(c, m.op_stg_save_hv, S, brows(m.b_hv, S), brows(m.b_stg_hv, S));
+            RAD_ISSUE_N(c, m.op_stg_save_ha, A, brows(m.b_ha, A), brows(m.b_stg_ha, A));
+            RAD_ISSUE_N(c, m.op_stg_save_ov, S, brows(m.b_ov, S), brows(m.b_stg_ov, S));
+            RAD_ISSUE_N(c, m.op_stg_save_oa, A, brows(m.b_oa, A), brows(m.b_stg_oa, A));
+        }
         const bool g0 = l > 0;
         /* ---- self-attention, gated after by gate_msa; spatio-temporal guidance takes v as is */
         RAD_ISSUE_N(c, B.m1v, S, g0 ? brows(m.b_ov, S) : RAD_NONE, g0 ? mv(l - 1, 5, 1) : RAD_NONE,
@@ -3597,9 +3641,10 @@ static void step_dit(RadCtx* c, const RadBatch* batch, const Model& m) {
     const bool cfg = gs[kGsV] != 1.0f || gs[kGsA] != 1.0f;
     const bool stg = gs[kStgV] != 0.0f || gs[kStgA] != 0.0f;
     const bool iso = gs[kMsV] != 1.0f || gs[kMsA] != 1.0f;
-    dit_eval(c, V, m, kPassCond, 0, false, false);
+    const bool stg_ckpt = stg && m.op_stg_save_hv != 0 && m.op_stg_load_hv != 0;
+    dit_eval(c, V, m, kPassCond, 0, false, false, stg_ckpt, false);
+    if (stg) dit_eval(c, V, m, kPassStg, 0, true, false, false, stg_ckpt);
     if (cfg) dit_eval(c, V, m, kPassUncond, 1, false, false);
-    if (stg) dit_eval(c, V, m, kPassStg, 0, true, false);
     if (iso) dit_eval(c, V, m, kPassIso, 0, false, true);
     auto vel = [&](const rad_buf* v, int p, bool on, int64_t n) {
         return on ? brows(v[p], n) : RAD_NONE;

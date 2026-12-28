@@ -30,7 +30,7 @@ public:
     int64_t          pinned_bytes() const { return arena_.cap_bytes(); }
 
     int64_t used_slots() const { return arena_.used_slots(); }
-    int64_t free_slots() const { return capacity() - used_slots(); }
+    int64_t free_slots() const { return arena_.free_slots(); }
     bool    full() const       { return used_slots() >= capacity(); }
 
     int32_t alloc()                   { return arena_.alloc(); }
@@ -38,7 +38,6 @@ public:
     bool    in_use(int32_t slot) const { return arena_.in_use(slot); }
     bool    is_pinned(int32_t slot) const { return arena_.is_pinned(slot); }
     void*   at(int32_t slot) const    { return arena_.at(slot); }
-    void    drain()                   {}
 
 private:
     HostArena arena_;

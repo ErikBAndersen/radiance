@@ -1526,4 +1526,209 @@ TEST(references_are_sized_by_their_short_edge) {
     CHECK_EQ(s.img.frames[2].second, 96);
 }
 
+TEST(extreme_aspect_and_short_edge_ref_overflows_are_rejected) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    /* refs_encoder_only must not bypass the 200:1 aspect ratio guard. */
+    {
+        Images s;
+        s.img.inf.refs_encoder_only = true;
+        const HttpResponse r = s.post("/v1/images/edits", {
+            { "prompt", "extreme" },
+            { "size", "256x256" },
+            { "image", data_url(png(2010, 10, 255, 255)) }
+        });
+        CHECK_EQ(r.status, 400);
+        CHECK_EQ(str_at(json::parse(r.body)["error"], "param"), std::string("image"));
+        CHECK(s.img.got.empty());
+    }
+    /* short_edge scaling of a 180:1 image with ref_short_min=1024 would produce 184320x1024
+     * (~188M pixels); must be rejected as 400 before resizing. */
+    {
+        Images s;
+        s.img.inf.ref_area = 1024 * 1024;
+        s.img.inf.ref_short_min = 1024;
+        s.img.inf.ref_short_max = 1024;
+        const HttpResponse r = s.post("/v1/images/edits", {
+            { "prompt", "tall" },
+            { "size", "256x256" },
+            { "image", data_url(png(180, 1, 255, 255)) }
+        });
+        CHECK_EQ(r.status, 400);
+        CHECK_EQ(str_at(json::parse(r.body)["error"], "param"), std::string("image"));
+        CHECK(s.img.got.empty());
+    }
+    /* Same guard for vit_short_min/max. */
+    {
+        Images s;
+        s.img.inf.ref_area = 512 * 512;
+        s.img.inf.vit_short_min = 1024;
+        s.img.inf.vit_short_max = 1024;
+        const HttpResponse r = s.post("/v1/images/edits", {
+            { "prompt", "vit tall" },
+            { "size", "256x256" },
+            { "image", data_url(png(180, 1, 255, 255)) }
+        });
+        CHECK_EQ(r.status, 400);
+        CHECK_EQ(str_at(json::parse(r.body)["error"], "param"), std::string("image"));
+        CHECK(s.img.got.empty());
+    }
+}
+
+TEST(masked_and_img2img_edits_build_conditioning_at_min_gen_area_canvas) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    Images s;
+    s.img.inf.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+    s.img.inf.min_gen_area = 512 * 512;
+    const std::string pic = data_url(png(256, 128, 255, 255));
+    const std::string msk = data_url(png(256, 128, 0, 255));
+
+    /* Masked edit at 256x128 upscales generation canvas to 736x352; inp_src and inp_mask must
+     * match 736x352 while the returned image is resized back to 256x128. */
+    const HttpResponse rm = s.post("/v1/images/edits", {
+        { "prompt", "inpaint" },
+        { "size", "256x128" },
+        { "image", pic },
+        { "mask", msk }
+    });
+    REQUIRE_EQ(rm.status, 200);
+    CHECK_EQ(s.last().width, 736);
+    CHECK_EQ(s.last().height, 352);
+    CHECK_EQ(s.last().inp_src.w, 736);
+    CHECK_EQ(s.last().inp_src.h, 352);
+    CHECK_EQ(s.last().inp_mask.size(), (size_t)(736 / 16) * (size_t)(352 / 16));
+    {
+        std::vector<uint8_t> bytes;
+        REQUIRE(base64_decode(json::parse(rm.body)["data"][0]["b64_json"].get<std::string>(), &bytes));
+        mm::FrameRGBA out;
+        std::string why;
+        REQUIRE_EQ(mm::decode_image_rgba(bytes.data(), bytes.size(), 1 << 20, &out, &why), RAD_OK);
+        CHECK_EQ(out.w, 256);
+        CHECK_EQ(out.h, 128);
+    }
+
+    /* Unmasked strength < 1 edit at 256x128 also sizes inp_src and inp_mask to 736x352. */
+    const HttpResponse rs = s.post("/v1/images/edits", {
+        { "prompt", "restyle" },
+        { "size", "256x128" },
+        { "strength", 0.5 },
+        { "image", pic }
+    });
+    REQUIRE_EQ(rs.status, 200);
+    CHECK_EQ(s.last().width, 736);
+    CHECK_EQ(s.last().height, 352);
+    CHECK_EQ(s.last().inp_src.w, 736);
+    CHECK_EQ(s.last().inp_src.h, 352);
+    CHECK_EQ(s.last().inp_mask.size(), (size_t)(736 / 16) * (size_t)(352 / 16));
+}
+
+TEST(max_text_tokens_and_chunk_tokens_guard_inline_media) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    const std::string pic = data_url(png(64, 64, 255, 255));
+    /* max_text_tokens cutting inside media expansion is refused with 400. */
+    {
+        Images s;
+        s.img.inf.max_text_tokens = 2;
+        const HttpResponse r = s.post("/v1/images/edits", {
+            { "prompt", "long prompt text" },
+            { "size", "256x256" },
+            { "image", pic }
+        });
+        CHECK_EQ(r.status, 400);
+        CHECK(s.img.got.empty());
+    }
+    /* chunk_tokens windowing with inline media is refused cleanly with 500. */
+    {
+        Images s;
+        s.img.inf.chunk_tokens = 16;
+        const HttpResponse r = s.post("/v1/images/edits", {
+            { "prompt", "hello" },
+            { "size", "256x256" },
+            { "image", pic }
+        });
+        CHECK_EQ(r.status, 500);
+        CHECK(s.img.got.empty());
+    }
+}
+
+TEST(multipart_numeric_parsing_and_opaque_on_white_match_across_modes) {
+    if (!mm::decoder_available()) SKIP("image codec unavailable");
+    const std::string raw = png(64, 64, 255, 255);
+    {
+        Images s;
+        const std::pair<const char*, const char*> bad[] = {
+            { "seed", "+5" },
+            { "seed", " 5" },
+            { "seed", "99999999999999999999999999999" },
+            { "strength", "+0.5" },
+            { "strength", "nan" },
+            { "strength", "inf" },
+            { "size", "+256x256" },
+        };
+        for (const auto& [k, v] : bad) {
+            HttpRequest q;
+            q.method = "POST";
+            q.path = "/v1/images/edits";
+            q.form = { FormPart{ "prompt", "", "", "cat" },
+                       FormPart{ "image", "a.png", "image/png", raw },
+                       FormPart{ k, "", "", v } };
+            const HttpResponse r = s.f->srv->router().dispatch(std::move(q));
+            CHECK_EQ(r.status, 400);
+            CHECK_EQ(str_at(json::parse(r.body)["error"], "param"), std::string(k));
+        }
+        CHECK(s.img.got.empty());
+    }
+    /* Streaming and non-streaming opaque compositing over semi-transparent pixels produce identical PNGs. */
+    {
+        struct SemiAlphaGen final : FakeImageGen {
+            int submit(std::unique_ptr<gen::Request> r, std::string* why) override {
+                if (submit_status < 0) { *why = submit_why; return submit_status; }
+                gen::Ticket& t = *r->ticket;
+                t.in_tokens = (int64_t)r->pos.tokens.size();
+                t.out_tokens = 16;
+                gen::Image im;
+                im.index = 0;
+                im.w = r->width;
+                im.h = r->height;
+                im.seed = r->seed;
+                im.px.resize((size_t)im.w * im.h * 4);
+                for (size_t i = 0; i < im.px.size(); i += 4) {
+                    im.px[i] = 100; im.px[i + 1] = 40; im.px[i + 2] = 200; im.px[i + 3] = 128;
+                }
+                t.push(std::move(im));
+                t.finish(RAD_OK);
+                got.push_back(std::move(r));
+                return RAD_OK;
+            }
+        } gen;
+        gen.inf.pixel_channels = 4;
+        Fixture f(Fixture::Tweak{ [&](ServerOptions& o, Deps& d) {
+            d.images = &gen;
+            o.image_model = true;
+        } });
+        const HttpResponse whole = f.post("/v1/images/generations", json({
+            { "prompt", "glass" }, { "size", "64x64" }, { "seed", 1 }, { "background", "opaque" }
+        }).dump());
+        REQUIRE_EQ(whole.status, 200);
+        const std::string b64_whole = json::parse(whole.body)["data"][0]["b64_json"].get<std::string>();
+
+        HttpResponse streamed = f.post("/v1/images/generations", json({
+            { "prompt", "glass" }, { "size", "64x64" }, { "seed", 1 },
+            { "background", "opaque" }, { "stream", true }
+        }).dump());
+        REQUIRE_EQ(streamed.status, 200);
+        const std::vector<json> evs = sse_events(drain(streamed));
+        REQUIRE(!evs.empty());
+        CHECK_EQ(evs.back()["b64_json"].get<std::string>(), b64_whole);
+
+        std::vector<uint8_t> bytes;
+        REQUIRE(base64_decode(b64_whole, &bytes));
+        mm::FrameRGBA pic;
+        std::string why;
+        REQUIRE_EQ(mm::decode_image_rgba(bytes.data(), bytes.size(), 1 << 20, &pic, &why), RAD_OK);
+        /* Alpha 128 composited onto white: (100 * 128 + 255 * 127 + 127) / 255 = 177. */
+        CHECK_EQ((int)pic.rgba[0], 177);
+        CHECK_EQ((int)pic.rgba[3], 255);
+    }
+}
+
 RAD_TEST_MAIN()

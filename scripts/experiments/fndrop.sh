@@ -18,13 +18,15 @@
 # flip at a tie even on an unchanged binary. Rerun several times before believing a diverged row.
 # The reference question is stable against an idle server; only the contended path can tie-flip.
 #
-#   P=8100 scripts/fndrop.sh
+#   P=8100 scripts/experiments/fndrop.sh
 P="${P:-8100}"
 H="${H:-127.0.0.1}"
 ROOT="${ROOT:-$(dirname "$0")/../..}"
 . "$ROOT/scripts/serve-common.sh"
 URL="http://$H:$P"
-C=/dev/shm/fndrop-corpus.txt
+WORK=$(mktemp -d "${TMPDIR:-/dev/shm}/fndrop.XXXXXX")
+trap 'rm -rf "$WORK"' EXIT INT TERM
+C="$WORK/corpus.txt"
 BPT=3
 LONG="${LONG:-20000}"                  # tokens of prompt, so prefill is a measurable slice
 GEN="${GEN:-3000}"                     # tokens of generation, so decode is a long one too
@@ -40,13 +42,17 @@ ref() {
              "temperature":0}' | jq -r '.choices[0].text // "ERR"' | sha256sum | cut -c1-16
 }
 
-body() {
-    { printf 'drop %s\n\n' "$(date +%s%N)"; head -c $((LONG * BPT)) "$C"; } > /dev/shm/fndrop-p.txt
+send() {
+    _tmp_p=$(mktemp "$WORK/prompt.XXXXXX")
+    _tmp_b=$(mktemp "$WORK/body.XXXXXX")
+    { printf 'drop %s %s\n\n' "$(date +%s%N)" "$$"; head -c $((LONG * BPT)) "$C"; } > "$_tmp_p"
     jq -Rs --argjson g "$GEN" '{prompt: ., max_tokens: $g, ignore_eos: true, temperature: 0}' \
-        < /dev/shm/fndrop-p.txt > /dev/shm/fndrop-b.json
+        < "$_tmp_p" > "$_tmp_b"
+    curl -s -m "$1" -o /dev/null -X POST "$URL/v1/completions" \
+         -H 'Content-Type: application/json' --data-binary @"$_tmp_b" 2>/dev/null || true
+    rm -f "$_tmp_p" "$_tmp_b"
+    return 0
 }
-send() { body; curl -s -m "$1" -o /dev/null -X POST "$URL/v1/completions" \
-                 -H 'Content-Type: application/json' --data-binary @/dev/shm/fndrop-b.json 2>/dev/null; return 0; }
 
 echo "server $URL, prompt ~$LONG tokens + $GEN generated"
 base=$(ref)

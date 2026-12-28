@@ -20,6 +20,9 @@ bool kvstream_dense(const KVGroupPlan& p, const std::vector<KVGroupPlan>& plans,
     return false;
 }
 
+namespace {
+
+/* The dense-read groups' full contexts in bytes, rounded as reserve() rounds them. */
 int64_t kvstream_dense_charged(const std::vector<KVGroupPlan>& plans, const KVStreamStore& st,
                                int64_t max_ctx, int64_t max_seqs) {
     int64_t bytes = 0;
@@ -32,6 +35,8 @@ int64_t kvstream_dense_charged(const std::vector<KVGroupPlan>& plans, const KVSt
     }
     return bytes;
 }
+
+}  /* namespace */
 
 void kvstream_split_windows(const std::vector<KVGroupPlan>& plans, const KVStreamStore& st,
                             int64_t max_ctx, int64_t max_seqs, int64_t* remaining,

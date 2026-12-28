@@ -27,16 +27,26 @@ struct Scanner {
     bool str() {
         if (eof() || s[i] != '"') return false;
         ++i;
+        auto is_hex = [](char h) {
+            return (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F');
+        };
         while (!eof()) {
-            char c = s[i];
+            const unsigned char c = (unsigned char)s[i];
+            if (c < 0x20) return false;
             if (c == '\\') {
                 if (i + 1 >= s.size()) return false;
                 char e = s[i + 1];
                 if (e == 'u') {
                     if (i + 5 >= s.size()) return false;
+                    if (!is_hex(s[i + 2]) || !is_hex(s[i + 3]) ||
+                        !is_hex(s[i + 4]) || !is_hex(s[i + 5]))
+                        return false;
                     i += 6;
-                } else {
+                } else if (e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' ||
+                           e == 'n' || e == 'r' || e == 't') {
                     i += 2;
+                } else {
+                    return false;
                 }
                 continue;
             }
@@ -50,7 +60,12 @@ struct Scanner {
         size_t start = i;
         if (!eof() && s[i] == '-') ++i;
         size_t d0 = i;
-        while (!eof() && s[i] >= '0' && s[i] <= '9') ++i;
+        if (!eof() && s[i] == '0') {
+            ++i;
+            if (!eof() && s[i] >= '0' && s[i] <= '9') { i = start; return false; }
+        } else {
+            while (!eof() && s[i] >= '0' && s[i] <= '9') ++i;
+        }
         if (i == d0) { i = start; return false; }
         if (!eof() && s[i] == '.') {
             ++i;
@@ -193,15 +208,14 @@ bool json_quote_append(std::string& out, std::string_view s) {
              * forms, surrogates and code points past U+10FFFF without decoding. */
             size_t len;
             unsigned char lo = 0x80, hi = 0xBF;
-            if (c >= 0xC2 && c <= 0xDF)      len = 2;
-            else if (c == 0xE0)              { len = 3; lo = 0xA0; }
-            else if (c >= 0xE1 && c <= 0xEC) len = 3;
-            else if (c == 0xED)              { len = 3; hi = 0x9F; }
-            else if (c >= 0xEE && c <= 0xEF) len = 3;
-            else if (c == 0xF0)              { len = 4; lo = 0x90; }
-            else if (c >= 0xF1 && c <= 0xF3) len = 4;
-            else if (c == 0xF4)              { len = 4; hi = 0x8F; }
-            else                             len = 0;
+            if (c >= 0xC2 && c <= 0xDF)               len = 2;
+            else if (c == 0xE0)                       { len = 3; lo = 0xA0; }
+            else if (c == 0xED)                       { len = 3; hi = 0x9F; }
+            else if (c >= 0xE1 && c <= 0xEF)          len = 3;
+            else if (c == 0xF0)                       { len = 4; lo = 0x90; }
+            else if (c >= 0xF1 && c <= 0xF3)          len = 4;
+            else if (c == 0xF4)                       { len = 4; hi = 0x8F; }
+            else                                      len = 0;
             bool ok = len != 0 && (size_t)(e - p) >= len && p[1] >= lo && p[1] <= hi;
             for (size_t k = 2; ok && k < len; ++k) ok = p[k] >= 0x80 && p[k] <= 0xBF;
             if (!ok) {

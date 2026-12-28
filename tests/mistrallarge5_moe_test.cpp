@@ -8,9 +8,9 @@
 #include "plugin_loader.h"
 
 #include "../arch/mistrallarge5/rad_block_latent_moe.h"
+#include "../arch/common/rad_expert_order.h"
 
 #include <algorithm>
-#include <map>
 
 using namespace rad::arch;
 
@@ -576,6 +576,90 @@ TEST(mistrallarge5_moe_fuses_bf16_router_gemm_at_decode_heights) {
     CHECK_EQ(count_issued(got_big, "moe_scatter_inv"), 1);
 }
 
+TEST(mistrallarge5_moe_prefetch_reads_the_router_in_its_stored_type) {
+    for (const uint32_t dtype : { RAD_BF16, RAD_F32 }) {
+        RadBuilder b;
+        nc_encs(b);
+        b.encs.push_back({ "glm_router.weight", rad_enc_plain(dtype) });
+        MoeRig r;
+        REQUIRE_EQ(r.declare(&b, nc_geom()), RAD_OK);
+        const RadPrefetchNext& next = r.layers[0].moe.xp;
+        const RecWeight* router = find_w(b, "blk.1.glm_router.weight");
+        REQUIRE(router != nullptr);
+        CHECK_EQ(router->d.dtype, dtype);
+        CHECK_EQ(next.sigmoid, 1);
+        CHECK_EQ(next.router_f32, dtype == RAD_F32 ? 1 : 0);
+    }
+}
+
+/* NemoChonk's routed layer reaches the CPU tail's post: the layer's gather reads the sort's
+ * inverse, so the post is handed that table to rewrite with `sorted` (RadCpuTail::inv). */
+TEST(mistrallarge5_moe_posts_to_the_cpu_tail_with_the_sort_inverse) {
+    RadBuilder b;
+    nc_encs(b);
+    b.encs.push_back({ "glm_router.weight", rad_enc_plain(RAD_BF16) });
+    MoeRig r;
+    REQUIRE_EQ(r.declare(&b, nc_geom()), RAD_OK);
+    g_moe = &r;
+    g_fake_ct_posts.clear();
+    g_fake_ct_on = 1;
+    auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    auto v = run_passes(b, moe_step, { dec.get() });
+    g_fake_ct_on = 0;
+    CHECK_PASSES(b, v);
+    REQUIRE(!g_fake_ct_posts.empty());
+    const RadCpuTail& d = g_fake_ct_posts[0];
+    CHECK_EQ(d.format, (int)RAD_CPU_TAIL_FMT_MXFP4_RELU2);
+    CHECK_EQ((int)d.top_k, 10);
+    CHECK_EQ((int)d.n_reg, 512);
+    CHECK(d.inv != 0);
+    CHECK_EQ(d.inv, r.w.moe.inv);
+}
+
+/* At two ranks the default split gives each rank whole experts of its own (expert-split=experts),
+ * and the sort drops the other rank's slots. The post kernel would then refuse every pass, so the
+ * layer does not post and keeps the routed GEMM it has with the tail off. */
+TEST(mistrallarge5_moe_with_whole_experts_a_rank_does_not_post_to_the_cpu_tail) {
+    for (int rank : { 0, 1 }) {
+        RadBuilder b;
+        nc_encs(b);
+        b.encs.push_back({ "glm_router.weight", rad_enc_plain(RAD_BF16) });
+        MoeRig r;
+        REQUIRE_EQ(r.declare(&b, nc_geom(2, rank)), RAD_OK);
+        g_moe = &r;
+        g_fake_ct_posts.clear();
+        g_fake_ct_on = 1;
+        auto dec = kit(b, { 1, 1, 1, 1 }, {});
+        auto v = run_passes(b, moe_step, { dec.get() }, rank, 2);
+        g_fake_ct_on = 0;
+        CHECK_PASSES(b, v);
+        CHECK(g_fake_ct_posts.empty());
+        CHECK_EQ(count_issued(issued_ops(b, *v[0]), "moe_gemm_q_relu2_fp8"), 1);
+    }
+}
+
+/* A merge that cannot be issued fails the step: its post already took the CPU's rows out of the
+ * grouped GEMMs. */
+TEST(mistrallarge5_moe_fails_the_step_whose_cpu_tail_merge_is_refused) {
+    RadBuilder b;
+    nc_encs(b);
+    b.encs.push_back({ "glm_router.weight", rad_enc_plain(RAD_BF16) });
+    MoeRig r;
+    REQUIRE_EQ(r.declare(&b, nc_geom()), RAD_OK);
+    g_moe = &r;
+    auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    for (int rc : { RAD_OK, RAD_E_DEVICE }) {
+        g_fake_ct_posts.clear();
+        g_fake_ct_on = g_fake_ct_takes = 1;
+        g_fake_ct_merge = rc;
+        auto v = run_passes(b, moe_step, { dec.get() });
+        g_fake_ct_on = g_fake_ct_takes = 0;
+        g_fake_ct_merge = RAD_OK;
+        REQUIRE(!g_fake_ct_posts.empty());
+        CHECK_EQ(v[0]->step_fail.empty(), rc == RAD_OK);
+    }
+}
+
 TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
     RadEncoding i8h = rad_enc_affine(RAD_I8, RAD_BF16, 1, 128);
     rad_enc_copy_str(i8h.transform, "fwht128");
@@ -683,6 +767,264 @@ TEST(mistrallarge5_iq8r_fuses_fc1_quant_fp8_and_up_relu2_at_decode_heights) {
         CHECK_EQ(count_issued(got_pre, "gemm_nt_q_relu2_had_i8g"), 0);
         CHECK_EQ(count_issued(got_pre, "relu2_clamped_had_quant_i8g"), 1);
     }
+}
+
+/* router_bias_logit ("sigmoid_logit") preserves router_fuse and declares both fused sigmoid
+ * scatter ops with logit_bias=1. */
+TEST(nemochonk_moe_sigmoid_logit_preserves_router_fuse) {
+    RadBuilder b;
+    nc_encs(b, kMx);
+    b.encs.push_back({ "", rad_enc_plain(RAD_BF16) });
+    MoeRig r;
+    r.s.router_bias_logit = true;
+    const Geom g = nc_geom(1, 0, 256, true);
+    REQUIRE_EQ(r.declare(&b, g, 1, 0, true), RAD_OK);
+
+    const RecOp* sig_sc = find_op(b, "router_sigmoid_topk_scatter");
+    const RecOp* sig_gm = find_op(b, "router_sigmoid_gemm_topk_scatter");
+    REQUIRE(sig_sc != nullptr && sig_gm != nullptr);
+    CHECK_EQ(pint(sig_sc, "logit_bias"), 1);
+    CHECK_EQ(pint(sig_gm, "logit_bias"), 1);
+
+    g_moe = &r;
+    auto dec = kit(b, { 1, 1, 1, 1 }, {});
+    auto pre = kit(b, {}, { 128 });
+    auto v = run_passes(b, moe_step, { dec.get(), pre.get() }, 0, 1);
+    CHECK_PASSES(b, v);
+    CHECK_EQ(count_issued(issued_ops(b, *v[0]), "router_sigmoid_gemm_topk_scatter"), 1);
+}
+
+/* Group-256 clamped relu^2 fusion resolves relu2_clamped_had_quant_i8g when available, and falls
+ * back to relu2_clamped + had_quant_act_i8g without a mandatory miss when a backend refuses it. */
+TEST(relu2_g256_fusion_and_fallback_without_mandatory_miss) {
+    {
+        RadBuilder b;
+        Names nm;
+        Geom g{};
+        g.max_tok = 8;
+        g.w_bf16 = false;
+        rad_buf gu = decl_b(&b, nm.f("gu"), RAD_BF16, { 8, 256 });
+        ActQ a{};
+        a.x = decl_b(&b, nm.f("ff"), RAD_BF16, { 8, 256 });
+        a.q8_fed = a.q8_rot = true;
+        REQUIRE_EQ(a.declare_qs(&b, nm, g, "ff", 256, 0, true, false, RAD_I8_GROUP_WIDE), RAD_OK);
+
+        GateQuant q;
+        REQUIRE_EQ(q.declare(&b, g, gu, a, 256, "relu2", 0, false, false, 16.0), RAD_OK);
+        const RecOp* fused = find_op(b, "relu2_clamped_had_quant_i8g");
+        REQUIRE(fused != nullptr);
+        CHECK(fused->resolved);
+        CHECK(fused->optional);
+        CHECK_EQ(pint(fused, "group"), 256);
+        CHECK_EQ(join(op_names(b)), join({ "relu2_clamped_had_quant_i8g" }));
+    }
+    {
+        RadBuilder b;
+        b.refuse.insert("relu2_clamped_had_quant_i8g");
+        Names nm;
+        Geom g{};
+        g.max_tok = 8;
+        g.w_bf16 = false;
+        rad_buf gu = decl_b(&b, nm.f("gu"), RAD_BF16, { 8, 256 });
+        ActQ a{};
+        a.x = decl_b(&b, nm.f("ff"), RAD_BF16, { 8, 256 });
+        a.q8_fed = a.q8_rot = true;
+        REQUIRE_EQ(a.declare_qs(&b, nm, g, "ff", 256, 0, true, false, RAD_I8_GROUP_WIDE), RAD_OK);
+
+        GateQuant q;
+        REQUIRE_EQ(q.declare(&b, g, gu, a, 256, "relu2", 0, false, false, 16.0), RAD_OK);
+        const RecOp* fused = find_op(b, "relu2_clamped_had_quant_i8g");
+        REQUIRE(fused != nullptr);
+        CHECK(!fused->resolved);
+        CHECK(fused->optional);
+        CHECK_EQ(pint(fused, "group"), 256);
+        CHECK_EQ(join(op_names(b)),
+                 join({ "relu2_clamped_had_quant_i8g", "relu2_clamped", "had_quant_act_i8g" }));
+
+        int mandatory_misses = 0;
+        for (const RecOp& op : b.ops)
+            if (!op.resolved && !op.optional) ++mandatory_misses;
+        CHECK_EQ(mandatory_misses, 0);
+    }
+}
+
+/* ---- trellis experts at more than one code width and expert width (rates_and_widths) ---- */
+
+namespace {
+
+/* IQR-V4's feed-forward form: a MAD trellis at `codes`, one f32 scale a row, rotated. */
+RadEncoding trellis_enc(uint32_t codes) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", codes, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_F32, 1, 0);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1 << 16, 1);
+    e.plane[t].block[0] = 512;
+    rad_enc_add_table(&e, "trellis.mad", RAD_U32, 2, 1);
+    rad_enc_add_plane(&e, "scale.col", RAD_F32, 0, 128);
+    rad_enc_copy_str(e.transform, "fwht128");
+    return e;
+}
+
+/* Nano's 512 experts, 4096 wide: the first eighth 1536 wide, scattered (every eighth expert), and
+ * the rest whole. */
+int64_t test_width(int64_t e) { return e % 8 == 3 ? 1536 : 4096; }
+
+void trellis_encs(RadBuilder& b, int layers) {
+    b.encs = { { "ffn_gate_up_exps", trellis_enc(RAD_U3) }, { "ffn_down_exps", trellis_enc(RAD_U3) } };
+    for (int l = 1; l <= layers; ++l)
+        for (int64_t e = 0; e < 512; ++e) {
+            const std::string p = "blk." + std::to_string(l) + ".ffn_", n = std::to_string(e);
+            b.shapes[p + "gate_up_exps." + n + ".weight"] = { test_width(e), 768 };
+            b.shapes[p + "down_exps." + n + ".weight"] = { 768, test_width(e) };
+        }
+}
+
+struct Windows { std::vector<int64_t> base, count; };
+Windows even_windows(int64_t n, int world) {
+    Windows w;
+    for (int r = 0; r < world; ++r) { w.base.push_back(r * n / world); w.count.push_back(n / world); }
+    return w;
+}
+
+}  /* namespace */
+
+TEST(expert_order_deals_every_rate_in_even_runs_and_balances_traffic) {
+    std::vector<int> rate(512);
+    std::vector<float> share(512);
+    for (int e = 0; e < 512; ++e) {
+        rate[(size_t)e] = e % 32 == 5 ? 2 : e % 8 == 3 ? 1 : 0;    /* 432, 64, 16 */
+        share[(size_t)e] = 1.0f / (float)(1 + (e * 37) % 512);
+    }
+    for (int world : { 2, 4 })
+        for (const float* sh : { (const float*)share.data(), (const float*)nullptr }) {
+            const Windows w = even_windows(512, world);
+            std::vector<int32_t> o;
+            REQUIRE(expert_order_by_rate(rate, sh, w.base, w.count, &o));
+            std::vector<int> seen(512, 0);
+            for (const int32_t e : o) { REQUIRE(e >= 0 && e < 512); ++seen[(size_t)e]; }
+            CHECK(std::all_of(seen.begin(), seen.end(), [](int n) { return n == 1; }));
+            std::vector<double> load((size_t)world, 0.0);
+            for (int r = 0; r < world; ++r) {
+                int runs = 0, len = 0;
+                for (int64_t j = 0; j < w.count[(size_t)r]; ++j) {
+                    const int32_t e = o[(size_t)(w.base[(size_t)r] + j)];
+                    const bool cut = j == 0 || rate[(size_t)e] !=
+                                     rate[(size_t)o[(size_t)(w.base[(size_t)r] + j - 1)]];
+                    if (cut) { CHECK_EQ(len % 2, 0); len = 0; ++runs; }
+                    ++len;
+                    load[(size_t)r] += share[(size_t)e];
+                }
+                CHECK_EQ(len % 2, 0);
+                CHECK_EQ(runs, 3);
+            }
+            const auto [lo, hi] = std::minmax_element(load.begin(), load.end());
+            if (sh) CHECK(*hi - *lo < 0.25 * *hi);
+        }
+    /* Windows that do not tile the experts are refused. */
+    std::vector<int32_t> o;
+    CHECK(!expert_order_by_rate(rate, nullptr, { 0, 200 }, { 256, 256 }, &o));
+    CHECK(!expert_order_by_rate(rate, nullptr, { 0, 256 }, { 256, 128 }, &o));
+}
+
+TEST(rate_groups_tell_trellis_experts_of_two_widths_apart) {
+    RadBuilder b;
+    trellis_encs(b, 1);
+    Names nm{};
+    std::vector<int> g;
+    REQUIRE_EQ(MoeQ::rate_groups(&b, nm, 1, 512, &g), RAD_OK);
+    for (int64_t e = 0; e < 512; ++e) CHECK_EQ(g[(size_t)e], test_width(e) == 1536 ? 1 : 0);
+    /* All of one width: one group, whatever that width is. */
+    for (auto& [n, sh] : b.shapes) sh[n.find("gate_up") != std::string::npos ? 0 : 1] = 4096;
+    REQUIRE_EQ(MoeQ::rate_groups(&b, nm, 1, 512, &g), RAD_OK);
+    CHECK(std::all_of(g.begin(), g.end(), [](int x) { return x == 0; }));
+}
+
+TEST(mistrallarge5_moe_serves_trellis_experts_at_two_widths_on_one_and_two_ranks) {
+    for (const auto& [world, rank] : { std::pair<int, int>{ 1, 0 }, { 2, 0 }, { 2, 1 } }) {
+        RadBuilder b;
+        trellis_encs(b, 2);
+        std::vector<int32_t> order;
+        MoeRig r;
+        r.cfg.expert_a8 = true;
+        if (world > 1) {
+            Names nm{};
+            std::vector<int> rate;
+            REQUIRE_EQ(MoeQ::rate_groups(&b, nm, 1, 512, &rate), RAD_OK);
+            const Windows w = even_windows(512, world);
+            REQUIRE(expert_order_by_rate(rate, nullptr, w.base, w.count, &order));
+            r.cfg.expert_order = order.data();
+        }
+        REQUIRE_EQ(r.declare(&b, nc_geom(world, rank), 2), RAD_OK);
+        const MoeQ& q = r.layers[0].moe;
+        REQUIRE_EQ(q.cohorts.size(), (size_t)2);
+        const int64_t ne = 512 / world, base = rank * ne;
+        /* Two GEMM pairs a layer: 7/8 of the experts whole, 1/8 at 1536. */
+        for (int l = 0; l < 2; ++l)
+            for (int i = 0; i < 2; ++i) {
+                const RecOp* up = nth_op(b, "moe_gemm_q", l * 4 + i);
+                const RecOp* dn = nth_op(b, "moe_gemm_q", l * 4 + 2 + i);
+                REQUIRE(up && dn);
+                const int64_t W = pint(up, "N");
+                CHECK(W == 4096 || W == 1536);
+                CHECK_EQ(pint(up, "N_odd"), W);
+                CHECK_EQ(pint(up, "K"), 768);
+                CHECK_EQ(pint(dn, "N"), 768);
+                CHECK_EQ(pint(dn, "K"), W);
+                CHECK_EQ(pint(dn, "K_odd"), W);
+                CHECK_EQ(pint(up, "n_expert"), W == 4096 ? ne * 7 / 8 : ne / 8);
+                CHECK_EQ(pint(dn, "n_expert"), pint(up, "n_expert"));
+            }
+        /* Every declared expert has its own stored shape, and the router's rows, its correction and
+         * the experts agree on one order. */
+        int64_t held = 0;
+        for (int64_t e = 0; e < 512; ++e) {
+            const RecWeight* w = find_w(b, nm_exp(1, e));
+            if (!w) continue;
+            ++held;
+            CHECK_EQ(w->d.shape[0], test_width(e));
+        }
+        CHECK_EQ(held, ne);
+        int routed = 0;
+        for (const RecWeight& w : b.weights) {
+            if (w.row_order.empty()) continue;
+            ++routed;
+            REQUIRE_EQ(w.row_order.size(), (size_t)512);
+            for (int64_t j = 0; j < ne; ++j)
+                CHECK_EQ((long long)w.row_order[(size_t)(base + j)], q.gid(j));
+        }
+        CHECK_EQ(routed, 4);   /* the projection and the score bias, two layers */
+        g_moe = &r;
+        for (const auto& k : step_kits(b)) {
+            auto v = run_passes(b, moe_step, { k.get() }, rank, world);
+            CHECK_PASSES(b, v);
+            /* The kernel takes an operand's width for its own, so the narrow cohort's activation is
+             * a column view of the shared buffer: gate_up's output, down's codes and scales. */
+            int seen = 0;
+            for (const auto& c : v)
+                for (const RecIssue& is : c->issues) {
+                    const RecOp* op = b.op_of(is.op);
+                    if (!op || op->op != "moe_gemm_q") continue;
+                    const bool up = pint(op, "K") == 768;
+                    const int64_t W = pint(op, up ? "N" : "K"), want = W == 1536 ? 1536 : 0;
+                    REQUIRE(is.opd.size() >= 9);
+                    CHECK_EQ(is.opd[8].cols, up ? want : 0);
+                    CHECK_EQ(is.opd[0].cols, up ? 0 : want);
+                    CHECK_EQ(is.opd[1].cols, up ? 0 : want / pint(op, "a_group"));
+                    seen += want > 0;
+                }
+            CHECK(seen > 0);
+        }
+    }
+}
+
+TEST(mistrallarge5_moe_refuses_two_widths_on_two_ranks_without_an_order) {
+    RadBuilder b;
+    trellis_encs(b, 1);
+    MoeRig r;
+    r.cfg.expert_a8 = true;
+    CHECK_EQ(r.declare(&b, nc_geom(2, 0)), RAD_E_UNSUPPORTED);
 }
 
 RAD_TEST_MAIN()

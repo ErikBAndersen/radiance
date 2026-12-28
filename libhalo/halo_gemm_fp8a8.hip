@@ -108,14 +108,22 @@ __global__ __launch_bounds__(BW * 32) void halo_gemm_fp8a8_kernel(
 #pragma unroll
         for (int j = 0; j < NT; ++j) acc[t][j] = (v8f)0.f;
 
+    /* Flip adjacent 128-K (2 KiB, 8-channel) pairs on alternating 128-col scale blocks so
+     * simultaneous loads spread across all 16 DRAM channels while preserving exact byte parity
+     * with fp8_tiled_block and halo_gemm_fp8a8_gated_kernel at SK == 1 (at NT == 2, tile0 is
+     * even so ns_j[0] >> 7 == ns_j[1] >> 7). A `split_n` row slice stays byte-exact on 256-row
+     * boundaries and within ~1 ULP on odd 128-row slice offsets. */
+    const int half128 = (ngroups & 1) == 0 ? (((ns_j[0] >> 7) ^ ks) & 1) : 0;
+
     for (int g = 0; g < ngroups; ++g) {
-        const int k0 = g * 128;
+        const int gp = g ^ half128;
+        const int k0 = gp * 128;
         /* The weight scale is one scalar a column (all eight accumulator slots share it); a dead
          * column folds by zero instead of branching the wave. */
         float wsc_j[NT];
 #pragma unroll
         for (int j = 0; j < NT; ++j)
-            wsc_j[j] = nlive_j[j] ? __uint_as_float((uint32_t)Sp_j[j][g] << 16) : 0.f;
+            wsc_j[j] = nlive_j[j] ? __uint_as_float((uint32_t)Sp_j[j][gp] << 16) : 0.f;
         v8f tmp[MT][NT];
 #pragma unroll
         for (int t = 0; t < MT; ++t)
@@ -165,7 +173,7 @@ __global__ __launch_bounds__(BW * 32) void halo_gemm_fp8a8_kernel(
                 for (int e = 0; e < 8; ++e) {
                     int mr = blockIdx.y * (MT * 16) + t * 16 + 2 * e + (lane >> 4);
                     mr = mr < M ? mr : M - 1;
-                    const float sc = Ascale[(size_t)mr * sa_ld + kbase / 128 + g] * wsc_j[j] * HALO_FP8_FIX;
+                    const float sc = Ascale[(size_t)mr * sa_ld + kbase / 128 + gp] * wsc_j[j] * HALO_FP8_FIX;
                     acc[t][j][e] = fmaf(tmp[t][j][e], sc, acc[t][j][e]);
                 }
             }
@@ -346,20 +354,26 @@ __device__ __forceinline__ void fp8_tiled_block(
 #pragma unroll
         for (int j = 0; j < TN; ++j) { acc[i][j] = (v8f)0.f; tmp[i][j] = (v8f)0.f; }
 
+    const int nk = K / FT_BK;
+    /* Flip pairs of 128-K (2 KiB) groups keyed on n0 >> 7 so adjacent 128-col blocks spread
+     * across both 8-channel halves while preserving exact inner group order and 100% byte parity
+     * with halo_gemm_fp8a8_kernel (SK == 1) and L2 weight sharing across M-bands. */
+    const int gswz = (nk & 3) == 0 ? (((n0 >> 7) & 1) << 1) : 0;
+
     halo_u32x4 ra[AL], rw[WL];
     float rs = 0.f;
     auto fetch = [&](int kt) {
-        const int k = kt * FT_BK;
+        const int ktp = kt ^ gswz;
+        const int k = ktp * FT_BK;
 #pragma unroll
         for (int i = 0; i < AL; ++i)
             ra[i] = APLANE ? *(const halo_u32x4*)(psrc[i] + k) : *(const halo_u32x4*)(asrc[i] + k);
 #pragma unroll
-        for (int i = 0; i < WL; ++i) rw[i] = *(const halo_u32x4*)(wsrc[i] + (size_t)(kt) * 1024);
-        if (!(kt & 1) && tid < BM) rs = sp[kt >> 1];
+        for (int i = 0; i < WL; ++i) rw[i] = *(const halo_u32x4*)(wsrc[i] + (size_t)(ktp) * 1024);
+        if (!(kt & 1) && tid < BM) rs = sp[ktp >> 1];
     };
     fetch(0);
 
-    const int nk = K / FT_BK;
     for (int kt = 0; kt < nk; ++kt) {
         __syncthreads();                                // the previous tile's fragments are read
 #pragma unroll
@@ -403,7 +417,7 @@ __device__ __forceinline__ void fp8_tiled_block(
         }
         if (kt & 1) {
             /* The 128-group closed: fold it with the narrow kernel's scale product. */
-            const float wsc = __uint_as_float((uint32_t)wsp[kt >> 1] << 16);
+            const float wsc = __uint_as_float((uint32_t)wsp[(kt ^ gswz) >> 1] << 16);
 #pragma unroll
             for (int i = 0; i < TM; ++i) {
                 if (PART && i >= live) break;
@@ -642,7 +656,8 @@ int halo_gemm_fp8a8_nt_m16(long a, long ascale, long wq, long ws, long c,
 }
 
 /* The split a call with `split_n` must take: the law run on the whole width, so a row slice
- * of a linear accumulates its rows in the whole GEMM's order and the bytes agree. */
+ * of a linear takes the whole GEMM's K split (byte-exact on `i8a8` and on 256-row-aligned
+ * `fp8a8` slices; within ~1 ULP on odd 128-row `fp8a8` slice offsets due to `half128`). */
 static int law_sk(const RadArgs* a, long long M, long long K, long long N) {
     const long long law_n = halo_geti_or(a, "split_n", N);
     if (law_n <= N) return 0;
@@ -724,7 +739,7 @@ __device__ __forceinline__ void halo_gemm_i8a8_body(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C,
-        int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK) {
+        int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, int ROT) {
     HALO_DYN_LDS(float, red);
     const int lane = threadIdx.x & (WAVE - 1), wave = threadIdx.x / WAVE;
     const int wpb = BW / SK;
@@ -738,6 +753,13 @@ __device__ __forceinline__ void halo_gemm_i8a8_body(
     const int Kb = K / SK, kbase = ks * Kb;
     const int ngroups = Kb / 128, nkb = K / SB;
     const float wsc0 = nlive ? 1.0f : 0.0f;
+    /* Each 128-K chunk is 2,048 B (8 LPDDR5X channels) and adjacent column tiles sit 16*K B apart
+     * (a 4 KiB multiple when K % 256 == 0). Flipping adjacent 128-K pairs via half spreads waves
+     * across all 16 channels without modulo/branches, keeps activation L2 locality tight, and
+     * stays invariant across even-tile split_n slices. At SB=256 (UG=2), the flip stays inside
+     * one exact int32 scale group and is 100% bit-identical (even when ROT==0); at SB=128 (UG=1),
+     * ROT==0 preserves unrotated ascending-K bytes when the caller pins split_k==1. */
+    const int half = (UG > 1 || (ROT && (ngroups & 1) == 0)) ? (((ns >> 4) ^ ks) & 1) : 0;
 
     const uint8_t* Ap[MT];
     int mrow[MT];
@@ -761,7 +783,8 @@ __device__ __forceinline__ void halo_gemm_i8a8_body(
      * registers would cost them occupancy. */
     struct Grp { uint4 lo2[4], hi2[4], av[8]; float wsc, asc[8]; };
     auto load = [&](Grp& q, int g) {
-        const int k0 = g * 128, gabs = (kbase / 128 + g) / UG;
+        const int gp = g ^ half;
+        const int k0 = gp * 128, gabs = (kbase / 128 + gp) / UG;
         q.wsc = wsc0 * __uint_as_float(
             (uint32_t)Ws[((size_t)(ns >> 4) * nkb + gabs) * 16 + slot] << 16);
 #pragma unroll
@@ -813,8 +836,9 @@ __device__ __forceinline__ void halo_gemm_i8a8_body(
 #pragma unroll
     for (int t = 0; t < MT; ++t) tmp[t] = (v8i_)0;
     for (int g = 0; g < ngroups; ++g) {
-        const int k0 = g * 128;
-        const int gabs = (kbase / 128 + g) / UG;
+        const int gp = g ^ half;
+        const int k0 = gp * 128;
+        const int gabs = (kbase / 128 + gp) / UG;
         /* A lane's fragments of one 64-wide chunk are two contiguous 32-byte runs (low and high
          * halves, 512 bytes apart): four 16-byte loads serve the chunk's four k steps. */
         uint4 lo2[4], hi2[4];
@@ -897,9 +921,9 @@ __global__ __launch_bounds__(BW * 32) void halo_gemm_i8a8_kernel(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
         __hip_bfloat16* __restrict__ C,
-        int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK) {
+        int M, int K, int N, int a_ld, int sa_ld, int c_ld, int SK, int ROT) {
     if constexpr (CH::on) halo_chain_wait();
-    halo_gemm_i8a8_body<MT, BW, SB>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK);
+    halo_gemm_i8a8_body<MT, BW, SB>(A, Ascale, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, SK, ROT);
     if constexpr (CH::on) halo_chain_done();
 }
 
@@ -964,7 +988,16 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
     const uint8_t* wt = W + (size_t)ts * (K >> 6) * 1024 + c * 32 + p * 16;
     const uint16_t* wst = Ws + (size_t)ts * nkb * 16 + c;
     const int rot = ROT ? (ts % (ng / UG)) * UG : 0;
-    auto gmap = [&](int g) { return g + rot < ng ? g + rot : g + rot - ng; };
+    /* At SB=256 (UG=2), rotating in 256-column steps shifts by 4,096 B (an exact multiple of the
+     * 16-channel x 256 B interleave), leaving every wave hammering the same 8 channels at once.
+     * Flipping the two 128-wide halves of each 256-column scale group on odd (tile ^ split) waves
+     * spreads loads across all 16 channels while keeping the exact bit-identical int32 group sum
+     * and fmaf fold order (even when ROT == 0). */
+    const int half = UG > 1 ? ((ts ^ ks) & 1) : 0;
+    auto gmap = [&](int g) {
+        const int r = g + rot < ng ? g + rot : g + rot - ng;
+        return r ^ half;
+    };
     auto load = [&](Slot& s, int g) {
         const int k0 = kbase + gmap(g) * 128, gabs = k0 / SB;
         const uint8_t* ch = wt + (size_t)(k0 >> 6) * 1024;
@@ -1034,7 +1067,7 @@ __device__ __forceinline__ void halo_gemm_i8v_body(
                         part[m] = t;
                     }
                 }
-                if (UG == 1 || ((kbase / 128 + gmap(g)) % UG) == UG - 1) {
+                if (UG == 1 || (g & (UG - 1)) == UG - 1) {
 #pragma unroll
                     for (int m = 0; m < MR; ++m) {
                         const int sum = part[m] + __shfl_xor(part[m], 16, 32);
@@ -1131,7 +1164,7 @@ static int i8v_sk(int K, int N, int sb) {
 template <int MT, int SB = 128>
 static int i8_launch(const uint8_t* A, const float* As, const uint8_t* W, const uint16_t* Ws,
                      __hip_bfloat16* C, int M, int K, int N, int a_ld, int sa_ld, int c_ld,
-                     int SK, hipStream_t stream, bool chain = false) {
+                     int SK, hipStream_t stream, bool chain = false, int rotf = 1) {
     if (SK < 1 || (16 % SK) != 0) SK = 1;
     const int mtiles = (M + MT * 16 - 1) / (MT * 16);
     /* The fp8 kernel's block rule (fp8_launch): narrow the block on a small grid. */
@@ -1144,7 +1177,7 @@ static int i8_launch(const uint8_t* A, const float* As, const uint8_t* W, const 
     const size_t smem = SK > 1 ? (size_t)bw * WAVE * 8 * sizeof(float) : 0;
 #define I8BWC(V, CH_) hipLaunchKernelGGL((halo_gemm_i8a8_kernel<MT, V, SB, CH_>), dim3(nblocks, mtiles), \
                                    dim3(V * 32), smem, stream, A, As, W, Ws, C, M, K, N, a_ld, sa_ld, \
-                                   c_ld, SK)
+                                   c_ld, SK, rotf)
 #define I8BW(V) do { if (chain) I8BWC(V, r4dchain); else I8BWC(V, HaloUnchained); } while (0)
     switch (bw) { case 4: I8BW(4); break; case 8: I8BW(8); break; default: I8BW(16); break; }
 #undef I8BW
@@ -1192,16 +1225,17 @@ static int i8_gemm(long a, long ascale, long wq, long ws, long c, int M, int K, 
     /* Whole scale groups a split: at SB 256 a split the 128-unit law allows may halve a group.
      * The same cap on the law's count for a split_n slice, so the slice still agrees. */
     while (sk > 1 && (K / sb) % sk) sk /= 2;
+    const int rotf = sk_want == 1 ? 0 : 1;
 #define I8MT(SB_)                                                                              \
     switch (MT) {                                                                              \
       case 1: return i8_launch<1, SB_>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sk, stream,  \
-                                       chain);                                                 \
+                                       chain, rotf);                                           \
       case 2: return i8_launch<2, SB_>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sk, stream,  \
-                                       chain);                                                 \
+                                       chain, rotf);                                           \
       case 3: return i8_launch<3, SB_>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sk, stream,  \
-                                       chain);                                                 \
+                                       chain, rotf);                                           \
       default: return i8_launch<4, SB_>(A, As, W, Ws, C, M, K, N, a_ld, sa_ld, c_ld, sk, stream, \
-                                        chain);                                                \
+                                        chain, rotf);                                          \
     }
     if (sb == 256) I8MT(256)
     I8MT(128)
@@ -1283,6 +1317,15 @@ __device__ __forceinline__ void i8_tiled_block(
     const int srow = tid < BM ? (m0 + tid < M ? m0 + tid : M - 1) : 0;
     const float* sp = Ascale + (size_t)srow * sa_ld;
     constexpr int TPG = SB / FT_BK;                     // staged tiles a scale group
+    /* Within each scale group (TPG = 2 at SB=128, 4 at SB=256), tmp accumulates in exact int32,
+     * so permuting the 64-K (1 KiB = 4 DRAM channels) sub-tiles by a workgroup-uniform XOR keyed
+     * on the column block n0 is bit-identical and preserves L2 weight sharing across M-bands,
+     * while spreading lockstep 4 KiB-aliased weight fetches across all 16 (SB=256) or 8 (SB=128)
+     * LPDDR5X channels whenever K % 256 == 0. */
+    constexpr int BN_SHIFT = (BN == 128) ? 7 : 6;
+    static_assert((1 << BN_SHIFT) == BN, "BN must be 64 or 128");
+    static_assert((TPG & (TPG - 1)) == 0, "TPG must be a power of two");
+    const int swz = (n0 >> BN_SHIFT) & (TPG - 1);
     const int nkb = K / SB;
     const uint16_t* wsp[TN];
 #pragma unroll
@@ -1304,10 +1347,11 @@ __device__ __forceinline__ void i8_tiled_block(
     halo_u32x4 ra[AL], rw[WL];
     float rs = 0.f;
     auto fetch = [&](int kt) {
+        const int ktp = kt ^ swz;
 #pragma unroll
-        for (int i = 0; i < AL; ++i) ra[i] = *(const halo_u32x4*)(asrc[i] + kt * FT_BK);
+        for (int i = 0; i < AL; ++i) ra[i] = *(const halo_u32x4*)(asrc[i] + ktp * FT_BK);
 #pragma unroll
-        for (int i = 0; i < WL; ++i) rw[i] = *(const halo_u32x4*)(wsrc[i] + (size_t)kt * 1024);
+        for (int i = 0; i < WL; ++i) rw[i] = *(const halo_u32x4*)(wsrc[i] + (size_t)ktp * 1024);
         if ((kt % TPG) == 0 && tid < BM) rs = sp[kt / TPG];
     };
     fetch(0);
@@ -1453,7 +1497,7 @@ int halo_gemm_i8a8_tiled(long a, long ascale, long wq, long ws, long c,
  * activation fragment is shared, the weight fragment read twice -- so the accumulation order
  * per element is the ungated kernel's own. No split-K: the shim refuses the grids the split
  * law would split, as libr4d's entry point does. */
-template <int MT>
+template <int MT, bool SAME_HALF>
 __global__ __launch_bounds__(512) void halo_gemm_fp8a8_gated_kernel(
         const uint8_t* __restrict__ A, const float* __restrict__ Ascale,
         const uint8_t* __restrict__ W, const uint16_t* __restrict__ Ws,
@@ -1483,38 +1527,59 @@ __global__ __launch_bounds__(512) void halo_gemm_fp8a8_gated_kernel(
 #pragma unroll
     for (int t = 0; t < MT; ++t) accg[t] = accu[t] = (v8f)0.f;
 
+    /* Match halo_gemm_fp8a8_kernel / fp8_tiled_block's 128-K pair flip (K % 256 == 0 guarantees
+     * ngroups is even). SAME_HALF == true ((nout & 128) == 0) keeps the exact shared activation
+     * load with zero extra registers; SAME_HALF == false handles odd-128 nout byte-identically. */
+    const int halfg = (ns >> 7) & 1;
+
     for (int g = 0; g < ngroups; ++g) {
-        const int k0 = g * 128;
-        const float wsg = nlive ? __uint_as_float((uint32_t)Sg[g] << 16) : 0.f;
-        const float wsu = nlive ? __uint_as_float((uint32_t)Su[g] << 16) : 0.f;
+        const int gpg = g ^ halfg;
+        const int gpu = SAME_HALF ? gpg : (gpg ^ 1);
+        const int k0g = gpg * 128;
+        const int k0u = SAME_HALF ? k0g : (gpu * 128);
+        const float wsg = nlive ? __uint_as_float((uint32_t)Sg[gpg] << 16) : 0.f;
+        const float wsu = nlive ? __uint_as_float((uint32_t)Su[gpu] << 16) : 0.f;
         v8f tmpg[MT], tmpu[MT];
 #pragma unroll
         for (int t = 0; t < MT; ++t) tmpg[t] = tmpu[t] = (v8f)0.f;
         /* As in the ungated kernel: a full unroll hoists every step's loads and spills from MT 3. */
-        constexpr int KU = MT <= 2 ? 8 : 2;
+        constexpr int KU = (SAME_HALF && MT <= 2) ? 8 : 2;
 #pragma unroll KU
         for (int u = 0; u < 8; ++u) {
-            const int kabs = k0 + u * 16;
-            const size_t wbase = ((size_t)(kabs >> 6)) * 1024 + slot * 32 + ((kabs >> 4) & 3) * 8;
+            const int kabsg = k0g + u * 16;
+            const size_t wbaseg = ((size_t)(kabsg >> 6)) * 1024 + slot * 32 + ((kabsg >> 4) & 3) * 8;
             uint32_t wd[4];
-            const uint8_t* chg = W + ((size_t)(ns >> 4) * (K >> 6)) * 1024 + wbase;
+            const uint8_t* chg = W + ((size_t)(ns >> 4) * (K >> 6)) * 1024 + wbaseg;
             *(uint2*)&wd[0] = *(const uint2*)chg;
             *(uint2*)&wd[2] = *(const uint2*)(chg + 16 * 32);
             const v16bf bfg = deq16_e4m3(wd);
-            const uint8_t* chu = W + ((size_t)((ns + nout) >> 4) * (K >> 6)) * 1024 + wbase;
+            const size_t wbaseu = SAME_HALF
+                ? wbaseg
+                : (((size_t)((k0u + u * 16) >> 6)) * 1024 + slot * 32 + (((k0u + u * 16) >> 4) & 3) * 8);
+            const uint8_t* chu = W + ((size_t)((ns + nout) >> 4) * (K >> 6)) * 1024 + wbaseu;
             *(uint2*)&wd[0] = *(const uint2*)chu;
             *(uint2*)&wd[2] = *(const uint2*)(chu + 16 * 32);
             const v16bf bfu = deq16_e4m3(wd);
             v16bf af[MT];
 #pragma unroll
             for (int t = 0; t < MT; ++t) {
-                const int4v av = *(const int4v*)(Ap[t] + k0 + u * 16);
+                const int4v av = *(const int4v*)(Ap[t] + k0g + u * 16);
                 af[t] = deq16_exact((const uint32_t*)&av);
             }
+            if constexpr (SAME_HALF) {
 #pragma unroll
-            for (int t = 0; t < MT; ++t) {
-                tmpg[t] = halo::mma(af[t], bfg, tmpg[t]);
-                tmpu[t] = halo::mma(af[t], bfu, tmpu[t]);
+                for (int t = 0; t < MT; ++t) {
+                    tmpg[t] = halo::mma(af[t], bfg, tmpg[t]);
+                    tmpu[t] = halo::mma(af[t], bfu, tmpu[t]);
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    tmpg[t] = halo::mma(af[t], bfg, tmpg[t]);
+                    const int4v avu = *(const int4v*)(Ap[t] + k0u + u * 16);
+                    const v16bf afu = deq16_exact((const uint32_t*)&avu);
+                    tmpu[t] = halo::mma(afu, bfu, tmpu[t]);
+                }
             }
         }
 #pragma unroll
@@ -1523,9 +1588,10 @@ __global__ __launch_bounds__(512) void halo_gemm_fp8a8_gated_kernel(
             for (int e = 0; e < 8; ++e) {
                 int mr = blockIdx.y * (MT * 16) + t * 16 + 2 * e + (lane >> 4);
                 mr = mr < M ? mr : M - 1;
-                const float as = Ascale[(size_t)mr * sa_ld + g];
-                accg[t][e] = fmaf(tmpg[t][e], as * wsg * HALO_FP8_FIX, accg[t][e]);
-                accu[t][e] = fmaf(tmpu[t][e], as * wsu * HALO_FP8_FIX, accu[t][e]);
+                const float asg = Ascale[(size_t)mr * sa_ld + gpg];
+                const float asu = SAME_HALF ? asg : Ascale[(size_t)mr * sa_ld + gpu];
+                accg[t][e] = fmaf(tmpg[t][e], asg * wsg * HALO_FP8_FIX, accg[t][e]);
+                accu[t][e] = fmaf(tmpu[t][e], asu * wsu * HALO_FP8_FIX, accu[t][e]);
             }
     }
 
@@ -1751,11 +1817,12 @@ extern "C" int halo_rad_gemm_fp8a8_gated_m16(const RadArgs* a, RadStream s) {
             (int)halo_row_pitch(ta), (int)halo_row_pitch(ts), (int)halo_row_pitch(tws),
             nout, nout / 128, nout);
     };
+    const bool sh = (nout & 128) == 0;
     switch (MT) {
-        case 1: launch(halo_gemm_fp8a8_gated_kernel<1>); break;
-        case 2: launch(halo_gemm_fp8a8_gated_kernel<2>); break;
-        case 3: launch(halo_gemm_fp8a8_gated_kernel<3>); break;
-        default: launch(halo_gemm_fp8a8_gated_kernel<4>); break;
+        case 1: if (sh) launch(halo_gemm_fp8a8_gated_kernel<1, true>); else launch(halo_gemm_fp8a8_gated_kernel<1, false>); break;
+        case 2: if (sh) launch(halo_gemm_fp8a8_gated_kernel<2, true>); else launch(halo_gemm_fp8a8_gated_kernel<2, false>); break;
+        case 3: if (sh) launch(halo_gemm_fp8a8_gated_kernel<3, true>); else launch(halo_gemm_fp8a8_gated_kernel<3, false>); break;
+        default: if (sh) launch(halo_gemm_fp8a8_gated_kernel<4, true>); else launch(halo_gemm_fp8a8_gated_kernel<4, false>); break;
     }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
@@ -1811,11 +1878,12 @@ extern "C" int halo_gemm_fp8a8_gated_nt_m16(long a, long ascale, long wq, long w
             y ? (uint16_t*)(uintptr_t)y : nullptr, M, K, N, a_ld, sa_ld, sw_ld,
             q_ld, s_ld, y_ld);
     };
+    const bool sh = (nout & 128) == 0;
     switch (MT) {
-        case 1: launch(halo_gemm_fp8a8_gated_kernel<1>); break;
-        case 2: launch(halo_gemm_fp8a8_gated_kernel<2>); break;
-        case 3: launch(halo_gemm_fp8a8_gated_kernel<3>); break;
-        default: launch(halo_gemm_fp8a8_gated_kernel<4>); break;
+        case 1: if (sh) launch(halo_gemm_fp8a8_gated_kernel<1, true>); else launch(halo_gemm_fp8a8_gated_kernel<1, false>); break;
+        case 2: if (sh) launch(halo_gemm_fp8a8_gated_kernel<2, true>); else launch(halo_gemm_fp8a8_gated_kernel<2, false>); break;
+        case 3: if (sh) launch(halo_gemm_fp8a8_gated_kernel<3, true>); else launch(halo_gemm_fp8a8_gated_kernel<3, false>); break;
+        default: if (sh) launch(halo_gemm_fp8a8_gated_kernel<4, true>); else launch(halo_gemm_fp8a8_gated_kernel<4, false>); break;
     }
     return hipGetLastError() == hipSuccess ? 0 : -6;
 }

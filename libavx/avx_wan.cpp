@@ -23,7 +23,7 @@
 #include "rad_wan_dit.h"
 #include "rad_wan_vae.h"
 
-#include <algorithm>
+#include <initializer_list>
 
 using namespace avx;
 
@@ -669,16 +669,35 @@ AVX_KERNEL(attn_umt5) {
             for (; j + VF_N <= len; j += VF_N)
                 vf_storeu(sc + j, vf_rbf(vf_add(vf_rbf(vf_loadu(sc + j)), vf_loadu(bi + j))));
             for (; j < len; ++j) sc[j] = rbf(rbf(sc[j]) + bi[j]);
-            const float mx = row_max(sc, len);
-            const vf vmx = vf_set1(mx);
-            for (j = 0; j + VF_N <= len; j += VF_N)
-                vf_storeu(sc + j, vf_exp(vf_sub(vf_loadu(sc + j), vmx)));
-            for (; j < len; ++j) sc[j] = sc_exp(sc[j] - mx);
-            const float sum = row_sum(sc, len);
-            const vf vs = vf_set1(sum);
-            for (j = 0; j + VF_N <= len; j += VF_N)
-                vf_storeu(sc + j, vf_rbf(vf_div(vf_loadu(sc + j), vs)));
-            for (; j < len; ++j) sc[j] = rbf(sc[j] / sum);
+            float mx = -INFINITY;
+            for (j = 0; j < len; ++j)
+                if (std::isnan(sc[j]) || sc[j] > mx) mx = sc[j];
+            if (std::isnan(mx)) {
+                for (j = 0; j < len; ++j) sc[j] = NAN;
+            } else if (mx == -INFINITY) {
+                std::memset(sc, 0, (size_t)len * sizeof(float));
+            } else if (std::isinf(mx)) {
+                float sum = 0.0f;
+                for (j = 0; j < len; ++j) {
+                    sc[j] = (sc[j] == mx) ? 1.0f : 0.0f;
+                    sum += sc[j];
+                }
+                for (j = 0; j < len; ++j) sc[j] = sum == 0.0f ? 0.0f : rbf(sc[j] / sum);
+            } else {
+                const vf vmx = vf_set1(mx);
+                for (j = 0; j + VF_N <= len; j += VF_N)
+                    vf_storeu(sc + j, vf_exp(vf_sub(vf_loadu(sc + j), vmx)));
+                for (; j < len; ++j) sc[j] = sc_exp(sc[j] - mx);
+                const float sum = row_sum(sc, len);
+                if (sum == 0.0f) {
+                    std::memset(sc, 0, (size_t)len * sizeof(float));
+                } else {
+                    const vf vs = vf_set1(sum);
+                    for (j = 0; j + VF_N <= len; j += VF_N)
+                        vf_storeu(sc + j, vf_rbf(vf_div(vf_loadu(sc + j), vs)));
+                    for (; j < len; ++j) sc[j] = rbf(sc[j] / sum);
+                }
+            }
             for (int64_t c = 0; c < hd; ++c) acc[c] = 0.0f;
             for (j = 0; j < len; ++j) {
                 const vf p = vf_set1(sc[j]);

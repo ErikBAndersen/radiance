@@ -413,8 +413,15 @@ __global__ __launch_bounds__(kThr256) void v20_gated_quant_fp8_kernel(
             uint16_t oh[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float sg = 1.0f / (1.0f + expf(-gv[j]));
-                const float a  = (ACT == 0) ? (gv[j] * sg) : sg;
+                float a;
+                if constexpr (ACT == 2) {
+                    const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                    const float g = gv[j];
+                    a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+                } else {
+                    const float sg = 1.0f / (1.0f + expf(-gv[j]));
+                    a = (ACT == 0) ? (gv[j] * sg) : sg;
+                }
                 oh[j] = f32_to_bf16(a * uv[j]);
                 v[j]  = bf16_to_f32(oh[j]);
             }
@@ -425,8 +432,15 @@ __global__ __launch_bounds__(kThr256) void v20_gated_quant_fp8_kernel(
                 if (c0 + j < n) {
                     const float gt = bf16_to_f32((uint16_t)ldg_u16(gr + c0 + j));
                     const float up = bf16_to_f32((uint16_t)ldg_u16(ur + c0 + j));
-                    const float sg = 1.0f / (1.0f + expf(-gt));
-                    const uint16_t oh = f32_to_bf16(((ACT == 0) ? (gt * sg) : sg) * up);
+                    float a;
+                    if constexpr (ACT == 2) {
+                        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                        a = 0.5f * gt * (1.0f + tanhf(k0 * (gt + k1 * gt * gt * gt)));
+                    } else {
+                        const float sg = 1.0f / (1.0f + expf(-gt));
+                        a = (ACT == 0) ? (gt * sg) : sg;
+                    }
+                    const uint16_t oh = f32_to_bf16(a * up);
                     if (yr) yr[c0 + j] = oh;
                     v[j] = bf16_to_f32(oh);
                 }
@@ -507,11 +521,12 @@ __global__ __launch_bounds__(kThr256) void v20_gate_quant_fp8_kernel(
 
 /* ================================================================== host helpers */
 
-static int parse_act_mode(const RadArgs* a, int dflt) {
+static int parse_act_mode(const RadArgs* a, int dflt, bool allow_gelu_tanh = false) {
     const char* s = v20_gets(a, "act");
     if (s && s[0]) {
-        if (std::strcmp(s, "silu") == 0)    return 0;
-        if (std::strcmp(s, "sigmoid") == 0) return 1;
+        if (std::strcmp(s, "silu") == 0)      return 0;
+        if (std::strcmp(s, "sigmoid") == 0)   return 1;
+        if (allow_gelu_tanh && std::strcmp(s, "gelu_tanh") == 0) return 2;
         return -1;
     }
     const long long m = v20_geti_or(a, "mode", dflt);
@@ -698,8 +713,12 @@ extern "C" int v20_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
     if (!v20_is_bf16(gu) || q->dtype != RAD_F8E4M3 || !v20_is_f32(sc)) return V20_NO(RAD_E_DTYPE);
     if (ob && !v20_is_bf16(ob)) return V20_NO(RAD_E_DTYPE);
 
-    const int act = parse_act_mode(a, 0);
+    const int act = parse_act_mode(a, 0, true);
     if (act < 0) return V20_NO(RAD_E_UNSUPPORTED);
+    if (v20_geti_or(a, "ue8m0", 0) != 0 ||
+        v20_getf(a, "gate_cap", 0.0) > 0.0 ||
+        v20_getf(a, "up_cap", 0.0) > 0.0)
+        return V20_NO(RAD_E_UNSUPPORTED);
 
     const long long n = v20_geti_or(a, "n", 0);
     const long long grp = v20_geti_or(a, "group", (long long)kGroup128);
@@ -734,8 +753,15 @@ extern "C" int v20_rad_gated_quant_fp8(const RadArgs* a, RadStream stream) {
                            static_cast<uint8_t*>(v20_wp(q)), static_cast<float*>(v20_wp(sc)),
                            (uint32_t)n, (uint32_t)ngrp, (uint32_t)gu_ld, (uint32_t)y_ld,
                            (uint32_t)q_ld, (uint32_t)s_ld, gu_al8, up_al8, y_al8, q_al4);
-    } else {
+    } else if (act == 1) {
         hipLaunchKernelGGL((v20_gated_quant_fp8_kernel<1>), grid, dim3(kThr256), 0, st,
+                           static_cast<const uint16_t*>(v20_p(gu)),
+                           ob ? static_cast<uint16_t*>(v20_wp(ob)) : nullptr,
+                           static_cast<uint8_t*>(v20_wp(q)), static_cast<float*>(v20_wp(sc)),
+                           (uint32_t)n, (uint32_t)ngrp, (uint32_t)gu_ld, (uint32_t)y_ld,
+                           (uint32_t)q_ld, (uint32_t)s_ld, gu_al8, up_al8, y_al8, q_al4);
+    } else {
+        hipLaunchKernelGGL((v20_gated_quant_fp8_kernel<2>), grid, dim3(kThr256), 0, st,
                            static_cast<const uint16_t*>(v20_p(gu)),
                            ob ? static_cast<uint16_t*>(v20_wp(ob)) : nullptr,
                            static_cast<uint8_t*>(v20_wp(q)), static_cast<float*>(v20_wp(sc)),

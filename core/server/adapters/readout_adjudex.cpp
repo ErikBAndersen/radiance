@@ -81,20 +81,26 @@ int adjudex_options(const std::string& path, const std::string& type, const json
 }
 
 /* decision_messages in the processor's chat template (enable_thinking off). */
-std::vector<std::string> adjudex_chunks(const json& state, const json& q, const ReadoutOptions& o,
-                                        const std::vector<std::string>& codes, size_t n_images) {
+std::vector<ReadoutChunk> adjudex_chunks(const json& state, const json& q, const ReadoutOptions& o,
+                                         const std::vector<std::string>& codes, size_t n_images) {
     const json ins = q.contains("instructions") ? q["instructions"] : json();
-    std::string u = "State:\n" + adjudex_describe(state) + "\n\nQuestion:\n" +
-                    (adjudex_truthy(ins) ? adjudex_describe(ins)
-                                         : std::string("Choose the best matching option.")) +
-                    "\n\nOptions:";
-    for (size_t i = 0; i < o.keys.size(); ++i) u += "\n" + codes[i] + ": " + o.descs[i];
-    u += "\n\nReturn only the letter code of the best option.";
     /* The user turn's content: an image part a picture, then the text. */
-    std::string marks;
-    for (size_t i = 0; i < n_images; ++i) marks += RAD_MEDIA_MARKER;
-    return { std::string("<|im_start|>system\n") + kAdjudexSystem + "<|im_end|>\n<|im_start|>user\n" +
-             marks + u + "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n" };
+    ReadoutChunk c;
+    c.append(std::string("<|im_start|>system\n") + kAdjudexSystem + "<|im_end|>\n<|im_start|>user\n");
+    for (size_t i = 0; i < n_images; ++i) c.append(RAD_MEDIA_MARKER);
+    c.append("State:\n");
+    c.append_user(adjudex_describe(state));
+    c.append("\n\nQuestion:\n");
+    if (adjudex_truthy(ins)) c.append_user(adjudex_describe(ins));
+    else c.append("Choose the best matching option.");
+    c.append("\n\nOptions:");
+    for (size_t i = 0; i < o.keys.size(); ++i) {
+        c.append("\n" + codes[i] + ": ");
+        c.append_user(o.descs[i]);
+    }
+    c.append("\n\nReturn only the letter code of the best option.<|im_end|>\n"
+             "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    return { std::move(c) };
 }
 
 }  /* namespace */

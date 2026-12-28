@@ -814,4 +814,27 @@ TEST(a_card_sample_reads_temperatures_by_label_and_the_current_level) {
     CHECK(s[2].sclk_cur.empty());
 }
 
+TEST(integrated_apu_skips_small_bar_warning_and_bar_suffix) {
+    Root r;
+    machine(r);
+    diag::Facts f = served_machine(r);
+    REQUIRE(!f.cards.empty());
+    f.cards[0].vram_total = (int64_t)124 << 30;
+    f.cards[0].vram_visible = (int64_t)512 << 20;
+
+    /* Discrete GPU with small BAR emits small-bar warning and (BAR ...) suffix. */
+    f.cards[0].integrated = false;
+    auto disc_findings = diag::check(f, diag::RunFacts{});
+    CHECK(has(disc_findings, "small-bar", diag::Finding::Warn));
+    const std::string disc_report = diag::render({}, {}, f, diag::RunFacts{}, disc_findings);
+    CHECK(disc_report.find("(BAR ") != std::string::npos);
+
+    /* Integrated APU with unified RAM suppresses both false warning and (BAR ...) tag. */
+    f.cards[0].integrated = true;
+    auto apu_findings = diag::check(f, diag::RunFacts{});
+    CHECK(!has(apu_findings, "small-bar"));
+    const std::string apu_report = diag::render({}, {}, f, diag::RunFacts{}, apu_findings);
+    CHECK(apu_report.find("(BAR ") == std::string::npos);
+}
+
 RAD_TEST_MAIN()

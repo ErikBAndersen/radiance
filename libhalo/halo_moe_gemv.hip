@@ -108,6 +108,7 @@ __device__ __forceinline__ void levels(uint32_t nib, const Lv& t, h2& l01, h2& l
 
 /* Block (x, y): columns 128x.., sorted row y, which serves only where it opens its expert's
  * run; the block at y == live zeroes the rows past the live ones. */
+template <bool ROT>
 __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, const Cls& c1,
                                                const Lv& lv) {
     __shared__ __attribute__((aligned(16))) int8_t sa[kRows * kMaxK];
@@ -155,6 +156,16 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
     const uint8_t* wl = w + (size_t)n0 * c.w_ld + (lane >> 1) * 4u;
     const uint8_t* sl = s + (size_t)(n0 + col) * c.s_ld;
     const uint32_t nkb = K / 128u;
+    // Row stride is K/2 bytes: when K % 1024 == 0 (w_ld is an even multiple of 256 B DRAM
+    // channels), 16-row tiles alias onto a subset of the 16 channels. Rotating kb cyclically by
+    // 4-block (256 B = 1 channel) steps spreads waves across all 16 channels while keeping
+    // activation sa in LDS and sequential 64 B / 128 B weight streaming intact.
+    const uint32_t rot = ROT ? (((ex + (n0 >> 4)) * 4u) % nkb) : 0u;
+    auto kmap = [&](uint32_t kb) -> uint32_t {
+        if constexpr (!ROT) return kb;
+        const uint32_t q = kb + rot;
+        return q < nkb ? q : q - nkb;
+    };
     auto fetch = [&](uint32_t kb, uint32_t (&d)[16]) {
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) d[q] = *(const uint32_t*)(wl + (size_t)q * c.w_ld + kb * 64u);
@@ -168,15 +179,17 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
 #pragma unroll
     for (uint32_t r = 0; r < kRows; ++r) acc[r] = 0.f;
     uint32_t cur[16];
-    fetch(0, cur);
+    fetch(kmap(0u), cur);
     float ws0, ws1;
-    scale(0, ws0, ws1);
+    scale(kmap(0u), ws0, ws1);
     for (uint32_t kb = 0; kb < nkb; ++kb) {
+        const uint32_t kp = kmap(kb);
         const uint32_t kn = kb + 1u < nkb ? kb + 1u : kb;
+        const uint32_t knp = kmap(kn);
         uint32_t nxt[16];
-        fetch(kn, nxt);
+        fetch(knp, nxt);
         float wn0, wn1;
-        scale(kn, wn0, wn1);
+        scale(knp, wn0, wn1);
         h2 l01[16], l23[16];
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q)
@@ -184,7 +197,7 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
 #pragma unroll
         for (uint32_t r = 0; r < kRows; ++r) {
             if (!vr[r]) continue;
-            const int32_t av = *(const int32_t*)(sa + r * K + kb * 128u + 4u * lane);
+            const int32_t av = *(const int32_t*)(sa + r * K + kp * 128u + 4u * lane);
             const h2 a01 = { (_Float16)(float)((av << 24) >> 24), (_Float16)(float)((av << 16) >> 24) };
             const h2 a23 = { (_Float16)(float)((av << 8) >> 24), (_Float16)(float)(av >> 24) };
             float v[16];
@@ -196,7 +209,7 @@ __device__ __forceinline__ void w4nl_gemv_body(const Route& R, const Cls& c0, co
             const float raw0 = ((lane & 16u) ? o : v[0]) * 0x1p-16f, raw1 = ((lane & 16u) ? v[0] : o) * 0x1p-16f;
             float t = raw0 * ws0;
             t += raw1 * ws1;
-            acc[r] += t * ss[r * nsc + kb * 128u / R.a_group];
+            acc[r] += t * ss[r * nsc + kp * 128u / R.a_group];
         }
 #pragma unroll
         for (uint32_t q = 0; q < 16; ++q) cur[q] = nxt[q];
@@ -413,10 +426,10 @@ __global__ __launch_bounds__(NW * kWave) void moe_i8_gemv_kernel(Route R, Cls c0
     if (CH::on) halo_chain_done();
 }
 
-template <class CH>
+template <class CH, bool ROT>
 __global__ __launch_bounds__(kWaves * kWave) void moe_w4nl_gemv_kernel(Route R, Cls c0, Cls c1, Lv lv) {
     if (CH::on) halo_chain_wait();
-    w4nl_gemv_body(R, c0, c1, lv);
+    w4nl_gemv_body<ROT>(R, c0, c1, lv);
     if (CH::on) halo_chain_done();
 }
 
@@ -527,8 +540,12 @@ int halo_moe_w4nl_gemv(const RadArgs* a, RadStream stream, bool chain) {
     R.parts = 1u;
     R.cshift = 1u;
     const dim3 grid((unsigned)((N + 16 * kWaves - 1) / (16 * kWaves)), (unsigned)T), block(kWaves * kWave);
-    const int rc = chain ? HALO_EMIT(stream, moe_w4nl_gemv_kernel<r4dchain>, grid, block, 0, R, cl[0], cl[1], lv)
-                         : HALO_EMIT(stream, moe_w4nl_gemv_kernel<HaloUnchained>, grid, block, 0, R, cl[0], cl[1], lv);
+    const bool rot = (Kc[0] % 1024 == 0) || (Kc[1] % 1024 == 0);
+    const int rc = rot
+        ? (chain ? HALO_EMIT(stream, (moe_w4nl_gemv_kernel<r4dchain, true>), grid, block, 0, R, cl[0], cl[1], lv)
+                 : HALO_EMIT(stream, (moe_w4nl_gemv_kernel<HaloUnchained, true>), grid, block, 0, R, cl[0], cl[1], lv))
+        : (chain ? HALO_EMIT(stream, (moe_w4nl_gemv_kernel<r4dchain, false>), grid, block, 0, R, cl[0], cl[1], lv)
+                 : HALO_EMIT(stream, (moe_w4nl_gemv_kernel<HaloUnchained, false>), grid, block, 0, R, cl[0], cl[1], lv));
     if (rc != RAD_OK) return rc;
     return hipGetLastError() == hipSuccess ? RAD_OK : HALO_NO(RAD_E_DEVICE);
 }

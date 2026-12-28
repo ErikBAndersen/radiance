@@ -22,7 +22,12 @@ namespace rad {
 
 class HostArena {
 public:
+    HostArena() = default;
     ~HostArena();
+    HostArena(const HostArena&) = delete;
+    HostArena& operator=(const HostArena&) = delete;
+    HostArena(HostArena&&) = delete;
+    HostArena& operator=(HostArena&&) = delete;
     int  open(int64_t slot_bytes, int64_t cap_bytes);
     void close();
     bool enabled() const { return base_ != nullptr; }

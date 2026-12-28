@@ -73,6 +73,16 @@ bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& 
         return r.members.empty() ? named(r.id)
                                  : std::any_of(r.members.begin(), r.members.end(), named);
     };
+    /* A forced exclusive partner still obeys pin, keep (swap-hold / quantum / background jobs)
+     * and higher-priority protection. */
+    std::string forced_blocked;
+    for (const Resident& r : residents)
+        if (is_forced(r) && (r.pin || r.keep || r.priority > priority))
+            forced_blocked += (forced_blocked.empty() ? "" : ", ") + std::to_string(r.id);
+    if (!forced_blocked.empty()) {
+        *why = "an exclusive group partner may not leave; staying: #" + forced_blocked;
+        return false;
+    }
 
     std::vector<std::vector<int>> sets;
     if (fixed) {
@@ -115,7 +125,7 @@ bool plan_room(const std::vector<CardRoom>& cards, const std::vector<Resident>& 
             if (std::find(gone.begin(), gone.end(), r) != gone.end()) continue;
             bool helps = false;
             for (int c : r->cards)
-                if (room.count(c) && room[c] < need_of(c)) helps = true;
+                if (room.count(c) && room[c] < need_of(c) && r->gives(c) > 0) helps = true;
             if (helps) take(r);
         }
         const int64_t sf = shortfall();

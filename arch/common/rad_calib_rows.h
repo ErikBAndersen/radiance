@@ -207,12 +207,14 @@ public:
     bool flush() {
         if (pend_.empty()) return true;
         bool ok = rad_stream_sync(stream_) >= 0;
-        if (!ok)
+        if (!ok) {
             for (Pending& p : pend_) p.tap->fail(rank_, "waiting for the rows failed");
+            pend_.clear();
+            used_ = 0;
+            return false;
+        }
         for (Pending& p : pend_) {
-            if (!ok) {
-                p.tap->fail(rank_, "the host cannot hold the reservoir");
-            } else if (!p.scatter(*p.picks, *p.from, p.b, p.e, stage_ + p.off)) {
+            if (!p.scatter(*p.picks, *p.from, p.b, p.e, stage_ + p.off)) {
                 p.tap->fail(rank_, "the host cannot hold the reservoir");
                 ok = false;
             }
@@ -289,17 +291,35 @@ private:
         }
     }
 
-    /* A pinned buffer of at least `bytes` for this rank, held for the process lifetime. */
+    /* A pinned buffer of at least `bytes` for this rank, released cleanly at process exit. */
     static uint8_t* staging(int slot, int rank, int64_t bytes) {
+        struct StagingSlot {
+            void* ptr = nullptr;
+            int64_t bytes = 0;
+            StagingSlot() = default;
+            StagingSlot(const StagingSlot&) = delete;
+            StagingSlot& operator=(const StagingSlot&) = delete;
+            ~StagingSlot() { if (ptr) rad_dev_free(ptr, RAD_MEM_HOST_PINNED); }
+        };
         static std::mutex mu;
-        static std::map<std::pair<int, int>, std::pair<void*, int64_t>> per_rank;
         std::lock_guard<std::mutex> lk(mu);
-        std::pair<void*, int64_t>& s = per_rank[{ slot, rank }];
-        if (s.second >= bytes) return static_cast<uint8_t*>(s.first);
-        if (s.first) rad_dev_free(s.first, RAD_MEM_HOST_PINNED);
-        s.first = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
-        s.second = s.first ? bytes : 0;
-        return static_cast<uint8_t*>(s.first);
+        static const bool dev_ready = [] {
+            if (void* p = rad_dev_alloc(64, RAD_MEM_HOST_PINNED))
+                rad_dev_free(p, RAD_MEM_HOST_PINNED);
+            return true;
+        }();
+        (void)dev_ready;
+        static std::map<std::pair<int, int>, StagingSlot> per_rank;
+        StagingSlot& s = per_rank[{ slot, rank }];
+        if (s.bytes >= bytes) return static_cast<uint8_t*>(s.ptr);
+        if (s.ptr) {
+            rad_dev_free(s.ptr, RAD_MEM_HOST_PINNED);
+            s.ptr = nullptr;
+            s.bytes = 0;
+        }
+        s.ptr = rad_dev_alloc(bytes, RAD_MEM_HOST_PINNED);
+        s.bytes = s.ptr ? bytes : 0;
+        return static_cast<uint8_t*>(s.ptr);
     }
 
     RadStream stream_;

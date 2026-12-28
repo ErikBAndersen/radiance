@@ -102,4 +102,32 @@ TEST(caps_cache_handles_corrupt_entries_and_plugin_options_in_identity) {
     std::remove(file.c_str());
 }
 
+TEST(caps_cache_ignores_malformed_or_non_object_caps_on_remember) {
+    const std::string weights = scratch("model3"), file = scratch("cache3");
+    std::remove(file.c_str());
+    write(weights, "weights3");
+    fleet::ModelEntry e;
+    e.name = "m";
+    e.cfg.model = weights;
+    const std::string good = R"({"chat":true})";
+    {
+        fleet::CapsCache cache(file);
+        CHECK(cache.recall(e).empty());
+        cache.remember("m", good);
+        /* Malformed JSON and non-object JSON must be ignored rather than corrupting the cache. */
+        cache.remember("m", "{malformed json");
+        cache.remember("m", "[1,2,3]");
+        cache.remember("m", "42");
+    }
+    {
+        fleet::CapsCache cache(file);
+        CHECK_EQ(cache.recall(e), good);
+    }
+    std::ifstream in(file);
+    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    CHECK(raw.find("discarded") == std::string::npos);
+    std::remove(weights.c_str());
+    std::remove(file.c_str());
+}
+
 RAD_TEST_MAIN()

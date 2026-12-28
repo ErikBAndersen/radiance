@@ -84,6 +84,22 @@ class VHeadTest(unittest.TestCase):
             self.assertFalse(fresh.exists())
             self.assertEqual(list(root.glob(".vhead-*")), [])
 
+    def test_out_of_range_widths_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            shard, index = "head.safetensors", "model.safetensors.index.json"
+            head = np.arange(32, dtype=np.uint16).reshape(8, 4)
+            vhead.st_write(src / shard, [("lm_head.weight", head, "BF16")])
+            (src / index).write_text(json.dumps({"weight_map": {"lm_head.weight": shard}}))
+            bad_cls = root / "bad.cls"
+            bad_cls.write_bytes(b"radiance-vhead-1 n_vocab=8 widths=0,2,4,8\n\xe4\xe4")
+            r = subprocess.run([sys.executable, TOOLS / "vhead.py", src, root / "dst", bad_cls],
+                               capture_output=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertFalse((root / "dst").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

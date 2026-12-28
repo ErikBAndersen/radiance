@@ -78,11 +78,10 @@ struct Model {
 static Model g_model[RAD_MAX_SLOTS];
 
 /* ================================================================== declare */
-/* A 3x3 convolution at `side` x `side` output pixels from `in_side` input pixels (in_side * 2 with
- * `up`): its im2col into `col` at column `col0` (pitch `col_w`), and a GEMM over the first
- * `k_cols` columns of that buffer. */
+/* A 3x3 convolution at `side` x `side` output pixels (upsampled 2x when `up` is true), via
+ * im2col into `col` followed by a biased GEMM. */
 static int conv(RadBuilder* b, Model& m, Conv& c, const char* src, int64_t cin, int64_t cout,
-                int64_t side, bool up, rad_buf x, rad_buf col, int64_t /*col_w*/, const char* act,
+                int64_t side, bool up, rad_buf x, rad_buf col, const char* act,
                 rad_buf y, rad_buf res = 0, bool im2col = true) {
     return sr_decl_conv(b, m.nm, c, src, cin, cout, 3, side, up ? 2 : 1, x, col, act, y, res,
                         im2col);
@@ -162,7 +161,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         rw(b, m.op_unshuffle, {}, { m.b_in });
     }
     RAD_ARCH_TRY(conv(b, m, m.first, "esrgan.conv_first", m.in_ch, nf, m.Tt, false, m.b_in,
-                      m.b_colt, wide, "none", m.b_feat));
+                      m.b_colt, "none", m.b_feat));
 
     /* ---- the trunk */
     m.dense.resize((size_t)(m.blocks * 3));
@@ -180,7 +179,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 /* conv1 im2cols the block's input; conv k > 1 finds its newest input's columns
                  * written by conv k-1's own im2col (below), so declares none of its own. */
                 RAD_ARCH_TRY(conv(b, m, D.c[k], src, cin, k < 4 ? gc : nf, m.Tt, false,
-                                  k == 0 ? rin : 0, m.b_colt, wide, k < 4 ? "lrelu" : "none",
+                                  k == 0 ? rin : 0, m.b_colt, k < 4 ? "lrelu" : "none",
                                   k < 4 ? m.b_ck : m.b_c5, 0, k == 0));
                 if (k < 4) {
                     /* conv k's output into the next slice of the columns. */
@@ -202,7 +201,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         if (!op) return RAD_E_INVAL;
         m.rrdb_add.push_back(op);
     }
-    RAD_ARCH_TRY(conv(b, m, m.body, "esrgan.conv_body", nf, nf, m.Tt, false, m.b_x, m.b_colt, wide,
+    RAD_ARCH_TRY(conv(b, m, m.body, "esrgan.conv_body", nf, nf, m.Tt, false, m.b_x, m.b_colt,
                       "none", m.b_f2, m.b_feat));
 
     /* ---- upsampling and the output */
@@ -211,12 +210,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int64_t k = 0; k < m.ups; ++k) {
         const int64_t side = m.Tt << (k + 1);
         RAD_ARCH_TRY(conv(b, m, m.up[(size_t)k], nm.ckpt("esrgan.conv_up%lld", (long long)(k + 1)),
-                          nf, nf, side, true, prev, m.b_colh, nf * 9, "lrelu", m.b_up[(size_t)k]));
+                          nf, nf, side, true, prev, m.b_colh, "lrelu", m.b_up[(size_t)k]));
         prev = m.b_up[(size_t)k];
     }
-    RAD_ARCH_TRY(conv(b, m, m.hr, "esrgan.conv_hr", nf, nf, So, false, prev, m.b_colh, nf * 9,
+    RAD_ARCH_TRY(conv(b, m, m.hr, "esrgan.conv_hr", nf, nf, So, false, prev, m.b_colh,
                       "lrelu", m.b_hr));
-    RAD_ARCH_TRY(conv(b, m, m.last, "esrgan.conv_last", nf, 3, So, false, m.b_hr, m.b_colh, nf * 9,
+    RAD_ARCH_TRY(conv(b, m, m.last, "esrgan.conv_last", nf, 3, So, false, m.b_hr, m.b_colh,
                       "none", m.b_rgb));
     m.op_cast = RAD_OP(b, "cast",
                        RAD_PARAMS(RAD_RANGE("M", 1, m.Pout), RAD_INT("n", 3), RAD_STR("from", "bf16"),

@@ -118,6 +118,13 @@ __global__ __launch_bounds__(128) void attend_i8(const uint16_t* q, const int8_t
 #pragma unroll
         for (int j = 0; j < 16; ++j) score += query[j] * key[j];
         score = r4d_wave_sum(score) * m.scale;
+        if (score == -INFINITY && max_score == -INFINITY) continue;
+        if (score == INFINITY && max_score == INFINITY) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) value[j] += key[j];
+            den += 1.0f;
+            continue;
+        }
         const bool higher = score > max_score;
         const float weight = expf(higher ? max_score - score : score - max_score);
         if (higher) {
@@ -147,18 +154,35 @@ __global__ __launch_bounds__(128) void attend_i8(const uint16_t* q, const int8_t
     }
 }
 
-/* Eight consecutive codes of a cache row as four bf16 pairs, exactly. `p` is dword aligned. */
+/* Eight signed int8 codes as four bf16 pairs, exact. XOR 0x80808080 gives ubytes for
+ * v_cvt_f32_ubyte; every int8 in [-128, 127] is exact in bf16 so perm packs the upper halves. */
 __device__ __forceinline__ uint4 codes8(const int8_t* p) {
-    const uint32_t a = ((const uint32_t*)p)[0], b = ((const uint32_t*)p)[1];
+    const uint32_t raw[2] = { ((const uint32_t*)p)[0] ^ 0x80808080u,
+                              ((const uint32_t*)p)[1] ^ 0x80808080u };
     uint32_t w[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const uint32_t x = i < 2 ? a : b;
-        const int sh = 16 * (i & 1);
-        const float lo = (float)(int8_t)(x >> sh), hi = (float)(int8_t)(x >> (sh + 8));
-        w[i] = (uint32_t)f32_to_bf16(lo) | (uint32_t)f32_to_bf16(hi) << 16;
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t u = raw[i];
+        const float f0 = (float)(u & 0xffu) - 128.0f;
+        const float f1 = (float)((u >> 8) & 0xffu) - 128.0f;
+        const float f2 = (float)((u >> 16) & 0xffu) - 128.0f;
+        const float f3 = (float)(u >> 24) - 128.0f;
+        w[2 * i] = __builtin_amdgcn_perm(__float_as_uint(f1), __float_as_uint(f0), 0x07060302u);
+        w[2 * i + 1] = __builtin_amdgcn_perm(__float_as_uint(f3), __float_as_uint(f2), 0x07060302u);
     }
     return make_uint4(w[0], w[1], w[2], w[3]);
+}
+
+/* Wave-local LDS fence for wave-0 score -> softmax handoff. */
+__device__ __forceinline__ void wave_lds_barrier() {
+#if defined(__HIP_DEVICE_COMPILE__)
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+#endif
 }
 
 __global__ __launch_bounds__(128) void attend_matrix_i8(const uint16_t* q, const int8_t* kv,
@@ -166,7 +190,8 @@ __global__ __launch_bounds__(128) void attend_matrix_i8(const uint16_t* q, const
                                                         uint16_t* out, float* scratch, Meta m) {
     __shared__ __align__(16) uint16_t query[16 * 520], keys[16 * 520], prob_hi[2][16 * 24],
         prob_lo[2][16 * 24];
-    __shared__ float score[16 * 16], maximum[16], denominator[16], alpha[16], kscale[16][2];
+    __shared__ __align__(32) float qk_part[4][32 * 8];
+    __shared__ float score[16 * 17], maximum[16], denominator[16], alpha[16], kscale[16][2];
     __shared__ long source[16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int r = blockIdx.x, h0 = blockIdx.y * 16, split = blockIdx.z;
@@ -182,7 +207,7 @@ __global__ __launch_bounds__(128) void attend_matrix_i8(const uint16_t* q, const
     for (int nt = 0; nt < 8; ++nt) value[nt] = (v8f){ 0 };
     const int begin = (int)((long)live * split / m.splits),
               end = (int)((long)live * (split + 1) / m.splits);
-    __syncthreads();
+    lds_barrier();
     for (int start = begin; start < end; start += 16) {
         if (tid < 16) {
             const int token = start + tid;
@@ -193,7 +218,7 @@ __global__ __launch_bounds__(128) void attend_matrix_i8(const uint16_t* q, const
             kscale[tid][0] = at >= 0 ? h2f(*(const uint16_t*)(kv + at + D)) : 0.0f;
             kscale[tid][1] = at >= 0 ? h2f(*(const uint16_t*)(kv + at + D + 2)) : 0.0f;
         }
-        __syncthreads();
+        lds_barrier();
         {
             /* Unconditional loads (an absent row reads row 0 and is zeroed after), all eight in
              * flight before the first wait. */
@@ -211,70 +236,70 @@ __global__ __launch_bounds__(128) void attend_matrix_i8(const uint16_t* q, const
                 *(uint4*)(keys + (flat >> 6) * 520 + (flat & 63) * 8) = part[j];
             }
         }
-        __syncthreads();
+        lds_barrier();
+        {
+            /* All 4 waves split K = 512 into 4x128 (8 WMMAs each): waves 0-1 cover half 0
+             * (columns 0-255) and waves 2-3 cover half 1 (columns 256-511). */
+            v8f dot = { 0 };
+            const int d0 = wave * 128;
+#pragma unroll
+            for (int d = 0; d < 128; d += 16)
+                dot = mma(frag(query, 520, 0, d0 + d, lane), frag(keys, 520, 0, d0 + d, lane), dot);
+            *(v8f*)&qk_part[wave][lane * 8] = dot;
+        }
+        lds_barrier();
         if (!wave) {
-            v8f dot0 = { 0 }, dot1 = { 0 };
-#pragma unroll
-            for (int d = 0; d < 256; d += 16)
-                dot0 = mma(frag(query, 520, 0, d, lane), frag(keys, 520, 0, d, lane), dot0);
-#pragma unroll
-            for (int d = 256; d < 512; d += 16)
-                dot1 = mma(frag(query, 520, 0, d, lane), frag(keys, 520, 0, d, lane), dot1);
+            const v8f dot0 =
+                *(const v8f*)&qk_part[0][lane * 8] + *(const v8f*)&qk_part[1][lane * 8];
+            const v8f dot1 =
+                *(const v8f*)&qk_part[2][lane * 8] + *(const v8f*)&qk_part[3][lane * 8];
+            const int col = lane & 15;
+            const bool ok = source[col] >= 0;
+            const float ks0 = kscale[col][0], ks1 = kscale[col][1];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const int head = (lane >> 4) * 8 + j, col = lane & 15;
-                score[head * 16 + col] =
-                    source[col] >= 0
-                        ? (dot0[j] * kscale[col][0] + dot1[j] * kscale[col][1]) * m.scale
-                        : -INFINITY;
+                const int head = (lane >> 4) * 8 + j;
+                score[head * 17 + col] =
+                    ok ? (dot0[j] * ks0 + dot1[j] * ks1) * m.scale : -INFINITY;
             }
-        }
-        __syncthreads();
-        if (tid < 16) {
-            float mx = maximum[tid];
-            for (int j = 0; j < 16; ++j) mx = fmaxf(mx, score[tid * 16 + j]);
-            const float a = isfinite(mx) ? expf(maximum[tid] - mx) : 1;
-            float den = denominator[tid] * a;
-            for (int j = 0; j < 16; ++j) {
-                const float p = isfinite(score[tid * 16 + j]) ? expf(score[tid * 16 + j] - mx) : 0;
+            wave_lds_barrier();
+            if (lane < 16) {
+                float mx = maximum[lane];
+                for (int j = 0; j < 16; ++j) mx = fmaxf(mx, score[lane * 17 + j]);
+                const float a = isfinite(mx) ? expf(maximum[lane] - mx) : 1;
+                float den = denominator[lane] * a;
+                for (int j = 0; j < 16; ++j) {
+                    const float sc = score[lane * 17 + j];
+                    const float p = isfinite(sc) ? expf(sc - mx) : 0;
 #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const float x = p * kscale[j][h];
-                    const uint16_t hi = f32_to_bf16(x);
-                    prob_hi[h][tid * 24 + j] = hi;
-                    prob_lo[h][tid * 24 + j] = f32_to_bf16(x - bf16_to_f32(hi));
+                    for (int h = 0; h < 2; ++h) {
+                        const float x = p * kscale[j][h];
+                        const uint16_t hi = f32_to_bf16(x);
+                        prob_hi[h][lane * 24 + j] = hi;
+                        prob_lo[h][lane * 24 + j] = f32_to_bf16(x - bf16_to_f32(hi));
+                    }
+                    den += p;
                 }
-                den += p;
+                maximum[lane] = mx;
+                denominator[lane] = den;
+                alpha[lane] = a;
             }
-            maximum[tid] = mx;
-            denominator[tid] = den;
-            alpha[tid] = a;
         }
-        /* Read before the in-place transpose overwrites keys. Query remains resident. */
-        uint16_t held[64];
-#pragma unroll
-        for (int j = 0; j < 64; ++j) {
-            const int flat = tid + j * 128;
-            held[j] = keys[(flat / 512) * 520 + flat % 512];
-        }
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < 64; ++j) {
-            const int flat = tid + j * 128;
-            keys[(flat % 512) * 16 + flat / 512] = held[j];
-        }
-        __syncthreads();
+        lds_barrier();
         const int half = wave >> 1;
         const auto hi = frag(prob_hi[half], 24, 0, 0, lane), lo = frag(prob_lo[half], 24, 0, 0, lane);
+        float al[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) al[j] = alpha[(lane >> 4) * 8 + j];
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
-            for (int j = 0; j < 8; ++j) value[nt][j] *= alpha[(lane >> 4) * 8 + j];
-            const auto v = frag(keys, 16, wave * 128 + nt * 16, 0, lane);
+            for (int j = 0; j < 8; ++j) value[nt][j] *= al[j];
+            /* Direct transposed read from [16][520] (stride 260 dwords, conflict-free). */
+            const auto v = fragT(keys, 520, wave * 128 + nt * 16, 0, lane);
             value[nt] = mma(hi, v, value[nt]);
             value[nt] = mma(lo, v, value[nt]);
         }
-        __syncthreads();
     }
 #pragma unroll
     for (int nt = 0; nt < 8; ++nt) {
@@ -298,9 +323,12 @@ __global__ __launch_bounds__(128) void attend_matrix_i8(const uint16_t* q, const
     }
 }
 
-/* libr4d's merge, unchanged: the splits' f32 partials under one max. */
-__global__ __launch_bounds__(128) void merge(const float* scratch, uint16_t* out, Meta m) {
-    const int lane = threadIdx.x & 31, head = blockIdx.y * 4 + (threadIdx.x >> 5), r = blockIdx.x;
+/* libr4d's merge, flattened to 1D grid to avoid gfx12 blockIdx.y (TTMP7) preemption leaks. */
+__global__ __launch_bounds__(128) void merge(const float* scratch, uint16_t* out, Meta m,
+                                             int hgroups) {
+    const int lane = threadIdx.x & 31;
+    const int r = (int)blockIdx.x / hgroups, hg = (int)blockIdx.x % hgroups;
+    const int head = hg * 4 + (threadIdx.x >> 5);
     if (head >= m.heads) return;
     const float* src = scratch + ((long)r * m.heads + head) * m.splits * PART;
     float max_score = -INFINITY;
@@ -310,7 +338,9 @@ __global__ __launch_bounds__(128) void merge(const float* scratch, uint16_t* out
     for (int s = 0; s < m.splits; ++s) {
         const float part_den = src[s * PART + D + 1];
         if (!(part_den > 0)) continue;
-        const float w = expf(src[s * PART + D] - max_score);
+        const float sm = src[s * PART + D];
+        const float w = isinf(max_score) ? ((max_score > 0.0f && sm == max_score) ? 1.0f : 0.0f)
+                                         : expf(sm - max_score);
         den += part_den * w;
 #pragma unroll
         for (int j = 0; j < 16; ++j) value[j] += src[s * PART + lane * 16 + j] * w;
@@ -365,6 +395,13 @@ __global__ __launch_bounds__(128) void attend_i6r(const uint16_t* q, const uint8
 #pragma unroll
         for (int j = 0; j < 16; ++j) score += query[j] * key[j];
         score = r4d_wave_sum(score) * m.scale;
+        if (score == -INFINITY && max_score == -INFINITY) continue;
+        if (score == INFINITY && max_score == INFINITY) {
+#pragma unroll
+            for (int j = 0; j < 16; ++j) value[j] += key[j];
+            den += 1.0f;
+            continue;
+        }
         const bool higher = score > max_score;
         const float weight = expf(higher ? max_score - score : score - max_score);
         if (higher) {
@@ -400,10 +437,12 @@ __global__ __launch_bounds__(128) void attend_i6r(const uint16_t* q, const uint8
     }
 }
 
-/* libr4d's merge over the f32 partials, then the one un-rotation of the joined (row, head) half. */
+/* libr4d's merge over the f32 partials, flattened to 1D grid, then the one un-rotation. */
 __global__ __launch_bounds__(128) void merge_i6r(const float* scratch, uint16_t* out, Meta m,
-                                                 int rot) {
-    const int lane = threadIdx.x & 31, head = blockIdx.y * 4 + (threadIdx.x >> 5), r = blockIdx.x;
+                                                 int rot, int hgroups) {
+    const int lane = threadIdx.x & 31;
+    const int r = (int)blockIdx.x / hgroups, hg = (int)blockIdx.x % hgroups;
+    const int head = hg * 4 + (threadIdx.x >> 5);
     if (head >= m.heads) return;
     const int rh = (rot >> (lane >> 4)) & 1;
     const float* src = scratch + ((long)r * m.heads + head) * m.splits * PART;
@@ -414,7 +453,9 @@ __global__ __launch_bounds__(128) void merge_i6r(const float* scratch, uint16_t*
     for (int s = 0; s < m.splits; ++s) {
         const float part_den = src[s * PART + D + 1];
         if (!(part_den > 0)) continue;
-        const float w = expf(src[s * PART + D] - max_score);
+        const float sm = src[s * PART + D];
+        const float w = isinf(max_score) ? ((max_score > 0.0f && sm == max_score) ? 1.0f : 0.0f)
+                                         : expf(sm - max_score);
         den += part_den * w;
 #pragma unroll
         for (int j = 0; j < 16; ++j) value[j] += src[s * PART + lane * 16 + j] * w;
@@ -466,12 +507,14 @@ extern "C" int rad_glm_mla_i8_launch(const RadArgs* a, RadStream stream) {
         const long jobs = q.shape[0] * heads / 16;
         splits = (int)std::min(64l, (64 + jobs - 1) / jobs);
         splits = (int)std::max(1l, std::min((long)splits, (bt.shape[1] * bs + 15) / 16));
-        if (!a->scratch || a->scratch_bytes < kMatrixScratch) splits = 1;
+        if (!a->scratch || ((uintptr_t)a->scratch & 3u) != 0 || a->scratch_bytes < kMatrixScratch)
+            splits = 1;
     } else {
         const long jobs = q.shape[0] * heads;
         splits = (int)std::min(16l, (256 + jobs - 1) / jobs);
         splits = (int)std::max(1l, std::min((long)splits, (bt.shape[1] * bs + 63) / 64));
-        if (!a->scratch || a->scratch_bytes < kScratch) splits = 1;
+        if (!a->scratch || ((uintptr_t)a->scratch & 3u) != 0 || a->scratch_bytes < kScratch)
+            splits = 1;
     }
     Meta m{ q.stride[0],  q.stride[1],     kv.stride[0],  kv.stride[2],
             bt.stride[0], bt.stride[1],    len.stride[0], o.stride[0],
@@ -486,9 +529,11 @@ extern "C" int rad_glm_mla_i8_launch(const RadArgs* a, RadStream stream) {
                             dim3(128), 0, (const uint16_t*)q.data, (const int8_t*)kv.data,
                             (const int*)bt.data, (const int*)len.data, (uint16_t*)o.data,
                             (float*)a->scratch, m);
-    if (rc == RAD_OK && splits > 1)
-        rc = R4D_EMIT(stream, merge, dim3(m.rows, (m.heads + 3) / 4), dim3(128), 0,
-                      (const float*)a->scratch, (uint16_t*)o.data, m);
+    if (rc == RAD_OK && splits > 1) {
+        const int hg = (m.heads + 3) / 4;
+        rc = R4D_EMIT(stream, merge, dim3((unsigned)(m.rows * hg)), dim3(128), 0,
+                      (const float*)a->scratch, (uint16_t*)o.data, m, hg);
+    }
     return rc;
 }
 
@@ -528,7 +573,7 @@ extern "C" int rad_glm_mla_i6r_launch(const RadArgs* a, RadStream stream) {
     const long jobs = q.shape[0] * heads;
     int splits = (int)std::min(16l, (256 + jobs - 1) / jobs);
     splits = (int)std::max(1l, std::min((long)splits, (bt.shape[1] * bs + 63) / 64));
-    if (!a->scratch || a->scratch_bytes < kScratch) splits = 1;
+    if (!a->scratch || ((uintptr_t)a->scratch & 3u) != 0 || a->scratch_bytes < kScratch) splits = 1;
     Meta m{ q.stride[0],  q.stride[1],     kv.stride[0],  kv.stride[2],
             bt.stride[0], bt.stride[1],    len.stride[0], o.stride[0],
             o.stride[1],  (int)q.shape[0], (int)heads,    (int)bt.shape[1],
@@ -537,8 +582,10 @@ extern "C" int rad_glm_mla_i6r_launch(const RadArgs* a, RadStream stream) {
     int rc = R4D_EMIT(stream, attend_i6r, dim3(m.rows, (m.heads + 3) / 4, m.splits), dim3(128), 0,
                       (const uint16_t*)q.data, (const uint8_t*)kv.data, (const int*)bt.data,
                       (const int*)len.data, (uint16_t*)o.data, (float*)a->scratch, m, rot);
-    if (rc == RAD_OK && splits > 1)
-        rc = R4D_EMIT(stream, merge_i6r, dim3(m.rows, (m.heads + 3) / 4), dim3(128), 0,
-                      (const float*)a->scratch, (uint16_t*)o.data, m, rot);
+    if (rc == RAD_OK && splits > 1) {
+        const int hg = (m.heads + 3) / 4;
+        rc = R4D_EMIT(stream, merge_i6r, dim3((unsigned)(m.rows * hg)), dim3(128), 0,
+                      (const float*)a->scratch, (uint16_t*)o.data, m, rot, hg);
+    }
     return rc;
 }

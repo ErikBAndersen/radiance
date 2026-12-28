@@ -1,5 +1,3 @@
-#include "rad_wan_vae.h"
-#include "rad_wan_dit.h"
 /* ref_video.cpp -- the video generator's ops around its decoder (docs/OPS.md, "Video
  * generation"): the denoised latent's patch rows unfolded to voxels, the tiles a video decoder
  * runs over, gathered from the latent and stitched back into frames, and the rotary positions of
@@ -15,6 +13,8 @@
 #include "ref_common.h"
 #include "ref_ops.h"
 #include "rad_philox.h"
+#include "rad_wan_dit.h"
+#include "rad_wan_vae.h"
 
 #include <algorithm>
 #include <vector>
@@ -25,6 +25,10 @@ namespace {
 
 inline int64_t ldi(const RadTensor* t, int64_t i) {
     return ld_int(t->dtype, t->data, offlin(t, i));
+}
+
+inline uint64_t seed0(const RadTensor* s) {
+    return (uint64_t)(uint32_t)ldi(s, 0) | ((uint64_t)(uint32_t)ldi(s, 1) << 32);
 }
 
 /* A space-separated list of floats, kept in f32: a video's latent and pixel statistics are f32
@@ -305,7 +309,7 @@ int ref_vtile_stitch(const RadArgs* a, RadStream) {
     };
     auto byte = [&](int64_t f, int64_t px, int64_t c, float v) {
         float p = v * stdv[(size_t)c] + mean[(size_t)c];
-        p = p < 0.0f ? 0.0f : (p > 1.0f ? 1.0f : p);
+        p = !(p > 0.0f) ? 0.0f : (p > 1.0f ? 1.0f : p);
         stt(y, rowoff(y, f * npx + px, 3) + c * laststride(y), p * 255.0f);
     };
     REF_PAR_FOR(npx * 3 * (fout + blend) * 4)
@@ -327,6 +331,286 @@ int ref_vtile_stitch(const RadArgs* a, RadStream) {
                 stt(prev, rowoff(prev, k * npx + px, 3) + c * laststride(prev), v);
             }
         }
+    }
+    return RAD_OK;
+}
+
+/* ------------------------------------------------------------------ the Sol decoder's ops */
+/* Sol-H3-VAE decodes each native 5-latent block whole: the block's (t, h, w) voxel rows in order,
+ * then the 4 register tokens and one zero token, through 24 blocks with window-local rotary
+ * positions (time normalised by the 5-latent block, space modulo the 16-wide window), and
+ * unpatchifies with the block's first 3 frames trimmed. */
+
+/* x [frames H W, n] (geom = (frames, H, W)) -> y [frames H W + 5, n]: the voxel rows in
+ * order, then reg's 4 rows, then one zero row. */
+int ref_sol_gather(const RadArgs* a, RadStream) {
+    if (!have(a, 4)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *reg = &a->t[1], *geom = &a->t[2], *y = &a->t[3];
+    const int64_t n = p_int(a, "n", 0);
+    if (n <= 0 || numel(geom) < 3) return RAD_E_SHAPE;
+    const int64_t frames = ldi(geom, 0), H = ldi(geom, 1), W = ldi(geom, 2);
+    if (frames <= 0 || H <= 0 || W <= 0) return RAD_E_SHAPE;
+    const int64_t vox = frames * H * W, rows = vox + 5;
+    const int64_t M = p_int(a, "M", 0);
+    if ((M > 0 && M < rows) || rows_of(x, n) < vox || rows_of(reg, n) < 4 || rows_of(y, n) < rows)
+        return RAD_E_SHAPE;
+    REF_PAR_FOR(rows * n)
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t yb = rowoff(y, r, n), ys = laststride(y);
+        if (r < vox) {
+            const int64_t xb = rowoff(x, r, n), xs = laststride(x);
+            for (int64_t c = 0; c < n; ++c) stt(y, yb + c * ys, ldt(x, xb + c * xs));
+        } else if (r < vox + 4) {
+            const int64_t rb = rowoff(reg, r - vox, n), rs = laststride(reg);
+            for (int64_t c = 0; c < n; ++c) stt(y, yb + c * ys, ldt(reg, rb + c * rs));
+        } else {
+            for (int64_t c = 0; c < n; ++c) stt(y, yb + c * ys, 0.0f);
+        }
+    }
+    return RAD_OK;
+}
+
+/* Rotary positions over one Sol block, from geom = (frames, H, W): token (t, i, j) gets
+ * f32(scale) * (2 (c + 0.5) / n - 1) per axis, window-local: time modulo the 5-latent block
+ * (shifted by `tshift` on odd layers), space modulo the `win`-wide window (shifted by `shift`
+ * on odd layers); the suffix rows get 0. y f32 [3, >= M], component-major at its own row pitch. */
+int ref_sol_pos3(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *geom = &a->t[0], *y = &a->t[1];
+    const int64_t win = p_int(a, "win", 16), shift = p_int(a, "shift", 0),
+                  tshift = p_int(a, "tshift", 0);
+    const float scale = p_f32(a, "scale", 1.0f);
+    if (win <= 0 || shift < 0 || tshift < 0 || numel(geom) < 3 || y->rank != 2 || y->shape[0] < 3)
+        return RAD_E_SHAPE;
+    const int64_t frames = ldi(geom, 0), H = ldi(geom, 1), W = ldi(geom, 2);
+    if (frames <= 0 || H <= 0 || W <= 0) return RAD_E_SHAPE;
+    const int64_t vox = frames * H * W, M = y->shape[1];
+    if (M <= 0) return RAD_E_SHAPE;
+    const int64_t rs = y->stride[0], cs = y->stride[1];
+    auto g = [](int64_t c, int64_t n) {
+        const float q = ((float)c + 0.5f) / (float)n;
+        return 2.0f * q - 1.0f;
+    };
+    REF_PAR_FOR(M * 3)
+    for (int64_t m = 0; m < M; ++m) {
+        float p[3] = { 0.0f, 0.0f, 0.0f };
+        if (m < vox) {
+            p[0] = scale * g((m / (H * W) + tshift) % 5, 5);
+            p[1] = scale * g(((m / W) % H + shift) % win, win);
+            p[2] = scale * g((m % W + shift) % win, win);
+        }
+        for (int c = 0; c < 3; ++c) stt(y, c * rs + m * cs, p[c]);
+    }
+    return RAD_OK;
+}
+
+/* The block's one attention segment: y = [0, frames H W + 5] i32, from geom. */
+int ref_sol_cu(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *geom = &a->t[0], *y = &a->t[1];
+    if (numel(geom) < 3 || numel(y) < 2 || y->dtype != RAD_I32) return RAD_E_SHAPE;
+    const int64_t frames = ldi(geom, 0), H = ldi(geom, 1), W = ldi(geom, 2);
+    if (frames <= 0 || H <= 0 || W <= 0) return RAD_E_SHAPE;
+    st_int(y->dtype, y->data, offlin(y, 0), 0);
+    st_int(y->dtype, y->data, offlin(y, 1), frames * H * W + 5);
+    return RAD_OK;
+}
+
+/* A Sol block's decoded rows unpatchified into frames, the block's first 3 frames trimmed:
+ * x [>= frames H W + 5, 3 pt scale scale] row (t, i, j), column
+ * c pt scale^2 + a scale^2 + b scale + d, is colour c of pixel (i scale + b, j scale + d) of
+ * block frame t pt + a; output frame k is block frame k + 3. geom = (frames, H, W); y u8
+ * [>= (frames pt - 3) H scale W scale, 3], bytes round(255 clamp(v std + mean, 0, 1)). */
+int ref_sol_stitch(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *geom = &a->t[1], *y = &a->t[2];
+    const int64_t S = p_int(a, "scale", 0), pt = p_int(a, "pt", 0);
+    std::vector<float> mean, stdv;
+    if (S <= 0 || pt < 4 || parse_f32_list(p_str(a, "mean", ""), &mean) != 3 ||
+        parse_f32_list(p_str(a, "std", ""), &stdv) != 3 || numel(geom) < 3 || y->dtype != RAD_U8)
+        return RAD_E_SHAPE;
+    const int64_t frames = ldi(geom, 0), H = ldi(geom, 1), W = ldi(geom, 2);
+    if (frames <= 0 || H <= 0 || W <= 0) return RAD_E_SHAPE;
+    const int64_t cols = 3 * pt * S * S, Hp = H * S, Wp = W * S, npx = Hp * Wp;
+    const int64_t fout = frames * pt - 3;
+    if (rows_of(x, cols) < frames * H * W + 5 || rows_of(y, 3) < fout * npx) return RAD_E_SHAPE;
+    REF_PAR_FOR(fout * npx * 3)
+    for (int64_t k = 0; k < fout; ++k) {
+        const int64_t fc = k + 3, t = fc / pt, sub = fc % pt;
+        for (int64_t px = 0; px < npx; ++px) {
+            const int64_t Y = px / Wp, X = px % Wp;
+            const int64_t row = (t * H + Y / S) * W + X / S;
+            for (int c = 0; c < 3; ++c) {
+                const int64_t col = (int64_t)c * pt * S * S + sub * S * S + (Y % S) * S + X % S;
+                const float v = ldt(x, rowoff(x, row, cols) + col * laststride(x));
+                float p = v * stdv[(size_t)c] + mean[(size_t)c];
+                p = !(p > 0.0f) ? 0.0f : (p > 1.0f ? 1.0f : p);
+                stt(y, rowoff(y, k * npx + px, 3) + c * laststride(y), p * 255.0f);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* A Sol native block's latent frames: the temporal window's size. */
+static const int64_t kSolBlock = 5;
+
+static void sol_band(int64_t i, int64_t win, int64_t shift, int64_t n, int64_t* lo, int64_t* hi) {
+    *lo = std::max<int64_t>(i * win - shift, 0);
+    *hi = std::min<int64_t>((i + 1) * win - shift, n);
+}
+
+/* A Sol block's tokens permuted into window-major order: windows of `win` x `win` latents
+ * (clipped at the frame's edges), ordered (time band, row band, column band), each window's
+ * tokens in (t, h, w) order. On odd layers the bands shift by `shift` (space) and `tshift`
+ * (time): band i covers [max(i win - shift, 0), min((i + 1) win - shift, n)). With `globals`
+ * set, each window segment ends with the 5 global rows from the tail of x. */
+int ref_sol_perm(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *geom = &a->t[1], *y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0), win = p_int(a, "win", 16), shift = p_int(a, "shift", 0);
+    const int64_t tshift = p_int(a, "tshift", 0);
+    const bool globals = p_int(a, "globals", 0) != 0;
+    if (n <= 0 || win <= 0 || shift < 0 || shift >= win || tshift < 0 || tshift >= kSolBlock ||
+        numel(geom) < 3)
+        return RAD_E_SHAPE;
+    const int64_t frames = ldi(geom, 0), H = ldi(geom, 1), W = ldi(geom, 2);
+    if (frames <= 0 || H <= 0 || W <= 0) return RAD_E_SHAPE;
+    const int64_t vox = frames * H * W;
+    const int64_t ntb = (frames + tshift + kSolBlock - 1) / kSolBlock;
+    const int64_t nbh = (H + shift + win - 1) / win, nbw = (W + shift + win - 1) / win;
+    if (rows_of(x, n) < vox + 5 ||
+        rows_of(y, n) < vox + (globals ? 5 * ntb * nbh * nbw : 0))
+        return RAD_E_SHAPE;
+    int64_t out = 0;
+    for (int64_t tb = 0; tb < ntb; ++tb) {
+        int64_t t0, t1;
+        sol_band(tb, kSolBlock, tshift, frames, &t0, &t1);
+        if (t1 <= t0) continue;
+        for (int64_t bi = 0; bi < nbh; ++bi) {
+            int64_t h0, h1;
+            sol_band(bi, win, shift, H, &h0, &h1);
+            for (int64_t bj = 0; bj < nbw; ++bj) {
+                int64_t w0, w1;
+                sol_band(bj, win, shift, W, &w0, &w1);
+                for (int64_t t = t0; t < t1; ++t)
+                    for (int64_t h = h0; h < h1; ++h)
+                        for (int64_t w = w0; w < w1; ++w, ++out) {
+                            const int64_t xb = rowoff(x, (t * H + h) * W + w, n), xs = laststride(x);
+                            const int64_t yb = rowoff(y, out, n), ys = laststride(y);
+                            for (int64_t c = 0; c < n; ++c) stt(y, yb + c * ys, ldt(x, xb + c * xs));
+                        }
+                if (globals)
+                    for (int64_t g = 0; g < 5; ++g, ++out) {
+                        const int64_t xb = rowoff(x, vox + g, n), xs = laststride(x);
+                        const int64_t yb = rowoff(y, out, n), ys = laststride(y);
+                        for (int64_t c = 0; c < n; ++c) stt(y, yb + c * ys, ldt(x, xb + c * xs));
+                    }
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* The inverse of sol_perm: window-major token rows back to (t, h, w) order. */
+int ref_sol_unperm(const RadArgs* a, RadStream) {
+    if (!have(a, 3)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *geom = &a->t[1], *y = &a->t[2];
+    const int64_t n = p_int(a, "n", 0), win = p_int(a, "win", 16), shift = p_int(a, "shift", 0);
+    const int64_t tshift = p_int(a, "tshift", 0);
+    const bool globals = p_int(a, "globals", 0) != 0;
+    if (n <= 0 || win <= 0 || shift < 0 || shift >= win || tshift < 0 || tshift >= kSolBlock ||
+        numel(geom) < 3)
+        return RAD_E_SHAPE;
+    const int64_t frames = ldi(geom, 0), H = ldi(geom, 1), W = ldi(geom, 2);
+    if (frames <= 0 || H <= 0 || W <= 0) return RAD_E_SHAPE;
+    const int64_t vox = frames * H * W;
+    const int64_t ntb = (frames + tshift + kSolBlock - 1) / kSolBlock;
+    const int64_t nbh = (H + shift + win - 1) / win, nbw = (W + shift + win - 1) / win;
+    if (rows_of(x, n) < vox + (globals ? 5 * ntb * nbh * nbw : 0) || rows_of(y, n) < vox)
+        return RAD_E_SHAPE;
+    int64_t in = 0;
+    for (int64_t tb = 0; tb < ntb; ++tb) {
+        int64_t t0, t1;
+        sol_band(tb, kSolBlock, tshift, frames, &t0, &t1);
+        if (t1 <= t0) continue;
+        for (int64_t bi = 0; bi < nbh; ++bi) {
+            int64_t h0, h1;
+            sol_band(bi, win, shift, H, &h0, &h1);
+            for (int64_t bj = 0; bj < nbw; ++bj) {
+                int64_t w0, w1;
+                sol_band(bj, win, shift, W, &w0, &w1);
+                for (int64_t t = t0; t < t1; ++t)
+                    for (int64_t h = h0; h < h1; ++h)
+                        for (int64_t w = w0; w < w1; ++w, ++in) {
+                            const int64_t xb = rowoff(x, in, n), xs = laststride(x);
+                            const int64_t yb = rowoff(y, (t * H + h) * W + w, n), ys = laststride(y);
+                            for (int64_t c = 0; c < n; ++c) stt(y, yb + c * ys, ldt(x, xb + c * xs));
+                        }
+                if (globals) in += 5;
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* The window cu boundaries for sol_perm's order: y i32 [n_windows + 1] of cumulative
+ * window sizes (each time band x clipped row band x clipped column band), from geom. */
+int ref_sol_wcu(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *geom = &a->t[0], *y = &a->t[1];
+    const int64_t win = p_int(a, "win", 16), shift = p_int(a, "shift", 0);
+    const int64_t tshift = p_int(a, "tshift", 0);
+    const bool globals = p_int(a, "globals", 0) != 0;
+    if (win <= 0 || shift < 0 || shift >= win || tshift < 0 || tshift >= kSolBlock ||
+        numel(geom) < 3 || y->dtype != RAD_I32)
+        return RAD_E_SHAPE;
+    const int64_t frames = ldi(geom, 0), H = ldi(geom, 1), W = ldi(geom, 2);
+    if (frames <= 0 || H <= 0 || W <= 0) return RAD_E_SHAPE;
+    const int64_t ntb = (frames + tshift + kSolBlock - 1) / kSolBlock;
+    const int64_t nbh = (H + shift + win - 1) / win, nbw = (W + shift + win - 1) / win;
+    if (numel(y) < ntb * nbh * nbw + 1) return RAD_E_SHAPE;
+    int64_t acc = 0, i = 0;
+    st_int(y->dtype, y->data, offlin(y, i++), 0);
+    for (int64_t tb = 0; tb < ntb; ++tb) {
+        int64_t t0, t1;
+        sol_band(tb, kSolBlock, tshift, frames, &t0, &t1);
+        if (t1 <= t0) continue;
+        for (int64_t bi = 0; bi < nbh; ++bi) {
+            int64_t h0, h1;
+            sol_band(bi, win, shift, H, &h0, &h1);
+            for (int64_t bj = 0; bj < nbw; ++bj) {
+                int64_t w0, w1;
+                sol_band(bj, win, shift, W, &w0, &w1);
+                acc += (t1 - t0) * (h1 - h0) * (w1 - w0) + (globals ? 5 : 0);
+                st_int(y->dtype, y->data, offlin(y, i++), acc);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
+/* A fused qkv row reordered from per-head [q|k|v] triples to global thirds [q;k;v]:
+ * input column h * 3 hd + p * hd + j (head h, part p, lane j) goes to output column
+ * p * n_head * hd + h * hd + j. x and y [>= M, 3 n_head hd] at their own row pitches. */
+int ref_sol_qkv_perm(const RadArgs* a, RadStream) {
+    if (!have(a, 2)) return RAD_E_INVAL;
+    const RadTensor *x = &a->t[0], *y = &a->t[1];
+    const int64_t hd = p_int(a, "head_dim", 0), nh = p_int(a, "n_head", 0);
+    if (hd <= 0 || nh <= 0 || x->rank < 2 || y->rank < 2) return RAD_E_SHAPE;
+    const int64_t n = 3 * nh * hd;
+    if (rows_of(x, n) < 1 || rows_of(y, n) < 1) return RAD_E_SHAPE;
+    const int64_t M = p_int(a, "M", 0);
+    if (M <= 0 || rows_of(x, n) < M || rows_of(y, n) < M) return RAD_E_SHAPE;
+    REF_PAR_FOR(M * n)
+    for (int64_t r = 0; r < M; ++r) {
+        const int64_t xb = rowoff(x, r, n), xs = laststride(x);
+        const int64_t yb = rowoff(y, r, n), ys = laststride(y);
+        for (int64_t h = 0; h < nh; ++h)
+            for (int64_t p = 0; p < 3; ++p)
+                for (int64_t j = 0; j < hd; ++j)
+                    stt(y, yb + (p * nh * hd + h * hd + j) * ys,
+                        ldt(x, xb + (h * 3 * hd + p * hd + j) * xs));
     }
     return RAD_OK;
 }
@@ -379,7 +663,7 @@ static int64_t idiv_floor(int64_t a, int64_t b) {
 }
 
 int ref_conv3d_ndhwc(const RadArgs* a, RadStream) {
-    if (a->n_t < 6 || !have(a, 4) || !t_in(a, 5)) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 6 || !have(a, 4) || !t_in(a, 5)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *b = &a->t[2], *geom = &a->t[3];
     const RadTensor *res = t_in(a, 4), *y = &a->t[5];
     const int64_t cin = p_int(a, "cin", 0), cout = p_int(a, "cout", 0);
@@ -417,6 +701,7 @@ int ref_conv3d_ndhwc(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     const int64_t xs = laststride(x), ys = laststride(y);
     const int64_t rs = res ? laststride(res) : 0;
+    const bool w_contig = rad_tensor_is_contiguous(w);
     const uint32_t dt = y->dtype;
     REF_PAR_FOR(orows * cout * cin * taps)
     for (int64_t r = 0; r < orows; ++r) {
@@ -439,12 +724,14 @@ int ref_conv3d_ndhwc(const RadArgs* a, RadStream) {
                         if (ix < 0 || ix >= W) continue;
                         const int64_t xb = rowoff(x, (tz * H + iy) * W + ix, cin);
                         const int64_t wb = o * cin * taps + (dz * k + kh) * k + kw;
-                        for (int64_t ci = 0; ci < cin; ++ci)
-                            acc += ldt(w, wb + ci * taps) * ldt(x, xb + ci * xs);
+                        for (int64_t ci = 0; ci < cin; ++ci) {
+                            const int64_t wo = wb + ci * taps;
+                            acc += ldt(w, w_contig ? wo : offlin(w, wo)) * ldt(x, xb + ci * xs);
+                        }
                     }
                 }
             }
-            const float v = acc + ldt(b, o);
+            const float v = acc + ldt(b, offlin(b, o));
             stt(y, yb + o * ys, res ? round_dt(dt, v) + ldt(res, rb + o * rs) : v);
         }
     }
@@ -467,7 +754,8 @@ int ref_conv3d_ndhwc(const RadArgs* a, RadStream) {
  * up to 1024 parts a group), which this implementation does not touch. y may be x: the statistics
  * are complete before any row is written, and each element is read before its own write. */
 int ref_group_norm(const RadArgs* a, RadStream) {
-    if (a->n_t < 6 || !have(a, 3) || !t_in(a, 4) || !t_in(a, 5)) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 6 || !have(a, 3) || !t_in(a, 4) || !t_in(a, 5))
+        return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *b = &a->t[2], *mod = t_in(a, 3);
     const RadTensor *st = &a->t[4], *y = &a->t[5];
     const int64_t n = p_int(a, "n", 0), G = p_int(a, "groups", 0);
@@ -512,7 +800,7 @@ int ref_group_norm(const RadArgs* a, RadStream) {
         for (int64_t c = 0; c < n; ++c) {
             const size_t g = (size_t)(c / cg);
             float v = (ldt(x, xb + c * xs) - mean[g]) * rstd[g];
-            v = v * ldt(w, c) + ldt(b, c);
+            v = v * ldt(w, offlin(w, c)) + ldt(b, offlin(b, c));
             if (mod) {
                 const float sc = 1.0f + ldt(mod, offlin(mod, c));
                 v = v * sc + ldt(mod, offlin(mod, n + c));
@@ -532,7 +820,8 @@ int ref_group_norm(const RadArgs* a, RadStream) {
  * then v = (x - mean) rstd w[c] + b[c] as group_norm's, rounded once into y. A masked row's output
  * is zero, and a segment with no kept row leaves its rows zero. y may be x. */
 int ref_seg_groupnorm(const RadArgs* a, RadStream) {
-    if (a->n_t < 6 || !have(a, 3) || !t_in(a, 3) || !t_in(a, 5)) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 6 || !have(a, 3) || !t_in(a, 3) || !t_in(a, 5))
+        return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *b = &a->t[2], *cu = &a->t[3];
     const RadTensor *mask = t_in(a, 4), *y = &a->t[5];
     const int64_t n = p_int(a, "n", 0);
@@ -541,11 +830,14 @@ int ref_seg_groupnorm(const RadArgs* a, RadStream) {
     const int64_t S = numel(cu) - 1;
     if (S <= 0) return RAD_E_SHAPE;
     const int64_t rows = rows_of(y, n);
-    if (rows <= 0 || rows_of(x, n) < rows) return RAD_E_SHAPE;
+    if (rows <= 0 || rows_of(x, n) < rows || (mask && numel(mask) < rows)) return RAD_E_SHAPE;
+    for (int64_t s = 0; s < S; ++s) {
+        const int64_t r0 = cu_at(cu, s), r1 = cu_at(cu, s + 1);
+        if (r0 < 0 || r1 < r0 || r1 > rows) return RAD_E_SHAPE;
+    }
     const int64_t xs = laststride(x), ys = laststride(y);
     for (int64_t s = 0; s < S; ++s) {
         const int64_t r0 = cu_at(cu, s), r1 = cu_at(cu, s + 1);
-        if (r1 < r0 || r1 > rows) return RAD_E_SHAPE;
         int64_t kept = 0;
         for (int64_t r = r0; r < r1; ++r)
             if (!mask || ld_int(mask->dtype, mask->data, offlin(mask, r)) != 0) ++kept;
@@ -574,7 +866,9 @@ int ref_seg_groupnorm(const RadArgs* a, RadStream) {
             const bool on = !mask || ld_int(mask->dtype, mask->data, offlin(mask, r)) != 0;
             for (int64_t c = 0; c < n; ++c) {
                 float v = 0.0f;
-                if (on && kept > 0) v = (ldt(x, xb + c * xs) - mn) * rs * ldt(w, c) + ldt(b, c);
+                if (on && kept > 0)
+                    v = (ldt(x, xb + c * xs) - mn) * rs * ldt(w, offlin(w, c)) +
+                        ldt(b, offlin(b, c));
                 stt(y, yb + c * ys, v);
             }
         }
@@ -601,6 +895,7 @@ int ref_tconv_dw(const RadArgs* a, RadStream) {
     const int64_t P = H * W, rows = T * P;
     if (rows_of(y, n) < rows || rows_of(x, n) < rows) return RAD_E_SHAPE;
     const int64_t xs = laststride(x), ys = laststride(y);
+    const bool w_contig = rad_tensor_is_contiguous(w);
     REF_PAR_FOR(rows * n * k)
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t t = r / P, p = r % P, yb = rowoff(y, r, n);
@@ -609,9 +904,11 @@ int ref_tconv_dw(const RadArgs* a, RadStream) {
             for (int64_t j = 0; j < k; ++j) {
                 const int64_t tz = t + j - k / 2;
                 if (tz < 0 || tz >= T) continue;
-                acc += ldt(w, c * k + j) * ldt(x, rowoff(x, tz * P + p, n) + c * xs);
+                const int64_t wo = c * k + j;
+                acc += ldt(w, w_contig ? wo : offlin(w, wo)) *
+                       ldt(x, rowoff(x, tz * P + p, n) + c * xs);
             }
-            stt(y, yb + c * ys, acc + ldt(b, c));
+            stt(y, yb + c * ys, acc + ldt(b, offlin(b, c)));
         }
     }
     return RAD_OK;
@@ -693,7 +990,7 @@ int ref_flow_renoise(const RadArgs* a, RadStream) {
     const int64_t rows = rows_of(x, n);
     if (rows <= 0) return RAD_E_SHAPE;
     const float s = ldt(sg, offlin(sg, 0)), oms = 1.0f - s;
-    const uint64_t sd = (uint64_t)(uint32_t)ldi(seed, 0) | ((uint64_t)(uint32_t)ldi(seed, 1) << 32);
+    const uint64_t sd = seed0(seed);
     const int64_t xs = laststride(x);
     REF_PAR_FOR(rows * n * 8)
     for (int64_t k = 0; k < rows; ++k) {
@@ -728,7 +1025,7 @@ int ref_cond_aug(const RadArgs* a, RadStream) {
     const int64_t rows = rows_of(x, n);
     if (rows <= 0) return RAD_E_SHAPE;
     const float av = (float)aug, omv = (float)(1.0 - aug);
-    const uint64_t sd = (uint64_t)(uint32_t)ldi(seed, 0) | ((uint64_t)(uint32_t)ldi(seed, 1) << 32);
+    const uint64_t sd = seed0(seed);
     const int64_t xs = laststride(x);
     REF_PAR_FOR(rows * n * 8)
     for (int64_t k = 0; k < rows; ++k) {

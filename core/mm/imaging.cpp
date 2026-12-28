@@ -95,135 +95,109 @@ void run_rows(int rows, const std::function<void(int)>& row) {
     row_pool_run(rows, 8, [&row](int64_t y) { row((int)y); }, 32);
 }
 
-}  /* namespace */
-
-static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out);
-
-void resize_lanczos_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
-    resize_rgba(src, w, h, false, out);
+template <int C>
+void resize_packed(const uint8_t* src, int iw, int ih, int w, int h, bool bilinear,
+                   std::vector<uint8_t>* out) {
+    const bool horiz = w != iw, vert = h != ih;
+    const Axis ax = horiz ? coeffs(iw, w, bilinear) : Axis{};
+    const Axis ay = vert ? coeffs(ih, h, bilinear) : Axis{};
+    /* Pick the smaller intermediate buffer when both axes resize (e.g., 16x65536 -> 65536x16),
+     * matching processor.cpp's resize_bicubic_aa_f32. */
+    const int y_first = vert ? ay.bounds[0] : 0;
+    const int y_last = vert ? (ay.bounds[(size_t)(h - 1) * 2] + ay.bounds[(size_t)(h - 1) * 2 + 1])
+                            : ih;
+    const int th = vert ? y_last - y_first : ih;
+    /* Keep Pillow's exact H-then-V pass order for all normal images (bit-for-bit parity); switch
+     * to V-then-H only when H-then-V would allocate an oversized (>64 MiB) intermediate that
+     * V-then-H shrinks (blocking tall->wide OOM amplification). */
+    const bool h_first = !vert || !horiz ||
+                         (int64_t)w * th * C <= (64ll << 20) ||
+                         (int64_t)w * th <= (int64_t)iw * h;
+    auto hpass = [&](const uint8_t* in_px, int in_w, int y_off, int rows,
+                     std::vector<uint8_t>* dst) {
+        dst->resize((size_t)w * (size_t)rows * C);
+        run_rows(rows, [&](int yy) {
+            for (int xx = 0; xx < w; ++xx) {
+                const int xmin = ax.bounds[(size_t)xx * 2], xn = ax.bounds[(size_t)xx * 2 + 1];
+                const int* k = &ax.kk[(size_t)xx * ax.ksize];
+                int s[C];
+                for (int c = 0; c < C; ++c) s[c] = 1 << (kPrecision - 1);
+                const uint8_t* p = in_px + ((size_t)(yy + y_off) * (size_t)in_w + xmin) * C;
+                for (int x = 0; x < xn; ++x)
+                    for (int c = 0; c < C; ++c) s[c] += (int)p[(size_t)x * C + c] * k[x];
+                uint8_t* o = dst->data() + ((size_t)yy * (size_t)w + xx) * C;
+                for (int c = 0; c < C; ++c) o[c] = clip8(s[c]);
+            }
+        });
+    };
+    auto vpass = [&](const uint8_t* in_px, int rw, int row0, std::vector<uint8_t>* dst) {
+        dst->resize((size_t)rw * (size_t)h * C);
+        run_rows(h, [&](int yy) {
+            const int ymin = ay.bounds[(size_t)yy * 2] - row0, yn = ay.bounds[(size_t)yy * 2 + 1];
+            const int* k = &ay.kk[(size_t)yy * ay.ksize];
+            for (int xx = 0; xx < rw; ++xx) {
+                int s[C];
+                for (int c = 0; c < C; ++c) s[c] = 1 << (kPrecision - 1);
+                for (int y = 0; y < yn; ++y) {
+                    const uint8_t* p = in_px + ((size_t)(y + ymin) * (size_t)rw + xx) * C;
+                    for (int c = 0; c < C; ++c) s[c] += (int)p[c] * k[y];
+                }
+                uint8_t* o = dst->data() + ((size_t)yy * (size_t)rw + xx) * C;
+                for (int c = 0; c < C; ++c) o[c] = clip8(s[c]);
+            }
+        });
+    };
+    if (h_first) {
+        if (horiz && vert) {
+            std::vector<uint8_t> tmp;
+            hpass(src, iw, y_first, th, &tmp);
+            vpass(tmp.data(), w, y_first, out);
+        } else if (horiz) {
+            hpass(src, iw, 0, ih, out);
+        } else {
+            vpass(src, iw, 0, out);
+        }
+    } else {
+        /* Vertical pass first: intermediate is [h, iw] instead of [th, w]. */
+        std::vector<uint8_t> tmp;
+        vpass(src, iw, 0, &tmp);
+        hpass(tmp.data(), iw, 0, h, out);
+    }
 }
 
-void resize_bilinear_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
-    resize_rgba(src, w, h, true, out);
-}
-
-static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out) {
+void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinear, FrameRGBA* out) {
+    if (!out) return;
     const int iw = src.w, ih = src.h;
-    if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0) {
+    if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0 ||
+        src.rgba.size() < (size_t)iw * (size_t)ih * 4) {
         out->w = 0; out->h = 0; out->rgba.clear();
         return;
     }
     /* Image.resize returns a copy at the same size. The premultiplied round trip below is not
      * lossless where alpha is below 255. */
     if (w == iw && h == ih) {
-        *out = src;
+        if (out != &src) *out = src;
         return;
     }
     /* RGBA -> RGBa: the colour premultiplied by the alpha */
-    std::vector<uint8_t> pre((size_t)iw * ih * 4);
+    std::vector<uint8_t> pre((size_t)iw * (size_t)ih * 4);
     run_rows(ih, [&](int y) {
         for (int x = 0; x < iw; ++x) {
-            const size_t i = (size_t)y * iw + x;
+            const size_t i = (size_t)y * (size_t)iw + x;
             const unsigned al = src.rgba[i * 4 + 3];
             for (int c = 0; c < 3; ++c) pre[i * 4 + c] = (uint8_t)muldiv255(src.rgba[i * 4 + c], al);
             pre[i * 4 + 3] = (uint8_t)al;
         }
     });
-    const bool horiz = w != iw, vert = h != ih;
-    const Axis ax = coeffs(iw, w, bilinear), ay = coeffs(ih, h, bilinear);
-    /* Pick the smaller intermediate buffer when both axes resize (e.g., 16x65536 -> 65536x16),
-     * matching processor.cpp's resize_bicubic_aa_f32. */
-    const int y_first = ay.bounds[0];
-    const int y_last = ay.bounds[(size_t)(h - 1) * 2] + ay.bounds[(size_t)(h - 1) * 2 + 1];
-    const int th = vert ? y_last - y_first : ih;
-    /* Keep Pillow's exact H-then-V pass order for all normal images (bit-for-bit parity); switch
-     * to V-then-H only when H-then-V would allocate an oversized (>64 MiB) intermediate that
-     * V-then-H shrinks (blocking tall->wide OOM amplification). */
-    const bool h_first = !vert || !horiz ||
-                         (int64_t)w * th * 4 <= (64ll << 20) ||
-                         (int64_t)w * th <= (int64_t)iw * h;
-    std::vector<uint8_t> tmp, res;
-    if (h_first) {
-        const uint8_t* rows = pre.data();
-        int rw = iw, row0 = 0;
-        if (horiz) {
-            const int off = vert ? y_first : 0;
-            tmp.assign((size_t)w * th * 4, 0);
-            run_rows(th, [&](int yy) {
-                for (int xx = 0; xx < w; ++xx) {
-                    const int xmin = ax.bounds[(size_t)xx * 2], xn = ax.bounds[(size_t)xx * 2 + 1];
-                    const int* k = &ax.kk[(size_t)xx * ax.ksize];
-                    int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
-                                 1 << (kPrecision - 1) };
-                    const uint8_t* p = pre.data() + ((size_t)(yy + off) * iw + xmin) * 4;
-                    for (int x = 0; x < xn; ++x)
-                        for (int c = 0; c < 4; ++c) s[c] += (int)p[(size_t)x * 4 + c] * k[x];
-                    for (int c = 0; c < 4; ++c) tmp[((size_t)yy * w + xx) * 4 + c] = clip8(s[c]);
-                }
-            });
-            rows = tmp.data();
-            rw = w;
-            row0 = vert ? y_first : 0;
-        }
-        if (vert) {
-            res.assign((size_t)rw * h * 4, 0);
-            run_rows(h, [&](int yy) {
-                const int ymin = ay.bounds[(size_t)yy * 2] - row0, yn = ay.bounds[(size_t)yy * 2 + 1];
-                const int* k = &ay.kk[(size_t)yy * ay.ksize];
-                for (int xx = 0; xx < rw; ++xx) {
-                    int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
-                                 1 << (kPrecision - 1) };
-                    for (int y = 0; y < yn; ++y) {
-                        const uint8_t* p = rows + ((size_t)(y + ymin) * rw + xx) * 4;
-                        for (int c = 0; c < 4; ++c) s[c] += (int)p[c] * k[y];
-                    }
-                    for (int c = 0; c < 4; ++c) res[((size_t)yy * rw + xx) * 4 + c] = clip8(s[c]);
-                }
-            });
-        } else {
-            res = horiz ? std::move(tmp) : std::move(pre);
-        }
-    } else {
-        /* Vertical pass first: intermediate is [h, iw] instead of [th, w]. */
-        tmp.assign((size_t)iw * h * 4, 0);
-        run_rows(h, [&](int yy) {
-            const int ymin = ay.bounds[(size_t)yy * 2], yn = ay.bounds[(size_t)yy * 2 + 1];
-            const int* k = &ay.kk[(size_t)yy * ay.ksize];
-            for (int xx = 0; xx < iw; ++xx) {
-                int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
-                             1 << (kPrecision - 1) };
-                for (int y = 0; y < yn; ++y) {
-                    const uint8_t* p = pre.data() + ((size_t)(y + ymin) * iw + xx) * 4;
-                    for (int c = 0; c < 4; ++c) s[c] += (int)p[c] * k[y];
-                }
-                for (int c = 0; c < 4; ++c) tmp[((size_t)yy * iw + xx) * 4 + c] = clip8(s[c]);
-            }
-        });
-        if (horiz) {
-            res.assign((size_t)w * h * 4, 0);
-            run_rows(h, [&](int yy) {
-                for (int xx = 0; xx < w; ++xx) {
-                    const int xmin = ax.bounds[(size_t)xx * 2], xn = ax.bounds[(size_t)xx * 2 + 1];
-                    const int* k = &ax.kk[(size_t)xx * ax.ksize];
-                    int s[4] = { 1 << (kPrecision - 1), 1 << (kPrecision - 1), 1 << (kPrecision - 1),
-                                 1 << (kPrecision - 1) };
-                    const uint8_t* p = tmp.data() + ((size_t)yy * iw + xmin) * 4;
-                    for (int x = 0; x < xn; ++x)
-                        for (int c = 0; c < 4; ++c) s[c] += (int)p[(size_t)x * 4 + c] * k[x];
-                    for (int c = 0; c < 4; ++c) res[((size_t)yy * w + xx) * 4 + c] = clip8(s[c]);
-                }
-            });
-        } else {
-            res = std::move(tmp);
-        }
-    }
+    std::vector<uint8_t> res;
+    resize_packed<4>(pre.data(), iw, ih, w, h, bilinear, &res);
     /* RGBa -> RGBA */
     out->w = w;
     out->h = h;
-    out->rgba.resize((size_t)w * h * 4);
+    out->rgba.resize((size_t)w * (size_t)h * 4);
     run_rows(h, [&](int y) {
         for (int x = 0; x < w; ++x) {
-            const size_t i = (size_t)y * w + x;
+            const size_t i = (size_t)y * (size_t)w + x;
             const unsigned al = res[i * 4 + 3];
             for (int c = 0; c < 3; ++c) {
                 const unsigned v = res[i * 4 + c];
@@ -235,30 +209,51 @@ static void resize_rgba(const FrameRGBA& src, int32_t w, int32_t h, bool bilinea
     });
 }
 
+}  /* namespace */
+
+void resize_lanczos_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
+    resize_rgba(src, w, h, false, out);
+}
+
+void resize_bilinear_rgba(const FrameRGBA& src, int32_t w, int32_t h, FrameRGBA* out) {
+    resize_rgba(src, w, h, true, out);
+}
+
 void resize_lanczos_rgb(const Frame& src, int32_t w, int32_t h, Frame* out) {
-    /* At alpha 255 the premultiply and the divide back are the identity. */
-    FrameRGBA pre;
-    pre.w = src.w;
-    pre.h = src.h;
-    pre.rgba.resize((size_t)src.w * src.h * 4);
-    for (size_t i = 0; i < (size_t)src.w * src.h; ++i) {
-        for (int c = 0; c < 3; ++c) pre.rgba[i * 4 + c] = src.rgb[i * 3 + c];
-        pre.rgba[i * 4 + 3] = 255;
+    if (!out) return;
+    if (out == &src) {
+        Frame tmp;
+        resize_lanczos_rgb(src, w, h, &tmp);
+        *out = std::move(tmp);
+        return;
     }
-    FrameRGBA post;
-    resize_lanczos_rgba(pre, w, h, &post);
-    out->w = post.w;
-    out->h = post.h;
-    out->rgb.resize((size_t)post.w * post.h * 3);
-    for (size_t i = 0; i < (size_t)post.w * post.h; ++i)
-        for (int c = 0; c < 3; ++c) out->rgb[i * 3 + c] = post.rgba[i * 4 + c];
+    const int iw = src.w, ih = src.h;
+    if (w <= 0 || h <= 0 || iw <= 0 || ih <= 0 ||
+        src.rgb.size() < (size_t)iw * (size_t)ih * 3) {
+        out->w = 0; out->h = 0; out->rgb.clear();
+        return;
+    }
+    if (w == iw && h == ih) {
+        *out = src;
+        return;
+    }
+    /* At alpha 255 the premultiply and divide-back are the identity, so Lanczos runs directly on
+     * packed 3-channel RGB without an RGBA round-trip. */
+    out->w = w;
+    out->h = h;
+    resize_packed<3>(src.rgb.data(), iw, ih, w, h, false, &out->rgb);
 }
 
 void composite_white(const FrameRGBA& src, Frame* out) {
+    if (!out) return;
+    if (src.w <= 0 || src.h <= 0 || src.rgba.size() < (size_t)src.w * (size_t)src.h * 4) {
+        out->w = 0; out->h = 0; out->rgb.clear();
+        return;
+    }
     out->w = src.w;
     out->h = src.h;
-    out->rgb.resize((size_t)src.w * src.h * 3);
-    for (size_t i = 0; i < (size_t)src.w * src.h; ++i) {
+    out->rgb.resize((size_t)src.w * (size_t)src.h * 3);
+    for (size_t i = 0; i < (size_t)src.w * (size_t)src.h; ++i) {
         const unsigned a = src.rgba[i * 4 + 3];
         for (int c = 0; c < 3; ++c) {
             const unsigned t = src.rgba[i * 4 + c] * a + 255u * (255u - a) + 128u;
@@ -270,12 +265,17 @@ void composite_white(const FrameRGBA& src, Frame* out) {
 /* transformers' Inkling2ImageProcessor.convert_to_rgb: alpha onto an 8-pixel checkerboard of 204
  * and 153, ((rgb a + bg (255 - a) + 127) // 255) in integers. */
 void composite_checkerboard(const FrameRGBA& src, Frame* out) {
+    if (!out) return;
+    if (src.w <= 0 || src.h <= 0 || src.rgba.size() < (size_t)src.w * (size_t)src.h * 4) {
+        out->w = 0; out->h = 0; out->rgb.clear();
+        return;
+    }
     out->w = src.w;
     out->h = src.h;
-    out->rgb.resize((size_t)src.w * src.h * 3);
+    out->rgb.resize((size_t)src.w * (size_t)src.h * 3);
     for (int32_t y = 0; y < src.h; ++y)
         for (int32_t x = 0; x < src.w; ++x) {
-            const size_t i = (size_t)y * src.w + x;
+            const size_t i = (size_t)y * (size_t)src.w + x;
             const int a = src.rgba[i * 4 + 3];
             const int bg = ((y / 8 + x / 8) % 2 == 0) ? 204 : 153;
             for (int c = 0; c < 3; ++c)

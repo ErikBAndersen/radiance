@@ -7,7 +7,11 @@
 #pragma once
 #include <hip/hip_runtime.h>
 
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h
+typedef short   v8bf __attribute__((ext_vector_type(8)));
+#else
 typedef __bf16 v8bf __attribute__((ext_vector_type(8)));
+#endif
 typedef float  v8f  __attribute__((ext_vector_type(8)));
 
 // Software f32 -> bf16 (gfx1201 has no convert). Round-half-away (u + 0x8000) is one add where
