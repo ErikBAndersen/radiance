@@ -50,7 +50,7 @@ struct GgufKV {
 struct GgufTensor {
     std::string name;
     uint32_t    ggml_type = 0;
-    uint32_t    n_dims = 0;
+    uint32_t    n_dims = 0;               /* of four stated, trailing 1s are not counted */
     int64_t     ne[4] = { 1, 1, 1, 1 };   /* GGUF is fixed at 4 dims, unused ones are 1 */
     uint64_t    offset = 0;
     uint64_t    bytes = 0;                /* computed from ne and the block geometry */

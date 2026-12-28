@@ -25,6 +25,12 @@ struct GTensor {
     std::vector<uint8_t> bytes;
 };
 
+/* `ts` as llama-quantize and gguf-split state them: all four dimensions, the unused ones 1. */
+inline std::vector<GTensor> four_dims(std::vector<GTensor> ts) {
+    for (GTensor& t : ts) t.ne.resize(4, 1);
+    return ts;
+}
+
 inline void put_bytes(std::string* b, const void* p, size_t n) { b->append((const char*)p, n); }
 inline void put_str(std::string* b, const std::string& s) {
     const uint64_t n = s.size();

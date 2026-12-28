@@ -340,6 +340,12 @@ int GgufFile::parse(bool require_tensor_alignment) {
                 return fail();
             }
         }
+        /* llama.cpp's own writer (llama-quantize, gguf-split) states all four dimensions of every
+         * tensor since its commit 70c67e1cf, a vector as [n, 1, 1, 1]. It used to leave the trailing
+         * 1s out, and four read as it wrote them then. A file that states fewer means them: its
+         * Python converter writes a one-row matrix as [n, 1]. */
+        if (ti.n_dims == 4)
+            while (ti.n_dims > 1 && ti.ne[ti.n_dims - 1] == 1) --ti.n_dims;
         if (!c.pod(&ti.ggml_type) || !c.pod(&ti.offset)) {
             RAD_ERR("gguf: %s: truncated type/offset for '%s'", path_.c_str(), ti.name.c_str());
             return fail();

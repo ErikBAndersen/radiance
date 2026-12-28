@@ -2270,6 +2270,28 @@ using ggufw::write_gguf;
 
 uint16_t h16(float v) { return rad_f32_to_f16(v); }
 
+/* The GGUF of `kvs` and `ts` with every tensor stated at four dimensions opens as `ck`, which was
+ * opened from the file that states each tensor's own: the same names, shapes, types and bytes. */
+void check_four_dims_open_alike(const Checkpoint& ck, const std::vector<GKv>& kvs,
+                                const std::vector<GTensor>& ts) {
+    const std::string path = fresh_dir() + "/four.gguf";
+    REQUIRE(write_gguf(path, kvs, ggufw::four_dims(ts)));
+    Checkpoint four;
+    int rc = -1;
+    const std::string log = stderr_of([&] { rc = four.open(path); });
+    if (rc != RAD_OK) ::radtest::fail(__FILE__, __LINE__, log);
+    REQUIRE_EQ(rc, RAD_OK);
+    REQUIRE_EQ(four.tensors().size(), ck.tensors().size());
+    for (const SrcTensor& a : ck.tensors()) {
+        const SrcTensor* b = four.find(a.name);
+        REQUIRE(b != nullptr);
+        CHECK(b->shape == a.shape);
+        CHECK_EQ(b->ggml, a.ggml);
+        REQUIRE_EQ(b->bytes, a.bytes);
+        CHECK(std::memcmp(b->data, a.data, (size_t)a.bytes) == 0);
+    }
+}
+
 /* Eight blocks of 32 (a [4, 64] tensor) of one legacy type, built from the format's definition:
  * block b has scale d_b and minimum m_b, and its element j the code q(b, j). `want` gets the
  * values the definition gives. */
@@ -2863,6 +2885,7 @@ TEST(a_qwen4exp_gguf_regroups_its_tiled_value_heads) {
         const int64_t p = (h % R) * hk + h / R;
         CHECK_EQ(((const float*)al->data)[h], std::log(1.0f + (float)p));
     }
+    check_four_dims_open_alike(ck, kvs, ts);
 
     /* A K-quant ssm_out (Hv = 8 heads of 32 columns under one 256-wide super-block a row) cannot
      * move a head's columns as bytes: where no decoder reads the type (q2_K here) it is refused,

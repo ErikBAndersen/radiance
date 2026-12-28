@@ -757,6 +757,34 @@ GgufBytes small_gguf() {
 
 }  /* namespace */
 
+/* llama-quantize and gguf-split state all four dimensions of every tensor, the unused ones as 1,
+ * where older ones left the trailing 1s out. Both spellings have one rank. A 1 before a dimension
+ * that is not 1 is kept, and so is a file's own [n, 1]: a matrix of one row. */
+TEST(a_gguf_tensor_stated_at_four_dimensions_has_its_own_rank) {
+    struct Case { std::vector<int64_t> stated; uint32_t rank; };
+    for (const Case& c : { Case{ { 32 }, 1 }, Case{ { 32, 1, 1, 1 }, 1 }, Case{ { 32, 1 }, 2 },
+                           Case{ { 8, 4 }, 2 }, Case{ { 8, 4, 1, 1 }, 2 }, Case{ { 1, 32, 1, 1 }, 2 },
+                           Case{ { 8, 4, 1 }, 3 }, Case{ { 4, 1, 8, 1 }, 3 },
+                           Case{ { 2, 2, 2, 4 }, 4 } }) {
+        GgufBytes f;
+        f.header(1, 0);
+        f.tensor(c.stated, 0, 32 * 4);
+        GgufFile g;
+        REQUIRE_EQ(f.open(&g), RAD_OK);
+        const GgufTensor& t = g.tensors().at(0);
+        CHECK_EQ(t.n_dims, c.rank);
+        CHECK_EQ(t.bytes, (uint64_t)(32 * 4));
+        for (size_t d = 0; d < 4; ++d)
+            CHECK_EQ(t.ne[d], d < c.stated.size() ? c.stated[d] : (int64_t)1);
+    }
+    GgufBytes one;                     /* a tensor of one value keeps one dimension */
+    one.header(1, 0);
+    one.tensor({ 1, 1, 1, 1 }, 0, 4);
+    GgufFile g;
+    REQUIRE_EQ(one.open(&g), RAD_OK);
+    CHECK_EQ(g.tensors().at(0).n_dims, 1u);
+}
+
 /* The reader hands out pointers into a mapping of the file, so a file cut short anywhere (a
  * partial download, a full disk) must be refused, never read past its end. Every prefix of a
  * well-formed file is one; under ASan an over-read in any of the reader's walks fails here. */
