@@ -14,7 +14,34 @@ Serving the file's own blocks gives the weights llama.cpp serves, so a fine-tune
 
 The pack's published release is 2.10.1-r0.1.0, for Radiance 2.10.1 and for llama and Qwen3 files. The release for 2.14.0, which adds Qwen4, is not out yet.
 
-[docs/GGUF.md](docs/GGUF.md) has the rest: what upstream accepted, what only the full fork does, and the branches.
+## What this work has added to Radiance
+
+61 pull requests from this repository are in upstream Radiance, 38 of them new in 2.14.0 (28 December 2026). 18 more are open. The GGUF work came first. Running the same file in two engines made it easy to see where the time goes, and much of what followed is speed.
+
+**In Radiance now**
+
+| model | change | result |
+|---|---|---|
+| NemoChonk-Nano 95B-A7B | the CPU computes experts that are not on the card ([#1552](https://codeberg.org/StillDeadcode/radiance/pulls/1552), opt-in), and starts on them earlier ([#1785](https://codeberg.org/StillDeadcode/radiance/pulls/1785)) | writes 46 to 56 % faster; then steps 7 to 10 % shorter |
+| Qwen4-35B-A3B, 8 bits | the same on a processor with AVX2 only ([#1551](https://codeberg.org/StillDeadcode/radiance/pulls/1551)) | 25 to 107 tok/s |
+| Muse Glimmer 1.5 30B | window attention for writing ([#1657](https://codeberg.org/StillDeadcode/radiance/pulls/1657)), chained 4-bit products ([#1760](https://codeberg.org/StillDeadcode/radiance/pulls/1760)), a 4-bit kernel for 17 to 32 rows ([#1801](https://codeberg.org/StillDeadcode/radiance/pulls/1801)) | about 10 % less GPU time a drafting cycle; 8 % faster at one request, 15 % at four; steps 20 % shorter at two |
+| Nemotron-Labs-Cascade-3 30B-A3B | new model ([#1609](https://codeberg.org/StillDeadcode/radiance/pulls/1609)) | 136 tok/s; reads prompts 1.9 times as fast as llama.cpp with its Q5_K_M file |
+| Ternary Bonsai 2.5 27B | new model ([#1747](https://codeberg.org/StillDeadcode/radiance/pulls/1747)) | 7.4 GiB; 52 tok/s, 80 to 114 with its MTP drafter |
+| `rad-convert` | AVX2 trellis search ([#1542](https://codeberg.org/StillDeadcode/radiance/pulls/1542)) | that step runs 12 times as fast |
+
+**Offered upstream, still open**
+
+| model | result |
+|---|---|
+| Muse Glimmer 1.5 30B, 4 bits | writes 62 to 76 % faster with four or eight requests ([#1871](https://codeberg.org/StillDeadcode/radiance/pulls/1871), which builds on [#1848](https://codeberg.org/StillDeadcode/radiance/pulls/1848)); reads prompts 5.5 % faster ([#1844](https://codeberg.org/StillDeadcode/radiance/pulls/1844)) |
+| Muse Glimmer 1.5 30B | reads long prompts up to 8 % faster ([#1847](https://codeberg.org/StillDeadcode/radiance/pulls/1847)); steps 4.5 % ([#1865](https://codeberg.org/StillDeadcode/radiance/pulls/1865)) and 3.5 % ([#1892](https://codeberg.org/StillDeadcode/radiance/pulls/1892)) shorter |
+| Cascade-3 30B-A3B | 142 to 172 tok/s ([#1853](https://codeberg.org/StillDeadcode/radiance/pulls/1853)) |
+| Qwen4-35B-A3B | steps 4.7 % shorter ([#1892](https://codeberg.org/StillDeadcode/radiance/pulls/1892)); writes 3 % faster with a drafter ([#1866](https://codeberg.org/StillDeadcode/radiance/pulls/1866)); steps 3 % shorter with eight requests ([#1875](https://codeberg.org/StillDeadcode/radiance/pulls/1875)) |
+| NemoChonk-Nano 95B-A7B | steps 3.9 % shorter ([#1852](https://codeberg.org/StillDeadcode/radiance/pulls/1852)) |
+
+Each figure is that pull request's own before and after, on the release it was written for, so they cannot simply be added up. All were measured on one R9700 in a PCIe 3.0 x16 slot of a machine with two Xeon E5-2698 v4. The CPU's share depends on the machine: on PCIe 5.0 another user measured 6 to 9 % from [#1552](https://codeberg.org/StillDeadcode/radiance/pulls/1552).
+
+[docs/GGUF.md](docs/GGUF.md) has the GGUF details: what upstream accepted, what only the full fork does, and the branches.
 
 ---
 
