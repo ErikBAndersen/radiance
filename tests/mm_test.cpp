@@ -36,12 +36,14 @@
 #include "mm/resample.h"
 #include "mm_golden.h"
 #include "rad_builder.h"
+#include "rad_core.h"
 #include "rad_plugin.h"
 #include "uocr_golden.h"
 #include "uocr_resample_golden.h"
 #include "../arch/unlimitedocr_bf16/rad_resample.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1439,6 +1441,83 @@ TEST(muse_reads_its_processor_from_the_container) {
              RAD_E_INVAL);
 }
 
+/* Muse Glimmer's processor reads no pixel band, so those flags are refused by name rather than
+ * accepted without effect, and --image-tokens is what bounds a picture. */
+TEST(muse_takes_a_token_cap_and_refuses_the_pixel_flags) {
+    std::string why;
+    for (int k = 0; k < 5; ++k) {
+        Config f;
+        if (k == 0) f.image_min_pixels = 1000;
+        if (k == 1) f.image_max_pixels = 1000000;
+        if (k == 2) f.video_min_pixels = 1000;
+        if (k == 3) f.video_max_pixels = 1000000;
+        if (k == 4) f.video_min_frames = 8;
+        VisionConfig c = muse_cfg();
+        why.clear();
+        CHECK_EQ(c.apply_size_flags(f, &why), RAD_E_INVAL);
+        CHECK(why.find("--image-tokens") != std::string::npos);
+    }
+    const auto rows = [&](const VisionConfig& c, int64_t* max_px) {
+        Processor p;
+        std::shared_ptr<Item> it;
+        if (p.init(c, one_tok) < 0 || p.image_from(frame(0, 2048, 2048), &it, &why) < 0) return -1;
+        *max_px = p.config().image_max_pixels;
+        return (int)it->n_rows();
+    };
+    int64_t max_px = 0;
+    CHECK_EQ(rows(muse_cfg(), &max_px), 4096);
+    Config f;
+    f.image_tokens = 1024;
+    f.video_max_frame_tokens = 64;
+    VisionConfig c = muse_cfg();
+    REQUIRE_EQ(c.apply_size_flags(f, &why), RAD_OK);
+    CHECK_OK(c.check(&why));
+    CHECK_EQ(c.max_frame_rows, 64);
+    CHECK_EQ(rows(c, &max_px), 1024);
+    CHECK_EQ(max_px, (int64_t)1024 * 28 * 28);
+    /* What start-up reports follows a cap one encoder pass lowers. */
+    VisionConfig small = muse_cfg();
+    small.max_patches = 2048;
+    CHECK_EQ(rows(small, &max_px), 22 * 22);     /* the largest square of at most 512 */
+    CHECK_EQ(max_px, (int64_t)512 * 28 * 28);
+}
+
+/* Pixtral sizes a picture by its longest edge; the pixel-band families take the flags as given. */
+TEST(the_size_flags_are_refused_or_applied_by_family) {
+    std::string why;
+    for (int k = 0; k < 3; ++k) {
+        Config f;
+        if (k == 0) f.image_min_pixels = 1000;
+        if (k == 1) f.image_max_pixels = 1000000;
+        if (k == 2) f.image_tokens = 256;
+        VisionConfig c;
+        c.family = Family::Pixtral;
+        c.pixtral_longest_edge = 1540;
+        why.clear();
+        CHECK_EQ(c.apply_size_flags(f, &why), RAD_E_INVAL);
+        CHECK(why.find("1540") != std::string::npos);
+        CHECK(why.find("--mm-max-patches") != std::string::npos);
+    }
+    Config f;
+    f.image_min_pixels = 1000;
+    f.image_max_pixels = 1000000;
+    f.video_min_pixels = 2000;
+    f.video_max_pixels = 2000000;
+    f.video_min_frames = 8;
+    f.video_max_frame_tokens = 64;
+    VisionConfig c;
+    REQUIRE_EQ(c.apply_size_flags(f, &why), RAD_OK);
+    CHECK_EQ(c.image_min_pixels, (int64_t)1000);
+    CHECK_EQ(c.image_max_pixels, (int64_t)1000000);
+    CHECK_EQ(c.video_min_pixels, (int64_t)2000);
+    CHECK_EQ(c.video_max_pixels, (int64_t)2000000);
+    CHECK_EQ(c.min_frames, 8);
+    CHECK_EQ(c.max_frame_rows, 64);
+    f.image_tokens = 256;
+    CHECK_EQ(c.apply_size_flags(f, &why), RAD_E_INVAL);
+    CHECK(why.find("--image-tokens") != std::string::npos);
+}
+
 TEST(muse_frames_are_sampled_as_the_reference_does) {
     for (const GoldMuseSample& g : kGoldMuseSample) {
         VideoInfo info{};
@@ -2236,6 +2315,17 @@ TEST(the_cohere_transcribe_front_end_is_the_references) {
      * number of rows. */
     for (int64_t i = (int64_t)kCohereFeKept * 128; i < (int64_t)it->pixels.size(); ++i)
         CHECK_EQ(it->pixels[(size_t)i], 0);
+    /* The rows are the ones the reference's attention mask keeps, ceil(real / 8): at a whole number
+     * of rows its subsampler returns one more, which it masks out everywhere. */
+    const struct { int samples; int32_t real, rows; } kRows[] = {
+        { 160320, 1002, 126 }, { 160000, 1000, 125 }, { 410880, 2568, 321 }, { 100, 0, 1 },
+    };
+    for (const auto& w : kRows) {
+        REQUIRE_EQ(p.audio_from(tone(w.samples), &it, &why), RAD_OK);
+        CHECK_EQ(it->valid, w.real);
+        CHECK_EQ(it->rows_h, w.rows);
+        CHECK_EQ(it->n_patch, (int64_t)w.rows * 8);
+    }
     /* Longer than the extractor's clip is refused, not cut. */
     CHECK_EQ(p.audio_from(std::vector<float>(35u * 16000u + 1u, 0.0f), &it, &why), RAD_E_INVAL);
 }
@@ -3189,6 +3279,870 @@ TEST(deepseek41_refuses_image_exceeding_merged_row_capacity) {
     CHECK_EQ(p.image_from(frame(0, 14, 98), &bad_it, &why), RAD_E_INVAL);
     CHECK(bad_it == nullptr);
     CHECK(!why.empty());
+}
+
+TEST(align_words_casefold_ctc_ties_logsigmoid_and_compact_equivalence) {
+    /* Full Unicode case-folding before alignment tokenization: ASCII S/K (which must not fold
+     * into U+017F / U+212A), sharp-s and capital sharp-s, Y-diaeresis, Turkish dotted I, Kelvin
+     * sign, long s, Cyrillic (which must not fold into U+1C80..U+1C86), Greek beta/final-sigma,
+     * and polytonic ypogegrammeni. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.tokens = {
+            "s", "k", "\xc3\xbf", "i", "\xcc\x87",
+            "\xd0\xb2", "\xd0\xb4", "\xd1\x81", "\xd1\x82", "\xd1\x8a",
+            "\xce\xb2", "\xcf\x83", "\xce\xb1", "\xce\xb9", "\xe2\x96\x81",
+        };
+        auto av = std::make_shared<Vocab>();
+        REQUIRE_EQ(av->load(std::move(vb)), RAD_OK);
+        Tokenizer at;
+        REQUIRE_EQ(at.init(av), RAD_OK);
+
+        const int32_t dim = 15, blank = 14, rows = 40;
+        const int32_t seq[] = {
+            0, 1, 0, blank, 0, blank, 0, blank, 0, 2, 3, 4, 1, 0, 5, 6, 7, 8, 9, 10, 11, 12, 13
+        };
+        mm::Item it;
+        it.n_seg = 1;
+        it.seg_rows = rows;
+        it.align_dim = dim;
+        it.align.assign((size_t)rows * (size_t)dim, rad_f32_to_bf16(-8.0f));
+        for (int32_t r = 0; r < rows; ++r) {
+            const int32_t lab = r < (int32_t)(sizeof(seq) / sizeof(seq[0])) ? seq[r] : blank;
+            it.align[(size_t)r * (size_t)dim + (size_t)lab] = rad_f32_to_bf16(4.0f);
+        }
+
+        mm::AlignConfig cfg;
+        cfg.hop = 160; cfg.rate = 16000; cfg.merge = 8; cfg.blank = blank;
+        const std::string transcript =
+            "S K \xc3\x9f \xe1\xba\x9e \xc5\xb8 \xc4\xb0 \xe2\x84\xaa \xc5\xbf "
+            "\xd0\x92\xd0\x94\xd0\xa1\xd0\xa2\xd0\xaa \xce\x92\xcf\x82 \xe1\xbe\xb3";
+        std::vector<mm::AlignWord> got;
+        std::string why;
+        REQUIRE_EQ(mm::align_words(it, transcript, RAD_ALIGN_WORDS_SPACE, rows * cfg.merge,
+                                   cfg, &at, nullptr, &got, &why), RAD_OK);
+        const char* want_words[] = {
+            "S", "K", "\xc3\x9f", "\xe1\xba\x9e", "\xc5\xb8", "\xc4\xb0", "\xe2\x84\xaa",
+            "\xc5\xbf", "\xd0\x92\xd0\x94\xd0\xa1\xd0\xa2\xd0\xaa", "\xce\x92\xcf\x82", "\xe1\xbe\xb3",
+        };
+        REQUIRE_EQ(got.size(), sizeof(want_words) / sizeof(want_words[0]));
+        for (size_t i = 0; i < got.size(); ++i) {
+            CHECK_EQ(got[i].text, std::string(want_words[i]));
+            CHECK(got[i].start >= 0.0 && got[i].end >= got[i].start);
+            if (i > 0) CHECK(got[i].start >= got[i - 1].end - 1e-9);
+        }
+
+        /* Null output and out-of-range blank id are rejected cleanly. */
+        CHECK_EQ(mm::align_words(it, transcript, RAD_ALIGN_WORDS_SPACE, rows * cfg.merge,
+                                 cfg, &at, nullptr, nullptr, &why), RAD_E_INVAL);
+        mm::AlignConfig bad_cfg = cfg;
+        bad_cfg.blank = dim;
+        CHECK_EQ(mm::align_words(it, transcript, RAD_ALIGN_WORDS_SPACE, rows * cfg.merge,
+                                 bad_cfg, &at, nullptr, &got, &why), RAD_E_SHAPE);
+    }
+
+    /* CTC transition tie-breaking (x1 == x2 > x0), spl == 2 frame splitting, logsigmoid with
+     * large negative boundary logits, 2-decimal rounding without a boundary head, and compact
+     * label-column log-softmax parity with extra distractor classes. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.tokens = { "a", "b", "\xe2\x96\x81" };
+        auto av = std::make_shared<Vocab>();
+        REQUIRE_EQ(av->load(std::move(vb)), RAD_OK);
+        Tokenizer at;
+        REQUIRE_EQ(at.init(av), RAD_OK);
+
+        auto fill_tie_item = [](mm::Item& it, int32_t dim) {
+            it.n_seg = 1;
+            it.seg_rows = 3;
+            it.align_dim = dim;
+            it.align.assign((size_t)3 * (size_t)dim, rad_f32_to_bf16(-1.5f));
+            const float base[3][3] = {
+                {   0.0f, -20.0f, -20.0f },
+                {   0.0f, -20.0f,   0.0f },
+                { -20.0f,   0.0f, -20.0f },
+            };
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    it.align[(size_t)r * (size_t)dim + (size_t)c] = rad_f32_to_bf16(base[r][c]);
+        };
+
+        mm::AlignConfig cfg;
+        cfg.hop = 160; cfg.rate = 16000; cfg.merge = 8; cfg.blank = 2;
+        std::vector<mm::AlignWord> got, got_wide;
+        std::string why;
+
+        mm::Item it3;
+        fill_tie_item(it3, 3);
+        REQUIRE_EQ(mm::align_words(it3, "a b", RAD_ALIGN_WORDS_SPACE, 24, cfg, &at, nullptr,
+                                   &got, &why), RAD_OK);
+        REQUIRE_EQ(got.size(), (size_t)2);
+        CHECK_NEAR(got[0].start, 0.00, 1e-9);
+        CHECK_NEAR(got[0].end,   0.08, 1e-9);
+        CHECK_NEAR(got[1].start, 0.16, 1e-9);
+        CHECK_NEAR(got[1].end,   0.24, 1e-9);
+
+        /* Adding 509 distractor logit columns exercises compact log-softmax column gathering
+         * while preserving exact CTC alignment. */
+        mm::Item it512;
+        fill_tie_item(it512, 512);
+        REQUIRE_EQ(mm::align_words(it512, "a b", RAD_ALIGN_WORDS_SPACE, 24, cfg, &at, nullptr,
+                                   &got_wide, &why), RAD_OK);
+        REQUIRE_EQ(got_wide.size(), got.size());
+        for (size_t i = 0; i < got.size(); ++i) {
+            CHECK_NEAR(got_wide[i].start, got[i].start, 1e-9);
+            CHECK_NEAR(got_wide[i].end,   got[i].end,   1e-9);
+        }
+
+        /* Boundary-absent path still rounds to 2 decimals. */
+        mm::AlignConfig hop_cfg = cfg;
+        hop_cfg.hop = 161;
+        REQUIRE_EQ(mm::align_words(it3, "a b", RAD_ALIGN_WORDS_SPACE, 24, hop_cfg, &at, nullptr,
+                                   &got, &why), RAD_OK);
+        REQUIRE_EQ(got.size(), (size_t)2);
+        CHECK_NEAR(got[0].end, 0.08, 1e-9);
+        for (const mm::AlignWord& w : got) {
+            CHECK_NEAR(w.start * 100.0, std::round(w.start * 100.0), 1e-9);
+            CHECK_NEAR(w.end   * 100.0, std::round(w.end   * 100.0), 1e-9);
+        }
+
+        /* Extreme negative boundary logits must stay finite in logsigmoid (no exp overflow). */
+        it3.bound_dim = 2;
+        it3.bound.assign(24 * 2, rad_f32_to_bf16(-1000.0f));
+        it3.bound[0 * 2 + 0]  = rad_f32_to_bf16(10.0f);
+        it3.bound[8 * 2 + 1]  = rad_f32_to_bf16(10.0f);
+        it3.bound[16 * 2 + 0] = rad_f32_to_bf16(10.0f);
+        it3.bound[23 * 2 + 1] = rad_f32_to_bf16(10.0f);
+        REQUIRE_EQ(mm::align_words(it3, "a b", RAD_ALIGN_WORDS_SPACE, 24, cfg, &at, nullptr,
+                                   &got, &why), RAD_OK);
+        REQUIRE_EQ(got.size(), (size_t)2);
+        for (const mm::AlignWord& w : got) {
+            CHECK(std::isfinite(w.start) && std::isfinite(w.end));
+            CHECK(w.start >= 0.0 && w.end >= w.start);
+        }
+        CHECK(got[1].start >= got[0].end - 1e-9);
+
+        /* Frame splitting (spl == 2): two repeated labels require 3 emission frames across 2 rows. */
+        mm::Item it_spl;
+        it_spl.n_seg = 1;
+        it_spl.seg_rows = 2;
+        it_spl.align_dim = 3;
+        const float spl_logits[2][3] = {
+            { 0.0f, -20.0f, 0.0f },
+            { 0.0f, -20.0f, 0.0f },
+        };
+        it_spl.align.resize(6);
+        for (int r = 0; r < 2; ++r)
+            for (int c = 0; c < 3; ++c)
+                it_spl.align[(size_t)r * 3 + (size_t)c] = rad_f32_to_bf16(spl_logits[r][c]);
+        REQUIRE_EQ(mm::align_words(it_spl, "a a", RAD_ALIGN_WORDS_SPACE, 16, cfg, &at, nullptr,
+                                   &got, &why), RAD_OK);
+        REQUIRE_EQ(got.size(), (size_t)2);
+        CHECK_NEAR(got[0].start, 0.00, 1e-9);
+        CHECK_NEAR(got[0].end,   0.04, 1e-9);
+        CHECK_NEAR(got[1].start, 0.08, 1e-9);
+        CHECK_NEAR(got[1].end,   0.16, 1e-9);
+    }
+}
+
+TEST(hyv4flash_video_accepts_encoded_clip_and_matches_video_from) {
+    if (!decoder_available()) SKIP("no media decoder in this build");
+    const char* keys[] = {
+        "model_type", "vision_config.num_hidden_layers", "vision_config.patch_size",
+        "vision_config.spatial_merge_size", "vision_config.temporal_patch_size",
+        "image_token_id", "video_token_id", "image_start_token_id", "image_end_token_id",
+        "video_start_token_id", "video_end_token_id",
+    };
+    const char* vals[] = {
+        "hy_v4_flash", "1", "16", "2", "1", "100", "101", "102", "103", "104", "105",
+    };
+    RadModelMeta m = meta_kv(keys, vals);
+    VisionConfig c;
+    std::string why;
+    REQUIRE_EQ(c.from_meta(m, &why), RAD_OK);
+    CHECK(c.family == Family::HyV4Flash);
+    c.max_patches = 4096;
+    c.max_video_patches = 65536;
+
+    Processor p;
+    REQUIRE_EQ(p.init(c, one_tok), RAD_OK);
+
+    const std::vector<uint8_t> b = media_file("red-h264.mp4");
+    REQUIRE(!b.empty());
+    std::shared_ptr<Item> from_bytes;
+    REQUIRE_EQ(p.video(b.data(), b.size(), &from_bytes, &why), RAD_OK);
+    REQUIRE(from_bytes != nullptr);
+    CHECK(from_bytes->kind == Kind::Video);
+    CHECK(from_bytes->n_seg >= 2);
+    REQUIRE(from_bytes->expand.size() >= 2u);
+    CHECK_EQ(from_bytes->expand.front(), c.tok_video_start);
+    CHECK_EQ(from_bytes->expand.back(), c.tok_video_end);
+
+    struct Args { double fps; int32_t lo, hi; };
+    Args a{ p.config().fps, p.config().min_frames, p.config().max_frames };
+    auto cb = [](const VideoInfo& info, const void* u) {
+        const Args* x = static_cast<const Args*>(u);
+        return sample_frames(info, x->fps, x->lo, x->hi);
+    };
+    Video v;
+    REQUIRE_EQ(decode_video(b.data(), b.size(), cb, &a, p.config().max_source_pixels, &v, &why),
+               RAD_OK);
+    std::shared_ptr<Item> from_video;
+    REQUIRE_EQ(p.video_from(v, &from_video, &why), RAD_OK);
+    REQUIRE(from_video != nullptr);
+    CHECK(from_bytes->pixels == from_video->pixels);
+    CHECK(from_bytes->expand == from_video->expand);
+    CHECK_EQ(from_bytes->key_hi, from_video->key_hi);
+    CHECK_EQ(from_bytes->key_lo, from_video->key_lo);
+}
+
+TEST(cohere_asr_dither_stays_finite_and_odd_frame_packed_fft_works) {
+    mm::AudioConfig c;
+    c.family = mm::AudioFamily::CohereAsr;
+    c.rate = 16000; c.frame_length = 400; c.hop = 160; c.fft = 512; c.n_mels = 128;
+    c.win_length = 400; c.dither = 1e-5; c.preemphasis = 0.97;
+    c.min_freq = 0.0; c.max_freq = 8000.0; c.mel_floor = std::ldexp(1.0, -24);
+    c.merge = 8; c.max_frames = 8 * 3500;
+    c.max_samples = 35 * 16000;
+    mm::Processor p;
+    std::string why;
+    REQUIRE_EQ(p.init_audio(c, &why), RAD_OK);
+
+    /* n = 244800 hits an MT19937 draw with top 25 bits set; low-24-bit uniform scaling must keep
+     * Box-Muller strictly inside (0, 1] so log(1 - u) never produces -inf / NaN. */
+    std::vector<float> clip(244800);
+    for (size_t i = 0; i < clip.size(); ++i)
+        clip[i] = 0.25f * std::sin(2.0f * 3.14159265358979f * 440.0f * (float)i / 16000.0f);
+    std::shared_ptr<mm::Item> it;
+    REQUIRE_EQ(p.audio_from(clip, &it, &why), RAD_OK);
+    REQUIRE(it != nullptr);
+    CHECK_EQ(it->valid, (int32_t)(244800 / 160));
+    float max_abs = 0.0f;
+    size_t nonfinite = 0;
+    for (uint16_t h : it->pixels) {
+        const float v = rad_bf16_to_f32(h);
+        if (!std::isfinite(v)) ++nonfinite;
+        else max_abs = std::max(max_abs, std::fabs(v));
+    }
+    CHECK_EQ(nonfinite, (size_t)0);
+    CHECK(max_abs > 1.0f);
+
+    /* Odd real-frame count (145), single frame (1), and zero real frames (0) exercise the unpaired
+     * tail and edge branches of the two-frame packed FFT and frame-major normalization. */
+    for (int n_samp : { 23296, 160, 80 }) {
+        std::vector<float> sub(clip.begin(), clip.begin() + n_samp);
+        std::shared_ptr<mm::Item> s_it;
+        REQUIRE_EQ(p.audio_from(sub, &s_it, &why), RAD_OK);
+        REQUIRE(s_it != nullptr);
+        const int32_t real = n_samp / 160;
+        CHECK_EQ(s_it->valid, real);
+        for (uint16_t h : s_it->pixels) CHECK(std::isfinite(rad_bf16_to_f32(h)));
+        for (size_t i = (size_t)real * 128; i < s_it->pixels.size(); ++i)
+            CHECK_EQ(s_it->pixels[i], (uint16_t)0);
+    }
+}
+
+TEST(inkling2_size_handles_extreme_aspect_ratios_and_never_upscales) {
+    const struct { int64_t h, w; int32_t factor; int64_t max_tok; } cases[] = {
+        { 1, 32768, 40, 100 }, { 32768, 1, 40, 100 }, { 10, 32768, 40, 100 },
+        { 32768, 10, 40, 100 }, { 2, 100000, 40, 50 },
+    };
+    for (const auto& tc : cases) {
+        int64_t oh = 0, ow = 0;
+        std::string why;
+        REQUIRE_EQ(inkling2_size(tc.h, tc.w, tc.factor, tc.max_tok, &oh, &ow, &why), RAD_OK);
+        CHECK(oh >= 1 && oh <= tc.h);
+        CHECK(ow >= 1 && ow <= tc.w);
+        const int64_t cells = ((oh + tc.factor - 1) / tc.factor) * ((ow + tc.factor - 1) / tc.factor);
+        CHECK(cells <= tc.max_tok);
+    }
+    int64_t oh = 0, ow = 0;
+    std::string why;
+    CHECK_EQ(inkling2_size(0, 100, 40, 100, &oh, &ow, &why), RAD_E_INVAL);
+    CHECK_EQ(inkling2_size(100, 100, 0, 100, &oh, &ow, &why), RAD_E_INVAL);
+    CHECK_EQ(inkling2_size(100, 100, 40, 0, &oh, &ow, &why), RAD_E_INVAL);
+}
+
+TEST(encoder_video_frame_cap_and_content_key_metadata_uniqueness) {
+    {
+        Processor p;
+        REQUIRE_EQ(p.init(qwen_cfg(), one_tok), RAD_OK);
+        const uint8_t dummy[8] = { 0 };
+        std::vector<Frame> frames;
+        std::string why;
+        CHECK_EQ(p.encoder_video(dummy, sizeof dummy, 16, 256, 0, &frames, &why), RAD_E_INVAL);
+        CHECK_EQ(p.encoder_video(dummy, sizeof dummy, 16, 256, -5, &frames, &why), RAD_E_INVAL);
+    }
+
+    /* Two all-zero Cohere clips of 1 vs 2 real frames stage the same 8-frame zero pixel buffer
+     * and geometry, differing only in Item::valid; their content keys must not collide. */
+    mm::AudioConfig c;
+    c.family = mm::AudioFamily::CohereAsr;
+    c.rate = 16000; c.frame_length = 400; c.hop = 160; c.fft = 512; c.n_mels = 128;
+    c.win_length = 400; c.dither = 0.0; c.preemphasis = 0.97;
+    c.min_freq = 0.0; c.max_freq = 8000.0; c.mel_floor = std::ldexp(1.0, -24);
+    c.merge = 8; c.max_frames = 8 * 3500; c.max_samples = 35 * 16000;
+    mm::Processor p;
+    std::string why;
+    REQUIRE_EQ(p.init_audio(c, &why), RAD_OK);
+    std::shared_ptr<mm::Item> a, b;
+    REQUIRE_EQ(p.audio_from(std::vector<float>(160, 0.0f), &a, &why), RAD_OK);
+    REQUIRE_EQ(p.audio_from(std::vector<float>(320, 0.0f), &b, &why), RAD_OK);
+    REQUIRE(a != nullptr && b != nullptr);
+    CHECK_EQ(a->grid_h, b->grid_h);
+    CHECK(a->pixels == b->pixels);
+    CHECK_EQ(a->valid, 1);
+    CHECK_EQ(b->valid, 2);
+    CHECK(a->key_hi != b->key_hi || a->key_lo != b->key_lo);
+}
+
+TEST(audio_config_validates_clip_seconds_fft_bounds_and_bin_stats) {
+    /* Cohere max_audio_clip_s preserves fractional seconds and rejects non-finite / out-of-range. */
+    {
+        const char* keys[] = {
+            "encoder_config.model_type", "processor.feature_extractor.sampling_rate",
+            "processor.feature_extractor.max_audio_clip_s",
+        };
+        const char* vals_ok[] = { "cohere_asr_v2_encoder", "16000", "10.5" };
+        mm::AudioConfig c;
+        std::string why;
+        REQUIRE_EQ(c.from_meta(meta_kv(keys, vals_ok), &why), RAD_OK);
+        CHECK_EQ(c.max_samples, (int64_t)168000);
+
+        for (const char* bad : { "nan", "-2.5", "0", "1e30" }) {
+            const char* vals_bad[] = { "cohere_asr_v2_encoder", "16000", bad };
+            mm::AudioConfig bc;
+            CHECK_EQ(bc.from_meta(meta_kv(keys, vals_bad), &why), RAD_E_INVAL);
+        }
+    }
+
+    /* Gemma 4 audio: extreme frame_length/fft_overdrive and non-positive/non-finite bin stats. */
+    {
+        const char* keys[] = {
+            "audio_config.model_type", "audio_token_id", "boa_token_id", "eoa_token_id",
+            "processor.feature_extractor.sampling_rate",
+            "processor.feature_extractor.frame_length",
+            "processor.feature_extractor.hop_length",
+            "processor.feature_extractor.feature_size",
+            "processor.feature_extractor.fft_overdrive",
+            "processor.feature_extractor.per_bin_stddev",
+        };
+        const char* vals_huge[] = {
+            "gemma4_audio", "1", "2", "3", "16000", "2000000000", "160", "2", "0", "1 1",
+        };
+        const char* vals_od[] = {
+            "gemma4_audio", "1", "2", "3", "16000", "1048576", "160", "2", "1", "1 1",
+        };
+        const char* vals_zero_std[] = {
+            "gemma4_audio", "1", "2", "3", "16000", "320", "160", "2", "0", "1 0",
+        };
+        const char* vals_neg_std[] = {
+            "gemma4_audio", "1", "2", "3", "16000", "320", "160", "2", "0", "1 -0.5",
+        };
+        std::string why;
+        mm::AudioConfig c;
+        CHECK_EQ(c.from_meta(meta_kv(keys, vals_huge), &why), RAD_E_INVAL);
+        CHECK_EQ(c.from_meta(meta_kv(keys, vals_od), &why), RAD_E_INVAL);
+        CHECK_EQ(c.from_meta(meta_kv(keys, vals_zero_std), &why), RAD_E_INVAL);
+        CHECK_EQ(c.from_meta(meta_kv(keys, vals_neg_std), &why), RAD_E_INVAL);
+    }
+
+    /* Direct init_audio also rejects non-finite bin_mean and non-positive/non-finite bin_std. */
+    {
+        mm::AudioConfig base;
+        base.rate = 16000; base.frame_length = 320; base.hop = 160; base.fft = 512;
+        base.n_mels = 2; base.min_freq = 0.0; base.max_freq = 8000.0; base.mel_floor = 1e-3;
+        base.tok_audio = 1; base.tok_start = 2; base.tok_end = 3;
+        base.merge = 4; base.max_frames = 3000;
+        std::string why;
+
+        mm::AudioConfig z = base;
+        z.bin_std = { 1.0, 0.0 };
+        mm::Processor p;
+        CHECK_EQ(p.init_audio(z, &why), RAD_E_INVAL);
+
+        mm::AudioConfig nf = base;
+        nf.bin_mean = { 0.0, (double)INFINITY };
+        CHECK_EQ(p.init_audio(nf, &why), RAD_E_INVAL);
+    }
+}
+
+TEST(unlimitedocr_non4_downsample_pixtral_extreme_aspect_and_defensive_guards) {
+    /* UnlimitedOcr with downsample == 2 must check and stage g + 2 columns rather than g + 4. */
+    {
+        VisionConfig c = uocr_cfg();
+        c.downsample = 2;
+        c.merge = 2;
+        c.base_size = 640;
+        c.image_size = 640;
+        c.tile = 640;
+        c.crop_mode = false;
+        c.max_patches = 40 * (40 + 2);   /* fits d = 2 (1680), would fail hardcoded 4 (1760) */
+        const int64_t f2 = (int64_t)c.factor() * c.factor();
+        c.image_min_pixels = c.video_min_pixels = f2;
+        c.image_max_pixels = c.video_max_pixels = (int64_t)640 * 640;
+
+        Processor p;
+        REQUIRE_EQ(p.init(c, no_tok, uocr_marker), RAD_OK);
+        std::shared_ptr<Item> it;
+        std::string why;
+        REQUIRE_EQ(p.image_from(frame(0, 64, 64), &it, &why), RAD_OK);
+        REQUIRE(it != nullptr);
+        REQUIRE_EQ(it->segments.size(), (size_t)2);
+        CHECK_EQ(it->segments[0].h, 40);
+        CHECK_EQ(it->segments[0].w, 42);
+        CHECK_EQ(it->expand.size(), (size_t)uocr_tokens(p.config(), ImageMode{}, 1, 1));
+    }
+
+    /* Pixtral with extreme aspect ratio where a side floors to 0 is rejected cleanly (matches
+     * official Pixtral processor contract). */
+    {
+        VisionConfig c;
+        c.family = Family::Pixtral;
+        c.patch = 14; c.merge = 2; c.temporal = 1;
+        c.pixtral_longest_edge = 1120;
+        c.tok_image = 10;
+        c.image_min_pixels = c.video_min_pixels = 28 * 28;
+        c.image_max_pixels = c.video_max_pixels = 1120 * 1120;
+        c.max_patches = 4096;
+        auto pixtral_tok = [](const std::string& s) -> int32_t {
+            if (s == "<image>") return 10;
+            if (s == "[IMG_BREAK]") return 11;
+            if (s == "[IMG_END]") return 12;
+            return -1;
+        };
+        Processor p;
+        REQUIRE_EQ(p.init(c, no_tok, pixtral_tok), RAD_OK);
+        for (const auto& sz : { std::pair{ 1, 1200 }, std::pair{ 1200, 1 } }) {
+            std::shared_ptr<Item> it;
+            std::string why;
+            CHECK_EQ(p.image_from(frame(0, sz.first, sz.second), &it, &why), RAD_E_INVAL);
+            CHECK(it == nullptr);
+        }
+    }
+
+    /* Resampler handles non-positive rates and null/empty arguments without dividing by zero. */
+    {
+        const float in[3] = { 1.0f, -2.0f, 3.0f };
+        for (const auto& r : { std::pair{ 0, 16000 }, std::pair{ 16000, 0 },
+                               std::pair{ -8000, 16000 } }) {
+            mm::Resampler rs(r.first, r.second);
+            std::vector<float> out;
+            rs.push(in, 3, &out);
+            rs.flush(&out);
+            REQUIRE_EQ(out.size(), (size_t)3);
+            CHECK_EQ(out[0], 1.0f);
+            CHECK_EQ(out[1], -2.0f);
+            CHECK_EQ(out[2], 3.0f);
+            rs.push(nullptr, 3, &out);
+            rs.push(in, 0, &out);
+            rs.push(in, 3, nullptr);
+            rs.flush(nullptr);
+        }
+    }
+
+    /* Item::coords with patch_raster=true & rows_h=0 and resize/composite invalid-dim guards. */
+    {
+        Item it;
+        it.kind = Kind::Image;
+        it.patch_raster = true;
+        it.n_seg = 1;
+        it.grid_h = 2; it.grid_w = 2;
+        it.rows_h = 0; it.rows_w = 0;
+        std::vector<int32_t> crd(4 * 4, -99);
+        it.coords(0, 4, crd.data());
+        CHECK_EQ(crd[0], 0); CHECK_EQ(crd[4], 0);
+        CHECK_EQ(crd[1], 0); CHECK_EQ(crd[5], 1);
+        CHECK_EQ(crd[2], 1); CHECK_EQ(crd[6], 0);
+        CHECK_EQ(crd[3], 1); CHECK_EQ(crd[7], 1);
+        it.coords(0, 0, nullptr);
+        it.coords(0, 4, nullptr);
+
+        Frame bad_f;
+        bad_f.w = 4; bad_f.h = 4;   /* empty rgb */
+        Frame f_out;
+        f_out.w = 9; f_out.h = 9; f_out.rgb = { 1, 2, 3 };
+        resize_bicubic(bad_f, 4, 4, &f_out);
+        CHECK(f_out.w == 0 && f_out.h == 0 && f_out.rgb.empty());
+        resize_bicubic(bad_f, 0, 4, nullptr);
+        resize_bicubic_torch(bad_f, 4, 4, &f_out);
+        CHECK(f_out.rgb.empty());
+        resize_lanczos_rgb(bad_f, 4, 4, &f_out);
+        CHECK(f_out.rgb.empty());
+        resize_lanczos_rgb(bad_f, 4, 4, nullptr);
+
+        std::vector<float> flt(12, 1.0f);
+        resize_area_cv(bad_f, 4, 4, &flt);
+        CHECK(flt.empty());
+        resize_area_cv(bad_f, 4, 4, nullptr);
+        flt.assign(12, 1.0f);
+        resize_bicubic_aa_f32(bad_f, 4, 4, &flt);
+        CHECK(flt.empty());
+        resize_bicubic_aa_f32(bad_f, 4, 4, nullptr);
+
+        FrameRGBA bad_rgba;
+        bad_rgba.w = 4; bad_rgba.h = 4;
+        FrameRGBA rgba_out;
+        rgba_out.w = 5; rgba_out.h = 5; rgba_out.rgba = { 1, 2, 3, 4 };
+        resize_lanczos_rgba(bad_rgba, 4, 4, &rgba_out);
+        CHECK(rgba_out.rgba.empty());
+        resize_lanczos_rgba(bad_rgba, 4, 4, nullptr);
+        composite_white(bad_rgba, &f_out);
+        CHECK(f_out.rgb.empty());
+        composite_white(bad_rgba, nullptr);
+        composite_checkerboard(bad_rgba, &f_out);
+        CHECK(f_out.rgb.empty());
+        composite_checkerboard(bad_rgba, nullptr);
+    }
+}
+
+TEST(media_and_mp4_validation_and_sws_reuse) {
+    /* open_restoration_clip with null why and empty input must never dereference null why. */
+    {
+        std::unique_ptr<FrameSource> clip;
+        int fn = 0, fd = 0;
+        const int rc = open_restoration_clip({}, 10, 64, 1 << 20, &clip, &fn, &fd, nullptr);
+        CHECK_EQ(rc, decoder_available() ? RAD_E_INVAL : RAD_E_UNSUPPORTED);
+    }
+    if (!decoder_available()) return;
+
+    std::string why;
+    {
+        std::vector<uint8_t> junk = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        std::unique_ptr<FrameSource> clip;
+        int fn = 0, fd = 0;
+        CHECK(open_restoration_clip(std::move(junk), 10, 64, 1 << 20, &clip, &fn, &fd,
+                                    nullptr) < 0);
+    }
+
+    /* Null output / invalid channel count / empty input guards on audio and image/video decode. */
+    {
+        std::vector<float> samples;
+        const std::vector<uint8_t> sound = wav(tone(16000, 0.05, 440.0, 0.5), 1, 16000);
+        CHECK_EQ(decode_audio(sound.data(), sound.size(), 16000, 1000, nullptr, &why), RAD_E_INVAL);
+        CHECK_EQ(decode_audio(nullptr, 0, 16000, 1000, &samples, &why), RAD_E_INVAL);
+        CHECK_EQ(decode_audio(sound.data(), sound.size(), 16000, 1000, &samples, &why, 0),
+                 RAD_E_INVAL);
+        CHECK_EQ(decode_audio(sound.data(), sound.size(), 16000, 1000, &samples, &why, 65),
+                 RAD_E_INVAL);
+
+        const std::vector<uint8_t> png = media_file("red.png");
+        CHECK_EQ(decode_image(png.data(), png.size(), 1 << 20, nullptr, &why), RAD_E_INVAL);
+        const std::vector<uint8_t> mp4 = media_file("red-h264.mp4");
+        Video v;
+        CHECK_EQ(decode_video(mp4.data(), mp4.size(), first_and_last, nullptr, 1 << 20, nullptr,
+                              &why), RAD_E_INVAL);
+        CHECK_EQ(decode_video(mp4.data(), mp4.size(), nullptr, nullptr, 1 << 20, &v, &why),
+                 RAD_E_INVAL);
+
+        /* FLV is excluded from the format whitelist. */
+        const uint8_t flv_hdr[] = { 'F', 'L', 'V', 0x01, 0x01, 0x00, 0x00, 0x00, 0x09,
+                                    0x00, 0x00, 0x00, 0x00 };
+        Frame f;
+        CHECK(decode_video(flv_hdr, sizeof flv_hdr, first_and_last, nullptr, 1 << 20, &v, &why) < 0);
+        CHECK(decode_image(flv_hdr, sizeof flv_hdr, 1 << 20, &f, &why) < 0);
+    }
+
+    /* Same-format PNG encode fast path (gray/RGB/RGBA) and multi-frame SwsScratch reuse. */
+    {
+        const std::vector<uint8_t> gray = pixels(5, 19, 23, 1);
+        std::vector<uint8_t> enc;
+        REQUIRE_EQ(encode_image(gray.data(), 23, 19, 1, "png", 0, &enc, &why), RAD_OK);
+        Frame dec;
+        REQUIRE_EQ(decode_image(enc.data(), enc.size(), 1 << 20, &dec, &why), RAD_OK);
+        CHECK_EQ(dec.w, 23);
+        CHECK_EQ(dec.h, 19);
+        for (size_t i = 0; i < gray.size(); ++i) {
+            CHECK_EQ(dec.rgb[i * 3 + 0], gray[i]);
+            CHECK_EQ(dec.rgb[i * 3 + 1], gray[i]);
+            CHECK_EQ(dec.rgb[i * 3 + 2], gray[i]);
+        }
+
+        const std::vector<uint8_t> mp4 = media_file("red-h264.mp4");
+        auto all_frames = [](const VideoInfo& info, const void*) {
+            std::vector<int64_t> idx;
+            for (int64_t i = 0; i < info.n_frames; ++i) idx.push_back(i);
+            return idx;
+        };
+        Video v;
+        REQUIRE_EQ(decode_video(mp4.data(), mp4.size(), all_frames, nullptr, 1 << 20, &v, &why),
+                   RAD_OK);
+        CHECK(v.frames.size() >= 2u);
+        for (const Frame& fr : v.frames) {
+            CHECK_EQ(fr.w, 64);
+            CHECK_EQ(fr.h, 64);
+            CHECK(is_red(fr));
+        }
+    }
+
+    /* Mp4Writer parameter and buffer validation. */
+    if (h264_roundtrip_available()) {
+        Mp4Writer bad;
+        CHECK_EQ(bad.open(64, 64, (int64_t)INT_MAX + 1, 1, 0, 0, &why), RAD_E_INVAL);
+        CHECK_EQ(bad.open(64, 64, 24, 1, 48000, -1, &why), RAD_E_INVAL);
+        CHECK_EQ(bad.open(64, 64, 24, 1, 48000, 65, &why), RAD_E_INVAL);
+        CHECK_EQ(bad.open(64, 64, 24, 1, 0, 1, &why), RAD_E_INVAL);
+
+        Mp4Writer mw;
+        REQUIRE_EQ(mw.open(64, 64, 24, 1, 48000, 2, &why), RAD_OK);
+        CHECK_EQ(mw.add_frames(nullptr, -1, &why), RAD_E_INVAL);
+        CHECK_EQ(mw.add_frames(nullptr, 1, &why), RAD_E_INVAL);
+        CHECK_EQ(mw.add_frames(nullptr, 0, &why), RAD_OK);
+        CHECK_EQ(mw.add_audio(nullptr, -1, &why), RAD_E_INVAL);
+        CHECK_EQ(mw.add_audio(nullptr, 1, &why), RAD_E_INVAL);
+        CHECK_EQ(mw.add_audio(nullptr, 0, &why), RAD_OK);
+        CHECK_EQ(mw.finish(nullptr, &why), RAD_E_INVAL);
+    }
+}
+
+TEST(safe_perf_equivalences_resizers_patchify_and_video_plans) {
+    /* 1. Direct 3-channel resize_lanczos_rgb must match 4-channel resize_lanczos_rgba at alpha=255
+     *    bit-for-bit across both axes, single-axis resizes, same-size, 1-px, and aliasing. */
+    {
+        const struct { int32_t iw, ih, ow, oh; } cases[] = {
+            { 67, 53, 31, 23 }, { 17, 13, 41, 37 }, { 47, 29, 19, 29 },
+            { 29, 47, 29, 19 }, { 19, 23, 19, 23 }, { 1, 1, 7, 5 },
+        };
+        int seed = 41;
+        for (const auto& c : cases) {
+            Frame src = frame(seed++, c.ih, c.iw);
+            FrameRGBA src_a;
+            src_a.w = src.w; src_a.h = src.h;
+            src_a.rgba.resize((size_t)src.w * (size_t)src.h * 4);
+            for (size_t i = 0; i < (size_t)src.w * (size_t)src.h; ++i) {
+                src_a.rgba[i * 4 + 0] = src.rgb[i * 3 + 0];
+                src_a.rgba[i * 4 + 1] = src.rgb[i * 3 + 1];
+                src_a.rgba[i * 4 + 2] = src.rgb[i * 3 + 2];
+                src_a.rgba[i * 4 + 3] = 255;
+            }
+            Frame got;
+            FrameRGBA ref;
+            resize_lanczos_rgb(src, c.ow, c.oh, &got);
+            resize_lanczos_rgba(src_a, c.ow, c.oh, &ref);
+            REQUIRE_EQ(got.w, ref.w);
+            REQUIRE_EQ(got.h, ref.h);
+            REQUIRE_EQ(got.rgb.size(), (size_t)c.ow * (size_t)c.oh * 3);
+            for (size_t i = 0; i < (size_t)c.ow * (size_t)c.oh; ++i) {
+                CHECK_EQ(got.rgb[i * 3 + 0], ref.rgba[i * 4 + 0]);
+                CHECK_EQ(got.rgb[i * 3 + 1], ref.rgba[i * 4 + 1]);
+                CHECK_EQ(got.rgb[i * 3 + 2], ref.rgba[i * 4 + 2]);
+            }
+            /* In-place aliasing (out == &src) produces identical output. */
+            Frame aliased = src;
+            resize_lanczos_rgb(aliased, c.ow, c.oh, &aliased);
+            CHECK(aliased.rgb == got.rgb);
+        }
+    }
+
+    /* 2. resize_area_cv cached horizontal-row upscaler and parallel integer-shrink path match the
+     *    direct reference formulas bit-for-bit. */
+    {
+        auto ref_area_linear = [](const Frame& src, int32_t dw, int32_t dh) {
+            const int32_t sw = src.w, sh = src.h;
+            const double scale_x = (double)sw / (double)dw, scale_y = (double)sh / (double)dh;
+            const double inv_x = 1.0 / scale_x, inv_y = 1.0 / scale_y;
+            std::vector<int> xo((size_t)dw), yo((size_t)dh);
+            std::vector<float> xf((size_t)dw), yf((size_t)dh);
+            for (int32_t dx = 0; dx < dw; ++dx) {
+                int sx = (int)std::floor(dx * scale_x);
+                float fx = (float)((dx + 1) - (sx + 1) * inv_x);
+                fx = fx <= 0.f ? 0.f : fx - (float)std::floor(fx);
+                if (sx >= sw - 1) { fx = 0.f; sx = sw - 1; }
+                xo[(size_t)dx] = sx; xf[(size_t)dx] = fx;
+            }
+            for (int32_t dy = 0; dy < dh; ++dy) {
+                int sy = (int)std::floor(dy * scale_y);
+                float fy = (float)((dy + 1) - (sy + 1) * inv_y);
+                fy = fy <= 0.f ? 0.f : fy - (float)std::floor(fy);
+                if (sy >= sh - 1) { fy = 0.f; sy = sh - 1; }
+                yo[(size_t)dy] = sy; yf[(size_t)dy] = fy;
+            }
+            auto S = [&](int sy, int sx, int c) {
+                return (float)src.rgb[((size_t)sy * (size_t)sw + (size_t)sx) * 3 + (size_t)c];
+            };
+            std::vector<float> out((size_t)dw * (size_t)dh * 3);
+            for (int32_t y = 0; y < dh; ++y) {
+                const int sy0 = std::min(yo[(size_t)y], sh - 1);
+                const int sy1 = std::min(sy0 + 1, sh - 1);
+                const float b1 = yf[(size_t)y], b0 = 1.f - b1;
+                for (int32_t x = 0; x < dw; ++x) {
+                    const int sx = xo[(size_t)x];
+                    const float a1 = xf[(size_t)x], a0 = 1.f - a1;
+                    for (int c = 0; c < 3; ++c) {
+                        const float r0 = sx + 1 < sw ? S(sy0, sx, c) * a0 + S(sy0, sx + 1, c) * a1
+                                                     : S(sy0, sx, c) * a0;
+                        const float r1 = sx + 1 < sw ? S(sy1, sx, c) * a0 + S(sy1, sx + 1, c) * a1
+                                                     : S(sy1, sx, c) * a0;
+                        out[((size_t)y * (size_t)dw + (size_t)x) * 3 + (size_t)c] = r0 * b0 + r1 * b1;
+                    }
+                }
+            }
+            return out;
+        };
+        for (const auto& sz : { std::pair{ std::pair{ 7, 5 }, std::pair{ 19, 17 } },
+                                std::pair{ std::pair{ 5, 1 }, std::pair{ 13, 9 } },
+                                std::pair{ std::pair{ 11, 7 }, std::pair{ 11, 23 } } }) {
+            const Frame src = frame(77, sz.first.second, sz.first.first);
+            std::vector<float> got;
+            resize_area_cv(src, sz.second.first, sz.second.second, &got);
+            const std::vector<float> ref = ref_area_linear(src, sz.second.first, sz.second.second);
+            CHECK(got == ref);
+        }
+
+        /* Exact integer downscale (fast path). */
+        const Frame src = frame(78, 24, 36);
+        std::vector<float> got;
+        resize_area_cv(src, 9, 8, &got);
+        REQUIRE_EQ(got.size(), (size_t)9 * 8 * 3);
+        const float k = 1.f / 12.f;
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 9; ++x)
+                for (int c = 0; c < 3; ++c) {
+                    float sum = 0.f;
+                    for (int sy = 0; sy < 3; ++sy)
+                        for (int sx = 0; sx < 4; ++sx)
+                            sum += (float)src.rgb[((size_t)(y * 3 + sy) * 36 + (size_t)(x * 4 + sx)) * 3 + (size_t)c];
+                    CHECK_EQ(got[((size_t)y * 9 + (size_t)x) * 3 + (size_t)c], sum * k);
+                }
+    }
+
+    /* 3. Scalar vs AVX2/parallel equivalence for patchify, patchify_muse, pack_raster_patches,
+     *    and hoisted ResizePlan/AaResizePlan multi-frame video pipelines. */
+    struct ScalarGuard { ~ScalarGuard() { mm_force_scalar(false); } } guard;
+    std::string why;
+
+    auto check_same_item = [&](const std::shared_ptr<Item>& a, const std::shared_ptr<Item>& b) {
+        REQUIRE(a != nullptr && b != nullptr);
+        CHECK_EQ(a->n_patch, b->n_patch);
+        CHECK(a->pixels == b->pixels);
+        CHECK(a->expand == b->expand);
+        CHECK_EQ(a->key_hi, b->key_hi);
+        CHECK_EQ(a->key_lo, b->key_lo);
+    };
+
+    /* QwenVL image + 4-frame video (patchify + ResizePlan). */
+    {
+        Processor p;
+        REQUIRE_EQ(p.init(qwen_cfg(), one_tok), RAD_OK);
+        const Frame img = frame(5, 97, 131);
+        std::shared_ptr<Item> a, b;
+        mm_force_scalar(true);
+        REQUIRE_EQ(p.image_from(img, &a, &why), RAD_OK);
+        mm_force_scalar(false);
+        REQUIRE_EQ(p.image_from(img, &b, &why), RAD_OK);
+        check_same_item(a, b);
+
+        Video v;
+        v.info.n_frames = 4; v.info.fps = 2.0; v.info.w = 97; v.info.h = 65;
+        for (int i = 0; i < 4; ++i) { v.index.push_back(i); v.frames.push_back(frame(i + 20, 65, 97)); }
+        mm_force_scalar(true);
+        REQUIRE_EQ(p.video_from(v, &a, &why), RAD_OK);
+        mm_force_scalar(false);
+        REQUIRE_EQ(p.video_from(v, &b, &why), RAD_OK);
+        check_same_item(a, b);
+    }
+
+    /* MuseGlimmer image + 4-frame video (patchify_muse + Lanczos ResizePlan). */
+    {
+        VisionConfig c;
+        c.family = Family::MuseGlimmer;
+        c.patch = 14; c.temporal = 2; c.merge = 2;
+        c.max_image_tokens = 256; c.max_frame_rows = 64;
+        c.max_frames = 8; c.fps = 2.0;
+        c.tok_image = 1; c.tok_video = 2; c.tok_start = 3; c.tok_end = 4;
+        c.tok_video_start = 5; c.tok_video_end = 6; c.tok_video_sep = 7;
+        c.max_patches = 4096; c.max_video_patches = 16384;
+        Processor p;
+        REQUIRE_EQ(p.init(c, one_tok), RAD_OK);
+        const Frame img = frame(6, 73, 101);
+        std::shared_ptr<Item> a, b;
+        mm_force_scalar(true);
+        REQUIRE_EQ(p.image_from(img, &a, &why), RAD_OK);
+        mm_force_scalar(false);
+        REQUIRE_EQ(p.image_from(img, &b, &why), RAD_OK);
+        check_same_item(a, b);
+
+        Video v;
+        v.info.n_frames = 4; v.info.fps = 2.0; v.info.w = 101; v.info.h = 73;
+        for (int i = 0; i < 4; ++i) { v.index.push_back(i); v.frames.push_back(frame(i + 30, 73, 101)); }
+        mm_force_scalar(true);
+        REQUIRE_EQ(p.video_from(v, &a, &why), RAD_OK);
+        mm_force_scalar(false);
+        REQUIRE_EQ(p.video_from(v, &b, &why), RAD_OK);
+        check_same_item(a, b);
+    }
+
+    /* Pixtral (pack_raster_patches with patch == 14, exercising AVX2 8-wide + 6-pixel tail). */
+    {
+        VisionConfig c;
+        c.family = Family::Pixtral;
+        c.patch = 14; c.merge = 2; c.temporal = 1;
+        c.pixtral_longest_edge = 224;
+        c.tok_image = 10;
+        c.image_min_pixels = c.video_min_pixels = 28 * 28;
+        c.image_max_pixels = c.video_max_pixels = 224 * 224;
+        c.max_patches = 4096;
+        auto pixtral_tok = [](const std::string& s) -> int32_t {
+            if (s == "<image>") return 10;
+            if (s == "[IMG_BREAK]") return 11;
+            if (s == "[IMG_END]") return 12;
+            return -1;
+        };
+        Processor p;
+        REQUIRE_EQ(p.init(c, no_tok, pixtral_tok), RAD_OK);
+        const Frame img = frame(7, 90, 130);
+        std::shared_ptr<Item> a, b;
+        mm_force_scalar(true);
+        REQUIRE_EQ(p.image_from(img, &a, &why), RAD_OK);
+        mm_force_scalar(false);
+        REQUIRE_EQ(p.image_from(img, &b, &why), RAD_OK);
+        check_same_item(a, b);
+    }
+
+    /* Radio 4-frame video (AaResizePlan hoisted across frames matches single-frame
+     * resize_bicubic_aa_f32 + normalization on both first and later tubelet segments). */
+    {
+        VisionConfig c = radio_cfg();
+        c.tok_image = 50; c.tok_video = 51;
+        c.max_patches = 4096; c.max_video_patches = 16384;
+        c.min_frames = 2; c.max_frames = 8; c.fps = 2.0;
+        const int64_t f2 = (int64_t)c.factor() * c.factor();
+        c.image_min_pixels = c.video_min_pixels = f2;
+        c.image_max_pixels = c.video_max_pixels = (int64_t)c.radio_max_patches * c.patch * c.patch;
+        auto radio_tok = [](const std::string& s) -> int32_t {
+            if (s == "<img>") return 52;
+            if (s == "</img>") return 53;
+            return -1;
+        };
+        Processor p;
+        REQUIRE_EQ(p.init(c, one_tok, radio_tok), RAD_OK);
+        Video v;
+        v.info.n_frames = 4; v.info.fps = 2.0; v.info.w = 83; v.info.h = 59;
+        for (int i = 0; i < 4; ++i) { v.index.push_back(i); v.frames.push_back(frame(i + 50, 59, 83)); }
+        std::shared_ptr<Item> it;
+        REQUIRE_EQ(p.video_from(v, &it, &why), RAD_OK);
+        REQUIRE(it != nullptr);
+        REQUIRE_EQ(it->n_seg, 2);
+        const int32_t W = it->grid_w * c.patch, H = it->grid_h * c.patch;
+        const int64_t seg_patches = (int64_t)it->seg_prefix + (int64_t)it->grid_h * it->grid_w;
+        for (int seg = 0; seg < 2; ++seg) {
+            std::vector<float> ref;
+            resize_bicubic_aa_f32(v.frames[(size_t)(seg * c.radio_tubelet)], W, H, &ref);
+            REQUIRE_EQ(ref.size(), (size_t)W * (size_t)H * 3);
+            const uint16_t* p0 = it->pixels.data() +
+                ((size_t)seg * (size_t)seg_patches + (size_t)it->seg_prefix) * (size_t)it->patch_dim;
+            for (int ch = 0; ch < 3; ++ch)
+                for (int y = 0; y < c.patch; ++y)
+                    for (int x = 0; x < c.patch; ++x) {
+                        const float u = ref[((size_t)y * (size_t)W + (size_t)x) * 3 + (size_t)ch];
+                        const uint16_t want = rad_f32_to_bf16((u / 255.0f - c.mean[ch]) / c.stdv[ch]);
+                        CHECK_EQ(p0[((size_t)ch * (size_t)c.patch + (size_t)y) * (size_t)c.patch + (size_t)x],
+                                 want);
+                    }
+        }
+    }
 }
 
 RAD_TEST_MAIN()

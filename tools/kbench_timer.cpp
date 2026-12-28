@@ -5,8 +5,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -405,6 +403,11 @@ double DeviceTimer::read_rate(const uint8_t* src, int64_t bytes, int64_t copies,
         sweep(sweep_bytes_);
         if (rad_stream_gate(s_, &gate) < 0) return -1;
         const int64_t room = rad_gate_room(s_) - kRoomMargin - kWarmUnits;
+        if (room <= 0) {
+            (void)rad_gate_open(gate);
+            return -1;
+        }
+        n = std::min(n, room);
         int rc = RAD_OK;
         for (int w = 0; w < kWarmUnits && rc >= 0; ++w) rc = read();
         (void)rad_event_record(ev_[kE0], s_);
@@ -432,7 +435,12 @@ void DeviceTimer::calibrate() {
             void* gate = nullptr;
             sweep(sweep_bytes_);
             if (rad_stream_gate(s_, &gate) < 0) break;
-            n = std::min<int64_t>(n, rad_gate_room(s_) - kRoomMargin - kWarmUnits);
+            const int64_t room = rad_gate_room(s_) - kRoomMargin - kWarmUnits;
+            if (room <= 0) {
+                (void)rad_gate_open(gate);
+                break;
+            }
+            n = std::min<int64_t>(n, room);
             int rc = RAD_OK;
             for (int w = 0; w < kWarmUnits; ++w) rc |= rad_memset_async(word_, w, 4, s_);
             (void)rad_event_record(ev_[kE0], s_);

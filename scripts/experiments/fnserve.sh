@@ -1,7 +1,7 @@
 #!/bin/sh
 # Start Qwen3.8-Flash-Next as a long-lived server: wait for /health, print the endpoints and exit
 # with the server still up. The default container is the production w4nl64-i8lm.rad, built by
-# data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe (scripts/convfn.sh).
+# data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe (scripts/experiments/convfn.sh).
 #
 # Context: --max-model-len reserves nothing per request; it sets the worst case the paged pool is
 # sized against. Under expert_tiered the routed experts keep on the card what the host pool cannot
@@ -31,7 +31,7 @@
 #     chunk (--checkpoint-interval 4096) is no faster: the larger arena costs more resident experts
 #     than the amortisation returns.
 #   - Co-running decoders queued behind a prefill finish sooner at 2048 than at 512, since the
-#     prefill does (scripts/fnconc.sh).
+#     prefill does (scripts/experiments/fnconc.sh).
 #   - The KV pool loses about 3% to the larger arena; two ~180K sessions still hit 99% with no
 #     evictions.
 #   - Decode step time rises about 0.6% at one stream (scripts/cstep2.sh) from the experts the

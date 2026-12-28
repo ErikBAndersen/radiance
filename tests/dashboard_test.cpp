@@ -189,7 +189,11 @@ void each_field_is_emitted(const std::set<std::string>& names, const json& o, co
  * provider's JSON, or a 501 naming the missing provider. */
 TEST(stats_carries_the_engine_the_requests_and_the_snapshot) {
     Dash d(false);
+    d.sched.m.step_ns_mixed = 2345678901LL;
+    d.sched.m.steps_mixed_completed = 3;
     const json s = d.get("/stats");
+    CHECK_EQ(s.value("step_ns_mixed", (int64_t)0), 2345678901LL);
+    CHECK_EQ(s.value("steps_mixed_completed", (int64_t)0), 3);
     CHECK_EQ(s.value("model", ""), std::string("dash"));
     CHECK_EQ(s.value("queue_cap", (int64_t)0), (int64_t)32);
     CHECK_EQ(s.value("in_flight", (int64_t)-1), (int64_t)0);

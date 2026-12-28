@@ -73,8 +73,8 @@ RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
       --disable-programs --disable-doc --disable-network --disable-autodetect --disable-everything \
       --disable-avdevice --disable-avfilter --enable-swresample \
       --enable-zlib --enable-libdav1d --enable-libwebp \
-      --enable-demuxer=mov,matroska,avi,mpegts,flv,ogg,gif,apng,image2pipe,image_png_pipe,image_jpeg_pipe,image_jpegls_pipe,image_jpegxl_pipe,image_webp_pipe,image_bmp_pipe,image_tiff_pipe,image_qoi_pipe,image_pgm_pipe,image_ppm_pipe,image_pbm_pipe,image_pam_pipe,image_gif_pipe,wav,w64,mp3,flac,aac,aiff \
-      --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg1video,mpeg2video,mjpeg,jpegls,png,apng,gif,webp,bmp,tiff,qoi,pgm,ppm,pbm,pam,pgmyuv,theora,vp3,flv,h263,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_alaw,pcm_mulaw,mp3float,mp2float,flac,vorbis,opus,aac \
+      --enable-demuxer=mov,matroska,avi,mpegts,ogg,gif,apng,image2pipe,image_png_pipe,image_jpeg_pipe,image_jpegls_pipe,image_jpegxl_pipe,image_webp_pipe,image_bmp_pipe,image_tiff_pipe,image_qoi_pipe,image_pgm_pipe,image_ppm_pipe,image_pbm_pipe,image_pam_pipe,image_gif_pipe,wav,w64,mp3,flac,aac,aiff \
+      --enable-decoder=h264,hevc,vp8,vp9,libdav1d,mpeg4,mpeg1video,mpeg2video,mjpeg,jpegls,png,apng,gif,webp,bmp,tiff,qoi,pgm,ppm,pbm,pam,pgmyuv,theora,vp3,h263,pcm_u8,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_s32be,pcm_f32le,pcm_f32be,pcm_f64le,pcm_alaw,pcm_mulaw,mp3float,mp2float,flac,vorbis,opus,aac \
       --enable-encoder=png,mjpeg,libwebp,libopenh264,aac --enable-muxer=mp4 --enable-libopenh264 \
       --enable-parser=h264,hevc,vp8,vp9,av1,mpeg4video,mpegvideo,mjpeg,png,gif,bmp,webp,vp3,qoi,pnm,h263,jpegxl,mpegaudio,flac,aac,vorbis,opus \
  && make -j"${JOBS:-$(nproc)}" \
@@ -136,8 +136,8 @@ RUN echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true; \
 FROM docker.io/rocm/dev-ubuntu-${UBUNTU_VERSION}:${ROCM_VERSION} AS build
 
 # g++-14 rather than the default 13: hipcc compiles device-side translation units against its
-# libstdc++, which is also the runtime image's. gawk: tools/ops_doc_check.sh uses gensub, which
-# mawk lacks. libdav1d7, libwebp7 and libopenh264-7 are the runtime libraries of the ffmpeg stage's
+# libstdc++, which is also the runtime image's. gawk provides GNU awk for build/test scripts.
+# libdav1d7, libwebp7 and libopenh264-7 are the runtime libraries of the ffmpeg stage's
 # AV1 decoder, WebP encoder and H.264 encoder; busybox-static goes into the runtime image.
 # libopenblas-dev: libquant's GPTQ factorises its Hessians through LAPACK where it finds OpenBLAS
 # (libquant/CMakeLists.txt); without it rad-convert's gptq rule runs single-threaded loops.
@@ -223,12 +223,13 @@ RUN --mount=type=cache,id=radiance-ccache,target=/ccache \
  && cmake --build /build ${JOBS:+-j${JOBS}} \
  && ccache -s \
  && DESTDIR=/stage cmake --install /build \
- && mkdir -p /stage/opt/radiance/share/radiance/recipes \
- && cp data/recipes/*.recipe /stage/opt/radiance/share/radiance/recipes/ \
  && find /build -name '*.o' \
       ! -path '/build/libr4d/CMakeFiles/libr4d.dir/r4d_hc_bf16.hip.o' \
       ! -path '/build/libgeneric/CMakeFiles/libgeneric.dir/*.hip.o' \
-      -delete
+      -delete \
+ && find /build -name '*.a' -delete \
+ && find /build/tests -maxdepth 1 -type f -executable -exec sh -c \
+      'for f; do od -An -tx1 -N4 "$f" | tr -d "[:space:]" | grep -qx 7f454c46 && strip --strip-debug "$f"; done' _ {} +
 
 # ------------------------------------------------------------------------------------------- test
 FROM build AS test
@@ -286,7 +287,7 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
     mkdir -p $L $R/lib64 $R/usr/bin $R/bin $R/etc/ssl/certs $R/data $R/tmp; \
     chmod 1777 $R/tmp; \
     cp -a /stage/opt/radiance $R/opt/; \
-    elves=$(find $R/opt/radiance -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print); \
+    elves=$(find $R/opt/radiance -type f -exec sh -c 'od -An -tx1 -N4 "$1" | tr -d "[:space:]" | grep -qx 7f454c46' _ {} \; -print); \
     strip --strip-unneeded $elves; \
     libs=$(for f in $elves /usr/bin/curl /usr/bin/jq /opt/rocm/lib/libamd_comgr.so.3; do ldd "$f"; done \
            | awk '/=> \//{print $3} /^\t\/lib64\//{print $1}' | grep -v "^$R/" | sort -u); \
@@ -301,7 +302,7 @@ RUN set -e; R=/rootfs; L=$R/usr/lib/x86_64-linux-gnu; \
     cp /etc/ssl/certs/ca-certificates.crt $R/etc/ssl/certs/; \
     sh /src/docker/licenses.sh $R $libs /opt/rocm/lib/libamd_comgr.so.3 /bin/busybox \
       /usr/bin/curl /usr/bin/jq /usr/share/ca-certificates/mozilla; \
-    for f in $(cd $R && find opt/radiance usr/lib -type f -exec sh -c 'head -c4 "$1" | grep -q ELF' _ {} \; -print) \
+    for f in $(cd $R && find opt/radiance usr/lib -type f -exec sh -c 'od -An -tx1 -N4 "$1" | tr -d "[:space:]" | grep -qx 7f454c46' _ {} \; -print) \
              usr/bin/curl usr/bin/jq; do \
       out=$(chroot $R /lib64/ld-linux-x86-64.so.2 --list "/$f" 2>&1) || { echo "$f: $out" >&2; exit 1; }; \
       if echo "$out" | grep -q 'not found'; then echo "$f: $out" >&2; exit 1; fi; \

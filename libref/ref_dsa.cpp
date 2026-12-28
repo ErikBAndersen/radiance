@@ -7,6 +7,32 @@
 #include <cmath>
 using namespace ref;
 
+namespace {
+
+/* Unnormalised FWHT, BF16-rounded 1/sqrt(n) scaling, and power-of-two E4M3 quantisation. */
+float dsa_had_e4m3(float* v, int64_t n, const RadTensor* q, int64_t qb, int64_t qs,
+                   const RadTensor* s, int64_t sb) {
+    fwht(v, n);
+    float am = 1e-4f;
+    const float norm = 1.0f / std::sqrt((float)n);
+    for (int64_t d = 0; d < n; ++d) {
+        v[d] = bf16_to_f32(f32_to_bf16(v[d] * norm));
+        am = std::max(am, std::fabs(v[d]));
+    }
+    if (!std::isfinite(am)) am = 3.402823466e38f;
+    int exponent = 0;
+    const float fraction = std::frexp(am * (1.0f / 448.0f), &exponent);
+    const float sc = std::ldexp(1.0f, exponent - (fraction == 0.5f));
+    stt(s, sb, sc);
+    for (int64_t d = 0; d < n; ++d) {
+        const float qv = v[d] / sc;
+        stt(q, qb + d * qs, std::isnan(qv) ? qv : std::clamp(qv, -448.0f, 448.0f));
+    }
+    return sc;
+}
+
+}  // namespace
+
 int ref_dsa_query(const RadArgs* a, RadStream) {
     if (!have(a, 3)) return RAD_E_INVAL;
     RadTensor x = a->t[0];
@@ -24,30 +50,11 @@ int ref_dsa_query(const RadArgs* a, RadStream) {
         s.shape[0] != x.shape[0] || s.shape[1] != 1)
         return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || q.dtype != RAD_F8E4M3 || s.dtype != RAD_F32) return RAD_E_DTYPE;
-    if (!x.data || !q.data || !s.data) return RAD_E_INVAL;
-#pragma omp parallel for schedule(static)
+    REF_PAR_FOR(x.shape[0] * n)
     for (int64_t r = 0; r < x.shape[0]; ++r) {
         float v[256];
         for (int64_t d = 0; d < n; ++d) v[d] = ldt(&x, r * x.stride[0] + d * x.stride[1]);
-        for (int64_t h = 1; h < n; h *= 2)
-            for (int64_t i = 0; i < n; i += 2 * h)
-                for (int64_t j = 0; j < h; ++j) {
-                    const float lo = v[i + j], hi = v[i + j + h];
-                    v[i + j] = lo + hi;
-                    v[i + j + h] = lo - hi;
-                }
-        float am = 1e-4f;
-        const float norm = 1.0f / std::sqrt((float)n);
-        for (int64_t d = 0; d < n; ++d) {
-            v[d] = bf16_to_f32(f32_to_bf16(v[d] * norm));
-            am = std::max(am, std::fabs(v[d]));
-        }
-        int exponent = 0;
-        const float fraction = std::frexp(am * (1.0f / 448.0f), &exponent);
-        const float sc = std::ldexp(1.0f, exponent - (fraction == 0.5f));
-        stt(&s, r * s.stride[0], sc);
-        for (int64_t d = 0; d < n; ++d)
-            stt(&q, r * q.stride[0] + d * q.stride[1], std::clamp(v[d] / sc, -448.0f, 448.0f));
+        dsa_had_e4m3(v, n, &q, r * q.stride[0], q.stride[1], &s, r * s.stride[0]);
     }
     return RAD_OK;
 }
@@ -61,29 +68,25 @@ int ref_dsa_query_i8(const RadArgs* a, RadStream) {
         s.shape[0] != x.shape[0] || s.shape[1] != 1)
         return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || q.dtype != RAD_I8 || s.dtype != RAD_F32) return RAD_E_DTYPE;
-    if (!x.data || !q.data || !s.data) return RAD_E_INVAL;
-#pragma omp parallel for schedule(static)
+    REF_PAR_FOR(x.shape[0] * n)
     for (int64_t r = 0; r < x.shape[0]; ++r) {
         float v[256];
         for (int64_t d = 0; d < n; ++d) v[d] = ldt(&x, r * x.stride[0] + d * x.stride[1]);
-        for (int64_t h = 1; h < n; h *= 2)
-            for (int64_t i = 0; i < n; i += 2 * h)
-                for (int64_t j = 0; j < h; ++j) {
-                    const float lo = v[i + j], hi = v[i + j + h];
-                    v[i + j] = lo + hi;
-                    v[i + j + h] = lo - hi;
-                }
+        fwht(v, n);
         float am = 1e-4f;
         const float norm = 1.0f / std::sqrt((float)n);
         for (int64_t d = 0; d < n; ++d) {
             v[d] = v[d] * norm;
             am = std::max(am, std::fabs(v[d]));
         }
+        if (!std::isfinite(am)) am = 3.402823466e38f;
         const float sc = am * (1.0f / 127.0f), inv = 1.0f / sc;
         stt(&s, r * s.stride[0], sc);
-        for (int64_t d = 0; d < n; ++d)
+        for (int64_t d = 0; d < n; ++d) {
+            const float qv = v[d] * inv;
             stt(&q, r * q.stride[0] + d * q.stride[1],
-                std::nearbyint(std::clamp(v[d] * inv, -127.0f, 127.0f)));
+                std::isnan(qv) ? 0.0f : std::nearbyint(std::clamp(qv, -127.0f, 127.0f)));
+        }
     }
     return RAD_OK;
 }
@@ -154,7 +157,7 @@ int ref_dsa_score(const RadArgs* a, RadStream) {
         for (int64_t s = 0; s < cu.shape[0]; ++s)
             st_int(RAD_I32, cu_part->data, s * cu_part->stride[0],
                 ld_int(cu.dtype, cu.data, s * cu.stride[0]) - row0);
-#pragma omp parallel for schedule(static)
+    REF_PAR_FOR(out.shape[0] * out.shape[1] * h * n)
     for (int64_t o = 0; o < out.shape[0]; ++o) {
         const int64_t r = row0 + o;
         int64_t seq = -1;
@@ -205,13 +208,12 @@ int ref_dsa_pool(const RadArgs* a, RadStream) {
          cache->stride[0] < 136 || cache->stride[0] % 4 || ((uintptr_t)cache->data & 3)))
         return RAD_E_SHAPE;
     if (n < 1 || n > 256 || (n & (n - 1)) || ratio < 2 || ratio > 16 || kg.rank != 2 ||
-        ape.rank != 2 || q.rank != 2 || s.rank != 2 || q.shape[0] < 1 || !kg.data || !ape.data ||
-        !q.data || !s.data || kg.dtype != RAD_BF16 || ape.dtype != RAD_F32 ||
-        q.dtype != RAD_F8E4M3 || s.dtype != RAD_F32 || kg.shape[0] != q.shape[0] * ratio ||
-        kg.shape[1] != 2 * n || ape.shape[0] != ratio || ape.shape[1] != n || q.shape[1] != n ||
-        s.shape[0] != q.shape[0] || s.shape[1] != 1)
+        ape.rank != 2 || q.rank != 2 || s.rank != 2 || q.shape[0] < 1 || kg.dtype != RAD_BF16 ||
+        ape.dtype != RAD_F32 || q.dtype != RAD_F8E4M3 || s.dtype != RAD_F32 ||
+        kg.shape[0] != q.shape[0] * ratio || kg.shape[1] != 2 * n || ape.shape[0] != ratio ||
+        ape.shape[1] != n || q.shape[1] != n || s.shape[0] != q.shape[0] || s.shape[1] != 1)
         return RAD_E_SHAPE;
-#pragma omp parallel for schedule(static)
+    REF_PAR_FOR(q.shape[0] * n * ratio)
     for (int64_t r = 0; r < q.shape[0]; ++r) {
         float v[256];
         for (int64_t d = 0; d < n; ++d) {
@@ -222,40 +224,26 @@ int ref_dsa_pool(const RadArgs* a, RadStream) {
                 mx = std::max(mx, gate[j]);
             }
             float num = 0, den = 0;
-            for (int64_t j = 0; j < ratio; ++j) {
-                const float p = std::exp(gate[j] - mx);
-                num += p * ldt(&kg, rowoff(&kg, r * ratio + j, 2 * n) + d * laststride(&kg));
-                den += p;
-            }
-            v[d] = bf16_to_f32(f32_to_bf16(num / den));
-        }
-        for (int64_t h = 1; h < n; h *= 2)
-            for (int64_t i = 0; i < n; i += 2 * h)
-                for (int64_t j = 0; j < h; ++j) {
-                    const float x = v[i + j], y = v[i + j + h];
-                    v[i + j] = x + y;
-                    v[i + j + h] = x - y;
+            if (mx > -INFINITY) {
+                for (int64_t j = 0; j < ratio; ++j) {
+                    const float p = std::exp(gate[j] - mx);
+                    num += p * ldt(&kg, rowoff(&kg, r * ratio + j, 2 * n) + d * laststride(&kg));
+                    den += p;
                 }
-        float am = 1e-4f;
-        const float norm = 1.0f / std::sqrt((float)n);
-        for (int64_t d = 0; d < n; ++d) {
-            v[d] = bf16_to_f32(f32_to_bf16(v[d] * norm));
-            am = std::max(am, std::fabs(v[d]));
+            }
+            v[d] = den > 0.0f ? bf16_to_f32(f32_to_bf16(num / den)) : 0.0f;
         }
-        const float target = am * (1.0f / 448.0f);
-        int exp = 0;
-        const float frac = std::frexp(target, &exp);
-        const float scale = std::ldexp(1.0f, exp - (frac == 0.5f));
-        stt(&s, rowoff(&s, r, 1), scale);
-        for (int64_t d = 0; d < n; ++d)
-            stt(&q, rowoff(&q, r, n) + d * laststride(&q),
-                std::clamp(v[d] / scale, -448.0f, 448.0f));
-        if (cache) {
+        dsa_had_e4m3(v, n, &q, rowoff(&q, r, n), laststride(&q), &s, rowoff(&s, r, 1));
+    }
+    /* Serial cache write so duplicate page ids are deterministic without a data race. */
+    if (cache) {
+        for (int64_t r = 0; r < q.shape[0]; ++r) {
             const int64_t p = ld_int(page->dtype, page->data, r * page->stride[0]);
             if (p >= 0 && p < cache->shape[0]) {
                 auto* dst = (uint8_t*)cache->data + p * cache->stride[0];
                 for (int d = 0; d < 128; ++d)
                     dst[d] = ((uint8_t*)q.data)[r * q.stride[0] + d * q.stride[1]];
+                const float scale = ldt(&s, rowoff(&s, r, 1));
                 std::memcpy(dst + 128, &scale, sizeof(scale));
             }
         }

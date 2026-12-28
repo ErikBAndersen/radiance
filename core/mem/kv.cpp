@@ -8,10 +8,30 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cassert>
-#include <cstring>
 
 namespace rad {
+
+namespace {
+
+/* Append coalesced or per-layer segments for one checkpoint section to `segs`. */
+void append_copy_segs(std::vector<RadCopySeg>& segs, char* dev, char* host,
+                      int64_t row_bytes, int64_t dev_stride, int64_t n_layers, bool save) {
+    if (row_bytes <= 0) return;
+    if (dev_stride == row_bytes) {
+        const int64_t total = row_bytes * n_layers;
+        segs.push_back(save ? RadCopySeg{ dev, host, total }
+                            : RadCopySeg{ host, dev, total });
+        return;
+    }
+    for (int64_t l = 0; l < n_layers; ++l) {
+        char* dl = dev + l * dev_stride;
+        char* hl = host + l * row_bytes;
+        segs.push_back(save ? RadCopySeg{ dl, hl, row_bytes }
+                            : RadCopySeg{ hl, dl, row_bytes });
+    }
+}
+
+}  /* namespace */
 
 const std::vector<int32_t> KVManager::kNoBlocks;
 
@@ -464,11 +484,22 @@ int KVManager::carve(Pool& kv_pool) {
 
 void KVManager::forget() {
     plans_.clear(); free_blocks_.clear(); refcount_.clear(); free_states_.clear();
+    cached_.clear(); cache_only_.clear();
     live_.clear(); free_usable_.clear(); bucket_blocks_.clear(); held_hist_.clear();
     chunk_blocks_.clear(); short_peak_.clear();
     pool_ = nullptr;
+    pool_base_ = nullptr;
     stage_ = nullptr;
     stage_off_ = 0;
+    stage_bytes_ = 0;
+    fixed_ = 0;
+    ckpts_ = 0;
+    checkpoint_bytes_ = 0;
+    checkpoint_live_bytes_ = 0;
+    window_ck_bytes_ = 0;
+    loan_ = 0;
+    flex_floor_loan_ = 0;
+    flex_room_ = 0;
     clears_.clear();
     seqs_.clear(); pending_.clear();
     configured_ = false;
@@ -524,7 +555,14 @@ int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* block
         remaining -= out[capped] * plans_[capped].bytes_per_block;
         open.erase(std::find(open.begin(), open.end(), capped));
     }
-    for (int32_t i : open) out[i] = remaining > 0 ? tokens / plans_[i].block_size : 0;
+    for (int32_t i : open) {
+        if (remaining > 0) {
+            out[i] = tokens / plans_[i].block_size;
+            if (plans_[i].runtime_win) out[i] += max_seqs_ * plans_[i].ring_blocks_max();
+        } else {
+            out[i] = 0;
+        }
+    }
     for (int32_t i : zeros) out[i] = remaining > 0 ? zero_blocks(plans_[i], tokens) : 0;
     /* A dense-read group's floor is already charged; with no other open group the pool still pages
      * one full-length sequence, which is what the report and the admission cap see, or under
@@ -538,12 +576,11 @@ int64_t KVManager::paged_split(int64_t budget_bytes, std::vector<int64_t>* block
 }
 
 int64_t KVManager::pool_mib_for_tokens(int64_t tokens, int64_t max_mib) const {
-    const int64_t MiB = (int64_t)1 << 20;
     if (max_mib <= 0) return -1;
     const auto reaches = [&](int64_t mib) {
         /* The fixed costs come first on every rank, even one whose paged groups are all zero. */
-        if (mib * MiB < fixed_) return false;
-        const int64_t t = paged_split(mib * MiB, nullptr);
+        if (mib * kMiB < fixed_) return false;
+        const int64_t t = paged_split(mib * kMiB, nullptr);
         return t == kUnboundedTokens || t >= tokens;
     };
     if (!reaches(max_mib)) return -1;
@@ -560,8 +597,10 @@ int64_t KVManager::pool_mib_for_tokens(int64_t tokens, int64_t max_mib) const {
 int64_t KVManager::zero_blocks(const KVGroupPlan& p, int64_t tokens) const {
     if (tokens == kUnboundedTokens) return 0;
     const int64_t b = tokens / p.block_size;
-    if (p.kind == RAD_KV_WINDOW && !p.runtime_win && b > window_pool_cap(p))
-        return window_pool_cap(p);
+    if (p.kind == RAD_KV_WINDOW) {
+        if (p.runtime_win) return b + max_seqs_ * p.ring_blocks_max();
+        if (b > window_pool_cap(p)) return window_pool_cap(p);
+    }
     return b;
 }
 
@@ -605,7 +644,7 @@ int KVManager::carve_into(Pool& kv_pool) {
         for (const auto& p : plans_) {
             if (!p.paged()) continue;
             const bool is_lendable = p.kind == RAD_KV_FULL && p.block_size > 0 &&
-                                     p.bytes_per_block > 0 && !p.streamed();
+                                     !stream_.windowed(p.index);
             if (!is_lendable && blocks[p.index] > floor_blocks[p.index])
                 blocks[p.index] = floor_blocks[p.index];
         }
@@ -864,6 +903,15 @@ void KVManager::drop_block(int32_t g, int32_t b) {
     std::push_heap(fl.begin(), fl.end(), std::greater<int32_t>());
     ++free_usable_[(size_t)g];
     note_held(g, b, -1);
+    /* Compact stale entries left behind by repeated reserve_specific_block() + drop_block(). */
+    const size_t cap = (size_t)std::max<int64_t>(plans_[(size_t)g].n_blocks, 1);
+    if (fl.size() > 2 * cap) {
+        fl.clear();
+        const auto& rc_vec = refcount_[(size_t)g];
+        for (size_t i = 0; i < rc_vec.size(); ++i)
+            if (rc_vec[i] == 0) fl.push_back((int32_t)i);
+        std::make_heap(fl.begin(), fl.end(), std::greater<int32_t>());
+    }
 }
 
 void KVManager::add_ref(size_t g, int32_t b) {
@@ -1368,11 +1416,9 @@ int KVManager::set_window(uint64_t id, int64_t visible_lo, int64_t window_tokens
                 (unsigned long long)id, (long long)visible_lo, (long long)s->n_tokens);
         return RAD_E_STATE;
     }
-    bool any = false;
-    /* With a declared runtime window in the program, arm exactly the declared groups: a plain
-     * fixed-window group beside them is carved for its fixed window, and arming it silently
-     * converts it. With none declared this is the caller-sizes-the-pool path kv.h states, and
-     * every windowed group arms as before. */
+    /* Validate every window group before committing any updates so a later error leaves the
+     * sequence's existing window state untouched. */
+    std::vector<std::pair<size_t, SeqWindow>> updates;
     bool declared = false;
     for (const KVGroupPlan& p : plans_)
         if (p.kind == RAD_KV_WINDOW && p.runtime_win) declared = true;
@@ -1399,10 +1445,10 @@ int KVManager::set_window(uint64_t id, int64_t visible_lo, int64_t window_tokens
         /* What the sequence can hold: the reference's blocks, then the whole ring. */
         const int64_t need = w.ring_pos / p.block_size + w.ring_blocks;
         if (p.n_blocks > 0 && need > p.n_blocks) return RAD_E_FULL;
-        s->win[g] = w;
-        any = true;
+        updates.emplace_back(g, w);
     }
-    if (!any) return RAD_E_UNSUPPORTED;
+    if (updates.empty()) return RAD_E_UNSUPPORTED;
+    for (const auto& [g, w] : updates) s->win[g] = w;
     return RAD_OK;
 }
 
@@ -1581,14 +1627,16 @@ void KVManager::recycle_window(Seq* s, int64_t keep_from) {
     for (size_t g = 0; g < plans_.size(); ++g) {
         const auto& p = plans_[g];
         if (p.kind != RAD_KV_WINDOW || s->win[g].set) continue;
-        int64_t first    = s->first_block_pos[g] / p.block_size;
-        int64_t target   = std::max<int64_t>(first,
-                                             keep_from / p.block_size - (p.window_blocks - 1));
-        while (first < target && !s->blocks[g].empty()) {
-            drop_block((int32_t)g, s->blocks[g].front());
-            s->blocks[g].erase(s->blocks[g].begin());
+        int64_t first  = s->first_block_pos[g] / p.block_size;
+        int64_t target = std::max<int64_t>(first,
+                                           keep_from / p.block_size - (p.window_blocks - 1));
+        const size_t drop = (first < target)
+            ? std::min<size_t>((size_t)(target - first), s->blocks[g].size()) : 0;
+        if (drop > 0) {
+            for (size_t j = 0; j < drop; ++j) drop_block((int32_t)g, s->blocks[g][j]);
+            s->blocks[g].erase(s->blocks[g].begin(), s->blocks[g].begin() + (ptrdiff_t)drop);
             s->dirty_from[g] = 0;
-            ++first;
+            first += (int64_t)drop;
         }
         if (s->blocks[g].empty()) first = target;   /* nothing held: rebase to the window */
         s->first_block_pos[g] = first * p.block_size;
@@ -1616,50 +1664,49 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from,
 
     /* Pass 1: check every group before touching any, so a failure leaves the sequence as it
      * was. */
-    std::vector<int64_t> need(plans_.size(), 0);
     for (size_t g = 0; g < plans_.size(); ++g) {
         const auto& p = plans_[g];
         if (p.paged()) {
-            int64_t first = s->first_block_pos[g] / p.block_size;
-            int64_t want  = s->win[g].set
+            const int64_t first = s->first_block_pos[g] / p.block_size;
+            const int64_t want  = s->win[g].set
                 ? window_table_len(p, s->win[g], n_tokens) - first
                 : ceil_div(n_tokens, p.block_size) - first;
-            need[g] = want - (int64_t)s->blocks[g].size();
-            if (need[g] < 0) need[g] = 0;
+            int64_t need = want - (int64_t)s->blocks[g].size();
+            if (need < 0) need = 0;
             /* Copy-on-write: the partial block is the only one a write reaches; if it is shared,
              * it needs one extra block. */
             if (s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
-                int64_t bi = s->n_tokens / p.block_size - first;
+                const int64_t bi = s->n_tokens / p.block_size - first;
                 if (bi >= 0 && bi < (int64_t)s->blocks[g].size()
-                    && refcount_[g][(size_t)s->blocks[g][(size_t)bi]] > 1) need[g] += 1;
+                    && refcount_[g][(size_t)s->blocks[g][(size_t)bi]] > 1) need += 1;
             }
-            if (need[g] > available_blocks((int32_t)g)) {
+            if (need > available_blocks((int32_t)g)) {
                 /* The Fleet allowance can grow with no local request running. An impossible
                  * full-pool requirement, or a state-slot shortage, is not such a wait. */
                 const int64_t full_free = free_blocks((int32_t)g) +
                     std::max<int64_t>(p.n_blocks - live_blocks((int32_t)g), 0);
-                if (waiting_for_fleet && flex() && lendable((int32_t)g) && need[g] <= full_free)
+                if (waiting_for_fleet && flex() && lendable((int32_t)g) && need <= full_free)
                     *waiting_for_fleet = true;
                 return RAD_E_FULL;
             }
-            RAD_TRY(grow_for((int32_t)g, need[g], waiting_for_fleet));
+            RAD_TRY(grow_for((int32_t)g, need, waiting_for_fleet));
         } else if (p.stateful() && s->state[g] < 0) {
             if (free_states_[g].empty()) return RAD_E_FULL;
         }
     }
 
-    /* Pass 2: commit. Nothing below can fail. */
+    /* Pass 2: commit. Nothing below can fail unless accounting drifted. */
     for (size_t g = 0; g < plans_.size(); ++g) {
         const auto& p = plans_[g];
         if (p.paged()) {
-            int64_t first = s->first_block_pos[g] / p.block_size;
+            const int64_t first = s->first_block_pos[g] / p.block_size;
             if (s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
-                int64_t bi = s->n_tokens / p.block_size - first;
+                const int64_t bi = s->n_tokens / p.block_size - first;
                 if (bi >= 0 && bi < (int64_t)s->blocks[g].size()) {
-                    int32_t old = s->blocks[g][(size_t)bi];
+                    const int32_t old = s->blocks[g][(size_t)bi];
                     if (refcount_[g][(size_t)old] > 1) {
                         int32_t fresh = -1;
-                        grab_block((int32_t)g, &fresh);
+                        RAD_TRY(grab_block((int32_t)g, &fresh));
                         s->blocks[g][(size_t)bi] = fresh;
                         s->dirty_from[g] = std::min<int64_t>(s->dirty_from[g], bi);
                         drop_block((int32_t)g, old);
@@ -1667,7 +1714,7 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from,
                     }
                 }
             }
-            int64_t want = s->win[g].set
+            const int64_t want = s->win[g].set
                 ? window_table_len(p, s->win[g], n_tokens) - first
                 : ceil_div(n_tokens, p.block_size) - first;
             if ((int64_t)s->blocks[g].size() < want)
@@ -1675,11 +1722,11 @@ int KVManager::ensure(uint64_t id, int64_t n_tokens, int64_t keep_from,
                                                      (int64_t)s->blocks[g].size());
             while ((int64_t)s->blocks[g].size() < want) {
                 int32_t b = -1;
-                grab_block((int32_t)g, &b);
+                RAD_TRY(grab_block((int32_t)g, &b));
                 s->blocks[g].push_back(b);
             }
         } else if (p.stateful() && s->state[g] < 0) {
-            grab_state((int32_t)g, &s->state[g]);
+            RAD_TRY(grab_state((int32_t)g, &s->state[g]));
         }
     }
     s->n_tokens = n_tokens;
@@ -1703,8 +1750,10 @@ int KVManager::adopt(uint64_t id, int32_t g, const std::vector<int32_t>& blocks,
     if (!s->blocks[(size_t)g].empty()) return RAD_E_STATE;
     if (s->n_tokens != 0 && s->n_tokens != n_tokens) return RAD_E_INVAL;
 
-    for (int32_t b : blocks)
+    for (int32_t b : blocks) {
         if (b < 0 || b >= p->n_blocks) return RAD_E_INVAL;
+        if (refcount_[(size_t)g][(size_t)b] <= 0) return RAD_E_STATE;
+    }
     for (int32_t b : blocks) add_ref((size_t)g, b);
     s->blocks[(size_t)g] = blocks;
     s->dirty_from[(size_t)g] = 0;
@@ -1740,8 +1789,8 @@ int KVManager::fork(uint64_t parent, uint64_t child) {
             ch->first_block_pos[g] = pa->first_block_pos[g];
             ch->win[g] = pa->win[g];
             for (int32_t b : ch->blocks[g]) add_ref(g, b);
-        } else {
-            grab_state((int32_t)g, &ch->state[g]);
+        } else if (plans_[g].stateful()) {
+            RAD_TRY(grab_state((int32_t)g, &ch->state[g]));
         }
     }
     return RAD_OK;
@@ -1772,7 +1821,13 @@ int KVManager::make_room(uint64_t id, int64_t n_tokens,
                     if (s->win[g].set) want = window_table_len(p, s->win[g], n_tokens) - first;
                     else               want = std::min(want, window_seq_cap(p));
                 }
-                int64_t extra = want - (int64_t)s->blocks[g].size() + 1;  /* +1 for a COW copy */
+                int64_t extra = std::max<int64_t>(0, want - (int64_t)s->blocks[g].size());
+                if (s->n_tokens > 0 && s->n_tokens % p.block_size != 0) {
+                    const int64_t bi = s->n_tokens / p.block_size - first;
+                    if (bi >= 0 && bi < (int64_t)s->blocks[g].size() &&
+                        refcount_[g][(size_t)s->blocks[g][(size_t)bi]] > 1)
+                        extra += 1;
+                }
                 if (extra > available_blocks((int32_t)g)) return false;
             } else if (p.stateful() && s->state[g] < 0 && free_states_[g].empty()) return false;
         }
@@ -2024,7 +2079,7 @@ int KVManager::checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_sl
         return RAD_E_INVAL;
     }
 
-    /* C-05: collect every un-narrowed stateful group and window page into one copy list so the
+    /* Collect every un-narrowed stateful group and window page into one copy list so the
      * backend issues a single SDMA list with one pair of fences instead of separate 2D blits.
      * Narrowed groups (ck_dtype != dtype) convert on the copy via rad_memcpy_2d_cvt_async. */
     ck_segs_.clear();
@@ -2052,21 +2107,8 @@ int KVManager::checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_sl
             return RAD_E_STATE;
         }
         if (p.ck_dtype == p.dtype) {
-            if (nbytes > 0) {
-                const int64_t lstride = p.layer_stride();
-                if (lstride == nbytes) {
-                    const int64_t total = nbytes * p.n_layers;
-                    ck_segs_.push_back(save ? RadCopySeg{ st, ck + off, total }
-                                            : RadCopySeg{ ck + off, st, total });
-                } else {
-                    for (int64_t l = 0; l < p.n_layers; ++l) {
-                        char* dev = (char*)st + l * lstride;
-                        char* host = ck + off + l * nbytes;
-                        ck_segs_.push_back(save ? RadCopySeg{ dev, host, nbytes }
-                                                : RadCopySeg{ host, dev, nbytes });
-                    }
-                }
-            }
+            append_copy_segs(ck_segs_, (char*)st, ck + off, nbytes, p.layer_stride(), p.n_layers,
+                             save);
         } else {
             const int64_t n = nbytes / rad_dtype_bytes(p.dtype, 1);
             const int cs = save ? rad_memcpy_2d_cvt_async(ck + off, cbytes, (int)p.ck_dtype, st,
@@ -2125,18 +2167,7 @@ int KVManager::checkpoint_copy_at(char* ck, const int32_t* state_slots, int n_sl
                 if (lb <= 0) continue;
                 char* dev = (char*)p.base + (int64_t)b * lb;
                 char* host = ck + off + j * p.bytes_per_block;
-                if (lstride == lb) {
-                    const int64_t total = lb * p.n_layers;
-                    ck_segs_.push_back(save ? RadCopySeg{ dev, host, total }
-                                            : RadCopySeg{ host, dev, total });
-                } else {
-                    for (int64_t l = 0; l < p.n_layers; ++l) {
-                        char* dl = dev + l * lstride;
-                        char* hl = host + l * lb;
-                        ck_segs_.push_back(save ? RadCopySeg{ dl, hl, lb }
-                                                : RadCopySeg{ hl, dl, lb });
-                    }
-                }
+                append_copy_segs(ck_segs_, dev, host, lb, lstride, p.n_layers, save);
             }
             off += p.window_blocks * p.bytes_per_block;
         }
@@ -2278,7 +2309,7 @@ int KVManager::seed_window(uint64_t id, int64_t pos) {
         s->first_block_pos[g] = lo * p.block_size;
         for (int64_t j = lo; j < hi; ++j) {
             int32_t b = -1;
-            grab_block((int32_t)g, &b);
+            RAD_TRY(grab_block((int32_t)g, &b));
             s->blocks[g].push_back(b);
         }
         s->dirty_from[g] = 0;

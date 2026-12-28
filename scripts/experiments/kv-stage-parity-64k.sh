@@ -11,7 +11,7 @@
 #   docker run --rm --security-opt seccomp=unconfined --user 1000:1000 -e HOME=/tmp \
 #     --device /dev/kfd --device /dev/dri --group-add 990 --group-add 44 \
 #     -v "$PWD":/src -v /path/to/models:/models -w /src rad-toolchain:latest \
-#     bash -lc 'bash scripts/kv-stage-parity-64k.sh'
+#     bash -lc 'bash scripts/experiments/kv-stage-parity-64k.sh'
 #
 # One fresh server per arm, temperature 0, --deterministic, one request a server. Exit 0 only if
 # both arms served, the bytes match, the on arm staged in layer order and the pool report shows the

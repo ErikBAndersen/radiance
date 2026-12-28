@@ -151,26 +151,26 @@ struct ManifoldConn {
             return RAD_OK;
         const auto mk = [&](bool eps_out, bool with_bf16) {
             const rad_op d = eps_out
-                ? RAD_OP(b, "mhc_pre_rmsnorm_had_quant_i8g",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                    RAD_INT("hc", c.hc), RAD_INT("iterations", c.iterations),
-                                    RAD_F64("eps", c.eps), RAD_F64("hc_eps", c.hc_eps),
-                                    RAD_INT("eps_outside", 1), RAD_INT("group", grp),
-                                    RAD_F64("wadd", 0.0), RAD_STR("dtype", g.dtype)),
-                         RAD_WEIGHTS(w_fn, w_scale, w_base, gain))
-                : RAD_OP(b, "mhc_pre_rmsnorm_had_quant_i8g",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                    RAD_INT("hc", c.hc), RAD_INT("iterations", c.iterations),
-                                    RAD_F64("eps", c.eps), RAD_F64("hc_eps", c.hc_eps),
-                                    RAD_INT("group", grp), RAD_F64("wadd", 0.0),
-                                    RAD_STR("dtype", g.dtype)),
-                         RAD_WEIGHTS(w_fn, w_scale, w_base, gain));
+                ? RAD_OP_OPT(b, "mhc_pre_rmsnorm_had_quant_i8g",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                        RAD_INT("hc", c.hc), RAD_INT("iterations", c.iterations),
+                                        RAD_F64("eps", c.eps), RAD_F64("hc_eps", c.hc_eps),
+                                        RAD_INT("eps_outside", 1), RAD_INT("group", grp),
+                                        RAD_F64("wadd", 0.0), RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(w_fn, w_scale, w_base, gain))
+                : RAD_OP_OPT(b, "mhc_pre_rmsnorm_had_quant_i8g",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                        RAD_INT("hc", c.hc), RAD_INT("iterations", c.iterations),
+                                        RAD_F64("eps", c.eps), RAD_F64("hc_eps", c.hc_eps),
+                                        RAD_INT("group", grp), RAD_F64("wadd", 0.0),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(w_fn, w_scale, w_base, gain));
             return with_bf16
                 ? rw(b, d, { w.h }, { w.x, w.post, w.comb, act.cq(), act.cs(), act.x })
                 : rw(b, d, { w.h }, { w.x, w.post, w.comb, act.cq(), act.cs() });
         };
         op_pre_nq = mk(c.eps_outside, act.x != 0);
-        return op_pre_nq ? RAD_OK : RAD_E_INVAL;
+        return RAD_OK;
     }
     template <class ActT>
     void read_nq(RadCtx* ctx, int64_t rows, rad_weight gain, const ActT& act) const {

@@ -197,13 +197,17 @@ struct TcqWork {
     std::vector<uint8_t> back;
     std::vector<int64_t> path;
 };
+/* Active trellis ISA dispatch level for the current host and RADIANCE_LQ_TCQ_ISA setting. */
+int grid_tcq_level();
+
 /* A trellis grid's codes for a run of n <= tcq_rows rows of one column: a tail-biting path (the
  * state before the first row is the state after the last) of least sum over the rows of
  * (x_r - v_r)^2, v_r = s_r * lut[state_r], its codes into `codes` and the values they decode to
  * into `dq`. With `ratio` (tcq_rb), v_r = s_r * rint(lut[state_r] * ratio_r) instead: s_r is then
- * the row block's scale and ratio_r the row's own scale over it. */
+ * the row block's scale and ratio_r the row's own scale over it. Pass `level` from
+ * grid_tcq_level() to avoid re-reading RADIANCE_LQ_TCQ_ISA inside inner loops. */
 void grid_tcq_run(const Grid& g, const float* x, const float* s, int64_t n, int32_t* codes,
-                  float* dq, TcqWork& w, const float* ratio = nullptr);
+                  float* dq, TcqWork& w, const float* ratio = nullptr, int level = -1);
 
 /* A trellis grid's two-level scales are read as one bf16 a block: the bf16 of the first level
  * (b->stored) times the second's stored value s2, which is what libr4d widens them to for its

@@ -222,6 +222,21 @@ const KernelRow* scan_rows(const Registry& reg, const std::vector<const KernelRo
 
 }  /* namespace */
 
+std::string trellis_run_refusal(const RadEncoding& enc, int64_t rows, int64_t parts) {
+    const RadEncPlane* tp = rad_enc_is(&enc, "trellis") ? rad_enc_plane(&enc, "trellis") : nullptr;
+    const int64_t run = tp ? tp->block[0] : 0;
+    if (run <= 0 || rows <= 0 || parts <= 0 || rows % parts) return std::string();
+    const int64_t n = rows / parts;
+    if (n % run == 0) return std::string();
+    std::string s = parts > 1 ? fmt("each of its %lld parts of %lld rows is", (long long)parts,
+                                    (long long)n)
+                              : fmt("its %lld rows are", (long long)n);
+    s += fmt(" not whole trellis runs of %lld (tcq_rows)", (long long)run);
+    /* A run is a power of two of at least 16 rows on every card. */
+    const int64_t fits = n & -n;
+    return s + (fits >= 16 ? fmt("; %lld fits", (long long)std::min(fits, run)) : "; none fits");
+}
+
 std::string weight_refusal(const RadKernelInfo* ki, const Geometry& g, int operand,
                            const RadEncoding& enc, const int* sel, const RadTensor* planes,
                            int n_sel, std::string_view name) {
@@ -250,8 +265,15 @@ std::string weight_refusal(const RadKernelInfo* ki, const Geometry& g, int opera
     }
     if (st < 0) {
         rad_enc_format(&enc, es, sizeof es);
+        std::string why = rad_strerror(st);
+        if (st == RAD_E_SHAPE && n_sel > 0 && sel[0] == 0) {
+            long long parts = 1;
+            (void)g.get_i("parts", &parts);
+            const std::string run = trellis_run_refusal(enc, planes[0].shape[0], parts);
+            if (!run.empty()) why = run;
+        }
         return fmt("cannot lay out '%.*s' (%d planes of %s): %s", (int)name.size(), name.data(),
-                   n_sel, es, rad_strerror(st));
+                   n_sel, es, why.c_str());
     }
     return std::string();
 }
@@ -310,13 +332,16 @@ static bool choice_valid(const RadKernelInfo* k, const Geometry& g,
 }
 
 Resolved Registry::resolve(std::string_view op, const Geometry& g, int domain, SelectionTrace* why,
-                           const RowFilter* accept) {
+                           const RowFilter* accept, bool record) {
     SelectionTrace local;
     SelectionTrace& t = why ? *why : local;
 
     Resolved r;
-    r.row = select(op, g, domain, &t, true, accept);
-    if (!r.row) return r;
+    r.row = select(op, g, domain, &t, false, accept);
+    if (!r.row) {
+        if (record) record_(t.op, domain, g, t);
+        return r;
+    }
 
     /* The frozen geometry is the query plus the kernel's derived values, so rad_kv_block_size()
      * and RadArgs.p agree: the kernel launches with the block size it was compiled for, and the
@@ -366,7 +391,7 @@ Resolved Registry::resolve(std::string_view op, const Geometry& g, int domain, S
          * An unknown key or a value the axis does not offer is a hard error: a pin that silently
          * did not take is worse than none. A kernel with no axes is not a failed pin (libref
          * declares none), so a device pin does not remove the host band. */
-        static const char* const pin = std::getenv("RADIANCE_TUNE");
+        const char* const pin = std::getenv("RADIANCE_TUNE");
         if (pin) {
             const std::string want = tune_pin_for(pin, op);
             for (const auto& kv : TuneCache::parse_choice(want)) {
@@ -374,9 +399,17 @@ Resolved Registry::resolve(std::string_view op, const Geometry& g, int domain, S
                 for (int i = 0; i < ki->n_tunables; ++i)
                     if (kv.first == ki->tunables[i].key) { idx = i; break; }
                 if (idx < 0 || !axis_allows(ki->tunables[idx], kv.second)) {
-                    RAD_ERR("RADIANCE_TUNE asks %s=%lld of op '%s', which kernel '%s' does not "
-                            "offer. It has: %s", kv.first.c_str(), (long long)kv.second,
-                            std::string(op).c_str(), ki->name, tunable_names(ki).c_str());
+                    const std::string why_pin = fmt(
+                        "RADIANCE_TUNE asks %s=%lld of op '%s', which kernel '%s' does not "
+                        "offer. It has: %s", kv.first.c_str(), (long long)kv.second,
+                        std::string(op).c_str(), ki->name, tunable_names(ki).c_str());
+                    RAD_ERR("%s", why_pin.c_str());
+                    t.kernel.clear();
+                    t.plugin.clear();
+                    t.priority = 0;
+                    t.derived.clear();
+                    t.reason = why_pin;
+                    if (record) record_(t.op, domain, g, t);
                     r.row = nullptr;
                     return r;
                 }
@@ -409,6 +442,7 @@ Resolved Registry::resolve(std::string_view op, const Geometry& g, int domain, S
 
     /* scratch_bytes stays 0: the scratch hook needs a RadArgs with the operand tensors, which the
      * builder owns and sizes the arena with. */
+    if (record) record_(t.op, domain, g, t);
     return r;
 }
 

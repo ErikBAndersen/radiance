@@ -2,6 +2,7 @@
 #include "mm/mp4.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstring>
 #include <mutex>
 
@@ -61,6 +62,7 @@ using WriteBuf = uint8_t*;
 #endif
 
 int mem_write(void* op, WriteBuf buf, int n) {
+    if (n < 0) return AVERROR(EINVAL);
     MemFile* f = static_cast<MemFile*>(op);
     const int64_t end = f->pos + n;
     if (end > (int64_t)f->data.size()) f->data.resize((size_t)end);
@@ -218,8 +220,14 @@ int Mp4Writer::open(int32_t width, int32_t height, int64_t fps_num, int64_t fps_
      * through. */
     static std::once_flag quiet;
     std::call_once(quiet, [] { if (av_log_get_level() > AV_LOG_ERROR) av_log_set_level(AV_LOG_ERROR); });
-    if (width <= 0 || height <= 0 || (width & 1) || (height & 1) || fps_num <= 0 || fps_den <= 0) {
+    if (width <= 0 || height <= 0 || (width & 1) || (height & 1) ||
+        fps_num <= 0 || fps_den <= 0 || fps_num > INT_MAX || fps_den > INT_MAX) {
         if (why) *why = "the frames must be a positive even size at a positive rate";
+        return RAD_E_INVAL;
+    }
+    if (channels < 0 || channels > 64 ||
+        (channels > 0 && (sample_rate <= 0 || sample_rate > INT_MAX))) {
+        if (why) *why = "invalid audio sample rate or channel count";
         return RAD_E_INVAL;
     }
     p.w = width;
@@ -291,7 +299,11 @@ int Mp4Writer::open(int32_t width, int32_t height, int64_t fps_num, int64_t fps_
         if (why) *why = av_why(("opening the " + venc_name_ + " encoder").c_str(), e);
         return RAD_E_INVAL;
     }
-    avcodec_parameters_from_context(p.vs->codecpar, p.vc);
+    e = avcodec_parameters_from_context(p.vs->codecpar, p.vc);
+    if (e < 0) {
+        if (why) *why = av_why("copying video codec parameters", e);
+        return e == AVERROR(ENOMEM) ? RAD_E_NOMEM : RAD_E_INVAL;
+    }
     p.vs->time_base = p.vc->time_base;
     p.vs->avg_frame_rate = p.vc->framerate;
     p.vf = av_frame_alloc();
@@ -339,13 +351,17 @@ int Mp4Writer::open(int32_t width, int32_t height, int64_t fps_num, int64_t fps_
             if (why) *why = av_why("opening the AAC encoder", e);
             return RAD_E_INVAL;
         }
-        avcodec_parameters_from_context(p.as->codecpar, p.ac);
+        e = avcodec_parameters_from_context(p.as->codecpar, p.ac);
+        if (e < 0) {
+            if (why) *why = av_why("copying audio codec parameters", e);
+            return e == AVERROR(ENOMEM) ? RAD_E_NOMEM : RAD_E_INVAL;
+        }
         p.as->time_base = p.ac->time_base;
         p.af = av_frame_alloc();
         if (!p.af) return RAD_E_NOMEM;
         p.af->format = AV_SAMPLE_FMT_FLTP;
         p.af->sample_rate = p.ac->sample_rate;
-        av_channel_layout_copy(&p.af->ch_layout, &p.ac->ch_layout);
+        if (av_channel_layout_copy(&p.af->ch_layout, &p.ac->ch_layout) < 0) return RAD_E_NOMEM;
         p.af->nb_samples = p.ac->frame_size > 0 ? p.ac->frame_size : 1024;
         if (av_frame_get_buffer(p.af, 0) < 0) return RAD_E_NOMEM;
     }
@@ -369,6 +385,10 @@ int Mp4Writer::add_frames(const uint8_t* rgb, int32_t n, std::string* why) {
         if (why) *why = "the writer is not open";
         return RAD_E_STATE;
     }
+    if (n < 0 || (n > 0 && !rgb)) {
+        if (why) *why = "invalid frame count or pixel buffer";
+        return RAD_E_INVAL;
+    }
     const int64_t frame_bytes = (int64_t)p.w * p.h * 3;
     const size_t row_bytes = (size_t)p.w * 3;
     if (!p.src_vf) {
@@ -388,7 +408,12 @@ int Mp4Writer::add_frames(const uint8_t* rgb, int32_t n, std::string* why) {
         for (int32_t y = 0; y < p.h; ++y)
             std::memcpy(p.src_vf->data[0] + (size_t)y * (size_t)p.src_vf->linesize[0],
                         fsrc + (size_t)y * row_bytes, row_bytes);
-        sws_scale(p.sws, p.src_vf->data, p.src_vf->linesize, 0, p.h, p.vf->data, p.vf->linesize);
+        const int scaled = sws_scale(p.sws, p.src_vf->data, p.src_vf->linesize, 0, p.h,
+                                     p.vf->data, p.vf->linesize);
+        if (scaled != p.h) {
+            if (why) *why = "colour conversion failed";
+            return RAD_E_INVAL;
+        }
         p.vf->pts = p.next_frame++;
         const int e = avcodec_send_frame(p.vc, p.vf);
         if (e < 0) {
@@ -406,12 +431,21 @@ int Mp4Writer::add_audio(const float* samples, int64_t n_frames, std::string* wh
         if (why) *why = "the writer has no soundtrack";
         return RAD_E_STATE;
     }
+    if (n_frames < 0 || (n_frames > 0 && !samples)) {
+        if (why) *why = "invalid audio frame count or sample buffer";
+        return RAD_E_INVAL;
+    }
+    if (n_frames == 0) return RAD_OK;
     p.audio.insert(p.audio.end(), samples, samples + n_frames * p.channels);
     return RAD_OK;
 }
 
 int Mp4Writer::finish(std::string* out, std::string* why) {
     Impl& p = *p_;
+    if (!out) {
+        if (why) *why = "null output buffer";
+        return RAD_E_INVAL;
+    }
     if (!p.header) {
         if (why) *why = "the writer is not open";
         return RAD_E_STATE;
@@ -426,7 +460,7 @@ int Mp4Writer::finish(std::string* out, std::string* why) {
             const int64_t k = std::min<int64_t>(fs, total - at);
             p.af->nb_samples = (int)k;
             for (int64_t c = 0; c < p.channels; ++c) {
-                float* d = reinterpret_cast<float*>(p.af->data[c]);
+                float* d = reinterpret_cast<float*>(p.af->extended_data[c]);
                 for (int64_t i = 0; i < k; ++i)
                     d[i] = p.audio[(size_t)((at + i) * p.channels + c)];
             }

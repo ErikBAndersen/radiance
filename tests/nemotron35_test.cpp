@@ -283,12 +283,12 @@ rad::mm::Frame image_frame(int f, int h, int w) {
     return out;
 }
 
-rad::mm::Processor image_processor() {
+rad::mm::Processor image_processor(int64_t max_patches = 6400) {
     auto mk = vision_meta();
     rad::mm::VisionConfig cfg;
     std::string why;
     if (cfg.from_meta(*mk.meta(), &why) != RAD_OK) throw std::runtime_error(why);
-    cfg.max_patches = 6400;
+    cfg.max_patches = max_patches;
     rad::mm::Processor p;
     if (p.init(cfg, {}, [](const std::string& s) {
             return s == "[IMG]" ? 10 : s == "[IMG_BREAK]" ? 12 : s == "[IMG_END]" ? 13 : -1;
@@ -994,6 +994,20 @@ TEST(nemotron35_pixtral_merger_preserves_channel_order_and_rejects_bad_grids_wit
             CHECK(dest == before);
             coords[M + 7] = 3;
         }
+}
+
+/* A picture the reference's longest edge leaves larger than one encoder pass is shrunk to fit it. */
+TEST(nemotron35_pixtral_pictures_fit_a_smaller_encoder_pass) {
+    rad::mm::Frame f;
+    f.w = f.h = 1120;
+    f.rgb.assign((size_t)f.w * f.h * 3, 128);
+    std::shared_ptr<rad::mm::Item> it;
+    std::string why;
+    REQUIRE_EQ(image_processor().image_from(f, &it, &why), RAD_OK);
+    CHECK_EQ(it->grid_h, 80);
+    REQUIRE_EQ(image_processor(1024).image_from(f, &it, &why), RAD_OK);
+    CHECK_EQ(it->grid_h, 32);
+    CHECK_EQ(it->grid_w, 32);
 }
 
 TEST(nemotron35_pixtral_rejects_incomplete_encoder_passes_and_unsupported_processor_options) {

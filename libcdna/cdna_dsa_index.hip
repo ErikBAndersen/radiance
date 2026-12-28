@@ -98,7 +98,7 @@ __global__ __launch_bounds__(256) void dsa_token_score_kernel(ScoreMeta m)
     constexpr int kSlots = NA * 16;
     __shared__ float sD[4][kSlots][17];
     __shared__ float sCoef[kSlots];
-    __shared__ int   sSeq[16], sRem[16];
+    __shared__ int   sSeq[64], sRem[64];
     __shared__ int   sPage[4][16];
     __shared__ float sScale[4][16];
     __shared__ int   sh_lo, sh_hi;

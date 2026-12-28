@@ -73,6 +73,7 @@
 #define RAD_BLOCK_GDP_H
 
 #include <arch/rad_linear.h>
+#include "rad_gdp_anchor.h"
 
 #include <cmath>
 #include <cstdio>
@@ -80,15 +81,6 @@
 
 namespace rad {
 namespace arch {
-
-/* Records a GDP anchor head holds (abi/rad_gdp_anchor.h): 4 counts past, then records each of
- * `groups` * (8 + householder*head_k) + householder*head_v f32 elements, at most 16. */
-inline int64_t rad_gdp_anchor_tmax(int64_t head_k, int64_t head_v, int64_t householder) {
-    const int64_t groups = (head_v + 31) / 32;
-    const int64_t f = groups * (8 + householder * head_k) + householder * head_v;
-    const int64_t fit = f > 0 ? (head_v * head_k - 4) / f : 0;
-    return fit < 16 ? fit : 16;
-}
 
 struct GdpQ {
     /* The release's geometry (params.json `gdp`, §1). Head counts are this rank's. */

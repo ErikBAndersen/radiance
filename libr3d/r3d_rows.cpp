@@ -684,7 +684,7 @@ extern "C" void halo_cfg_ar(const RadArgs* a, R3dhArCfg* out) {
     out->pub      = 1;                 /* not an axis */
     long long world = a ? a->world_size : 1;
     if (a) rad_args_geti(a, "world_size", &world);
-    if (a && a->t && a->n_t > 0 && rad_tensor_numel(&a->t[0]) >= kHaloArFenceFromElems && world == 4)
+    if (world == 4)
         out->drain = 1;
 }
 extern "C" int halo_cfg_ar_tail(const RadArgs* a) {
@@ -938,6 +938,13 @@ static const RadConstraint cMqaSparseFp8ds[] = { C_GE("M", 1), C_LE("M", 65535),
                                                  C_LE("heads", 64), C_EQ("head_dim", 256),
                                                  C_GE("block_size", 1), C_IN("dtype", "bf16"),
                                                  C_IN("kv_dtype", "fp8_ds") };
+static const RadConstraint cKvStoreStreamedFp8ds[] = { C_GE("M", 1), C_LE("M", (int64_t)(UINT32_MAX / 128u)), C_EQ("block_size", 1),
+                                                       C_IN("kv_dtype", "fp8_ds"),
+                                                       C_GE("head_dim", 128),
+                                                       C_LE("head_dim", 4096),
+                                                       C_DIV("head_dim", 128),
+                                                       C_EQ("n_head_kv", 1) };
+
 static const RadConstraint cKvStoreFp8ds[] = { C_GE("M", 1), C_GE("head_dim", 128),
                                                C_LE("head_dim", 4096), C_DIV("head_dim", 128),
                                                C_GE("block_size", 1) };
@@ -1004,7 +1011,8 @@ static const RadConstraint cGemmM64W5A16[] = { C_GE("M", 1), C_LE("M", 64), C_DI
                                                C_DIV("N", 16), C_IN("dtype", "w5a16") };
 
 /* The gated-delta-net preamble: the chunk width and the key head size are compiled in. */
-static const RadConstraint cGdnKktC64[] = { C_GE("M", 1), C_EQ("head_k", 128), C_EQ("chunk", 64) };
+static const RadConstraint cGdnKktC64[] = { C_GE("M", 1), C_EQ("head_k", 128), C_EQ("chunk", 64),
+                                           C_IN("head_ratio", "1 2 3 4 6 8") };
 
 /* The chunked scan: the tile is compiled in for both head sizes and the chunk width. */
 static const RadConstraint cGdnChunkScanC64[] = { C_GE("M", 1), C_EQ("head_k", 128),
@@ -3142,6 +3150,12 @@ ROW_DEV_NOTUNE("mqa_attn_sparse_h256_fp8ds", "mqa_attn_sparse", "attn",
     "head_dim=256, kv_dtype=fp8_ds [K e4m3 | V e4m3 | 4 f32 scales], heads 1..64, block_size>=1",
     "bf16 q & out, u8 cache, i32 slots & length; f32 online softmax, p rounded to bf16 before PV",
     R3D_PRIO_ONLY, cMqaSparseFp8ds, r3d_rad_mqa_attn_sparse_h256, r3d_rad_mqa_attn_sparse_h256_scratch, nullptr, nullptr, nullptr),
+ROW_DEV_NOTUNE("kv_store_streamed_fp8ds", "kv_store_streamed", "attn",
+    "the host mirror and ring of the reference's per-128-group FP8 row, one workgroup a token",
+    "block_size=1; cache exactly [slots, 1, 1, 2*head_dim + 8*head_dim/128], mirror [blocks, the same row pitch]; head_dim a multiple of 128; rope_dim=0; a negative or out-of-range slot stores nothing",
+    "bf16, f16 or f32 k and v, u8 mirror and ring (kv_store_fp8ds bytes), i32 slot mapping and residency map",
+    R3D_PRIO_ONLY, cKvStoreStreamedFp8ds, r3d_rad_kv_store_streamed_fp8ds, nullptr, nullptr, nullptr, nullptr),
+
 ROW_DEV_NOTUNE("kv_store_fp8ds", "kv_store_fp8ds", "attn",
     "one K/V head into the FP8 row at a power-of-two scale per 128-wide group: a workgroup a token, a wave a group",
     "head_dim a multiple of 128 up to 4096; cache [pages, 1, block_size, >= 2 head_dim + 8 head_dim / 128]; a negative or out-of-range slot stores nothing",
@@ -3191,13 +3205,13 @@ ROW_DEV("prefetch", "prefetch", "misc",
 
 ROW_DEV_NOTUNE("had_quant_act_fp8_bf16", "had_quant_act_fp8", "quant",
     "a 128-wide block Hadamard, then per-group E4M3: the rotation shrinks the group maximum",
-    "n == group == 128 (single-group form, the FWHT runs once per wave so its DPP stages stay out of a loop); the codes row-major, the scale carrying the 1/sqrt(128)",
+    "n == group == 128 (single-group form, the FWHT runs once per wave so its DPP stages stay out of a loop); the codes row-major, per-group f32 scale",
     "bf16 in, E4M3 codes, f32 scale per group",
     R3D_PRIO_ONLY, cHadQuantFp8, r3d_rad_had_quant_act_fp8, nullptr, nullptr, nullptr, r3d_shape_had_quant_act_fp8),
 
 ROW_DEV_NOTUNE("gated_had_quant_fp8_bf16", "gated_had_quant_fp8", "quant",
     "a gated product (silu or sigmoid), a 128-wide block Hadamard, then per-group E4M3",
-    "n == group == 128 (single-group form, the FWHT runs once per wave so its DPP stages stay out of a loop); the gated product in fp32, the codes row-major, the scale carrying the 1/sqrt(128)",
+    "n == group == 128 (single-group form, the FWHT runs once per wave so its DPP stages stay out of a loop); the gated product in fp32, the codes row-major, per-group f32 scale",
     "bf16 gate_up [M,2n], E4M3 codes, f32 scale per group, optional bf16 product",
     R3D_PRIO_ONLY, cHadQuantFp8, r3d_rad_gated_had_quant_fp8, nullptr, nullptr, nullptr, r3d_shape_gated_had_quant_fp8),
 
@@ -3347,7 +3361,7 @@ ROW_DEV_NOTUNE("gemm_bf16_nt_bias_tiled", "gemm_nt_bias", "gemm",
 ROW_DEV("gemm_nt_q_w4a16asym_m64", "gemm_nt_q", "gemm",
     "a[M,K] @ dequant(wq)[N,K]^T: unsigned 4-bit codes with an f16 scale and an integer zero per 128 of K, against an f16 activation, f32 accumulate, one narrowing at the store",
     "1 <= M <= 64, N a multiple of 16, K a multiple of the group and of the split's slab; the weight read in the container's stored order, no permutation; split-K slabs reduced by a second kernel over a grow-only pool",
-    "f16 a, U4 wq with the f16 scale and the integer zero per (row, 128 of K), bf16 y, fp32 accumulation; the dequant is the integer code minus the zero, exact, and the store is the only narrowing",
+    "f16 or bf16 a (bf16 is narrowed as cast_bf16_f16 does), U4 wq with the f16 scale and the integer zero per (row, 128 of K), bf16 y, fp32 accumulation; the dequant is the integer code minus the zero, exact, and the store is the only narrowing",
     R3D_PRIO_GEMM_FP8, cGemmM64W4A16A, tGemmM64, NELEM(tGemmM64), gemm_tune_valid_m64, nullptr, nullptr, r3d_rad_gemm_nt_q_w4a16_m64, r3d_scratch_gemm_nt_q_wa16_m64, r3d_layout_gemm_nt_q_w4a16, r3d_relayout_gemm_nt_q_w4a16, nullptr, nullptr),
 
 /* ------------------------------------------------------------------ r3d_gemm_w5a16_nt_m64.hip
@@ -3369,7 +3383,7 @@ ROW_DEV("gemm_nt_q_w5a16_m64", "gemm_nt_q", "gemm",
  */
 ROW_DEV_NOTUNE("gdn_kkt_solve_c64", "gdn_kkt_solve", "gdn",
     "A = (I + strict_lower(diag(beta) K K^T e^{g_i - g_j}))^-1 per 64-chunk of a gated delta net",
-    "head_k 128, chunk 64, varlen; one gram per k head, applied to every v head of the group, the inverse blocked 16 -> 32 -> 64 on the wave matrix (libhalo's kernel, r3dh_gdn_kkt_solve.hip)",
+    "head_k 128, chunk 64, 1, 2, 3, 4, 6 or 8 v heads a k head, varlen; one gram per k head, applied to every v head of the group, the inverse blocked 16 -> 32 -> 64 on the wave matrix (libhalo's kernel, r3dh_gdn_kkt_solve.hip)",
     "bf16 k and A, f32 beta, g, gram and inverse, i32 cu",
     R3D_PRIO_ONLY, cGdnKktC64, halo_rad_gdn_kkt_solve, nullptr, nullptr, nullptr, nullptr, nullptr),
 
@@ -5398,7 +5412,7 @@ ROW_DEV_NOTUNE("dsa_token_score_fp8", "dsa_token_score", "attn",
     R3D_PRIO_ONLY, cDsaTokenScore, r3d_rad_dsa_token_score, nullptr, nullptr, nullptr, r3d_shape_dsa_token_score),
 
 ROW_DEV_NOTUNE("dsa_token_score_lanes_fp8", "dsa_token_score", "attn",
-    "causal token scoring below 16 heads: a thread a key, codes through an E4M3 -> f16 table, v_dot2_f32_f16 against every head (a matrix tile would be mostly padding)",
+    "causal token scoring below 16 heads: 4-head key-sharing kernel for long window=0 rows, otherwise a thread a key with E4M3 -> f16 table and v_dot2_f32_f16",
     "n 128, heads 1..15, any window and block_size",
     "E4M3 q and cached keys, f32 scales and gates, f32 scores; libref's up to summation order",
     R3D_PRIO_ONLY, cDsaTokenScoreLanes, r3d_rad_dsa_token_score_lanes, nullptr, nullptr, nullptr, r3d_shape_dsa_token_score),
@@ -5407,7 +5421,7 @@ ROW_DEV_NOTUNE("dsa_token_select_i32", "dsa_token_select", "attn",
     "deterministic top-topk token selection",
     "topk>=1, window>=0, block_size>=1; causal remote union window",
     "f32 scores, i32 tables & positions, i32 slots & length",
-    R3D_PRIO_ONLY, cDsaTokenSelect, r3d_rad_dsa_token_select, nullptr, nullptr, nullptr, r3d_shape_dsa_token_select),
+    R3D_PRIO_ONLY, cDsaTokenSelect, r3d_rad_dsa_token_select, r3d_rad_dsa_token_select_scratch, nullptr, nullptr, r3d_shape_dsa_token_select),
 
 ROW_DEV_NOTUNE("mla_attn_sparse_i8", "mla_attn_sparse", "attn",
     "sparse causal absorbed MLA attention over int8 KV, the wave kernel at every geometry (libr4d's WMMA prefill fast path is deferred to RDNA3's fragment rewrite, r3d_ernie_dsa.hip)",

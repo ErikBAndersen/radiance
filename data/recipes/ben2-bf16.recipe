@@ -1,0 +1,9 @@
+# ben2-bf16.recipe -- BEN2 Base (PramaLLC/BEN2, MIT), a subject mask with fine hair and edges, at bf16.
+#
+#   rad-convert model.safetensors --recipe data/recipes/ben2-bf16.recipe -o ben2.rad
+#
+# The release ships f32. The position-bias tables stay f32 (the plugin declares them so); every
+# other weight is served bf16. The repository's BEN2_Base.pth holds the same weights inside a
+# training checkpoint, which is not read; use model.safetensors.
+*.rpb                                cast dtype=f32
+*                                    cast dtype=bf16

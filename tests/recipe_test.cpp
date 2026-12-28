@@ -271,8 +271,8 @@ TEST(comments_and_blank_lines_are_not_rules_and_a_bad_line_is_named) {
 /* $NAME expands from the environment, so one recipe serves every machine. An unset name is
  * refused: quantising against an empty calibration directory would silently do something else. */
 TEST(a_variable_is_the_environments_and_an_unset_one_is_refused) {
-    ::setenv("RAD_RECIPE_TEST_DIR", "/data/calib", 1);
-    ::unsetenv("RAD_RECIPE_TEST_UNSET");
+    radtest::ScopedEnv dir_env("RAD_RECIPE_TEST_DIR", "/data/calib");
+    radtest::ScopedEnv unset_env("RAD_RECIPE_TEST_UNSET", nullptr);
     Recipe r;
     std::string why;
     REQUIRE_EQ(r.add_text("* gptq calib=$RAD_RECIPE_TEST_DIR/q38 tag=${RAD_RECIPE_TEST_DIR}x\n",
@@ -413,6 +413,22 @@ TEST(the_q38_native_mtp_overlay_only_changes_draft_weights) {
     CHECK_EQ(head->options_text(), std::string("codes=u2,group=128,scale=f16,zero=u8"));
     check_kept(r, { "blk.63.attn_qg.weight", "output.k4.weight", "output.weight",
                     "token_embd.weight", "blk.64.attn_norm.weight", "mtp.fc.weight" });
+}
+
+/* What a dense Qwen3.5 GGUF needs beside the release's recipe: named first, it decides the weights
+ * that recipe leaves to a bf16 release and no other. */
+TEST(the_qwen35_gguf_overlay_leaves_the_trunk_to_the_release_recipe) {
+    Recipe r;
+    REQUIRE(load_shipped("qwen35-gguf.recipe", &r));
+    CHECK_EQ(r.rules().size(), (size_t)4);
+    REQUIRE(load_shipped("q38-27b-iq8r-rtn.recipe", &r));
+    check_rules(r, { "token_embd.weight", "blk.0.ssm_ab.weight", "mtp.fc.weight" }, "cast",
+                { { "dtype", "bf16" } });
+    check_rule(r, "mtp.draft_head.weight", "rtn",
+               { { "codes", "u2" }, { "zero", "u8" }, { "group", "128" }, { "scale", "f16" } });
+    check_iq8r(r, { "blk.0.ssm_inz.weight", "blk.0.ssm_out.weight", "blk.3.attn_qg.weight",
+                    "blk.0.ffn_down.weight", "blk.64.attn_output.weight" }, true);
+    check_kept(r, { "blk.0.attn_norm.weight", "blk.0.ssm_conv1d.weight", "output_norm.weight" });
 }
 
 /* The calibrated native-MTP overlay keeps the int8 block at RTN and fits only the U2 draft head. */
@@ -589,6 +605,85 @@ TEST(the_museglimmer_iq4r_v4_recipe_selects_the_trellis_trunk) {
     check_kept(r, { "output.weight", "token_embd.weight", "blk.3.attn_norm.weight",
                     "dflash.blk.0.attn_norm.weight", "dflash.sel_pred", "v.proj.weight",
                     "dspark.fc.weight" });
+}
+
+/* Muse Glimmer 1.5 30B IQ6R-V4: a u6 computed-trellis trunk whose attn_output is u7 on 24 layers
+ * (u6 on the other 28) and whose ffn_gate_up is u5 on the eight least sensitive layers, K/V cast
+ * to bf16, a plain int8 head, and a compact u4/u3 DFlash2. Per-layer exceptions stand above the
+ * trunk wildcards, since the first matching rule wins. */
+TEST(the_museglimmer_iq6r_v4_recipe_mixes_widths_per_projection) {
+    Recipe r;
+    REQUIRE(load_shipped("museglimmer-1.5-30b-iq6r-v4.recipe", &r,
+                         "CALIB", "/tmp/muse-glimmer-calib"));
+    CHECK_EQ(r.rules().size(), (size_t)48);
+    for (const char* n : { "blk.0.attn_q.weight", "blk.51.attn_gate.weight",
+                           "blk.0.ffn_down.weight", "blk.51.ffn_down.weight" }) {
+        const RecipeRule* m = r.match(n);
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->quantizer, std::string("gptq"));
+        check_opts(m, { { "codes", "u6" }, { "tcq", "16" }, { "tcq_code", "mad" },
+                        { "tcq_rows", "256" }, { "block", "1x*" }, { "scale", "f32" },
+                        { "transform", "fwht128" }, { "tcq_gain", "1.24" },
+                        { "tcq_order", "1" }, { "calib", "/tmp/muse-glimmer-calib" } });
+    }
+    /* ffn_gate_up: the u6 wildcard, with the eight u5 layers decided above it */
+    CHECK(has_opt(r.match("blk.0.ffn_gate_up.weight"), "codes", "u6"));
+    CHECK(has_opt(r.match("blk.29.ffn_gate_up.weight"), "codes", "u6"));
+    for (const char* n : { "blk.30.ffn_gate_up.weight", "blk.39.ffn_gate_up.weight",
+                           "blk.50.ffn_gate_up.weight" }) {
+        const RecipeRule* m = r.match(n);
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->quantizer, std::string("gptq"));
+        check_opts(m, { { "codes", "u5" }, { "tcq_gain", "1.16" }, { "tcq_order", "1" },
+                        { "block", "1x*" }, { "scale", "f32" },
+                        { "calib", "/tmp/muse-glimmer-calib" } });
+    }
+    /* attn_output: u6 wildcard with u7 on 24 layers; a bf16 scale a (row, 128) block, dynamic */
+    const RecipeRule* o6 = r.match("blk.0.attn_output.weight");
+    REQUIRE(o6 != nullptr);
+    check_opts(o6, { { "codes", "u6" }, { "tcq_gain", "1.5" }, { "group", "128" },
+                     { "scale", "bf16" }, { "dyn", "1" }, { "transform", "fwht128" },
+                     { "calib", "/tmp/muse-glimmer-calib" } });
+    CHECK(!has_key(o6, "tcq_order"));
+    for (const char* n : { "blk.15.attn_output.weight", "blk.34.attn_output.weight",
+                           "blk.51.attn_output.weight" }) {
+        const RecipeRule* m = r.match(n);
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->quantizer, std::string("gptq"));
+        check_opts(m, { { "codes", "u7" }, { "tcq_gain", "1.6" }, { "group", "128" },
+                        { "scale", "bf16" }, { "dyn", "1" } });
+    }
+    CHECK(has_opt(r.match("blk.14.attn_output.weight"), "codes", "u6"));
+    check_rules(r, { "blk.0.attn_k.weight", "blk.51.attn_v.weight" }, "cast",
+                { { "dtype", "bf16" } });
+    check_rule(r, "output.weight", "rtn",
+               { { "codes", "i8" }, { "group", "128" }, { "scale", "bf16" },
+                 { "clamp", "sym" }, { "rule", "search" } });
+    CHECK(!has_opt(r.match("output.weight"), "transform", "fwht128"));
+    check_rule(r, "dflash.draft_head.weight", "rtn",
+               { { "codes", "u2" }, { "zero", "u8" }, { "group", "128" }, { "scale", "f16" } });
+    for (const char* n : { "dflash.fc.weight", "dflash.blk.0.attn_q.weight",
+                           "dflash.blk.4.attn_output.weight" }) {
+        const RecipeRule* m = r.match(n);
+        REQUIRE(m != nullptr);
+        CHECK_EQ(m->quantizer, std::string("gptq"));
+        check_opts(m, { { "codes", "u4" }, { "tcq", "16" }, { "tcq_code", "mad" },
+                        { "tcq_rows", "256" }, { "transform", "fwht128" },
+                        { "tcq_gain", "1.08" } });
+        CHECK(!has_key(m, "calib"));
+    }
+    for (const char* n : { "dflash.blk.0.ffn_gate_up.weight", "dflash.blk.4.ffn_down.weight" }) {
+        const RecipeRule* m = r.match(n);
+        REQUIRE(m != nullptr);
+        check_opts(m, { { "codes", "u3" }, { "tcq", "16" }, { "tcq_code", "mad" },
+                        { "tcq_rows", "256" }, { "transform", "fwht128" } });
+        CHECK(!has_key(m, "calib"));
+    }
+    check_kept(r, { "token_embd.weight", "output_norm.weight", "blk.3.attn_norm.weight",
+                    "blk.3.attn_post.weight", "blk.3.ffn_norm.weight", "blk.3.ffn_post.weight",
+                    "dflash.blk.0.attn_norm.weight", "dflash.sel_pred", "dflash.sel_succ",
+                    "dflash.sel_proj.weight", "dflash.blk.0.attn_conv_proj.weight",
+                    "v.blk.0.qkv.weight", "v.proj.weight" });
 }
 
 /* S-V4 text rules plus int8 vision. The patch stem is not named, so it stays BF16. */
@@ -941,14 +1036,12 @@ TEST(the_qwen4_35b_a3b_recipes_decide_the_model_they_were_written_for) {
     }
 
     {
-        const char* prev = std::getenv("CALIB");
-        const std::string saved = prev ? prev : "";
-        setenv("CALIB", "/tmp/calib35b", 1);
         Recipe r;
-        REQUIRE(load("qwen4-35b-a3b-iqr-v4-protected.recipe", &r));
-        REQUIRE(load("qwen4-35b-a3b-iqr-v4.recipe", &r));
-        if (prev) setenv("CALIB", saved.c_str(), 1);
-        else      unsetenv("CALIB");
+        {
+            radtest::ScopedEnv calib_env("CALIB", "/tmp/calib35b");
+            REQUIRE(load("qwen4-35b-a3b-iqr-v4-protected.recipe", &r));
+            REQUIRE(load("qwen4-35b-a3b-iqr-v4.recipe", &r));
+        }
 
         auto expect = [&](const std::string& name, const std::string& wanted) {
             const RecipeRule* m = r.match(name);
@@ -1178,6 +1271,41 @@ TEST(the_moss_image_recipes_cast_the_whole_vae_to_bf16) {
                          "venc.q.weight", "venc.q.bias" },
                     "cast", { { "dtype", "bf16" } });
     }
+}
+
+/* Qwen-Image 2.1's bf16dit recipe quantises the language model alone. */
+TEST(the_qwen_image_21_bf16dit_recipe_leaves_the_dit_as_stored) {
+    Recipe r;
+    REQUIRE(load_shipped("qwen-image-2.1-bf16dit.recipe", &r));
+    check_rules(r, { "te.blk.0.attn_qkv.weight", "te.blk.0.attn_output.weight",
+                     "te.blk.35.ffn_gate_up.weight", "te.blk.35.ffn_down.weight" },
+                "rtn", { { "codes", "i8" }, { "group", "256" }, { "transform", "fwht128" } });
+    check_kept(r, { "dit.blk.0.attn_qkv.weight", "dit.blk.0.attn_output.weight",
+                    "dit.blk.31.ffn_gate_up.weight", "dit.blk.31.ffn_down.weight",
+                    "dit.img_in.weight", "te.token_embd.weight" });
+}
+
+TEST(the_breeze_tts2_i8_recipe_decides_the_trunks_codec_and_reference) {
+    Recipe r;
+    REQUIRE(load_shipped("breeze-tts2-i8.recipe", &r));
+    CHECK_EQ(r.rules().size(), (size_t)24);
+    check_iq8r(r, { "lm.0.q.weight", "lm.27.k.weight", "lm.14.v.weight", "lm.0.o.weight",
+                    "lm.27.gate_up.weight", "lm.0.down.weight",
+                    "dep.0.q.weight", "dep.11.k.weight", "dep.5.v.weight", "dep.0.o.weight",
+                    "dep.11.gate_up.weight", "dep.0.down.weight" }, true);
+    check_rule(r, "dep.heads.weight", "cast", { { "dtype", "bf16" } });
+    check_rules(r, { "ref.first.weight", "ref.0.qkv.weight", "ref.cb0.weight" },
+                "cast", { { "dtype", "f32" } });
+    check_rules(r, { "codec.0.n1.weight", "codec.0.n2.weight", "codec.0.ls1.weight",
+                     "codec.0.ls2.weight", "codec.norm.weight", "codec.up0.ln.weight",
+                     "codec.up1.gamma", "codec.b0.r0.s0.alpha", "codec.snake_out.beta" },
+                "cast", { { "dtype", "f32" } });
+    check_rules(r, { "codec.cb0.weight", "codec.0.qkv.weight", "codec.conv_out.weight" },
+                "cast", { { "dtype", "bf16" } });
+    check_kept(r, { "enc.0.qkv.weight", "enc.25.down.weight", "enc.tok.weight", "enc.proj.weight",
+                    "lm.0.attn_norm.weight", "lm.0.q_norm.weight", "lm.norm.weight",
+                    "lm.head.weight", "dep.0.attn_norm.weight", "dep.in.weight", "dep.norm.weight",
+                    "frame.codebooks.weight" });
 }
 
 RAD_TEST_MAIN()

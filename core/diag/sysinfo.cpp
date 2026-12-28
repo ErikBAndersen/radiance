@@ -80,9 +80,6 @@ bool is_bdf(const std::string& s) {
     return s.size() == 12 && std::sscanf(s.c_str(), "%4x:%2x:%2x.%1x%c", &d, &b, &dv, &f, &tail) == 4;
 }
 
-/* "0x7551" from a sysfs id file, which the kernel writes with its prefix. */
-std::string hexid(const std::string& path) { return line(path); }
-
 /* The lowest and highest level of a pp_dpm_* table, "500-2350 MHz"; the levels are listed in
  * order, one a line, as "N: 2350Mhz *". */
 std::string dpm_range(const std::string& path) {
@@ -104,9 +101,9 @@ std::string dpm_range(const std::string& path) {
 /* `pm`: whether the power-management files are read as well (collect's `managed`). */
 void read_card(const std::string& root, const std::string& bdf, bool pm, CardFacts* c) {
     const std::string dev = root + "/sys/bus/pci/devices/" + bdf;
-    c->bdf    = bdf;
-    c->vendor = hexid(dev + "/vendor");
-    c->pci_device = hexid(dev + "/device");
+    c->bdf        = bdf;
+    c->vendor     = line(dev + "/vendor");
+    c->pci_device = line(dev + "/device");
     {
         std::error_code ec;
         const fs::path drv = fs::read_symlink(dev + "/driver", ec);

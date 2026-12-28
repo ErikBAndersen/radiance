@@ -1,62 +1,20 @@
 /* engine_kv.cpp -- Engine::configure_kv(): KV pool sizing, chunk geometry and prefix cache setup. */
 #include "engine_priv.h"
-#include <dlfcn.h>
 #include "rad_internal.h"
 #include "engine_hostmem.h"
-#include "kld.h"
-#include "gen/driver.h"
-#include "gen/audio_driver.h"
-#include "gen/video_driver.h"
-#include "gen/shape_driver.h"
-#include "gen/filter_driver.h"
-#include "build/startup.h"
-#include "format/tunecache.h"
-#include "build/rad_build.h"
 #include "device/device.h"
-#include "device/aql.h"
-#include "device/directio.h"
-#include "format/radfile.h"
 #include "format/rope_override.h"
-#include "format/share.h"
-#include "format/table_copy.h"
-#include "format/table_share.h"
-#include "rad_plugin.h"
-#include "mem/vram_budget.h"
 #include "kvstream/bringup.h"
 #include "kvstream/plan.h"
-#include "mm/media.h"
-#include "runtime/arena.h"
-#include "runtime/kvbind.h"
 #include "runtime/xprefetch.h"
-#include "sample/gbnf.h"
 #include "sched/scheduler.h"
-#include "text/token_view.h"
-#include "text/tokenizer.h"
-#include <sys/mman.h>
-#include <sys/resource.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
-#include <cstring>
-#include <fstream>
-#include <numeric>
-#include <sstream>
-#include <cstdint>
-#include <cstdlib>
+
 #include <algorithm>
-#include <map>
-#include <set>
-#include <functional>
+#include <cstdint>
+#include <memory>
+#include <string>
 #include <utility>
 #include <vector>
-#include <thread>
-#include <atomic>
-#include <condition_variable>
-#include <deque>
-#include <exception>
-#include <memory>
-#include <mutex>
-#include <system_error>
-#include <chrono>
 
 namespace rad {
 
@@ -152,6 +110,7 @@ int Engine::configure_kv() {
                      "given the card first and the cache one full-length sequence.");
         if (cfg_.debug_placement) fputs(r->kv.report().c_str(), stderr);
     }
+    if (ranks_.size() > 1) (void)rad_dev_set(ranks_[0]->device);
 
     /* ---------------- the linear-state snapshot store ---------------- */
     /* Pinned host memory, not VRAM: no kernel reads a snapshot; it is copied out after the step

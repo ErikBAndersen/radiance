@@ -16,18 +16,14 @@
  *
  * ============================== TWO CHECKPOINT FORMATS, ONE GRAPH ==============================
  *
- * The selection key is the (architecture, quantisation) pair (spec §2.4) and one .so claims one
- * pair, so this source builds twice:
+ * The selection key is the (architecture, quantisation) pair (spec §2.4). This single multi-claim
+ * plugin (`RAD_ARCH_PLUGIN_CLAIMS`) serves both checkpoint formats with one graph:
  *
- *   llama_fp8        quant "fp8_e4m3"    the checkpoint holds E4M3 codes and a `weight_scale_inv`
- *                                        plane per linear, as the engine reads them.
- *   llama_dense_fp8  quant ""            the checkpoint is dense bf16, and a recipe quantises its
- *                                        linears at convert time
- *                                        (data/recipes/minicpm5-2b-iq8r.recipe: rotated int8, a
- *                                        scale per (row, 256 of K)) or leaves them bf16.
+ *   quant "fp8_e4m3"    the checkpoint holds E4M3 codes and a `weight_scale_inv` plane per linear.
+ *   quant ""            the checkpoint is dense bf16, quantised at convert time by a recipe
+ *                       (e.g. rotated int8 with a scale per (row, 256 of K)) or left bf16.
  *
- * MiniCPM5-2B needs the second, since it is published only in bf16. Both builds declare the same
- * weights and ops, so nothing downstream can tell which one ran.
+ * MiniCPM5-2B uses the dense claim, since it is published only in bf16.
  *
  * ============================== WHAT IS AND IS NOT FP8 ==============================
  *
@@ -47,14 +43,8 @@
  * written by the norms, the gated product and the attention output's quantiser. The DSpark
  * drafter's linears follow their own encodings the same way (rad_block_dspark.h).
  */
-#ifndef LLAMA_DENSE_SRC
-#define LLAMA_DENSE_SRC 0
-#endif
 #ifndef LLAMA_NS
 #define LLAMA_NS llama_fp8
-#endif
-#ifndef LLAMA_QUANT
-#define LLAMA_QUANT "fp8_e4m3"
 #endif
 
 #include <algorithm>
@@ -127,6 +117,7 @@ struct Model {
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_final_norm = 0, op_loop_copy = 0,
            op_gather = 0, op_logits = 0;
+    bool   embed_ar_folded = false;
 
     std::vector<Layer> layers;
 };
@@ -453,8 +444,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
               nm.ckpt("%s.0.self_attn.k_proj.weight", pre),
               nm.ckpt("%s.0.self_attn.v_proj.weight", pre) }));
         RadEncoding enc{};
-        m.trunk_i8 = weight_enc(b, nm.f("blk.0.attn_qkv.weight"), &enc) &&
-                     (linear_is_w8h(enc) || linear_is_wnh(enc));
+        const bool known = weight_enc(b, nm.f("blk.0.attn_qkv.weight"), &enc);
+        if (known && rad_enc_is(&enc, "plain") && enc.n_planes == 1 &&
+            enc.plane[0].dtype == RAD_BF16)
+            g.w_bf16 = true;
+        m.trunk_i8 = known && (linear_is_w8h(enc) || linear_is_wnh(enc));
         if (m.trunk_i8) m.trunk_g8 = linear_w8h_group(enc);
     }
     if (m.trunk_i8 && (g.n_embd % m.trunk_g8 || q_dim % m.trunk_g8 || g.n_ff % m.trunk_g8)) {
@@ -571,11 +565,22 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             tap_phys[n_tap_phys++] = p;
     }
 
+    const char* ar_norm_op = g.w_bf16   ? "ar_rmsnorm"
+                           : m.trunk_i8 ? "ar_rmsnorm_had_quant_i8g"
+                                        : "ar_rmsnorm_quant_fp8";
+    const bool fold_ar = g.world == 2 && rad_op_declared(b, ar_norm_op);
+    m.embed_ar_folded = fold_ar && !g.w_bf16 && m.n_loops == 1 && m.op_embed_ar != 0;
+
     for (int64_t l = 0; l < m.n_phys; ++l) {
         Layer& lay = m.layers[(size_t)l];
         /* Residual fold and collective placement: rad_linear.h, layer_fold. */
-        const LayerFold f = layer_fold(g, l, m.n_phys, tap_phys, n_tap_phys,
-                                       m.n_loops == 1 && m.op_embed_ar != 0);
+        LayerFold f = layer_fold(g, l, m.n_phys, tap_phys, n_tap_phys, m.embed_ar_folded);
+        if (!fold_ar) {
+            f.mix_ar_in = kArNone;
+            f.mix_ar_out = false;
+            f.mlp_ar_in = kArNone;
+            f.mlp_ar_out = false;
+        }
 
         const char* pre = "model.layers";
         AttnQ::Src as{};
@@ -643,7 +648,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              (long long)g.vocab_off, (long long)(g.vocab_off + g.n_vocab));
     const bool dense_src = !meta->quant || !meta->quant[0];
     if (dense_src) {
-        if (m.trunk_i8)
+        if (g.w_bf16)
+            rad_note(b, "a dense bf16 checkpoint, every linear read in plain bf16");
+        else if (m.trunk_i8)
             rad_note(b, "a dense bf16 checkpoint, every linear quantised by the recipe to rotated "
                         "int8 with one scale a [1 x %lld] of K, read against int8 activations with a "
                         "scale per (token, %lld)", (long long)m.trunk_g8, (long long)m.trunk_g8);
@@ -703,7 +710,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     RAD_ISSUE(c, m.op_embed,
               praw(batch->token_ids, RAD_I32, batch->n_tok), RAD_W(m.w_tok),
               brows(m.b_x, batch->n_tok));
-    if (m.op_embed_ar && (m.n_loops > 1 || !ar_wire_is_exact(m.g, batch->n_tok)))
+    if (m.op_embed_ar && (!m.embed_ar_folded || !ar_wire_is_exact(m.g, batch->n_tok)))
         RAD_ISSUE_N(c, m.op_embed_ar, (int64_t)batch->n_tok * m.g.n_embd,
                     brows(m.b_x, batch->n_tok), RAD_NONE);
 

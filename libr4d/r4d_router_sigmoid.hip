@@ -1091,7 +1091,11 @@ __global__ void __launch_bounds__(NW * 32) router_sigmoid_scatter_kernel(
  *      gfx12 wave32 BF16 WMMA, reducing split-K partials in <= 32 KiB LDS before arrival. */
 constexpr long long kRsgMaxM = 64;
 
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h
+typedef short   rsg_v8bf __attribute__((ext_vector_type(8)));
+#else
 typedef __bf16 rsg_v8bf __attribute__((ext_vector_type(8)));
+#endif
 typedef float  rsg_v8f  __attribute__((ext_vector_type(8)));
 typedef __attribute__((address_space(1))) const r4d_u32x4* rsg_gu4;
 
@@ -1461,11 +1465,14 @@ __device__ __forceinline__ void rsg_arrive_and_scatter(
     unsigned int* __restrict__ ctr, long lp, long bp, long ip, long wp, RsgGeom g, Protect prot,
     uint32_t tid, uint32_t wave, uint32_t lane) {
     using Rsl = RouterScatterLds<NW, MULTI>;
-    static_assert(offsetof(Rsl, cnt) >= sizeof(unsigned int),
+    static_assert(offsetof(Rsl, off) >= offsetof(Rsl, work) + sizeof(Rsl::work),
+                  "s_last must not overlap RouterScatterLds::work");
+    static_assert(offsetof(Rsl, off) >= offsetof(Rsl, cnt) + sizeof(Rsl::cnt),
                   "s_last must not overlap RouterScatterLds::cnt");
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
     lds_barrier();
-    unsigned int* const s_last = reinterpret_cast<unsigned int*>(rsg_smem);
+    unsigned int* const s_last =
+        reinterpret_cast<unsigned int*>(&reinterpret_cast<Rsl*>(rsg_smem)->off[0]);
     if (tid == 0u) {
         const unsigned int prev =
             __hip_atomic_fetch_add(ctr, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);

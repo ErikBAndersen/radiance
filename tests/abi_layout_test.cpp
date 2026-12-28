@@ -21,6 +21,7 @@
 #include "rad_builder.h"
 #include "rad_device.h"
 #include "rad_encoding.h"
+#include "rad_expert_split.h"
 #include "rad_format.h"
 #include "rad_philox.h"
 #include "rad_planes.h"
@@ -60,8 +61,8 @@ std::vector<Row> cpp_rows() {
     };
 }
 
-/* The layout at RAD_ABI_VERSION 53 / RAD_FORMAT_VER 2 (see the file header). */
-constexpr uint32_t kTableAbi = 53, kTableFormat = 2;
+/* The layout at RAD_ABI_VERSION 54 / RAD_FORMAT_VER 2 (see the file header). */
+constexpr uint32_t kTableAbi = 54, kTableFormat = 2;
 const AbiRow kTable[] = {
 #include "abi_layout_table.h"
 };
@@ -233,7 +234,9 @@ TEST(the_draft_head_and_expert_split_fields_are_appended_past_the_old_end) {
     CHECK_EQ(offsetof(RadBuildCtx, expert_split), (size_t)208);
     CHECK_EQ(offsetof(RadBuildCtx, dspark_walk), (size_t)216);
     CHECK_EQ(offsetof(RadBuildCtx, kv_host_tokens), (size_t)224);
-    CHECK_EQ(sizeof(RadBuildCtx), (size_t)240);
+    CHECK_EQ(offsetof(RadBuildCtx, gen_max_frames), (size_t)240);   /* ABI 54 */
+    CHECK_EQ(offsetof(RadBuildCtx, gen_max_steps), (size_t)248);    /* ABI 54 */
+    CHECK_EQ(sizeof(RadBuildCtx), (size_t)256);
 }
 
 /* ABI 43: a checkpoint inside the step. The probe's flag takes the tail padding behind gen_shape;
@@ -244,7 +247,9 @@ TEST(the_checkpoint_cut_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadArchProbe, gen_filter), (size_t)188);   /* ABI 49 */
     CHECK_EQ(offsetof(RadArchProbe, step_rows), (size_t)192);   /* after ABI 50 */
     CHECK_EQ(offsetof(RadArchProbe, control_vector_glp), (size_t)200);   /* after ABI 52 */
-    CHECK_EQ(sizeof(RadArchProbe), (size_t)208);
+    CHECK_EQ(offsetof(RadArchProbe, gen_max_frames), (size_t)208);   /* ABI 54 */
+    CHECK_EQ(offsetof(RadArchProbe, gen_max_steps), (size_t)216);    /* ABI 54 */
+    CHECK_EQ(sizeof(RadArchProbe), (size_t)224);
     CHECK_EQ(offsetof(RadBatch, ckpt_cut), (size_t)480);
     CHECK_EQ(offsetof(RadBatch, ckpt_cu), (size_t)488);
     CHECK_EQ(offsetof(RadBatch, vl_mask), (size_t)496);
@@ -319,6 +324,19 @@ TEST(kv_stream_covered_is_appended_past_the_abi50_end) {
     CHECK_EQ(sizeof(RadKVStream), (size_t)80);
 }
 
+/* The CPU tail's expert format and the sort's inverse sit past RadCpuTail's old 104-byte end. The
+ * struct is in rad_abi_layout_rows.h, so the fingerprint moved with them and a plugin that passes
+ * the shorter struct is refused instead of read past its end. */
+TEST(the_cpu_tails_format_fields_are_appended_and_in_the_fingerprint) {
+    CHECK_EQ(offsetof(RadCpuTail, as), (size_t)100);
+    CHECK_EQ(offsetof(RadCpuTail, format), (size_t)104);
+    CHECK_EQ(offsetof(RadCpuTail, inv), (size_t)108);
+    CHECK_EQ(sizeof(RadCpuTail), (size_t)112);
+    int listed = 0;
+    for (const Row& r : cpp_rows()) listed += r.type == "RadCpuTail" && !r.field.empty();
+    CHECK_EQ(listed, 17);
+}
+
 /* What sharding a model's replicated trunk trades, and what it answers with: the plugin's shard
  * fields take the probe's bytes past its old 128 (so a plugin built without them leaves the
  * engine's zeroed probe saying it declares no shard), the build context's flag for the engine's
@@ -338,6 +356,64 @@ TEST(the_trunk_shard_trade_fields_are_appended_past_the_old_ends) {
     CHECK_EQ(offsetof(RadBuildCtx, trunk_shard), (size_t)232);
     CHECK_EQ(offsetof(RadBuildCtx, attn_shard), (size_t)236);
     CHECK_EQ(offsetof(RadDeviceProps, mem_bw_bytes_per_s), (size_t)216);
+}
+
+TEST(abi_inline_helpers_guard_edge_cases) {
+    /* rad_args_geti / rad_args_gets handle null parameter table and null keys safely. */
+    RadArgs null_args{};
+    null_args.p = nullptr;
+    null_args.n_p = 3;
+    long long iv = 99;
+    CHECK_EQ(rad_args_geti(&null_args, "M", &iv), 0);
+    CHECK_EQ(iv, 99LL);
+    CHECK(rad_args_gets(&null_args, "dtype") == nullptr);
+
+    RadParam ps[2] = {};
+    ps[0].key = nullptr;
+    ps[0].kind = RAD_P_INT;
+    ps[0].ival = 7;
+    ps[1].key = "ok";
+    ps[1].kind = RAD_P_STR;
+    ps[1].sval = "bf16";
+    RadArgs a{};
+    a.p = ps;
+    a.n_p = 2;
+    CHECK_EQ(rad_args_geti(&a, "ok", &iv), 0);
+    CHECK(rad_args_gets(&a, "ok") != nullptr);
+    CHECK_EQ(std::string(rad_args_gets(&a, "ok")), std::string("bf16"));
+    CHECK(rad_args_gets(&a, nullptr) == nullptr);
+
+    /* rad_dtype_bytes / rad_tensor_numel / rad_tensor_is_contiguous guard overflow and rank. */
+    CHECK_EQ(rad_dtype_bytes(RAD_F32, 0), (int64_t)0);
+    CHECK_EQ(rad_dtype_bytes(RAD_F32, -4), (int64_t)0);
+    CHECK_EQ(rad_dtype_bytes(RAD_F32, INT64_MAX / 4), (int64_t)0);
+
+    RadTensor bad_rank{};
+    bad_rank.rank = RAD_MAX_RANK + 1;
+    CHECK_EQ(rad_tensor_numel(&bad_rank), (int64_t)0);
+    CHECK_EQ(rad_tensor_is_contiguous(&bad_rank), 0);
+
+    RadTensor ovf{};
+    ovf.rank = 2;
+    ovf.shape[0] = (int64_t)1 << 40;
+    ovf.shape[1] = (int64_t)1 << 40;
+    ovf.stride[0] = ovf.shape[1];
+    ovf.stride[1] = 1;
+    CHECK_EQ(rad_tensor_numel(&ovf), (int64_t)0);
+    CHECK_EQ(rad_tensor_is_contiguous(&ovf), 0);
+
+    /* rad_expert_split rejects trailing commas, leading spaces, ERANGE, and sum overflow. */
+    int64_t n = 0, base = 0;
+    bool given = false;
+    CHECK(!rad_expert_split(16, 2, 0, 2, "8,8,", &n, &base, &given));
+    CHECK(!rad_expert_split(16, 2, 0, 2, " 8,8", &n, &base, &given));
+    CHECK(!rad_expert_split(16, 2, 0, 2, "99999999999999999999,8", &n, &base, &given));
+    CHECK(!rad_expert_split(16, 2, 0, 2, "4611686018427387904,4611686018427387904",
+                            &n, &base, &given));
+    CHECK(rad_expert_split(16, 2, 1, 2, "10,6", &n, &base, &given));
+    CHECK(given);
+    CHECK_EQ(n, (int64_t)6);
+    CHECK_EQ(base, (int64_t)10);
 }
 
 RAD_TEST_MAIN()

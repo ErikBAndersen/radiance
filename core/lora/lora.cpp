@@ -9,19 +9,17 @@
 #include "rad_plugin.h"
 
 #include "util/json.h"
+#include "util/rowpool.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <cstdarg>
 #include <functional>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <map>
-#include <sstream>
 #include <string_view>
-#include <thread>
 #include <unordered_map>
 
 namespace rad {
@@ -501,6 +499,10 @@ int make_site(const Program& prog, const MapIndex& mi, const TargetSet& targets,
         for (int k = 0; k < m->n_src && k < 8; ++k) {
             const bool rows = m->mode == RAD_MAP_ROWS;
             if (m->mode == RAD_MAP_COLS) {
+                if (m->src_index[k] < 0)
+                    return fail(err, RAD_E_SHAPE,
+                                fmt("weight '%s': column slice starts at negative offset %d",
+                                    W.name.c_str(), m->src_index[k]));
                 s.col_slice = true;
                 s.col0 = m->src_index[k];
             } else if (!rows && m->src_index[k] >= 0)
@@ -1099,6 +1101,9 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         out.pool = p;
         if (!rep[(size_t)p]) return RAD_OK;
         const Site& s = *rep[(size_t)p];
+        if (s.R < 0 || s.K_r < 0 || s.N_r < 0 || s.col0 < 0 || s.k_lo < 0)
+            return fail(perr, RAD_E_SHAPE,
+                        fmt("weight '%s': invalid negative LoRA site dimensions", s.weight.c_str()));
         out.a.assign((size_t)(s.R * s.K_r), 0);
         out.b.assign((size_t)(s.N_r * s.R), 0);
         out.scale.assign((size_t)s.N_r, 0.0f);
@@ -1117,16 +1122,36 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         /* A: [r, K_full] -- the whole of K for a row/whole site, this rank's columns for COL. */
         for (size_t i = 0; i < n; ++i) {
             if (!am[i]) continue;
+            if (!am[i]->A || !am[i]->B || !am[i]->A->data || !am[i]->B->data ||
+                am[i]->A->shape.size() != 2 || am[i]->B->shape.size() != 2 ||
+                am[i]->rank < 0 || am[i]->rank > am[i]->A->shape[0] ||
+                am[i]->B->shape[1] != am[i]->rank)
+                return fail(perr, RAD_E_SHAPE,
+                            fmt("module %s: invalid lora_A/lora_B tensors for rank %lld",
+                                am[i]->name.c_str(), (long long)am[i]->rank));
             const StTensor& A = *am[i]->A;
             const int64_t kc = A.shape[1];
             /* A column slice's A is the whole tensor's: at least as wide as the slice's end. */
             const bool    exact = s.K_full > 0 && !s.col_slice;
-            const int64_t need = s.col0 + (s.K_full > 0 ? s.K_full : s.k_lo + s.K_r);
+            const int64_t span_k = s.K_full > 0 ? s.K_full : s.k_lo + s.K_r;
+            if (span_k < 0 || s.col0 > INT64_MAX - span_k)
+                return fail(perr, RAD_E_SHAPE,
+                            fmt("module %s: lora_A is %s; site '%s' column slice [%lld, %lld) "
+                                "exceeds width", am[i]->name.c_str(), shape_str(A.shape).c_str(),
+                                s.weight.c_str(), (long long)(s.col0 + s.k_lo),
+                                (long long)(s.col0 + s.k_lo + s.K_r)));
+            const int64_t need = s.col0 + span_k;
             if (exact ? kc != need : kc < need)
                 return fail(perr, RAD_E_SHAPE,
                             fmt("module %s: lora_A is %s; site '%s' expects [%lld, %s%lld]",
                                 am[i]->name.c_str(), shape_str(A.shape).c_str(), s.weight.c_str(),
                                 (long long)am[i]->rank, exact ? "" : ">= ", (long long)need));
+            if (s.col0 > kc || s.k_lo > kc - s.col0 || s.K_r > kc - s.col0 - s.k_lo)
+                return fail(perr, RAD_E_SHAPE,
+                            fmt("module %s: lora_A is %s; site '%s' column slice [%lld, %lld) "
+                                "exceeds width", am[i]->name.c_str(), shape_str(A.shape).c_str(),
+                                s.weight.c_str(), (long long)(s.col0 + s.k_lo),
+                                (long long)(s.col0 + s.k_lo + s.K_r)));
         }
 
         /* The parts: fixed at build, or decided now by the B rows. */
@@ -1230,7 +1255,7 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
             size_t i = 0;
             while (i < n && s.sources[i].module != sp.module) ++i;
             if (i == n || !am[i]) continue;
-            if (sp.src_hi > am[i]->B->shape[0])
+            if (sp.src_lo < 0 || sp.src_hi < sp.src_lo || sp.src_hi > am[i]->B->shape[0])
                 return fail(perr, RAD_E_SHAPE, fmt("module %s: lora_B is %s; this rank reads its rows "
                                                   "[%lld, %lld)", am[i]->name.c_str(),
                                                   shape_str(am[i]->B->shape).c_str(),
@@ -1243,7 +1268,15 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
         int64_t used = 0;
         for (size_t i = 0; i < n; ++i) {
             off[i] = compact ? used : (int64_t)s.sources[i].slot * max_rank;
-            if (am[i]) used += am[i]->rank;
+            if (am[i]) {
+                const int64_t limit = compact ? s.R : off[i] + max_rank;
+                if (off[i] < 0 || off[i] > s.R || am[i]->rank > std::min(s.R, limit) - off[i])
+                    return fail(perr, RAD_E_FULL,
+                                fmt("module %s: rank %lld exceeds pool '%s' capacity %lld at "
+                                    "offset %lld", am[i]->name.c_str(), (long long)am[i]->rank,
+                                    s.weight.c_str(), (long long)s.R, (long long)off[i]));
+                used += am[i]->rank;
+            }
         }
         out.r_used = compact ? used : s.R;
         out.r_scale.assign((size_t)s.R, 1.0f);
@@ -1293,26 +1326,17 @@ int pack_modules(const std::vector<Site>& sites, int max_rank,
 
     std::vector<int> codes((size_t)n_pools, RAD_OK);
     std::vector<std::string> errs((size_t)n_pools);
-    std::atomic<int32_t> next{ 0 };
     std::atomic<int32_t> first_err{ n_pools };
-    auto worker = [&]() {
-        for (;;) {
-            const int32_t p = next.fetch_add(1, std::memory_order_relaxed);
-            if (p >= n_pools || p >= first_err.load(std::memory_order_relaxed)) return;
-            const int st = pack_pool(p, &errs[(size_t)p]);
-            if (st < 0) {
-                codes[(size_t)p] = st;
-                int32_t cur = first_err.load(std::memory_order_relaxed);
-                while (p < cur && !first_err.compare_exchange_weak(cur, p, std::memory_order_relaxed)) {}
-                return;
-            }
+    rad::row_pool_run(n_pools, 16, [&](int64_t pi) {
+        const int32_t p = (int32_t)pi;
+        if (p >= first_err.load(std::memory_order_relaxed)) return;
+        const int st = pack_pool(p, &errs[(size_t)p]);
+        if (st < 0) {
+            codes[(size_t)p] = st;
+            int32_t cur = first_err.load(std::memory_order_relaxed);
+            while (p < cur && !first_err.compare_exchange_weak(cur, p, std::memory_order_relaxed)) {}
         }
-    };
-    const unsigned hw = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-    std::vector<std::thread> th;
-    for (unsigned t = 1; t < hw && t < (size_t)n_pools; ++t) th.emplace_back(worker);
-    worker();
-    for (std::thread& t : th) t.join();
+    });
     for (int32_t p = 0; p < n_pools; ++p) {
         if (codes[(size_t)p] < 0) return fail(err, codes[(size_t)p], errs[(size_t)p]);
     }
@@ -1336,11 +1360,16 @@ bool match_slot_adapters(const std::vector<std::pair<std::string, uint64_t>>& sl
         req_adapters.size() != req_weights.size())
         return false;
     std::vector<double> mapped(slot_adapters.size(), 0.0);
+    std::vector<uint8_t> used(slot_adapters.size(), 0);
+    size_t n_matched = 0;
     for (size_t i = 0; i < req_adapters.size(); ++i) {
         bool found = false;
         for (size_t j = 0; j < slot_adapters.size(); ++j) {
             if (slot_adapters[j] == req_adapters[i]) {
+                if (used[j]) return false;
+                used[j] = 1;
                 mapped[j] = req_weights[i];
+                ++n_matched;
                 found = true;
                 break;
             }
@@ -1348,7 +1377,7 @@ bool match_slot_adapters(const std::vector<std::pair<std::string, uint64_t>>& sl
         if (!found) return false;
     }
     if (out_weights) *out_weights = std::move(mapped);
-    if (exact) *exact = (slot_adapters.size() == req_adapters.size());
+    if (exact) *exact = (n_matched == slot_adapters.size());
     return true;
 }
 

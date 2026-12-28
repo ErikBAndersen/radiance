@@ -19,13 +19,11 @@
  * has no ggml row.
  */
 #include "ref_common.h"
-#include "ref_gemm.h"
 #include "ref_ops.h"
 
 #ifdef REF_HAVE_GGML
 #include "lq_ggml_layout.h"
 
-#include <cstdio>
 #include <cstring>
 #include <vector>
 
@@ -33,11 +31,18 @@ using namespace ref;
 
 namespace {
 
-const lq::ggml::PlaneKind* kind_named(const char* s) { return lq::ggml::ggml_kind_named(s); }
-
 const lq::ggml::PlaneKind* kind_of(const RadParam* p, int n_p) {
     const RadParam* t = rad_param_find(p, n_p, "type");
-    return kind_named(t && t->kind == RAD_P_STR ? t->sval : nullptr);
+    return lq::ggml::ggml_kind_named(t && t->kind == RAD_P_STR ? t->sval : nullptr);
+}
+
+bool is_float_dt(uint32_t dt) {
+    return dt == RAD_F32 || dt == RAD_BF16 || dt == RAD_F16 ||
+           dt == RAD_F8E4M3 || dt == RAD_F8E5M2;
+}
+
+bool is_int_dt(uint32_t dt) {
+    return dt == RAD_I32 || dt == RAD_I64 || dt == RAD_U32 || dt == RAD_I16;
 }
 
 }  // namespace
@@ -80,22 +85,25 @@ static int gemm_ggml_impl(const RadArgs* a, const char* nN, const char* nK) {
         return RAD_E_SHAPE;
     const int64_t rb = K / k->block * (int64_t)k->block_bytes;
     const bool native = w.dtype == RAD_U8;
+    if (!is_float_dt(x.dtype) || !is_float_dt(y.dtype) || (!native && !is_float_dt(w.dtype)))
+        return RAD_E_DTYPE;
     if (native ? (w.shape[1] != rb && w.shape[1] != K) : w.shape[1] != K) return RAD_E_SHAPE;
     const lq::ggml::DequantFn dq = lq::ggml::dequant_of(k->type);
-#pragma omp parallel
+    if (native && !dq) return RAD_E_UNSUPPORTED;
+    REF_PAR_REGION(M * N * K)
     {
-        std::vector<float> wr((size_t)K);
-#pragma omp for schedule(static)
+        float* const wr = ws_get((size_t)K);
+        REF_FOR
         for (int64_t n = 0; n < N; ++n) {
             if (native)
-                dq((const uint8_t*)w.data + n * rb, wr.data(), K);
+                dq((const uint8_t*)w.data + n * rb, wr, K);
             else
                 for (int64_t i = 0; i < K; ++i)
-                    wr[(size_t)i] = ldt(&w, rowoff(&w, n, K) + i * laststride(&w));
+                    wr[i] = ldt(&w, rowoff(&w, n, K) + i * laststride(&w));
             for (int64_t m = 0; m < M; ++m) {
                 const int64_t xb = rowoff(&x, m, K), xs = laststride(&x);
                 float acc = 0.0f;
-                for (int64_t i = 0; i < K; ++i) acc += ldt(&x, xb + i * xs) * wr[(size_t)i];
+                for (int64_t i = 0; i < K; ++i) acc += ldt(&x, xb + i * xs) * wr[i];
                 stt(&y, rowoff(&y, m, N) + n * laststride(&y), acc);
             }
         }
@@ -127,17 +135,21 @@ int ref_embed_lookup_ggml(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     const int64_t rb = E / k->block * (int64_t)k->block_bytes;
     const bool native = w.dtype == RAD_U8;
+    if (!is_int_dt(tok.dtype) || !is_float_dt(x.dtype) || (!native && !is_float_dt(w.dtype)))
+        return RAD_E_DTYPE;
     if (native ? (w.shape[1] != rb && w.shape[1] != E) : w.shape[1] != E) return RAD_E_SHAPE;
-    const int64_t M = numel(&x) / E;
+    if (numel(&x) % E != 0) return RAD_E_SHAPE;
+    const int64_t M = band_rows(numel(&x) / E, p_int(a, "M", 0));
     if (M <= 0 || numel(&tok) < M) return RAD_E_SHAPE;
     if (voff == 0 && a->world_size <= 1)
         for (int64_t m = 0; m < M; ++m)
             if (ld_int(tok.dtype, tok.data, offlin(&tok, m)) >= V) return RAD_E_INVAL;
     const lq::ggml::DequantFn dq = lq::ggml::dequant_of(k->type);
-#pragma omp parallel
+    if (native && !dq) return RAD_E_UNSUPPORTED;
+    REF_PAR_REGION(M * E)
     {
-        std::vector<float> wr((size_t)E);
-#pragma omp for schedule(static)
+        float* const wr = ws_get((size_t)E);
+        REF_FOR
         for (int64_t m = 0; m < M; ++m) {
             const int64_t id = ld_int(tok.dtype, tok.data, offlin(&tok, m)) - voff;
             const int64_t xb = rowoff(&x, m, E), xs = laststride(&x);
@@ -146,11 +158,11 @@ int ref_embed_lookup_ggml(const RadArgs* a, RadStream) {
                 continue;
             }
             if (native)
-                dq((const uint8_t*)w.data + id * rb, wr.data(), E);
+                dq((const uint8_t*)w.data + id * rb, wr, E);
             else
                 for (int64_t i = 0; i < E; ++i)
-                    wr[(size_t)i] = ldt(&w, rowoff(&w, id, E) + i * laststride(&w));
-            for (int64_t i = 0; i < E; ++i) stt(&x, xb + i * xs, wr[(size_t)i] * mult);
+                    wr[i] = ldt(&w, rowoff(&w, id, E) + i * laststride(&w));
+            for (int64_t i = 0; i < E; ++i) stt(&x, xb + i * xs, wr[i] * mult);
         }
     }
     return RAD_OK;
@@ -180,7 +192,12 @@ int ref_moe_gemm_ggml(const RadArgs* a, RadStream) {
     if (T <= 0 || numel(&sorted) < T || numel(&off) < ne + 1) return RAD_E_SHAPE;
     const int64_t rb = K / k->block * (int64_t)k->block_bytes;
     const bool native = W.dtype == RAD_U8;
+    if (!is_float_dt(A.dtype) || !is_float_dt(Y.dtype) || !is_int_dt(sorted.dtype) ||
+        !is_int_dt(off.dtype) || (!native && !is_float_dt(W.dtype)))
+        return RAD_E_DTYPE;
     if (native ? (W.shape[2] != rb && W.shape[2] != K) : W.shape[2] != K) return RAD_E_SHAPE;
+    const lq::ggml::DequantFn dq = lq::ggml::dequant_of(k->type);
+    if (native && !dq) return RAD_E_UNSUPPORTED;
     /* Each expert's weight: a table entry (the engine's form, one pointer per expert), or a slab of
      * a stacked tensor. Native rows are rb bytes apart (gemm_nt_ggml), so a stacked native
      * expert is N * rb bytes on from the last. */
@@ -220,23 +237,22 @@ int ref_moe_gemm_ggml(const RadArgs* a, RadStream) {
     for (int64_t e = 0; e < ne; ++e)
         if (!rows[(size_t)e].empty())
             for (int64_t n = 0; n < N; ++n) items.push_back({ e, n });
-    const lq::ggml::DequantFn dq = lq::ggml::dequant_of(k->type);
-#pragma omp parallel
+    REF_PAR_REGION((int64_t)items.size() * K)
     {
-        std::vector<float> wr((size_t)K);
-#pragma omp for schedule(dynamic, 16)
+        float* const wr = ws_get((size_t)K);
+        REF_FOR_DYN
         for (int64_t it = 0; it < (int64_t)items.size(); ++it) {
             const int64_t e = items[(size_t)it].first, n = items[(size_t)it].second;
             const RadTensor& w = we[(size_t)e];
             if (native)
-                dq((const uint8_t*)w.data + n * rb, wr.data(), K);
+                dq((const uint8_t*)w.data + n * rb, wr, K);
             else
                 for (int64_t c = 0; c < K; ++c)
-                    wr[(size_t)c] = ldt(&w, rowoff(&w, n, K) + c * laststride(&w));
+                    wr[c] = ldt(&w, rowoff(&w, n, K) + c * laststride(&w));
             for (int64_t i : rows[(size_t)e]) {
                 const int64_t xb = rowoff(&A, tk[(size_t)i], K), xs = laststride(&A);
                 float acc = 0.0f;
-                for (int64_t c = 0; c < K; ++c) acc += ldt(&A, xb + c * xs) * wr[(size_t)c];
+                for (int64_t c = 0; c < K; ++c) acc += ldt(&A, xb + c * xs) * wr[c];
                 stt(&Y, rowoff(&Y, i, N) + n * laststride(&Y), acc);
             }
         }
@@ -246,7 +262,7 @@ int ref_moe_gemm_ggml(const RadArgs* a, RadStream) {
 
 /* Values one block of GGUF type `type` covers, or 0 for a type this row does not read. */
 extern "C" int64_t ref_ggml_block(const char* type) {
-    const lq::ggml::PlaneKind* k = kind_named(type);
+    const lq::ggml::PlaneKind* k = lq::ggml::ggml_kind_named(type);
     return k ? k->block : 0;
 }
 

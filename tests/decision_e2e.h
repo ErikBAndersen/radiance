@@ -34,7 +34,7 @@ inline std::vector<std::string> engine_env(const std::vector<std::string>& more 
                                            int host_vram_mib = 1024) {
     std::vector<std::string> e = { "ROCR_VISIBLE_DEVICES=99",
                                    "RADIANCE_HOST_VRAM_MIB=" + std::to_string(host_vram_mib),
-                                   "OMP_WAIT_POLICY=passive", "OMP_NUM_THREADS=2",
+                                   "OMP_WAIT_POLICY=passive", radtest::capped_omp_env(2),
                                    std::string("RADIANCE_HOME=") + RAD_E2E_HOME };
     e.insert(e.end(), more.begin(), more.end());
     return e;

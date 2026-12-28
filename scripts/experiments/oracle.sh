@@ -71,11 +71,18 @@
 #   FROM/TO   issue-index window                 TOL=0.02  relative tolerance
 #   M=path    container                          PROMPT/MT the request to run
 P="${P:-8302}"
-M="${M:-$HOME/models/rad/minicpm5-2b-dspark.v2.rad}"
-pkill -f "port $P"; while pgrep -f "port $P" >/dev/null; do sleep 1; done
+M="${M:-$HOME/models/rad/minicpm5-2b-iq8r.rad}"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD="${BUILD:-$ROOT/build}"
 cd "$BUILD" || exit 1
+SERVER_PID=""
+cleanup() {
+  if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
+    kill "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
 env GPU_MAX_ALLOC_PERCENT=100 GPU_MAX_HEAP_SIZE=100 \
     RADIANCE_OP_ORACLE="${OPS:-*}" \
     RADIANCE_OP_ORACLE_MAX="${MAXN:-8}" \
@@ -89,10 +96,11 @@ nohup "$ROOT/scripts/radiance-flags" ./bin/radiance --model "$M" \
     --gpu-headroom-mib "${HR:-512}" --kv-cache-dtype "${KVD:-bf16}" \
     --max-num-batched-tokens "${MNBT:-512}" $EXTRA \
     > "$HOME/oracle.log" 2>&1 &
+SERVER_PID=$!
 for i in $(seq 1 90); do
   c=$(curl -s -m 3 -o /dev/null -w %{http_code} "http://127.0.0.1:$P/health" 2>/dev/null)
   [ "$c" = 200 ] && break
-  pgrep -f "port $P" >/dev/null || { echo "DIED AT LOAD"; grep -E "^E " "$HOME/oracle.log" | tail -6; exit 1; }
+  kill -0 "$SERVER_PID" 2>/dev/null || { echo "DIED AT LOAD"; grep -E "^E " "$HOME/oracle.log" | tail -6; exit 1; }
   sleep 4
 done
 [ "$c" = 200 ] || { echo "NO START"; grep -E "^E " "$HOME/oracle.log" | tail -6; exit 1; }
@@ -100,7 +108,8 @@ curl -s -m 900 "http://127.0.0.1:$P/v1/completions" -H 'Content-Type: applicatio
   -d "{\"model\":\"m\",\"prompt\":\"${PROMPT:-The capital of France is}\",\"max_tokens\":${MT:-2},\"temperature\":0}" \
   | head -c 300
 echo
-pkill -f "port $P"; while pgrep -f "port $P" >/dev/null; do sleep 1; done
+cleanup
+SERVER_PID=""
 echo "=== verdicts ==="
 # Per-operand detail stays in the log. A MISMATCH line names the op and the kernel; NOT CHECKED
 # lines are the coverage gaps.

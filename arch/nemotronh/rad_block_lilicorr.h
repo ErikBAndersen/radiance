@@ -343,8 +343,7 @@ inline void LiliCorr::step(RadCtx* c, const RadBatch* batch) const {
                          "this engine does not position a block drafter's anchor");
         return;
     }
-    const int64_t E = g.n_embd, hs = cfg.hs, fd = cfg.fdim;
-    const int64_t sw = 2 + 2 * rk;
+    const int64_t E = g.n_embd;
 
     RAD_ISSUE_N(c, op_logits, S, brows(w.sel_h, S), RAD_W(w_lm), brows(w.logits, S));
     RAD_ISSUE_N(c, op_stats, S, brows(w.logits, S), RAD_NONE, brows(w.stats, S));
@@ -354,7 +353,6 @@ inline void LiliCorr::step(RadCtx* c, const RadBatch* batch) const {
     RAD_ISSUE_N(c, op_cand, S, op_sgath ? brows(w.sgath, S) : brows(w.stats, S), brows(w.pas, S),
                 RAD_W(ln_w), RAD_W(ln_b), RAD_W(up_w), RAD_W(up_b), RAD_W(w_slot), RAD_W(w_rank),
                 brow_slice(w.cand, 0, Lr, 1), brows(w.feat, Lr), brows(w.hh, Lr));
-    (void)sw;
 
     RAD_ISSUE_N(c, op_emb, Lr, brow_slice(w.cand, 0, Lr, 1), RAD_W(w_tok), brows(w.emb, Lr));
     if (op_emb_ar) RAD_ISSUE_N(c, op_emb_ar, Lr * E, brows(w.emb, Lr), RAD_NONE);
@@ -392,7 +390,6 @@ inline void LiliCorr::step(RadCtx* c, const RadBatch* batch) const {
                 brows(w.aout, n));
     RAD_ISSUE_N(c, op_walk, n, brows(w.edges, Lr), brows(w.aout, n),
                 brow_slice(w.cand, 0, Lr, 1), brows(w.tokens, n), RAD_NONE);
-    (void)E; (void)hs; (void)fd;
 }
 
 }  /* namespace arch */

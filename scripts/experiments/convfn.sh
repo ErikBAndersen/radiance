@@ -15,7 +15,7 @@
 # OUT is removed before conversion starts, so it defaults to a .new.rad beside the served
 # container.
 #
-#   CALIB=<dir> [SRC=<checkpoint dir>] [OUT=<container>] [RECIPE=<file>] scripts/convfn.sh
+#   CALIB=<dir> [SRC=<checkpoint dir>] [OUT=<container>] [RECIPE=<file>] scripts/experiments/convfn.sh
 set -e
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BUILD="${BUILD:-$ROOT/build}"

@@ -200,7 +200,7 @@ static void quantize_row_q8_0_ref(const float * GGML_RESTRICT x, block_q8_0 * GG
         for (int j = 0; j < QK8_0; ++j) {
             const float x0 = x[i*QK8_0 + j]*id;
 
-            y[i].qs[j] = roundf(x0);
+            y[i].qs[j] = (int8_t)roundf(x0);
         }
     }
 }
@@ -3612,6 +3612,20 @@ bool ggml_search_tables(enum ggml_type type, SearchTables * out) {
         return true;
     }
     return false;
+}
+
+__attribute__((destructor))
+static void lq_ggml_free_tables() {
+    for (int i = 0; i < 4; ++i) {
+        free(iq2_data[i].grid);       iq2_data[i].grid = NULL;
+        free(iq2_data[i].map);        iq2_data[i].map = NULL;
+        free(iq2_data[i].neighbours); iq2_data[i].neighbours = NULL;
+    }
+    for (int i = 0; i < 2; ++i) {
+        free(iq3_data[i].grid);       iq3_data[i].grid = NULL;
+        free(iq3_data[i].map);        iq3_data[i].map = NULL;
+        free(iq3_data[i].neighbours); iq3_data[i].neighbours = NULL;
+    }
 }
 
 }  /* namespace lq::ggml */

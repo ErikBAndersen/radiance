@@ -4,19 +4,16 @@
 
 #include "rad_internal.h"
 #include "rad_plugin.h"
+#include "util/rowpool.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
-#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <limits>
 #include <new>
 #include <string_view>
-#include <thread>
-#include <sys/stat.h>
 #include <unordered_map>
 
 namespace rad {
@@ -1004,9 +1001,10 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
     std::vector<std::string> errs(names.size());
     std::vector<double> kept(names.size(), 1.0);
     std::vector<char> exact(names.size(), 1), exceeds_rank(names.size(), 0), separable(names.size(), 0);
-    std::atomic<size_t> next{ 0 };
-    auto work = [&]() {
-        for (size_t i; (i = next.fetch_add(1)) < names.size();) try {
+    constexpr int64_t kMaxCompositeElems = (int64_t)1 << 28;  /* 1 GiB float factor cap */
+    auto work = [&](int64_t idx) {
+        const size_t i = (size_t)idx;
+        try {
             const std::string& mod = names[i];
             const std::vector<PartRef>& refs = by.find(mod)->second;
             Composite& c = out->find(mod)->second;
@@ -1050,20 +1048,36 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                         ok_meta = false;
                         break;
                     }
-                    const int64_t pn = (pr.from_hi > 0 ? pr.from_hi : N_fm) - pr.from_lo;
-                    if (pn <= 0 || pr.from_lo + pn > N_fm) {
+                    const int64_t end_row = pr.from_hi > 0 ? pr.from_hi : N_fm;
+                    if (pr.from_lo < 0 || pr.to_lo < 0 || end_row <= pr.from_lo || end_row > N_fm) {
                         err_codes[i] = RAD_E_SHAPE;
                         errs[i] = fmt("%s: %s has %lld output rows; the base's alias takes rows [%lld, %lld) of it for %s",
                                       pr.ad_name->c_str(), fm.key.c_str(), (long long)N_fm,
-                                      (long long)pr.from_lo, (long long)(pr.from_lo + pn), mod.c_str());
+                                      (long long)pr.from_lo, (long long)end_row, mod.c_str());
+                        ok_meta = false;
+                        break;
+                    }
+                    const int64_t pn = end_row - pr.from_lo;
+                    if (pr.to_lo > INT64_MAX - pn) {
+                        err_codes[i] = RAD_E_SHAPE;
+                        errs[i] = fmt("%s: %s row offset overflows for %s",
+                                      pr.ad_name->c_str(), fm.key.c_str(), mod.c_str());
                         ok_meta = false;
                         break;
                     }
                     lm[k] = { r, K_fm, N_fm, pn, pr.weight * (has_alpha && r > 0 ? alpha / (double)r : 1.0) };
-                    if (!shares_down(refs, k)) R_sum += r;
+                    if (!shares_down(refs, k)) {
+                        if (r > INT64_MAX - R_sum) {
+                            err_codes[i] = RAD_E_NOMEM;
+                            errs[i] = mod + ": combined adapter rank overflows";
+                            ok_meta = false;
+                            break;
+                        }
+                        R_sum += r;
+                    }
                     extent = std::max(extent, pr.to_lo + pn);
                 }
-                if (!ok_meta) continue;
+                if (!ok_meta) return;
                 if (R_sum <= max_rank) {
                     int64_t rows = km.rows(mod), K = km.cols(mod);
                     for (const KeyMap::Piece& pc : km.pieces(mod)) extent = std::max(extent, pc.lo + pc.n);
@@ -1078,7 +1092,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                             shape_ok = false;
                             break;
                         }
-                        if (refs[k].to_lo + lm[k].n > rows) {
+                        if (refs[k].to_lo < 0 || refs[k].to_lo > rows || lm[k].n > rows - refs[k].to_lo) {
                             err_codes[i] = RAD_E_SHAPE;
                             errs[i] = fmt("%s: an adapter's delta reaches row %lld of a module of %lld rows",
                                           mod.c_str(), (long long)(refs[k].to_lo + lm[k].n), (long long)rows);
@@ -1086,11 +1100,19 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                             break;
                         }
                     }
-                    if (!shape_ok) continue;
-                    exceeds_rank[i] = std::min({ rows, K, R_sum }) > max_rank;
+                    if (!shape_ok) return;
+                    int64_t b_elems = 0, a_elems = 0;
+                    if (rows <= 0 || K <= 0 || R_sum <= 0 ||
+                        __builtin_mul_overflow(rows, R_sum, &b_elems) ||
+                        __builtin_mul_overflow(R_sum, K, &a_elems) ||
+                        b_elems > kMaxCompositeElems || a_elems > kMaxCompositeElems) {
+                        err_codes[i] = RAD_E_NOMEM;
+                        errs[i] = mod + ": composed adapter factors exceed host memory limit";
+                        return;
+                    }
                     c.rows = rows; c.K = K; c.r = R_sum;
-                    c.B.assign((size_t)(rows * R_sum), 0.0f);
-                    c.A.assign((size_t)(R_sum * K), 0.0f);
+                    c.B.assign((size_t)b_elems, 0.0f);
+                    c.A.assign((size_t)a_elems, 0.0f);
                     if (ads.size() <= 16) {
                         c.rank_adapter.assign((size_t)R_sum, (int16_t)-1);
                         separable[i] = 1;
@@ -1106,8 +1128,8 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                         const bool shared = shares_down(refs, k);
                         if (!shared) { o = next; next += r; }
                         float* dstA = &c.A[(size_t)(o * K)];
-                        for (int64_t idx = 0; idx < r * K && !shared; ++idx) {
-                            const float v = elem(down, idx);
+                        for (int64_t el = 0; el < r * K && !shared; ++el) {
+                            const float v = elem(down, el);
                             if (!std::isfinite(v)) {
                                 err_codes[i] = RAD_E_FORMAT;
                                 errs[i] = *pr.ad_name + ": " +
@@ -1115,7 +1137,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                                 finite_ok = false;
                                 break;
                             }
-                            dstA[idx] = v;
+                            dstA[el] = v;
                         }
                         if (!finite_ok) break;
                         for (int64_t row = 0; row < pn && finite_ok; ++row) {
@@ -1138,7 +1160,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                             std::fill(c.rank_adapter.begin() + o, c.rank_adapter.begin() + o + r,
                                       pr.adapter_idx);
                     }
-                    continue;
+                    return;
                 }
             }
 
@@ -1157,23 +1179,31 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                     decode_ok = false;
                     break;
                 }
-                Part p;
-                p.d = std::move(d);
-                p.from_lo = pr.from_lo;
-                p.n = (pr.from_hi > 0 ? pr.from_hi : p.d->N) - pr.from_lo;
-                p.to_lo = pr.to_lo;
-                if (p.n <= 0 || pr.from_lo + p.n > p.d->N) {
+                const int64_t end_row = pr.from_hi > 0 ? pr.from_hi : d->N;
+                if (pr.from_lo < 0 || pr.to_lo < 0 || end_row <= pr.from_lo || end_row > d->N) {
                     err_codes[i] = RAD_E_SHAPE;
                     errs[i] = fmt("%s: %s has %lld output rows; the base's alias "
                                   "takes rows [%lld, %lld) of it for %s",
-                                  pr.ad_name->c_str(), pr.fm->key.c_str(), (long long)p.d->N,
-                                  (long long)pr.from_lo, (long long)(pr.from_lo + p.n), mod.c_str());
+                                  pr.ad_name->c_str(), pr.fm->key.c_str(), (long long)d->N,
+                                  (long long)pr.from_lo, (long long)end_row, mod.c_str());
+                    decode_ok = false;
+                    break;
+                }
+                Part p;
+                p.d = std::move(d);
+                p.from_lo = pr.from_lo;
+                p.n = end_row - pr.from_lo;
+                p.to_lo = pr.to_lo;
+                if (p.to_lo > INT64_MAX - p.n) {
+                    err_codes[i] = RAD_E_SHAPE;
+                    errs[i] = fmt("%s: %s row offset overflows for %s",
+                                  pr.ad_name->c_str(), pr.fm->key.c_str(), mod.c_str());
                     decode_ok = false;
                     break;
                 }
                 ps.push_back(std::move(p));
             }
-            if (!decode_ok) continue;
+            if (!decode_ok) return;
 
             int64_t rows = km.rows(mod), K = km.cols(mod);
             int64_t extent = 0;
@@ -1191,7 +1221,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                                   "%lld", mod.c_str(), (long long)p.d->K, (long long)K);
                     break;
                 }
-                if (p.to_lo + p.n > rows) {
+                if (p.to_lo < 0 || p.to_lo > rows || p.n > rows - p.to_lo) {
                     err_codes[i] = RAD_E_SHAPE;
                     errs[i] = fmt("%s: an adapter's delta reaches row %lld of a module of %lld rows",
                                   mod.c_str(), (long long)(p.to_lo + p.n), (long long)rows);
@@ -1202,7 +1232,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
                 R += p.d->low_rank ? p.d->r : 0;
                 bound += p.d->rank_bound;
             }
-            if (!errs[i].empty()) continue;
+            if (!errs[i].empty()) return;
             exceeds_rank[i] = std::min({rows, K, bound}) > max_rank;
             /* Every delta its own block of ranks; slices of one delta share its block. */
             const auto side_by_side = [&](float* B, float* A) {
@@ -1222,11 +1252,20 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             };
             c.rows = rows; c.K = K;
             if (lr && R <= max_rank) {
+                int64_t b_elems = 0, a_elems = 0;
+                if (rows <= 0 || K <= 0 || R <= 0 ||
+                    __builtin_mul_overflow(rows, R, &b_elems) ||
+                    __builtin_mul_overflow(R, K, &a_elems) ||
+                    b_elems > kMaxCompositeElems || a_elems > kMaxCompositeElems) {
+                    err_codes[i] = RAD_E_NOMEM;
+                    errs[i] = mod + ": composed adapter factors exceed host memory limit";
+                    return;
+                }
                 c.r = R;
-                c.B.assign((size_t)(rows * R), 0.0f);
-                c.A.assign((size_t)(R * K), 0.0f);
+                c.B.assign((size_t)b_elems, 0.0f);
+                c.A.assign((size_t)a_elems, 0.0f);
                 side_by_side(c.B.data(), c.A.data());
-                continue;
+                return;
             }
             /* The sum, as one operator over the module's rows, truncated to the slot's rank. */
             exact[i] = 0;
@@ -1287,11 +1326,7 @@ int compose(const KeyMap& km, const std::vector<Strength>& ads, int max_rank,
             errs[i] = names[i] + ": out of host memory composing adapter";
         }
     };
-    const unsigned hw = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-    std::vector<std::thread> th;
-    for (unsigned t = 1; t < hw && t < names.size(); ++t) th.emplace_back(work);
-    work();
-    for (std::thread& t : th) t.join();
+    rad::row_pool_run((int64_t)names.size(), 16, work);
     bool all_sep = !names.empty() && ads.size() <= 16;
     for (size_t i = 0; i < names.size(); ++i) {
         if (!errs[i].empty()) return fail(err, err_codes[i] < 0 ? err_codes[i] : RAD_E_SHAPE, errs[i]);

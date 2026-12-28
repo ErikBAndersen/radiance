@@ -485,7 +485,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     Names& nm = m.nm;
     const int64_t T = g.max_tok, S = g.max_seqs, D = g.n_embd, C = m.C, A = m.adaln;
     const int gx = kGrpDit;
-    const int64_t NI = std::min<int64_t>(T, 2 * m.max_img);
+    const int64_t NI = std::min<int64_t>(T, S * m.max_img);
     const int64_t nl = rad_meta_geti(meta, "transformer.num_layers", 34);
 
     /* ---- the role embeddings: rows of the two [2, D] tables */
@@ -601,9 +601,11 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const int s_h = sec.empty() ? 20 : (int)sec[1], s_w = sec.empty() ? 20 : (int)sec[2];
     const char* sections = nm.f("%d %d %d", (int)(g.head_dim / 2) - s_h - s_w, s_h, s_w);
     m.blocks.resize((size_t)nl);
-    for (int64_t i = 0; i < nl; ++i)
+    for (int64_t i = 0; i < nl; ++i) {
+        if (i == 0) m.blocks[0].qkv = m.qkv0;
         RAD_ARCH_TRY(declare_block(b, m, m.blocks[(size_t)i], (int)i, kGrpDit + 1 + (int)i, T,
                                    sections));
+    }
 
     /* ---- the output: the image rows, LayerNorm times (1 + scale), the (negated) linear, the
      * step */
@@ -832,7 +834,7 @@ static int64_t step_encode(RadCtx* c, const Model& m, const uint16_t* px, int64_
  * into every lane's store at this branch. */
 static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
     const RadGenBatch* G = batch->gen_b;
-    const int64_t T = batch->n_tok, D = m.gd.n_embd, F = kNTaps * m.gt.n_embd;
+    const int64_t T = batch->n_tok, D = m.gd.n_embd;
     const int64_t base = (int64_t)G->branch * cond_rows(m.max_refs);
     const int64_t store_rows = 2 * m.lanes * cond_rows(m.max_refs);
     const RadOperand lanes = praw(G->lane, RAD_I32, G->n_lane);
@@ -844,7 +846,6 @@ static void step_cond(RadCtx* c, const RadBatch* batch, const Model& m) {
     RAD_ISSUE_N(c, m.op_tr0, T, brows(m.b_ctx, T), RAD_W(m.w_eref[0]), brows(m.b_ctx, T));
     RAD_ISSUE_N(c, m.op_store_t, T, brows(m.b_ctx, T), lanes,
                 brow_slice(m.b_store, base, store_rows - base, D));
-    (void)F;
     int64_t row = T;
     for (int64_t i = 0; i < G->n_px; ++i) {
         const int32_t off = G->px_h[3 * i], ph = G->px_h[3 * i + 1], pw = G->px_h[3 * i + 2];

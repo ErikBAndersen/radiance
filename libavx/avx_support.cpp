@@ -185,15 +185,17 @@ float row_amax(const float* x, int64_t n) {
     return m;
 }
 
+/* A NaN element is skipped, as libref's std::max(mx, x) skips it: vmaxps returns its second
+ * operand when either is NaN, so the running maximum goes second and starts at -INFINITY. */
 float row_max(const float* x, int64_t n) {
-    if (n <= 0) return -3.402823466e+38f;
-    vf m0 = vf_set1(x[0]), m1 = vf_set1(x[0]);
+    if (n <= 0) return -INFINITY;
+    vf m0 = vf_set1(-INFINITY), m1 = vf_set1(-INFINITY);
     int64_t i = 0;
     for (; i + 2 * VF_N <= n; i += 2 * VF_N) {
-        m0 = vf_max(m0, vf_loadu(x + i));
-        m1 = vf_max(m1, vf_loadu(x + i + VF_N));
+        m0 = vf_max(vf_loadu(x + i), m0);
+        m1 = vf_max(vf_loadu(x + i + VF_N), m1);
     }
-    for (; i + VF_N <= n; i += VF_N) m0 = vf_max(m0, vf_loadu(x + i));
+    for (; i + VF_N <= n; i += VF_N) m0 = vf_max(vf_loadu(x + i), m0);
     float m = vf_hmax(vf_max(m0, m1));
     for (; i < n; ++i) if (x[i] > m) m = x[i];
     return m;
@@ -240,10 +242,8 @@ void out_row(const RadTensor* t, int64_t base, int64_t n, const float* src) {
  *
  * A second pass finds the index of the maximum and exits at the first match.
  *
- * `!(v > pv)` (the unordered NGT compare) rather than `v <= pv` matches libref, which treats a NaN
- * as eligible. One known difference: libref keeps an eligible NaN that it meets first as the
- * winner, while the vector max returns the largest non-NaN. No path produces NaN logits (a masked
- * logit is -inf, which is handled). */
+ * NaN elements are skipped across every ISA level (matching libref's topk_next): at vector levels
+ * vmaxps skips NaN when the running max is second, and the scalar level skips NaN explicitly. */
 bool topk_next_f32(const float* v, int64_t n, float* pv, int64_t* pi) {
     const float prev = *pv;
     const int64_t pidx = *pi;
@@ -255,6 +255,7 @@ bool topk_next_f32(const float* v, int64_t n, float* pv, int64_t* pi) {
     int64_t bi = -1;
     for (int64_t j = 0; j < n; ++j) {
         const float x = v[j];
+        if (std::isnan(x)) continue;
         if (x > prev) continue;
         if (x == prev && j <= pidx) continue;
         if (bi < 0 || x > best) { best = x; bi = j; }
