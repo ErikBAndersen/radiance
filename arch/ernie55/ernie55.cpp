@@ -8,7 +8,8 @@
  * seven: three more H+MoE layers over the outputs of trunk layers 40, 41 and 42.
  * docs/ARCHITECTURES.md describes the model, its drafter and their traps.
  *
- * The blocks live in arch/common (installed as <arch/...>), one a file:
+ * The shared mHC block lives in arch/common (`rad_block_glm_mhc.h`), and the ERNIE-5.5 blocks live
+ * beside this file in arch/ernie55/:
  *
  *   rad_block_glm_mhc.h      ManifoldConn  the four-stream residual read and write (eps outside)
  *   rad_block_ernie_hca.h    ErnieHca      the 37 HCA layers, their window, entries and compressor
@@ -611,7 +612,7 @@ static int ep_order(RadBuilder* b, const Model& m, int world, const char* split_
     std::vector<int64_t> base((size_t)world), count((size_t)world);
     for (int r = 0; r < world; ++r)
         RAD_ARCH_TRY(ep_split(r, world, split_spec, &base[(size_t)r], &count[(size_t)r]));
-    const int n_layer = (int)kLayers + (m.draft ? (int)ErnieDspark::kStages : 0);
+    const int n_layer = (int)kLayers + ((m.draft || m.draft_calib) ? (int)ErnieDspark::kStages : 0);
     std::vector<float> share((size_t)kExperts);
     bool any = false;
     for (int l = 1; l < n_layer; ++l) {
@@ -763,7 +764,7 @@ static int geometry(Geom& g, const RadModelMeta* meta, const RadBuildCtx* ctx, i
 }
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->is_draft || ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
-        rad_build_slot(ctx) >= MAX_SLOTS)
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
     const int world = ctx->world_size ? ctx->world_size : 1;
     if (!world_ok(world)) {
@@ -801,9 +802,10 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ctx->calib_layer_hi > 0 && ctx->calib_layer_lo >= 1 &&
         std::max<int64_t>(1, ctx->calib_layer_lo) <
             std::min<int64_t>(ctx->calib_layer_hi, ErnieExpCalib::kTotalLayers);
-    const bool draft_calib_on = exp_calib_on && ctx->max_spec == 0 &&
+    const bool want_draft = rad_ctx_draft_head(ctx) != 0;
+    const bool draft_calib_on = exp_calib_on && !want_draft &&
         std::min<int64_t>(ctx->calib_layer_hi, ErnieExpCalib::kTotalLayers) > kLayers;
-    if ((ctx->max_spec > 0 || draft_calib_on) && !drafter_planes(b, ctx->scope)) {
+    if ((want_draft || draft_calib_on) && !drafter_planes(b, ctx->scope)) {
         fprintf(stderr, "radiance: ernie55: --num-speculative-tokens %d; this container was "
                         "converted without the bundled DSpark drafter (it holds no dspark.* "
                         "weights: rad-convert --max-spec 0), so it serves with speculation off only "
@@ -811,7 +813,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                         "speculate\n", ctx->max_spec);
         return RAD_E_UNSUPPORTED;
     }
-    if (ctx->max_spec > 0)       RAD_ARCH_TRY(draft_config(meta, ctx, tap_at, true));
+    if (want_draft)              RAD_ARCH_TRY(draft_config(meta, ctx, tap_at, true));
     else if (draft_calib_on)     RAD_ARCH_TRY(draft_config(meta, ctx, tap_at, false));
     if (ctx->kv_dtype && ctx->kv_dtype != RAD_BF16 && ctx->kv_dtype != RAD_I8) {
         fprintf(stderr, "radiance: ernie55: --kv-cache-dtype %s; this plugin serves its latent "
@@ -825,7 +827,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     auto& g = m.g;
     m.nm = Names(ctx->scope);
     auto& nm = m.nm;
-    m.draft = ctx->max_spec > 0;
+    m.draft = want_draft;
     m.draft_calib = draft_calib_on;
     for (int t = 0; t < ErnieDspark::kTaps; ++t) m.tap_at[t] = tap_at[t];
     RAD_ARCH_TRY(geometry(g, meta, ctx, world));

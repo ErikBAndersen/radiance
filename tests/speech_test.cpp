@@ -868,11 +868,11 @@ TEST(a_library_voice_is_the_reference_of_every_piece) {
     for (const bool inst : { false, true }) {
         json b = { { "input", "one two three, four five." }, { "voice", "a" } };
         if (inst) b["instructions"] = "calm";
-        const int64_t n0 = s.gen.n_got();
+        const size_t n0 = s.gen.n_got();
         CHECK_EQ(s.post(b).status, 200);
         REQUIRE(s.gen.n_got() == n0 + 2);
-        for (int64_t i = n0; i < n0 + 2; ++i) {
-            CHECK(s.gen.got[(size_t)i]->ref_len == std::vector<int32_t>({ 5 }));
+        for (size_t i = n0; i < n0 + 2; ++i) {
+            CHECK(s.gen.got[i]->ref_len == std::vector<int32_t>({ 5 }));
             CHECK(s.gen.prompt_of(i).find("[1:one]") != std::string::npos);
         }
     }
@@ -908,6 +908,174 @@ TEST(a_generators_failure_is_a_400_or_a_500_streamed_or_not) {
         CHECK_EQ(ev[0]["error"].value("message", ""), s.gen.finish_why);
     }
     CHECK_EQ(s.f->srv->in_flight(), (int64_t)0);
+}
+
+TEST(voices_skips_invalid_utf8_and_templates_and_wav_reuse_work) {
+    if (!mm::decoder_available()) SKIP("audio decoder unavailable");
+    radtest::TempDir dir("voices_utf8", false, true);
+    REQUIRE(dir.ok());
+    write_library(dir);
+    /* Write a filename with non-UTF-8 bytes plus a matching prompt_text line. */
+    {
+        std::ofstream bad_wav(dir.path + "/\xff\xfe.wav", std::ios::binary);
+        const std::string w = wav_of({ 100, 200 }, 8000);
+        bad_wav.write(w.data(), (std::streamsize)w.size());
+        std::ofstream pt(dir.path + "/prompt_text", std::ios::binary | std::ios::app);
+        pt << "\xff\xfe|bad\n";
+    }
+    Speech s(dir.path);
+    cloning_model(&s.gen.inf);
+    const HttpResponse voices = s.f->get("/v1/audio/voices");
+    REQUIRE_EQ(voices.status, 200);
+    const json vj = json::parse(voices.body);
+    CHECK(vj["voices"] == json::array({ "a", "b" }));
+
+    /* Multi-piece request decodes library reference once and patches WAV header in-place. */
+    s.gen.inf.split_words = 3;
+    s.gen.inf.channels = 2;
+    const std::string two_pcm = expected_pcm(s.gen) + expected_pcm(s.gen);
+    const HttpResponse multi = s.post({ { "input", "one two three, four five." }, { "voice", "a" } });
+    REQUIRE_EQ(multi.status, 200);
+    REQUIRE_EQ(multi.body.size(), (size_t)44 + two_pcm.size());
+    CHECK_EQ(multi.body.substr(0, 4), std::string("RIFF"));
+    CHECK_EQ(le32(multi.body, 4), (uint32_t)(36 + two_pcm.size()));
+    CHECK_EQ(le32(multi.body, 40), (uint32_t)two_pcm.size());
+    CHECK(multi.body.substr(44) == two_pcm);
+    REQUIRE_EQ(s.gen.n_got(), (size_t)2);
+    CHECK(s.gen.got[0]->ref_audio == s.gen.got[1]->ref_audio);
+
+    /* neg_tmpl containing {references} (frame_map == nullptr) must not crash. */
+    s.gen.inf.branches = 2;
+    s.gen.inf.neg_tmpl_ref = "<n>{references}|{input}";
+    const HttpResponse neg_ok = s.post({ { "input", "hi" }, { "voice", "a" } });
+    CHECK_EQ(neg_ok.status, 200);
+
+    /* Malformed ref_item missing {audio} fails cleanly with 500 instead of npos out_of_range. */
+    s.gen.inf.ref_item = "[{index}:{text}]";
+    const HttpResponse bad_tpl = s.post({ { "input", "hi" }, { "voice", "a" } });
+    CHECK_EQ(bad_tpl.status, 500);
+    CHECK_EQ(s.f->srv->in_flight(), (int64_t)0);
+}
+
+namespace {
+
+struct WeakTrackingAudio : FakeAudio {
+    std::vector<std::weak_ptr<mm::Item>> weak_items;
+    bool wave0_expired_before_wave2 = false;
+    int prepare_audio(const std::vector<float>& samples, std::shared_ptr<mm::Item>* out,
+                      std::string* why) override {
+        const int rc = FakeAudio::prepare_audio(samples, out, why);
+        if (rc == RAD_OK) {
+            std::lock_guard<std::mutex> lk(mu);
+            if (weak_items.size() == 2 && !weak_items[0].lock())
+                wave0_expired_before_wave2 = true;
+            weak_items.push_back(*out);
+        }
+        return rc;
+    }
+};
+
+struct MediaReleasingScheduler : FakeScheduler {
+    uint64_t submit(Request&& r) override {
+        /* FakeScheduler::seen retains submitted Requests; drop r.media here so weak_ptr
+         * checks measure only SpeechJob's own item retention across waves. */
+        r.media.reset();
+        return FakeScheduler::submit(std::move(r));
+    }
+};
+
+struct AsrTestRig {
+    MediaReleasingScheduler sched;
+    FakeTokenizer           tok;
+    WeakTrackingAudio       audio;
+    SpeechFormat            fmt;
+    std::unique_ptr<Server> srv;
+    explicit AsrTestRig(int64_t max_seqs = 4) {
+        fmt.transcribe_prompt = "<s>{context}|{audio}|{language}";
+        fmt.language_prompt = "lang {language}<t>";
+        fmt.transcript_open = "<t>";
+        fmt.language_lead = "lang ";
+        fmt.languages = { { "en", "English" } };
+        Deps d;
+        d.sched = &sched;
+        d.tok = &tok;
+        d.mm = &audio;
+        d.speech = &fmt;
+        ServerOptions o;
+        o.model_id = "asr-model";
+        o.max_seqs = max_seqs;
+        o.queue_depth = max_seqs;
+        srv.reset(new Server(d, o));
+    }
+    ~AsrTestRig() {
+        sched.join_all();
+        srv.reset();
+    }
+    HttpResponse post(std::vector<FormPart> form) {
+        HttpRequest q;
+        q.method = "POST";
+        q.path = "/v1/audio/transcriptions";
+        q.form = std::move(form);
+        return srv->router().dispatch(std::move(q));
+    }
+};
+
+}  /* namespace */
+
+TEST(transcription_prompt_tokens_granularities_and_wave_item_release) {
+    /* prompt_tokens with literal '{' before a placeholder must neither duplicate prefixes nor
+     * drop trailing suffixes. */
+    {
+        AsrTestRig r;
+        r.fmt.prompt_tokens = { "<s>", "pre{lit}{audio}suf", "{language}" };
+        r.sched.reply = "lang English<t> ok";
+        const HttpResponse res = r.post({
+            FormPart{ "file", "a.wav", "audio/wav", tone(4000) },
+            FormPart{ "language", "", "", "en" }
+        });
+        REQUIRE_EQ(res.status, 200);
+        REQUIRE_EQ(r.sched.prompts.size(), (size_t)1);
+        const std::string decoded = r.tok.decode(r.sched.prompts[0]);
+        CHECK_EQ(decoded.find("pre{lit}"), (size_t)3);
+        CHECK_EQ(decoded.find("pre{lit}", 4), std::string::npos);
+        CHECK(decoded.find("suflang English<t>") != std::string::npos);
+    }
+
+    /* timestamp_granularities validation: unknown entry, unsupported word alignment, non-verbose
+     * format, and streaming with granularities are all 400. */
+    {
+        AsrTestRig r;
+        r.sched.reply = "lang English<t> ok";
+        auto ask = [&](const char* gran, const char* fmt_name, bool stream) {
+            std::vector<FormPart> f = {
+                FormPart{ "file", "a.wav", "audio/wav", tone(4000) },
+                FormPart{ "response_format", "", "", fmt_name },
+                FormPart{ "timestamp_granularities[]", "", "", gran },
+            };
+            if (stream) f.push_back(FormPart{ "stream", "", "", "true" });
+            return r.post(std::move(f));
+        };
+        CHECK_EQ(ask("words", "verbose_json", false).status, 400);
+        CHECK_EQ(ask("word", "verbose_json", false).status, 400);
+        CHECK_EQ(ask("segment", "json", false).status, 400);
+        CHECK_EQ(ask("segment", "verbose_json", true).status, 400);
+        CHECK_EQ(ask("segment", "verbose_json", false).status, 200);
+    }
+
+    /* Multi-wave transcription without word timestamps releases prior wave mm::Items promptly. */
+    {
+        AsrTestRig r(/*max_seqs=*/1);
+        r.audio.max_clip = 8000;
+        r.sched.reply = "lang English<t> hi";
+        /* 3 clips (22000 samples > 2 * 8000) with max_seqs = 1 runs 3 sequential waves. */
+        const HttpResponse res = r.post({
+            FormPart{ "file", "long.wav", "audio/wav", tone(22000) },
+            FormPart{ "response_format", "", "", "json" }
+        });
+        REQUIRE_EQ(res.status, 200);
+        CHECK(r.audio.weak_items.size() >= 3);
+        CHECK(r.audio.wave0_expired_before_wave2);
+    }
 }
 
 RAD_TEST_MAIN()

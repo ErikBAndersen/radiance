@@ -61,43 +61,24 @@ inline float f16_to_f32(uint16_t h) { return rad_f16_to_f32(h); }
  * A NaN encodes as a signed zero: a weight is never NaN, and the only other source, a zero scale,
  * is never produced by the scale rules. */
 inline uint8_t f32_to_e4m3(float f) {
-    uint32_t bits;
-    std::memcpy(&bits, &f, 4);
-    const uint32_t sign = (bits >> 24) & 0x80u;
-    float a = std::fabs(f);
-    if (!(a > 0.0f)) return (uint8_t)sign;
-    if (a > 448.0f) a = 448.0f;
-    if (a >= 0x1p-6f) {
-        uint32_t u;
-        std::memcpy(&u, &a, 4);
-        int e = (int)((u >> 23) & 0xFFu) - 127;
-        uint32_t mm = (u & 0x7FFFFFu) >> 20;
-        const uint32_t rem = u & 0xFFFFFu, half = 1u << 19;
-        if (rem > half || (rem == half && (mm & 1u))) { if (++mm == 8u) { mm = 0; ++e; } }
-        if (e > 8) { e = 8; mm = 7; }
-        return (uint8_t)(sign | ((uint32_t)(e + 7) << 3) | mm);
+    if (std::isnan(f)) {
+        uint32_t bits;
+        std::memcpy(&bits, &f, 4);
+        return (uint8_t)((bits >> 24) & 0x80u);
     }
-    const float scaled = a * 512.0f;
-    uint32_t m = (uint32_t)(scaled + 0.5f);
-    if ((float)m - scaled == 0.5f && (m & 1u)) --m;
-    if (m > 7u) return (uint8_t)(sign | (1u << 3));
-    return (uint8_t)(sign | m);
+    return rad_f32_to_fp8e4m3(f);
 }
 
 /* FP4 e2m1 by nearest magnitude, ties to the even code. On this grid that is the smaller magnitude
  * except at 2.5, which goes to 2.0 (code 4) over 3.0 (code 5), as hardware round-to-nearest-even
- * does. */
+ * does. Saturates large values and infinities to code 7 (+-6.0), and maps NaN to 0. */
 inline uint8_t f32_to_e2m1(float v) {
-    static const float k[8] = { 0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f };
+    if (std::isnan(v)) return 0u;
     const uint8_t sign = (v < 0.0f) ? 0x8u : 0x0u;
-    const float a = v < 0.0f ? -v : v;
-    int best = 0;
-    float bd = -1.0f;
-    for (int i = 0; i < 8; ++i) {
-        const float d = a > k[i] ? a - k[i] : k[i] - a;
-        if (bd < 0.0f || d < bd || (d == bd && (i & 1) == 0)) { bd = d; best = i; }
-    }
-    return (uint8_t)(sign | (uint8_t)best);
+    const float a = std::fabs(v);
+    const uint8_t code = (uint8_t)((a > 0.25f) + (a >= 0.75f) + (a > 1.25f) +
+                                   (a >= 1.75f) + (a > 2.5f) + (a >= 3.5f) + (a > 5.0f));
+    return (uint8_t)(sign | code);
 }
 
 /* `v` as a bf16, f16 or E4M3 value holds it, widened back; other dtypes pass it through. */
@@ -110,49 +91,78 @@ inline float round_to(uint32_t dt, float v) {
     }
 }
 
-/* The smallest positive value of a float scale dtype; a scale that would round to zero becomes
- * this, so its reciprocal stays finite. */
+/* The smallest positive value of a float scale dtype whose f32 reciprocal stays finite (2^-126
+ * for bf16/f32 so 1/tiny <= 2^126 < FLT_MAX); a scale below this floors here. */
 inline float tiny_of(uint32_t dt) {
     switch (dt) {
         case RAD_F16:    return 0x1p-24f;
         case RAD_F8E4M3: return 0x1p-9f;
-        case RAD_BF16:   return 0x1p-133f;
-        default:         return 0x1p-149f;
+        case RAD_BF16:   return 0x1p-126f;
+        default:         return 0x1p-126f;
     }
 }
 
-/* `v` rounded to a float scale dtype, never to zero: general-path scales are always finite and
- * nonzero. */
+/* The largest finite magnitude a float scale dtype holds; an overflowing scale clamps here
+ * instead of collapsing to infinity or tiny_of. */
+inline float max_finite_of(uint32_t dt) {
+    switch (dt) {
+        case RAD_F16:    return 65504.0f;
+        case RAD_F8E4M3: return 448.0f;
+        case RAD_BF16:   return 0x1.fep127f;
+        default:         return 0x1.fffffep127f;
+    }
+}
+
+/* `v` rounded to a float scale dtype, never to zero, subnormal-overflowing reciprocal, or
+ * non-finite: general-path scales are always finite and nonzero, clamping overflow to
+ * max_finite_of and underflow/zero to tiny_of. */
 inline float round_nz(uint32_t dt, float v) {
-    float r = round_to(dt, v);
-    if (r == 0.0f || !std::isfinite(r)) r = std::copysign(tiny_of(dt), v == 0.0f ? 1.0f : v);
+    if (std::isnan(v)) return tiny_of(dt);
+    const float r = round_to(dt, v);
+    if (!std::isfinite(r)) return std::copysign(max_finite_of(dt), v);
+    if (std::fabs(r) < tiny_of(dt)) return std::copysign(tiny_of(dt), v == 0.0f ? 1.0f : v);
     return r;
 }
 
-/* Any small float grid by exhaustive nearest search over its codes, ties to the even code. Used for
- * fp6 and e5m2, where speed does not matter. */
+/* Any small float grid by exhaustive nearest search over its non-negative magnitude codes, ties
+ * to the even code. Used for fp6 and e5m2, where speed does not matter. Preserves sign on +0.0f
+ * and saturates large finite/infinite magnitudes to +-fmax. */
 inline uint32_t f32_to_small_float(float v, uint32_t dt) {
+    if (std::isnan(v)) return 0u;
     const int bits = rad_dtype_bits(dt);
-    const uint32_t n = 1u << bits;
+    const uint32_t half = 1u << (bits - 1);
+    const uint32_t sign = std::signbit(v) ? half : 0u;
+    const float a = std::fabs(v);
     uint32_t best = 0;
     float bd = -1.0f;
+    uint32_t max_code = 0;
+    float max_val = -1.0f;
     /* Eight bytes: rad_load_f32 handles dtypes up to 64 bits, and the compiler cannot see that
      * `dt` is small. */
     uint8_t buf[8] = {};
-    for (uint32_t c = 0; c < n; ++c) {
+    for (uint32_t c = 0; c < half; ++c) {
         buf[0] = (uint8_t)c;
         const float x = rad_load_f32(buf, dt, 0);
         if (std::isnan(x) || std::isinf(x)) continue;
-        const float d = std::fabs(x - v);
+        if (x > max_val) { max_val = x; max_code = c; }
+        const float d = std::fabs(x - a);
         if (bd < 0.0f || d < bd || (d == bd && (c & 1u) == 0)) { bd = d; best = c; }
     }
-    return best;
+    if (max_val >= 0.0f && a >= max_val) return sign | max_code;
+    return sign | best;
 }
 
 /* The integer round of every integer grid: half away from zero, by truncating v +- 0.5. The
  * containers in service were packed with it. lround should agree on every value an f32 product
- * reaches, but this is what is known to reproduce those containers byte for byte. */
-inline int round_away(float v) { return (int)(v < 0.0f ? v - 0.5f : v + 0.5f); }
+ * reaches, but this is what is known to reproduce those containers byte for byte. Non-finite or
+ * out-of-range inputs are clamped before converting to int so overflow/NaN cannot invoke UB or
+ * overflow when a small zero point is added. */
+inline int round_away(float v) {
+    if (std::isnan(v)) return 0;
+    if (v >= 1073741824.0f) return 1073741824;
+    if (v <= -1073741824.0f) return -1073741824;
+    return (int)(v < 0.0f ? v - 0.5f : v + 0.5f);
+}
 
 inline int clampi(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 

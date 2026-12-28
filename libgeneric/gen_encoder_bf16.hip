@@ -999,8 +999,9 @@ extern "C" int gen_conv2d_bf16(long x, long w, long cu, long valid, long bias, l
                                int rows_out, const ConvGeom* g, int x_ld, int y_ld, long stream) {
     if (!x || !w || !cu || !y || !g) return -1;
     if (rows_out <= 0 || g->Wo <= 0 || g->S <= 0) return -2;
-    const bool lds = g->W * g->cin <= kConvXs && g->kw * g->cin * g->cout <= kConvWs &&
-                     g->Wo * g->cout <= kConvEpt * (int)kThreads;
+    const bool lds = g->grp == 1 && (int64_t)g->W * g->cin <= kConvXs &&
+                     (int64_t)g->kw * g->cin * g->cout <= kConvWs &&
+                     (int64_t)g->Wo * g->cout <= (int64_t)kConvEpt * (int64_t)kThreads;
     const int rc = GEN_EMIT((RadStream)(uintptr_t)stream,
                             (lds ? conv2d_lds_kernel : conv2d_kernel), dim3((uint32_t)rows_out),
                             dim3(kThreads), 0, (const uint16_t*)x, (const uint16_t*)w,
@@ -1778,9 +1779,10 @@ __global__ __launch_bounds__(kThreads) void seg_groupnorm_stats_kernel(
     const uint32_t k = kept;
     const double cnt = (double)k * (double)n;
     const double mu = k > 0 ? total / cnt : 0.0;
+    const double var = totsq / cnt - mu * mu;
     float* o = stats + (size_t)s * kSgnStats;
     o[0] = (float)mu;
-    o[1] = k > 0 ? 1.0f / sqrtf((float)(totsq / cnt - mu * mu) + eps) : 0.0f;
+    o[1] = k > 0 ? 1.0f / sqrtf(fmaxf((float)var, 0.0f) + eps) : 0.0f;
     o[2] = (float)k;
 }
 
@@ -1833,10 +1835,13 @@ static inline int sgn_fill(const RadArgs* a, SgnGeom* g) {
     if (n <= 0 || M <= 0) return RAD_E_SHAPE;
     g->M = M;
     long long Mx = 0, Mw = 0, Mb = 0, My = 0;
-    g->x_ld = gen_rows_pitch(X, n, &Mx);
+    const long long x_ld = gen_rows_pitch(X, n, &Mx);
     const long long w_ld = gen_rows_pitch(W, n, &Mw), b_ld = gen_rows_pitch(B, n, &Mb);
-    g->y_ld = gen_rows_pitch(Y, n, &My);
-    if (g->x_ld < 0 || w_ld < 0 || b_ld < 0 || g->y_ld < 0) return RAD_E_STRIDE;
+    const long long y_ld = gen_rows_pitch(Y, n, &My);
+    if (x_ld < 0 || w_ld < 0 || b_ld < 0 || y_ld < 0 || x_ld > UINT32_MAX || y_ld > UINT32_MAX)
+        return RAD_E_STRIDE;
+    g->x_ld = (uint32_t)x_ld;
+    g->y_ld = (uint32_t)y_ld;
     if (gen_numel(W) < n || gen_numel(B) < n) return RAD_E_SHAPE;
     if (My <= 0 || Mx < My) return RAD_E_SHAPE;
     g->S = (uint32_t)(gen_numel(cu) - 1);

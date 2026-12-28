@@ -262,15 +262,18 @@ static int declare_block(RadBuilder* b, Model& m, Block& B, int64_t g, int64_t j
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    if (!b || !meta || !ctx || ctx->rank < 0 || rad_build_slot(ctx) >= RAD_MAX_SLOTS)
+    if (!b || !meta || !ctx || ctx->world_size < 1 || ctx->rank < 0 ||
+        ctx->rank >= ctx->world_size)
         return RAD_E_INVAL;
-    Model& m = g_model[rad_build_slot(ctx)];
-    m = Model{};
-    m.nm = Names(ctx->scope);
+    const int slot = rad_build_slot(ctx);
+    if (slot < 0 || slot >= RAD_MAX_SLOTS) return RAD_E_INVAL;
     if (ctx->world_size > 1) {
         fprintf(stderr, "radiance: dat runs on one card (--tp 1)\n");
         return RAD_E_UNSUPPORTED;
     }
+    Model& m = g_model[slot];
+    m = Model{};
+    m.nm = Names(ctx->scope);
     m.scale = rad_meta_geti(meta, "dat.scale", 4);
     m.C = rad_meta_geti(meta, "dat.embed", 180);
     m.heads = rad_meta_geti(meta, "dat.heads", 6);
@@ -294,12 +297,12 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
               m.hd <= 64 && m.C >= 16 && m.ffn >= 2 && m.ffn % 2 == 0 && m.feat >= 1 &&
               m.sh >= 1 && m.sw >= 1 && rad_meta_geti(meta, "dat.qkv_bias", 1) == 1 &&
               kTile % m.sh == 0 && kTile % m.sw == 0 &&
-              (m.scale == 2 || m.scale == 3 || m.scale == 4 || m.scale == 8);
+              (m.scale == 2 || m.scale == 4 || m.scale == 8);
     for (int64_t d : m.depth) ok = ok && d >= 1;
     if (!ok) {
         fprintf(stderr, "radiance: dat: the container's geometry is not a DAT this plugin serves "
                         "(an even head count of at most 64-wide heads, windows dividing %d, qkv "
-                        "biases, x2/x3/x4/x8); convert the checkpoint with rad-convert\n", (int)kTile);
+                        "biases, x2/x4/x8); convert the checkpoint with rad-convert\n", (int)kTile);
         return RAD_E_UNSUPPORTED;
     }
     Names& nm = m.nm;

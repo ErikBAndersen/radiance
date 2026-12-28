@@ -27,10 +27,6 @@ int64_t kvstream_maps_charged(const std::vector<KVGroupPlan>& plans, const KVStr
 bool kvstream_dense(const KVGroupPlan& p, const std::vector<KVGroupPlan>& plans,
                     const KVStreamStore& st);
 
-/* The dense-read groups' full contexts in bytes, rounded as reserve() rounds them. */
-int64_t kvstream_dense_charged(const std::vector<KVGroupPlan>& plans, const KVStreamStore& st,
-                               int64_t max_ctx, int64_t max_seqs);
-
 /* Take the streamed groups' windows, their maps and the dense-read groups' full contexts out of
  * the split before the other groups share the rest: `remaining` loses their bytes and
  * `out[group]` becomes the window's depth (or the dense-read context) in blocks. A streamed

@@ -6,7 +6,7 @@ reference tokens plus the remaining probability mass as one tail bucket. Per-pos
 rows are kept so severe cases can be replayed with spark25_kld_tail.py.
 
 Example (run inside an externally managed GPU scope when using libr4d):
-  python3 tests/spark25_quality.py --radiance build/bin/radiance \\
+  python3 scripts/experiments/spark25_quality.py --radiance build/bin/radiance \\
     --home build/radiance_home --reference /models/spark-bf16.rad \\
     --corpus /eval/independent-chat-eval.jsonl --provenance /eval/independent-chat-eval.manifest.json \\
     --out /tmp/spark-quality --candidate full=/models/spark-iq8r.rad \\
@@ -91,17 +91,18 @@ def main():
         if not path.is_file():
             p.error(f"not a file: {path}")
     ref_dir = out / "bf16-top128-ref"
+    flags_wrapper = str(Path(__file__).resolve().parents[1] / "radiance-flags")
     common = ["--radiance-home", str(home), "--kernels", args.kernels, "--tp", str(args.tp),
               "--kv-cache-dtype", "bf16", "--max-num-seqs", "1", "--max-model-len",
               str(args.max_model_len), "--max-num-batched-tokens", str(args.max_num_batched_tokens),
               "--gpu-headroom-mib", str(args.gpu_headroom_mib),
               "--num-speculative-tokens", "0", "--no-prefix-cache"]
-    record = [str(radiance), "--model", str(reference), *common, "--kld-record", str(ref_dir),
+    record = [flags_wrapper, str(radiance), "--model", str(reference), *common, "--kld-record", str(ref_dir),
               "--kld-corpus", str(corpus), "--kld-top", "128"]
     if args.dry_run:
         print(" ".join(record))
         for name, model in candidates:
-            print(" ".join([str(radiance), "--model", str(model), *common, "--kld-ref",
+            print(" ".join([flags_wrapper, str(radiance), "--model", str(model), *common, "--kld-ref",
                              str(ref_dir), "--kld-out", str(out / f"{name}-kld.json")]))
         return 0
 
@@ -202,7 +203,7 @@ def main():
             row_path = Path(str(report) + ".rows")
             staged_report = staging.path / report.name
             staged_rows = Path(str(staged_report) + ".rows")
-            command = [str(radiance), "--model", str(model), *common, "--kld-ref", str(ref_dir),
+            command = [flags_wrapper, str(radiance), "--model", str(model), *common, "--kld-ref", str(ref_dir),
                        "--kld-out", str(staged_report)]
             candidate_sha256 = sha256(model)
             subprocess.run(command, env=os.environ.copy(), check=True)
@@ -267,7 +268,7 @@ def main():
             raise
     print(f"Run receipt: {out / 'run.json'}")
     print("Per-position rows are available as <name>-kld.json.rows; replay severe positions with "
-          "tests/spark25_kld_tail.py. These are top-128-plus-tail KL values, not full-vocabulary KL.")
+          "scripts/experiments/spark25_kld_tail.py. These are top-128-plus-tail KL values, not full-vocabulary KL.")
     return 0
 
 

@@ -123,12 +123,16 @@ public:
      * index in its chain; among entries used at the same moment the deeper one is worth less. */
     void note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
                    int64_t depth = 0);
+    /* Batched note_used across a full published chain under a single mutex acquisition. */
+    void note_used_batch(const BlockHash* keys, const std::vector<int32_t>* const* blocks,
+                         int64_t n, uint64_t now_ns);
     /* A lookup hit `n` blocks of a chain. Only the idle clock moves; no records are created. One
      * lock for the whole chain, since a long prefix is thousands of blocks. */
     void note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns);
     /* The entry left the cache for good; its tier storage is returned. A record with a job out is
      * marked `doomed` instead and erased when the job reports. */
     void forget(const BlockHash& key);
+    void forget_batch(const BlockHash* keys, size_t n);
     /* An off-device entry was recomputed by a request that could not reach the host copy, and the
      * cache took its blocks as the device copy. The tier copy is dropped (two batches' results
      * agree only to batch-shape rounding) and the record is requeued for a fresh copy. */
@@ -138,6 +142,16 @@ public:
     /* Device for keys this object has never seen: the cache holds them in the pool. */
     KVTier tier_of(const BlockHash& key) const;
     bool   resident_off_device(const BlockHash& key) const;
+    /* Batched off-device filter over `keys[0..n)`, appending matching keys (and their indices when
+     * `at` is non-null) under a single mutex acquisition. */
+    void   filter_off_device(const BlockHash* keys, int64_t n, std::vector<BlockHash>* out,
+                             std::vector<int64_t>* at = nullptr) const;
+    void   filter_droppable(const BlockHash* keys, size_t n, std::vector<uint8_t>* mask) const;
+    void   filter_no_copy_coming(const BlockHash* keys, size_t n, std::vector<uint8_t>* mask) const;
+    void   drop_commit_batch(const BlockHash* keys, size_t n);
+    /* For each key in `keys[0..n)`, commits drop-to-host when droppable (setting `dropped[i] = 1`)
+     * or forgets it (`dropped[i] = 0`) under a single mutex acquisition. */
+    void   drop_or_forget_batch(const BlockHash* keys, size_t n, std::vector<uint8_t>* dropped);
 
     /* ---------------- copy on idle ----------------
      *
@@ -258,6 +272,8 @@ public:
     /* Cheap counts for PrefixCache::expire(keep_last): rows stored, and rows at one root. */
     int64_t session_count() const;
     int64_t sessions_at_root(const BlockHash& root) const;
+    /* Chain of the most recently used session row, for PrefixCache::expire(keep_last=true). */
+    bool    newest_session_chain(std::vector<BlockHash>* out) const;
 
     /* ---------------- a release names a session ----------------
      *
@@ -280,6 +296,11 @@ public:
     void for_each_session_with_root(
         const BlockHash& root,
         const std::function<void(uint64_t, const std::vector<BlockHash>&)>& f) const;
+    /* Session ids sharing `root`, copied so callers can inspect one session at a time without
+     * holding the tiers' lock across an entire shared-root group. */
+    void session_ids_with_root(const BlockHash& root, std::vector<uint64_t>* out) const;
+    /* Copies the chain of session `id` into `out`; returns false if `id` is no longer present. */
+    bool session_chain(uint64_t id, std::vector<BlockHash>* out) const;
     /* How many blocks at the start of `chain` another stored session walks too: the longest
      * common prefix with any row at the same root whose id is not in `except`. Those blocks
      * belong to the other conversation as much as to this one. */
@@ -366,6 +387,12 @@ private:
     void unlist(Rec& r);
     void relist(const BlockHash& key, Rec& r);
     void touch(const BlockHash& key, Rec& r, uint64_t now_ns);
+    void note_used_locked(const BlockHash& key, const std::vector<int32_t>& blocks,
+                          uint64_t now_ns, int64_t depth);
+    void forget_locked(const BlockHash& key);
+    bool droppable_locked(const BlockHash& key) const;
+    bool no_copy_coming_locked(const BlockHash& key) const;
+    void drop_commit_locked(const BlockHash& key);
 
     struct Session {
         int64_t  n_tokens = 0;

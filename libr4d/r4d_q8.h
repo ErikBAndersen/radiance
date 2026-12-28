@@ -61,9 +61,12 @@ __device__ __forceinline__ void q8_row_i8g(const uint16_t* row, signed char* __r
             m = fmaxf(m, fabsf(v[j]));
         }
         m = r4d_wave_max(m);
-        const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        float inv = 0.0f;
+        if (!(sc > 0.0f) || !isfinite(sc)) { sc = 1.0f; inv = 0.0f; }
+        else { inv = 1.0f / sc; }
         if (lane == 0) s[kb] = sc;
-        *(uint32_t*)(q + c0) = q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+        *(uint32_t*)(q + c0) = q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
     }
 }
 
@@ -83,8 +86,11 @@ __device__ __forceinline__ void q8_row_had_i8g(const uint16_t* row, signed char*
         r4d_fwht_wave<128>(v, (int)lane);
         float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
         m = r4d_wave_max(m);
-        const float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        float sc = m > 0.0f ? m * (1.0f / q8_top<true>()) : 1.0f;
+        float inv = 0.0f;
+        if (!(sc > 0.0f) || !isfinite(sc)) { sc = 1.0f; inv = 0.0f; }
+        else { inv = 1.0f / sc; }
         if (lane == 0) s[kb] = sc;
-        *(uint32_t*)(q + c0) = q8_pack4<true>(v[0], v[1], v[2], v[3], 1.0f / sc);
+        *(uint32_t*)(q + c0) = q8_pack4<true>(v[0], v[1], v[2], v[3], inv);
     }
 }

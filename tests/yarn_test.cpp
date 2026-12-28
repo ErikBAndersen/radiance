@@ -382,3 +382,25 @@ TEST(llama3_rotary_scaling_is_read_only_where_the_plugin_serves_it) {
     CHECK_OK(yarn_from(g, &m, "", 64, true));
     CHECK_EQ(g.llama3.factor, 0.0f); CHECK_EQ(g.rope_scale, 2.0f);
 }
+
+TEST(rope_spec_parse_rejects_overflow_and_override_parses_scientific_orig) {
+    rad::RopeSpec r;
+    for (const char* bad : { "yarn:2:99999999999999999999", "yarn:2: 1024",
+                             "yarn:2:+1024", "yarn:2:-1024" })
+        CHECK(!rad::rope_spec_parse(bad, &r));
+
+    /* Scientific notation for original_max_position_embeddings must resolve as 131072, not 1. */
+    Meta sci{ { "rope_scaling.type", "yarn" },
+              { "rope_scaling.factor", "4" },
+              { "rope_scaling.original_max_position_embeddings", "1.31072e+05" } };
+    std::string why;
+    CHECK(rad::rope_override_group(sci.k, sci.v, spec("yarn:2"), "", 32768, &why));
+    CHECK_EQ(*sci.get("rope_scaling.original_max_position_embeddings"), std::string("131072"));
+
+    /* Non-integer or non-finite orig falls back to default_orig instead of truncating. */
+    Meta frac{ { "rope_scaling.type", "yarn" },
+               { "rope_scaling.factor", "4" },
+               { "rope_scaling.original_max_position_embeddings", "1.5" } };
+    CHECK(rad::rope_override_group(frac.k, frac.v, spec("yarn:2"), "", 32768, &why));
+    CHECK_EQ(*frac.get("rope_scaling.original_max_position_embeddings"), std::string("32768"));
+}

@@ -23,7 +23,6 @@
 #include "avx_planes.h"
 
 #include <chrono>
-#include <cinttypes>
 #include <cstdlib>
 #include <memory>
 
@@ -194,7 +193,7 @@ static void bench_cvt(Lib& avx, Lib& ref) {
             }
             std::printf("%s\n", line);
         }
-    if (avx.isa_force) avx.isa_force(AVX_N_LEVELS - 1);
+    if (avx.isa_force) avx.isa_force(avx.isa_detect ? avx.isa_detect() : AVX_N_LEVELS - 1);
 }
 
 /* ================================================================== the codebook experts
@@ -206,6 +205,7 @@ static void bench_cvt(Lib& avx, Lib& ref) {
  * does, not from the cache a repeated call would leave them in. Reported: the expert bytes a call
  * reads (codes and scales of the experts it routes to) per second, against the DRAM triad, and
  * FLOP/s against the FMA peak (--peak measures both). */
+namespace {
 namespace moebench {
 
 struct Form { const char* dtype; int bits; int64_t group; uint32_t sdt; bool level; };
@@ -425,6 +425,7 @@ double time_proj(const RadKernelInfo* k, const Form& f, const Proj& pj, bool gat
 }
 
 }  /* namespace moebench */
+}  /* namespace */
 
 static void bench_moe(Lib& avx, Lib& ref, const std::string& dtypes, int threads) {
     using namespace moebench;
@@ -459,13 +460,16 @@ static void bench_moe(Lib& avx, Lib& ref, const std::string& dtypes, int threads
                     if (lvl < 2 && M >= 64) continue;
                     t[lvl + 1] = time_proj(ka, f, P, !pj, M, reps, &bytes, &st);
                 }
-                if (avx.isa_force) avx.isa_force(AVX_N_LEVELS - 1);
+                if (avx.isa_force)
+                    avx.isa_force(avx.isa_detect ? avx.isa_detect() : AVX_N_LEVELS - 1);
                 if (st != RAD_OK) {
                     std::printf("  %-10s %5lld %-8s refused: %d\n", f.dtype, (long long)M,
                                 pj ? "down" : "gate_up", st);
                     continue;
                 }
-                const double best = t[AVX_N_LEVELS];
+                double best = 0;
+                for (int i = AVX_N_LEVELS; i >= 1; --i)
+                    if (t[i] > 0) { best = t[i]; break; }
                 const double flops = 2.0 * (double)(M * kTopK) * (double)P.N * (double)P.K;
                 char line[256];
                 int o = std::snprintf(line, sizeof line, "  %-10s %5lld %-8s", f.dtype,
@@ -473,8 +477,11 @@ static void bench_moe(Lib& avx, Lib& ref, const std::string& dtypes, int threads
                 for (int i = 0; i <= AVX_N_LEVELS; ++i)
                     o += t[i] > 0 ? std::snprintf(line + o, sizeof line - o, " %11.0f", t[i] * 1e6)
                                   : std::snprintf(line + o, sizeof line - o, " %11s", "-");
-                std::snprintf(line + o, sizeof line - o, " %10.1f %11.1f", bytes / best / 1e9,
-                              flops / best / 1e9);
+                if (best > 0)
+                    std::snprintf(line + o, sizeof line - o, " %10.1f %11.1f", bytes / best / 1e9,
+                                  flops / best / 1e9);
+                else
+                    std::snprintf(line + o, sizeof line - o, " %10s %11s", "-", "-");
                 std::printf("%s\n", line);
             }
     }
@@ -491,6 +498,7 @@ static void bench_moe(Lib& avx, Lib& ref, const std::string& dtypes, int threads
  * table cannot describe them (libref describes logical forms), so they are built here. */
 
 /* A weight's canonical planes over [rows, cols]: codes and the planes after them, each dense. */
+namespace {
 struct BenchPlanes {
     RadEncoding enc{};
     int64_t rows = 0, cols = 0;
@@ -543,6 +551,7 @@ struct BenchPlanes {
                            (int)t.size(), out->data(), L.bytes) == RAD_OK;
     }
 };
+}  /* namespace */
 
 static uint64_t bench_mix(uint64_t s, int64_t i) {
     uint64_t x = s * 0x9E3779B97F4A7C15ull + (uint64_t)i;
@@ -626,7 +635,7 @@ static void bench_joined(Lib& avx, Lib& ref, int threads, int reps, bool with_re
 #ifdef _OPENMP
     omp_set_num_threads(threads);
 #endif
-    const int lvl = level >= 0 ? level : AVX_N_LEVELS - 1;
+    const int lvl = level >= 0 ? level : (avx.isa_detect ? avx.isa_detect() : AVX_N_LEVELS - 1);
     if (avx.isa_force && avx.isa_force(lvl) != lvl) {
         std::printf("  level %d does not execute on this CPU\n", lvl);
         return;
@@ -669,16 +678,18 @@ static void bench_joined(Lib& avx, Lib& ref, int threads, int reps, bool with_re
             return hd.codes == RAD_I8 ? (float)(int8_t)v : (float)(v == 0x7f || v == 0xff ? 0 : v);
         });
         w.fill(1, [](int64_t r, int64_t c) { return 0.001f * (float)(1 + (r + c) % 13); });
+        std::vector<RadParam> jp = {
+            RadParam{ "M", RAD_P_INT, 1, 0, nullptr, 0 },
+            RadParam{ "n_vocab", RAD_P_INT, hd.N, 0, nullptr, 0 },
+            RadParam{ "n_embd", RAD_P_INT, hd.K, 0, nullptr, 0 },
+            RadParam{ "dtype", RAD_P_STR, 0, 0, "bf16", 0 } };
+        std::vector<uint8_t> j;
+        uint32_t jdt = 0;
+        if (!w.join(ka, jp, 1, { 0, 1 }, &j, &jdt)) { std::printf("  join failed\n"); return; }
+        std::vector<std::vector<uint8_t>> pool((size_t)bench_copies((double)j.size()) - 1, j);
         for (int64_t M : { 1, 4, 64 }) {
-            std::vector<RadParam> p = {
-                RadParam{ "M", RAD_P_INT, M, 0, nullptr, 0 },
-                RadParam{ "n_vocab", RAD_P_INT, hd.N, 0, nullptr, 0 },
-                RadParam{ "n_embd", RAD_P_INT, hd.K, 0, nullptr, 0 },
-                RadParam{ "dtype", RAD_P_STR, 0, 0, "bf16", 0 } };
-            std::vector<uint8_t> j;
-            uint32_t jdt = 0;
-            if (!w.join(ka, p, 1, { 0, 1 }, &j, &jdt)) { std::printf("  join failed\n"); return; }
-            std::vector<std::vector<uint8_t>> pool((size_t)bench_copies((double)j.size()) - 1, j);
+            std::vector<RadParam> p = jp;
+            p[0].ival = M;
             std::vector<uint16_t> x((size_t)(M * hd.K));
             for (size_t i = 0; i < x.size(); ++i)
                 x[i] = rad_f32_to_bf16(
@@ -732,19 +743,24 @@ static void bench_joined(Lib& avx, Lib& ref, int threads, int reps, bool with_re
         });
         w.fill(1, [](int64_t r, int64_t c) { return 0.01f * (float)(1 + (r + c) % 7); });
         w.fill(2, [&](int64_t r, int64_t c) { return (float)((r + c) % (top + 1)); });
+        std::vector<RadParam> jp;
+        jp.reserve(6);
+        jp.push_back(RadParam{ "M", RAD_P_INT, z.Ms.front(), 0, nullptr, 0 });
+        jp.push_back(RadParam{ "N", RAD_P_INT, z.N, 0, nullptr, 0 });
+        jp.push_back(RadParam{ "K", RAD_P_INT, z.K, 0, nullptr, 0 });
+        jp.push_back(RadParam{ "group", RAD_P_INT, GS, 0, nullptr, 0 });
+        jp.push_back(RadParam{ "dtype", RAD_P_STR, 0, 0, z.dtype, 0 });
+        if (P > 1) jp.push_back(RadParam{ "pb1", RAD_P_INT, z.N / 2, 0, nullptr, 0 });
+        std::vector<uint8_t> j;
+        uint32_t jdt = 0;
+        if (!w.join(qa, jp, 3, { 1, 2 }, &j, &jdt)) { std::printf("  join failed\n"); return; }
+        const avxp::ZpGrid* zg = avxp::zp_grid(z.dtype);
+        const double wb = (double)(w.data[0].size() + j.size());
+        const size_t ncopy = (size_t)bench_copies(wb);
+        std::vector<std::vector<uint8_t>> cpool(ncopy - 1, w.data[0]), jpool(ncopy - 1, j);
         for (int64_t M : z.Ms) {
-            std::vector<RadParam> p;
-            p.reserve(6);
-            p.push_back(RadParam{ "M", RAD_P_INT, M, 0, nullptr, 0 });
-            p.push_back(RadParam{ "N", RAD_P_INT, z.N, 0, nullptr, 0 });
-            p.push_back(RadParam{ "K", RAD_P_INT, z.K, 0, nullptr, 0 });
-            p.push_back(RadParam{ "group", RAD_P_INT, GS, 0, nullptr, 0 });
-            p.push_back(RadParam{ "dtype", RAD_P_STR, 0, 0, z.dtype, 0 });
-            if (P > 1) p.push_back(RadParam{ "pb1", RAD_P_INT, z.N / 2, 0, nullptr, 0 });
-            std::vector<uint8_t> j;
-            uint32_t jdt = 0;
-            if (!w.join(qa, p, 3, { 1, 2 }, &j, &jdt)) { std::printf("  join failed\n"); return; }
-            const avxp::ZpGrid* zg = avxp::zp_grid(z.dtype);
+            std::vector<RadParam> p = jp;
+            p[0].ival = M;
             const int64_t AC = P * z.K, mpad = (M + 15) / 16 * 16;
             std::vector<uint8_t> a8((size_t)(M * AC));
             std::vector<uint16_t> a16((size_t)(M * AC));
@@ -755,9 +771,6 @@ static void bench_joined(Lib& avx, Lib& ref, int threads, int reps, bool with_re
             }
             std::vector<float> as((size_t)(M * P * G), 0.004f), asum((size_t)(G * mpad), 3.0f);
             std::vector<uint16_t> y((size_t)(M * z.N));
-            const double wb = (double)(w.data[0].size() + j.size());
-            const size_t ncopy = (size_t)bench_copies(wb);
-            std::vector<std::vector<uint8_t>> cpool(ncopy - 1, w.data[0]), jpool(ncopy - 1, j);
             std::vector<std::vector<RadTensor>> ts;
             for (size_t c = 0; c < ncopy; ++c) {
                 std::vector<RadTensor> t(7);
@@ -796,7 +809,7 @@ static void bench_joined(Lib& avx, Lib& ref, int threads, int reps, bool with_re
         std::printf("  %-12s %-44s %9.3f %9.3f %9.1f %7.0f%% %10.1f %10.1f\n", l.op.c_str(),
                     l.geom.c_str(), l.t * 1e3, l.med * 1e3, l.wbytes / l.t / 1e9,
                     100.0 * l.wbytes / l.t / 1e9 / rd, l.flops / l.t / 1e9, l.tr * 1e3);
-    if (avx.isa_force) avx.isa_force(AVX_N_LEVELS - 1);
+    if (avx.isa_force) avx.isa_force(avx.isa_detect ? avx.isa_detect() : AVX_N_LEVELS - 1);
 #ifdef _OPENMP
     omp_set_num_threads(1);
 #endif
@@ -809,6 +822,7 @@ static void bench_joined(Lib& avx, Lib& ref, int threads, int reps, bool with_re
  * per launch, so it is timed over copies of the weight past the last-level cache and reported
  * against the read-only stream; a prefill M is compute-bound and is reported in GFLOP/s, beside the
  * level's FMA probe times the team (the bf16 dot product's ceiling is twice that). */
+namespace {
 struct DenseForm {
     const char* name;      /* gemm_nt_q's dtype, or "bf16" for gemm_nt */
     uint32_t adt;          /* activation codes */
@@ -818,6 +832,7 @@ struct DenseForm {
     int64_t  sbr, sbc;     /* weight rows x columns one scale covers */
     int64_t  group;
 };
+}  /* namespace */
 static const DenseForm kDenseForms[] = {
     { "bf16",    RAD_BF16,   0, RAD_BF16,    0,        0,   0,   0 },
     { "fp8a8",   RAD_F8E4M3, 2, RAD_F8E4M3,  RAD_BF16, 128, 128, 128 },
@@ -844,7 +859,7 @@ static void bench_dense(Lib& avx, int threads, int level, const std::string& onl
 #ifdef _OPENMP
     omp_set_num_threads(threads);
 #endif
-    const int lvl = level >= 0 ? level : AVX_N_LEVELS - 1;
+    const int lvl = level >= 0 ? level : (avx.isa_detect ? avx.isa_detect() : AVX_N_LEVELS - 1);
     if (avx.isa_force && avx.isa_force(lvl) != lvl) {
         std::printf("  level %d does not execute on this CPU\n", lvl);
         return;
@@ -954,19 +969,21 @@ static void bench_dense(Lib& avx, int threads, int level, const std::string& onl
             }
         }
     }
-    if (avx.isa_force) avx.isa_force(AVX_N_LEVELS - 1);
+    if (avx.isa_force) avx.isa_force(avx.isa_detect ? avx.isa_detect() : AVX_N_LEVELS - 1);
 #ifdef _OPENMP
     omp_set_num_threads(1);
 #endif
 }
 
 /* ================================================================== per-op timing */
+namespace {
 struct Row {
     std::string op, geom;
     double t_ref = 0;
     double t[AVX_N_LEVELS] = { 0, 0, 0, 0 };
     double bytes = 0, flops = 0;
 };
+}  /* namespace */
 
 /* Flushes every line of the operands one side of the case launches with, from every cache level,
  * so the launch reads its inputs from DRAM and writes its outputs into lines it does not hold.

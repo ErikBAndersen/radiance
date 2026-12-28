@@ -188,7 +188,7 @@ static int check_meta(const RadModelMeta* m, const Geom& g,
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->rank < 0 || ctx->rank >= MAX_SLOTS ||
-        rad_build_slot(ctx) >= MAX_SLOTS)
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
     Model& m = models[rad_build_slot(ctx)];
     m = Model{};
@@ -308,13 +308,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
      * holds (the lookup yields zero for the rest), so the summed embedding needs one all-reduce
      * or each rank's residual stream starts from a different, half-empty embedding. */
     m.embed_ar = reduce(m.x);
-    m.final_norm = norm(m.norm, m.x, m.h, E, T);
-    m.gather = rw(b, RAD_OP(b, "gather_rows", RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-        RAD_INT("n", E), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {m.h}, {m.hout});
-    m.logits_op = rw(b, RAD_OP(b, "logits_gemm", RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-        RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", E), RAD_STR("dtype", "bf16")),
-        RAD_WEIGHTS(m.head)), {m.hout}, {m.logits});
-    if (!m.embed || !m.final_norm || !m.gather || !m.logits_op) return RAD_E_INVAL;
+    if (!m.embed) return RAD_E_INVAL;
 
     /* MoeQ's wire is shared by every routed layer; all of it is per-token or per-slot, never
      * dependent on a layer's query-head count. */
@@ -544,6 +538,14 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                  (long long)g.head_dim, (long long)a.rot, a.local ? ", swa 512" : "");
     }
 
+    m.final_norm = norm(m.norm, m.x, m.h, E, T);
+    m.gather = rw(b, RAD_OP(b, "gather_rows", RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+        RAD_INT("n", E), RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS), {m.h}, {m.hout});
+    m.logits_op = rw(b, RAD_OP(b, "logits_gemm", RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+        RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", E), RAD_STR("dtype", "bf16")),
+        RAD_WEIGHTS(m.head)), {m.hout}, {m.logits});
+    if (!m.final_norm || !m.gather || !m.logits_op) return RAD_E_INVAL;
+
     /* ---- Laguna's DFlash drafter, when the container carries one and this serve speculates. */
     const char* draft_arch = rad_meta_gets(meta, "draft.architectures", "");
     if (draft_arch[0] && dflash_kind(meta) != 1) {
@@ -575,13 +577,21 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         RAD_ARCH_TRY(m.taps.declare(b, m.nm, g, T, m.x, RAD_BF16, RAD_BF16, RAD_BUF_PERSIST));
         Geom dg{};
         RAD_ARCH_TRY(drafter_geom(dg, g, meta, "Laguna DFlash"));
-        if (dg.n_layer != 6 || dg.n_head_all != 72 || dg.n_head_kv_all != 8 ||
-            dg.head_dim != 128 || dg.n_ff_all != 12288) {
-            std::fprintf(stderr, "radiance: laguna: the drafter is %lld layers, %lld/%lld heads "
-                                 "x %lld, ffn %lld; Laguna S 2.1's DFlash is 6 layers, 72/8 x "
-                                 "128, ffn 12288\n", (long long)dg.n_layer,
+        /* S 2.1 and XS 2.1 ship the same drafter at two sizes, each paired with its own trunk. */
+        const int64_t draft_embd = rad_meta_geti(meta, "draft.hidden_size", g.n_embd);
+        const bool df_s = g.n_embd == 3072 && dg.n_layer == 6 && dg.n_head_all == 72 &&
+                          dg.n_ff_all == 12288;
+        const bool df_xs = g.n_embd == 2048 && dg.n_layer == 5 && dg.n_head_all == 64 &&
+                           dg.n_ff_all == 8192;
+        if (draft_embd != g.n_embd || !(df_s || df_xs) || dg.n_head_kv_all != 8 ||
+            dg.head_dim != 128) {
+            std::fprintf(stderr, "radiance: laguna: the drafter is %lld layers, hidden %lld, "
+                                 "%lld/%lld heads x %lld, ffn %lld for trunk hidden %lld; Laguna "
+                                 "2.1's DFlash is 6 layers, hidden 3072, 72/8 x 128, ffn 12288 (S) "
+                                 "or 5 layers, hidden 2048, 64/8 x 128, ffn 8192 (XS)\n",
+                         (long long)dg.n_layer, (long long)draft_embd,
                          (long long)dg.n_head_all, (long long)dg.n_head_kv_all,
-                         (long long)dg.head_dim, (long long)dg.n_ff_all);
+                         (long long)dg.head_dim, (long long)dg.n_ff_all, (long long)g.n_embd);
             return RAD_E_UNSUPPORTED;
         }
         Dflash1::Config dc{};

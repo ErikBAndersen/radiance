@@ -1,7 +1,7 @@
 #!/bin/sh
 # The four hardest tool-call shapes to parse (an array argument, two calls in one reply, prose
 # before a call, plain chat with tools available) against a speculating container such as the
-# DSpark one (scripts/mcserve.sh); speculation must not disturb the XML tool grammar.
+# DSpark one (scripts/experiments/mcserve.sh); speculation must not disturb the XML tool grammar.
 # finish_reason tool_calls shows the server parsed the calls; a call returned as prose in
 # `content` is one the parser did not close.
 # Attaches to a running server on P= (default 8100).

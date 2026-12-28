@@ -472,8 +472,14 @@ TEST(mistrallarge5_effort_ladder_is_low_high_max_with_high_the_default) {
      * enable_thinking = false, which the template renders as "low". */
     const ProbedTemplate pt(&tmpl());
     CHECK(server::probe_off_efforts(pt).empty());
+    const server::OffSwitch sw = server::probe_off_switch(pt);
+    CHECK(sw.read);
+    CHECK_EQ(sw.level, std::string("low"));
+    CHECK_EQ(server::off_efforts_note({}, sw),
+             std::string("'none' and 'minimal' do not turn thinking off: this template renders "
+                         "enable_thinking false as 'low'"));
     server::ChatRenderOptions opt;
-    server::apply_off_effort({}, "none", /*replace=*/true, &opt);
+    server::apply_off_effort({}, sw, "none", /*replace=*/true, &opt);
     CHECK(!opt.enable_thinking);
     server::ChatRender r;
     std::string why;

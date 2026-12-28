@@ -12,7 +12,6 @@
 #include "rad_encoding.h"
 #include "rad_plugin.h"
 
-#include <cstdio>
 #include <cstdint>
 #include <cstring>
 
@@ -73,10 +72,8 @@ static inline int lq_ggml_layout(const RadParam* p, int n_p, int operand, const 
     if (rc < 0) return rc;
     const int64_t K = ggml_row_len(p, n_p), rows = planes[0].rank >= 1 ? planes[0].shape[0] : 0;
     if (K <= 0 || K % k->block || rows <= 0) return RAD_E_SHAPE;
-    static thread_local char tag[32];
-    std::snprintf(tag, sizeof tag, "ggml_%s", k->name);
     std::memset(out, 0, sizeof *out);
-    out->tag = tag;
+    out->tag = k->tag;
     out->dtype = RAD_U8;
     out->rank = 2;
     out->shape[0] = rows;

@@ -1,10 +1,8 @@
 /* pools.cpp -- see pools.h. */
-#include <algorithm>
 #include "mem/pools.h"
 
+#include <algorithm>
 #include <cstdlib>
-#include <cstring>
-#include <new>
 
 namespace rad {
 
@@ -95,9 +93,14 @@ int Pool::init(std::string_view nm, int64_t bytes, int kind, MemAllocator* a) {
 
 void* Pool::reserve(std::string_view what, int64_t bytes, int64_t align, int64_t* off_out) {
     if (bytes < 0 || align <= 0) return nullptr;
-    int64_t off = align_up(used_, align);
-    if (off + bytes > bytes_) {
-        shortfalls_.push_back({name_, std::string(what), bytes, bytes_ - off});
+    if (used_ > INT64_MAX - (align - 1)) {
+        shortfalls_.push_back({name_, std::string(what), bytes, 0});
+        return nullptr;
+    }
+    const int64_t off = align_up(used_, align);
+    if (off > bytes_ || bytes > bytes_ - off) {
+        const int64_t avail = off < bytes_ ? bytes_ - off : 0;
+        shortfalls_.push_back({name_, std::string(what), bytes, avail});
         return nullptr;
     }
     used_ = off + bytes;
@@ -143,7 +146,7 @@ int Pool::init_elastic(std::string_view nm, int64_t bytes, int kind, MemAllocato
 int Pool::commit(int64_t off, int64_t bytes) {
     if (!elastic_) {
         /* A fixed pool is backed everywhere inside its range and nowhere outside it. */
-        return (off >= 0 && bytes >= 0 && off + bytes <= bytes_) ? RAD_OK : RAD_E_INVAL;
+        return (off >= 0 && bytes >= 0 && off <= bytes_ && bytes <= bytes_ - off) ? RAD_OK : RAD_E_INVAL;
     }
     return vm_.commit(off, bytes);
 }
@@ -174,10 +177,9 @@ int Pools::configure(const Config& cfg, int64_t vram_capacity,
     if (!device) device = &rad_device_allocator();
     if (!host)   host   = device;
 
-    const int64_t MiB = 1024 * 1024;
-    const int64_t w  = cfg.vram_weights_mib  * MiB;
-    const int64_t kv = cfg.vram_kv_mib       * MiB;
-    const int64_t hp = cfg.host_pool_total_mib_for_rank(rank) * MiB;
+    const int64_t w  = cfg.vram_weights_mib  * kMiB;
+    const int64_t kv = cfg.vram_kv_mib       * kMiB;
+    const int64_t hp = cfg.host_pool_total_mib_for_rank(rank) * kMiB;
 
     /* The budgets were resolved by core/mem/vram_budget.cpp (from the card, the measured driver
      * residency and the computed arena); this refuses rather than re-deciding them (spec §6). A

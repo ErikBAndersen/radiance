@@ -214,6 +214,14 @@ extern "C" int gen_shape_had_quant_act_i8(const RadParam* p, int n_p, int operan
     GEN_RET(opd(D, M, n), opd(kI8, M, n), opd(kF32, M, 1));
 }
 
+/* libref's ref_had_rotate_shape: x, the signs (one i8 a column), y. */
+extern "C" int gen_shape_had_rotate(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), n = PI("n"), blk = PI("block");
+    if (M <= 0 || n <= 0 || blk < 2 || (blk & (blk - 1)) || n % blk) return RAD_E_UNSUPPORTED;
+    const uint32_t D = DT("dtype");
+    GEN_RET(opd(D, M, n), opd(kI8, 1, n), opd(D, M, n));
+}
+
 extern "C" int gen_shape_rmsnorm_had_quant_i8(const RadParam* p, int n_p, int operand,
                                               RadOpdDesc* out) {
     const int64_t M = PI("M"), n = PI("n");

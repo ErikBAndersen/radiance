@@ -12,6 +12,7 @@
 
 #include <dlfcn.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 using namespace rad;
@@ -518,6 +519,418 @@ TEST(a_calibrated_quantiser_refuses_a_grid_it_cannot_serve) {
     { Opts o; o.s("codes", "i4").s("transform", "fwht128");              CHECK(refused("paroquant", o)); }
     { Opts o; o.s("codes", "i4").i("rot_group", 96);                     CHECK(refused("paroquant", o)); }
     { Opts o; o.s("codes", "i4").i("act_order", 1).s("transform", "fwht128"); CHECK(refused("gptq", o)); }
+}
+
+/* calib_rows recognizes TP-split .part.bin per-expert Grams (taking min rows across parts, not
+ * summing duplicate TP rows) and ignores wrong-width own Grams so they fall back to the pooled
+ * layer Gram instead of RTN. */
+TEST(calib_rows_handles_tp_expert_parts_and_mismatched_width) {
+    NEED_LIBQUANT();
+    const std::vector<float>& pool = H();
+    const int64_t k2 = kC / 2;
+    std::vector<float> p0((size_t)(k2 * k2)), p1((size_t)(k2 * k2));
+    std::vector<float> own_bd((size_t)(kC * kC), 0.0f);
+    for (int64_t i = 0; i < k2; ++i)
+        for (int64_t j = 0; j < k2; ++j) {
+            /* Reversed channels inside each TP half so own_bd differs from pool. */
+            p0[(size_t)(i * k2 + j)] = pool[(size_t)((kC - 1 - i) * kC + (kC - 1 - j))];
+            p1[(size_t)(i * k2 + j)] = pool[(size_t)((k2 - 1 - i) * kC + (k2 - 1 - j))];
+            own_bd[(size_t)(i * kC + j)] = p0[(size_t)(i * k2 + j)];
+            own_bd[(size_t)((k2 + i) * kC + k2 + j)] = p1[(size_t)(i * k2 + j)];
+        }
+    constexpr int64_t kOwnRowsPerK = 4;
+    const TempDir td_both("rad_tp_exp_both"), td_own("rad_tp_exp_own"),
+                  td_pool("rad_tp_exp_pool"), td_none("rad_tp_exp_none");
+    REQUIRE(write_gram(td_both.path + "/gram.r0.blk.5.ffn_down_exps.bin", kC, kT, pool));
+    REQUIRE(write_gram(td_own.path + "/gram.r0.blk.5.ffn_down_exps.bin", kC, kT, own_bd));
+    REQUIRE(write_gram(td_pool.path + "/gram.r0.blk.5.ffn_down_exps.bin", kC, kT, pool));
+    /* Expert 5: TP-split .part.bin with >= kOwnRowsPerK * K rows per rank -> uses own parts. */
+    REQUIRE(write_gram(td_both.path + "/gram.r0.blk.5.ffn_down_exps.5.part.bin",
+                       k2, kOwnRowsPerK * kC, p0));
+    REQUIRE(write_gram(td_both.path + "/gram.r1.blk.5.ffn_down_exps.5.part.bin",
+                       k2, kOwnRowsPerK * kC, p1));
+    /* Expert 6: TP-split .part.bin with < kOwnRowsPerK * K rows per rank -> falls back to pool. */
+    REQUIRE(write_gram(td_both.path + "/gram.r0.blk.5.ffn_down_exps.6.part.bin",
+                       k2, kOwnRowsPerK * kC - 1, p0));
+    REQUIRE(write_gram(td_both.path + "/gram.r1.blk.5.ffn_down_exps.6.part.bin",
+                       k2, kOwnRowsPerK * kC - 1, p1));
+    /* Expert 8: monolithic own file with wrong width (k2 != kC) -> ignored, falls back to pool. */
+    REQUIRE(write_gram(td_both.path + "/gram.r0.blk.5.ffn_down_exps.8.bin", k2, kT * 10, p0));
+
+    auto run = [&](const std::string& dir, const char* name) {
+        Opts o;
+        o.s("codes", "i4").i("group", 32).s("scale", "f16").s("calib", dir.c_str());
+        Quantised q;
+        (void)stderr_of([&] { q = quantise(quantizer("gptq"), o, name, kR, kC, weight()); });
+        CHECK_EQ(q.status, RAD_OK);
+        return q;
+    };
+    const char* e5 = "blk.5.ffn_down_exps.5.weight";
+    const char* e6 = "blk.5.ffn_down_exps.6.weight";
+    const char* e8 = "blk.5.ffn_down_exps.8.weight";
+    CHECK(same_planes(run(td_both.path, e5), run(td_own.path, e5)));
+    CHECK(!same_planes(run(td_both.path, e5), run(td_pool.path, e5)));
+    CHECK(same_planes(run(td_both.path, e6), run(td_pool.path, e6)));
+    CHECK(same_planes(run(td_both.path, e8), run(td_pool.path, e8)));
+    CHECK(!same_planes(run(td_both.path, e8), run(td_none.path, e8)));
+}
+
+/* gptq_rescale_rows avoids Inf/NaN overflow on tiny denominators, and gptq_refine computes
+ * ad[i] = dg[i] - d accurately for negative diagonals while guarding dg[j] <= 0. */
+TEST(gptq_rescale_and_refine_handle_degenerate_hessians) {
+    NEED_LIBQUANT();
+    const int64_t R = 8, C = 64;
+    const std::vector<float> w = draw(R * C, 131, 4.0f);
+
+    /* Zero Hessian with damp=0 falls back cleanly without dividing by zero or emitting NaN. */
+    {
+        const TempDir td("rad_gptq_zero_h");
+        std::vector<float> zh((size_t)(C * C), 0.0f);
+        REQUIRE(write_gram(td.path + "/gram.r0.blk.1.attn_q.bin", C, 64, zh));
+        Opts o;
+        o.s("codes", "i4").s("block", "1x*").s("scale", "f32").s("calib", td.path.c_str())
+         .f("damp", 0.0).i("cd", 2).i("rescale", 1);
+        Quantised q;
+        (void)stderr_of([&] { q = quantise(quantizer("gptq"), o, "blk.1.attn_q.weight", R, C, w); });
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, R, C);
+        REQUIRE_EQ(d.size(), w.size());
+        for (float v : d) CHECK(std::isfinite(v));
+    }
+
+    /* Indefinite diagonal Hessian whose damped Cholesky succeeds (so gptq_rescale_rows runs),
+     * engineered so w H w^T is tiny positive while w H x^T is large positive: a = num/den
+     * overflows b.s * a in f32 unless gptq_rescale_rows guards the updated scale. */
+    {
+        const TempDir td("rad_gptq_rescale_ovf");
+        std::vector<float> h((size_t)(C * C), 0.0f);
+        h[0] = -2.0f;
+        h[(size_t)(1 * C + 1)] = 1.0f;
+        h[(size_t)(2 * C + 2)] = 49.0f + 0x1p-12f;
+        for (int64_t i = 3; i < C; ++i) h[(size_t)(i * C + i)] = 1.0f;
+        REQUIRE(write_gram(td.path + "/gram.r0.blk.1.attn_o.bin", C, 256, h));
+        std::vector<float> big((size_t)C, 0.0f);
+        big[0] = 7.0f * 0x1p116f;
+        big[1] = 7.0f * 0x1p116f;
+        big[2] = 1.4f * 0x1p116f;
+        Opts o;
+        o.s("codes", "i4").s("block", "1x*").s("scale", "f32").s("calib", td.path.c_str())
+         .i("rescale", 1);
+        Quantised q;
+        (void)stderr_of([&] { q = quantise(quantizer("gptq"), o, "blk.1.attn_o.weight", 1, C, big); });
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, 1, C);
+        REQUIRE_EQ(d.size(), big.size());
+        for (float v : d) CHECK(std::isfinite(v));
+        CHECK_EQ(d[0], 7.0f * 0x1p116f);
+    }
+
+    /* Negative diagonal entry on column 0 coupled with column 1 in a Hessian whose damped form
+     * is SPD: gptq_refine must add ad[0] = target - d (not target) so the damped objective is
+     * non-increasing under coordinate descent. */
+    {
+        const TempDir td("rad_gptq_neg_diag");
+        std::vector<float> h((size_t)(C * C), 0.0f);
+        for (int64_t i = 0; i < C; ++i) {
+            h[(size_t)(i * C + i)] = i == 0 ? -2.0f : 4.0f;
+            if (i + 1 < C)
+                h[(size_t)(i * C + i + 1)] = h[(size_t)((i + 1) * C + i)] = 0.5f;
+        }
+        REQUIRE(write_gram(td.path + "/gram.r0.blk.1.attn_k.bin", C, 256, h));
+        Opts o0, o3;
+        o0.s("codes", "i4").s("block", "1x*").s("scale", "f32").s("calib", td.path.c_str()).i("cd", 0);
+        o3.s("codes", "i4").s("block", "1x*").s("scale", "f32").s("calib", td.path.c_str()).i("cd", 3);
+        Quantised q0, q3;
+        (void)stderr_of([&] {
+            q0 = quantise(quantizer("gptq"), o0, "blk.1.attn_k.weight", R, C, w);
+            q3 = quantise(quantizer("gptq"), o3, "blk.1.attn_k.weight", R, C, w);
+        });
+        REQUIRE_EQ(q0.status, RAD_OK);
+        REQUIRE_EQ(q3.status, RAD_OK);
+        const std::vector<float> d0 = decode(q0, R, C), d3 = decode(q3, R, C);
+        REQUIRE_EQ(d0.size(), w.size());
+        REQUIRE_EQ(d3.size(), w.size());
+        for (float v : d3) CHECK(std::isfinite(v));
+        /* Exact damped Hessian H_damped matching gptq_factor / gptq_refine. */
+        double tr = 0.0;
+        for (int64_t i = 0; i < C; ++i) tr += h[(size_t)(i * C + i)];
+        const double mean = tr / (double)C, lam = 0.01 * mean;
+        std::vector<double> hd((size_t)(C * C));
+        for (size_t i = 0; i < hd.size(); ++i) hd[i] = h[i];
+        for (int64_t i = 0; i < C; ++i)
+            hd[(size_t)(i * C + i)] = (h[(size_t)(i * C + i)] > 0.0f ? (double)h[(size_t)(i * C + i)] : mean) + lam;
+        auto damped_loss = [&](const std::vector<float>& d) {
+            double total = 0.0;
+            for (int64_t r = 0; r < R; ++r)
+                for (int64_t i = 0; i < C; ++i) {
+                    const double ei = (double)d[(size_t)(r * C + i)] - w[(size_t)(r * C + i)];
+                    for (int64_t j = 0; j < C; ++j)
+                        total += ei * hd[(size_t)(i * C + j)] *
+                                 ((double)d[(size_t)(r * C + j)] - w[(size_t)(r * C + j)]);
+                }
+            return total;
+        };
+        CHECK(damped_loss(d3) <= damped_loss(d0) + 1e-6);
+    }
+}
+
+/* Null weight names, invalid lr in paroquant/autoround, NaN Hessian resilience in autoround,
+ * and AWQ level-2/extreme-magnitude stability. */
+TEST(calibrated_quantisers_guard_null_names_invalid_lr_nan_and_lv2) {
+    NEED_LIBQUANT();
+    const int64_t R = 8, C = 64;
+    const std::vector<float> w = draw(R * C, 141, 4.0f);
+    const TempDir empty("rad_null_name_empty");
+
+    /* Null w->name must not dereference nullptr in stderr logs or calib miss tracking. */
+    for (const char* algo : { "gptq", "awq", "autoround", "paroquant" }) {
+        Opts o;
+        o.s("codes", "i4").i("group", 32).s("scale", "f16").s("calib", empty.path.c_str());
+        if (std::strcmp(algo, "autoround") == 0) o.i("iters", 2);
+        if (std::strcmp(algo, "paroquant") == 0) o.i("steps", 2).i("iters", 0).i("rot_group", 32);
+        Quantised q;
+        (void)stderr_of([&] { q = quantise(quantizer(algo), o, nullptr, R, C, w); });
+        CHECK_EQ(q.status, RAD_OK);
+    }
+
+    /* ParoQuant rejects non-positive/non-finite lr; AutoRound rejects negative/non-finite lr. */
+    const RadQuantWeight qw = weight_of("blk.0.attn_q.weight", R, C);
+    RadEncoding e{};
+    for (double bad_lr : { 0.0, -0.05, (double)NAN, (double)INFINITY }) {
+        Opts o;
+        o.s("codes", "i4").i("group", 32).i("rot_group", 32).f("lr", bad_lr);
+        int st = RAD_OK;
+        (void)stderr_of([&] { st = quantizer("paroquant")->encoding(o.data(), o.n(), &qw, &e); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+    }
+    for (double bad_lr : { -0.01, (double)NAN, (double)INFINITY }) {
+        Opts o;
+        o.s("codes", "i4").i("group", 32).f("lr", bad_lr);
+        int st = RAD_OK;
+        (void)stderr_of([&] { st = quantizer("autoround")->encoding(o.data(), o.n(), &qw, &e); });
+        CHECK_EQ(st, (int)RAD_E_INVAL);
+    }
+
+    /* AutoRound with a NaN Hessian must not poison best[r] and still writes finite RTN codes. */
+    {
+        const TempDir td("rad_ar_nan");
+        std::vector<float> nh((size_t)(C * C), NAN);
+        REQUIRE(write_gram(td.path + "/gram.r0.blk.7.attn_v.bin", C, 64, nh));
+        Opts o;
+        o.s("codes", "i4").i("group", 32).s("scale", "f16").i("iters", 4)
+         .s("calib", td.path.c_str());
+        Quantised q;
+        (void)stderr_of([&] { q = quantise(quantizer("autoround"), o, "blk.7.attn_v.weight", R, C, w); });
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, R, C);
+        REQUIRE_EQ(d.size(), w.size());
+        for (float v : d) CHECK(std::isfinite(v));
+    }
+
+    /* AWQ with scale2 (br2 > br) and large diagonal entries (checking sqrt(mx)*sqrt(mn) & lv2 clip). */
+    {
+        const TempDir td("rad_awq_lv2");
+        std::vector<float> h((size_t)(C * C), 0.0f);
+        for (int64_t i = 0; i < C; ++i) h[(size_t)(i * C + i)] = (i % 8 == 0) ? 1e30f : 1e20f;
+        REQUIRE(write_gram(td.path + "/gram.r0.blk.7.ffn_up.bin", C, 64, h));
+        Opts o;
+        o.s("codes", "i4").i("group", 32).s("scale", "u6").s("scale2", "f16").s("block2", "2x64")
+         .s("calib", td.path.c_str());
+        Quantised q;
+        (void)stderr_of([&] { q = quantise(quantizer("awq"), o, "blk.7.ffn_up.weight", R, C, w); });
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, R, C);
+        REQUIRE_EQ(d.size(), w.size());
+        for (float v : d) CHECK(std::isfinite(v));
+    }
+}
+
+/* ParoQuant's block-diagonal transformed_hessian, precomputed trig, and per-thread ys stay
+ * thread-count deterministic and beat RTN; GramCache per-slot locking safely loads and rotates
+ * distinct layers concurrently. */
+TEST(paroquant_opt_determinism_and_concurrent_gram_cache) {
+    NEED_LIBQUANT();
+    /* ParoQuant with multiple rotation groups (gr=64 across K=256 -> 4 independent groups). */
+    {
+        Opts o1, o2;
+        o1.s("codes", "u4").s("zero", "u4").i("group", 64).s("scale", "f16")
+          .i("rot_group", 64).i("stages", 4).i("steps", 12).i("iters", 10).i("sample_rows", 32)
+          .s("calib", calib_dir().c_str());
+        o2 = o1;
+        threads(1);
+        Quantised a;
+        (void)stderr_of([&] { a = quantise(quantizer("paroquant"), o1, kName, kR, kC, weight()); });
+        threads(4);
+        Quantised b;
+        (void)stderr_of([&] { b = quantise(quantizer("paroquant"), o2, kName, kR, kC, weight()); });
+        REQUIRE_EQ(a.status, RAD_OK);
+        REQUIRE_EQ(b.status, RAD_OK);
+        CHECK(same_planes(a, b));
+        const std::vector<float> da = decode(a, kR, kC);
+        REQUIRE_EQ(da.size(), weight().size());
+        Opts ro;
+        ro.s("codes", "u4").s("zero", "u4").i("group", 64).s("scale", "f16");
+        const Quantised r = quantise(quantizer("rtn"), ro, kName, kR, kC, weight());
+        REQUIRE_EQ(r.status, RAD_OK);
+        CHECK(out_err(weight(), da) < out_err(weight(), decode(r, kR, kC)));
+    }
+
+    /* Concurrent GramCache loading + fwht128 rotation across 4 distinct layers from 4 threads. */
+    const int64_t R = 8, C = 128;
+    const std::vector<float> w = draw(R * C, 151, 4.0f);
+    const TempDir td("rad_gram_concurrent");
+    std::vector<std::vector<float>> hs(4);
+    for (int l = 0; l < 4; ++l) {
+        hs[(size_t)l].assign((size_t)(C * C), 0.0f);
+        for (int64_t i = 0; i < C; ++i) {
+            hs[(size_t)l][(size_t)(i * C + i)] = 2.0f + 0.5f * (float)l + (float)(i % 7);
+            if (i + 1 < C)
+                hs[(size_t)l][(size_t)(i * C + i + 1)] = hs[(size_t)l][(size_t)((i + 1) * C + i)] = 0.25f;
+        }
+        REQUIRE(write_gram(td.path + "/gram.r0.blk." + std::to_string(l) + ".attn_q.bin", C, 256,
+                           hs[(size_t)l]));
+    }
+    auto run_layer = [&](int l) {
+        Opts o;
+        o.s("codes", "i4").i("group", 128).s("scale", "bf16").s("transform", "fwht128")
+         .i("iters", 4).s("calib", td.path.c_str());
+        const std::string nm = "blk." + std::to_string(l) + ".attn_q.weight";
+        return quantise(quantizer("autoround"), o, nm.c_str(), R, C, w);
+    };
+    /* Serial reference first (on a fresh dir so concurrent run populates its own cache slots). */
+    const TempDir td_par("rad_gram_concurrent_par");
+    for (int l = 0; l < 4; ++l)
+        REQUIRE(write_gram(td_par.path + "/gram.r0.blk." + std::to_string(l) + ".attn_q.bin",
+                           C, 256, hs[(size_t)l]));
+    std::vector<Quantised> ref(4), got(4);
+    for (int l = 0; l < 4; ++l) ref[(size_t)l] = run_layer(l);
+    std::vector<std::thread> workers;
+    for (int l = 0; l < 4; ++l) {
+        workers.emplace_back([&, l]() {
+            Opts o;
+            o.s("codes", "i4").i("group", 128).s("scale", "bf16").s("transform", "fwht128")
+             .i("iters", 4).s("calib", td_par.path.c_str());
+            const std::string nm = "blk." + std::to_string(l) + ".attn_q.weight";
+            got[(size_t)l] = quantise(quantizer("autoround"), o, nm.c_str(), R, C, w);
+        });
+    }
+    for (auto& th : workers) th.join();
+    for (int l = 0; l < 4; ++l) {
+        REQUIRE_EQ(ref[(size_t)l].status, RAD_OK);
+        REQUIRE_EQ(got[(size_t)l].status, RAD_OK);
+        CHECK(same_planes(ref[(size_t)l], got[(size_t)l]));
+    }
+}
+
+/* ---- a weight's own input rows (rad_quant.h, RadQuantCalibRowsFn) ---- */
+
+namespace {
+
+/* `n` rows of the input H() is the Gram of, from another draw: what a fit has not seen. */
+std::vector<float> input_rows(int64_t n, uint64_t seed) {
+    const std::vector<float> z = draw(n * kC, seed);
+    std::vector<float> x((size_t)(n * kC));
+    for (int64_t t = 0; t < n; ++t)
+        for (int64_t c = 0; c < kC; ++c) {
+            const float* zr = &z[(size_t)(t * kC)];
+            const float amp = (float)std::pow(10.0, (double)((c * 37) % kC) / kC * 2.0) *
+                              ((c % 31 == 3) ? 10.0f : 1.0f);
+            x[(size_t)(t * kC + c)] = (zr[c] + 0.5f * zr[(c + 1) % kC] + 0.25f * zr[(c + 7) % kC]) * amp;
+        }
+    return x;
+}
+
+RadQuantCalibRowsFn rows_hook() {
+    void* lib = dlopen((home() + "/quantizers/libquant.so").c_str(), RTLD_NOLOAD | RTLD_NOW);
+    return lib ? (RadQuantCalibRowsFn)dlsym(lib, "rad_quant_calib_rows") : nullptr;
+}
+
+}  /* namespace */
+
+TEST(an_expert_fits_to_rows_given_in_memory_even_when_they_are_few) {
+    NEED_LIBQUANT();
+    const RadQuantCalibRowsFn give = rows_hook();
+    REQUIRE(give != nullptr);
+    const char* e5 = "blk.6.ffn_down_exps.5.weight";
+    const char* e6 = "blk.6.ffn_down_exps.6.weight";
+    /* Rotated, as an IQR expert is, and not. */
+    for (const char* tf : { "none", "fwht128" }) {
+        auto run = [&](const char* algo, const char* name) {
+            Opts o;
+            o.s("codes", "i4").i("group", 128).s("scale", "f16");
+            if (std::strcmp(tf, "none") != 0) o.s("transform", tf);
+            if (std::strcmp(algo, "rtn") != 0) o.s("calib", calib_dir().c_str());
+            return quantise(quantizer(algo), o, name, kR, kC, weight());
+        };
+        const Quantised r = run("rtn", e5), before = run("gptq", e5);
+        REQUIRE_EQ(r.status, RAD_OK);
+        REQUIRE_EQ(before.status, RAD_OK);               /* no Gram: rounded to nearest */
+        const double er = out_err(weight(), decode(r, kR, kC));
+        double was = 0;
+        /* Sixteen rows a channel, one, a quarter: each still beats rounding on the input's true
+         * second moment, and more rows never do worse. */
+        for (const int64_t n : { (int64_t)16 * kC, kC, kC / 4 }) {
+            const std::vector<float> x = input_rows(n, 900 + (uint64_t)n);
+            REQUIRE_EQ(give(e5, kC, n, x.data()), RAD_OK);
+            const Quantised a = run("gptq", e5);
+            REQUIRE_EQ(a.status, RAD_OK);
+            const double ratio = out_err(weight(), decode(a, kR, kC)) / er;
+            std::fprintf(stderr, "    %s, %lld rows for %lld channels: output error %.3f of rtn's\n",
+                         tf, (long long)n, (long long)kC, ratio);
+            CHECK(ratio < 1.0);
+            CHECK(ratio >= was);
+            was = ratio;
+            /* Its neighbour has none of them. */
+            CHECK(same_planes(run("gptq", e6), before));
+        }
+        CHECK_EQ(give(e5, 0, 4, weight().data()), RAD_E_INVAL);
+        /* Given rows need no calibration directory. */
+        {
+            Opts o;
+            o.s("codes", "i4").i("group", 128).s("scale", "f16").s("calib", "");
+            if (std::strcmp(tf, "none") != 0) o.s("transform", tf);
+            const Quantised held = quantise(quantizer("gptq"), o, e5, kR, kC, weight());
+            if (held.status == RAD_OK) CHECK(same_planes(held, run("gptq", e5)));
+        }
+        /* rad-convert's release names no K. */
+        CHECK_EQ(give(e5, 0, 0, nullptr), RAD_OK);
+        CHECK(same_planes(run("gptq", e5), before));
+    }
+    const std::vector<float> zero((size_t)(4 * kC), 0.0f);
+    CHECK(give(e5, kC, 4, zero.data()) < 0);
+}
+
+TEST(a_trellis_expert_with_zero_units_and_its_own_rows_decodes_them_to_nothing) {
+    NEED_LIBQUANT();
+    const RadQuantCalibRowsFn give = rows_hook();
+    REQUIRE(give != nullptr);
+    const char* up = "blk.6.ffn_gate_up_exps.5.weight";
+    /* The last block of rows is zero units, as --expert-widths fills an expert up. */
+    std::vector<float> w = draw(2 * kC * kC, 77);
+    const int64_t R = 2 * kC, live = R - 70;
+    std::fill(w.begin() + live * kC, w.end(), 0.0f);
+    const std::vector<float> x = input_rows(2 * kC, 5);
+    REQUIRE_EQ(give(up, kC, 2 * kC, x.data()), RAD_OK);
+    Opts o;
+    o.s("codes", "u3").i("tcq", 16).s("tcq_code", "mad").i("tcq_rows", 512).s("block", "1x*")
+     .s("scale", "f32").s("transform", "fwht128").f("tcq_gain", 1.08).f("damp", 0.01)
+     .i("tcq_order", 1).s("calib", calib_dir().c_str());
+    const Quantised q = quantise(quantizer("gptq"), o, up, R, kC, w);
+    REQUIRE_EQ(q.status, RAD_OK);
+    const std::vector<float> d = decode(q, R, kC);
+    REQUIRE(!d.empty());
+    double z = 0, e = 0, n = 0;
+    for (int64_t i = 0; i < R * kC; ++i) {
+        const double di = d[(size_t)i], wi = w[(size_t)i];
+        REQUIRE(std::isfinite(di));
+        if (i >= live * kC) z = std::max(z, std::fabs(di));
+        else { e += (di - wi) * (di - wi); n += wi * wi; }
+    }
+    std::fprintf(stderr, "    live rows' relative error %.3f, largest value in a zero row %.3g\n",
+                 std::sqrt(e / n), z);
+    CHECK(z < 1e-6);
+    CHECK(std::sqrt(e / n) < 0.35);
+    CHECK_EQ(give(up, kC, 0, nullptr), RAD_OK);
 }
 
 RAD_TEST_MAIN()

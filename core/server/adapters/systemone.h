@@ -46,10 +46,8 @@ struct DecisionRequest {
     int64_t input_tokens = 0;
 };
 
-/* Parse and render. `max_ctx` bounds every question's prompt (one position stays free for the
- * token the request samples and discards). */
-/* Shared by the System One models (d1, clef, laya, mica), whose prompts render request JSON as
- * their Python reference implementations do. */
+/* Shared by the System One models (d1, d1set, clef, laya, mica), whose prompts render request JSON
+ * as their Python reference implementations do. */
 /* A key of `o` outside `allowed` is refused, named at `path`. */
 bool only_keys(const json& o, std::initializer_list<const char*> allowed, const std::string& path,
                ApiError* err);
@@ -59,7 +57,11 @@ std::string py_json_dumps(const json& v);
 std::string py_json_compact_sorted(const json& v);
 /* Empty or whitespace only, as Python's `not s.strip()`. */
 bool blank_text(const std::string& s);
+/* d1/d1set fallback option-code pool (prompt.py _FALLBACK_POOL). */
+const std::vector<std::string>& d1_fallback_pool();
 
+/* Parse and render. `max_ctx` bounds every question's prompt (one position stays free for the
+ * token the request samples and discards). */
 int parse_decision_request(const std::string& body, const OaiDeps& d, const OaiLimits& lim,
                            const std::string& model_id, DecisionRequest* out, ApiError* err);
 

@@ -369,29 +369,40 @@ namespace {
 
 /* A 3 x 3 x 3 dilation of an n^3 mask (zero outside), as separable maxima along each axis. */
 void dilate(std::vector<uint8_t>& m, int64_t n) {
+    if (n <= 0 || m.empty()) return;
     std::vector<uint8_t> t(m.size());
-    /* One axis: each voxel ORs its two neighbours along it, where they exist. Along the
-     * contiguous axis a line of n voxels at a time; along the others whole rows of `stride`
-     * voxels, each with the rows either side of it. */
-    auto pass = [&](const std::vector<uint8_t>& src, std::vector<uint8_t>& dst, int64_t stride) {
-        const uint8_t* s = src.data();
-        uint8_t* d = dst.data();
-        const int64_t total = (int64_t)src.size(), plane = n * stride;
-        for (int64_t base = 0; base < total; base += plane) {
-            if (stride == 1) {
-                simd::or_adjacent_u8(d + base, s + base, (size_t)n);
-                continue;
-            }
+    const int64_t nn = n * n;
+    /* Pass 1 (stride 1): n*n independent contiguous lines of length n. */
+    {
+        const uint8_t* s = m.data();
+        uint8_t* d = t.data();
+        row_pool_run(nn, kRowWidth, [&](int64_t row) {
+            simd::or_adjacent_u8(d + row * n, s + row * n, (size_t)n);
+        });
+    }
+    /* Pass 2 (stride n): n independent planes, each combining adjacent rows. */
+    {
+        const uint8_t* s = t.data();
+        uint8_t* d = m.data();
+        row_pool_run(n, 1, [&](int64_t p) {
+            const int64_t base = p * nn;
             for (int64_t c = 0; c < n; ++c) {
-                const uint8_t* a = s + base + c * stride;
-                simd::or3_u8(d + base + c * stride, a, c > 0 ? a - stride : nullptr,
-                             c + 1 < n ? a + stride : nullptr, (size_t)stride);
+                const uint8_t* a = s + base + c * n;
+                simd::or3_u8(d + base + c * n, a, c > 0 ? a - n : nullptr,
+                             c + 1 < n ? a + n : nullptr, (size_t)n);
             }
-        }
-    };
-    pass(m, t, 1);
-    pass(t, m, n);
-    pass(m, t, n * n);
+        });
+    }
+    /* Pass 3 (stride n*n): n independent planes combined with their neighbours along z. */
+    {
+        const uint8_t* s = m.data();
+        uint8_t* d = t.data();
+        row_pool_run(n, 1, [&](int64_t c) {
+            const uint8_t* a = s + c * nn;
+            simd::or3_u8(d + c * nn, a, c > 0 ? a - nn : nullptr,
+                         c + 1 < n ? a + nn : nullptr, (size_t)nn);
+        });
+    }
     m.swap(t);
 }
 
@@ -729,18 +740,20 @@ std::vector<float> vertex_normals(const ShapeMesh& m) {
 std::string glb(const ShapeMesh& m) {
     const size_t nv = m.v.size() / 3, ni = m.f.size();
     const std::vector<float> nrm = vertex_normals(m);
-    float lo[3] = { INFINITY, INFINITY, INFINITY }, hi[3] = { -INFINITY, -INFINITY, -INFINITY };
-    for (size_t i = 0; i < nv; ++i)
-        for (int d = 0; d < 3; ++d) {
-            lo[d] = std::min(lo[d], m.v[i * 3 + d]);
-            hi[d] = std::max(hi[d], m.v[i * 3 + d]);
-        }
+    float lo[3] = { 0.0f, 0.0f, 0.0f }, hi[3] = { 0.0f, 0.0f, 0.0f };
+    if (nv > 0) {
+        lo[0] = lo[1] = lo[2] = INFINITY;
+        hi[0] = hi[1] = hi[2] = -INFINITY;
+        for (size_t i = 0; i < nv; ++i)
+            for (int d = 0; d < 3; ++d) {
+                lo[d] = std::min(lo[d], m.v[i * 3 + d]);
+                hi[d] = std::max(hi[d], m.v[i * 3 + d]);
+            }
+    }
     const size_t vb = nv * 12, ib = ni * 4;
-    std::string bin;
-    put(bin, m.v.data(), vb);
-    put(bin, nrm.data(), vb);
-    put(bin, m.f.data(), ib);
-    while (bin.size() % 4) bin.push_back('\0');
+    const size_t raw_bin = 2 * vb + ib;
+    const size_t bin_pad = (4 - (raw_bin & 3)) & 3;
+    const size_t bin_size = raw_bin + bin_pad;
     using json = Json;
     json j;
     j["asset"] = { { "version", "2.0" }, { "generator", "radiance" } };
@@ -750,7 +763,7 @@ std::string glb(const ShapeMesh& m) {
     const json prim = { { "attributes", { { "POSITION", 0 }, { "NORMAL", 1 } } },
                         { "indices", 2 }, { "mode", 4 } };
     j["meshes"] = json::array({ { { "primitives", json::array({ prim }) } } });
-    j["buffers"] = json::array({ { { "byteLength", bin.size() } } });
+    j["buffers"] = json::array({ { { "byteLength", bin_size } } });
     j["bufferViews"] = json::array({
         { { "buffer", 0 }, { "byteOffset", 0 }, { "byteLength", vb }, { "target", 34962 } },
         { { "buffer", 0 }, { "byteOffset", vb }, { "byteLength", vb }, { "target", 34962 } },
@@ -764,20 +777,25 @@ std::string glb(const ShapeMesh& m) {
     std::string js = j.dump();
     while (js.size() % 4) js.push_back(' ');
     std::string out;
+    out.reserve(12 + 8 + js.size() + 8 + bin_size);
     put_v<uint32_t>(out, 0x46546C67u);   /* "glTF" */
     put_v<uint32_t>(out, 2);
-    put_v<uint32_t>(out, (uint32_t)(12 + 8 + js.size() + 8 + bin.size()));
+    put_v<uint32_t>(out, (uint32_t)(12 + 8 + js.size() + 8 + bin_size));
     put_v<uint32_t>(out, (uint32_t)js.size());
     put_v<uint32_t>(out, 0x4E4F534Au);   /* "JSON" */
     out += js;
-    put_v<uint32_t>(out, (uint32_t)bin.size());
+    put_v<uint32_t>(out, (uint32_t)bin_size);
     put_v<uint32_t>(out, 0x004E4942u);   /* "BIN\0" */
-    out += bin;
+    put(out, m.v.data(), vb);
+    put(out, nrm.data(), vb);
+    put(out, m.f.data(), ib);
+    out.append(bin_pad, '\0');
     return out;
 }
 
 std::string obj(const ShapeMesh& m) {
     std::string s;
+    s.reserve((m.v.size() / 3) * 32 + (m.f.size() / 3) * 24);
     char line[128];
     for (size_t i = 0; i + 2 < m.v.size(); i += 3) {
         const int n = std::snprintf(line, sizeof line, "v %.9g %.9g %.9g\n", (double)m.v[i],
@@ -797,6 +815,7 @@ std::string ply(const ShapeMesh& m) {
     std::string s = "ply\nformat binary_little_endian 1.0\nelement vertex " + std::to_string(nv) +
                     "\nproperty float x\nproperty float y\nproperty float z\nelement face " +
                     std::to_string(nf) + "\nproperty list uchar int vertex_indices\nend_header\n";
+    s.reserve(s.size() + m.v.size() * 4 + nf * 13);
     put(s, m.v.data(), m.v.size() * 4);
     for (size_t t = 0; t < nf; ++t) {
         put_v<uint8_t>(s, 3);
@@ -806,9 +825,11 @@ std::string ply(const ShapeMesh& m) {
 }
 
 std::string stl(const ShapeMesh& m) {
-    std::string s(80, '\0');
-    std::memcpy(&s[0], "radiance", 8);
     const size_t nf = m.f.size() / 3;
+    std::string s;
+    s.reserve(84 + nf * 50);
+    s.assign(80, '\0');
+    std::memcpy(&s[0], "radiance", 8);
     put_v<uint32_t>(s, (uint32_t)nf);
     for (size_t t = 0; t < nf; ++t) {
         const float* a = &m.v[(size_t)m.f[t * 3] * 3];

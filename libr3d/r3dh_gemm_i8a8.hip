@@ -171,11 +171,18 @@ __device__ __forceinline__ void r3dh_gemm_i8a8_body(
         cur = nxt;
     }
     } else {
+    /* Alternate the two 128-K halves of each aligned 256-K group for M == 64, SB == 256 across
+     * waves. Both operands use the flipped k0 below; gabs stays from the unflipped g, so the pair
+     * shares one int32 accumulator and one scale fold, preserving bit-identical output and fold
+     * order over 256-K groups. */
+    const int flip = (SB == 256 && MT == 4 && M == 64 && (kbase % 256) == 0 && (ngroups & 1) == 0)
+                         ? (((ns >> 4) ^ ks) & 1)
+                         : 0;
     v8i_ tmp[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) tmp[t] = (v8i_)0;
     for (int g = 0; g < ngroups; ++g) {
-        const int k0 = g * 128;
+        const int k0 = (g ^ flip) * 128;
         const int gabs = (kbase / 128 + g) / UG;
         /* A lane's fragments of one 64-wide chunk are two contiguous 32-byte runs (low and high
          * halves, 512 bytes apart): four 16-byte loads serve the chunk's four k steps. */

@@ -14,6 +14,11 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__AVX2__) || defined(__SSE2__)
+#include <immintrin.h>
+#endif
 
 /* The fill laws on disk are OpdShape::Fill's values, which a recording copies across. */
 static_assert((int)rad::OpdShape::FillSampleParams == rad::KF_FILL_SAMPLE_PARAMS &&
@@ -384,32 +389,439 @@ void kf_reduce(const float* v, int64_t n, uint64_t seed, double* sumsq, int64_t*
     for (int64_t p : pos) sample->push_back(v[p]);
 }
 
+namespace {
+
+/* Sign-bit masks for IEEE-754 double sketch accumulation. */
+constexpr uint64_t S = 0x8000000000000000ull;
+alignas(32) constexpr uint64_t kSketchSign4[16][4] = {
+    { 0, 0, 0, 0 }, { S, 0, 0, 0 }, { 0, S, 0, 0 }, { S, S, 0, 0 },
+    { 0, 0, S, 0 }, { S, 0, S, 0 }, { 0, S, S, 0 }, { S, S, S, 0 },
+    { 0, 0, 0, S }, { S, 0, 0, S }, { 0, S, 0, S }, { S, S, 0, S },
+    { 0, 0, S, S }, { S, 0, S, S }, { 0, S, S, S }, { S, S, S, S },
+};
+#if defined(__SSE2__)
+alignas(16) constexpr uint64_t kSketchSign2[4][2] = {
+    { 0, 0 }, { S, 0 }, { 0, S }, { S, S },
+};
+#endif
+
+struct SketchAcc {
+#if defined(__AVX2__)
+    __m256d v[KF_SKETCH / 4];
+    SketchAcc() {
+        for (int g = 0; g < KF_SKETCH / 4; ++g) v[g] = _mm256_setzero_pd();
+    }
+    inline void add(double x, uint64_t z) {
+        const __m256d vx = _mm256_set1_pd(x);
+        for (int g = 0; g < KF_SKETCH / 4; ++g) {
+            const __m256d sm =
+                _mm256_castsi256_pd(_mm256_load_si256(reinterpret_cast<const __m256i*>(
+                    kSketchSign4[(z >> (4 * g)) & 0xFu])));
+            v[g] = _mm256_add_pd(v[g], _mm256_xor_pd(vx, sm));
+        }
+    }
+    void store(double* dst) const {
+        for (int g = 0; g < KF_SKETCH / 4; ++g) _mm256_storeu_pd(dst + 4 * g, v[g]);
+    }
+#elif defined(__SSE2__)
+    __m128d v[KF_SKETCH / 2];
+    SketchAcc() {
+        for (int g = 0; g < KF_SKETCH / 2; ++g) v[g] = _mm_setzero_pd();
+    }
+    inline void add(double x, uint64_t z) {
+        const __m128d vx = _mm_set1_pd(x);
+        for (int g = 0; g < KF_SKETCH / 2; ++g) {
+            const __m128d sm =
+                _mm_castsi128_pd(_mm_load_si128(reinterpret_cast<const __m128i*>(
+                    kSketchSign2[(z >> (2 * g)) & 0x3u])));
+            v[g] = _mm_add_pd(v[g], _mm_xor_pd(vx, sm));
+        }
+    }
+    void store(double* dst) const {
+        for (int g = 0; g < KF_SKETCH / 2; ++g) _mm_storeu_pd(dst + 2 * g, v[g]);
+    }
+#else
+    double a[KF_SKETCH] = {};
+    inline void add(double x, uint64_t z) {
+        uint64_t xb;
+        std::memcpy(&xb, &x, sizeof(xb));
+        for (int g = 0; g < KF_SKETCH / 4; ++g) {
+            const uint64_t* sm = kSketchSign4[(z >> (4 * g)) & 0xFu];
+            for (int k = 0; k < 4; ++k) {
+                const uint64_t sb = xb ^ sm[k];
+                double sx;
+                std::memcpy(&sx, &sb, sizeof(sx));
+                a[4 * g + k] += sx;
+            }
+        }
+    }
+    void store(double* dst) const {
+        for (int j = 0; j < KF_SKETCH; ++j) dst[j] = a[j];
+    }
+#endif
+};
+
+inline uint64_t sketch_hash(uint64_t key, int64_t idx) {
+    uint64_t z = key + (uint64_t)(idx + 1) * 0x9E3779B97F4A7C15ull;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    return z ^ (z >> 31);
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+enum SketchIsa { kSketchScalar = 0, kSketchAvx2 = 1, kSketchAvx512 = 2 };
+
+SketchIsa detect_sketch_isa() {
+    static const SketchIsa isa = []() {
+        __builtin_cpu_init();
+        if (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512dq"))
+            return kSketchAvx512;
+        if (__builtin_cpu_supports("avx2")) return kSketchAvx2;
+        return kSketchScalar;
+    }();
+    return isa;
+}
+
+__attribute__((target("avx512f,avx512dq")))
+void sketch_f32_avx512(const float* v, int64_t lo, int64_t hi, uint64_t key, double* dst) {
+    __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd(),
+            a2 = _mm512_setzero_pd(), a3 = _mm512_setzero_pd();
+    const __m512i sbit = _mm512_set1_epi64((long long)S);
+    for (int64_t i = lo; i < hi; ++i) {
+        const float vf = v[i];
+        if (!std::isfinite(vf)) continue;
+        const uint64_t z = sketch_hash(key, i);
+        const __m512d vx = _mm512_set1_pd((double)vf);
+        const __m512i vxi = _mm512_castpd_si512(vx);
+        a0 = _mm512_add_pd(a0, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z),       vxi, sbit)));
+        a1 = _mm512_add_pd(a1, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z >> 8),  vxi, sbit)));
+        a2 = _mm512_add_pd(a2, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z >> 16), vxi, sbit)));
+        a3 = _mm512_add_pd(a3, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z >> 24), vxi, sbit)));
+    }
+    _mm512_storeu_pd(dst + 0, a0);
+    _mm512_storeu_pd(dst + 8, a1);
+    _mm512_storeu_pd(dst + 16, a2);
+    _mm512_storeu_pd(dst + 24, a3);
+}
+
+__attribute__((target("avx2")))
+void sketch_f32_avx2(const float* v, int64_t lo, int64_t hi, uint64_t key, double* dst) {
+    __m256d a[KF_SKETCH / 4];
+    for (int g = 0; g < KF_SKETCH / 4; ++g) a[g] = _mm256_setzero_pd();
+    for (int64_t i = lo; i < hi; ++i) {
+        const float vf = v[i];
+        if (!std::isfinite(vf)) continue;
+        const uint64_t z = sketch_hash(key, i);
+        const __m256d vx = _mm256_set1_pd((double)vf);
+        for (int g = 0; g < KF_SKETCH / 4; ++g) {
+            const __m256d sm = _mm256_castsi256_pd(_mm256_load_si256(
+                reinterpret_cast<const __m256i*>(kSketchSign4[(z >> (4 * g)) & 0xFu])));
+            a[g] = _mm256_add_pd(a[g], _mm256_xor_pd(vx, sm));
+        }
+    }
+    for (int g = 0; g < KF_SKETCH / 4; ++g) _mm256_storeu_pd(dst + 4 * g, a[g]);
+}
+
+__attribute__((target("avx512f,avx512dq")))
+void digest_bf16_avx512(const uint16_t* bp, int64_t lo, int64_t hi, uint64_t key,
+                        double* out_ss, int64_t* out_nf, double* dst) {
+    double ss = 0.0;
+    int64_t nf = 0;
+    __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd(),
+            a2 = _mm512_setzero_pd(), a3 = _mm512_setzero_pd();
+    const __m512i sbit = _mm512_set1_epi64((long long)S);
+    for (int64_t i = lo; i < hi; ++i) {
+        const uint32_t u = (uint32_t)bp[i] << 16;
+        if ((u & 0x7f800000u) == 0x7f800000u) { ++nf; continue; }
+        float vf;
+        std::memcpy(&vf, &u, sizeof(vf));
+        const double x = (double)vf;
+        ss += x * x;
+        const uint64_t z = sketch_hash(key, i);
+        const __m512d vx = _mm512_set1_pd(x);
+        const __m512i vxi = _mm512_castpd_si512(vx);
+        a0 = _mm512_add_pd(a0, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z),       vxi, sbit)));
+        a1 = _mm512_add_pd(a1, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z >> 8),  vxi, sbit)));
+        a2 = _mm512_add_pd(a2, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z >> 16), vxi, sbit)));
+        a3 = _mm512_add_pd(a3, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z >> 24), vxi, sbit)));
+    }
+    *out_ss = ss;
+    *out_nf = nf;
+    _mm512_storeu_pd(dst + 0, a0);
+    _mm512_storeu_pd(dst + 8, a1);
+    _mm512_storeu_pd(dst + 16, a2);
+    _mm512_storeu_pd(dst + 24, a3);
+}
+
+__attribute__((target("avx2")))
+void digest_bf16_avx2(const uint16_t* bp, int64_t lo, int64_t hi, uint64_t key,
+                      double* out_ss, int64_t* out_nf, double* dst) {
+    double ss = 0.0;
+    int64_t nf = 0;
+    __m256d a[KF_SKETCH / 4];
+    for (int g = 0; g < KF_SKETCH / 4; ++g) a[g] = _mm256_setzero_pd();
+    for (int64_t i = lo; i < hi; ++i) {
+        const uint32_t u = (uint32_t)bp[i] << 16;
+        if ((u & 0x7f800000u) == 0x7f800000u) { ++nf; continue; }
+        float vf;
+        std::memcpy(&vf, &u, sizeof(vf));
+        const double x = (double)vf;
+        ss += x * x;
+        const uint64_t z = sketch_hash(key, i);
+        const __m256d vx = _mm256_set1_pd(x);
+        for (int g = 0; g < KF_SKETCH / 4; ++g) {
+            const __m256d sm = _mm256_castsi256_pd(_mm256_load_si256(
+                reinterpret_cast<const __m256i*>(kSketchSign4[(z >> (4 * g)) & 0xFu])));
+            a[g] = _mm256_add_pd(a[g], _mm256_xor_pd(vx, sm));
+        }
+    }
+    *out_ss = ss;
+    *out_nf = nf;
+    for (int g = 0; g < KF_SKETCH / 4; ++g) _mm256_storeu_pd(dst + 4 * g, a[g]);
+}
+
+__attribute__((target("avx512f,avx512dq")))
+void digest_f32_avx512(const float* fp, int64_t lo, int64_t hi, uint64_t key,
+                       double* out_ss, int64_t* out_nf, double* dst) {
+    double ss = 0.0;
+    int64_t nf = 0;
+    __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd(),
+            a2 = _mm512_setzero_pd(), a3 = _mm512_setzero_pd();
+    const __m512i sbit = _mm512_set1_epi64((long long)S);
+    for (int64_t i = lo; i < hi; ++i) {
+        const float vf = fp[i];
+        if (!std::isfinite(vf)) { ++nf; continue; }
+        const double x = (double)vf;
+        ss += x * x;
+        const uint64_t z = sketch_hash(key, i);
+        const __m512d vx = _mm512_set1_pd(x);
+        const __m512i vxi = _mm512_castpd_si512(vx);
+        a0 = _mm512_add_pd(a0, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z),       vxi, sbit)));
+        a1 = _mm512_add_pd(a1, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z >> 8),  vxi, sbit)));
+        a2 = _mm512_add_pd(a2, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z >> 16), vxi, sbit)));
+        a3 = _mm512_add_pd(a3, _mm512_castsi512_pd(_mm512_mask_xor_epi64(vxi, (__mmask8)(z >> 24), vxi, sbit)));
+    }
+    *out_ss = ss;
+    *out_nf = nf;
+    _mm512_storeu_pd(dst + 0, a0);
+    _mm512_storeu_pd(dst + 8, a1);
+    _mm512_storeu_pd(dst + 16, a2);
+    _mm512_storeu_pd(dst + 24, a3);
+}
+
+__attribute__((target("avx2")))
+void digest_f32_avx2(const float* fp, int64_t lo, int64_t hi, uint64_t key,
+                     double* out_ss, int64_t* out_nf, double* dst) {
+    double ss = 0.0;
+    int64_t nf = 0;
+    __m256d a[KF_SKETCH / 4];
+    for (int g = 0; g < KF_SKETCH / 4; ++g) a[g] = _mm256_setzero_pd();
+    for (int64_t i = lo; i < hi; ++i) {
+        const float vf = fp[i];
+        if (!std::isfinite(vf)) { ++nf; continue; }
+        const double x = (double)vf;
+        ss += x * x;
+        const uint64_t z = sketch_hash(key, i);
+        const __m256d vx = _mm256_set1_pd(x);
+        for (int g = 0; g < KF_SKETCH / 4; ++g) {
+            const __m256d sm = _mm256_castsi256_pd(_mm256_load_si256(
+                reinterpret_cast<const __m256i*>(kSketchSign4[(z >> (4 * g)) & 0xFu])));
+            a[g] = _mm256_add_pd(a[g], _mm256_xor_pd(vx, sm));
+        }
+    }
+    *out_ss = ss;
+    *out_nf = nf;
+    for (int g = 0; g < KF_SKETCH / 4; ++g) _mm256_storeu_pd(dst + 4 * g, a[g]);
+}
+#endif
+
+}  /* namespace */
+
 void kf_sketch(const float* v, int64_t n, uint64_t seed, std::vector<double>* out) {
     out->assign(KF_SKETCH, 0.0);
     if (n <= 0) return;
     const int64_t nb = (n + KF_REDUCE_BLOCK - 1) / KF_REDUCE_BLOCK;
     std::vector<double> part((size_t)nb * KF_SKETCH, 0.0);
     const uint64_t key = seed ^ 0xD6E8FEB86659FD93ull;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    const SketchIsa isa = detect_sketch_isa();
+#endif
     rad_for_blocks(nb, [&](int64_t b) {
         const int64_t lo = b * KF_REDUCE_BLOCK;
         const int64_t hi = std::min<int64_t>(lo + KF_REDUCE_BLOCK, n);
-        double acc[KF_SKETCH] = {};
+        double* dst = &part[(size_t)b * KF_SKETCH];
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+        if (isa == kSketchAvx512) { sketch_f32_avx512(v, lo, hi, key, dst); return; }
+        if (isa == kSketchAvx2)   { sketch_f32_avx2(v, lo, hi, key, dst); return; }
+#endif
+        SketchAcc acc;
         for (int64_t i = lo; i < hi; ++i) {
             if (!std::isfinite(v[i])) continue;
             /* Element i's signs: the low KF_SKETCH bits of a hash of (seed, i). Stateless, so a
              * block needs nothing from the blocks before it. */
-            uint64_t z = key + (uint64_t)(i + 1) * 0x9E3779B97F4A7C15ull;
-            z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-            z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-            z ^= z >> 31;
-            const double x = (double)v[i];
-            for (int j = 0; j < KF_SKETCH; ++j) acc[j] += ((z >> j) & 1u) ? -x : x;
+            acc.add((double)v[i], sketch_hash(key, i));
         }
-        for (int j = 0; j < KF_SKETCH; ++j) part[(size_t)b * KF_SKETCH + (size_t)j] = acc[j];
+        acc.store(dst);
     });
     for (int64_t b = 0; b < nb; ++b)
         for (int j = 0; j < KF_SKETCH; ++j)
             (*out)[(size_t)j] += part[(size_t)b * KF_SKETCH + (size_t)j];
+}
+
+void kf_digest_raw(const void* raw, uint32_t dtype, int64_t n, uint64_t seed, bool with_sketch,
+                   double* sumsq, int64_t* nonfinite, std::vector<float>* sample,
+                   std::vector<double>* sketch) {
+    if (with_sketch) sketch->assign(KF_SKETCH, 0.0);
+    else sketch->clear();
+    if (n <= 0) {
+        *sumsq = 0.0;
+        *nonfinite = 0;
+        sample->clear();
+        return;
+    }
+    const int64_t nb = (n + KF_REDUCE_BLOCK - 1) / KF_REDUCE_BLOCK;
+    std::vector<double> part((size_t)nb, 0.0);
+    std::vector<int64_t> partnf((size_t)nb, 0);
+    std::vector<double> partsk(with_sketch ? (size_t)nb * KF_SKETCH : 0, 0.0);
+    const uint64_t key = seed ^ 0xD6E8FEB86659FD93ull;
+    const int64_t elem_b = rad_dtype_bytes(dtype, 1);
+    const uint8_t* raw_b = static_cast<const uint8_t*>(raw);
+    const bool direct_f32 = dtype == RAD_F32;
+    const bool direct_bf16 = dtype == RAD_BF16;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+    const SketchIsa isa = detect_sketch_isa();
+#endif
+
+    rad_for_blocks(nb, [&](int64_t b) {
+        const int64_t lo = b * KF_REDUCE_BLOCK;
+        const int64_t hi = std::min<int64_t>(lo + KF_REDUCE_BLOCK, n);
+        double ss = 0.0;
+        int64_t nf = 0;
+        if (direct_bf16 && with_sketch) {
+            const uint16_t* bp = reinterpret_cast<const uint16_t*>(raw_b);
+            double* skdst = &partsk[(size_t)b * KF_SKETCH];
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+            if (isa == kSketchAvx512) {
+                digest_bf16_avx512(bp, lo, hi, key, &part[(size_t)b], &partnf[(size_t)b], skdst);
+                return;
+            }
+            if (isa == kSketchAvx2) {
+                digest_bf16_avx2(bp, lo, hi, key, &part[(size_t)b], &partnf[(size_t)b], skdst);
+                return;
+            }
+#endif
+        } else if (direct_f32 && with_sketch) {
+            const float* fp = reinterpret_cast<const float*>(raw_b);
+            double* skdst = &partsk[(size_t)b * KF_SKETCH];
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
+            if (isa == kSketchAvx512) {
+                digest_f32_avx512(fp, lo, hi, key, &part[(size_t)b], &partnf[(size_t)b], skdst);
+                return;
+            }
+            if (isa == kSketchAvx2) {
+                digest_f32_avx2(fp, lo, hi, key, &part[(size_t)b], &partnf[(size_t)b], skdst);
+                return;
+            }
+#endif
+        }
+        SketchAcc acc;
+        if (direct_bf16) {
+            const uint16_t* bp = reinterpret_cast<const uint16_t*>(raw_b);
+            if (with_sketch) {
+                for (int64_t i = lo; i < hi; ++i) {
+                    const uint32_t u = (uint32_t)bp[i] << 16;
+                    if ((u & 0x7f800000u) == 0x7f800000u) { ++nf; continue; }
+                    float vf;
+                    std::memcpy(&vf, &u, sizeof(vf));
+                    const double x = (double)vf;
+                    ss += x * x;
+                    acc.add(x, sketch_hash(key, i));
+                }
+            } else {
+                for (int64_t i = lo; i < hi; ++i) {
+                    const uint32_t u = (uint32_t)bp[i] << 16;
+                    if ((u & 0x7f800000u) == 0x7f800000u) { ++nf; continue; }
+                    float vf;
+                    std::memcpy(&vf, &u, sizeof(vf));
+                    const double x = (double)vf;
+                    ss += x * x;
+                }
+            }
+        } else if (direct_f32) {
+            const float* fp = reinterpret_cast<const float*>(raw_b);
+            if (with_sketch) {
+                for (int64_t i = lo; i < hi; ++i) {
+                    const float vf = fp[i];
+                    if (!std::isfinite(vf)) { ++nf; continue; }
+                    const double x = (double)vf;
+                    ss += x * x;
+                    acc.add(x, sketch_hash(key, i));
+                }
+            } else {
+                for (int64_t i = lo; i < hi; ++i) {
+                    const float vf = fp[i];
+                    if (!std::isfinite(vf)) { ++nf; continue; }
+                    const double x = (double)vf;
+                    ss += x * x;
+                }
+            }
+        } else {
+            constexpr int64_t kSlice = 4096;
+            float buf[kSlice];
+            for (int64_t s0 = lo; s0 < hi; s0 += kSlice) {
+                const int64_t cnt = std::min<int64_t>(kSlice, hi - s0);
+                const void* slice_src = elem_b > 0 ? (const void*)(raw_b + (size_t)s0 * (size_t)elem_b)
+                                                   : raw;
+                rad_widen_into(slice_src, dtype, cnt, buf);
+                if (with_sketch) {
+                    for (int64_t k = 0; k < cnt; ++k) {
+                        const float vf = buf[k];
+                        if (!std::isfinite(vf)) { ++nf; continue; }
+                        const double x = (double)vf;
+                        ss += x * x;
+                        acc.add(x, sketch_hash(key, s0 + k));
+                    }
+                } else {
+                    for (int64_t k = 0; k < cnt; ++k) {
+                        const float vf = buf[k];
+                        if (!std::isfinite(vf)) { ++nf; continue; }
+                        const double x = (double)vf;
+                        ss += x * x;
+                    }
+                }
+            }
+        }
+        part[(size_t)b] = ss;
+        partnf[(size_t)b] = nf;
+        if (with_sketch) acc.store(&partsk[(size_t)b * KF_SKETCH]);
+    });
+
+    double ss = 0.0;
+    int64_t nf = 0;
+    for (int64_t b = 0; b < nb; ++b) {
+        ss += part[(size_t)b];
+        nf += partnf[(size_t)b];
+    }
+    *sumsq = ss;
+    *nonfinite = nf;
+    if (with_sketch) {
+        for (int64_t b = 0; b < nb; ++b)
+            for (int j = 0; j < KF_SKETCH; ++j)
+                (*sketch)[(size_t)j] += partsk[(size_t)b * KF_SKETCH + (size_t)j];
+    }
+
+    std::vector<int64_t> pos;
+    kf_sample_positions(seed, n, &pos);
+    sample->resize(pos.size());
+    if (direct_f32) {
+        const float* fp = reinterpret_cast<const float*>(raw_b);
+        for (size_t i = 0; i < pos.size(); ++i) (*sample)[i] = fp[pos[i]];
+    } else if (elem_b > 0) {
+        for (size_t i = 0; i < pos.size(); ++i)
+            rad_widen_into(raw_b + (size_t)pos[i] * (size_t)elem_b, dtype, 1, &(*sample)[i]);
+    } else {
+        std::fill(sample->begin(), sample->end(), 0.0f);
+    }
 }
 
 namespace {
@@ -766,20 +1178,40 @@ int kf_draw_table(const KfOperand& d, size_t k, std::vector<uint8_t>* out, std::
         if (why) *why = "a dtype the core cannot size";
         return RAD_E_DTYPE;
     }
+    if (per > INT64_MAX / ne) {
+        if (why) *why = "weight table byte size overflows int64";
+        return RAD_E_SHAPE;
+    }
     out->assign((size_t)(per * ne), 0);
-    std::vector<std::vector<uint8_t>> pl;
-    std::vector<uint8_t> logical;
-    for (int64_t e = 0; e < ne; ++e) {
+    std::atomic<int> first_rc{RAD_OK};
+    std::mutex err_mu;
+    std::string first_why;
+    uint8_t* dst = out->data();
+    rad_for_blocks(ne, [&](int64_t e) {
+        if (first_rc.load(std::memory_order_relaxed) != RAD_OK) return;
+        std::vector<std::vector<uint8_t>> pl;
+        std::vector<uint8_t> logical;
         kf_draw_entry_planes(d, k, e, &pl);
         std::string w;
         const int rc = kf_planes_logical(one, pl, &logical, &w);
         if (rc != RAD_OK || (int64_t)logical.size() != per) {
-            if (why) *why = rc != RAD_OK ? w : "an expert decodes to a different size than the "
-                                               "table holds";
-            out->assign((size_t)(per * ne), 0);
-            return rc != RAD_OK ? rc : RAD_E_SHAPE;
+            const int err = rc != RAD_OK ? rc : RAD_E_SHAPE;
+            int expect = RAD_OK;
+            if (first_rc.compare_exchange_strong(expect, err, std::memory_order_acq_rel)) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                first_why = rc != RAD_OK ? w
+                                         : "an expert decodes to a different size than the "
+                                           "table holds";
+            }
+            return;
         }
-        std::memcpy(out->data() + per * e, logical.data(), (size_t)per);
+        std::memcpy(dst + per * e, logical.data(), (size_t)per);
+    });
+    const int rc = first_rc.load(std::memory_order_acquire);
+    if (rc != RAD_OK) {
+        if (why) *why = first_why;
+        out->assign((size_t)(per * ne), 0);
+        return rc;
     }
     return RAD_OK;
 }
@@ -806,6 +1238,7 @@ int kf_lay_table(const RadKernelInfo* info, const RadParam* p, int n_p, int oper
              * entry it laid out. */
             const int64_t declared = rad_dtype_bytes(le.dtype, rad_numel(one.shape));
             if (declared > 0 && declared != le.bytes) return RAD_E_SHAPE;
+            if (le.bytes <= 0 || le.bytes > INT64_MAX / d.shape[0]) return RAD_E_SHAPE;
             *lay = le;
             out->reserve((size_t)(le.bytes * d.shape[0]));
         } else if (le.bytes != lay->bytes || le.dtype != lay->dtype) {
@@ -880,9 +1313,42 @@ void draw_plane(const RadEncoding& e, const RadEncPlane& p, int64_t rows, int64_
         /* IQR trellis and grid tables forbid int8_t(-128) (kernelcommon/rad_iqr_layout.h). */
         const bool sym_i8 = p.dtype == RAD_I8 &&
                             (!std::strcmp(p.role, "trellis") || !std::strcmp(p.role, "grid"));
+        const bool pow2 = (range & (range - 1)) == 0;
+        const uint64_t mask = range - 1;
+        if (p.dtype == RAD_I8 && range == 256) {
+            for (int64_t r = 0; r < rows; ++r) {
+                int8_t* dst = reinterpret_cast<int8_t*>(out + r * rb);
+                if (!sym_i8) {
+                    for (int64_t j = 0; j < cols; ++j)
+                        dst[j] = (int8_t)((int)(rad_splitmix(s) & 255u) - 128);
+                } else {
+                    for (int64_t j = 0; j < cols; ++j) {
+                        int iv = (int)(rad_splitmix(s) & 255u) - 128;
+                        dst[j] = (int8_t)(iv < -127 ? -127 : iv);
+                    }
+                }
+            }
+            return;
+        }
+        if (p.dtype == RAD_U8 && range == 256) {
+            for (int64_t r = 0; r < rows; ++r) {
+                uint8_t* dst = out + r * rb;
+                for (int64_t j = 0; j < cols; ++j) dst[j] = (uint8_t)(rad_splitmix(s) & 255u);
+            }
+            return;
+        }
+        if ((pb || minifloat) && pow2) {
+            for (int64_t r = 0; r < rows; ++r) {
+                uint8_t* row = out + r * rb;
+                for (int64_t j = 0; j < cols; ++j)
+                    rad_store_bits(row, bits, j, (uint32_t)(rad_splitmix(s) & mask));
+            }
+            return;
+        }
         for (int64_t r = 0; r < rows; ++r)
             for (int64_t j = 0; j < cols; ++j) {
-                uint32_t c = (uint32_t)(rad_splitmix(s) % range);
+                const uint32_t c = (uint32_t)(pow2 ? (rad_splitmix(s) & mask)
+                                                   : (rad_splitmix(s) % range));
                 if (pb || minifloat) { rad_store_bits(out + r * rb, bits, j, c); continue; }
                 const bool neg = (p.dtype == RAD_I8 || p.dtype == RAD_I16 || p.dtype == RAD_I32);
                 int64_t iv = neg ? (int64_t)c - (int64_t)(range / 2) : (int64_t)c;
@@ -959,7 +1425,12 @@ void kf_draw_planes(const KfOperand& d, uint64_t seed, std::vector<std::vector<u
 int kf_planes_logical(const KfOperand& d, const std::vector<std::vector<uint8_t>>& planes,
                       std::vector<uint8_t>* out, std::string* why) {
     const int64_t n = rad_numel(d.shape);
-    out->assign((size_t)rad_dtype_bytes(d.dtype, n), 0);
+    const int64_t bytes = rad_dtype_bytes(d.dtype, n);
+    if (bytes < 0) {
+        if (why) *why = "unsupported logical dtype or shape";
+        return RAD_E_DTYPE;
+    }
+    out->assign((size_t)bytes, 0);
     const void* data[RAD_ENC_MAX_PLANES] = {};
     for (size_t k = 0; k < planes.size() && k < RAD_ENC_MAX_PLANES; ++k)
         data[k] = planes[k].data();
@@ -973,10 +1444,15 @@ int kf_lay_weight(const RadKernelInfo* info, const RadParam* p, int n_p, int ope
     if (!info || !info->layout || !d.has_enc) return RAD_E_UNSUPPORTED;
     RadTensor pt[RAD_ENC_MAX_PLANES];
     const int n = (int)d.sel.size();
+    if (n <= 0 || n > RAD_ENC_MAX_PLANES || planes.size() < (size_t)n ||
+        d.sel_rows.size() < (size_t)n || d.sel_cols.size() < (size_t)n)
+        return RAD_E_FORMAT;
     for (int k = 0; k < n; ++k) {
+        const int idx = d.sel[(size_t)k];
+        if (idx < 0 || idx >= d.enc.n_planes) return RAD_E_FORMAT;
         pt[k] = RadTensor{};
         pt[k].data  = const_cast<uint8_t*>(planes[(size_t)k].data());
-        pt[k].dtype = d.enc.plane[d.sel[(size_t)k]].dtype;
+        pt[k].dtype = d.enc.plane[idx].dtype;
         pt[k].rank  = 2;
         pt[k].shape[0] = d.sel_rows[(size_t)k];
         pt[k].shape[1] = d.sel_cols[(size_t)k];

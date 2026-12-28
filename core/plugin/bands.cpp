@@ -111,10 +111,18 @@ std::vector<Band> Registry::build_bands(std::string_view op, std::string_view ra
         return bounds;
     };
 
+    struct PendingRecord {
+        int            domain = 0;
+        Geometry       geom;
+        SelectionTrace trace;
+    };
+
     /* Each band is resolved at its upper bound, in both domains: the upper bound is the band's
      * worst case, so a kernel that serves it serves the whole band. `won` collects the plugin
-     * orders that supplied a row (either domain), for the fixed point below. */
-    auto assemble = [&](const std::vector<int64_t>& bounds, std::vector<int>& won) {
+     * orders that supplied a row (either domain), for the fixed point below. Selection recording
+     * is deferred when `recs` is supplied so only the converged bands enter the selection table. */
+    auto assemble = [&](const std::vector<int64_t>& bounds, std::vector<int>& won,
+                        std::vector<PendingRecord>* recs, bool record) {
         std::vector<Band> bands;
         int64_t prev = lo - 1;
         for (size_t i = 0; i < bounds.size(); ++i) {
@@ -126,7 +134,8 @@ std::vector<Band> Registry::build_bands(std::string_view op, std::string_view ra
 
             SelectionTrace t;
             for (int dom = 0; dom < RAD_N_DOMAINS; ++dom) {
-                b.dom[dom] = resolve(op, g, dom, &t, accept);
+                b.dom[dom] = resolve(op, g, dom, &t, accept, record);
+                if (recs) recs->push_back({ dom, g, t });
                 if (!b.dom[dom]) b.miss[dom] = t.reason;
                 else {
                     b.dom[dom].ranged_div = ranged_div(b.dom[dom].row, ranged_key);
@@ -144,6 +153,12 @@ std::vector<Band> Registry::build_bands(std::string_view op, std::string_view ra
         return bands;
     };
 
+    /* Without a ranged key there is a single band at INT64_MAX; no boundary narrowing applies. */
+    if (ranged_key.empty()) {
+        std::vector<int> won;
+        return assemble({ hi }, won, nullptr, true);
+    }
+
     /* The hierarchy is absolute (select.cpp: the scan stops at the first plugin with a match), so
      * a plugin ordered behind one that already serves a shape can never win it there. A boundary
      * only such a plugin declares must not cut the band: the cut moves the geometry every band
@@ -154,20 +169,30 @@ std::vector<Band> Registry::build_bands(std::string_view op, std::string_view ra
      * at M = 2048, so a plugin set that ran the same kernels ran a different tuned `impl`.
      *
      * First pass: every plugin cuts, as before. Then rebuild with only the plugin orders that won
-     * a band, until that set is stable. A band's winner depends only on the geometry it is
-     * resolved at, never on the boundary set, so dropping a boundary cannot move an existing
-     * winner: the winner set only shrinks, and each unstable pass drops at least one order, so
-     * the loop ends within the number of plugins (two passes in practice). `won` empty keeps the
-     * first pass's table: a bandless op has nothing to narrow to, and an empty `orders` means
-     * "every plugin". */
+     * a band, until that set or its boundary set is stable. A band's winner depends only on the
+     * geometry it is resolved at, never on the boundary set, so dropping a boundary cannot move
+     * an existing winner: the winner set only shrinks, and each unstable pass drops at least one
+     * order, so the loop ends within the number of plugins. Only the converged bands are recorded
+     * in the selection table. */
     std::vector<int> orders, won;
-    out = assemble(collect(orders), won);
+    std::vector<int64_t> bounds = collect(orders);
+    std::vector<PendingRecord> recs;
+    out = assemble(bounds, won, &recs, false);
     for (size_t pass = 0; pass <= plugins().size() && !won.empty(); ++pass) {
+        std::sort(won.begin(), won.end());
+        won.erase(std::unique(won.begin(), won.end()), won.end());
         if (won == orders) break;
-        orders = won;
+        std::vector<int64_t> next_bounds = collect(won);
+        if (next_bounds == bounds) break;
+        orders = std::move(won);
+        bounds = std::move(next_bounds);
         won.clear();
-        out = assemble(collect(orders), won);
+        recs.clear();
+        out = assemble(bounds, won, &recs, false);
     }
+    const std::string op_s(op);
+    for (const PendingRecord& pr : recs)
+        record_(op_s, pr.domain, pr.geom, pr.trace);
 
     /* No device kernel is fatal. No host kernel only removes host-site execution for this op;
      * its weights may still live in the host and SSD tiers and stage to the device (§5.1).

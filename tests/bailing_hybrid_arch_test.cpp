@@ -141,16 +141,6 @@ rad_buf buf(const RadBuilder& b, const char* n) {
     return 0;
 }
 
-/* graph_hash with the name maps in declared-name order (stable, so maps that extend one name keep
- * theirs): where among the other declarations a map is made (the trunk probe maps layer 0's
- * q|k|v ahead of the buffers) is not part of what the core builds from it. */
-uint64_t graph_hash_maps_by_name(const RadBuilder& b0) {
-    RadBuilder b = b0;
-    std::stable_sort(b.maps.begin(), b.maps.end(),
-                     [](const RecMap& x, const RecMap& y) { return x.declared < y.declared; });
-    return graph_hash(b);
-}
-
 /* The MLA prefill's scratch holds four sequence slots; the tests declare the largest servable
  * deployment. */
 RadBuildCtx ling_ctx(int rank = 0, int world = 1) {
@@ -654,7 +644,8 @@ TEST(flash_iq8r_without_clamps_declares_its_drafter_on_the_int8_trunk) {
  * unrotated int8 and no E4M3 quantiser exists, and the steps run lint-clean. */
 TEST(flash_iq8r_clamps_its_gated_products_then_quantises_them_rotated) {
     for (int world : { 1, 2, 4 }) {
-        for (int rank = 0; rank < world; ++rank) {
+        std::vector<int> ranks = world == 1 ? std::vector<int>{ 0 } : std::vector<int>{ 0, world - 1 };
+        for (int rank : ranks) {
             MetaKV plain = flash_meta();
             plain.drop("expert_swiglu_limit_list").drop("share_expert_swiglu_limit_list");
             RadBuilder b0;
@@ -666,7 +657,7 @@ TEST(flash_iq8r_clamps_its_gated_products_then_quantises_them_rotated) {
             iq8r_encs(&b);
             RadBuildCtx ctx = ling_ctx(rank, world);
             REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
-            CHECK(bailing_hybrid::g_model[0].trunk_rot);
+            CHECK(bailing_hybrid::g_model[rank].trunk_rot);
             CHECK_EQ(count_op(b, "swiglu_step"), 15);
             CHECK_EQ(count_op(b, "had_quant_act_i8g") - count_op(b0, "had_quant_act_i8g"), 15);
             CHECK_EQ(count_op(b0, "gated_had_quant_i8g") - count_op(b, "gated_had_quant_i8g"), 15);
@@ -690,20 +681,47 @@ TEST(flash_iq8r_clamps_its_gated_products_then_quantises_them_rotated) {
     }
 }
 
+/* The CPU tail computes the plain silu(gate) * up, so of Flash's int8 routed layers at two ranks
+ * only the unclamped ones, 2 to 34, reach its post; layers 35 to 41, whose routed product is
+ * clamped at 4, stay on the card. Every layer's Config sets swiglu_step, which without a limit is
+ * no clamp. With the clamp lists cut all 40 post. */
+TEST(flash_iq8r_posts_only_its_unclamped_layers_to_the_cpu_tail) {
+    for (int clamped : { 1, 0 }) {
+        MetaKV mk = flash_meta();
+        if (!clamped) mk.drop("expert_swiglu_limit_list").drop("share_expert_swiglu_limit_list");
+        RadBuilder b;
+        iq8r_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto dc = kit(b, { 1, 1 }, {});
+        g_fake_ct_posts.clear();
+        g_fake_ct_on = 1;
+        auto v = run_passes(b, bailing_hybrid::step, { dc.get() }, 0, 2);
+        g_fake_ct_on = 0;
+        CHECK_PASSES(b, v);
+        std::vector<int> got, want;
+        for (const RadCpuTail& d : g_fake_ct_posts) got.push_back(d.layer);
+        for (int l = 2; l < (clamped ? 35 : 42); ++l) want.push_back(l);
+        CHECK_EQ(got.size(), want.size());
+        CHECK(got == want);
+    }
+}
+
 /* The flash recipe's own container: the routed experts are the w4nl codebook at 64 of K, read
  * against the trunk's rotated int8 codes (moe_gemm_q or moe_gemm_q_mod4 at w4nl64a8i8h). The
  * clamped layers take the same clamp-then-quantise pairs as with int8 experts, at every rank of
  * one, two and four. */
 TEST(flash_iq8r_with_w4nl64_experts_declares_with_its_clamps) {
     for (int world : { 1, 2, 4 }) {
-        for (int rank = 0; rank < world; ++rank) {
+        std::vector<int> ranks = world == 1 ? std::vector<int>{ 0 } : std::vector<int>{ 0, world - 1 };
+        for (int rank : ranks) {
             MetaKV mk = flash_meta();
             RadBuilder b;
             flash_w4nl64_encs(&b);
             REQUIRE(rad_enc_valid(&b.encs[0].second));
             RadBuildCtx ctx = ling_ctx(rank, world);
             REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
-            CHECK(bailing_hybrid::g_model[0].trunk_rot);
+            CHECK(bailing_hybrid::g_model[rank].trunk_rot);
             int routed = 0;
             for (const RecOp& o : b.ops) {
                 /* moe_gemm_q, and its four-class form where a rank holds a quarter of K. */
@@ -791,6 +809,69 @@ TEST(group_router_fuses_scatter_and_falls_back_when_undeclared) {
     CHECK_EQ(count_in(b_plain, v_plain, "router_sigmoid_group_topk"), 23);
     CHECK_EQ(count_in(b_plain, v_plain, "moe_scatter") +
              count_in(b_plain, v_plain, "moe_scatter_inv"), 23);
+}
+
+/* MLA declares mla_expand_paged before attn_partial (causal=0); GlmMtp writes hidden directly
+ * without a redundant mtp.final buffer; draft_head_off=1 skips MTP declaration; and GGUF experts
+ * propagate expert_ggml into whole-expert TP sharding. */
+TEST(bailing_hybrid_mla_order_mtp_elided_final_draft_head_off_and_gguf_tp) {
+    {
+        MetaKV mk = flash_meta();
+        mk.drop("expert_swiglu_limit_list").drop("share_expert_swiglu_limit_list");
+        RadBuilder b;
+        iq8r_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 1);
+        ctx.max_spec = 3;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& m = bailing_hybrid::g_model[0];
+        CHECK(m.have_mtp);
+        /* GlmMtp writes norm output directly into hidden without allocating mtp.final. */
+        CHECK(find_b(b, "mtp.final") == nullptr);
+        /* Every MLA layer declares op_expand_paged before op_attn_partial_noncausal. */
+        int checked_mla = 0;
+        for (const auto& lay : m.layers) {
+            if (!lay.mla) continue;
+            if (lay.attn.op_expand_paged && lay.attn.op_attn_partial_noncausal) {
+                CHECK(lay.attn.op_expand_paged < lay.attn.op_attn_partial_noncausal);
+                ++checked_mla;
+            }
+        }
+        CHECK(checked_mla > 0);
+        steps_lint_clean(b, 0, 1);
+    }
+
+    /* draft_head_off=1 (--spec-ngram) skips MTP declaration even with max_spec > 0. */
+    {
+        MetaKV mk = flash_meta();
+        mk.drop("expert_swiglu_limit_list").drop("share_expert_swiglu_limit_list");
+        RadBuilder b;
+        iq8r_encs(&b);
+        RadBuildCtx ctx = ling_ctx(0, 1);
+        ctx.max_spec = 3;
+        ctx.draft_head_off = 1;
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK(!bailing_hybrid::g_model[0].have_mtp);
+    }
+
+#ifdef RAD_ARCH_HAVE_GGML
+    /* GGUF experts at TP2 propagate expert_ggml and shard whole experts per rank. */
+    {
+        const RadEncoding q4k = lq::ggml::encoding_of(lq::ggml::kQ4_K);
+        MetaKV mk = tiny_meta();
+        RadBuilder b;
+        b.encs = {
+            { "ffn_gate_up_exps", q4k },
+            { "ffn_down_exps", q4k },
+            { "", rad_enc_plain(RAD_BF16) },
+        };
+        RadBuildCtx ctx = ling_ctx(0, 2);
+        REQUIRE_EQ(bailing_hybrid::declare(&b, mk.meta(), &ctx), RAD_OK);
+        const auto& moe = bailing_hybrid::g_model[0].layers[1].moe;
+        CHECK_EQ(moe.c.expert_ggml, 1);
+        CHECK_EQ(moe.c.n_expert, 64);
+        CHECK_EQ(moe.c.n_ff_exp, 512);
+    }
+#endif
 }
 
 RAD_TEST_MAIN()

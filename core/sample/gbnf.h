@@ -56,6 +56,7 @@
 #include "word_scan.h"
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -237,7 +238,7 @@ public:
      * rewound (see grammar.h). What create() fixes (rules, vocabulary, trigger words) is not in the
      * snapshot; what accepting a token can change is. That includes the trigger fields, since a
      * draft token may fire the trigger mid-window. Nestable; the sampler uses one level. */
-    void push_state();
+    int  push_state();
     int  rollback();
 
 private:
@@ -262,7 +263,7 @@ private:
         PartialUtf8 partial;
         bool        awaiting_trigger = false;
         WordScanner::State      scan;
-        std::vector<Recent>     recent;
+        std::deque<Recent>      recent;
         At                      at;
     };
 
@@ -290,7 +291,7 @@ private:
     std::vector<int32_t>                trigger_tokens_;
     std::shared_ptr<const WordScanner>  scanner_;
     WordScanner::State                  scan_;
-    std::vector<Recent>                 recent_;
+    std::deque<Recent>                  recent_;
 
     int accept_token_piece(int32_t token, const std::string& piece);
     int accept_token_piece_impl(int32_t token, const std::string& piece);
@@ -322,6 +323,10 @@ bool     gbnf_program_matches(const GbnfProgram& p, const VocabView* vocab,
 /* Compiled-grammar program LRU cache inspection and bounds (per vocabulary). */
 GbnfCacheStats gbnf_cache_stats(const VocabView* vocab);
 void           gbnf_cache_configure(const VocabView* vocab, size_t max_entries, size_t max_bytes);
+/* The most bytes one grammar's precomputed masks may hold (--grammar-mask-mib; 64 MiB until set).
+ * The work a compile may do rises in proportion above the default, and the cache holds at least
+ * four grammars of this size. Call before serving: programs already compiled stay. */
+void           gbnf_limits_configure(const VocabView* vocab, size_t max_plan_bytes);
 void           gbnf_cache_clear(const VocabView* vocab);
 
 /* Build the vocabulary index every grammar's plan is compiled against, if not built yet. Call

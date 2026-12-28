@@ -8,8 +8,6 @@
 
 #include "../arch/ernie55/rad_block_ernie_moe.h"
 
-#include <map>
-
 using namespace rad::arch;
 using S = ErnieFfnShape;
 

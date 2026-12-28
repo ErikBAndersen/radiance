@@ -265,7 +265,7 @@ TEST(error_bounds_random_and_outlier_heads) {
 TEST(score_error_is_isotropic_under_outlier_keys) {
     std::mt19937 g(7);
     const int n = 256;
-    double e_out = 0, e_in = 0, cnt = 0;
+    double e_out = 0, e_in = 0;
     for (int t = 0; t < 300; ++t) {
         const std::vector<float> k = head(g, n, 4, 12.0f);
         const std::vector<float> kq = roundtrip(k);
@@ -281,7 +281,6 @@ TEST(score_error_is_isotropic_under_outlier_keys) {
         }
         e_out += so * so;
         e_in  += sr * sr;
-        cnt += 1;
     }
     const double r = std::sqrt(e_out / e_in);
     if (std::getenv("RAD_I4R_STATS"))
@@ -530,6 +529,22 @@ TEST(i6r_error_bounds_random_and_outlier_heads) {
         CHECK(r6 < 1.0e-3);
         CHECK(worst < 2.0e-3);
         CHECK(r6 < 0.1 * r4);
+    }
+}
+
+TEST(rad_kvr_code_4bit_reads_exact_codes_within_4bit_row_bounds) {
+    std::mt19937 g(19);
+    for (int n : { 32, 64, 128, 256 }) {
+        std::vector<uint8_t> row((size_t)rad_kvr_row_bytes(n, 4), 0xCD);
+        const std::vector<float> k = head(g, n, 2, 10.0f);
+        const std::vector<float> v = head(g, n, 1, 8.0f);
+        rad_kvr_put(row.data(), n, 4, 0, k.data());
+        rad_kvr_put(row.data(), n, 4, 1, v.data());
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t* lo = row.data() + rad_kvr_lo_off(n, half);
+            for (int d = 0; d < n; ++d)
+                CHECK_EQ(rad_kvr_code(row.data(), n, 4, half, d), rad_kv_i4r_code(lo, d));
+        }
     }
 }
 

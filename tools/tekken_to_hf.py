@@ -78,8 +78,8 @@ def special_names(t: dict) -> list[str]:
     names = [f"<SPECIAL_{i}>" for i in range(n_special)]
     for e in t["special_tokens"]:
         r = int(e["rank"])
-        if r >= n_special:
-            sys.exit(f"tekken_to_hf: special token {e!r} has rank {r} >= {n_special}")
+        if r < 0 or r >= n_special:
+            sys.exit(f"tekken_to_hf: special token {e!r} has rank {r} outside 0..{n_special - 1}")
         names[r] = e["token_str"]
     if len(set(names)) != len(names):
         sys.exit("tekken_to_hf: duplicate special token text")
@@ -95,6 +95,8 @@ def rank_bytes(t: dict) -> list[bytes]:
     out: list[bytes | None] = [None] * min(n_ranks, len(t["vocab"]))
     for e in t["vocab"]:
         r = int(e["rank"])
+        if r < 0:
+            sys.exit(f"tekken_to_hf: vocab token has negative rank {r}")
         if r < len(out):
             out[r] = base64.b64decode(e["token_bytes"])
     if any(b is None for b in out):

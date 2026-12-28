@@ -65,14 +65,16 @@ struct Denoiser {
 
     // One guidance branch. The caller supplies the lane's latent, this
     // branch's padded text, and a distinct F32 velocity destination.
+    // `run_time` may be false on a second guidance branch of the same step
+    // because time.embedding and time.modulation remain live across branches.
     int step(RadCtx* c, const RadVideoGenBatch& video, RadOperand latent,
-             RadOperand text, RadOperand velocity) const {
+             RadOperand text, RadOperand velocity, bool run_time = true) const {
         using namespace rad::arch;
         if (!video.sched || !video.lat_cu || !video.geom_d) {
             rad_step_fail(c, "wan: incomplete denoiser batch");
             return RAD_E_INVAL;
         }
-        time.step(c, video);
+        if (run_time) time.step(c, video);
         const int64_t rows = io.step_input(c, video, latent);
         if (rows < 0) return static_cast<int>(rows);
         const int64_t steps = video.has_image ? 2 : 1;

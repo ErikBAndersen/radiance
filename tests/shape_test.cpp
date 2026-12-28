@@ -729,21 +729,26 @@ std::vector<float> rough_field(int64_t n, std::mt19937& rng) {
 TEST(shape_mesh_and_refine_match_the_per_point_forms_at_every_simd_level) {
     std::mt19937 rng(20261107);
     const int top = simd::detect_level();
-    for (int lvl = 0; lvl <= top; ++lvl) {
-        simd::force_level(lvl);
-        for (int32_t r : { 1, 2, 5, 31, 62, 63, 64, 65, 66, 90 }) {
-            const int64_t n = (int64_t)r + 1;
-            const std::vector<float> f = rough_field(n, rng);
-            gen::ShapeMesh got, want;
+    for (int32_t r : { 1, 2, 5, 31, 62, 63, 64, 65, 66, 90 }) {
+        const int64_t n = (int64_t)r + 1;
+        const std::vector<float> f = rough_field(n, rng);
+        gen::ShapeMesh want;
+        ref_mesh(f, r, 1.0, 0.0, &want);
+        const int32_t rf = r * 2;
+        const auto want_r00 = ref_refine(f, r, rf, 0.0, false);
+        const auto want_r03 = ref_refine(f, r, rf, 0.3, false);
+        const auto want_r10 = ref_refine(f, r, rf, 0.0, true);
+        const auto want_r13 = ref_refine(f, r, rf, 0.3, true);
+        for (int lvl = 0; lvl <= top; ++lvl) {
+            simd::force_level(lvl);
+            gen::ShapeMesh got;
             gen::shape_mesh(f, r, 1.0, 0.0, &got);
-            ref_mesh(f, r, 1.0, 0.0, &want);
             CHECK(got.f == want.f);
             CHECK(got.v == want.v);
-            for (bool last : { false, true }) {
-                const int32_t rf = r * 2;
-                CHECK(gen::shape_refine(f, r, rf, 0.0, last) == ref_refine(f, r, rf, 0.0, last));
-                CHECK(gen::shape_refine(f, r, rf, 0.3, last) == ref_refine(f, r, rf, 0.3, last));
-            }
+            CHECK(gen::shape_refine(f, r, rf, 0.0, false) == want_r00);
+            CHECK(gen::shape_refine(f, r, rf, 0.3, false) == want_r03);
+            CHECK(gen::shape_refine(f, r, rf, 0.0, true) == want_r10);
+            CHECK(gen::shape_refine(f, r, rf, 0.3, true) == want_r13);
         }
     }
     simd::force_level(top);
@@ -775,6 +780,21 @@ TEST(shape_picture_caps_recentered_square_for_extreme_aspect_ratios) {
         CHECK_EQ(patches.size(), (size_t)(3 * g.enc_size * g.enc_size));
         for (float v : patches) CHECK(std::isfinite(v));
     }
+}
+
+TEST(empty_mesh_glb_export_has_finite_zero_bounds) {
+    gen::ShapeMesh empty;
+    std::string bytes, mime, why;
+    REQUIRE_OK(gen::shape_export(empty, "glb", &bytes, &mime, &why));
+    REQUIRE(bytes.size() >= 28);
+    uint32_t json_len = 0;
+    std::memcpy(&json_len, bytes.data() + 12, 4);
+    REQUIRE(20u + json_len <= bytes.size());
+    const std::string js(bytes.data() + 20, json_len);
+    CHECK(js.find("inf") == std::string::npos);
+    CHECK(js.find("null") == std::string::npos);
+    CHECK(js.find("\"min\":[0,0,0]") != std::string::npos ||
+          js.find("\"min\":[0.0,0.0,0.0]") != std::string::npos);
 }
 
 RAD_TEST_MAIN()

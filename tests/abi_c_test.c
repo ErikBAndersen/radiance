@@ -10,6 +10,7 @@
 #include "rad_encoding.h"
 #include "rad_format.h"
 #include "rad_gdn_anchor.h"
+#include "rad_gdp_anchor.h"
 #include "rad_kv_fp8.h"
 #include "rad_philox.h"
 #include "rad_planes.h"

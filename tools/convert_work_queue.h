@@ -24,7 +24,9 @@ int convert_run_queues(const std::vector<size_t>& gpu, const std::vector<size_t>
                                 : nh.fetch_add(1, std::memory_order_relaxed);
         return n < q.size() ? q[n] : none;
     };
+#ifdef _OPENMP
 #pragma omp parallel
+#endif
     {
 #ifdef _OPENMP
         const int team = omp_get_num_threads();

@@ -81,5 +81,22 @@ inline std::string session_label_of(const std::string& s) {
     return t.substr(0, cut);
 }
 
+/* Internal DOM-based entry points avoiding JSON dump + re-parse round-trips between API
+ * translation layers, infill, and the chat/completion parsers. */
+int parse_chat_request_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
+                            OaiRequest* out, ApiError* err);
+int parse_completion_request_json(const json& b, const OaiDeps& d, const OaiLimits& lim,
+                                  OaiRequest* out, ApiError* err, bool native = false);
+int anthropic_to_chat_json(const json& b, const OaiLimits& lim, json* chat,
+                           std::string* label, ApiError* err,
+                           bool* context_management = nullptr);
+int responses_to_chat_json(const json& b, const OaiLimits& lim, json* chat,
+                           std::string* echo, ApiError* err,
+                           std::map<std::string, std::pair<std::string, std::string>>* ns = nullptr);
+
+/* Direct JSON-value logprobs builders avoiding stringify + re-parse round-trips in server.cpp. */
+json logprobs_content_json(const LogprobEntry* e, size_t n);
+json logprobs_legacy_json(const LogprobEntry* e, size_t n, size_t offset);
+
 }  /* namespace server */
 }  /* namespace rad */
