@@ -60,6 +60,15 @@ extern "C" int  rad_dev_chain_enabled(void);
 extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* props);
 extern "C" int  rad_dev_chain_unfenced(void);
 extern "C" void rad_dev_chain_infer(int pays);
+/* Where the model's plugin measured a gain in decode only (RAD_CHAIN_DECODE): a pass that reads a
+ * prompt does not chain. Per engine, as rad_dev_chain_infer's answer, which resets it. */
+extern "C" void rad_dev_chain_decode_only(int on);
+/* The calling thread starts a pass (`reads_prompt`: it holds a prompt's rows) or ends one (0).
+ * Under rad_dev_chain_decode_only the launches of a pass that reads a prompt do not chain: each
+ * keeps its barrier bit and gets no record, so a chained form runs as the plain one does. A
+ * pass's recording is the same either way. */
+extern "C" void rad_dev_chain_pass(int reads_prompt);
+extern "C" int  rad_dev_chain_paused(void);
 
 /* One range of a ranged copy: `bytes` from source offset `src` to destination offset `dst`, all
  * three multiples of four. */

@@ -108,7 +108,8 @@ static inline int64_t rad_kv_row_elems(uint32_t dtype, int64_t head_dim) {
 enum {
     RAD_CHAIN_NONE   = 0,
     RAD_CHAIN_SPEC   = 1,   /* with a drafter decoding speculatively */
-    RAD_CHAIN_ALWAYS = 2    /* with or without one */
+    RAD_CHAIN_ALWAYS = 2,   /* with or without one */
+    RAD_CHAIN_DECODE = 3    /* with or without one, in passes that read no prompt */
 };
 
 typedef struct RadBuildCtx {
@@ -2284,7 +2285,9 @@ typedef struct RadArchProbe {
      * own prologue rather than behind the queue's barrier bit), a RAD_CHAIN_*. SPEC: its
      * speculative step is faster with them, and the core takes them on the AQL backend while a
      * drafter decodes speculatively. ALWAYS: its plain decode is faster too, and the core takes
-     * them with or without a drafter. Zero keeps them off: some models' plain decode measured
+     * them with or without a drafter. DECODE: so is its plain decode, but reading a prompt is
+     * slower, so a pass that reads one launches as if chaining were off.
+     * Zero keeps them off: some models' plain decode measured
      * slower chained, and a plugin that never measured them asks for nothing. */
     int32_t chain_pays;
     /* ---- appended in ABI 30 (KV streaming) */

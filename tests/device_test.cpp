@@ -155,6 +155,28 @@ TEST(chained_launches_follow_the_plugins_ask_on_the_aql_backend_only) {
     CHECK_EQ(rad_dev_chain_unfenced(), 0);
 }
 
+/* A model that chains in decode only (RAD_CHAIN_DECODE): the answer holds for the pass the thread
+ * runs, ends with it, and a later ask without it clears it. */
+TEST(chained_launches_stop_for_a_pass_that_reads_a_prompt) {
+    const bool aql = std::strcmp(rad::device_backend_name(), "aql") == 0;
+    rad_dev_chain_infer(1);
+    rad_dev_chain_pass(1);
+    CHECK_EQ(rad_dev_chain_paused(), 0);    /* the model chains in every pass */
+    rad_dev_chain_decode_only(1);
+    rad_dev_chain_pass(0);
+    CHECK_EQ(rad_dev_chain_paused(), 0);
+    rad_dev_chain_pass(1);
+    CHECK_EQ(rad_dev_chain_paused(), aql ? 1 : 0);
+    CHECK_EQ(rad_dev_chain_enabled(), aql ? 1 : 0);    /* rows keep their chained forms */
+    rad_dev_chain_pass(0);
+    CHECK_EQ(rad_dev_chain_paused(), 0);
+    rad_dev_chain_infer(1);
+    rad_dev_chain_pass(1);
+    CHECK_EQ(rad_dev_chain_paused(), 0);
+    rad_dev_chain_pass(0);
+    rad_dev_chain_infer(0);
+}
+
 /* A thread that launched before the last unload must resolve fresh kernel objects on reuse. */
 TEST(idle_card_reclaims_queues_and_reloads_kernel_code) {
     if (rad::device_is_host()) SKIP("requires hardware queues");

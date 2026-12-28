@@ -1687,11 +1687,14 @@ int dispatch(Stream* s, const KernelRec* k, dim3 g, dim3 b, void** args, size_t 
      * Never chain a dispatch that requires a system-scope release (e.g. non-local host/peer
      * memset/copy): rad_chain_done() only signals at agent scope and would let the next chained
      * kernel run before L2 flushes to host/peer memory. */
-    const bool chain = k->chained && rad_dev_chain_enabled() && s->chain_ctr && s->chain_ok &&
-                       n <= RAD_CHAIN_KARG_OFF && !(fence & kFenceReleaseSystem);
+    const bool can = k->chained && rad_dev_chain_enabled() && s->chain_ctr && s->chain_ok &&
+                     n <= RAD_CHAIN_KARG_OFF && !(fence & kFenceReleaseSystem);
+    /* A pass that may not chain (rad_dev_chain_pass) is recorded as one that may: a play decides
+     * again for the pass it serves. */
+    const bool chain = can && !rad_dev_chain_paused();
     if (k->chained) chain_record(s, slot, chain, s->chain_issued);
-    const bool bare = chain && chain_bare(s);
-    if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence, chain, bare);
+    const bool bare = can && chain_bare(s);
+    if (capturing()) tape_note_dispatch(s, p, setup, ka, n, fence, can, bare);
     /* Attach the ride after the tape copied the packet: a recorded packet carries no signal, and
      * a play attaches whichever ride is pending then (PlayRun::put). A ride signal may release an
      * SDMA copy (rad_xp_list) that bypasses L2, so flush L2 at system scope on ride release. */
@@ -1827,7 +1830,8 @@ struct PlayRun {
          * the tape's copy is shared by every play, and the next step's play may be written while
          * this one runs. */
         const bool chain = r.chain && tape && s->chain_ctr && s->chain_ok &&
-                           r.karg_len <= RAD_CHAIN_KARG_OFF && !(r.fence & kFenceReleaseSystem);
+                           r.karg_len <= RAD_CHAIN_KARG_OFF && !(r.fence & kFenceReleaseSystem) &&
+                           !rad_dev_chain_paused();
         const bool qkarg = tape && (tape->queue_kargs || (r.chain && r.karg_len <= RAD_CHAIN_KARG_OFF));
         /* A dispatch that depends on what precedes it; the rest overlap the packets in flight
          * (they touch nothing issued since the last dependent one). A plain overlap counts as

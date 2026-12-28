@@ -1234,6 +1234,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
 }
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
+    /* A decode step is about 700 launches, nearly all of which wait for the one before, and most
+     * kernels it uses have chained forms. A prompt's passes spend their time in a few large
+     * kernels and measured slower chained. */
+    out->chain_pays = RAD_CHAIN_DECODE;
     out->shape_probe_ok = 1;
     /* LiLiCorr proposes exactly its trained block less the anchor. */
     const char* da = rad_meta_gets(meta, "draft.architectures", "");

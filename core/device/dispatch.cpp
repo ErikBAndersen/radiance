@@ -1073,37 +1073,54 @@ extern "C" int64_t rad_dev_resident_scratch_bytes(const RadDeviceProps* p) {
  * form the engine can launch fences itself (RadKernelChainFn saying 2), which
  * rad_dev_chain_unfenced reads. */
 static std::mutex              g_chain_mu;
-static std::map<int, int>      g_chain_pays;    /* by owner: 0, 1, or 2 (their packets unacquired) */
+struct ChainAnswer {
+    int  pays        = 0;       /* 0, 1, or 2 (their packets unacquired) */
+    bool decode_only = false;   /* not in a pass that reads a prompt */
+};
+static std::map<int, ChainAnswer> g_chain_pays;    /* by owner */
 static std::atomic<uint64_t>   g_chain_gen{1};
 void rad_dev_chain_infer(int pays) {
     {
         std::lock_guard<std::mutex> lk(g_chain_mu);
-        g_chain_pays[rad::engine_owner()] = pays == 2 ? 2 : pays ? 1 : 0;
+        g_chain_pays[rad::engine_owner()] = ChainAnswer{ pays == 2 ? 2 : pays ? 1 : 0, false };
+    }
+    g_chain_gen.fetch_add(1, std::memory_order_release);
+}
+void rad_dev_chain_decode_only(int on) {
+    {
+        std::lock_guard<std::mutex> lk(g_chain_mu);
+        g_chain_pays[rad::engine_owner()].decode_only = on != 0;
     }
     g_chain_gen.fetch_add(1, std::memory_order_release);
 }
 /* The calling thread's engine's answer where the backend chains, else 0: asked on every launch,
  * so a thread keeps it until some answer changes. */
-static int chain_mode() {
-    thread_local uint64_t seen = 0;
-    thread_local int      owner = -1, mode = 0;
+static const ChainAnswer& chain_answer() {
+    thread_local uint64_t    seen = 0;
+    thread_local int         owner = -1;
+    thread_local ChainAnswer mode;
     const uint64_t gen = g_chain_gen.load(std::memory_order_acquire);
     const int      o = rad::engine_owner();
     if (seen != gen || owner != o) {
-        int pays = 0;
+        ChainAnswer a;
         {
             std::lock_guard<std::mutex> lk(g_chain_mu);
             const auto it = g_chain_pays.find(o);
-            if (it != g_chain_pays.end()) pays = it->second;
+            if (it != g_chain_pays.end()) a = it->second;
         }
-        mode = pays && std::strcmp(rad::device_backend_name(), "aql") == 0 ? pays : 0;
+        mode = a.pays && std::strcmp(rad::device_backend_name(), "aql") == 0 ? a : ChainAnswer{};
         seen = gen;
         owner = o;
     }
     return mode;
 }
-int rad_dev_chain_enabled(void)  { return chain_mode() != 0; }
-int rad_dev_chain_unfenced(void) { return chain_mode() == 2; }
+int rad_dev_chain_enabled(void)  { return chain_answer().pays != 0; }
+int rad_dev_chain_unfenced(void) { return chain_answer().pays == 2; }
+static thread_local bool t_chain_paused = false;
+void rad_dev_chain_pass(int reads_prompt) {
+    t_chain_paused = reads_prompt != 0 && chain_answer().decode_only;
+}
+int  rad_dev_chain_paused(void)  { return t_chain_paused ? 1 : 0; }
 
 int  rad_event_elapsed_ms(RadEvent a, RadEvent b, float* out) {
     return dev()->event_elapsed_ms(a, b, out);

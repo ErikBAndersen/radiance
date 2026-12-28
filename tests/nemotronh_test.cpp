@@ -513,6 +513,7 @@ TEST(nemotronh_probe_names_lilicorrs_depth) {
     REQUIRE_EQ(nemotronh::probe(&meta, &pr), RAD_OK);
     CHECK_EQ(pr.draft_depth, 7);
     CHECK_EQ(pr.draft_depth_fixed, 1);
+    CHECK_EQ(pr.chain_pays, (int)RAD_CHAIN_DECODE);    /* faster writing, slower reading */
 }
 
 /* An int8 trunk: with the trunk linears stored int8 (a bf16 scale a [1 x 128]) and the routed
