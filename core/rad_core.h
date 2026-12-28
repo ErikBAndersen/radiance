@@ -619,6 +619,9 @@ public:
      * a VRAM cache and an image filter's convolution over its arena are the cases that matter.
      * Shared by the engine's startup refusal and the tools that count holes. */
     std::vector<const Miss*> device_holes(bool host_backend) const;
+    /* One of them as a line: Miss::line and, where a host kernel does exist, why it cannot stand
+     * in. The engine's startup refusal and rad-convert's warning both print it. */
+    std::string hole_line(const Miss& m) const;
 
     /* One per kernel instantiation that rad-tune would benchmark (spec §15). `info` is the
      * kernel's row, so the tuner can read the RadTunable axes, their legal values and the validity

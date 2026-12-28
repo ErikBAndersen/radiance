@@ -112,24 +112,12 @@ static MissReport miss_report(const Program& p, bool host_backend) {
     std::map<std::string, std::string>    host_spans;  /* op -> "M <= 64, M in (64, 512]" */
 
     const std::vector<const Program::Miss*> holes = p.device_holes(host_backend);
-    std::set<std::pair<int32_t, std::string>> no_host;   /* (instance, band) with no host kernel */
-    for (const Program::Miss& m : p.misses)
-        if (m.domain == RAD_DOMAIN_HOST) no_host.emplace(m.index, m.span);
     for (const Program::Miss* m : holes) {
         long long exact = 1;
         if (m->index > 0 && (size_t)m->index < p.ops.size() &&
             p.ops[(size_t)m->index].base.get_i("exact", &exact) && exact == 0)
             r.lossy_wire = true;
-        r.device.push_back(m->line());
-        if (!no_host.count(std::make_pair(m->index, m->span))) {
-            const bool weightless = m->index > 0 && (size_t)m->index < p.ops.size() &&
-                                    p.ops[(size_t)m->index].weights.empty();
-            r.device.back() += weightless
-                ? " (its host kernel cannot stand in: the op has no weights for the planner to "
-                  "place on the host)"
-                : " (its host kernel cannot stand in: the op reads or writes buffers in the "
-                  "card's memory, which the host cannot reach)";
-        }
+        r.device.push_back(p.hole_line(*m));
     }
 
     std::vector<std::string> host_only_ops;

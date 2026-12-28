@@ -1229,6 +1229,31 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    /* What a card would miss, by the rule the engine starts by (Program::device_holes): one hole
+     * and the server does not start. Asked as for a card whether or not one is visible here:
+     * without one every host kernel stands in, and the container may be served elsewhere. Not a
+     * refusal, because the host backend serves such a container. */
+    {
+        bool card_library = false;
+        for (size_t i = 1; i < prog.ops.size() && !card_library; ++i)
+            for (const Band& bd : prog.ops[i].bands)
+                if (bd.dom[RAD_DOMAIN_DEVICE]) card_library = true;
+        const std::vector<const Program::Miss*> holes = prog.device_holes(false);
+        if (!card_library) {
+            RAD_INFO("no kernel library loaded here has a card kernel for this model, so what a "
+                     "card can read is not checked");
+        } else if (!holes.empty()) {
+            RAD_WARN("%zu device band(s) resolved to no kernel in the libraries loaded here: a "
+                     "server on a card would not start with this container (checked at "
+                     "--max-num-batched-tokens %lld and --kv-cache-dtype %s):", holes.size(),
+                     (long long)prog.ctx.max_tok, width_name(prog.ctx.kv_dtype));
+            const size_t shown = std::min<size_t>(holes.size(), 8);
+            for (size_t i = 0; i < shown; ++i)
+                RAD_WARN("    %s", prog.hole_line(*holes[i]).c_str());
+            if (shown < holes.size()) RAD_WARN("    ... and %zu more", holes.size() - shown);
+        }
+    }
+
     /* ---------------------------------------------------------------- the plan */
     /* Every logical weight a declaration takes, once, with the group the declarations give it. */
     int bad = 0;

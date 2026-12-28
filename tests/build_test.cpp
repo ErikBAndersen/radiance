@@ -783,6 +783,14 @@ TEST(a_device_hole_is_decided_per_instance) {
     q.misses.push_back(miss(1, RAD_DOMAIN_DEVICE));
     CHECK_EQ((int)q.device_holes(false).size(), 1);
     CHECK_EQ((int)q.device_holes(true).size(), 0);    /* the host backend's arena is host memory */
+
+    /* The line that names a hole: where a host kernel exists, it says why that one cannot stand in;
+     * where none does, it is the miss alone. */
+    const std::string pinned = q.hole_line(*q.device_holes(false)[0]);
+    CHECK(has(pinned, "no kernel matched"));
+    CHECK(has(pinned, "buffers in the card's memory"));
+    CHECK(has(p.hole_line(p.misses[1]), "the op has no weights"));
+    CHECK_EQ(p.hole_line(p.misses[0]), p.misses[0].line());
 }
 
 /* ================================================================== init, after the whole graph */

@@ -1372,6 +1372,51 @@ TEST(plan_only_writes_nothing) {
     CHECK(!exists(d / "p.rad"));
 }
 
+/* A weight in a form the host kernels read and no card's does, taken by an op that works on the
+ * card's memory: a server on a card refuses to start with such a container. The plan says so, with
+ * the op, the weight and why the host kernel cannot stand in, and writes nothing under --plan-only.
+ * The form here is a trellis run (tcq_rows) that leaves a short last one. */
+TEST(a_form_no_card_kernel_reads_is_warned_about_at_planning) {
+    if (!exists(std::string(RAD_E2E_HOME) + "/kernels/libr4d.so"))
+        SKIP("no card kernel library in %s/kernels", RAD_E2E_HOME);
+    tiny::TempDir d("convert_hole");
+    const std::string ck = d / "llama", recipe = d / "t.recipe";
+    tiny::Llama s;
+    s.hidden = 256;
+    s.kv_heads = 1;   /* four heads to one: a card has no attention kernel for 64-wide heads at two */
+    s.ffn = 384;      /* gate and up in one weight: 768 rows */
+    REQUIRE(mkdir(ck.c_str(), 0755) == 0);
+    REQUIRE(tiny::write_llama(ck, s));
+    auto plan = [&](const char* rows) {
+        std::string log;
+        const std::string rule = std::string("blk.*.ffn_gate_up.weight gptq codes=u4 tcq=16 "
+            "tcq_code=mad tcq_rows=") + rows + " block=1x* scale=f32 transform=fwht128\n";
+        CHECK(tiny::write_text(recipe, rule + tiny::kLlamaI8Recipe));   /* the first match wins */
+        CHECK_EQ(convert(ck, { "-o", d / "t.rad", "--recipe", recipe, "--plan-only" }, &log), 0);
+        CHECK(!exists(d / "t.rad"));
+        return log;
+    };
+    const std::string log = plan("512");
+    const bool named = has(log, "a server on a card would not start with this container") &&
+                       has(log, "does not read 'blk.0.ffn_gate_up.weight'") &&
+                       has(log, "its host kernel cannot stand in");
+    if (!named) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    CHECK(named);
+    CHECK(!has(plan("256"), "would not start"));
+}
+
+/* A run whose kernel libraries are all the host's has nothing to say about a card. */
+TEST(a_plan_over_host_kernels_alone_says_a_card_is_not_checked) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_host");
+    std::string log;
+    CHECK_EQ(convert(w.ckpt, { "-o", d / "p.rad", "--recipe", w.recipe, "--plan-only",
+                               "--kernels", "ref" }, &log), 0);
+    CHECK(has(log, "what a card can read is not checked"));
+    CHECK(!has(log, "would not start"));
+}
+
 /* The plan's summary counts a `cast` rule apart from the quantisers': a cast changes a weight's
  * dtype and none of its values. Adding a cast rule for the norms leaves the quantised count where
  * it was, and the weights it takes move from "kept as the checkpoint holds them" to "cast". */

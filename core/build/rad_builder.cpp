@@ -66,6 +66,20 @@ std::vector<const Program::Miss*> Program::device_holes(bool host_backend) const
     return out;
 }
 
+std::string Program::hole_line(const Miss& m) const {
+    std::string s = m.line();
+    for (const Miss& o : misses)
+        if (o.domain == RAD_DOMAIN_HOST && o.index == m.index && o.span == m.span) return s;
+    const bool weightless = m.index > 0 && (size_t)m.index < ops.size() &&
+                            ops[(size_t)m.index].weights.empty();
+    s += weightless
+        ? " (its host kernel cannot stand in: the op has no weights for the planner to "
+          "place on the host)"
+        : " (its host kernel cannot stand in: the op reads or writes buffers in the "
+          "card's memory, which the host cannot reach)";
+    return s;
+}
+
 const char* bld_access_name(int a) {
     switch (a) {
         case RAD_ACCESS_PER_TOKEN:   return "per-token";
