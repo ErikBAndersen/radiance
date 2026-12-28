@@ -64,23 +64,35 @@ AVX_KERNEL(router_topk) {
     for (int64_t m = 0; m < M; ++m) {
         float* buf = scratch_f32((size_t)n_expert);
         const float* v = in_row(lg, rowoff(lg, m, n_expert), n_expert, buf);
-        const float mx = row_max(v, n_expert);
+        float mx = -INFINITY;
+        for (int64_t e = 0; e < n_expert; ++e)
+            if (std::isnan(v[e]) || v[e] > mx) mx = v[e];
+        auto wt = [mx](float x) -> float {
+            if (std::isnan(mx)) return mx;
+            if (x == -INFINITY) return 0.0f;
+            if (std::isinf(mx)) return x == mx ? 1.0f : 0.0f;
+            return sc_exp(x - mx);
+        };
         float sum = 0.0f;
-        for (int64_t e = 0; e < n_expert; ++e) sum += sc_exp(v[e] - mx);
-        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+        for (int64_t e = 0; e < n_expert; ++e) sum += wt(v[e]);
+        const float inv = sum == 0.0f ? 0.0f : 1.0f / sum;
 
         float pv = INFINITY;
         int64_t pi = -1, kept = 0;
         float wsum = 0.0f;
         for (int64_t r = 0; r < top_k; ++r) {
             if (!topk_next_f32(v, n_expert, &pv, &pi)) break;
-            const float p = sc_exp(pv - mx) * inv;
+            const float p = wt(pv) * inv;
             st_int_dt(ids->dtype, ids->data, rowoff(ids, m, top_k) + r * laststride(ids), pi);
             stt(w, rowoff(w, m, top_k) + r * laststride(w), p);
             wsum += p;
             ++kept;
         }
-        if (norm && wsum > 0.0f) {
+        for (int64_t r = kept; r < top_k; ++r) {
+            st_int_dt(ids->dtype, ids->data, rowoff(ids, m, top_k) + r * laststride(ids), -1);
+            stt(w, rowoff(w, m, top_k) + r * laststride(w), 0.0f);
+        }
+        if (norm && wsum != 0.0f) {
             const float n2 = 1.0f / wsum;
             for (int64_t r = 0; r < kept; ++r) {
                 const int64_t off = rowoff(w, m, top_k) + r * laststride(w);
@@ -602,7 +614,7 @@ struct CbCall {
     int64_t Nq[4] = {}, Kq[4] = {};
     int     nc = 2, skip = -1;
     int64_t parts = 1, n_expert = 0, top_k = 1, N = 0, K = 0, T = 0, AR = 0, y_rs = 0, y_cs = 1;
-    bool    sorted_a = false;
+    bool    sorted_a = false, no_zero_tail = false;
     Mat     ma{};
     Scales  SA{};
 };
@@ -886,6 +898,7 @@ static int moe_codebook(const CbCall& c) {
      * call and are left untouched; rows at or past off[ne] are zeroed. */
     const int64_t row_lo = ldi(c.off, offlin(c.off, 0));
     const int64_t row_hi = ldi(c.off, offlin(c.off, ne));
+    if (row_lo < 0) return RAD_E_SHAPE;
     std::memset(used, 0, (size_t)AR);
     {
         int64_t e = 0;
@@ -913,7 +926,7 @@ static int moe_codebook(const CbCall& c) {
     const int64_t fy = c.N / c.parts;
     AVX_PARALLEL_FOR_IF(T * c.N >= AVX_PAR_MIN)
     for (int64_t i = 0; i < T; ++i) {
-        if (i < row_lo) continue;
+        if (i < row_lo || (c.no_zero_tail && i >= row_hi)) continue;
         const int64_t fc = (atok[i] < 0 || aexp[i] < 0) ? 0 : ex[aexp[i]].n / c.parts;
         for (int64_t pp = 0; fc < fy && pp < c.parts; ++pp)
             for (int64_t n = pp * fy + fc; n < (pp + 1) * fy; ++n)
@@ -961,7 +974,7 @@ static int moe_codebook(const CbCall& c) {
  * be invisible to a checker that sizes the operand one way. */
 static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
     const int n_opd = quant ? (ncls == 4 ? 13 : ncls == 1 ? 7 : 9) : 5;
-    if (!rad_args_have(a, n_opd)) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < n_opd) return RAD_E_INVAL;
     const RadTensor* A = &a->t[0];
     const RadTensor* as_ = quant ? rad_arg_in(a, 1) : nullptr;
     const RadTensor* W = &a->t[quant ? 2 : 1];
@@ -982,6 +995,9 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
                                 quant && nc == 4 ? &a->t[10] : W };
     const RadTensor* wsq[4] = { ws_, ws1_, quant && nc == 4 ? rad_arg_in(a, 9) : nullptr,
                                 quant && nc == 4 ? rad_arg_in(a, 11) : nullptr };
+    if (!A->data || !W->data || !sorted->data || !off->data || !Y->data) return RAD_E_INVAL;
+    for (int q = 1; q < nc; ++q)
+        if (!Wq[q]->data) return RAD_E_INVAL;
 
     const char* ord = p_str(a, "a_order", "token");
     const bool sorted_a = ord && std::strcmp(ord, "sorted") == 0;
@@ -1025,10 +1041,14 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
     /* The activation's scales are per `a_group` of K where the caller states one (an int8
      * activation at one scale per 256 against experts scaled per 128), else per `group`. */
     const int64_t gp = p_int(a, "a_group", p_int(a, "group", 0));
-    if (quant && gp > 0 && SA.p && SA.group != gp) return RAD_E_SHAPE;
+    if (quant && gp > 0 && SA.p) {
+        const int64_t sg = SA.group > 0 ? SA.group : K;
+        if ((K + sg - 1) / sg != (K + gp - 1) / gp) return RAD_E_SHAPE;
+    }
 
     const int64_t y_rs = row_stride(Y, N);
     const int64_t y_cs = Y->rank >= 2 ? Y->stride[Y->rank - 1] : 1;
+    const bool no_zero_tail = p_int(a, "no_zero_tail", 0) != 0;
 
     /* u4 or u5 codes are the codebook experts' joined form, which only their own path reads. */
     if (quant && (Wq[0]->dtype == RAD_U4 || Wq[0]->dtype == RAD_U5)) {
@@ -1040,6 +1060,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         c.nc = nc; c.skip = skip; c.parts = parts; c.n_expert = n_expert; c.top_k = top_k;
         c.N = N; c.K = K; c.T = T; c.AR = AR; c.y_rs = y_rs; c.y_cs = y_cs;
         c.sorted_a = sorted_a;
+        c.no_zero_tail = no_zero_tail;
         c.ma = ma; c.SA = SA;
         return moe_codebook(c);
     }
@@ -1105,6 +1126,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
      * split call and are left untouched; rows at or past off[n_expert] are zeroed. */
     const int64_t row_lo = ldi(off, offlin(off, 0));
     const int64_t row_hi = ldi(off, offlin(off, n_expert));
+    if (row_lo < 0) return RAD_E_SHAPE;
     for (int64_t i = 0; i < T; ++i) {
         if (i < row_lo || i >= row_hi) { atok[i] = -1; continue; }
         const int64_t flat = ldi(sorted, offlin(sorted, i));
@@ -1156,7 +1178,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
             gemm_tile_f32_jobs(ma, atok, T, sap, jobs.data(), (int64_t)jobs.size(), Y, N)) {
             AVX_PARALLEL_FOR_IF(T * N >= AVX_PAR_MIN)
             for (int64_t i = 0; i < T; ++i) {
-                if (i < row_lo) continue;
+                if (i < row_lo || (no_zero_tail && i >= row_hi)) continue;
                 const int64_t fc = (atok[i] < 0 || aexp[i] < 0) ? 0 : Nq[(int)(aexp[i] % nc)] / parts;
                 if (fc >= fy) continue;
                 for (int64_t pp = 0; pp < parts; ++pp)
@@ -1185,7 +1207,7 @@ static int moe_gemm_impl(const RadArgs* a, bool quant, int ncls = 2) {
         int64_t packed_e = -1;
         const int64_t pp = n / fy, j = n - pp * fy;
         for (int64_t i = 0; i < T; ++i) {
-            if (i < row_lo) continue;
+            if (i < row_lo || (no_zero_tail && i >= row_hi)) continue;
             if (atok[i] < 0 || aexp[i] < 0) { stt(Y, i * y_rs + n * y_cs, 0.0f); continue; }
             const int64_t e = aexp[i];
             const int q = (int)(e % nc);
@@ -1275,7 +1297,7 @@ AVX_KERNEL(moe_gemm_q_relu2_fp8) {
         const uint16_t* yr = Y + (size_t)r * (size_t)N;
         for (int64_t j = 0; j < N; ++j) {
             const float x = rad_bf16_to_f32(yr[(size_t)j]);
-            float t = limit * std::tanh(x / limit);
+            float t = limit * sc_tanh(x / limit);
             if (round) t = rad_bf16_to_f32(rad_f32_to_bf16(t));
             if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
             row[j] = rad_bf16_to_f32(rad_f32_to_bf16(t * t));
@@ -1297,7 +1319,6 @@ AVX_KERNEL(moe_gather) {
     const RadTensor *ye = &a->t[0], *ew = &a->t[1], *sorted = &a->t[2], *Y = &a->t[5];
     /* Optional shared-expert fold: y = narrow(shared * act(gate)) + narrow(gathered). Both
      * operands or neither, as in libref. */
-    if (!ye->data || !ew->data || !sorted->data || !Y->data) return RAD_E_INVAL;
     const RadTensor *sh = rad_arg_in(a, 3), *sg = rad_arg_in(a, 4);
     if ((sh != nullptr) != (sg != nullptr)) return RAD_E_INVAL;
     const char* act = p_str(a, "act", "none");
@@ -1309,6 +1330,7 @@ AVX_KERNEL(moe_gather) {
     const int64_t M = numel(Y) / n;
     const int64_t T = M * top_k;
     if (M <= 0 || numel(sorted) < T || numel(ew) < T || numel(ye) < T * n) return RAD_E_SHAPE;
+    if (sh && (numel(sh) < M * n || numel(sg) < M)) return RAD_E_SHAPE;
 
     int32_t* inv = (int32_t*)scratch_raw((size_t)T * sizeof(int32_t) + 64);
     for (int64_t i = 0; i < T; ++i) inv[i] = -1;
@@ -1317,13 +1339,10 @@ AVX_KERNEL(moe_gather) {
         if (f >= 0 && f < T) inv[f] = (int32_t)i;
     }
 
-    const int64_t ye_rs = ye->rank >= 2 ? ye->stride[ye->rank - 2] : n;
-    const int64_t ye_cs = ye->rank >= 2 ? ye->stride[ye->rank - 1] : 1;
-    /* libref's Y addressing for the fold: stride[rank-2] / stride[rank-1], rather than out_row's
-     * rowoff/laststride. They agree for rank-2 [M, n]; this matches the reference for higher
-     * ranks too. */
-    const int64_t y_rs = Y->rank >= 2 ? Y->stride[Y->rank - 2] : n;
-    const int64_t y_cs = Y->rank >= 2 ? Y->stride[Y->rank - 1] : 1;
+    const int64_t ye_rs = row_stride(ye, n);
+    const int64_t ye_cs = laststride(ye);
+    const int64_t y_rs  = row_stride(Y, n);
+    const int64_t y_cs  = laststride(Y);
 
     AVX_PARALLEL_FOR_IF(M * n * top_k >= AVX_PAR_MIN)
     for (int64_t t = 0; t < M; ++t) {
@@ -1355,7 +1374,7 @@ AVX_KERNEL(moe_gather) {
         /* The unfused pair's roundings, in libref's order: store the gathered row into Y, store
          * the shared product into Y, store their sum. The per-token gate uses libm's expf, as the
          * oracle does. */
-        const float v0 = ldt(sg, t * laststride(sg));
+        const float v0 = ldt(sg, offlin(sg, t));
         const float gate = sig ? 1.0f / (1.0f + sc_exp(-v0)) : v0;
         const int64_t shb = rowoff(sh, t, n), shs = laststride(sh);
         for (int64_t c = 0; c < n; ++c) {
@@ -1430,7 +1449,7 @@ AVX_KERNEL(logit_rerank) {
         for (int64_t o = 0; o < R; ++o) {
             int64_t best = -1;
             for (int64_t c = 0; c < R; ++c) {
-                if (used[c] || id[c] < 0) continue;
+                if (used[c] || id[c] < 0 || std::isnan(sc[c])) continue;
                 if (best < 0 || sc[c] > sc[best] ||
                     (sc[c] == sc[best] && id[c] < id[best])) best = c;
             }
@@ -1531,6 +1550,7 @@ AVX_KERNEL(row_topk_merge) {
                 std::memcpy(&id, row + c * 2, sizeof id);
                 if (id < 0) continue;                      /* pad */
                 const float v = row[c * 2 + 1];
+                if (std::isnan(v)) continue;
                 if (best < 0 || v > bv || (v == bv && id < bid)) { best = c; bv = v; bid = id; }
             }
             if (best >= 0) used[best] = 1;
@@ -1566,6 +1586,7 @@ AVX_KERNEL(pair_argmax) {
             std::memcpy(&id, pf + offlin(p, (m * n + j) * 2), sizeof id);
             if (id < 0) continue;                          /* pad */
             const float v = pf[offlin(p, (m * n + j) * 2 + 1)];
+            if (std::isnan(v)) continue;
             if (bid < 0 || v > bv || (v == bv && id < bid)) { bid = id; bv = v; }
         }
         st_int_dt(idx->dtype, idx->data, offlin(idx, m), bid);

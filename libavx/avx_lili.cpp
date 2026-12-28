@@ -14,7 +14,7 @@ using namespace avx;
 
 /* ------------------------------------------------------------------ lili_cand */
 AVX_KERNEL(lili_cand) {
-    if (a->n_t < 11) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 11) return RAD_E_INVAL;
     for (int i = 0; i < 11; ++i) if (!a->t[i].data) return RAD_E_INVAL;
     const RadTensor *st = &a->t[0], *pas = &a->t[1], *lnw = &a->t[2], *lnb = &a->t[3];
     const RadTensor *upw = &a->t[4], *upb = &a->t[5], *slot = &a->t[6], *rank = &a->t[7];
@@ -23,7 +23,7 @@ AVX_KERNEL(lili_cand) {
     const int64_t n = p_int(a, "n", 0);
     const float eps = p_f32(a, "eps", 1e-5f);
     const int64_t rk = p_int(a, "row_k", k);
-    if (k < 2 || k > 64 || rk < k || world < 1 || world > 16 || steps < 1 || n <= 0)
+    if (k < 2 || k > 64 || rk < k || world < 1 || steps < 1 || n <= 0)
         return RAD_E_SHAPE;
     const int64_t w = 2 + 2 * rk;
     const int64_t M = rows_of(st, world * w);
@@ -36,11 +36,13 @@ AVX_KERNEL(lili_cand) {
     if (cand->dtype != RAD_I32) return RAD_E_DTYPE;
 
     /* The up projection widened once: [n, 5] and its bias. */
-    std::vector<float> uw((size_t)(n * 5)), ub((size_t)n);
-    for (int64_t i = 0; i < n * 5; ++i) uw[(size_t)i] = ldt(upw, i);
-    for (int64_t i = 0; i < n; ++i) ub[(size_t)i] = ldt(upb, i);
+    float* tabs = (float*)scratch_raw((size_t)(n * 6 + 16) * sizeof(float));
+    float* uw = tabs;
+    float* ub = tabs + n * 5;
+    for (int64_t i = 0; i < n * 5; ++i) uw[i] = ldt(upw, offlin(upw, i));
+    for (int64_t i = 0; i < n; ++i) ub[i] = ldt(upb, offlin(upb, i));
     float lw[5], lb[5];
-    for (int i = 0; i < 5; ++i) { lw[i] = ldt(lnw, i); lb[i] = ldt(lnb, i); }
+    for (int i = 0; i < 5; ++i) { lw[i] = ldt(lnw, offlin(lnw, i)); lb[i] = ldt(lnb, offlin(lnb, i)); }
 
     AVX_PARALLEL_FOR_IF(M >= 2)
     for (int64_t m = 0; m < M; ++m) {
@@ -52,31 +54,35 @@ AVX_KERNEL(lili_cand) {
         for (int64_t r = 0; r < world; ++r)
             if (S(r, 0) > -INFINITY) sum += (double)S(r, 1) * std::exp((double)S(r, 0) - mx);
         const double lse = (double)mx + std::log(sum);
-        /* A world-way merge of lists sorted by value, ties to the lower id. */
+        /* Gather and sort all pairs matching libref, handling unsorted shards and NaNs. */
+        static thread_local std::vector<std::pair<float, int64_t>> all;
+        all.clear();
+        all.reserve((size_t)(world * k));
+        for (int64_t r = 0; r < world; ++r)
+            for (int64_t j = 0; j < k; ++j) {
+                const float idf = S(r, 2 + 2 * j);
+                if (!std::isfinite(idf) || idf < 0.0f || idf > 2147483647.0f) continue;
+                all.push_back({ S(r, 3 + 2 * j), (int64_t)idf });
+            }
+        std::sort(all.begin(), all.end(), [](const auto& x, const auto& y) {
+            const bool nx = std::isnan(x.first), ny = std::isnan(y.first);
+            if (nx != ny) return !nx;
+            if (nx) return x.second < y.second;
+            return x.first > y.first || (x.first == y.first && x.second < y.second);
+        });
         float lp[64];
         int64_t ids[64];
-        int64_t at[16] = {};
         for (int64_t j = 0; j < k; ++j) {
-            int64_t br = -1;
-            float bv = 0.0f;
-            int64_t bid = 0;
-            for (int64_t r = 0; r < world; ++r) {
-                while (at[r] < k && (int64_t)S(r, 2 + 2 * at[r]) < 0) ++at[r];
-                if (at[r] >= k) continue;
-                const float v = S(r, 3 + 2 * at[r]);
-                const int64_t id = (int64_t)S(r, 2 + 2 * at[r]);
-                if (br < 0 || v > bv || (v == bv && id < bid)) { br = r; bv = v; bid = id; }
-            }
-            ids[j] = br < 0 ? 0 : bid;
-            lp[j] = br < 0 ? -1e4f : (float)((double)bv - lse);
-            if (br >= 0) ++at[br];
+            const bool have_j = j < (int64_t)all.size();
+            ids[j] = have_j ? all[(size_t)j].second : 0;
+            lp[j] = have_j ? (float)((double)all[(size_t)j].first - lse) : -1e4f;
             ((int32_t*)cand->data)[rowoff(cand, m, k) + j * laststride(cand)] = (int32_t)ids[j];
         }
         const int64_t s = m % steps;
         const int64_t pb = rowoff(pas, m, n), ps = laststride(pas);
         const int64_t slb = rowoff(slot, s, n), sls = laststride(slot);
         for (int64_t j = 0; j < k; ++j) {
-            const float f[5] = { lp[j], std::exp(lp[j]), lp[j] - lp[0],
+            const float f[5] = { lp[j], sc_exp(lp[j]), lp[j] - lp[0],
                                  (float)j / (float)(k - 1), j == 0 ? 1.0f : 0.0f };
             float mean = 0.0f;
             for (int i = 0; i < 5; ++i) mean += f[i];
@@ -92,9 +98,9 @@ AVX_KERNEL(lili_cand) {
             const int64_t bb = rowoff(bo, row, n), bs = laststride(bo);
             const int64_t rb = rowoff(rank, j, n), rks = laststride(rank);
             for (int64_t c = 0; c < n; ++c) {
-                float u = ub[(size_t)c];
-                for (int i = 0; i < 5; ++i) u += uw[(size_t)(c * 5 + i)] * y[i];
-                stt(fo, fb + c * fs, u / (1.0f + std::exp(-u)));
+                float u = ub[c];
+                for (int i = 0; i < 5; ++i) u += uw[c * 5 + i] * y[i];
+                stt(fo, fb + c * fs, u / (1.0f + sc_exp(-u)));
                 stt(bo, bb + c * bs,
                     ldt(pas, pb + c * ps) + ldt(slot, slb + c * sls) + ldt(rank, rb + c * rks));
             }
@@ -133,7 +139,7 @@ AVX_KERNEL(lili_attn) {
                 V[i * hd + d] = ldt(qkv, b + (2 * n + h * hd + d) * qs);
             }
         }
-        const float sm = ldt(same, h);
+        const float sm = ldt(same, offlin(same, h));
         const int64_t relb = rowoff(rel, h, rw), rels = laststride(rel);
         for (int64_t i = 0; i < L; ++i) {
             const int64_t si = i / k;
@@ -148,12 +154,16 @@ AVX_KERNEL(lili_attn) {
                 mx = std::max(mx, sc[j]);
             }
             float sum = 0.0f;
-            for (int64_t j = 0; j < L; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
+            for (int64_t j = 0; j < L; ++j) {
+                sc[j] = mx > -INFINITY ? sc_exp(sc[j] - mx) : 0.0f;
+                sum += sc[j];
+            }
+            const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
             const int64_t ob = rowoff(o, q0 + i, n) + h * hd * os;
             for (int64_t d = 0; d < hd; ++d) {
                 float acc = 0.0f;
                 for (int64_t j = 0; j < L; ++j) acc += sc[j] * V[j * hd + d];
-                stt(o, ob + d * os, acc / sum);
+                stt(o, ob + d * os, acc * inv);
             }
         }
     }
@@ -237,7 +247,7 @@ AVX_KERNEL(lili_walk) {
             prev = best;
         }
         if (sco)
-            for (int64_t e = 0; e < R * k; ++e) stt(sco, m * R * k + e, sc[e]);
+            for (int64_t e = 0; e < R * k; ++e) stt(sco, offlin(sco, m * R * k + e), sc[e]);
     }
     return RAD_OK;
 }

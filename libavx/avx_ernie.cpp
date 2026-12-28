@@ -118,6 +118,7 @@ bool index_cache_ok(const RadTensor& c, int64_t n, int64_t bs) {
 
 /* Smallest power of two >= x (x >= 0, finite) from its IEEE-754 bits. */
 inline float dsa_ceil_pow2_bits(float x) {
+    if (!(x > 0.0f) || !std::isfinite(x)) return x;
     uint32_t u;
     std::memcpy(&u, &x, 4);
     u = (u + 0x7FFFFFu) & 0x7F800000u;
@@ -619,20 +620,25 @@ AVX_KERNEL(hca_attn) {
         row_to_f32(q->dtype, byte_at(q->data, q->dtype, r * q_rs + h * q_hs), qv, D);
 
         /* Visible keys: compressed blocks first, then the raw window (libref's order). */
-        std::vector<int64_t> off;
-        std::vector<float> scores;
-        std::vector<uint8_t> is_raw;
+        static thread_local std::vector<int64_t> off;
+        static thread_local std::vector<float> scores;
+        static thread_local std::vector<uint8_t> is_raw;
+        off.clear();
+        scores.clear();
+        is_raw.clear();
         const size_t cap = (size_t)(n_c + std::max<int64_t>(0, w_hi - w_lo));
-        off.reserve(cap);
-        scores.reserve(cap);
-        is_raw.reserve(cap);
+        if (off.capacity() < cap) {
+            off.reserve(cap);
+            scores.reserve(cap);
+            is_raw.reserve(cap);
+        }
         float mx = -std::numeric_limits<float>::infinity();
         for (int64_t j = 0; j < n_c; ++j) {
             const int64_t p = ldi(comp_bt, s * cbt_rs + j * cbt_cs);
             if (p < 0 || p >= comp_pages) continue;
             const int64_t kb = p * comp_ps;
             const float sc = vdot(qv, run_f32(comp_kv, kb, D, kv), D) * scale;
-            if (sc > mx) mx = sc;
+            if (std::isnan(sc) || sc > mx) mx = sc;
             off.push_back(kb);
             scores.push_back(sc);
             is_raw.push_back(0);
@@ -643,7 +649,7 @@ AVX_KERNEL(hca_attn) {
             if (p < 0 || p >= raw_pages) continue;
             const int64_t kb = p * raw_ps + (j % bs) * raw_ts;
             const float sc = vdot(qv, run_f32(raw_kv, kb, D, kv), D) * scale;
-            if (sc > mx) mx = sc;
+            if (std::isnan(sc) || sc > mx) mx = sc;
             off.push_back(kb);
             scores.push_back(sc);
             is_raw.push_back(1);
@@ -653,15 +659,24 @@ AVX_KERNEL(hca_attn) {
             continue;
         }
         const float sk = ldt(sinks, h * sink_ds);
-        if (sk > mx) mx = sk;
-        float den = sc_exp(sk - mx);
+        if (std::isnan(sk) || sk > mx) mx = sk;
+        auto weight_of = [mx](float x) -> float {
+            if (std::isnan(mx)) return mx;
+            if (mx == -INFINITY) return 0.0f;
+            if (std::isinf(mx)) return x == mx ? 1.0f : 0.0f;
+            return sc_exp(x - mx);
+        };
+        float den = weight_of(sk);
         for (size_t k = 0; k < off.size(); ++k) {
-            const float wgt = sc_exp(scores[k] - mx);
+            const float wgt = weight_of(scores[k]);
             den += wgt;
             vaxpy(acc, wgt, run_f32(is_raw[k] ? raw_kv : comp_kv, off[k], D, kv), D);
         }
-        const float inv_den = 1.0f / den;
-        for (int64_t d = 0; d < D; ++d) acc[d] *= inv_den;
+        const float inv_den = (den == 0.0f) ? 0.0f : 1.0f / den;
+        const vf vi = vf_set1(inv_den);
+        int64_t d = 0;
+        for (; d + VF_N <= D; d += VF_N) vf_storeu(acc + d, vf_mul(vf_loadu(acc + d), vi));
+        for (; d < D; ++d) acc[d] *= inv_den;
         row_from_f32(out->dtype, acc, (void*)byte_at(out->data, out->dtype, obase), D);
     }
     return RAD_OK;
@@ -770,10 +785,12 @@ AVX_KERNEL(dsa_index_store) {
         }
 
         const float sc = dsa_ceil_pow2_bits(amax / 448.0f);
-        const float inv = sc == 0.0f ? 0.0f : 1.0f / sc;
+        const float inv = (sc > 0.0f && std::isfinite(sc)) ? 1.0f / sc : 0.0f;
         uint8_t* dst = (uint8_t*)cache->data + (slot / bs) * cp + (slot % bs) * ct;
-        for (int64_t i = 0; i < n; ++i)
-            dst[i] = rad_f32_to_fp8e4m3(std::clamp(row[i] * inv, -448.0f, 448.0f));
+        for (int64_t i = 0; i < n; ++i) {
+            const float qv = row[i] * inv;
+            dst[i] = rad_f32_to_fp8e4m3(std::isnan(qv) ? qv : std::clamp(qv, -448.0f, 448.0f));
+        }
         std::memcpy(dst + n, &sc, 4);
     }
     return RAD_OK;
@@ -788,7 +805,9 @@ AVX_KERNEL(dsa_token_score) {
     const RadTensor* cu_part = rad_arg_in(a, 8);
     const int64_t n = p_int(a, "n", 0), h = p_int(a, "heads", 0), win = p_int(a, "window", -1),
                   bs = p_int(a, "block_size", 0), seqs_p = p_int(a, "seqs", 0),
-                  part = p_int(a, "row_part", -1), M_t = out.rank >= 2 ? out.shape[0] : 0,
+                  part = p_int(a, "row_part", -1),
+                  M_t = out.rank == 2 ? out.shape[0]
+                                      : (out.rank == 1 && gate.rank >= 1 ? gate.shape[0] : 0),
                   M_b = p_int(a, "M", M_t), M = std::min(M_t, M_b);
     /* A [M*h, n] query with [M*h, 1] scales reads as [M, h, n] and [M, h]. */
     if (h > 0 && q.rank == 2 && qs.rank == 2 && qs.shape[1] == 1 && gate.rank == 2 &&
@@ -815,9 +834,25 @@ AVX_KERNEL(dsa_token_score) {
     if (cu_part && part < 0) return RAD_E_INVAL;
     if (cu_part && cu_part->dtype != RAD_I32) return RAD_E_DTYPE;
     const int64_t rows = M, row0 = part > 0 ? part * rows : 0;
-    if (out.rank != 2 || out.shape[0] < rows || out.shape[1] < 1 || out.stride[1] != 1 ||
-        out.stride[0] < out.shape[1])
+    if (bt.rank != 2 || bt.shape[0] < 1 || bt.shape[1] < 1 || bt.stride[1] < 1 ||
+        bt.stride[0] < bt.shape[1] * bt.stride[1])
         return RAD_E_SHAPE;
+    int64_t out_cols = 0, out_stride = 0;
+    if (out.rank == 2) {
+        if (out.shape[0] < rows || out.shape[1] < 1 || out.stride[1] != 1 ||
+            out.stride[0] < out.shape[1] || out.shape[1] > bt.shape[1] * bs)
+            return RAD_E_SHAPE;
+        out_cols = out.shape[1];
+        out_stride = out.stride[0];
+    } else if (out.rank == 1) {
+        const int64_t live_cols = bt.shape[1] * bs;
+        if (live_cols < 1 || out.stride[0] != 1 || out.shape[0] < rows * live_cols)
+            return RAD_E_SHAPE;
+        out_cols = live_cols;
+        out_stride = live_cols;
+    } else {
+        return RAD_E_SHAPE;
+    }
     if (q.rank != 3 || q.shape[0] < row0 + rows || q.shape[1] != h || q.shape[2] != n ||
         q.stride[2] != 1 || q.stride[1] < n || q.stride[0] < h * q.stride[1])
         return RAD_E_SHAPE;
@@ -829,11 +864,7 @@ AVX_KERNEL(dsa_token_score) {
         return RAD_E_SHAPE;
     if (pos.rank != 1 || pos.shape[0] < row0 + rows || pos.stride[0] < 1) return RAD_E_SHAPE;
     if (!index_cache_ok(cache, n, bs)) return RAD_E_SHAPE;
-    if (bt.rank != 2 || bt.shape[0] < 1 || bt.shape[1] < 1 || bt.stride[1] < 1 ||
-        bt.stride[0] < bt.shape[1] * bt.stride[1])
-        return RAD_E_SHAPE;
     if (cu.rank != 1 || cu.shape[0] != bt.shape[0] + 1 || cu.stride[0] < 1) return RAD_E_SHAPE;
-    if (out.shape[1] > bt.shape[1] * bs) return RAD_E_SHAPE;
     if (cu_part &&
         (cu_part->rank != 1 || cu_part->shape[0] != cu.shape[0] || cu_part->stride[0] < 1))
         return RAD_E_SHAPE;
@@ -842,13 +873,13 @@ AVX_KERNEL(dsa_token_score) {
             ((int32_t*)cu_part->data)[s * cu_part->stride[0]] =
                 (int32_t)(((const int32_t*)cu.data)[s * cu.stride[0]] - row0);
 
-    const int64_t seqs = bt.shape[0], pages = cache.shape[0], cols = out.shape[1];
+    const int64_t seqs = bt.shape[0], pages = cache.shape[0], cols = out_cols;
     const float norm = 1.0f / std::sqrt((float)(h * n));
     const int32_t* cuv = (const int32_t*)cu.data;
     AVX_PARALLEL_FOR_IF(rows * cols * h * n >= AVX_PAR_MIN * 16)
     for (int64_t o = 0; o < rows; ++o) {
         const int64_t r = row0 + o;
-        float* orow = (float*)out.data + o * out.stride[0];
+        float* orow = (float*)out.data + o * out_stride;
         int64_t seq = -1;
         for (int64_t s = 0; s < seqs; ++s)
             if (r >= cuv[s * cu.stride[0]] && r < cuv[(s + 1) * cu.stride[0]]) {
@@ -857,15 +888,17 @@ AVX_KERNEL(dsa_token_score) {
             }
         const int64_t p = seq >= 0 ? ((const int32_t*)pos.data)[r * pos.stride[0]] : -1;
         const int64_t remote_end = (seq >= 0 && p >= 0) ? std::max<int64_t>(0, p - win + 1) : 0;
-        /* The row's queries decoded once, its scales and gates folded per head. */
-        float* qf = scratch_f32((size_t)(h * n + n + h));
+        /* The row's queries and head scales decoded once per head. */
+        float* qf = scratch_f32((size_t)(h * n + n + 2 * h));
         float* kf = qf + h * n;
-        float* qg = kf + n;
+        float* qsv_h = kf + n;
+        float* gv_h = qsv_h + h;
         if (remote_end > 0)
             for (int64_t head = 0; head < h; ++head) {
                 row_to_f32(RAD_F8E4M3, (const uint8_t*)q.data + r * q.stride[0] + head * q.stride[1],
                            qf + head * n, n);
-                qg[head] = 0.0f;
+                qsv_h[head] = ((const float*)qs.data)[r * qs.stride[0] + head * qs.stride[1]];
+                gv_h[head] = ((const float*)gate.data)[r * gate.stride[0] + head * gate.stride[1]];
             }
         for (int64_t t = 0; t < cols; ++t) {
             if (seq < 0 || t >= remote_end) { orow[t] = -INFINITY; continue; }
@@ -878,12 +911,8 @@ AVX_KERNEL(dsa_token_score) {
             row_to_f32(RAD_F8E4M3, kp, kf, n);
             float sum = 0.0f;
             for (int64_t head = 0; head < h; ++head) {
-                const float* qh = qf + head * n;
-                float dot = 0.0f;
-                for (int64_t d = 0; d < n; ++d) dot += qh[d] * kf[d];
-                const float qsv = ((const float*)qs.data)[r * qs.stride[0] + head * qs.stride[1]];
-                const float gv = ((const float*)gate.data)[r * gate.stride[0] + head * gate.stride[1]];
-                sum += std::max(dot, 0.0f) * qsv * gv;
+                const float dot = dotf(qf + head * n, kf, n);
+                sum += std::max(dot, 0.0f) * qsv_h[head] * gv_h[head];
             }
             orow[t] = sum * k_sc * norm;
         }
@@ -919,17 +948,31 @@ AVX_KERNEL(dsa_token_select) {
         slots->stride[1] != 1 || slots->stride[0] < topk + win)
         return RAD_E_SHAPE;
     if (len->rank != 1 || len->shape[0] < M || len->stride[0] < 1) return RAD_E_SHAPE;
-    if (scores && (scores->rank != 2 || scores->shape[0] < M || scores->shape[1] < 1 ||
-                   scores->stride[1] != 1 || scores->stride[0] < scores->shape[1]))
-        return RAD_E_SHAPE;
     const int64_t seqs = bt->shape[0], max_tok = bt->shape[1] * bs;
+    int64_t sc_cols = max_tok, sc_ld = 0;
+    if (scores) {
+        if (scores->rank == 2) {
+            if (scores->shape[0] < M || scores->shape[1] < 1 || scores->stride[1] != 1 ||
+                scores->stride[0] < scores->shape[1])
+                return RAD_E_SHAPE;
+            sc_cols = scores->shape[1];
+            sc_ld = scores->stride[0];
+        } else if (scores->rank == 1) {
+            if (max_tok < 1 || scores->stride[0] != 1 || scores->shape[0] < M * max_tok)
+                return RAD_E_SHAPE;
+            sc_cols = max_tok;
+            sc_ld = max_tok;
+        } else {
+            return RAD_E_SHAPE;
+        }
+    }
     const int32_t* cuv = (const int32_t*)cu->data;
     const int32_t* btv = (const int32_t*)bt->data;
     struct Cand {
         uint32_t key;
         int32_t slot;
     };
-    AVX_PARALLEL_FOR_IF(M * (topk + win) >= AVX_PAR_MIN / 4)
+    AVX_PARALLEL_FOR_IF(M * std::max<int64_t>(topk + win, sc_cols) >= AVX_PAR_MIN / 4)
     for (int64_t m = 0; m < M; ++m) {
         int64_t seq = -1;
         for (int64_t s = 0; s < seqs; ++s)
@@ -947,7 +990,7 @@ AVX_KERNEL(dsa_token_select) {
         }
         const int64_t win_lo = std::max<int64_t>(0, p - win + 1);
         const int64_t win_hi = std::min<int64_t>(p + 1, max_tok);
-        const int64_t s_cols = scores ? std::min<int64_t>(scores->shape[1], max_tok) : max_tok;
+        const int64_t s_cols = scores ? std::min<int64_t>(sc_cols, max_tok) : max_tok;
         const int64_t rem_end = std::min<int64_t>(win_lo, s_cols);
         auto slot_of = [&](int64_t t) -> int32_t {
             const int64_t pg = btv[seq * bt->stride[0] + (t / bs) * bt->stride[1]];
@@ -956,7 +999,7 @@ AVX_KERNEL(dsa_token_select) {
         std::vector<Cand> live;
         if (rem_end > 0) {
             live.reserve((size_t)rem_end);
-            const float* srow = scores ? (const float*)scores->data + m * scores->stride[0] : nullptr;
+            const float* srow = scores ? (const float*)scores->data + m * sc_ld : nullptr;
             for (int64_t t = 0; t < rem_end; ++t) {
                 const int32_t sl = slot_of(t);
                 const uint32_t key = dsa_key(srow ? srow[t] : 0.0f, sl);
@@ -1041,7 +1084,7 @@ AVX_KERNEL(mla_attn_sparse) {
     const bool    i8  = kv->dtype == RAD_I8;
     const int64_t hd  = (L + R) / 2;
     const int64_t row = i8 ? 2 * hd + 4 : L + R;
-    if (i8 && ((L + R) % 2 != 0 || kv->rank != 4 || kv->shape[3] != row)) return RAD_E_SHAPE;
+    if (i8 && ((L + R) % 2 != 0 || kv->rank != 4 || kv->shape[3] < row)) return RAD_E_SHAPE;
     if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
         kv->shape[3] < row || kv->stride[3] != 1 || kv->stride[2] < row ||
         kv->stride[0] < bs * kv->stride[2])
@@ -1063,7 +1106,14 @@ AVX_KERNEL(mla_attn_sparse) {
         std::memcpy(&s0, rp + 2 * hd, sizeof s0);
         std::memcpy(&s1, rp + 2 * hd + 2, sizeof s1);
         const float f0 = rad_f16_to_f32(s0), f1 = rad_f16_to_f32(s1);
-        for (int64_t c = 0; c < n; ++c) buf[c] = (float)(int8_t)rp[c] * (c < hd ? f0 : f1);
+        cvt_i8_to_f32((const int8_t*)rp, buf, n);
+        const int64_t n0 = n < hd ? n : hd;
+        const vf vf0 = vf_set1(f0), vf1 = vf_set1(f1);
+        int64_t c = 0;
+        for (; c + VF_N <= n0; c += VF_N) vf_storeu(buf + c, vf_mul(vf_loadu(buf + c), vf0));
+        for (; c < n0; ++c) buf[c] *= f0;
+        for (; c + VF_N <= n; c += VF_N) vf_storeu(buf + c, vf_mul(vf_loadu(buf + c), vf1));
+        for (; c < n; ++c) buf[c] *= f1;
         return buf;
     };
 
@@ -1079,10 +1129,10 @@ AVX_KERNEL(mla_attn_sparse) {
         for (int64_t c = 0; c < L; ++c) acc[c] = 0.0f;
         row_to_f32(q->dtype, byte_at(q->data, q->dtype, r * q_rs + h * q_hs), qv, L);
         if (R > 0) row_to_f32(qr->dtype, byte_at(qr->data, qr->dtype, r * qr_rs + h * qr_hs), qv + L, R);
-        std::vector<int64_t> off;
-        std::vector<float> scores;
-        off.reserve((size_t)live);
-        scores.reserve((size_t)live);
+        static thread_local std::vector<int64_t> off;
+        static thread_local std::vector<float> scores;
+        off.clear();
+        scores.clear();
         float mx = -std::numeric_limits<float>::infinity();
         for (int64_t k = 0; k < live; ++k) {
             const int64_t sl =
@@ -1090,8 +1140,8 @@ AVX_KERNEL(mla_attn_sparse) {
             if (sl < 0 || sl >= max_slots) continue;
             const int64_t kb = (sl / bs) * kv_ps + (sl % bs) * kv_ts;
             const float* kf = key_f32(kb, W, kr);
-            float dot = vdot(qv, kf, L);
-            if (R > 0) dot += vdot(qv + L, kf + L, R);
+            float dot = dotf(qv, kf, L);
+            if (R > 0) dot += dotf(qv + L, kf + L, R);
             const float sc = dot * scale;
             if (sc > mx) mx = sc;
             off.push_back(kb);
@@ -1105,14 +1155,14 @@ AVX_KERNEL(mla_attn_sparse) {
         if (sinks) {
             const float sk = ldt(sinks, h * sk_ds);
             if (sk > mx) mx = sk;
-            den = sc_exp(sk - mx);
+            den = mx > -INFINITY ? sc_exp(sk - mx) : 0.0f;
         }
         for (size_t i = 0; i < off.size(); ++i) {
-            const float wgt = sc_exp(scores[i] - mx);
+            const float wgt = mx > -INFINITY ? sc_exp(scores[i] - mx) : 0.0f;
             den += wgt;
             vaxpy(acc, wgt, key_f32(off[i], L, kr), L);
         }
-        const float inv = 1.0f / den;
+        const float inv = den > 0.0f ? 1.0f / den : 0.0f;
         for (int64_t c = 0; c < L; ++c) acc[c] *= inv;
         row_from_f32(out->dtype, acc, (void*)byte_at(out->data, out->dtype, obase), L);
     }

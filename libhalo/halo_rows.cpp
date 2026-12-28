@@ -1238,6 +1238,7 @@ static const RadConstraint cGdnChunkScan[] = {
 };
 static const RadConstraint cGdnKktSolve[] = {
     C_EQ("head_k", 128), C_EQ("chunk", 64),
+    C_IN("head_ratio", "1 2 3 4 6 8"),      /* the instances the launch has (KK_LAUNCH) */
 };
 /* halo_gdp.hip: head_k is compiled in, head_v is whole 32-row slices (a wave's lanes, or the
  * chunk kernel's two 16-row value tiles). The chunk kernel holds a block's query rows in 32 LDS
@@ -3917,7 +3918,7 @@ ROW_DEV_NOTUNE("gdp_chunk_k128_c64_bf16", "gdp_chunk", "gdn",
 
 ROW_DEV_NOTUNE("gdn_kkt_solve_k128_c64_bf16", "gdn_kkt_solve", "gdn",
     "gdn chunk preamble: A = (I + strict_lower(diag(beta) K K^T e^dg))^-1, gram never in HBM",
-    "head_k 128, chunk 64, varlen; one gram per k head, applied to every v head of the group",
+    "head_k 128, chunk 64, 1, 2, 3, 4, 6 or 8 v heads a k head, varlen; one gram per k head, applied to every v head of the group",
     "bf16 k and A out, fp32 beta / gate / gram / inverse",
     HALO_PRIO_ONLY, cGdnKktSolve, halo_rad_gdn_kkt_solve),
 
@@ -5575,8 +5576,7 @@ extern "C" void halo_cfg_ar(const RadArgs* a, HaloArCfg* out) {
     out->pub      = 1;                 /* not an axis; see the note at tAr */
     /* Operand 0 is the message on every collective that reads this (all_reduce's x, a junction's
      * [M, n] input, all_gather's source). */
-    if (a && a->t && a->n_t > 0 && rad_tensor_numel(&a->t[0]) >= kArFenceFromElems &&
-        halo_geti_or(a, "world_size", a->world_size) == 4)
+    if (halo_geti_or(a, "world_size", a ? a->world_size : 1) == 4)
         out->drain = 1;
 }
 extern "C" int halo_cfg_ar_tail(const RadArgs* a) {

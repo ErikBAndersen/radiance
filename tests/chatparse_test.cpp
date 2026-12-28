@@ -2219,38 +2219,473 @@ TEST(glm53_serves_tools_from_its_template) {
     CHECK_EQ(pm.tool_calls[0].arguments, std::string("{\"path\":\"/a\",\"limit\":3}"));
 }
 
-/* A template writing each call as a JSON object is not a describable format: the model still
- * chats with reasoning split, and a request with tools is refused with the reason. */
-TEST(a_template_whose_calls_cannot_be_described_refuses_tools_and_still_chats) {
-    const std::string tmpl =
-        "{%- if tools -%}<|im_start|>system\n# Tools\n{%- for t in tools %}\n{{ t | tojson }}"
-        "{%- endfor %}\nCall a tool as <tool_call>\n{\"name\": ..., \"arguments\": ...}\n"
-        "</tool_call><|im_end|>\n{%- endif -%}"
-        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n"
-        "{%- if m.role == 'assistant' and m.reasoning_content -%}<think>\n{{ m.reasoning_content }}"
-        "\n</think>\n\n{%- endif -%}{{ m.content or '' }}"
-        "{%- if m.tool_calls -%}{%- for tc in m.tool_calls -%}\n<tool_call>\n"
-        "{\"name\": \"{{ tc.function.name }}\", \"arguments\": {{ tc.function.arguments | tojson }}}"
-        "\n</tool_call>{%- endfor -%}{%- endif -%}<|im_end|>\n{%- endfor -%}"
-        "{%- if add_generation_prompt -%}<|im_start|>assistant\n<think>\n{%- endif -%}";
+/* A template that writes calls as `calls`, a Jinja fragment over `m.tool_calls`. */
+static std::string call_template(const std::string& calls, bool think = true) {
+    return "{%- if tools -%}<|im_start|>system\n# Tools\n{%- for t in tools %}\n{{ t | tojson }}"
+           "{%- endfor %}<|im_end|>\n{%- endif -%}"
+           "{%- for m in messages -%}<|im_start|>{{ m.role }}\n" +
+           std::string(think ? "{%- if m.role == 'assistant' and m.reasoning_content -%}<think>\n"
+                               "{{ m.reasoning_content }}\n</think>\n\n{%- endif -%}" : "") +
+           "{{ m.content or '' }}{%- if m.tool_calls -%}" + calls +
+           "{%- endif -%}<|im_end|>\n{%- endfor -%}"
+           "{%- if add_generation_prompt -%}{{ '<|im_start|>assistant\n" +
+           (think ? "<think>\n" : "") + "' }}{%- endif -%}";
+}
+
+/* Hermes's and Qwen3's call: an object with the name inside it, between tags of its own. */
+static const char* const kHermesCalls =
+    "{%- for tc in m.tool_calls -%}\n<tool_call>\n"
+    "{\"name\": \"{{ tc.function.name }}\", \"arguments\": {{ tc.function.arguments | tojson }}}"
+    "\n</tool_call>{%- endfor -%}";
+/* Llama 3's: the same with no tag, one call a turn. */
+static const char* const kLlamaCalls =
+    "{%- if m.tool_calls | length != 1 -%}{{ raise_exception('one call at a time') }}{%- endif -%}"
+    "{%- set tc = m.tool_calls[0].function -%}"
+    "{\"name\": \"{{ tc.name }}\", \"parameters\": {{ tc.arguments | tojson }}}";
+
+struct JsonCallCase {
+    std::string reply, content;
+    std::vector<std::pair<std::string, std::string>> calls;   /* name, arguments */
+    bool strict = true;
+};
+
+static void check_json_calls(const ReplyParser& rp, const std::vector<JsonCallCase>& cases) {
+    for (const JsonCallCase& c : cases) {
+        bool strict = !c.strict;
+        const ReplyMessage m = reply_parse(rp, c.reply, &strict);
+        bool same = m.content == c.content && m.calls.size() == c.calls.size() &&
+                    strict == c.strict;
+        for (size_t i = 0; same && i < c.calls.size(); ++i)
+            same = m.calls[i].name == c.calls[i].first && m.calls[i].arguments == c.calls[i].second;
+        if (!same) {
+            std::string got;
+            for (const ReplyCall& k : m.calls) got += " " + k.name + quote(k.arguments);
+            ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + " read as content " +
+                            quote(m.content) + ", calls" + got + (strict ? ", strict" : ", loose"));
+        }
+        const std::string e = stream_all(rp, c.reply);
+        if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + ": " + e);
+        ++::radtest::checks();
+    }
+}
+
+/* The parser and grammar of `tmpl`'s own format, for the agent's tools. */
+static std::shared_ptr<const ReplyParser> template_parser(const std::string& tmpl, ChatFormat* f) {
+    static const json tools = agent_tools();
+    std::string refused, why;
+    CHECK_OK(chat_format_from_template(tmpl, "", "", f, &refused, &why));
+    CHECK_EQ(refused, std::string());
+    CHECK(f->object_args());
+    ReplyOptions ro;
+    ro.tools = &tools;
+    return parser_of(*f, ro);
+}
+
+/* A call written as one JSON object between tags: read as it streams, one or several, and
+ * constrained from the opening tag on. */
+TEST(a_template_whose_calls_are_json_objects_in_tags_serves_tools) {
+    const std::string tmpl = call_template(kHermesCalls);
+    ChatFormat f;
+    const auto rp = template_parser(tmpl, &f);
+    REQUIRE(rp);
+    const std::string read = "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"/a\", "
+                             "\"limit\": 3}}\n</tool_call>";
+    const std::string bash = "<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": "
+                             "\"echo \\\"</tool_call>\\\" }}\\n\\u00e9\"}}\n</tool_call>";
+    const std::pair<std::string, std::string> read_c{ "read", "{\"path\":\"/a\",\"limit\":3}" };
+    const std::pair<std::string, std::string> bash_c{
+        "bash", "{\"command\":\"echo \\\"</tool_call>\\\" }}\\n\\u00e9\"}" };
+    check_json_calls(*rp, {
+        { read, "", { read_c } },
+        { "Look.\n" + read, "Look.", { read_c } },
+        { read + "\n" + bash, "", { read_c, bash_c } },
+        { bash + bash + "\n", "", { bash_c, bash_c } },
+        { "<tool_call>\n{\"name\": \"read\", \"arguments\": {}}\n</tool_call>", "",
+          { { "read", "{}" } } },
+        { "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"o\": {\"k\": [1, null, {}]}}}\n"
+          "</tool_call>", "", { { "read", "{\"o\":{\"k\":[1,null,{}]}}" } } },
+        /* the tags' whitespace left out, and the tags themselves */
+        { "<tool_call>{\"name\": \"read\", \"arguments\": {\"path\": \"/a\", \"limit\": 3}}"
+          "</tool_call>", "", { read_c }, false },
+        { "{\"name\": \"read\", \"arguments\": {\"path\": \"/a\", \"limit\": 3}}", "", { read_c },
+          false },
+        /* no call */
+        { "Plain text, {\"name\": \"Ada\"} and <tool_calls>.",
+          "Plain text, {\"name\": \"Ada\"} and <tool_calls>.", {} },
+    });
+
+    /* The grammar a request carries takes what the template writes and nothing looser. */
+    const ChatGrammar g = make_grammar(f, agent_tools());
+    CHECK(g.lazy);
+    REQUIRE_EQ(g.trigger_words.size(), (size_t)1);
+    CHECK(g.trigger_words[0].find("<tool_call>") == 0);
+    CHECK_EQ(gbnf_admits(g.text, read), 1);
+    CHECK_EQ(gbnf_admits(g.text, read + "\n" + read), 1);
+    for (const char* bad : {
+             "<tool_call>\n{\"name\": \"nope\", \"arguments\": {}}\n</tool_call>",
+             "<tool_call>\n{\"arguments\": {}, \"name\": \"read\"}\n</tool_call>",
+             "<tool_call>\n{\"name\": \"read\", \"arguments\": \"{}\"}\n</tool_call>",
+             "<tool_call>\n{\"name\": \"read\", \"arguments\": {}\n</tool_call>" })
+        CHECK_EQ(gbnf_admits(g.text, bad), 0);
+    CHECK_EQ(gbnf_admits(make_grammar(f, agent_tools(), {}, false).text, read + "\n" + read), 0);
+
+    /* The same through the server's bridge, reasoning first. */
     std::shared_ptr<Vocab> v = vocab_with(tmpl);
     REQUIRE(v != nullptr);
     server::ChatTemplateBridge br;
     CHECK_OK(br.init(*v));
-    if (!br.supports_tools()) return;   /* no tool support probed, nothing to refuse */
-    CHECK(!br.tool_refusal().empty());
-    const server::ChatRender r = bridge_render(br, json::array());
+    CHECK(br.supports_tools());
+    CHECK_EQ(br.tool_refusal(), std::string());
+    const server::ChatRender r = bridge_render(br, agent_tools());
     REQUIRE(r.parser != nullptr);
-    std::unique_ptr<server::IReplyReader> rd = r.parser->open();
-    rd->feed("Hello.\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n</tool_call>", nullptr);
-    rd->finish(nullptr);
-    CHECK(rd->message().tool_calls.empty());
-    CHECK(rd->message().content.find("Hello.") == 0);
-    /* A render with tools is refused too, should one pass admission. */
+    CHECK(!r.grammar.empty());
+    for (const char* t : { "<think>", "</think>", "<tool_call>", "</tool_call>" })
+        CHECK(std::find(r.preserved_tokens.begin(), r.preserved_tokens.end(), t) !=
+              r.preserved_tokens.end());
+    for (const char* close : { "</think>\n\n", "" }) {   /* closed, or run into the call */
+        const server::ParsedMessage pm = bridge_parse(r, std::string("Read it.\n") + close + read);
+        CHECK_EQ(pm.reasoning.substr(0, 8), std::string("Read it."));
+        CHECK_EQ(pm.content, std::string());
+        REQUIRE_EQ(pm.tool_calls.size(), (size_t)1);
+        CHECK_EQ(pm.tool_calls[0].name, read_c.first);
+        CHECK_EQ(pm.tool_calls[0].arguments, read_c.second);
+    }
+}
+
+/* The same object with no tags. An answer in JSON begins alike, so a declared tool's name is what
+ * makes it a call, and there is no trigger to constrain it from. */
+TEST(a_template_whose_calls_are_bare_json_objects_serves_tools) {
+    ChatFormat f;
+    const auto rp = template_parser(call_template(kLlamaCalls, false), &f);
+    REQUIRE(rp);
+    const std::string read = "{\"name\": \"read\", \"parameters\": {\"path\": \"/a\"}}";
+    const std::pair<std::string, std::string> read_c{ "read", "{\"path\":\"/a\"}" };
+    check_json_calls(*rp, {
+        { read, "", { read_c } },
+        { read + "\n" + read, "", { read_c, read_c } },
+        { "I will read it.\n" + read, "I will read it.", { read_c } },
+        { "{\"name\": \"Ada\", \"parameters\": {\"path\": \"/a\"}}",
+          "{\"name\": \"Ada\", \"parameters\": {\"path\": \"/a\"}}", {} },
+        { "{\"name\": \"read\", \"age\": 3}", "{\"name\": \"read\", \"age\": 3}", {} },
+        { "{\"name\": \"rea", "{\"name\": \"rea", {} },
+        { "{\"name\": \"read\"", "{\"name\": \"read\"", {} },
+    });
+    /* An answer in JSON is not held back for a name that is no tool's. */
+    auto s = rp->open();
+    s->feed("{\"name\": \"Ada\", \"born\": ", nullptr);
+    CHECK(s->message().content.find("Ada") != std::string::npos);
+
+    CHECK(make_grammar(f, agent_tools()).text.empty());
+    const ChatGrammar g = make_grammar(f, agent_tools(), {}, true, true);
+    CHECK_EQ(gbnf_admits(g.text, read), 1);
+    CHECK_EQ(gbnf_admits(g.text, "Hello."), 0);
+}
+
+/* Qwen3's own template, from the template to the client: the calls it renders are read back, and
+ * the reply opens its reasoning block itself. */
+TEST(qwen3s_template_reads_back_the_calls_it_writes) {
+    std::shared_ptr<Vocab> v = vocab_with(fixture("qwen3"));
+    REQUIRE(v != nullptr);
+    server::ChatTemplateBridge br;
+    CHECK_OK(br.init(*v));
+    CHECK(br.supports_tools());
+    CHECK_EQ(br.tool_refusal(), std::string());
+
+    const json path = { { "path", "/a \"q\" </tool_call>\n\\ \xc3\xa9" }, { "limit", 3 } };
+    const json ls = { { "command", "ls" } };
+    auto call = [](const char* name, const json& args) {
+        return json{ { "id", "c" }, { "type", "function" },
+                     { "function", { { "name", name }, { "arguments", args.dump() } } } };
+    };
+    const json msgs = json::array({
+        { { "role", "user" }, { "content", "Go." } },
+        { { "role", "assistant" }, { "content", "Two calls." }, { "reasoning_content", "Plan it." },
+          { "tool_calls", json::array({ call("read", path), call("bash", ls) }) } } });
+    server::ChatRenderOptions opt;
+    server::ChatRender whole;
     std::string why;
-    const server::ChatRender t = bridge_render(br, agent_tools(), &why);
-    CHECK(t.prompt.empty());
-    CHECK(!why.empty());
+    CHECK_OK(br.apply(msgs, agent_tools(), opt, &whole, &why));
+    const size_t at = whole.prompt.rfind("<think>");
+    REQUIRE(at != std::string::npos);
+    const std::string reply = whole.prompt.substr(at, whole.prompt.find("<|im_end|>", at) - at);
+
+    const server::ParsedMessage pm = bridge_parse(bridge_render(br, agent_tools()), reply);
+    CHECK_EQ(pm.reasoning.substr(0, 8), std::string("Plan it."));
+    CHECK_EQ(pm.content, std::string("Two calls."));
+    REQUIRE_EQ(pm.tool_calls.size(), (size_t)2);
+    CHECK_EQ(pm.tool_calls[0].name, std::string("read"));
+    CHECK(json::parse(pm.tool_calls[0].arguments) == path);
+    CHECK_EQ(pm.tool_calls[1].name, std::string("bash"));
+    CHECK(json::parse(pm.tool_calls[1].arguments) == ls);
+
+    ChatFormat f;
+    const auto rp = template_parser(fixture("qwen3"), &f);
+    REQUIRE(rp);
+    check_stream_ok(*rp, reply);
+}
+
+/* JSON calls around a reasoning block, whether the prompt opens the block or the reply does, whole
+ * and at every cut. The tagged family is the measure: Qwen3.6's calls in the same places give the
+ * same reasoning, content and number of calls. */
+TEST(json_calls_read_around_a_reasoning_block_as_tagged_ones_do) {
+    const std::string gp = "<|im_start|>assistant\n<think>\n";
+    ChatFormat fj, ft, fb;
+    template_parser(fixture("qwen3"), &fj);
+    std::string why;
+    CHECK_OK(chat_format_from_template(fixture("qwen3.6"), "", "", &ft, nullptr, &why));
+    template_parser(call_template(kLlamaCalls, false), &fb);
+    fb.reasoning_open = fj.reasoning_open;
+    fb.reasoning_close = fj.reasoning_close;
+    const std::string read = "<tool_call>\n{\"name\": \"read\", \"arguments\": {\"path\": \"/a\"}}\n"
+                             "</tool_call>";
+    const std::string tagged = "<tool_call>\n<function=read>\n<parameter=path>\n/a\n</parameter>\n"
+                               "</function>\n</tool_call>";
+    const std::string bare = "{\"name\": \"read\", \"parameters\": {\"path\": \"/a\"}}";
+    /* $ is a call. The last column is the calls read where they have no tags: with no opener to
+     * end a block, only a call after its close is one. */
+    struct { const char *reply, *reasoning, *content; size_t calls, bare_calls; } const cases[] = {
+        { "Plan.\n</think>\n\n$", "Plan.\n", "", 1, 1 },
+        { "Plan.</think>$", "Plan.", "", 1, 1 },
+        { "</think>$", "", "", 1, 1 },
+        { "Plan.\n</think>\n\nNow.\n$\n$", "Plan.\n", "Now.", 2, 2 },
+        /* quoted in the block, which then closes */
+        { "Like $ here.\n</think>\n\n$", "Like $ here.\n", "", 1, 1 },
+        { "Like $</think>Done.", "Like $", "Done.", 0, 0 },
+        { "$</think>$", "$", "", 1, 1 },
+        /* the block never closes: a call ends it */
+        { "Plan.\n$", "Plan.\n", "", 1, 0 },
+        { "Plan.$", "Plan.", "", 1, 0 },
+        { "$", "", "", 1, 0 },
+        /* the block opens again after the answer or a call: text, as in every format that does not
+         * declare reasoning_anywhere */
+        { "Plan.\n</think>\n\nSo.\n<think>\nMore.\n</think>\n\n$", "Plan.\n",
+          "So.\n<think>\nMore.\n</think>", 1, 1 },
+        { "Plan.\n</think>\n\n$\n<think>\nMore.\n</think>\n\n$", "Plan.\n",
+          "<think>\nMore.\n</think>", 2, 2 },
+    };
+    auto fill = [](std::string s, const std::string& call) {
+        for (size_t at = 0; (at = s.find('$', at)) != std::string::npos; at += call.size())
+            s.replace(at, 1, call);
+        return s;
+    };
+    for (const bool in_prompt : { true, false }) {
+        ReplyOptions ro;
+        ro.tools = &agent_tools();
+        ro.generation_prompt = in_prompt ? gp : "<|im_start|>assistant\n";
+        struct { const ChatFormat& f; const std::string& call; } const formats[] = {
+            { fj, read }, { ft, tagged }, { fb, bare } };
+        for (const auto& [f, call] : formats) {
+            const auto rp = parser_of(f, ro);
+            REQUIRE(rp);
+            CHECK_EQ(rp->reasoning().starts_open, in_prompt);
+            for (const auto& c : cases) {
+                const bool no_tags = &call == &bare;
+                const std::string reply = (in_prompt ? "" : "<think>\n") + fill(c.reply, call);
+                const ReplyMessage m = reply_parse(*rp, reply);
+                const bool unread = no_tags && c.calls != c.bare_calls;
+                const std::string reasoning = fill(unread ? c.reply : c.reasoning, call);
+                bool same = m.calls.size() == (no_tags ? c.bare_calls : c.calls) &&
+                            m.reasoning == reasoning && m.content == fill(c.content, call);
+                for (const ReplyCall& k : m.calls)
+                    same &= k.closed && k.name == "read" && k.arguments == "{\"path\":\"/a\"}";
+                if (!same)
+                    ::radtest::fail(__FILE__, __LINE__, f.name + " " + quote(reply) + " read as " +
+                                    quote(m.reasoning) + ", " + quote(m.content) + ", " +
+                                    std::to_string(m.calls.size()) + " calls");
+                check_stream_ok(*rp, reply);
+            }
+        }
+        /* The tags in a call's own argument are its text, in a block that never closes too; a stray
+         * quote in a call quoted while thinking hides the block's close no further than its line. */
+        {
+            const auto rp = parser_of(fj, ro);
+            REQUIRE(rp);
+            const std::string start = in_prompt ? "Plan.\n" : "<think>\nPlan.\n";
+            const std::string tags = "<tool_call>\n{\"name\": \"write\", \"arguments\": {\"path\": "
+                                     "\"a \\\"</tool_call> b </think> c\"}}\n</tool_call>";
+            const std::string args = "{\"path\":\"a \\\"</tool_call> b </think> c\"}";
+            for (const std::string& t : { tags, read + "\n" + tags, read + "\n" +
+                                         tags.substr(0, tags.find(" c\"")) }) {
+                const ReplyMessage m = reply_parse(*rp, start + t);
+                CHECK_EQ(m.reasoning, std::string("Plan.\n"));
+                CHECK_EQ(m.content, std::string());
+                REQUIRE_EQ(m.calls.size(), t == tags ? (size_t)1 : (size_t)2);
+                CHECK_EQ(m.calls.back().name, std::string("write"));
+                CHECK(m.calls.back().arguments.find("</think>") != std::string::npos);
+                if (m.calls.back().closed) CHECK_EQ(m.calls.back().arguments, args);
+                check_stream_ok(*rp, start + t);
+            }
+            const std::string stray = "<tool_call>\n{\"name\": \"read, \"arguments\": {}}\n</tool_call>";
+            const ReplyMessage m = reply_parse(*rp, start + stray + "\n</think>\n\nDone.");
+            CHECK_EQ(m.reasoning, "Plan.\n" + stray + "\n");
+            CHECK_EQ(m.content, std::string("Done."));
+            CHECK_EQ(m.calls.size(), (size_t)0);
+            check_stream_ok(*rp, start + stray + "\n</think>\n\nDone.");
+        }
+        /* A reply that skips the block it may open begins with its call. */
+        if (!in_prompt) {
+            const auto rp = parser_of(fj, ro);
+            REQUIRE(rp);
+            bool strict = false;
+            const ReplyMessage m = reply_parse(*rp, read, &strict);
+            CHECK(strict);
+            CHECK_EQ(m.reasoning + m.content, std::string());
+            CHECK_EQ(m.calls.size(), (size_t)1);
+            check_stream_ok(*rp, read);
+        }
+    }
+}
+
+/* No object is buffered whole, whatever its shape: at each piece the client has all but a constant
+ * number of the bytes fed. `held` is what the parser says it holds; `behind`, the bytes fed less
+ * those sent, also sees a buffer it does not count. */
+TEST(a_json_call_of_any_length_or_shape_holds_a_constant_number_of_bytes) {
+    const std::string big(200 << 10, 'x');
+    const std::string head = "{\"name\": \"write\", \"arguments\": ";
+    const std::string rev = "{\"arguments\": {\"path\": \"/a\", \"content\": \"" + big +
+                            "\"}, \"name\": \"write\"}";
+    std::string items;
+    for (int i = 0; i < 20000; ++i) items += "{\"k\": " + std::to_string(i) + "}, ";
+    struct Case { std::string object; bool call, closed; };
+    const Case cases[] = {
+        { head + "{\"path\": \"/a\", \"content\": \"" + big + "\"}}", true, true },
+        /* never closed: in a string, a number, a key, between members, and at the outer brace */
+        { head + "{\"path\": \"/a\", \"content\": \"" + big, true, false },
+        { head + "{\"path\": " + std::string(200 << 10, '7'), true, false },
+        { head + "{\"" + big, true, false },
+        { head + "{" + big, true, false },
+        { head + "{\"path\": [" + items, true, false },
+        { head + "{\"path\": \"/a\"} " + big, true, true },
+        /* an unquoted key that does end */
+        { head + "{" + big + ": 1, " + big + "}}", true, true },
+        { head + "{\"path\": \"/a\", " + big + ", k: \"v\"}}", true, true },
+        /* no calls: the keys reversed, a name that is no tool's, JSON of other shapes */
+        { rev, false, false },
+        { rev.substr(0, rev.size() / 2), false, false },
+        { "{\"name\": \"write\", \"text\": \"" + big + "\"}", false, false },
+        { "{\"name\": \"" + big + "\"}", false, false },
+        { "{\"items\": [" + items + "{}]}", false, false },
+    };
+    ChatFormat tags, bare;
+    const auto in_tags = template_parser(call_template(kHermesCalls, false), &tags);
+    std::string bare_calls = kLlamaCalls;
+    bare_calls.replace(bare_calls.find("parameters"), 10, "arguments");
+    const auto no_tags = template_parser(call_template(bare_calls, false), &bare);
+    REQUIRE(in_tags);
+    REQUIRE(no_tags);
+    for (const auto& rp : { in_tags, no_tags }) {
+        for (size_t n = 0; n < std::size(cases); ++n) {
+            const Case& c = cases[n];
+            std::string text = c.object;
+            if (rp == in_tags) text = "<tool_call>\n" + text + (c.closed ? "\n</tool_call>" : "");
+            const ReplyMessage whole = reply_parse(*rp, text);
+            const std::string at = std::string(rp == in_tags ? "tags" : "bare") + ", case " +
+                                   std::to_string(n);
+            if (whole.calls.size() != (c.call ? 1u : 0u) ||
+                (c.call && (whole.calls[0].name != "write" || whole.calls[0].closed != c.closed ||
+                            (c.closed && !json::accept(whole.calls[0].arguments)))) ||
+                (!c.call && whole.content != text))
+                ::radtest::fail(__FILE__, __LINE__, at + ": " + std::to_string(whole.calls.size()) +
+                                " calls, content " + quote(whole.content.substr(0, 80)));
+            for (const size_t piece : { (size_t)1, (size_t)5 }) {
+                std::unique_ptr<ReplyStream> s = rp->open();
+                std::vector<ReplyEvent> ev;
+                size_t held = 0, behind = 0, sent = 0;
+                for (size_t p = 0; p < text.size(); p += piece) {
+                    s->feed(std::string_view(text).substr(p, piece), &ev);
+                    for (const ReplyEvent& e : ev) sent += e.text.size();
+                    ev.clear();
+                    const ReplyHeld h = s->held();
+                    held = std::max(held, h.delimiter + h.space + h.structure);
+                    const size_t fed = std::min(text.size(), p + piece);
+                    if (fed > sent) behind = std::max(behind, fed - sent);
+                }
+                s->finish(nullptr);
+                CHECK(same(s->message(), whole));
+                /* `items` loses its spaces, a sixth of it, on the way to JSON */
+                const size_t dropped = c.call && c.object.find(items) != std::string::npos
+                                           ? 2 * 20000 : 0;
+                /* A name or an unquoted key is held up to 1024 bytes, and a name counts twice, in
+                 * the opener's text as well. */
+                if (held > 2200 || behind > 1300 + dropped)
+                    ::radtest::fail(__FILE__, __LINE__, at + ", pieces of " + std::to_string(piece) +
+                                    ": held " + std::to_string(held) + " bytes, " +
+                                    std::to_string(behind) + " behind");
+            }
+        }
+    }
+    /* The call's close inside such a key: the arguments are JSON all the same. */
+    const std::string cut = "<tool_call>\n" + head + "{" + big + "</tool_call>";
+    const ReplyMessage m = reply_parse(*in_tags, cut);
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK(m.calls[0].closed);
+    CHECK(json::accept(m.calls[0].arguments));
+    CHECK(check_stream(*in_tags, cut, every(cut.size(), 5), m).empty());
+    /* In a reasoning block still open, what follows an opener waits for the block's close, up to
+     * hold_bound(), as in the tagged family. */
+    ChatFormat think;
+    template_parser(fixture("qwen3"), &think);
+    ReplyOptions ro;
+    ro.tools = &agent_tools();
+    const auto rp = parser_of(think, ro);
+    REQUIRE(rp);
+    for (const std::string& object : { cases[0].object, rev }) {
+        const std::string text = "<think>\nPlan.\n<tool_call>\n" + object + "\n</tool_call>";
+        std::unique_ptr<ReplyStream> s = rp->open();
+        size_t held = 0;
+        for (size_t p = 0; p < text.size(); ++p) {
+            s->feed(std::string_view(text).substr(p, 1), nullptr);
+            const ReplyHeld h = s->held();
+            held = std::max(held, h.delimiter + h.space + h.structure);
+        }
+        CHECK(held <= rp->hold_bound());
+        s->finish(nullptr);
+        CHECK(same(s->message(), reply_parse(*rp, text)));
+        CHECK_EQ(s->message().calls.size(), object == rev ? (size_t)0 : (size_t)1);
+    }
+}
+
+/* A JSON call of another shape is not read: the model still chats with reasoning split, and a
+ * request with tools is refused with the reason. */
+TEST(a_template_whose_calls_cannot_be_described_refuses_tools_and_still_chats) {
+    const std::string fn = "{\"name\": \"{{ tc.function.name }}\", \"arguments\": "
+                           "{{ tc.function.arguments | tojson }}";
+    const std::pair<std::string, std::string> shapes[] = {
+        /* Mistral 7B: one array, each call with its id */
+        { "[TOOL_CALLS] [{%- for tc in m.tool_calls -%}" + fn + ", \"id\": \"{{ tc.id }}\"}"
+          "{%- if not loop.last -%}, {% endif -%}{%- endfor -%}]", "array" },
+        { "{%- for tc in m.tool_calls -%}\n<tool_call>\n" + fn + ", \"id\": \"{{ tc.id }}\"}"
+          "\n</tool_call>{%- endfor -%}", "id" },
+        { "{%- for tc in m.tool_calls -%}\n<tool_call>\n{\"arguments\": "
+          "{{ tc.function.arguments | tojson }}, \"name\": \"{{ tc.function.name }}\"}"
+          "\n</tool_call>{%- endfor -%}", "JSON object other than" },
+        { "<calls>{%- for tc in m.tool_calls -%}\n" + fn + "}{%- endfor -%}\n</calls>",
+          "one section" },
+        { "{%- for tc in m.tool_calls -%}" + fn + "}{%- if not loop.last -%}; {% endif -%}"
+          "{%- endfor -%}", "between two calls" },
+    };
+    for (const auto& [calls, reason] : shapes) {
+        std::shared_ptr<Vocab> v = vocab_with(call_template(calls));
+        REQUIRE(v != nullptr);
+        server::ChatTemplateBridge br;
+        CHECK_OK(br.init(*v));
+        CHECK(br.supports_tools());
+        if (br.tool_refusal().find(reason) == std::string::npos)
+            ::radtest::fail(__FILE__, __LINE__, calls + " refused as " + quote(br.tool_refusal()));
+        const server::ChatRender r = bridge_render(br, json::array());
+        REQUIRE(r.parser != nullptr);
+        const server::ParsedMessage pm = bridge_parse(
+            r, "Greet.</think>Hello.\n<tool_call>\n{\"name\": \"f\", \"arguments\": {}}\n"
+               "</tool_call>");
+        CHECK(pm.tool_calls.empty());
+        CHECK_EQ(pm.reasoning, std::string("Greet."));
+        CHECK(pm.content.find("Hello.") == 0);
+        /* A render with tools is refused too, should one pass admission. */
+        std::string why;
+        const server::ChatRender t = bridge_render(br, agent_tools(), &why);
+        CHECK(t.prompt.empty());
+        CHECK(!why.empty());
+    }
 }
 
 /* ================================================================== the object family
@@ -3737,6 +4172,88 @@ TEST(muse_15_parallel_calls_direct_calls_and_commentary_strip_channel_headers) {
     }
 }
 
+/* A tool's channel carries calls. Text the model writes there outside a section is content, as
+ * prose around a call is in every format, and the reply is marked as having left the format;
+ * the channel's own framing is neither. */
+TEST(muse_text_on_a_tool_channel_is_content_and_marks_the_reply) {
+    const auto rp = muse_parser(true);
+    REQUIRE(rp);
+    const std::string call =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string plan = " to=self<|message|>Plan.<|eom|><|start|>assistant to=read<|message|>";
+    const std::string next = "<|eom|><|start|>assistant to=";
+    struct Case { std::string reply, content, reasoning; size_t calls; bool strict; };
+    const std::vector<Case> cases = {
+        /* arguments, or prose, with no section around them */
+        { plan + "{\"path\": \"a.txt\"}<|eot|>", "{\"path\": \"a.txt\"}", "Plan.", 0, false },
+        { plan + "\n{\"path\": \"a.txt\"}\n", "{\"path\": \"a.txt\"}", "Plan.", 0, false },
+        { " to=read<|message|>I can not read it.<|eom|>", "I can not read it.", "", 0, false },
+        /* an invoke with no section opener is not a call, and is not lost either */
+        { " to=read<|message|><atem:invoke name=\"read\"></atem:invoke>",
+          "<atem:invoke name=\"read\"></atem:invoke>", "", 0, false },
+        /* a recipient that is no tool */
+        { " to=final<|message|>The answer.<|eot|>", "The answer.", "", 0, false },
+        { " to=self<|message|>r" + next + "final<|message|>The answer.<|eot|>", "The answer.", "r",
+          0, false },
+        /* text, then another channel */
+        { plan + "One. " + next + "user<|message|>Two.<|eot|>", "One. Two.", "Plan.", 0, false },
+        { plan + "One." + next + "self<|message|> More." + next + "read<|message|>" + call,
+          "One.", "Plan. More.", 1, false },
+        /* text before and after a section: the call is still the call */
+        { plan + "Reading:\n" + call, "Reading:", "Plan.", 1, false },
+        { plan + call + "\nDone.<|eot|>", "Done.", "Plan.", 1, false },
+        /* a '<' that begins nothing, and a section opener that is never finished */
+        { plan + "a < b, a <| b", "a < b, a <| b", "Plan.", 0, false },
+        { plan + "<atem:function", "<atem:function", "Plan.", 0, false },
+        /* a channel left without a call is outside the format even when it holds nothing */
+        { plan + "<|eot|>", "", "Plan.", 0, false },
+        { plan + " " + next + "user<|message|>Hi<|eot|>", "Hi", "Plan.", 0, false },
+        /* framing with no header after it is dropped, never content */
+        { plan + "One.<|eom|><|eot|>", "One.", "Plan.", 0, false },
+        { plan + "One.<|eom|><|start|>assistant", "One.", "Plan.", 0, false },
+        { plan + "One.<|eom|><|start|>assistant to=re", "One.", "Plan.", 0, false },
+        { plan + "One.<|eom|> Two.", "One.Two.", "Plan.", 0, false },
+        { " to=read<|message|>to=user<|message|>Hi", "Hi", "", 0, false },
+        /* A well-formed call, with each way a turn ends, reads as it did and stays strict. */
+        { plan + call, "", "Plan.", 1, true },
+        { plan + "\n" + call + "\n", "", "Plan.", 1, true },
+        { plan + call + "<|eot|>", "", "Plan.", 1, true },
+        { plan + call + "\n<|eot|>\n", "", "Plan.", 1, true },
+        { plan + call + "<|eom|>", "", "Plan.", 1, true },
+        { plan + call + "<|eom|><|eot|>", "", "Plan.", 1, true },
+        { plan + call + "<|eom|><|start|>assistant", "", "Plan.", 1, true },
+        { plan + call + "<|eom|><|start|>assistant to=re", "", "Plan.", 1, true },
+        { plan + call + "\n" + next + "read<|message|>\n" + call + "<|eot|>", "", "Plan.", 2, true },
+        { " to=commentary<|message|>Reading. " + next + "read<|message|>" + call + next +
+              "user<|message|>Done.<|eot|>", "Reading. Done.", "", 1, true },
+    };
+    for (const Case& c : cases) {
+        bool strict = !c.strict;
+        const ReplyMessage m = reply_parse(*rp, c.reply, &strict);
+        if (m.content != c.content || m.reasoning != c.reasoning || m.calls.size() != c.calls ||
+            strict != c.strict)
+            ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + " read as content " +
+                            quote(m.content) + ", reasoning " + quote(m.reasoning) + ", " +
+                            std::to_string(m.calls.size()) + " calls, " +
+                            (strict ? "strict" : "not strict"));
+        for (const ReplyCall& k : m.calls) {
+            CHECK_EQ(k.name, std::string("read"));
+            CHECK_EQ(k.arguments, std::string("{\"path\":\"a.txt\"}"));
+            CHECK(k.closed);
+        }
+        const std::string e = stream_all(*rp, c.reply);
+        if (!e.empty()) ::radtest::fail(__FILE__, __LINE__, "reply " + quote(c.reply) + ": " + e);
+        ++::radtest::checks();
+    }
+    /* The text is streamed as it comes, not held to the end of the channel. */
+    auto s = rp->open();
+    std::vector<ReplyEvent> ev;
+    s->feed(plan + "The file is large", &ev);
+    CHECK_EQ(s->message().content, std::string("The file is large"));
+}
+
 /* Regression tests for issue #1473: ATEM blocks (whole or bare openers) quoted inside `to=self`
  * must stay in reasoning and never become tool_calls or leak private reasoning / channel headers
  * into content, whether `to=self` transitions to `to=commentary`, directly to `to=<tool>`, or to
@@ -4077,8 +4594,12 @@ TEST(muse_tool_choice_required_and_named_constrain_the_whole_reply) {
     const json& tools = agent_tools();
     const std::string gp = "<|start|>assistant";
 
-    /* "auto" stays unconstrained. */
-    CHECK(make_grammar(f, tools, gp).text.empty());
+    /* "auto" on a call-channel format builds a whole-reply non-lazy grammar (never a lazy
+     * trigger) that allows reasoning/commentary/user channels and declared tools only. */
+    const ChatGrammar g_auto = make_grammar(f, tools, gp);
+    REQUIRE(!g_auto.text.empty());
+    CHECK(!g_auto.lazy);
+    CHECK(g_auto.trigger_words.empty());
 
     const ChatGrammar g = make_grammar(f, tools, gp, true, true);
     REQUIRE(!g.text.empty());
@@ -4167,6 +4688,109 @@ TEST(muse_tool_choice_required_and_named_constrain_the_whole_reply) {
     ChatFormat half = f;
     half.call_channel_close.clear();
     CHECK(chat_format_check(half, &why) < 0);
+}
+
+/* tool_choice "auto" on call_channel_open formats builds a whole-reply non-lazy grammar that
+ * accepts optional reasoning (to=self) and commentary (to=commentary) channels followed by either
+ * an unconstrained user reply (to=user) or declared tool call(s), while rejecting undeclared tool
+ * names in channel headers and call bodies (including doubled names like shell.shell). */
+TEST(muse_tool_choice_auto_constrains_whole_reply_non_lazily) {
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    CHECK_OK(chat_format_check(f, &why));
+
+    json tools = agent_tools();
+    tools.push_back(json{
+        { "type", "function" },
+        { "function",
+          { { "name", "shell" },
+            { "parameters",
+              { { "type", "object" },
+                { "properties", { { "cmd", { { "type", "string" } } } } },
+                { "required", json::array({ "cmd" }) } } } } } });
+    const std::string gp = "<|start|>assistant";
+
+    const ChatGrammar g = make_grammar(f, tools, gp, /*parallel=*/true, /*require_call=*/false);
+    REQUIRE(!g.text.empty());
+    CHECK(!g.lazy);
+    CHECK(g.trigger_words.empty());
+
+    const std::string read_a =
+        "<atem:function_calls>\n<atem:invoke name=\"read\">\n"
+        "<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+    const std::string shell_ls =
+        "<atem:function_calls>\n<atem:invoke name=\"shell\">\n"
+        "<atem:parameter name=\"cmd\">ls -la</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>";
+
+    const std::vector<std::string> admitted = {
+        /* Direct user reply with no reasoning or commentary */
+        " to=user<|message|>Hello! Here is 2 + 2 = 4.",
+        /* Reasoning -> user reply */
+        " to=self<|message|>Simple math.<|eom|><|start|>assistant to=user<|message|>4",
+        /* Reasoning -> commentary -> user reply */
+        " to=self<|message|>Plan.<|eom|><|start|>assistant to=commentary<|message|>Checking."
+        "<|eom|><|start|>assistant to=user<|message|>All set.",
+        /* Commentary -> declared tool call */
+        " to=commentary<|message|>Reading file.<|eom|><|start|>assistant to=read<|message|>" +
+            read_a,
+        /* Reasoning -> commentary -> declared tool call */
+        " to=self<|message|>Inspect.<|eom|><|start|>assistant to=commentary<|message|>Opening."
+        "<|eom|><|start|>assistant to=read<|message|>\n" + read_a,
+        /* Direct declared tool call */
+        " to=shell<|message|>" + shell_ls,
+        /* Parallel declared tool calls */
+        " to=read<|message|>" + read_a + "<|eom|><|start|>assistant to=shell<|message|>\n" +
+            shell_ls,
+    };
+    for (const std::string& r : admitted)
+        if (gbnf_admits(g.text, r, gp) != 1)
+            ::radtest::fail(__FILE__, __LINE__, "auto grammar refused " + quote(r));
+
+    const std::vector<std::string> refused = {
+        /* Undeclared tool name in channel header */
+        " to=exec<|message|><atem:function_calls>\n<atem:invoke name=\"exec\">\n"
+        "<atem:parameter name=\"cmd\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>",
+        /* Undeclared tool name after reasoning */
+        " to=self<|message|>Run exec.<|eom|><|start|>assistant to=exec<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"exec\">\n</atem:invoke>\n"
+        "</atem:function_calls>",
+        /* Declared channel header mismatched against a different declared tool's invoke name */
+        " to=shell<|message|><atem:function_calls>\n<atem:invoke name=\"bash\">\n"
+        "<atem:parameter name=\"cmd\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>",
+        /* Declared channel header with undeclared invoke name */
+        " to=shell<|message|><atem:function_calls>\n<atem:invoke name=\"exec\">\n"
+        "<atem:parameter name=\"cmd\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>",
+        /* Doubled tool name (shell.shell) rejected in invoke body */
+        " to=shell<|message|><atem:function_calls>\n<atem:invoke name=\"shell.shell\">\n"
+        "<atem:parameter name=\"cmd\">ls</atem:parameter>\n</atem:invoke>\n"
+        "</atem:function_calls>",
+        /* Doubled tool name rejected in channel header */
+        " to=shell.shell<|message|>" + shell_ls,
+        /* Undeclared tool smuggled after a user reply via channel transition */
+        " to=user<|message|>Done.<|eom|><|start|>assistant to=exec<|message|>"
+        "<atem:function_calls>\n<atem:invoke name=\"exec\">\n</atem:invoke>\n"
+        "</atem:function_calls>",
+    };
+    for (const std::string& r : refused)
+        if (gbnf_admits(g.text, r, gp) == 1)
+            ::radtest::fail(__FILE__, __LINE__, "auto grammar admitted " + quote(r));
+    ++::radtest::checks();
+
+    /* parallel_tool_calls off still admits one declared call and refuses a second. */
+    const ChatGrammar g_one = make_grammar(f, tools, gp, /*parallel=*/false, /*require_call=*/false);
+    REQUIRE(!g_one.text.empty());
+    CHECK(!g_one.lazy);
+    CHECK_EQ(gbnf_admits(g_one.text, " to=read<|message|>" + read_a, gp), 1);
+    CHECK_EQ(gbnf_admits(g_one.text, " to=read<|message|>" + read_a +
+                                         "<|eom|><|start|>assistant to=shell<|message|>" + shell_ls,
+                         gp),
+             0);
 }
 
 /* parallel_tool_calls false on a format with no grammar (Muse: no triggers) cannot stop the model
@@ -4778,6 +5402,249 @@ TEST(leading_newline_json_values_stream_byte_by_byte) {
             }
         }
     }
+}
+
+/* Non-Muse formats with reasoning_breaks must not strip Muse-like `<|eom|>to=` text or withhold
+ * trailing `auto=1`/`proto=tcp` inside reasoning; fence suppression applies only to Muse. */
+TEST(non_muse_reasoning_preserves_eom_to_and_fenced_calls_parse) {
+    RadChatFormat c = qwen_abi();
+    const ChatFormat f = abi_format(&c);
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"read",
+      "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}])");
+    ReplyOptions ro;
+    ro.tools = &tools;
+    ro.extract_reasoning = true;
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+
+    const std::string thought = "Check <|eom|>to=foo and auto=1 and proto=tcp";
+    const std::string reply =
+        "<think>\n" + thought + "</think>\n\n"
+        "```\n<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n"
+        "</function>\n</tool_call>\n```";
+    const ReplyMessage m = reply_parse(*p, reply);
+    CHECK_EQ(m.reasoning, thought);
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK_EQ(m.calls[0].name, std::string("read"));
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+    CHECK_EQ(stream_all(*p, reply), std::string());
+}
+
+/* Overlapping turn terminators must trim cleanly under streaming, and ContentOut's fast-skip
+ * path on clean prose chunks must match byte-by-byte streaming identically. */
+TEST(overlapping_terminators_and_content_fast_skip_equivalence) {
+    RadChatFormat c = qwen_abi();
+    const ChatFormat f = abi_format(&c);
+    ReplyOptions ro;
+    ro.extract_reasoning = false;
+    ro.terminators = { "abcd", "bc", "<|im_end|>", "end|>" };
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+
+    struct Case { std::string reply; std::string expected; };
+    const std::vector<Case> cases = {
+        { "hello abcd  \n", "hello " },
+        { "hello abc  \n",  "hello a" },
+        { "hello end|>\n ", "hello " },
+        { "hello <|im_end|> ", "hello " },
+        { "cleanprosetokenwithoutspacesorleads followed by morecleanprose abcd",
+          "cleanprosetokenwithoutspacesorleads followed by morecleanprose " },
+    };
+    for (const Case& k : cases) {
+        const ReplyMessage oneshot = reply_parse(*p, k.reply);
+        CHECK_EQ(oneshot.content, k.expected);
+        CHECK_EQ(stream_all(*p, k.reply), std::string());
+        for (size_t step : { (size_t)1, (size_t)2, (size_t)7, (size_t)17 }) {
+            auto s = p->open();
+            std::vector<ReplyEvent> ev;
+            for (size_t i = 0; i < k.reply.size(); i += step)
+                s->feed(std::string_view(k.reply).substr(i, std::min(step, k.reply.size() - i)),
+                        &ev);
+            s->finish(&ev);
+            CHECK_EQ(s->message().content, k.expected);
+            std::string streamed;
+            for (const ReplyEvent& e : ev)
+                if (e.kind == ReplyEvent::Content) streamed += e.text;
+            CHECK_EQ(streamed, k.expected);
+        }
+    }
+}
+
+/* Loose DSML recovery handles DSML-prefixed closing tags without space, normalizes Python
+ * literals on string="false" arguments, and marks the recovered reply lenient (!strict). */
+TEST(loose_dsml_closers_strictness_and_python_literals) {
+    const json tools = json::parse(R"([
+      {"type":"function","function":{"name":"edit","parameters":{"type":"object",
+       "properties":{"flag":{"type":"boolean"},"meta":{"type":"object"},"s":{"type":"string"}}}}}])");
+    const auto chat = ds41_parser(tools);
+    REQUIRE(chat != nullptr);
+    const std::string D = "\xEF\xBD\x9C" "DSML" "\xEF\xBD\x9C";
+
+    const std::string reply =
+        "<" + D + "invoke name=\"edit\">\n"
+        "<" + D + "parameter name=\"flag\" string=\"false\">True</" + D + "parameter>\n"
+        "<" + D + "parameter name=\"meta\" string=\"false\">{'k': None}</" + D + "parameter>\n"
+        "</" + D + "invoke>\n"
+        "<" + D + "invoke name=\"edit\">\n"
+        "<" + D + "parameter name=\"s\" string=\"true\">second</" + D + "parameter>\n"
+        "</" + D + "invoke>\n"
+        "</" + D + "calls>";
+
+    bool strict = true;
+    const ReplyMessage m = reply_parse(*chat, reply, &strict);
+    CHECK(!strict);
+    CHECK(m.content.empty());
+    REQUIRE_EQ(m.calls.size(), (size_t)2);
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"flag\":true,\"meta\":{\"k\": null}}"));
+    CHECK_EQ(m.calls[1].arguments, std::string("{\"s\":\"second\"}"));
+
+    /* Byte-by-byte streaming recovers the exact same calls and marks the stream lenient. */
+    auto s = chat->open();
+    std::vector<ReplyEvent> ev;
+    for (size_t i = 0; i < reply.size(); ++i) s->feed(std::string_view(reply).substr(i, 1), &ev);
+    s->finish(&ev);
+    CHECK(!s->strict());
+    REQUIRE_EQ(s->message().calls.size(), (size_t)2);
+    CHECK_EQ(s->message().calls[0].arguments, m.calls[0].arguments);
+    CHECK_EQ(s->message().calls[1].arguments, m.calls[1].arguments);
+    size_t begins = 0, ends = 0;
+    for (const ReplyEvent& e : ev) {
+        if (e.kind == ReplyEvent::CallBegin) ++begins;
+        if (e.kind == ReplyEvent::CallEnd) ++ends;
+    }
+    CHECK_EQ(begins, (size_t)2);
+    CHECK_EQ(ends, (size_t)2);
+}
+
+/* A wrapped format whose call_close carries leading whitespace matches call_close strictly in
+ * St::AfterEnd / St::AfterEndLit without leaking the closer into content. */
+TEST(call_close_with_leading_whitespace_matches_strictly) {
+    RadChatFormat c = qwen_abi();
+    c.call_close = "\n</tool_call>\n";
+    const ChatFormat f = abi_format(&c);
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"read",
+      "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}])");
+    ReplyOptions ro;
+    ro.tools = &tools;
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+
+    const std::string reply =
+        "<tool_call>\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n"
+        "</function>\n</tool_call>\n";
+    bool strict = false;
+    const ReplyMessage m = reply_parse(*p, reply, &strict);
+    CHECK(strict);
+    CHECK(m.content.empty());
+    REQUIRE_EQ(m.calls.size(), (size_t)1);
+    CHECK_EQ(m.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+    CHECK_EQ(stream_all(*p, reply), std::string());
+}
+
+/* Format markers include call channels; whitespace-only delimiters do not trigger false overlap
+ * errors against section_open/close; typed-tags undeclared arg names stop at either value tag. */
+TEST(format_check_markers_and_typed_undeclared_name_ends) {
+    /* 1. chat_format_markers includes call_channel_open and call_channel_close. */
+    ChatFormat muse;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &muse, &why));
+    const std::vector<std::string> mk = chat_format_markers(muse);
+    CHECK(std::find(mk.begin(), mk.end(), std::string("to=")) != mk.end());
+    CHECK(std::find(mk.begin(), mk.end(), std::string("<|message|>")) != mk.end());
+
+    /* 2. A section-wrapped format with whitespace-only name_suffix passes chat_format_check. */
+    ChatFormat ws_sec;
+    ws_sec.name = "ws-sec";
+    ws_sec.section_open = "<tool_section>";
+    ws_sec.section_close = "</tool_section>";
+    ws_sec.name_prefix = "<call ";
+    ws_sec.name_suffix = "\n";
+    ws_sec.call_end = "</call>";
+    ws_sec.arg_prefix = "<arg ";
+    ws_sec.arg_name_suffix = "=";
+    ws_sec.arg_value_suffix = "</arg>";
+    ws_sec.triggers = { "<tool_section>" };
+    CHECK_OK(chat_format_check(ws_sec, &why));
+
+    /* 3. Typed-tags format with empty arg_name_suffix stops undeclared arg names at both
+     * arg_value_prefix and arg_json_value_prefix. */
+    ChatFormat typed;
+    typed.name = "typed-empty-ans";
+    typed.name_prefix = "<invoke name=\"";
+    typed.name_suffix = "\">";
+    typed.call_end = "</invoke>";
+    typed.arg_prefix = "<param name=\"";
+    typed.arg_name_suffix = "";
+    typed.arg_value_prefix = "\" string=\"true\">";
+    typed.arg_json_value_prefix = "\" string=\"false\">";
+    typed.arg_value_suffix = "</param>";
+    typed.string_value = ChatValue::Raw;
+    typed.other_value = ChatValue::Json;
+    typed.triggers = { "<invoke name=\"" };
+    CHECK_OK(chat_format_check(typed, &why));
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"f",
+      "parameters":{"type":"object","properties":{"a":{"type":"string"}}}}}])");
+    const ChatGrammar g = make_grammar(typed, tools, "", true, false);
+    REQUIRE(!g.text.empty());
+    CHECK_EQ(gbnf_admits(g.text,
+                         "<invoke name=\"f\"><param name=\"extra\" string=\"false\">1</param></invoke>"),
+             1);
+    /* until_pattern for undeclared arg names must branch on both "true" and "false" prefixes. */
+    CHECK(g.text.find("[^ft]") != std::string::npos);
+}
+
+/* Muse continuation prompt with `to=self<|message|>` routes the tail through muse_feed rather
+ * than leaking it into inner content, and long tool names stay within hold_bound(). */
+TEST(muse_continuation_prompt_tail_and_hold_bound) {
+    ChatFormat f;
+    std::string why;
+    CHECK_OK(chat_format_from_abi(museglimmer::muse_chat_format(), &f, &why));
+    f.reasoning_in_prompt = ChatThink::FromPrompt;
+    const std::string long_name(120, 'a');
+    const json tools = json::array({
+        json{ { "type", "function" },
+              { "function",
+                { { "name", long_name },
+                  { "parameters",
+                    { { "type", "object" },
+                      { "properties", { { "x", { { "type", "string" } } } } } } } } } },
+    });
+    ReplyOptions ro;
+    ro.tools = &tools;
+    ro.extract_reasoning = true;
+    ro.terminators = { "<|eot|>" };
+    ro.generation_prompt = "<|start|>assistant to=self<|message|>";
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+
+    const std::string cont_reply =
+        "Plan.<|eom|><|start|>assistant to=user<|message|>Answer.<|eot|>";
+    const ReplyMessage m = reply_parse(*p, cont_reply);
+    CHECK_EQ(m.reasoning, std::string("Plan."));
+    CHECK_EQ(m.content, std::string("Answer."));
+    CHECK_EQ(stream_all(*p, cont_reply), std::string());
+
+    /* Verify hold_bound() covers the maximum Muse spaced `< |message|>` header lookahead. */
+    ro.generation_prompt = "<|start|>assistant";
+    const auto p2 = parser_of(f, ro);
+    REQUIRE(p2 != nullptr);
+    const std::string spaced =
+        " to=self<|message|>Plan.<|eom|><|start|>assistant        to=" + long_name +
+        "< |message|>        <atem:function_calls><atem:invoke name=\"" + long_name +
+        "\"><atem:parameter name=\"x\">ok</atem:parameter></atem:invoke></atem:function_calls>";
+    auto s = p2->open();
+    const size_t bound = p2->hold_bound();
+    size_t peak = 0;
+    for (size_t i = 0; i < spaced.size(); ++i) {
+        s->feed(std::string_view(spaced).substr(i, 1), nullptr);
+        const ReplyHeld h = s->held();
+        peak = std::max(peak, h.delimiter + h.space);
+        CHECK(h.delimiter + h.space <= bound);
+    }
+    s->finish(nullptr);
+    CHECK(peak > (size_t)170);
+    REQUIRE_EQ(s->message().calls.size(), (size_t)1);
+    CHECK_EQ(s->message().calls[0].name, long_name);
 }
 
 RAD_TEST_MAIN()

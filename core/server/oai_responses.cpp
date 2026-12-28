@@ -1,12 +1,8 @@
 #include "oai_priv.h"
-#include "http.h"
-#include "json_partial.h"
 #include "rad_internal.h"
 #include "util/json.h"
 
 #include <algorithm>
-#include <climits>
-#include <cstdlib>
 #include <cstring>
 #include <set>
 #include <string>
@@ -108,16 +104,39 @@ json response_object(const OaiRequest& r, const char* status, const json& output
 
 }  /* namespace */
 
-int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
-                      std::string* echo, ApiError* err,
-                      std::map<std::string, std::pair<std::string, std::string>>* ns) {
-    json b;
-    RAD_TRY(parse_request_object(body, lim, &b, err));
+int responses_to_chat_json(const json& b, const OaiLimits& lim, json* chat,
+                           std::string* echo, ApiError* err,
+                           std::map<std::string, std::pair<std::string, std::string>>* ns) {
     auto prev = b.find("previous_response_id");
     if (prev != b.end() && prev->is_string() && !prev->get<std::string>().empty()) {
         *err = err_unsupported("previous_response_id", "responses are not stored on this server; "
                                "send the conversation as `input`");
         return RAD_E_UNSUPPORTED;
+    }
+    /* Refuse unsupported stateful / server-side features rather than silently erasing them. */
+    {
+        bool bg = false;
+        if (!get_bool(b, "background", &bg, err)) return RAD_E_INVAL;
+        if (bg) {
+            *err = err_unsupported("background", "background responses are not stored on this server");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (auto c = b.find("conversation"); c != b.end() && !c->is_null()) {
+            *err = err_unsupported("conversation", "conversations are not stored on this server; "
+                                                   "send the history in `input`");
+            return RAD_E_UNSUPPORTED;
+        }
+        if (auto pr = b.find("prompt"); pr != b.end() && !pr->is_null()) {
+            *err = err_unsupported("prompt", "reusable prompt templates are not stored on this server");
+            return RAD_E_UNSUPPORTED;
+        }
+        std::string trunc = "disabled";
+        if (!opt_str(b, "truncation", &trunc, err)) return RAD_E_INVAL;
+        if (!trunc.empty() && trunc != "disabled") {
+            *err = err_unsupported("truncation", "automatic truncation is not served; send "
+                                                 "`truncation: \"disabled\"`");
+            return RAD_E_UNSUPPORTED;
+        }
     }
     /* Refused rather than computed and dropped: several choices (a response is one reply), and
      * logprobs, which the Responses API reports per output_text part, a token split this server
@@ -259,7 +278,8 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                 msgs.push_back(json{ { "role", "tool" }, { "tool_call_id", id }, { "content", content } });
             } else if (type == "reasoning") {
                 /* An earlier turn's reasoning, for templates that keep it across turns: the
-                 * content's text, else the summary's. */
+                 * content's text, else the summary's. Merge into an adjacent assistant turn so
+                 * multi-item turns never emit consecutive assistant messages. */
                 std::string text;
                 for (const char* k : { "content", "summary" }) {
                     if (!text.empty() || !item.contains(k) || !item.at(k).is_array()) continue;
@@ -269,8 +289,17 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                         text += t;
                     }
                 }
-                msgs.push_back(json{ { "role", "assistant" }, { "content", "" },
-                                     { "reasoning_content", text } });
+                if (json* prev = last_assistant()) {
+                    const std::string cur =
+                        prev->contains("reasoning_content") && prev->at("reasoning_content").is_string()
+                            ? prev->at("reasoning_content").get<std::string>()
+                            : std::string();
+                    if (!text.empty())
+                        (*prev)["reasoning_content"] = cur.empty() ? text : (cur + "\n" + text);
+                } else {
+                    msgs.push_back(json{ { "role", "assistant" }, { "content", "" },
+                                         { "reasoning_content", text } });
+                }
             } else {
                 *err = err_unsupported("input[].type",
                                        "an input item of type \"" + type + "\" is not served");
@@ -357,32 +386,54 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
                                 !member_str(*tc, "name", "tool_choice.name", &name, err) ||
                                 !member_str(*tc, "namespace", "tool_choice.namespace", &space, err)))
             return RAD_E_INVAL;
-        if (!space.empty()) name = space + "__" + name;
-        if (!tc->is_object()) o["tool_choice"] = *tc;
-        else if (type == "function")
+        if (!tc->is_object()) {
+            o["tool_choice"] = *tc;
+        } else if (type == "function") {
+            if (name.empty()) {
+                *err = err_bad("tool_choice.name", "is required when tool_choice.type is \"function\"");
+                return RAD_E_INVAL;
+            }
+            if (!space.empty()) name = space + "__" + name;
             o["tool_choice"] = json{ { "type", "function" }, { "function", { { "name", name } } } };
-        else o["tool_choice"] = type;
+        } else {
+            o["tool_choice"] = type;
+        }
     }
     if (b.contains("max_output_tokens")) o["max_tokens"] = b.at("max_output_tokens");
     auto re = b.find("reasoning");
-    if (re != b.end() && re->is_object() && re->contains("effort") && re->at("effort").is_string())
-        o["reasoning_effort"] = re->at("effort");
+    if (re != b.end() && !re->is_null()) {
+        if (!re->is_object()) { *err = err_bad("reasoning", "expected an object"); return RAD_E_INVAL; }
+        std::string eff;
+        if (!member_str(*re, "effort", "reasoning.effort", &eff, err)) return RAD_E_INVAL;
+        if (!eff.empty()) o["reasoning_effort"] = eff;
+    }
     /* Structured output: text.format is response_format under another name. */
     auto tx = b.find("text");
-    if (tx != b.end() && tx->is_object() && tx->contains("format") && tx->at("format").is_object()) {
-        const json& f = tx->at("format");
-        std::string type = "text", name = "schema";
-        if (!member_str(f, "type", "text.format.type", &type, err) ||
-            !member_str(f, "name", "text.format.name", &name, err))
-            return RAD_E_INVAL;
-        if (type == "json_schema")
-            o["response_format"] = json{ { "type", "json_schema" },
-                                          { "json_schema", { { "name", name },
-                                                             { "schema", f.contains("schema") ? f.at("schema") : json::object() } } } };
-        else if (type == "json_object")
-            o["response_format"] = json{ { "type", "json_object" } };
+    if (tx != b.end() && !tx->is_null()) {
+        if (!tx->is_object()) { *err = err_bad("text", "expected an object"); return RAD_E_INVAL; }
+        auto tf = tx->find("format");
+        if (tf != tx->end() && !tf->is_null()) {
+            if (!tf->is_object()) { *err = err_bad("text.format", "expected an object"); return RAD_E_INVAL; }
+            const json& f = *tf;
+            std::string type = "text", name = "schema";
+            if (!member_str(f, "type", "text.format.type", &type, err) ||
+                !member_str(f, "name", "text.format.name", &name, err))
+                return RAD_E_INVAL;
+            if (type == "json_schema")
+                o["response_format"] = json{ { "type", "json_schema" },
+                                              { "json_schema", { { "name", name },
+                                                                 { "schema", f.contains("schema") ? f.at("schema") : json::object() } } } };
+            else if (type == "json_object")
+                o["response_format"] = json{ { "type", "json_object" } };
+            else if (type != "text") {
+                *err = err_bad("text.format.type",
+                               "must be \"text\", \"json_object\" or \"json_schema\", got \"" +
+                                   type + "\"");
+                return RAD_E_INVAL;
+            }
+        }
     }
-    *chat = o.dump();
+    *chat = std::move(o);
 
     json e;
     e["instructions"] = b.contains("instructions") ? b.at("instructions") : json(nullptr);
@@ -400,6 +451,16 @@ int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string
     e["store"] = false;
     e["truncation"] = "disabled";
     if (echo) *echo = e.dump();
+    return RAD_OK;
+}
+
+int responses_to_chat(const std::string& body, const OaiLimits& lim, std::string* chat,
+                      std::string* echo, ApiError* err,
+                      std::map<std::string, std::pair<std::string, std::string>>* ns) {
+    json b, o;
+    RAD_TRY(parse_request_object(body, lim, &b, err));
+    RAD_TRY(responses_to_chat_json(b, lim, &o, echo, err, ns));
+    *chat = o.dump();
     return RAD_OK;
 }
 

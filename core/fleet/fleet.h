@@ -28,9 +28,9 @@ int run(FleetConfig& fc);
  * without opening a plugin. RAD_OK, or RAD_E_INVAL after logging the setting that is wrong with its
  * file and line. With `print`, logs each model's resolved options (the model's value, else the
  * server-wide one, else the plugin's default). A file that sets no plugin option is not checked and
- * reads no plugin: RAD_OK without scanning. */
-/* With `allow_dlopen == false` (used by HTTP dry-run validation), validates against already-loaded
- * plugins in the process registry without calling dlopen() on any directory. */
+ * reads no plugin: RAD_OK without scanning. With `allow_dlopen == false` (used by HTTP dry-run
+ * validation), validates against already-loaded plugins in the process registry without calling
+ * dlopen() on any directory. */
 int check_plugin_options(const FleetConfig& fc, bool print, bool allow_dlopen = true);
 
 /* The keys this build reads but does not act on yet, as one message naming them by YAML path, or

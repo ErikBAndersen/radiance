@@ -154,8 +154,9 @@ static bool answers_to(const std::string& name, const std::string& want) {
 /* Copy `n` bytes at `ptr` back and print them as one row. */
 static bool dump_at(Ctx& ctx, int step, const char* phase, const std::string& name,
                     uint32_t dtype, const void* ptr, int64_t n) {
+    if (n <= 0) return false;
     std::vector<uint8_t> raw((size_t)n);
-    if (n <= 0 || rad_memcpy_async(raw.data(), ptr, n, ctx.stream()) < 0) return false;
+    if (rad_memcpy_async(raw.data(), ptr, n, ctx.stream()) < 0) return false;
     rad_stream_sync(ctx.stream());
     dump_row(step, phase, name.c_str(), dtype, raw);
     return true;
@@ -206,8 +207,11 @@ void dump_buffers(Ctx& ctx, int step, const char* phase) {
             if (!ptr) continue;
             const int64_t row = b.decl.rank >= 1 ? b.bytes / (b.decl.shape[0] ? b.decl.shape[0] : 1)
                                                  : b.bytes;
-            done = dump_at(ctx, step, phase, b.name, b.decl.dtype, ptr,
-                           row <= dump_cap() ? std::min<int64_t>(row * rows, b.bytes) : dump_cap());
+            const int64_t cap = dump_cap();
+            const int64_t n = (row > 0 && row <= cap)
+                                  ? std::min<int64_t>(rows > b.bytes / row ? b.bytes : row * rows, b.bytes)
+                                  : std::min<int64_t>(cap, b.bytes);
+            done = dump_at(ctx, step, phase, b.name, b.decl.dtype, ptr, n);
         }
     }
 }

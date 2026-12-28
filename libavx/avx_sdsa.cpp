@@ -31,6 +31,7 @@ bool is_fdt(uint32_t dt) { return dt == RAD_F32 || dt == RAD_BF16 || dt == RAD_F
 
 /* libref's ceil_pow2_bits and group_scale (§4.2 of nemochonk-ref/spec/attention.md). */
 inline float ceil_pow2_bits(float x) {
+    if (std::isnan(x)) return x;
     uint32_t u;
     std::memcpy(&u, &x, 4);
     u = (u + 0x7FFFFFu) & 0x7F800000u;
@@ -119,7 +120,6 @@ AVX_KERNEL(dsa_quant) {
     const float floor_amax = p_f32(a, "floor", 0.0f);
     if (n < 1 || n > 4096 || !std::isfinite(floor_amax) || floor_amax < 0.0f) return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || q.dtype != RAD_F8E4M3 || s.dtype != RAD_F32) return RAD_E_DTYPE;
-    if (!x.data || !q.data || !s.data) return RAD_E_INVAL;
     const RowsOf xr = rows_of_n(x, n), qr = rows_of_n(q, n), sr = rows_of_n(s, 1);
     if (xr.rows < 1 || qr.rows < xr.rows || sr.rows < xr.rows) return RAD_E_SHAPE;
     const int64_t M = std::min<int64_t>(xr.rows, p_int(a, "M", xr.rows));
@@ -167,16 +167,15 @@ AVX_KERNEL(kv_store_fp8ds) {
         float* buf = scratch_f32((size_t)(2 * D));
         row_to_f32(k.dtype, byte_at(k.data, k.dtype, kr.off(t)), buf, D);
         row_to_f32(v.dtype, byte_at(v.data, v.dtype, vr.off(t)), buf + D, D);
-        float scales[64];
         for (int64_t g = 0; g < groups; ++g) {
             const float* src = buf + g * kFp8Group;
             float amax = 0.0f;
             for (int64_t d = 0; d < kFp8Group; ++d) amax = std::max(amax, std::fabs(src[d]));
             float inv = 0.0f;
-            scales[g] = group_scale(amax, 0.0f, &inv);
+            const float sc = group_scale(amax, 0.0f, &inv);
+            std::memcpy(dst + 2 * D + 4 * g, &sc, 4);
             for (int64_t d = 0; d < kFp8Group; ++d) dst[g * kFp8Group + d] = code_e4m3(src[d], inv);
         }
-        std::memcpy(dst + 2 * D, scales, (size_t)(4 * groups));
     }
     return RAD_OK;
 }
@@ -322,11 +321,13 @@ AVX_KERNEL(mqa_attn_sparse) {
         if (!rows.empty()) {
             float den = 0.0f;
             for (size_t i = 0; i < rows.size(); ++i) {
-                const float p = sc_exp(logit[i] - mx);
+                const float p = logit[i] == -std::numeric_limits<float>::infinity()
+                                    ? 0.0f
+                                    : sc_exp(logit[i] - mx);
                 den += p;
                 vaxpy(acc, round_to(q->dtype, p), half_f32(rows[i], 1, kr), D);
             }
-            const float inv = 1.0f / den;
+            const float inv = den == 0.0f ? 0.0f : 1.0f / den;
             for (int64_t c = 0; c < D; ++c) acc[c] *= inv;
         }
         row_from_f32(out->dtype, acc, (void*)byte_at(out->data, out->dtype, ob), D);

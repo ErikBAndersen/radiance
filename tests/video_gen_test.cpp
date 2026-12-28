@@ -14,6 +14,7 @@ using namespace sched_fake;
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -297,6 +298,29 @@ TEST(a_request_shift_overrides_the_declaration_per_stream) {
     CHECK(std::fabs(s.sig_a[30] - 3.0 * b / (1.0 + 2.0 * b)) < 1e-6);    /* still the decl's 3 */
     CHECK(s.sig_v[30] != base.sig_v[30]);                                /* video actually moved */
     CHECK(std::fabs(s.sig_a[30] - base.sig_a[30]) < 1e-9);               /* audio untouched */
+}
+
+/* ComfyUI's schedulers over a 1000-step flow table: the entries simple_scheduler and
+ * beta_scheduler (scipy's quantiles at 0.5, 0.7) read for 8 steps, shifted for each stream. */
+TEST(comfyui_schedulers_read_the_flow_table_at_each_streams_shift) {
+    const RadVideoGenDecl d = decl_small();
+    const struct { int32_t id; std::vector<int> k; } cases[] = {
+        { gen::VIDEO_SCHED_SIMPLE, { 1000, 875, 750, 625, 500, 375, 250, 125 } },
+        { gen::VIDEO_SCHED_BETA_57, { 1000, 890, 720, 536, 362, 212, 97, 25 } },
+    };
+    for (const auto& c : cases) {
+        const gen::VideoSchedule s = gen::video_schedule(d, 9, 0, false, 10.0, 0.0, c.id);
+        REQUIRE_EQ(s.steps, 8);
+        REQUIRE_EQ(s.sig_v.size(), (size_t)9);
+        REQUIRE_EQ(s.sig_a.size(), (size_t)9);
+        for (size_t i = 0; i < 8; ++i) {
+            const double b = c.k[i] / 1000.0;
+            CHECK(std::fabs(s.sig_v[i] - 10.0 * b / (1.0 + 9.0 * b)) < 1e-6);
+            CHECK(std::fabs(s.sig_a[i] - 3.0 * b / (1.0 + 2.0 * b)) < 1e-6);
+        }
+        CHECK_EQ(s.sig_v[8], 0.0f);
+        CHECK_EQ(s.sig_a[8], 0.0f);
+    }
 }
 
 /* A trained schedule (a distilled checkpoint's): its rungs in f32, each modality's shift applied
@@ -1464,6 +1488,79 @@ TEST(unipc_stages_wan_timesteps_and_coefficients_for_each_video_step) {
 }
 
 
+/* A model that states them serves lcm, dpmpp_2m and er_sde: lcm's step lands on the clean estimate
+ * and names the sigma it re-noises to; dpmpp_2m is res_multistep's step; er_sde starts below sigma
+ * 1 and carries the two sigmas before, counted again from an upscale. Each step's noise is its
+ * own. */
+TEST(stated_samplers_stage_their_steps) {
+    const uint32_t all = (1u << RAD_SAMPLER_EULER) | (1u << RAD_SAMPLER_RES_MULTISTEP) |
+                         (1u << RAD_SAMPLER_LCM) | (1u << RAD_SAMPLER_DPMPP_2M) |
+                         (1u << RAD_SAMPLER_ER_SDE);
+    {
+        VideoFixture plain;
+        plain.build();
+        CHECK_OK(plain.start());
+        auto r = plain.req();
+        r->sampler = RAD_SAMPLER_LCM;
+        plain.submit_refused(std::move(r), "sampler");
+        r = plain.req();
+        r->scheduler = gen::VIDEO_SCHED_BETA_57;
+        plain.submit_refused(std::move(r), "scheduler");
+    }
+    for (const int32_t sampler : { RAD_SAMPLER_LCM, RAD_SAMPLER_DPMPP_2M, RAD_SAMPLER_ER_SDE }) {
+        VideoFixture f;
+        f.build_upscale(4.0, 2);
+        f.prog.video_samplers = all;
+        CHECK_OK(f.start());
+        const gen::VideoSchedule sc =
+            gen::video_schedule(f.prog.video_gen, 5, 0, false, 0.0, 0.0, gen::VIDEO_SCHED_SIMPLE);
+        REQUIRE_EQ(sc.steps, 4);
+        auto r = f.req_up(1, 5);
+        r->sampler = sampler;
+        r->scheduler = gen::VIDEO_SCHED_SIMPLE;
+        std::string why;
+        CHECK_OK(f.drv.submit(std::move(r), &why));
+        std::set<uint64_t> keys;
+        int i = 0;
+        f.run_passes(20, [&](int, const RadBatch* b) {
+            if (b->gen != RAD_GEN_PASS_VSTEP) return;
+            const RadVideoGenBatch& V = *b->vgen_b;
+            const float next = i == 1 ? 0.0f : sc.sig_v[(size_t)i + 1];
+            for (int s = 0; s < 2; ++s)
+                keys.insert((uint64_t)V.step_seed[2 * s] | ((uint64_t)V.step_seed[2 * s + 1] << 32));
+            if (sampler == RAD_SAMPLER_LCM) {
+                CHECK_EQ(V.sampler, (int32_t)RAD_SAMPLER_LCM);
+                CHECK_EQ(V.sched[1], sc.sig_v[(size_t)i]);
+                CHECK_EQ(V.sched[2], 0.0f);
+                CHECK_EQ(V.sched[5], 0.0f);
+                CHECK_EQ(V.sched[6], next);
+                CHECK_EQ(V.sched[11], i == 1 ? 0.0f : sc.sig_a[(size_t)i + 1]);
+            } else if (sampler == RAD_SAMPLER_DPMPP_2M) {
+                CHECK_EQ(V.sampler, (int32_t)RAD_SAMPLER_RES_MULTISTEP);
+                CHECK_EQ(V.sched[10], 1.0f);   /* first, to 0, after the upscale, to 0 */
+            } else {
+                CHECK_EQ(V.sampler, (int32_t)RAD_SAMPLER_ER_SDE);
+                CHECK_EQ(V.er_sde[0], -1);
+                CHECK_EQ(V.er_sde[2], (int32_t)RAD_GEN_SAMPLER_ER_SDE);
+                CHECK_EQ(V.er_sde[3], i % 2);
+                CHECK_EQ(V.sched[2], next);
+                CHECK_EQ(V.sched[10], 1.0f);
+                if (i == 0) {
+                    CHECK(V.sched[1] < 1.0f && V.sched[1] > 0.9999f);
+                    CHECK(V.sched[4] < V.sched[1] && V.sched[4] > 0.9999f);
+                }
+                CHECK_EQ(V.sched[7], 0.0f);
+                if (i % 2 == 0) CHECK_EQ(V.sched[6], 0.0f);
+                if (i == 3) CHECK_EQ(V.sched[6], sc.sig_v[2]);
+                if (i == 3) CHECK_EQ(V.sched[8], sc.sig_a[2]);
+            }
+            ++i;
+        });
+        CHECK_EQ(i, 4);
+        CHECK_EQ(keys.size(), (size_t)8);
+    }
+}
+
 TEST(a_causal_video_decoder_can_trim_only_the_first_chunk) {
     VideoFixture f;
     f.build();
@@ -1502,8 +1599,8 @@ TEST(a_causal_video_decoder_can_trim_only_the_first_chunk) {
     }
 }
 
-/* Audit 53 (2cd21c5b): VideoDriver::predicted_chunks() via VCOND duration_out readback must
- * clamp huge/non-finite log_seconds cleanly without signed int64_t overflow UB. */
+/* VideoDriver::predicted_chunks() via VCOND duration_out readback must clamp huge/non-finite
+ * log_seconds cleanly without signed int64_t overflow UB. */
 TEST(predicted_chunks_clamps_huge_and_nonfinite_log_seconds_without_ub) {
     const float pinf = std::numeric_limits<float>::infinity();
     const float qnan = std::numeric_limits<float>::quiet_NaN();
@@ -1539,8 +1636,8 @@ TEST(predicted_chunks_clamps_huge_and_nonfinite_log_seconds_without_ub) {
     }
 }
 
-/* Audit 53/54 (2cd21c5b, 34239673): concurrent HTTP reader polling VideoTicket atomic geometry
- * while driver thread publishes shaped fields must be 100% race-free under TSan. */
+/* Concurrent HTTP reader polling VideoTicket atomic geometry while the driver thread publishes
+ * shaped fields must be race-free under TSan. */
 TEST(video_ticket_atomic_geometry_is_race_free_under_concurrent_readers) {
     gen::VideoTicket t;
     std::atomic<bool> stop{ false };
@@ -1805,6 +1902,156 @@ TEST(rolling_windows_stop_cleanly_when_cancelled_between_windows) {
     CHECK_OK(f.drv.submit(std::move(r2), &why));
     f.run_passes(20, [&](int, const RadBatch*) {}, 1);
     CHECK_EQ(t2->status(), (int)RAD_OK);
+}
+
+/* Reference buffers are length-checked, guided prompts with media stage M-RoPE at stride T+N and
+ * pass enc_seg_h/enc_seg_w, and multi-window upscaled jobs only enforce r->image on window 0. */
+TEST(video_driver_validates_ref_buffers_and_handles_guided_media_and_multiwin_image_upscale) {
+    /* 1. Malformed ref media buffers and null prompt media items are rejected at submit. */
+    {
+        VideoFixture f;
+        f.build();
+        with_tower(f, 16);
+        REQUIRE_OK(f.start_refs());
+
+        auto bad_pix = f.req(1, 2);
+        auto m = picture(gen::VideoRefMedia::IMAGE, "ref_image_1", 1);
+        m.enc_pixels.pop_back();
+        bad_pix->refs.push_back(std::move(m));
+        bad_pix->tokens = { 1, 700, 701, 2, 3 };
+        bad_pix->media = picture_media(6, 1);
+        f.submit_refused(std::move(bad_pix), "ref_image_1");
+
+        auto bad_aud = f.req(1, 2);
+        auto a = sound(gen::VideoRefMedia::AUDIO, "ref_audio_1", 1, 800);
+        a.enc_samples.pop_back();
+        bad_aud->refs.push_back(std::move(a));
+        f.submit_refused(std::move(bad_aud), "ref_audio_1");
+
+        auto bad_ch = f.req(1, 2);
+        auto ac = sound(gen::VideoRefMedia::AUDIO, "ref_audio_1", 1, 800);
+        ac.enc_channels = 4;
+        ac.enc_samples.assign(4 * 800, 0.0f);
+        bad_ch->refs.push_back(std::move(ac));
+        f.submit_refused(std::move(bad_ch), "ref_audio_1");
+
+        auto null_mm = f.req(1, 2);
+        null_mm->media = std::make_shared<mm::PromptMedia>();
+        null_mm->media->items.push_back(mm::Placed{});
+        f.submit_refused(std::move(null_mm), "missing its item");
+    }
+
+    /* 2. Guided VCOND with media stages R_ROPE at stride T+N and sets enc_seg_h / enc_seg_w. */
+    {
+        VideoFixture f;
+        f.build();
+        f.prog.video_gen.guidance = 1;
+        f.prog.video_gen.guidance_default[0] = 3.0;
+        f.prog.video_gen.guidance_default[4] = 1.0;
+        f.prog.video_gen.step_text_rows = 5;
+        with_tower(f, 16);
+        REQUIRE_OK(f.start_refs());
+
+        auto r = f.req(1, 2);
+        r->tokens = { 1, 700, 701, 2, 3 };
+        r->neg_tokens = { 9, 8, 7 };
+        r->refs.push_back(picture(gen::VideoRefMedia::IMAGE, "ref_image_1", 1));
+        r->media = picture_media(6, 1);
+        std::string why;
+        REQUIRE_OK(f.drv.submit(std::move(r), &why));
+
+        bool saw_cond = false;
+        for (int s = 0; s < 10 && !saw_cond; ++s) {
+            const RadBatch* b = f.drv.next(s);
+            REQUIRE(b != nullptr);
+            if (b->gen == RAD_GEN_PASS_VCOND) {
+                saw_cond = true;
+                CHECK_EQ(b->n_tok, (int64_t)8);
+                REQUIRE(b->rope_pos != nullptr);
+                /* Negative prompt tokens at indices 5, 6, 7 carry positions 0, 1, 2 on all 3 planes. */
+                for (int p = 0; p < 3; ++p) {
+                    CHECK_EQ(b->rope_pos[p * 8 + 5], 0);
+                    CHECK_EQ(b->rope_pos[p * 8 + 6], 1);
+                    CHECK_EQ(b->rope_pos[p * 8 + 7], 2);
+                }
+                REQUIRE(b->enc_seg_h != nullptr);
+                REQUIRE(b->enc_seg_w != nullptr);
+                CHECK(b->enc_n_seg > 0);
+            }
+            CHECK_OK(f.drv.done());
+        }
+        CHECK(saw_cond);
+    }
+
+    /* 3. Multi-window upscaled request with r->image sized for window 0's small frame. */
+    {
+        VideoFixture f;
+        f.build_upscale();
+        f.prog.video_gen.image_cond = 1;
+        f.prog.ctx.max_tok = 512;
+        f.prog.video_long.max_long_chunks = 6;
+        f.prog.video_long.long_overlap_chunks = 1;
+        REQUIRE_OK(f.start_refs());
+
+        auto r = f.req_up(5, 4, 2.0, 64);   /* small size 32x32 on window 0, full 64x64 on window 1 */
+        r->image.assign(32 * 32 * 3, 128);
+        auto t = r->ticket;
+        std::string why;
+        REQUIRE_OK(f.drv.submit(std::move(r), &why));
+        int conds = 0;
+        f.run_passes(60, [&](int, const RadBatch* b) {
+            if (b->gen == RAD_GEN_PASS_VCOND) {
+                CHECK_EQ(b->vgen_b->has_image, conds == 0 ? 1 : 0);
+                CHECK((b->vgen_b->image != nullptr) == (conds == 0));
+                ++conds;
+            }
+        }, 10);
+        CHECK_EQ(conds, 2);
+        CHECK_EQ(t->status(), RAD_OK);
+    }
+}
+
+/* A higher single-frame ref_image cap does not grow staging when multi-frame clips already
+ * dominate R_ENCPX, and grows R_ENCPX to fit when they do not. */
+TEST(video_enc_image_side_sizes_staging_for_large_single_frame_refs) {
+    VideoFixture f;
+    f.build();
+    with_tower(f, 16);
+    RadVideoGenDecl& d = f.prog.video_gen;
+    d.max_ref_images = 9;
+    d.max_ref_videos = 3;
+    d.max_enc_frames = 289;
+    d.max_enc_side = 384;
+    d.enc_ratio = 16;
+    d.max_mod_cells = 8;
+    const int64_t base_bytes = gen::VideoDriver::device_bytes(f.prog);
+    f.prog.video_enc_image_side = 1024;
+    CHECK_EQ(gen::VideoDriver::device_bytes(f.prog), base_bytes);
+
+    d.max_enc_frames = 1;
+    d.max_enc_side = 256;
+    f.prog.video_enc_image_side = 0;
+    const int64_t small_bytes = gen::VideoDriver::device_bytes(f.prog);
+    f.prog.video_enc_image_side = 1024;
+    const int64_t grown_bytes = gen::VideoDriver::device_bytes(f.prog);
+    CHECK(grown_bytes > small_bytes);
+    REQUIRE_EQ(f.drv.init(f.prog, fake_positions, { gen::VideoDriver::RankIO{} }, fake_pack,
+                          fake_encode_geom),
+               RAD_OK);
+
+    auto r = f.req(2);
+    r->tokens = { 1, 700, 701, 2, 3 };
+    r->refs.push_back(picture(gen::VideoRefMedia::IMAGE, "ref_image_1", 1, 1024, 1024));
+    r->media = picture_media(6, 1);
+    std::string why;
+    REQUIRE_EQ(f.drv.submit(std::move(r), &why), RAD_OK);
+    const std::string kinds = f.run_passes(12, [&](int, const RadBatch* b) {
+        if (b->gen != RAD_GEN_PASS_VENCODE) return;
+        CHECK_EQ(b->vgen_b->enc_height, 1024);
+        CHECK_EQ(b->vgen_b->enc_width, 1024);
+        CHECK_EQ(b->vgen_b->enc_frames, 1);
+    });
+    CHECK_EQ(kinds, std::string("ECSSADD"));
 }
 
 RAD_TEST_MAIN()

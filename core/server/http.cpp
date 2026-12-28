@@ -2,20 +2,26 @@
 #include "transport_scope.h"
 #include "rad_internal.h"
 #include "text/tokenizer.h"
+#include "trace_context.h"
 
 /* httplib pulls in <thread>, <sys/socket.h> and much else; only this unit includes it. */
 #include "cpp-httplib/httplib.h"
 
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <sys/socket.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <list>
 #include <mutex>
 #include <system_error>
@@ -115,18 +121,11 @@ bool parse_addr(const std::string& addr, bool* v6, uint8_t* out) {
     }
     return false;
 }
-}  // namespace
-
-bool cidr_valid(const std::string& cidr) { return parse_cidr(cidr).ok; }
-
-bool ip_in_cidr(const std::string& addr, const std::string& cidr) {
-    const Cidr c = parse_cidr(cidr);
-    uint8_t a[16];
-    bool v6 = false;
+bool addr_in_cidr(const uint8_t a[16], bool v6, const Cidr& c) {
     /* Families must agree. inet_pton does not map: an IPv4 socket is not inside an IPv6
      * network that happens to embed the same bytes, so a vouched ::ffff:0:0/96 does not
      * vouch for 1.2.3.4 -- an operator who means both writes both. */
-    if (!c.ok || !parse_addr(addr, &v6, a) || v6 != c.v6) return false;
+    if (!c.ok || v6 != c.v6) return false;
     int left = c.bits;
     const int len = v6 ? 16 : 4;
     for (int i = 0; i < len && left > 0; ++i) {
@@ -138,17 +137,32 @@ bool ip_in_cidr(const std::string& addr, const std::string& cidr) {
     return true;
 }
 
-std::string attributed_client(const std::string& raw_addr, const std::string& xff,
-                              const std::vector<std::string>& trusted) {
+bool ip_in_cidrs(const std::string& addr, const std::vector<Cidr>& cidrs) {
+    uint8_t a[16];
+    bool v6 = false;
+    if (!parse_addr(addr, &v6, a)) return false;
+    for (const Cidr& c : cidrs)
+        if (addr_in_cidr(a, v6, c)) return true;
+    return false;
+}
+
+std::vector<Cidr> parse_cidrs(const std::vector<std::string>& trusted) {
+    std::vector<Cidr> out;
+    out.reserve(trusted.size());
+    for (const std::string& s : trusted) {
+        const Cidr c = parse_cidr(s);
+        if (c.ok) out.push_back(c);
+    }
+    return out;
+}
+
+std::string attributed_client_cidrs(const std::string& raw_addr, const std::string& xff,
+                                    const std::vector<Cidr>& trusted) {
     if (xff.empty() || trusted.empty()) return raw_addr;
     /* The socket first: a peer no operator vouched for gets no say in who it claims to be. */
-    bool vouched = false;
-    for (const std::string& cidr : trusted)
-        if (ip_in_cidr(raw_addr, cidr)) { vouched = true; break; }
-    if (!vouched) return raw_addr;
+    if (!ip_in_cidrs(raw_addr, trusted)) return raw_addr;
 
-    /* Split the chain; a request may carry the header once with a comma list, and this reads
-     * the first copy (a duplicate X-Forwarded-For is two chains and no honest reading). */
+    /* Split the comma-separated chain (all X-Forwarded-For header lines joined in wire order). */
     std::vector<std::string> hops;
     size_t i = 0;
     while (i <= xff.size()) {
@@ -167,12 +181,26 @@ std::string attributed_client(const std::string& raw_addr, const std::string& xf
      * a chain of only vouched hops bottoms out at the leftmost, the original client as the
      * outermost proxy saw it. */
     for (size_t h = hops.size(); h-- > 0;) {
-        bool covered = false;
-        for (const std::string& cidr : trusted)
-            if (ip_in_cidr(hops[h], cidr)) { covered = true; break; }
-        if (!covered) return hops[h];
+        if (!ip_in_cidrs(hops[h], trusted)) return hops[h];
     }
     return hops.front();
+}
+}  // namespace
+
+bool cidr_valid(const std::string& cidr) { return parse_cidr(cidr).ok; }
+
+bool ip_in_cidr(const std::string& addr, const std::string& cidr) {
+    const Cidr c = parse_cidr(cidr);
+    uint8_t a[16];
+    bool v6 = false;
+    if (!c.ok || !parse_addr(addr, &v6, a)) return false;
+    return addr_in_cidr(a, v6, c);
+}
+
+std::string attributed_client(const std::string& raw_addr, const std::string& xff,
+                              const std::vector<std::string>& trusted) {
+    if (xff.empty() || trusted.empty()) return raw_addr;
+    return attributed_client_cidrs(raw_addr, xff, parse_cidrs(trusted));
 }
 
 int idle_workers(int n_threads) {
@@ -354,6 +382,7 @@ bool Router::guarded(const std::string& method, const std::string& path) const {
 }
 
 HttpResponse Router::dispatch(HttpRequest req) const {
+    TraceScope trace_scope(parse_traceparent(req.header("traceparent")));
     bool path_matched = false;
     std::map<std::string, std::string> caps;
     if (const Route* r = match(req.method, split_path(req.path), &caps, &path_matched)) {
@@ -407,9 +436,17 @@ public:
     ~ConnectionPool() override { shutdown(); }
 
     bool enqueue(std::function<void()> fn) override {
+        struct JoinGuard {
+            std::vector<std::thread> threads;
+            ~JoinGuard() {
+                for (auto& t : threads)
+                    if (t.joinable()) t.join();
+            }
+        } to_join;
         {
             std::lock_guard<std::mutex> lk(m_);
             if (stop_) return false;
+            if (!finished_.empty()) to_join.threads.swap(finished_);
             if (jobs_.size() >= free_) {       /* no free worker is left for this job */
                 const bool started = threads_.size() < most_ && start();
                 if (!started && queued_ && jobs_.size() - free_ >= queued_) return false;
@@ -431,8 +468,13 @@ public:
         }
         cv_.notify_all();
         for (auto& t : live) t.join();
-        std::lock_guard<std::mutex> lk(m_);
-        reap();
+        std::vector<std::thread> done;
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            done.swap(finished_);
+        }
+        for (auto& t : done)
+            if (t.joinable()) t.join();
     }
 
 private:
@@ -504,14 +546,19 @@ private:
 /* ------------------------------------------------------------------ the httplib binding */
 
 struct HttpTransport::Impl {
-    httplib::Server  svr;
-    std::atomic<int> port{0};
+    httplib::Server   svr;
+    std::atomic<int>  port{0};
+    std::atomic<bool> stopped{false};   /* stop() was called; ends serve()'s wait for the port */
 };
 
 HttpTransport::HttpTransport() : impl_(new Impl) {}
 HttpTransport::~HttpTransport() { stop(); }
 
-void HttpTransport::stop() { if (impl_) impl_->svr.stop(); }
+void HttpTransport::stop() {
+    if (!impl_) return;
+    impl_->stopped.store(true);
+    impl_->svr.stop();
+}
 
 /* 0 until the accept loop runs: before that httplib's stop() is a no-op, and a caller that
  * stopped a server it believed up would wait forever. */
@@ -705,6 +752,76 @@ static bool is_socket_upgrade(const httplib::Request& q) {
     return q.get_header_value("Sec-WebSocket-Version") == "13";
 }
 
+/* Whether binding `a` conflicts with a listener on `b`, both in IPv6 form (IPv4 as
+ * ::ffff:a.b.c.d). A listener on :: is taken to accept IPv4 too: the kernel's table does not say
+ * when one is IPv6 only. */
+static bool addresses_overlap(const in6_addr& a, const in6_addr& b) {
+    if (IN6_IS_ADDR_UNSPECIFIED(&a) || IN6_IS_ADDR_UNSPECIFIED(&b)) return true;
+    if (IN6_IS_ADDR_V4MAPPED(&a) && IN6_IS_ADDR_V4MAPPED(&b)) {
+        static const uint8_t any[4] = {};
+        if (!memcmp(a.s6_addr + 12, any, 4) || !memcmp(b.s6_addr + 12, any, 4)) return true;
+    }
+    return IN6_ARE_ADDR_EQUAL(&a, &b);
+}
+
+/* For a port whose bind failed with EADDRINUSE: true when no socket listens on it at an address
+ * of `host`, so what holds it are connections of a server that has ended. Reads Linux's socket
+ * tables, which list every user's sockets in this network namespace. False where they cannot be
+ * read. A connect() would not do: it reaches one address of a wildcard, and takes a connection
+ * of the server it finds. */
+static bool only_leftovers_hold(const std::string& host, int port) {
+    std::vector<in6_addr> ours;
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* found = nullptr;
+    if (getaddrinfo(host.empty() ? nullptr : host.c_str(), "0", &hints, &found) != 0) return false;
+    auto mapped = [](const void* v4) {
+        in6_addr a{};
+        a.s6_addr[10] = a.s6_addr[11] = 0xff;
+        memcpy(a.s6_addr + 12, v4, 4);
+        return a;
+    };
+    for (const addrinfo* i = found; i; i = i->ai_next) {
+        if (i->ai_family == AF_INET)
+            ours.push_back(mapped(&((const sockaddr_in*)i->ai_addr)->sin_addr));
+        else if (i->ai_family == AF_INET6)
+            ours.push_back(((const sockaddr_in6*)i->ai_addr)->sin6_addr);
+    }
+    freeaddrinfo(found);
+    if (ours.empty()) return false;
+
+    for (const char* table : {"/proc/net/tcp", "/proc/net/tcp6"}) {
+        std::ifstream f(table);
+        std::string line;
+        if (!std::getline(f, line)) {   /* the column titles */
+            if (!strcmp(table, "/proc/net/tcp6")) continue;   /* a kernel without IPv6 */
+            return false;
+        }
+        while (std::getline(f, line)) {
+            /* "sl: local:port remote:port state ...": hex, an address as words in host order. */
+            char addr[33];
+            unsigned p = 0, state = 0;
+            if (sscanf(line.c_str(), " %*[0-9]: %32[0-9A-Fa-f]:%x %*[0-9A-Fa-f]:%*x %x", addr, &p,
+                       &state) != 3)
+                return false;
+            if (state != 0x0A /* TCP_LISTEN */ || (int)p != port) continue;
+            unsigned w[4] = {};
+            const int words = sscanf(addr, "%8x%8x%8x%8x", &w[0], &w[1], &w[2], &w[3]);
+            in6_addr theirs{};
+            if (words == 4) memcpy(theirs.s6_addr, w, sizeof w);
+            else if (words == 1) theirs = mapped(w);
+            else return false;
+            for (const in6_addr& a : ours)
+                if (addresses_overlap(a, theirs)) return false;
+        }
+    }
+    return true;
+}
+
+/* How long serve() waits for the connections a server left on its port: Linux holds one in
+ * TIME_WAIT for 60 s, plus up to about 4 s of timer rounding. */
+static constexpr std::chrono::seconds kLeftoverWait{70};
+
 int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     auto& svr = impl_->svr;
 
@@ -721,10 +838,12 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     svr.set_tcp_nodelay(true);
     /* httplib's default socket option is SO_REUSEPORT where the platform has it. With it, a
      * second server of the same user binds the port this one listens on without an error, and
-     * the kernel splits the connections between the two; and the TIME_WAIT connections this
-     * server leaves on its port refuse a program that binds with SO_REUSEADDR alone until they
-     * expire. SO_REUSEADDR alone still lets a restart bind over the last run's TIME_WAIT
-     * connections, and refuses the bind of a port with a live listener. */
+     * the kernel splits the connections between the two. SO_REUSEADDR alone refuses the bind of
+     * a port with a live listener, and lets a restart bind over the last run's TIME_WAIT
+     * connections if that run set SO_REUSEADDR as well. A server that set SO_REUSEPORT alone
+     * leaves connections that refuse the bind until they expire; the bind below waits for them.
+     * Setting both options would bind over them at once, but would also let a later server that
+     * sets SO_REUSEPORT share the port. */
     svr.set_socket_options([](socket_t sock) {
         httplib::set_socket_opt(sock, SOL_SOCKET, SO_REUSEADDR, 1);
     });
@@ -759,14 +878,10 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
     const std::string api_key = o.api_key;
     const bool cors = o.cors;
-    const std::vector<std::string> trusted = o.trusted_proxies;
-    /* The two addresses every bridged request carries: the socket as the kernel saw it, and
-     * the caller the vouched chain names. Only the first is ever read for authority. The
-     * attributed name arrives in a header, so it is sanitized where it is made — `peer` is
-     * log-facing text by construction, and a guard must never meet it anyway. */
-    /* Combine all X-Forwarded-For header lines in wire order: proxies that append a separate
-     * header line rather than comma-extending an existing one must not be masked by a client-
-     * forged first line. */
+    const std::vector<Cidr> trusted = parse_cidrs(o.trusted_proxies);
+    /* Combine all X-Forwarded-For header lines in wire order so proxies that append a separate
+     * header line rather than comma-extending an existing one are not masked by a client-forged
+     * first line. `peer` is sanitized and log-facing only; guards read `raw_peer`. */
     auto xff_all = [](const httplib::Request& q) -> std::string {
         auto [it, end] = q.headers.equal_range("X-Forwarded-For");
         if (it == end) return {};
@@ -779,13 +894,13 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
     };
     auto fill_peers = [trusted, xff_all](HttpRequest& req, const httplib::Request& hreq) {
         req.raw_peer = hreq.remote_addr + ":" + std::to_string(hreq.remote_port);
-        req.peer = log_sanitize(attributed_client(hreq.remote_addr, xff_all(hreq), trusted))
+        req.peer = log_sanitize(attributed_client_cidrs(hreq.remote_addr, xff_all(hreq), trusted))
                    + ":" + std::to_string(hreq.remote_port);
     };
     /* The same identity for refusals answered before any HttpRequest exists (the key gate, the
      * duplicated security header): one audit trail, whoever the socket belongs to. */
     auto who = [trusted, xff_all](const httplib::Request& q) {
-        return log_sanitize(attributed_client(q.remote_addr, xff_all(q), trusted))
+        return log_sanitize(attributed_client_cidrs(q.remote_addr, xff_all(q), trusted))
                + ":" + std::to_string(q.remote_port);
     };
     /* The headers a cross-origin client sends: the body type, either form of the API key, and the
@@ -1142,11 +1257,39 @@ int HttpTransport::serve(const Router& router, const TransportOptions& o) {
 
     /* Bind once: binding a named port and then any port would leave the first socket bound and
      * unused. */
-    const int port = o.port == 0 ? svr.bind_to_any_port(o.host.c_str())
-                     : svr.bind_to_port(o.host.c_str(), o.port) ? o.port : -1;
-    if (port <= 0) {
-        RAD_ERR("server: cannot bind %s:%d", o.host.c_str(), o.port);
-        return RAD_E_IO;
+    int port = -1;
+    bool waited = false;
+    const auto give_up = std::chrono::steady_clock::now() + kLeftoverWait;
+    for (;;) {
+        /* httplib reports only that it failed; errno is still that of its bind() or listen(). */
+        errno = 0;
+        port = o.port == 0 ? svr.bind_to_any_port(o.host.c_str())
+               : svr.bind_to_port(o.host.c_str(), o.port) ? o.port : -1;
+        /* A stop() from here on closes the socket and listen_after_bind() returns; one that came
+         * before the bind found no socket to close. */
+        if (impl_->stopped.load()) { svr.stop(); return RAD_OK; }
+        if (port > 0) break;
+        if (errno != EADDRINUSE || o.port <= 0) {
+            RAD_ERR("server: cannot bind %s:%d", o.host.c_str(), o.port);
+            return RAD_E_IO;
+        }
+        if (!only_leftovers_hold(o.host, o.port)) {
+            RAD_ERR("server: cannot bind %s:%d: the port is in use", o.host.c_str(), o.port);
+            return RAD_E_IO;
+        }
+        if (std::chrono::steady_clock::now() >= give_up) {
+            RAD_ERR("server: cannot bind %s:%d: nothing listens on the port, but connections an "
+                    "earlier server left on it still hold it", o.host.c_str(), o.port);
+            return RAD_E_IO;
+        }
+        if (!waited)
+            RAD_WARN("server: nothing listens on %s:%d, but connections an earlier server left on "
+                     "it still hold it; waiting up to %d s for them to expire", o.host.c_str(),
+                     o.port, (int)kLeftoverWait.count());
+        waited = true;
+        /* A failed bind marks httplib's server as ended, and only its stop() lifts that. */
+        svr.stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
     impl_->port.store(port);
     RAD_INFO("server: listening on http://%s:%d (%d threads, up to %zu)", o.host.c_str(), port,

@@ -344,18 +344,31 @@ __attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16,bmi2"))) static void
             x = _mm256_set_epi64x((long long)q[3], (long long)q[2], (long long)q[1],
                                   (long long)q[0]);
         }
-        const __m512i ix = _mm512_add_epi16(_mm512_cvtepu8_epi16(x),
-                                            _mm512_set1_epi16((short)(32 - zr[i / 32])));
-        const __m512i v = _mm512_permutex2var_epi16(t[0], ix, t[1]);
+        const int32_t z = zr[i / 32];
+        __m512i v;
+        if (z >= 0 && z <= 32) {
+            const __m512i ix = _mm512_add_epi16(_mm512_cvtepu8_epi16(x),
+                                                _mm512_set1_epi16((short)(32 - z)));
+            v = _mm512_permutex2var_epi16(t[0], ix, t[1]);
+        } else {
+            alignas(64) uint16_t tmp[32];
+            alignas(32) uint8_t xb[32];
+            _mm256_storeu_si256((__m256i*)xb, x);
+            for (int k = 0; k < 32; ++k) tmp[k] = qb_hi((float)((int)xb[k] - z));
+            v = _mm512_load_si512((const void*)tmp);
+        }
         _mm512_storeu_si512((void*)(dst + i), _mm512_maskz_mov_epi16(keep, v));
     }
 }
 
-/* E8M0 exponents whose products with every e2m1 code (0.5 to 6 in magnitude) are bf16 normals,
- * or the NaN. */
-static inline bool qb_foldable(const uint8_t* ex, int64_t n) {
+/* E8M0 exponents whose products with every e2m1 code (0.5..6) and activation code (down to 2^-9
+ * E4M3 subnormal, up to 448) stay normal in VDPBF16PS (no FTZ/DAZ flush) and cannot overflow
+ * FLT_MAX across a group of `gf` elements, or NaN (0xff). */
+static inline bool qb_foldable(const uint8_t* ex, int64_t n, int64_t gf) {
+    int hi = 239;
+    for (int64_t t = gf; t > 1; t = (t + 1) >> 1) --hi;
     for (int64_t i = 0; i < n; ++i)
-        if ((ex[i] < 2 || ex[i] > 252) && ex[i] != 0xff) return false;
+        if ((ex[i] < 12 || ex[i] > hi) && ex[i] != 0xff) return false;
     return true;
 }
 
@@ -432,7 +445,7 @@ AVX_QB_TARGET static bool qb_core(const Mat& ma, int64_t abase, const int64_t* a
     const bool zpw = jobs[0].zero.p != nullptr;
     const int zbits = bdt == RAD_U4 ? 4 : bdt == RAD_U5 ? 5 : 0;
     static const bool bmi2 = __builtin_cpu_supports("bmi2");
-    if (zpw && (!zbits || (zbits == 5 && !bmi2))) return false;
+    if (zpw && (!zbits || !bmi2)) return false;
     if (!qb_act(adt) || (!zpw && !qb_weight(bdt)) || ma.cs != 1) return false;
     if (Y->dtype != RAD_BF16 && Y->dtype != RAD_F32) return false;
     const int64_t ys_r = row_stride(Y, ycols), ys_c = Y->rank >= 2 ? Y->stride[Y->rank - 1] : 1;
@@ -469,8 +482,8 @@ AVX_QB_TARGET static bool qb_core(const Mat& ma, int64_t abase, const int64_t* a
      * the weight's, and close the vdpbf16ps chain a quarter as often. */
     const bool e8 = jobs[0].SB.e8m0 || jobs[0].SB.dt == RAD_E8M0;
     const int64_t Gf = sa_on ? SA->group : 0;
-    const bool fold = bdt == RAD_FP4E2M1 && sb_on && e8 && jobs[0].SB.cs == 1 && G == 32 &&
-                      (!sa_on || (Gf % G == 0 && QB_KC % Gf == 0));
+    const bool fold = bdt == RAD_FP4E2M1 && sb_on && sa_on && e8 && jobs[0].SB.cs == 1 && G == 32 &&
+                      Gf > 0 && Gf % G == 0 && QB_KC % Gf == 0;
 
     const int nth = tile_team();
     std::vector<TilePlan> plan((size_t)njobs);
@@ -605,7 +618,7 @@ AVX_QB_TARGET static bool qb_core(const Mat& ma, int64_t abase, const int64_t* a
                     };
                     bool fc = fold;
                     for (int64_t c = 0; fc && c < QB_COLS && n0 + c < N; ++c)
-                        fc = qb_foldable(exps(n0 + c), ng);
+                        fc = qb_foldable(exps(n0 + c), ng, Gf);
                     const int64_t gc = fc ? (sa_on ? Gf : kc) : G;
                     const int64_t ngc = (kc + gc - 1) / gc;
                     for (int64_t gi = 0; gi < ngc; ++gi) {
@@ -966,7 +979,7 @@ static bool tf_core(const Mat& ma, int64_t abase, const int64_t* arow, int64_t a
             const int64_t gb = sb_on && jb.SB.group > 0 ? jb.SB.group : K;
             const int64_t s = tl / pl.ngr, pe = std::min(pl.np, (tl % pl.ngr) * pl.pg + pl.pg);
             const int64_t r0 = s * sub, r1 = std::min(jb.M, r0 + sub);
-            const size_t f_c = (size_t)(sub_max * TF_NR * VF_N);
+            const size_t f_c = (size_t)(sub_max * TF_NR * (any_dot ? VF_N : 1));
             const size_t f_p = (size_t)(kpad * TF_NR);
             const size_t f_t = (size_t)(TF_NR * kpad);
             float* C = scratch_f32(f_c + f_p + f_t + (size_t)ng_max + 2 * TF_NR + 64);

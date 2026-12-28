@@ -17,6 +17,8 @@
 #include "rad_internal.h"
 
 #include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstring>
 #include <new>
 #include <string_view>
@@ -106,8 +108,11 @@ void spm_merges_from_scores(VocabBuild& out) {
         });
         all.insert(all.end(), local.begin(), local.end());
     }
-    std::stable_sort(all.begin(), all.end(),
-                     [](const M& a, const M& b) { return a.score > b.score; });
+    std::stable_sort(all.begin(), all.end(), [](const M& a, const M& b) {
+        const bool an = std::isnan(a.score), bn = std::isnan(b.score);
+        if (an != bn) return !an;
+        return a.score > b.score;
+    });
     out.merges.reserve(out.merges.size() + all.size());
     for (const M& m : all) out.merges.emplace_back(m.l, m.r);
 }
@@ -217,7 +222,7 @@ bool digit_run_only(std::string_view a, std::string_view cls) {
  * of the alternatives is one of the accepted spellings, `rest` gets the pattern without them,
  * the remaining alternatives joined back by `|`, and true is returned. The alternatives keep
  * their order, which is the leftmost-first priority the split runs them in. */
-bool strip_digit_groups3(const std::string& pat, std::string* rest) {
+bool strip_digit_groups3(const std::string& pat, std::string* rest, uint32_t* flags) {
     std::vector<std::string> alts;
     std::string cur;
     int depth = 0;
@@ -245,11 +250,18 @@ bool strip_digit_groups3(const std::string& pat, std::string* rest) {
     alts.push_back(std::move(cur));
     std::string out;
     size_t found = 0;
+    bool saw_pn = false, saw_d = false;
     std::string_view cls;   /* the rule's digit class once it has been seen: \p{N} or \d */
     for (const std::string& a : alts) {
         if (a == kDigitGroups3Pn || a == kDigitGroups3D) {
             ++found;
-            cls = a == kDigitGroups3Pn ? std::string_view("\\p{N}") : std::string_view("\\d");
+            if (a == kDigitGroups3Pn) {
+                saw_pn = true;
+                cls = std::string_view("\\p{N}");
+            } else {
+                saw_d = true;
+                cls = std::string_view("\\d");
+            }
             continue;
         }
         /* An alternative after the rule that can only match a run of the rule's own digit class
@@ -263,24 +275,36 @@ bool strip_digit_groups3(const std::string& pat, std::string* rest) {
     }
     if (!found) return false;
     rest->swap(out);
+    if (flags) *flags = (saw_d && !saw_pn) ? 1u : 0u;
     return true;
 }
 
 /* --- the three chains ---------------------------------------------------------------------- */
 
-int read_normalizer(const json& n, std::vector<VocabStep>& out, const char* origin);
-int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin);
-int read_decoder(const json& n, std::vector<VocabStep>& out, const char* origin);
+constexpr int    kMaxChainDepth = 32;
+constexpr size_t kMaxChainSteps = 64;
 
-int read_normalizer(const json& n, std::vector<VocabStep>& out, const char* origin) {
+int read_normalizer(const json& n, std::vector<VocabStep>& out, const char* origin, int depth = 0);
+int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin, int depth = 0);
+int read_decoder(const json& n, std::vector<VocabStep>& out, const char* origin, int depth = 0);
+
+int read_normalizer(const json& n, std::vector<VocabStep>& out, const char* origin, int depth) {
     if (n.is_null()) return RAD_OK;
+    if (depth > kMaxChainDepth) {
+        RAD_ERR("%s: normalizer Sequence nests deeper than %d", origin, kMaxChainDepth);
+        return RAD_E_FORMAT;
+    }
     const std::string t = str_or(n, "type", "");
     VocabStep s;
     if (t == "Sequence") {
         const json* seq = get(n, "normalizers");
         if (!seq || !seq->is_array()) return RAD_OK;
-        for (const json& c : *seq) RAD_TRY(read_normalizer(c, out, origin));
+        for (const json& c : *seq) RAD_TRY(read_normalizer(c, out, origin, depth + 1));
         return RAD_OK;
+    }
+    if (out.size() >= kMaxChainSteps) {
+        RAD_ERR("%s: normalizer chain exceeds %zu steps", origin, kMaxChainSteps);
+        return RAD_E_FORMAT;
     }
     if (t == "NFC")  { s.kind = RAD_NORM_NFC;  out.push_back(s); return RAD_OK; }
     if (t == "NFKC") { s.kind = RAD_NORM_NFKC; out.push_back(s); return RAD_OK; }
@@ -335,16 +359,24 @@ int read_normalizer(const json& n, std::vector<VocabStep>& out, const char* orig
     return RAD_E_UNSUPPORTED;
 }
 
-int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin) {
+int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin, int depth) {
     if (n.is_null()) return RAD_OK;
+    if (depth > kMaxChainDepth) {
+        RAD_ERR("%s: pre_tokenizer Sequence nests deeper than %d", origin, kMaxChainDepth);
+        return RAD_E_FORMAT;
+    }
     const std::string t = str_or(n, "type", "");
     VocabStep s;
     if (t == "Sequence") {
         const json* seq = get(n, "pretokenizers");
         if (!seq) seq = get(n, "pre_tokenizers");
         if (!seq || !seq->is_array()) return RAD_OK;
-        for (const json& c : *seq) RAD_TRY(read_pretok(c, out, origin));
+        for (const json& c : *seq) RAD_TRY(read_pretok(c, out, origin, depth + 1));
         return RAD_OK;
+    }
+    if (out.size() >= kMaxChainSteps) {
+        RAD_ERR("%s: pre_tokenizer chain exceeds %zu steps", origin, kMaxChainSteps);
+        return RAD_E_FORMAT;
     }
     if (t == "ByteLevel") {
         s.kind  = RAD_PRE_BYTELEVEL;
@@ -371,7 +403,8 @@ int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin) 
         if (is_regex && !bool_or(n, "invert", false) &&
             str_or(n, "behavior", "Isolated") == "Isolated") {
             std::string rest;
-            if (strip_digit_groups3(s.arg0, &rest)) {
+            uint32_t dflags = 0;
+            if (strip_digit_groups3(s.arg0, &rest, &dflags)) {
                 if (rest.empty()) {
                     RAD_ERR("%s: a Split that is only the digit-groups3 alternative has no "
                             "pattern to split by; refusing rather than inventing one", origin);
@@ -379,7 +412,7 @@ int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin) 
                 }
                 s.kind  = RAD_PRE_DIGIT_GROUPS3;
                 s.arg0  = std::move(rest);
-                s.flags = 0;
+                s.flags = dflags;
                 s.iarg  = 0;
                 RAD_TRY(check_regex(s.arg0, "Split", origin));
                 out.push_back(s);
@@ -471,15 +504,23 @@ int read_pretok(const json& n, std::vector<VocabStep>& out, const char* origin) 
     return RAD_E_UNSUPPORTED;
 }
 
-int read_decoder(const json& n, std::vector<VocabStep>& out, const char* origin) {
+int read_decoder(const json& n, std::vector<VocabStep>& out, const char* origin, int depth) {
     if (n.is_null()) return RAD_OK;
+    if (depth > kMaxChainDepth) {
+        RAD_ERR("%s: decoder Sequence nests deeper than %d", origin, kMaxChainDepth);
+        return RAD_E_FORMAT;
+    }
     const std::string t = str_or(n, "type", "");
     VocabStep s;
     if (t == "Sequence") {
         const json* seq = get(n, "decoders");
         if (!seq || !seq->is_array()) return RAD_OK;
-        for (const json& c : *seq) RAD_TRY(read_decoder(c, out, origin));
+        for (const json& c : *seq) RAD_TRY(read_decoder(c, out, origin, depth + 1));
         return RAD_OK;
+    }
+    if (out.size() >= kMaxChainSteps) {
+        RAD_ERR("%s: decoder chain exceeds %zu steps", origin, kMaxChainSteps);
+        return RAD_E_FORMAT;
     }
     if (t == "ByteLevel")    { s.kind = RAD_DEC_BYTELEVEL; out.push_back(s); return RAD_OK; }
     if (t == "Fuse")         { s.kind = RAD_DEC_FUSE; out.push_back(s); return RAD_OK; }
@@ -513,11 +554,21 @@ int read_decoder(const json& n, std::vector<VocabStep>& out, const char* origin)
     if (t == "Strip") {
         s.kind = RAD_DEC_STRIP;
         s.arg0 = str_or(n, "content", " ");
-        const json* a = get(n, "start");
-        const json* b = get(n, "stop");
-        const int64_t st = a && a->is_number() ? a->get<int64_t>() : 0;
-        const int64_t sp = b && b->is_number() ? b->get<int64_t>() : 0;
-        s.iarg = (sp << 32) | (st & 0xFFFFFFFF);
+        auto strip_count = [&](const char* k, uint32_t* dst) -> bool {
+            const json* v = get(n, k);
+            if (!v || v->is_null()) { *dst = 0; return true; }
+            if (!v->is_number_integer()) return false;
+            const int64_t x = v->get<int64_t>();
+            if (x < 0 || x > INT32_MAX) return false;
+            *dst = (uint32_t)x;
+            return true;
+        };
+        uint32_t st = 0, sp = 0;
+        if (!strip_count("start", &st) || !strip_count("stop", &sp)) {
+            RAD_ERR("%s: Strip decoder start/stop must be non-negative 32-bit integers", origin);
+            return RAD_E_FORMAT;
+        }
+        s.iarg = (int64_t)(((uint64_t)sp << 32) | (uint64_t)st);
         out.push_back(s);
         return RAD_OK;
     }
@@ -562,10 +613,15 @@ int read_model(const json& m, VocabBuild& out, const char* origin, uint64_t id_l
             RAD_ERR("%s: %s vocab is not an object of {text: id}", origin, kind);
             return RAD_E_FORMAT;
         }
+        /* Bound sparse token ids relative to actual entry count so a tiny vocab cannot allocate
+         * a multi-GiB sparse table up to raw file byte size. */
+        const uint64_t dense_cap = std::min<uint64_t>(
+            id_limit, std::min<uint64_t>(4194304ull,
+                                         std::max<uint64_t>((uint64_t)vocab->size() * 4, 262144ull)));
         int32_t max_id = -1;
         for (auto it = vocab->begin(); it != vocab->end(); ++it) {
             int32_t id = 0;
-            if (!read_id(it.value(), id_limit, &id)) {
+            if (!read_id(it.value(), dense_cap, &id)) {
                 RAD_ERR("%s: %s vocab entry '%s' has id %.64s, which is not a token id",
                         origin, kind, it.key().c_str(), it.value().dump().c_str());
                 return RAD_E_FORMAT;
@@ -578,7 +634,7 @@ int read_model(const json& m, VocabBuild& out, const char* origin, uint64_t id_l
         std::vector<bool> taken((size_t)max_id + 1, false);
         for (auto it = vocab->begin(); it != vocab->end(); ++it) {
             int32_t id = 0;
-            read_id(it.value(), id_limit, &id);
+            read_id(it.value(), dense_cap, &id);
             std::string& slot = out.tokens[(size_t)id];
             if (!taken[(size_t)id] || slot < it.key()) slot = it.key();
             taken[(size_t)id] = true;
@@ -610,8 +666,13 @@ int read_model(const json& m, VocabBuild& out, const char* origin, uint64_t id_l
                 RAD_ERR("%s: Unigram vocab entry is not [text, score]", origin);
                 return RAD_E_FORMAT;
             }
+            const float sc = e[1].get<float>();
+            if (!std::isfinite(sc)) {
+                RAD_ERR("%s: Unigram vocab entry has non-finite score", origin);
+                return RAD_E_FORMAT;
+            }
             out.tokens.push_back(e[0].get<std::string>());
-            out.scores.push_back(e[1].get<float>());
+            out.scores.push_back(sc);
         }
         out.types.assign(out.tokens.size(), (uint8_t)RAD_TT_NORMAL);
         /* The encoder emits this id for uncovered text, so it must name a token. */
@@ -1137,6 +1198,7 @@ const PreEntry k_pre[] = {
     { "qwen4", { kQwen35 }, true, true },
     { "gpt-4o", { kGpt4o }, true },
     { "llama4", { kGpt4o }, true },
+    { "inkling2", { kGpt4o }, true, true },   /* Muse Glimmer */
     { "tekken", { "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))*((?=[\\p{L}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}])([^a-z]))+((?=[\\p{L}])([^A-Z]))*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
     { "seed-coder", { "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1}| ?[^\\s\\p{L}\\p{N}\\r\\n]+|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
     { "kimi-k2", { "[\\p{Han}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}&&[^\\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+" }, true },
@@ -1181,7 +1243,7 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
 
     auto id = [&](const char* k, int32_t* dst) {
         int64_t v = 0;
-        if (g.get_i64(k, &v)) *dst = (int32_t)v;
+        if (g.get_i64(k, &v) && v >= -1 && v <= (int64_t)INT32_MAX) *dst = (int32_t)v;
     };
     id("tokenizer.ggml.bos_token_id", &out.bos);
     id("tokenizer.ggml.eos_token_id", &out.eos);
@@ -1194,6 +1256,16 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
     if (g.get_i64("tokenizer.ggml.add_bos_token", &b)) out.add_bos = b != 0;
     if (g.get_i64("tokenizer.ggml.add_eos_token", &b)) out.add_eos = b != 0;
     g.get_str("tokenizer.chat_template", &out.chat_template);
+
+    auto load_gguf_merges = [&](const std::vector<std::string>& merges) {
+        MergeIds ids(out.tokens);
+        out.merges.reserve(merges.size());
+        for (const std::string& m : merges) ids.add_spaced(m, out);
+        if (ids.dropped)
+            RAD_WARN("gguf: %zu of %zu merges dropped (one side of the merge is not a token); "
+                     "token boundaries may differ from the reference tokeniser",
+                     ids.dropped, merges.size());
+    };
 
     if (model == "gpt2") {
         out.kind = RAD_TOK_BPE;
@@ -1234,13 +1306,7 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
 
         std::vector<std::string> merges;
         g.get_strs("tokenizer.ggml.merges", &merges);
-        MergeIds ids(out.tokens);
-        out.merges.reserve(merges.size());
-        for (const std::string& m : merges) ids.add_spaced(m, out);
-        if (ids.dropped)
-            RAD_WARN("gguf: %zu of %zu merges dropped (one side of the merge is not a token); "
-                     "token boundaries may differ from the reference tokeniser",
-                     ids.dropped, merges.size());
+        load_gguf_merges(merges);
     } else if (model == "llama") {
         out.kind = RAD_TOK_BPE;
         /* SPM: whitespace escaped to U+2581, byte fallback for the rest, expressed as steps so
@@ -1258,13 +1324,7 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
         /* The pieces' merges: the file's when it has them, else derived from the scores. */
         std::vector<std::string> merges;
         if (g.get_strs("tokenizer.ggml.merges", &merges) && !merges.empty()) {
-            MergeIds ids(out.tokens);
-            out.merges.reserve(merges.size());
-            for (const std::string& m : merges) ids.add_spaced(m, out);
-            if (ids.dropped)
-                RAD_WARN("gguf: %zu of %zu merges dropped (one side of the merge is not a token); "
-                         "token boundaries may differ from the reference tokeniser",
-                         ids.dropped, merges.size());
+            load_gguf_merges(merges);
         } else if (!out.scores.empty()) {
             spm_merges_from_scores(out);
             RAD_INFO("gguf: SentencePiece vocab: %zu merges derived from the pieces' scores, as "
@@ -1309,10 +1369,6 @@ int vocab_from_gguf(const GgufFile& g, VocabBuild& out) {
 /* ================================================================== serialise */
 
 namespace {
-template <class T> void put(std::vector<uint8_t>& b, const T& v) {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(&v);
-    b.insert(b.end(), p, p + sizeof(T));
-}
 void pad_to(std::vector<uint8_t>& b, size_t base, size_t align) {
     while ((base + b.size()) % align) b.push_back(0);
 }
@@ -1401,18 +1457,22 @@ int vocab_deserialize(const void* file_base, uint64_t file_bytes, const RadVocab
         /* The string blob's extent is read from the file header at offset 0 rather than passed
          * in, so the caller cannot pass a mismatched one. */
         if (file_bytes < sizeof(RadFileHeader)) return RAD_E_FORMAT;
-        const RadFileHeader* fh = reinterpret_cast<const RadFileHeader*>(base);
-        if (fh->str_off > file_bytes || fh->str_bytes > file_bytes - fh->str_off)
+        RadFileHeader fh{};
+        std::memcpy(&fh, base, sizeof fh);
+        if (fh.str_off > file_bytes || fh.str_bytes > file_bytes - fh.str_off)
             return RAD_E_FORMAT;
-        strs = reinterpret_cast<const char*>(base + fh->str_off);
-        str_bytes = fh->str_bytes;
+        strs = reinterpret_cast<const char*>(base + fh.str_off);
+        str_bytes = fh.str_bytes;
     }
     /* Guard against offset-aliasing OOM bombs where millions of entries share one large string. */
     const size_t max_decoded = std::max<size_t>((size_t)str_bytes * 4, 256ull << 20);
     size_t decoded_bytes = 0;
     bool decoded_over = false;
     auto S = [&](rad_stroff o) -> std::string {
-        if (o >= str_bytes) return {};
+        if (o >= str_bytes) {
+            decoded_over = true;
+            return {};
+        }
         const char* p = strs + o;
         const size_t max = (size_t)(str_bytes - o);
         const size_t len = strnlen(p, max);
@@ -1433,21 +1493,25 @@ int vocab_deserialize(const void* file_base, uint64_t file_bytes, const RadVocab
     out.add_eos = h->add_eos != 0;
     out.ignore_merges = (h->flags & RAD_VOCAB_IGNORE_MERGES) != 0;
     out.chat_template = S(h->chat_template);
+    if (decoded_over) return RAD_E_FORMAT;
 
     if ((h->n_tokens && !h->tok_text_off) ||
         !in_file(h->tok_text_off, (uint64_t)h->n_tokens * sizeof(rad_stroff)))
         return RAD_E_FORMAT;
-    const rad_stroff* toff = reinterpret_cast<const rad_stroff*>(base + h->tok_text_off);
     out.tokens.resize(h->n_tokens);
     for (uint32_t i = 0; i < h->n_tokens; ++i) {
-        out.tokens[i] = S(toff[i]);
+        rad_stroff o = 0;
+        std::memcpy(&o, base + h->tok_text_off + (uint64_t)i * sizeof(rad_stroff), sizeof o);
+        out.tokens[i] = S(o);
         if (decoded_over) return RAD_E_FORMAT;
     }
 
     if (h->tok_score_off) {
         if (!in_file(h->tok_score_off, (uint64_t)h->n_tokens * sizeof(float))) return RAD_E_FORMAT;
-        const float* p = reinterpret_cast<const float*>(base + h->tok_score_off);
-        out.scores.assign(p, p + h->n_tokens);
+        out.scores.resize(h->n_tokens);
+        if (h->n_tokens)
+            std::memcpy(out.scores.data(), base + h->tok_score_off,
+                        (size_t)h->n_tokens * sizeof(float));
     }
     if (h->tok_type_off) {
         if (!in_file(h->tok_type_off, h->n_tokens)) return RAD_E_FORMAT;
@@ -1457,22 +1521,26 @@ int vocab_deserialize(const void* file_base, uint64_t file_bytes, const RadVocab
     if (h->merge_off) {
         if (!in_file(h->merge_off, (uint64_t)h->n_merges * 2 * sizeof(uint32_t)))
             return RAD_E_FORMAT;
-        const uint32_t* p = reinterpret_cast<const uint32_t*>(base + h->merge_off);
         out.merges.resize(h->n_merges);
-        for (uint32_t i = 0; i < h->n_merges; ++i) out.merges[i] = { p[i * 2], p[i * 2 + 1] };
+        for (uint32_t i = 0; i < h->n_merges; ++i) {
+            uint32_t pair[2];
+            std::memcpy(pair, base + h->merge_off + (uint64_t)i * sizeof pair, sizeof pair);
+            out.merges[i] = { pair[0], pair[1] };
+        }
     }
     if (h->step_off) {
         if (!in_file(h->step_off, (uint64_t)h->n_steps * sizeof(RadVocabStep)))
             return RAD_E_FORMAT;
-        const RadVocabStep* p = reinterpret_cast<const RadVocabStep*>(base + h->step_off);
         out.steps.resize(h->n_steps);
         for (uint32_t i = 0; i < h->n_steps; ++i) {
-            out.steps[i].kind  = p[i].kind;
-            out.steps[i].flags = p[i].flags;
-            out.steps[i].arg0  = S(p[i].arg0);
-            out.steps[i].arg1  = S(p[i].arg1);
+            RadVocabStep rs{};
+            std::memcpy(&rs, base + h->step_off + (uint64_t)i * sizeof rs, sizeof rs);
+            out.steps[i].kind  = rs.kind;
+            out.steps[i].flags = rs.flags;
+            out.steps[i].arg0  = S(rs.arg0);
+            out.steps[i].arg1  = S(rs.arg1);
             if (decoded_over) return RAD_E_FORMAT;
-            out.steps[i].iarg  = p[i].iarg;
+            out.steps[i].iarg  = rs.iarg;
         }
     }
     return RAD_OK;

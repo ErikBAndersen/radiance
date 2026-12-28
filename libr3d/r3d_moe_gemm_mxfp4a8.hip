@@ -489,6 +489,7 @@ int r3d_rad_moe_gemm_mxfp4a8(const RadArgs* a, RadStream s)
     if (c.a->dtype != RAD_F8E4M3 || c.a_scale->dtype != RAD_F32 || c.y->dtype != RAD_BF16)
         return R3D_NO(RAD_E_DTYPE);
     if (c.K % kGroup) return R3D_NO(RAD_E_SHAPE);   // the N tail clamps
+    if (r3d_geti_or(a, "no_zero_tail", 0) != 0) return R3D_NO(RAD_E_UNSUPPORTED);
     /* The activation scale's group: a whole number of 32-wide groups (each E8M0 group then lies
      * inside one activation group), 128 by default. Anything else is refused rather than read at
      * the wrong column. */

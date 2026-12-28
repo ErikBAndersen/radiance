@@ -19,6 +19,7 @@
 #include "device/device.h"
 #include "format/checkpoint.h"
 #include "format/encoding.h"
+#include "format/expert_units.h"
 #include "format/imatrix.h"
 #include "format/quantise.h"
 #include "format/recipe.h"
@@ -30,9 +31,9 @@
 #include "rad_quant.h"
 
 #include <dlfcn.h>
-#include "util/json.h"
 
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -43,6 +44,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cmath>
 #include <cstdio>
@@ -54,6 +56,7 @@
 #include <set>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 using namespace rad;
@@ -81,11 +84,11 @@ namespace {
 
 bool file_exists(const std::string& p) { std::ifstream f(p); return (bool)f; }
 
-/* ---- resumable writes: a journal of finished large weights beside the output ---------------
+/* ---- resumable writes: a journal of finished weights beside the output ---------------
  * Without it a kill throws away every finished expert, because begin() truncates. The journal
- * names each large weight after its planes are written, so the next run can keep those and
- * re-quantise only the unfinished remainder. It is deleted when finish() succeeds. */
-std::mutex g_journal_mu;
+ * names each quantised weight after its planes are on disk (small ones in batches), so the next
+ * run can keep those and re-quantise only the unfinished remainder. It is deleted when finish()
+ * succeeds. */
 
 std::string journal_path(const std::string& out) { return out + ".journal"; }
 
@@ -107,16 +110,29 @@ bool journal_write(const std::string& path, const std::string& text) {
 bool journal_reset(const std::string& path, const std::string& header) {
     const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return false;
-    const bool ok = ::write(fd, header.data(), header.size()) == (ssize_t)header.size() &&
-                    ::fsync(fd) == 0;
+    const char* p = header.data();
+    int64_t left = (int64_t)header.size();
+    while (left > 0) {
+        const ssize_t n = ::write(fd, p, (size_t)left);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return false;
+        }
+        if (n == 0) { ::close(fd); return false; }
+        p += n;
+        left -= n;
+    }
+    const bool ok = ::fsync(fd) == 0;
     ::close(fd);
     return ok;
 }
 
-/* FNV-1a over the plan, so a journal from another recipe or checkpoint is refused rather than
- * silently resumed against planes it does not describe. */
+/* FNV-1a over the plan, with explicit field delimiters so adjacent fields cannot alias. */
 uint64_t journal_fnv(const std::string& s, uint64_t h) {
     for (unsigned char c : s) { h ^= (uint64_t)c; h *= 1099511628211ull; }
+    h ^= 0xffu;
+    h *= 1099511628211ull;
     return h;
 }
 
@@ -144,13 +160,14 @@ bool journal_read(const std::string& path, std::string* fp, std::set<std::string
     std::string line;
     if (!std::getline(f, line)) return false;
     std::istringstream h(line);
-    std::string magic, tag, out;
-    if (!(h >> magic >> tag >> *fp >> out) || magic != "RADJOURNAL" || tag != "1") return false;
+    std::string magic, tag;
+    if (!(h >> magic >> tag >> *fp) || magic != "RADJOURNAL" || tag != "1") return false;
+    std::string out_rest;
+    std::getline(h >> std::ws, out_rest);
+    if (out_rest.empty()) return false;
     while (std::getline(f, line)) {
-        std::istringstream l(line);
-        std::string what, name;
-        if (!(l >> what >> name) || what != "DONE") continue;
-        done->insert(name);
+        if (!line.starts_with("DONE ") || line.size() <= 5) continue;
+        done->insert(line.substr(5));
     }
     return true;
 }
@@ -183,6 +200,7 @@ struct Logical {
     std::string first_decl;
     /* the report */
     double  err = -1, err_imp = -1;
+    int64_t bad_src = 0, bad_out = 0;   /* values not finite: the checkpoint's, the decoded */
     double  rms = 0;                    /* of the checkpoint's values */
     double  peak = 0, peak_out = 0;     /* the largest |value| in the checkpoint, and as written */
 };
@@ -243,6 +261,15 @@ void usage() {
         "                       ranks the model's experts for a recipe's rank:LO-HI rules: the\n"
         "                       radiance-expert-stats JSON's `decode` counts summed over layers,\n"
         "                       rank 1 the busiest. Required when a rule names a rank\n"
+        "      --expert-widths FILE\n"
+        "                       stores each mixture-of-experts expert it lists without the hidden\n"
+        "                       units that do nothing (an all-zero column of its second matrix):\n"
+        "                       lines `<layer prefix> <expert> <width>`, the width its live units\n"
+        "                       rounded up. A recipe rule must quantise both its matrices\n"
+        "      --calib-rows DIR calibrates each expert's matrices to its own input, from the rows\n"
+        "                       RADIANCE_CALIB_ROWS_EXPERT sampled (rows.r*.bin). Its second\n"
+        "                       matrix's input is made from them: ungated tanh-clamped relu^2\n"
+        "                       experts only. An expert with no rows reads `calib=` as ever\n"
         "      --list-quantizers  every quantiser loaded and the options each takes, then exit\n"
         "      --arch ID        override the architecture id from the checkpoint\n"
         "      --home DIR       $RADIANCE_HOME (kernels/, architectures/, quantizers/)\n"
@@ -280,6 +307,9 @@ void usage() {
         "                       the engine. Default: the checkpoint's training context\n"
         "      --draft-model DIR  a drafter that ships as its own repository (DFlash2), merged\n"
         "                       under `draft.`\n"
+        "      --both-drafters  with --draft-model: declare the checkpoint's built-in MTP drafter\n"
+        "                       beside the bundled drafter so one container carries both (for\n"
+        "                       architectures that choose between them at serve time)\n"
         "      --kv-cache-dtype T  bf16 | i8 | i6r | i4r, the cache width declare is run at. Default: the\n"
         "                       first of bf16, i8 at which every op resolves -- the container\n"
         "                       is the same at either, so this only picks the kernels it checks\n"
@@ -365,6 +395,10 @@ void usage() {
         "                       thread. Default 33554432 (32 MiB)\n"
         "      --plan-only      declare, plan every weight's encoding, print the plan, and stop\n"
         "                       before writing anything\n"
+        "      --gen-max-pixels N  a generator container's pixel bound (--image-gen-max-pixels),\n"
+        "                       which sizes the generator's step rows and so its activation arena\n"
+        "      --gen-max-frames N  a video generator's frame bound (--video-gen-max-frames),\n"
+        "                       which shortens the longest video the arena is sized for\n"
         "      --sources FILE   one JSON line a planned weight: its logical shape, the encoding\n"
         "                       planned, how it is stored, and the checkpoint tensors (and rows\n"
         "                       of them) its pieces and scales read -- the name map as resolved\n"
@@ -376,7 +410,7 @@ void usage() {
         "      --no-error       skip the error report: no quantised weight is decoded back to\n"
         "                       measure it (the container's bytes are unchanged; an importing\n"
         "                       quantiser, which encodes nothing, spends most of its run there)\n"
-        "      --resume         continue a killed write from its journal "
+        "      --resume         continue a killed or failed write from its journal "
         "(<out>.journal): finished\n"
         "                       large weights are kept, unfinished ones re-quantised. "
         "Default: resume\n"
@@ -405,6 +439,28 @@ int for_row_pieces(int64_t n, bool parallel, std::string* why, F fn) {
     return rc;
 }
 
+/* Whether `name` is one of the tensors a quantised checkpoint keeps beside `X.weight`, or a batch
+ * norm's step counter: they belong to that weight and are not weights of their own. Any other
+ * sibling (`X.bias`) is. The names are those the reader (format/checkpoint.cpp) looks for; one it
+ * learns and this list lacks is named in the warning, never dropped unseen. */
+bool beside_a_weight(const std::string& name, const Checkpoint& ck) {
+    static const char* const kWeight[] = {   /* after the weight's own name */
+        "_scale", "_scale_2", "_scale_inv", "_global_scale", "_zero_point", "_packed", "_shape",
+        "_g_idx", "_meta", "_amax", "_outer_scale_denominator" };
+    static const char* const kLeaf[] = {
+        "qweight", "qweight_hi", "qzeros", "qzeros_hi", "scales", "g_idx", "qscale_weight",
+        "channel_scales", "comfy_quant", "pairs", "theta", "input_scale", "input_zero_point",
+        "input_global_scale", "output_scale", "output_zero_point", "output_global_scale",
+        "num_batches_tracked",
+        "ssm_a" };   /* a GGUF's, which the reader turns into the delta net's A_log */
+    const size_t dot = name.rfind('.');
+    const std::string leaf = dot == std::string::npos ? name : name.substr(dot + 1);
+    for (const char* s : kLeaf) if (leaf == s) return true;
+    for (const char* s : kWeight) if (leaf.ends_with(std::string("weight") + s)) return true;
+    /* ParoQuant's rotation, `X.pairs`, `X.theta` and `X.scale`; elsewhere a `scale` is a weight. */
+    return leaf == "scale" && dot != std::string::npos && ck.find(name.substr(0, dot) + ".theta");
+}
+
 }  /* namespace */
 
 int main(int argc, char** argv) {
@@ -423,7 +479,11 @@ int main(int argc, char** argv) {
     bool     max_spec_given = false;
     int      report_n = 20;
     bool     no_error = false;
+    std::string widths_path, rows_dir;
     bool     verbose = false, plan_only = false, list_quant = false;
+    bool     both_drafters = false;
+    int64_t  gen_max_pixels = 0;     /* --gen-max-pixels: a generator's pixel bound (declare) */
+    int64_t  gen_max_frames = 0;     /* --gen-max-frames: a video generator's frame bound */
     int      resume_mode = 0;        /* --resume / --no-resume; 0 = by the journal's presence */
     int64_t  checkpoint_at = -1;     /* --checkpoint-at N: keep the files after N large weights */
     std::string reuse_path, changed_path, vision_base, replace_draft_base, sources_path, dump_spec, dump_out;
@@ -454,6 +514,8 @@ int main(int argc, char** argv) {
         else if (a == "--recipe")    recipe_files.push_back(next("--recipe"));
         else if (a == "--quant")     quant_flags.push_back(next("--quant"));
         else if (a == "--expert-stats") expert_stats = next("--expert-stats");
+        else if (a == "--expert-widths") widths_path = next("--expert-widths");
+        else if (a == "--calib-rows") rows_dir = next("--calib-rows");
         else if (a == "--list-quantizers") list_quant = true;
         else if (a == "--arch")      arch_override = next("--arch");
         else if (a == "--home")      home = next("--home");
@@ -482,6 +544,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-spec")  { max_spec = (int)num("--max-spec", 0, INT32_MAX);
                                        max_spec_given = true; }
         else if (a == "--draft-model") draft_dir = next("--draft-model");
+        else if (a == "--both-drafters") both_drafters = true;
         else if (a == "--add-vision") {
             const char* path = next("--add-vision");
             if (!*path || !vision_base.empty()) {
@@ -499,6 +562,8 @@ int main(int argc, char** argv) {
             replace_draft_base = path;
         }
         else if (a == "--plan-only") plan_only = true;
+        else if (a == "--gen-max-pixels") gen_max_pixels = num("--gen-max-pixels", 0, INT64_MAX);
+        else if (a == "--gen-max-frames") gen_max_frames = num("--gen-max-frames", 0, INT64_MAX);
         else if (a == "--resume")    resume_mode = 1;
         else if (a == "--no-resume") resume_mode = -1;
         else if (a == "--checkpoint-at") checkpoint_at = num("--checkpoint-at", 1, INT64_MAX);
@@ -567,12 +632,17 @@ int main(int argc, char** argv) {
 
     if (!vision_base.empty()) {
         if (in.empty() || out.empty() || in_place || list_quant || !reuse_path.empty() ||
-            reuse_only || !recipe_files.empty() || !quant_flags.empty() || !set_kv.empty() ||
-            !expert_stats.empty() || !arch_override.empty() || !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() ||
-            !add_files.empty() || !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() ||
-            !lora_map.empty() || lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() ||
-            max_tok_given || max_ctx != 0 || max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
-            report_n != 20) {
+            !reuse_more.empty() || reuse_only || !recipe_files.empty() || !quant_flags.empty() ||
+            !set_kv.empty() || !expert_stats.empty() || !widths_path.empty() || !rows_dir.empty() ||
+            !arch_override.empty() || !tokjson.empty() ||
+            !tokjson2.empty() || !chat_tmpl.empty() || !add_files.empty() || !draft_dir.empty() ||
+            both_drafters ||
+            !imat_path.empty() || !lora_paths.empty() || !lora_map.empty() || lora_strength != 1.0 ||
+            !changed_path.empty() || !gpus.empty() || !defer.empty() || !replace.empty() ||
+            !sources_path.empty() || !dump_spec.empty() || resume_mode != 0 || checkpoint_at >= 0 ||
+            no_error || force_cpu || max_tok_given || max_ctx != 0 || max_seqs != 256 ||
+            max_spec_given || kv_dtype != RAD_DT_INVALID || report_n != 20 ||
+            gen_max_pixels != 0 || gen_max_frames != 0) {
             RAD_ERR("--add-vision needs an input, a new -o path, and only its supported options "
                     "(see --help)");
             return 2;
@@ -585,12 +655,15 @@ int main(int argc, char** argv) {
     if (!replace_draft_base.empty()) {
         if (in.empty() || out.empty() || recipe_files.size() > 1 || in_place || list_quant ||
             !reuse_path.empty() || !reuse_more.empty() || reuse_only || !quant_flags.empty() ||
-            !set_kv.empty() || !expert_stats.empty() || !arch_override.empty() ||
+            !set_kv.empty() || !expert_stats.empty() || !widths_path.empty() || !rows_dir.empty() ||
+            !arch_override.empty() ||
             !tokjson.empty() || !tokjson2.empty() || !chat_tmpl.empty() || !add_files.empty() ||
-            !draft_dir.empty() || !imat_path.empty() || !lora_paths.empty() || !lora_map.empty() ||
+            !draft_dir.empty() || both_drafters || !imat_path.empty() || !lora_paths.empty() || !lora_map.empty() ||
             lora_strength != 1.0 || !changed_path.empty() || !gpus.empty() || !defer.empty() ||
-            !replace.empty() || !config_dir.empty() || max_tok_given || max_ctx != 0 ||
-            max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID || report_n != 20) {
+            !replace.empty() || !config_dir.empty() || !sources_path.empty() || !dump_spec.empty() ||
+            resume_mode != 0 || checkpoint_at >= 0 || no_error || force_cpu || max_tok_given ||
+            max_ctx != 0 || max_seqs != 256 || max_spec_given || kv_dtype != RAD_DT_INVALID ||
+            report_n != 20 || gen_max_pixels != 0 || gen_max_frames != 0) {
             RAD_ERR("--replace-draft needs <draft_dir>, a new -o path, at most one --recipe, "
                     "and only its supported options (see --help)");
             return 2;
@@ -804,6 +877,8 @@ int main(int argc, char** argv) {
     if (const char* dt = meta.get("decision.type"); dt && !std::strcmp(dt, "hsdecide") &&
                                                      hsdecide_metadata(in, config_dir, meta) < 0)
         return 1;
+    /* Re-apply explicit --set overrides after decision-model loaders so CLI flags always win. */
+    for (const auto& kv : set_kv) meta.set(kv.first, kv.second);
     /* f16 to bf16 rounds, so it is a recipe's rule (spec §4.4). Every Laya checkpoint needs the
      * same rules, so they follow any the caller gave, and the container records them with the
      * rest. */
@@ -866,8 +941,11 @@ int main(int argc, char** argv) {
         for (std::string& m : merged) changed.insert(std::move(m));
     }
     /* --in-place inherits the container's radiance.* keys (the convert-time choices its weights
-     * were made under), except `radiance.encoder`, which this run derives. */
+     * were made under), except `radiance.encoder`, which this run derives. Preserve the original
+     * integer/double value types in inherited_kv so writing back does not turn typed keys into
+     * strings. */
     int inherited = 0;
+    std::unordered_map<std::string, RadFileKV> inherited_kv;
     if (in_place) {
         for (int64_t i = 0; i < reuse.meta_count(); ++i) {
             const RadFileKV& kv = reuse.meta_at(i);
@@ -875,8 +953,8 @@ int main(int argc, char** argv) {
             if (!k.starts_with("radiance.") || k == "radiance.encoder" || meta.has(k)) continue;
             std::string v;
             if (kv.type == RAD_P_STR)       v = reuse.str(kv.v.s);
-            else if (kv.type == RAD_P_INT)  v = fmt("%lld", (long long)kv.v.i);
-            else                            v = fmt("%.17g", kv.v.f);
+            else if (kv.type == RAD_P_INT)  { v = fmt("%lld", (long long)kv.v.i); inherited_kv[k] = kv; }
+            else                            { v = fmt("%.17g", kv.v.f);           inherited_kv[k] = kv; }
             meta.kv(k, v);
             ++inherited;
         }
@@ -1019,7 +1097,24 @@ int main(int argc, char** argv) {
     ImatrixFile im;
     if (!imat_path.empty() && im.open(imat_path) < 0) return 1;
 
+    if (both_drafters && draft_dir.empty()) {
+        RAD_ERR("--both-drafters requires --draft-model");
+        return 2;
+    }
+
     /* ---------------------------------------------------------------- declare */
+    std::vector<RadParam> convert_opts;
+    if (both_drafters) {
+        RadParam opt{};
+        opt.key = "both-drafters";
+        opt.kind = RAD_P_INT;
+        opt.ival = 1;
+        convert_opts.push_back(opt);
+    }
+    if (!convert_opts.empty()) {
+        meta.m.options = convert_opts.data();
+        meta.m.n_options = (int)convert_opts.size();
+    }
     RadBuildCtx ctx{};
     ctx.rank = 0;
     ctx.world_size = 1;
@@ -1028,9 +1123,11 @@ int main(int argc, char** argv) {
      * Qwen3.8-Flash-Next's QSA, dense up to its indexer budget) may refuse some values. */
     ctx.max_seqs = max_seqs;
     ctx.max_ctx = max_ctx > 0 ? max_ctx : meta.m.n_ctx_train;
+    ctx.gen_max_pixels = gen_max_pixels;
+    ctx.gen_max_frames = gen_max_frames;
     ctx.scope = "";
     RadArchProbe probe{};
-    (void)rad_tools_probe(plugins, meta.m, &probe);
+    (void)rad_tools_probe(plugins, meta.m, &probe, gen_max_pixels, 0, gen_max_frames);
     /* Non-zero on purpose: the container carries every weight any deployment may need, including
      * the draft head. A drafter trained for one fixed depth reports it via rad_arch_probe, which
      * replaces the default but not a depth the command line states. */
@@ -1053,6 +1150,21 @@ int main(int argc, char** argv) {
         if (probe.enc_merge > 1) ctx.max_enc_patches -= ctx.max_enc_patches % probe.enc_merge;
     }
     ctx.max_audio_frames = probe.audio_frames > 0 ? probe.audio_frames : 0;
+
+    ExpertWidths expert_widths;
+    CalibRowFiles row_files;
+    {
+        std::string why;
+        if (!widths_path.empty() && expert_widths.load(widths_path, &why) != RAD_OK) {
+            RAD_ERR("--expert-widths %s", why.c_str());
+            return 2;
+        }
+        if (!rows_dir.empty() && row_files.open(rows_dir, &why) != RAD_OK) {
+            RAD_ERR("--calib-rows %s", why.c_str());
+            return 2;
+        }
+    }
+    const double relu2_clamp = rad_meta_getf(&meta.m, "squared_relu_tanh_clamp_scale", 0.0);
 
     /* Each weight's planned encoding, answered to declare via rad_weight_encoding: the recipe's
      * when a rule matches, else the checkpoint's own when trivial, or a --reuse container's entry
@@ -1081,7 +1193,7 @@ int main(int argc, char** argv) {
         if (it != logical.end()) { *out = &it->second; return it->second.status; }
         CkptWeight cw;
         std::string why;
-        const int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
+        int rc = ckpt_resolve(ck, prog, name, optional, &cw, &why);
         if (rc == RAD_E_NOTFOUND && reuse.is_open() && !ck.missing_shards().empty()) {
             const RadNameMap* nm_hit = nullptr;
             for (const auto& nm : prog.name_map)
@@ -1125,12 +1237,18 @@ int main(int argc, char** argv) {
             }
         }
         if (rc == RAD_E_NOTFOUND) return rc;
+        int unit_dim = 0;
+        const int64_t units = expert_widths.of(name, &unit_dim);
+        if (rc >= 0 && units > 0) rc = ckpt_narrow(&cw, unit_dim, units, &why);
         Logical L;
         L.src = std::move(cw);
         const RecipeRule* r = rc < 0 ? nullptr : recipe.match(name);
         if (rc < 0) {
             L.status = rc;
             L.why = why;
+        } else if (r && r->quantizer == kImportRule && L.src.full) {
+            L.status = RAD_E_UNSUPPORTED;
+            L.why = r->origin + " (import): " + L.src.why;
         } else if (r && r->quantizer == kImportRule) {
             std::string w2;
             const int st = ckpt_import_form(&L.src, import_forms[r], &w2);
@@ -1234,11 +1352,55 @@ int main(int argc, char** argv) {
         if (k == 0 || d < dead) { prog = std::move(trial); dead = d; }
         if (dead == 0) break;
     }
+    if (plan_only) {
+        /* What a card must hold at this bound: the arena a step-sized buffer plan asks for, its
+         * fixed part (the buffers every step carries at one size), and the largest kernel scratch.
+         * Printed before the dead-op check below: the arena does not depend on which kernels
+         * resolve, and a host-only build may resolve fewer of them than a card's libraries. */
+        printf("declared at max_tok %lld: activation arena %.2f GiB (%.2f GiB fixed), scratch "
+               "%.2f GiB\n",
+               (long long)prog.ctx.max_tok, (double)prog.arena_bytes / (1LL << 30),
+               (double)prog.arena_fixed_bytes / (1LL << 30),
+               (double)prog.scratch_bytes / (1LL << 30));
+    }
     if (dead) {
         RAD_ERR("%zu op(s) resolved to no kernel in any domain at --kv-cache-dtype %s, so nothing "
                 "can read the weights they take:", dead, width_name(prog.ctx.kv_dtype));
         for (const auto& m : prog.misses) RAD_ERR("    %s", m.line().c_str());
         return 1;
+    }
+
+    /* A trellis whose last run is short: the host kernels read it, so every op resolved, and no
+     * card's do. The run is the recipe's choice (tcq_rows), and the quantisers take hours. */
+    {
+        std::map<std::string, std::string> cut;   /* the weight, why */
+        for (const Program::Miss& m : prog.misses) {
+            if (m.domain != RAD_DOMAIN_DEVICE || m.index <= 0 ||
+                (size_t)m.index >= prog.ops.size()) continue;
+            const OpInfo& op = prog.ops[(size_t)m.index];
+            if (op.lora_declined || op.optional_declined) continue;
+            long long parts = 1;
+            (void)op.base.get_i("parts", &parts);
+            for (const rad_weight h : op.weights) {
+                if (h == 0 || h >= prog.weights.size() || !prog.weights[h].enc_known) continue;
+                const WeightInfo& w = prog.weights[h];
+                const auto it = logical.find(w.source);
+                if (it == logical.end()) continue;
+                const std::string why =
+                    trellis_run_refusal(w.enc, it->second.src.rows, parts);
+                /* Only where it is what a device row answered (weight_refusal). */
+                if (!why.empty() && m.why.find(why) != std::string::npos) cut.emplace(w.source, why);
+            }
+        }
+        if (!cut.empty()) {
+            std::string list;
+            size_t n = 0;
+            for (const auto& [name, why] : cut)
+                if (n++ < 4) list += fmt("%s'%s': %s", n > 1 ? "; " : "", name.c_str(), why.c_str());
+            RAD_WARN("no card kernel loaded here reads %zu weight(s) as this recipe stores them, "
+                     "only the host's do: %s%s. Set tcq_rows= in their rules if a card is to serve "
+                     "the container", cut.size(), list.c_str(), cut.size() > 4 ? "; ..." : "");
+        }
     }
 
     /* ---------------------------------------------------------------- the plan */
@@ -1289,8 +1451,8 @@ int main(int argc, char** argv) {
     std::sort(plan.begin(), plan.end(), plan_less);
 
     /* The checkpoint tensors no planned weight reads. Only declared weights are written, so a
-     * tower or head the plugin does not recognise is left out without an error; this says so. A
-     * tensor beside a read one (`X.weight_scale` beside `X.weight`) counts as read. */
+     * tower or head the plugin does not recognise is left out without an error; this says so. The
+     * quantisation tensors beside a read one (`X.weight_scale` beside `X.weight`) count as read. */
     {
         auto stem = [](const std::string& n) { return n.substr(0, n.rfind('.')); };
         std::unordered_set<std::string> read, stems;
@@ -1303,7 +1465,8 @@ int main(int argc, char** argv) {
         }
         std::vector<std::string> unread;
         for (const SrcTensor& t : ck.tensors())
-            if (!read.count(t.name) && !stems.count(stem(t.name))) unread.push_back(t.name);
+            if (!read.count(t.name) && !(stems.count(stem(t.name)) && beside_a_weight(t.name, ck)))
+                unread.push_back(t.name);
         if (!unread.empty()) {
             std::string list;
             for (size_t i = 0; i < unread.size() && i < 8; ++i) list += (i ? ", " : "") + unread[i];
@@ -1311,6 +1474,68 @@ int main(int argc, char** argv) {
                      "written: %s%s", unread.size(), ck.tensors().size(), list.c_str(),
                      unread.size() > 8 ? ", ..." : "");
         }
+        /* A family without a drafter, or a drafter of a form its plugin does not take, would
+         * otherwise give a container without the one that was asked for. */
+        if (!draft_dir.empty() &&
+            std::none_of(read.begin(), read.end(),
+                         [](const std::string& n) { return n.starts_with("draft."); })) {
+            RAD_ERR("the '%s' plugin declares nothing of the drafter %s (%s), so the container would "
+                    "not hold it; convert without --draft-model", meta.arch.c_str(),
+                    draft_dir.c_str(), rad_meta_gets(&meta.m, "draft.architectures", "?"));
+            return 1;
+        }
+    }
+
+    /* --expert-widths: which units each narrowed pair keeps, read from its second matrix. Before
+     * anything is written, so a width too small for its expert is named here. */
+    if (!widths_path.empty()) {
+        std::vector<std::pair<Logical*, Logical*>> pairs;       /* first and second matrix */
+        size_t unused = 0;
+        for (const auto& [at, w] : expert_widths.width) {
+            const auto up = logical.find(expert_weight(at.first, at.second, 0));
+            const auto dn = logical.find(expert_weight(at.first, at.second, 1));
+            if (up == logical.end() && dn == logical.end()) { ++unused; continue; }
+            if (up == logical.end() || dn == logical.end() || !up->second.declared ||
+                !dn->second.declared) {
+                RAD_ERR("--expert-widths: '%s' expert %lld is declared without one of its matrices",
+                        at.first.c_str(), (long long)at.second);
+                return 1;
+            }
+            pairs.push_back({ &up->second, &dn->second });
+        }
+        if (unused) {
+            RAD_ERR("--expert-widths %s: %zu line(s) name an expert this model does not declare",
+                    widths_path.c_str(), unused);
+            return 1;
+        }
+        int64_t n_bad = 0, live = 0, kept = 0, whole = 0;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : n_bad, live, kept, whole)
+#endif
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            CkptWeight &up = pairs[i].first->src, &dn = pairs[i].second->src;
+            auto keep = std::make_shared<std::vector<int32_t>>();
+            std::string why;
+            int64_t n = 0;
+            if (up.full->rows != dn.full->cols) why = "'" + up.name + "' and '" + dn.name +
+                                                      "' do not hold the same units";
+            else if (expert_live_units(*dn.full, dn.cols, keep.get(), &n, &why) == RAD_OK) {
+                live += n;
+                kept += dn.cols;
+                whole += dn.full->cols;
+                up.keep = dn.keep = keep;
+                continue;
+            }
+            if (++n_bad <= 4) RAD_ERR("--expert-widths: %s", why.c_str());
+        }
+        if (n_bad) {
+            RAD_ERR("--expert-widths %s: %lld expert(s) cannot be stored as asked",
+                    widths_path.c_str(), (long long)n_bad);
+            return 1;
+        }
+        RAD_INFO("widths   %zu expert(s): %lld of %lld hidden units are live, %lld stored "
+                 "(%.2f%%)", pairs.size(), (long long)live, (long long)whole, (long long)kept,
+                 100.0 * (double)kept / (double)std::max<int64_t>(whole, 1));
     }
 
     {
@@ -1422,9 +1647,20 @@ int main(int argc, char** argv) {
         if (!so) { RAD_ERR("--sources %s: cannot write it", sources_path.c_str()); return 1; }
         auto jstr = [](const std::string& x) {
             std::string o = "\"";
-            for (char ch : x) {
-                if (ch == '"' || ch == '\\') o += '\\';
-                o += ch;
+            for (unsigned char ch : x) {
+                if (ch == '"' || ch == '\\') { o += '\\'; o += (char)ch; }
+                else if (ch == '\b') o += "\\b";
+                else if (ch == '\f') o += "\\f";
+                else if (ch == '\n') o += "\\n";
+                else if (ch == '\r') o += "\\r";
+                else if (ch == '\t') o += "\\t";
+                else if (ch < 0x20) {
+                    char esc[8];
+                    std::snprintf(esc, sizeof esc, "\\u%04x", (unsigned)ch);
+                    o += esc;
+                } else {
+                    o += (char)ch;
+                }
             }
             return o + "\"";
         };
@@ -1488,8 +1724,10 @@ int main(int argc, char** argv) {
                 return 1;
             }
             const CkptWeight& c = it->second.src;
+            const uint64_t max_elems =
+                std::min<uint64_t>((uint64_t)SIZE_MAX / sizeof(float), (uint64_t)INT64_MAX);
             if (r0 < 0 || nr < 0 || r0 > c.rows || nr > c.rows - r0 ||
-                (c.cols > 0 && (uint64_t)nr > (uint64_t)SIZE_MAX / (uint64_t)c.cols)) {
+                (c.cols > 0 && (uint64_t)nr > max_elems / (uint64_t)c.cols)) {
                 RAD_ERR("--dump-f32: '%s' rows [%lld, +%lld) out of range (rows=%lld)",
                         nm.c_str(), (long long)r0, (long long)nr, (long long)c.rows);
                 std::fclose(of);
@@ -1553,8 +1791,9 @@ int main(int argc, char** argv) {
     std::string jfp;
     std::set<std::string> jdone;
     RadWriter w;
-    RAD_TRY(in_place ? w.begin_append(out.c_str(), reuse)
-                     : resuming ? w.begin_resume(out.c_str()) : w.begin(out.c_str()));
+    if ((in_place ? w.begin_append(out.c_str(), reuse)
+                  : resuming ? w.begin_resume(out.c_str()) : w.begin(out.c_str())) < 0)
+        return 1;
 
     w.set_arch(meta.arch);
     /* An extended container keeps its name; this run's checkpoint need not be its original. */
@@ -1588,7 +1827,16 @@ int main(int argc, char** argv) {
     w.meta_i("n_expert_shared",meta.m.n_expert_shared);
     w.meta_f("rms_eps",        meta.m.rms_eps);
     w.meta_f("rope_theta",     meta.m.rope_theta);
-    for (int i = 0; i < meta.m.n_kv; ++i) w.meta_s(meta.m.kv_key[i], meta.m.kv_val[i]);
+    for (int i = 0; i < meta.m.n_kv; ++i) {
+        const char* key = meta.m.kv_key[i];
+        const auto it = inherited_kv.find(key);
+        if (it != inherited_kv.end() && it->second.type == RAD_P_INT)
+            w.meta_i(key, it->second.v.i);
+        else if (it != inherited_kv.end() && it->second.type == RAD_KV_F64)
+            w.meta_f(key, it->second.v.f);
+        else
+            w.meta_s(key, meta.m.kv_val[i]);
+    }
     /* The encoders the container carries, by name (vision, audio or both); `--mm-max-patches auto`
      * keys on this. */
     {
@@ -2005,9 +2253,24 @@ int main(int argc, char** argv) {
      * it here and set its value below. */
     if (!in_place) w.meta_i("radiance.rtn-without-calib", 0);
     if (!in_place && w.seal() < 0) { w.abort(); return 1; }
-    auto abort_write = [&] {
+    /* A run the machine stopped (a full disk, no memory, a card that failed) keeps the output and
+     * its journal once the journal names a finished weight, as a killed run does. Any other failure
+     * is the plan's: a corrected plan does not match the journal, so a fresh output is removed. */
+    bool jrec = resuming;                          /* the journal can take records */
+    std::atomic<bool> journaled{false};            /* this run added one */
+    auto abort_write = [&](int st) {
+        const bool keep = !in_place && (resuming || (journaled.load() &&
+                          (st == RAD_E_IO || st == RAD_E_NOMEM || st == RAD_E_DEVICE)));
+        if (keep) w.keep_for_resume();
         w.abort();
-        if (!in_place && !resuming && !jpath.empty()) ::unlink(jpath.c_str());
+        if (keep) {
+            RAD_ERR("%s and %s are kept: once the cause is gone, the same command continues after "
+                    "the weights already written (--no-resume starts over)", out.c_str(),
+                    jpath.c_str());
+        } else if (!in_place) {
+            ::unlink(out.c_str());
+            ::unlink(jpath.c_str());
+        }
     };
     if (!in_place) {
         std::vector<std::string> jnames, jencs;
@@ -2019,7 +2282,14 @@ int main(int argc, char** argv) {
         }
         std::string extra_fp = "data_off=" + std::to_string(w.data_offset()) +
                                ";imat=" + imat_path + ";lmap=" + lora_map +
-                               ";lstr=" + std::to_string(lora_strength);
+                               ";lstr=" + std::to_string(lora_strength) +
+                               (both_drafters ? ";both_drafters=1" : "");
+        if (!widths_path.empty()) {
+            extra_fp += ";widths=";
+            for (const auto& [at, u] : expert_widths.width)
+                extra_fp += at.first + " " + std::to_string(at.second) + " " + std::to_string(u) + ",";
+        }
+        if (!rows_dir.empty()) extra_fp += ";rows=" + rows_dir + ":" + row_files.fingerprint();
         for (const auto& s : add_files) extra_fp += ";add=" + s;
         for (const auto& s : lora_paths) extra_fp += ";lora=" + s;
         std::vector<std::string> sorted_changed(changed.begin(), changed.end());
@@ -2035,12 +2305,29 @@ int main(int argc, char** argv) {
                 w.abort();
                 return 1;
             }
-            RAD_INFO("resume   %zu large weight(s) kept from the journal, the rest written",
+            RAD_INFO("resume   %zu weight(s) kept from the journal, the rest written",
                      jdone.size());
         } else {
-            if (!journal_reset(jpath, "RADJOURNAL 1 " + jfp + " " + out + "\n"))
+            jrec = journal_reset(jpath, "RADJOURNAL 1 " + jfp + " " + out + "\n");
+            if (!jrec)
                 RAD_WARN("resume   cannot write %s; a kill will restart from the beginning",
                          jpath.c_str());
+        }
+        /* The layout is fixed, so the size is exact, and a disk that cannot hold it is known here
+         * and not hours into the quantisers. Only a warning: a file system that compresses, or one
+         * over a network, may hold more than it reports. A resumed file's own blocks count as
+         * free. */
+        struct statvfs fs{};
+        struct stat st{};
+        if (::statvfs(out.c_str(), &fs) == 0 && fs.f_blocks > 0 &&
+            ::stat(out.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+            const uint64_t have = (uint64_t)fs.f_bavail * (uint64_t)fs.f_frsize +
+                                  (uint64_t)st.st_blocks * 512u;
+            if (w.file_bytes() > have)
+                RAD_WARN("%s takes %s and its file system reports %s free for it: %s are missing",
+                         out.c_str(), humanb((int64_t)w.file_bytes()).c_str(),
+                         humanb((int64_t)have).c_str(),
+                         humanb((int64_t)(w.file_bytes() - have)).c_str());
         }
     }
 
@@ -2052,6 +2339,90 @@ int main(int argc, char** argv) {
         return for_row_pieces(n, true, why, [&](int64_t a, int64_t m, std::string* w1) {
             return ckpt_rows_f32(src, r0 + a, m, out + a * src.cols, w1);
         });
+    };
+
+    /* --calib-rows: a weight's own input, handed to every quantiser plugin that takes rows, for as
+     * long as the weight is being quantised. */
+    std::vector<RadQuantCalibRowsFn> row_takers;
+    if (!rows_dir.empty()) {
+        for (const Plugin& p : reg.plugins())
+            if (p.kind == RAD_PLUGIN_QUANT && p.handle)
+                if (const auto fn = (RadQuantCalibRowsFn)dlsym(p.handle, "rad_quant_calib_rows"))
+                    row_takers.push_back(fn);
+        if (row_takers.empty()) {
+            RAD_ERR("--calib-rows: no quantiser plugin loaded here takes rows");
+            abort_write(RAD_E_INVAL);
+            return 1;
+        }
+    }
+    std::atomic<int64_t> n_rows_fit{0}, n_rows_none{0}, n_rows_few{0}, n_rows_plain{0}, n_rows_min{INT64_MAX};
+    constexpr int64_t kLeastRows = 512;
+    struct RowsHeld {
+        const std::vector<RadQuantCalibRowsFn>* fns = nullptr;
+        const char* name = nullptr;
+        ~RowsHeld() { if (name) for (const auto fn : *fns) (void)fn(name, 0, 0, nullptr); }
+    };
+    auto give_rows = [&](const Logical& L, RowsHeld* held, std::string* why) -> int {
+        std::string prefix;
+        int64_t e = 0, n = 0;
+        int dim = 0;
+        if (!L.rule || is_cast_rule(L.rule) ||
+            !expert_weight_name(L.src.name, &prefix, &e, &dim))
+            return RAD_OK;
+        const bool wants = std::find(L.rule->keys.begin(), L.rule->keys.end(), "calib") !=
+                           L.rule->keys.end();
+        if (!wants) return RAD_OK;
+        /* The layer's own second moment is in the checkpoint's order of units, so a second matrix
+         * whose units moved cannot fall back to it. */
+        const bool moved = dim == 1 && L.src.keep && L.src.full &&
+                           expert_units_moved(*L.src.keep, L.src.full->cols);
+        if (row_takers.empty()) {
+            if (!moved) return RAD_OK;
+            *why = "its hidden units moved (--expert-widths), so its calib= needs --calib-rows";
+            return RAD_E_STATE;
+        }
+        const auto up = logical.find(expert_weight(prefix, e, 0));
+        if (up == logical.end() || up->second.status != RAD_OK) {
+            *why = "its expert's first matrix is not planned";
+            return RAD_E_STATE;
+        }
+        const CkptWeight& u = up->second.src;
+        std::string stem = expert_weight(prefix, e, 0);
+        stem.resize(stem.size() - std::strlen(".weight"));
+        std::vector<float> x, h;
+        int64_t own = 0;
+        int st = row_files.read_expert(stem, u.cols, kLeastRows, &x, &n, &own, why);
+        if (st != RAD_OK) return st;
+        if (n == 0 && !moved) { ++n_rows_none; return RAD_OK; }
+        if (dim == 1 && n > 0) {
+            st = expert_down_rows(u, x.data(), n, relu2_clamp, &h, why);
+            if (st != RAD_OK) return st;
+        }
+        const float* rows = dim ? h.data() : x.data();
+        if (moved && std::all_of(h.begin(), h.end(), [](float v) { return v == 0.0f; })) {
+            /* Nothing is known of its input: every unit counts alike, which is plain rounding. */
+            n = L.src.cols;
+            h.assign((size_t)(n * n), 0.0f);
+            for (int64_t i = 0; i < n; ++i) h[(size_t)(i * n + i)] = 1.0f;
+            rows = h.data();
+            ++n_rows_plain;
+        }
+        /* Rows that never wake a unit say nothing about the second matrix. */
+        if (std::all_of(rows, rows + n * L.src.cols, [](float v) { return v == 0.0f; })) {
+            ++n_rows_none;
+            return RAD_OK;
+        }
+        held->fns = &row_takers;
+        held->name = L.src.name.c_str();
+        for (const auto fn : row_takers) {
+            st = fn(L.src.name.c_str(), L.src.cols, n, rows);
+            if (st < 0) { *why = std::string("its calibration rows are refused: ") + rad_strerror(st); return st; }
+        }
+        ++n_rows_fit;
+        if (own < kLeastRows) ++n_rows_few;
+        int64_t was = n_rows_min.load();
+        while (own < was && !n_rows_min.compare_exchange_weak(was, own)) {}
+        return RAD_OK;
     };
 
     /* One weight, start to finish. Its own buffers, so any thread may run it. */
@@ -2153,6 +2524,7 @@ int main(int argc, char** argv) {
         const bool own_scheme = !rad_enc_is(&L.enc, "plain") && !rad_enc_is(&L.enc, "affine");
         std::vector<float> dec;
         double num = 0, den = 0, num_i = 0, den_i = 0, peak = 0, peak_out = 0;
+        int64_t bad_src = 0, bad_out = 0;
         QuantIo io;
         io.read = [&](int64_t r0, int64_t n, float* out, std::string* why) {
             return rows_f32(L.src, r0, n, out, why);
@@ -2178,25 +2550,70 @@ int main(int argc, char** argv) {
                 return;
             }
             const float* pi = imp.empty() ? nullptr : imp.data();
-            const int64_t cnt = n * C;
-#pragma omp parallel for reduction(+ : num, den, num_i, den_i) \
+            if (!pi) {
+                const int64_t cnt = n * C;
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : num, den, bad_src, bad_out) \
     reduction(max : peak, peak_out) schedule(static)
-            for (int64_t i = 0; i < cnt; ++i) {
-                const double d = (double)ref[(size_t)i] - dec[(size_t)i];
-                const double x = ref[(size_t)i];
-                num += d * d;
-                den += x * x;
-                peak = std::max(peak, std::fabs(x));
-                peak_out = std::max(peak_out, std::fabs((double)dec[(size_t)i]));
-                if (pi) {
-                    const double wj = pi[i % C];
-                    num_i += wj * d * d;
-                    den_i += wj * x * x;
+#endif
+                for (int64_t i = 0; i < cnt; ++i) {
+                    const float xf = ref[(size_t)i];
+                    const float df = dec[(size_t)i];
+                    bad_src += !std::isfinite(xf);
+                    bad_out += !std::isfinite(df);
+                    const double x = (double)xf;
+                    const double d = x - (double)df;
+                    num += d * d;
+                    den += x * x;
+                    peak = std::max(peak, std::fabs(x));
+                    peak_out = std::max(peak_out, std::fabs((double)df));
+                }
+            } else {
+#ifdef _OPENMP
+#pragma omp parallel for reduction(+ : num, den, num_i, den_i, bad_src, bad_out) \
+    reduction(max : peak, peak_out) schedule(static)
+#endif
+                for (int64_t r = 0; r < n; ++r) {
+                    const float* rr = ref + (size_t)r * (size_t)C;
+                    const float* dd = dec.data() + (size_t)r * (size_t)C;
+                    double rn = 0.0, rd = 0.0, rni = 0.0, rdi = 0.0, rp = 0.0, rpo = 0.0;
+                    int64_t rbs = 0, rbo = 0;
+                    for (int64_t col = 0; col < C; ++col) {
+                        const float xf = rr[(size_t)col];
+                        const float df = dd[(size_t)col];
+                        rbs += !std::isfinite(xf);
+                        rbo += !std::isfinite(df);
+                        const double x = (double)xf;
+                        const double e = x - (double)df;
+                        const double e2 = e * e;
+                        const double x2 = x * x;
+                        const double wj = (double)pi[(size_t)col];
+                        rn += e2;
+                        rd += x2;
+                        rp = std::max(rp, std::fabs(x));
+                        rpo = std::max(rpo, std::fabs((double)df));
+                        rni += wj * e2;
+                        rdi += wj * x2;
+                    }
+                    num += rn;
+                    den += rd;
+                    num_i += rni;
+                    den_i += rdi;
+                    peak = std::max(peak, rp);
+                    peak_out = std::max(peak_out, rpo);
+                    bad_src += rbs;
+                    bad_out += rbo;
                 }
             }
         };
         {
             std::string why;
+            RowsHeld held;
+            const int rst = give_rows(L, &held, &why);
+            if (rst != RAD_OK) {
+                RAD_ERR("'%s': %s", name.c_str(), why.c_str());
+                return rst;
+            }
             const int st = quantise_weight(*c.q, c.params.data(), (int)c.params.size(), qw, L.enc,
                                            kQuantBandBytes, io, &why);
             if (st != RAD_OK) {
@@ -2204,9 +2621,12 @@ int main(int argc, char** argv) {
                 return st;
             }
         }
-        if (core_decodes && den > 0) L.err = std::sqrt(num / den);
-        if (core_decodes && den_i > 0) L.err_imp = std::sqrt(num_i / den_i);
-        L.rms = std::sqrt(den / std::max(1.0, (double)L.src.rows * (double)C));
+        L.bad_src = bad_src;
+        L.bad_out = bad_out;
+        const bool finite = !bad_src && !bad_out;   /* else the sums are not: no error figure */
+        if (core_decodes && finite && den > 0) L.err = std::sqrt(num / den);
+        if (core_decodes && finite && den_i > 0) L.err_imp = std::sqrt(num_i / den_i);
+        if (finite) L.rms = std::sqrt(den / std::max(1.0, (double)L.src.rows * (double)C));
         L.peak = peak;
         L.peak_out = peak_out;
         written += j.bytes;
@@ -2224,8 +2644,10 @@ int main(int argc, char** argv) {
     }
     /* A journaled weight's planes are already at their offsets; mark them so finish()'s
      * completeness check counts them, and skip the trellis for them below. */
-    for (size_t i : large)
-        if (jdone.count(jobs[i].L->src.name)) {
+    std::vector<size_t> kept_small;
+    for (size_t i = 0; i < jobs.size() && !jdone.empty(); ++i)
+        if (jobs[i].L->rule && !jobs[i].re && jdone.count(jobs[i].L->src.name)) {
+            kept_small.push_back(i);
             if (w.mark_weight_done(jobs[i].idx) != RAD_OK) {
                 RAD_ERR("resume: cannot mark '%s' done", jobs[i].L->src.name.c_str());
                 w.abort();
@@ -2233,6 +2655,49 @@ int main(int argc, char** argv) {
             }
             written += jobs[i].bytes;
         }
+    if (!kept_small.empty()) {
+        const std::set<size_t> k(kept_small.begin(), kept_small.end());
+        small.erase(std::remove_if(small.begin(), small.end(),
+                                   [&](size_t i) { return k.count(i) > 0; }), small.end());
+    }
+    std::atomic<int> failed{RAD_OK};
+    std::mutex journal_mu;
+    bool sync_lost = false;   /* under journal_mu */
+    /* Small quantised weights are journaled in batches: one sync covers all that were finished
+     * before it, where one each would have thousands of experts wait on the disk. */
+    std::mutex small_mu;
+    std::vector<std::string> small_done;
+    std::atomic<int64_t> done_small{0};
+    auto journal_small = [&] {
+        std::vector<std::string> names;
+        { std::lock_guard<std::mutex> lk(small_mu); names.swap(small_done); }
+        if (names.empty() || in_place || !jrec) return;
+        std::string text;
+        for (const std::string& n : names) text += "DONE " + n + "\n";
+        std::lock_guard<std::mutex> lm(journal_mu);
+        if (sync_lost) return;
+        if (w.sync() < 0) {
+            RAD_ERR("%s: sync: %s", out.c_str(), std::strerror(errno));
+            sync_lost = true;
+            int ok = RAD_OK;
+            failed.compare_exchange_strong(ok, RAD_E_IO);
+            return;
+        }
+        if (journal_write(jpath, text))
+            journaled.store(true);
+        else
+            RAD_WARN("resume   %s cannot be written; a kill repeats %zu weight(s)", jpath.c_str(),
+                     names.size());
+    };
+    auto run_small = [&](size_t i) -> int {
+        const int st = run_job(jobs[i]);
+        if (st >= 0 && jobs[i].L->rule && !jobs[i].re) {
+            std::lock_guard<std::mutex> lk(small_mu);
+            small_done.push_back(jobs[i].L->src.name);
+            ++done_small;
+        }
+        return st;
+    };
     std::atomic<int64_t> done_large{0}, skipped_large{0};
     std::atomic<bool> beat_stop{false};
     const auto beat_t0 = std::chrono::steady_clock::now();
@@ -2245,12 +2710,13 @@ int main(int argc, char** argv) {
             const auto sec = (long long)std::chrono::duration<double>(
                                  std::chrono::steady_clock::now() - beat_t0).count();
             std::fprintf(stderr, "rad-convert: progress %lld/%zu large weights complete, %lld "
-                                 "resumed, %llds\n", (long long)done_large.load(), large.size(),
-                                 (long long)skipped_large.load(), sec);
+                                 "resumed, %llds; %lld small\n", (long long)done_large.load(),
+                                 large.size(), (long long)skipped_large.load(), sec,
+                                 (long long)done_small.load());
+            journal_small();
             std::fflush(stderr);
         }
     });
-    std::atomic<int> failed{RAD_OK};
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<size_t> device_small, host_small;
     if (gpu_workers) for (size_t i : small) {
@@ -2263,26 +2729,37 @@ int main(int argc, char** argv) {
     if (gpu_workers && !device_small.empty()) {
         RAD_INFO("gpu pipeline: %zu trellis job(s), %zu other job(s), %d preferred device "
                  "worker(s)", device_small.size(), host_small.size(), gpu_workers);
-        failed.store(convert_run_queues(device_small, host_small, gpu_workers,
-                                        [&](size_t i) { return run_job(jobs[i]); }));
+        if (const int st = convert_run_queues(device_small, host_small, gpu_workers, run_small);
+            st < 0) {
+            int ok = RAD_OK;
+            failed.compare_exchange_strong(ok, st);
+        }
     } else {
+#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
+#endif
         for (size_t i = 0; i < small.size(); ++i) {
             if (failed.load(std::memory_order_relaxed) != RAD_OK) continue;
-            const int st = run_job(jobs[small[i]]);
+            const int st = run_small(small[i]);
             if (st < 0) {
                 int ok = RAD_OK;
                 failed.compare_exchange_strong(ok, st);
             }
         }
     }
+    journal_small();
     {
         /* With the quantisers on cards (--gpus), large weights run one per card. A Hessian
          * chunk is one row window of a card's free VRAM, so it is split across cards; each
          * worker pulls a whole weight, the journal keeps the finished ones across a kill. */
         std::atomic<size_t> next{0};
         std::atomic<bool> paused{false};
-        auto worker = [&] {
+        auto worker = [&](int omp_threads) {
+#ifdef _OPENMP
+            if (omp_threads > 0) omp_set_num_threads(omp_threads);
+#else
+            (void)omp_threads;
+#endif
             for (size_t i; failed.load() == RAD_OK && !paused.load() &&
                           (i = next.fetch_add(1)) < large.size();) {
                 const Job& j = jobs[large[i]];
@@ -2294,26 +2771,48 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 ++done_large;
-                if (!in_place && !jpath.empty() &&
-                    (w.sync() < 0 || !journal_write(jpath, "DONE " + j.L->src.name + "\n"))) {
-                    static std::mutex mw;
-                    std::lock_guard<std::mutex> lm(mw);
-                    std::fprintf(stderr, "rad-convert: the journal at %s cannot be written; a kill "
-                                         "will restart from the beginning\n", jpath.c_str());
-                    std::fflush(stderr);
+                if (!in_place && jrec) {
+                    /* One at a time: the system reports a lost write to one sync only, so one that
+                     * succeeds after a failed one, finish()'s among them, proves nothing. */
+                    std::lock_guard<std::mutex> lm(journal_mu);
+                    if (sync_lost) continue;
+                    if (w.sync() < 0) {
+                        RAD_ERR("%s: sync: %s", out.c_str(), std::strerror(errno));
+                        sync_lost = true;
+                        int ok = RAD_OK;
+                        failed.compare_exchange_strong(ok, RAD_E_IO);
+                        continue;
+                    }
+                    if (journal_write(jpath, "DONE " + j.L->src.name + "\n")) {
+                        journaled.store(true);
+                    } else {
+                        std::fprintf(stderr, "rad-convert: the journal at %s cannot be written; a "
+                                             "resumed run writes '%s' again\n", jpath.c_str(),
+                                     j.L->src.name.c_str());
+                        std::fflush(stderr);
+                    }
                 }
                 if (checkpoint_at >= 0 && done_large.load() >= checkpoint_at) paused.store(true);
             }
         };
         if (gpus.empty()) {
-            worker();
+            worker(0);
         } else {
             const unsigned n = std::max(1u, (unsigned)gpus.size());
+#ifdef _OPENMP
+            const int prev_threads = omp_get_max_threads();
+            const int per_worker = std::max(1, prev_threads / (int)n);
+#else
+            const int per_worker = 0;
+#endif
             std::vector<std::thread> side;
             side.reserve(n > 0 ? n - 1 : 0);
-            for (unsigned i = 1; i < n; ++i) side.emplace_back(worker);
-            worker();
+            for (unsigned i = 1; i < n; ++i) side.emplace_back(worker, per_worker);
+            worker(per_worker);
             for (std::thread& t : side) t.join();
+#ifdef _OPENMP
+            omp_set_num_threads(prev_threads);
+#endif
         }
         if (paused.load()) {
             beat_stop.store(true);
@@ -2326,7 +2825,7 @@ int main(int argc, char** argv) {
     }
     beat_stop.store(true);
     beat.join();
-    if (failed.load() != RAD_OK) { abort_write(); return 1; }
+    if (failed.load() != RAD_OK) { abort_write(failed.load()); return 1; }
     RAD_INFO("weights  %zu written in %.0f s: %zu a thread each, %zu across every thread",
              jobs.size(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
                               .count(), small.size(), large.size());
@@ -2334,10 +2833,19 @@ int main(int argc, char** argv) {
     for (auto& [sharer, of] : sharers) {
         sharer->err = of->err;
         sharer->err_imp = of->err_imp;
+        sharer->bad_src = of->bad_src;
+        sharer->bad_out = of->bad_out;
         sharer->rms = of->rms;
         sharer->peak = of->peak;
         sharer->peak_out = of->peak_out;
     }
+
+    if (!row_takers.empty())
+        RAD_INFO("calib    %lld expert matrices fitted to rows (at least %lld of its own each; "
+                 "%lld topped up with their layer's, %lld with no row known), %lld left to calib=",
+                 (long long)n_rows_fit.load(), (long long)(n_rows_fit.load() ? n_rows_min.load() : 0),
+                 (long long)n_rows_few.load(), (long long)n_rows_plain.load(),
+                 (long long)n_rows_none.load());
 
     /* What the calibratable fits could not calibrate: those weights rounded to nearest, one line
      * per stem somewhere in this run's stderr (rad_quant.h, RadQuantCalibMissesFn). Total and
@@ -2358,8 +2866,10 @@ int main(int argc, char** argv) {
             rtn_names.emplace_back(nm[i]);
     }
     if (rtn_missing) {
-        if (in_place) w.meta_i("radiance.rtn-without-calib", rtn_missing);
-        else if (w.meta_set_i("radiance.rtn-without-calib", rtn_missing) < 0) {
+        if (in_place) {
+            if (w.meta_set_i("radiance.rtn-without-calib", rtn_missing) < 0)
+                w.meta_i("radiance.rtn-without-calib", rtn_missing);
+        } else if (w.meta_set_i("radiance.rtn-without-calib", rtn_missing) < 0) {
             RAD_ERR("radiance.rtn-without-calib was not reserved before seal()");
             w.abort();
             return 1;
@@ -2367,10 +2877,9 @@ int main(int argc, char** argv) {
     }
 
     const auto tf = std::chrono::steady_clock::now();
-    if (w.finish() < 0) {
-        if (!in_place && !resuming && !jpath.empty()) ::unlink(jpath.c_str());
-        return 1;
-    }
+    if (!in_place && (resuming || journaled.load()))
+        w.keep_for_resume();   /* finish() aborts the write itself when it fails */
+    if (const int st = w.finish(); st < 0) { abort_write(st); return 1; }
     if (!in_place && !jpath.empty()) ::unlink(jpath.c_str());   /* sealed: no resume is needed */
     RAD_INFO("finish   %.0f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - tf)
                                     .count());
@@ -2419,6 +2928,20 @@ int main(int argc, char** argv) {
     if (n_deferred)
         RAD_WARN("--defer: %lld weight(s) left out. The container does not load until --in-place "
                  "runs have added them", (long long)n_deferred);
+
+    {
+        size_t n = 0;
+        std::string list;
+        for (const Logical* L : plan) {
+            if (!L->bad_src && !L->bad_out) continue;
+            if (++n <= 8)
+                list += fmt("%s%s (%lld in the checkpoint, %lld as written)", n > 1 ? ", " : "",
+                            L->src.name.c_str(), (long long)L->bad_src, (long long)L->bad_out);
+        }
+        if (n)
+            RAD_WARN("%zu weight(s) hold values that are NaN or infinite and have no quantisation "
+                     "error below: %s%s", n, list.c_str(), n > 8 ? ", ..." : "");
+    }
 
     std::vector<const Logical*> measured;
     for (const Logical* L : plan) if (L->err >= 0) measured.push_back(L);

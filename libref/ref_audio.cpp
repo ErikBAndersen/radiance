@@ -104,7 +104,7 @@ int ref_vq_euclidean(const RadArgs* a, RadStream) {
  * rows. `res`, when bound, is added after the bias; then `act` (none, tanh, or clamp to [-1, 1],
  * a vocoder's output clamp). f32 accumulation, one rounding. */
 int ref_conv1d(const RadArgs* a, RadStream) {
-    if (!have(a, 3)) return RAD_E_INVAL;
+    if (!have(a, 3) || a->n_t < 5) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *cu = &a->t[2];
     const RadTensor *res = t_in(a, 3), *y = &a->t[4], *b = t_in(a, 5);
     if (!y->data) return RAD_E_INVAL;
@@ -360,8 +360,32 @@ int ref_cfg_topk_sample(const RadArgs* a, RadStream) {
     if (n <= 0 || rows_of(lg, V) < rep * n || numel(fr) < n || numel(seed) < 2 * n ||
         (cfgs && numel(cfgs) < n) || (lane && numel(lane) < n))
         return RAD_E_SHAPE;
+    auto gt_f = [](float x, float y) {
+        const bool nx = std::isnan(x), ny = std::isnan(y);
+        if (nx != ny) return !nx;
+        return x > y;
+    };
+    auto open = [sup_lo, sup_hi](int64_t j) { return j < sup_lo || j >= sup_hi; };
+    for (int64_t i = 0; hist && i < n; ++i) {
+        const int64_t L = ldi(lane, i);
+        if (L < 0 || (L + 1) * V > numel(hist)) return RAD_E_SHAPE;
+    }
+    if (sup_hi - sup_lo >= V) return RAD_E_SHAPE;
     std::vector<float> g((size_t)V), c((size_t)V);
     std::vector<int64_t> idx((size_t)V);
+    if (ck > 0) {
+        std::vector<float> cc((size_t)V);
+        for (int64_t i = 0; i < n; ++i) {
+            const int64_t cb = rowoff(lg, rep * i, V), cs = laststride(lg);
+            for (int64_t j = 0; j < V; ++j) c[(size_t)j] = ldt(lg, cb + j * cs);
+            cc = c;
+            std::nth_element(cc.begin(), cc.begin() + (ck - 1), cc.end(), gt_f);
+            const float thr = cc[(size_t)(ck - 1)];
+            bool any = false;
+            for (int64_t j = 0; j < V && !any; ++j) any = c[(size_t)j] >= thr && open(j);
+            if (!any) return RAD_E_SHAPE;
+        }
+    }
     for (int64_t i = 0; i < n; ++i) {
         const int64_t cb = rowoff(lg, rep * i, V), cs = laststride(lg);
         for (int64_t j = 0; j < V; ++j) c[(size_t)j] = ldt(lg, cb + j * cs);
@@ -379,7 +403,6 @@ int ref_cfg_topk_sample(const RadArgs* a, RadStream) {
         int64_t hb = -1;
         if (hist) {
             const int64_t L = ldi(lane, i);
-            if (L < 0 || (L + 1) * V > numel(hist)) return RAD_E_SHAPE;
             hb = L * V;
             if (ldi(fr, i) == 0)
                 for (int64_t j = 0; j < V; ++j)
@@ -393,10 +416,9 @@ int ref_cfg_topk_sample(const RadArgs* a, RadStream) {
         /* The candidates: every entry outside the suppressed range, or those at or above the
          * conditional's ck-th largest. */
         int64_t nc = 0;
-        auto open = [&](int64_t j) { return j < sup_lo || j >= sup_hi; };
         if (ck > 0) {
             std::vector<float> cc = c;
-            std::nth_element(cc.begin(), cc.begin() + (ck - 1), cc.end(), std::greater<float>());
+            std::nth_element(cc.begin(), cc.begin() + (ck - 1), cc.end(), gt_f);
             const float thr = cc[(size_t)(ck - 1)];
             for (int64_t j = 0; j < V; ++j)
                 if (c[(size_t)j] >= thr && open(j)) idx[(size_t)nc++] = j;
@@ -417,8 +439,11 @@ int ref_cfg_topk_sample(const RadArgs* a, RadStream) {
         int64_t kk = std::min(K, nc);
         std::partial_sort(idx.begin(), idx.begin() + kk, idx.begin() + nc,
                           [&](int64_t p, int64_t q) {
-                              return g[(size_t)p] > g[(size_t)q] ||
-                                     (g[(size_t)p] == g[(size_t)q] && p < q);
+                              const float gp = g[(size_t)p], gq = g[(size_t)q];
+                              const bool np = std::isnan(gp), nq = std::isnan(gq);
+                              if (np != nq) return !np;
+                              if (np) return p < q;
+                              return gp > gq || (gp == gq && p < q);
                           });
         const float m = g[(size_t)idx[0]] / temp;
         if (top_p < 1.0) {
@@ -478,14 +503,20 @@ int ref_rvq_embed(const RadArgs* a, RadStream) {
     const int64_t rp = codes->rank >= 1 ? codes->stride[codes->rank - 1] : 1;
     REF_PAR_FOR(rows * D * K)
     for (int64_t r = 0; r < rows; ++r) {
-        const int64_t c0 = cl(ld_int(codes->dtype, codes->data, r * rp)) + off0;
+        const int64_t raw0 = ld_int(codes->dtype, codes->data, r * rp);
+        if (raw0 < 0) continue;
+        const int64_t c0 = cl(raw0) + off0;
         if (c0 < 0 || c0 >= r0) continue;
         std::vector<float> acc((size_t)D, 0.0f);
         const int64_t b0 = rowoff(t0, c0, D), yb = rowoff(y, r, D);
         if (round1)
             for (int64_t d = 0; d < D; ++d) acc[(size_t)d] = ldt(t0, b0 + d * laststride(t0));
         for (int64_t k = 1; k < K; ++k) {
-            const int64_t ck = cl(ld_int(codes->dtype, codes->data, k * kp + r * rp)) + (k - 1) * voc;
+            const int64_t rawk = ld_int(codes->dtype, codes->data, k * kp + r * rp);
+            if (rawk < 0) continue;
+            const int64_t clk = cl(rawk);
+            if (clk >= voc) continue;
+            const int64_t ck = clk + (k - 1) * voc;
             if (ck < 0 || ck >= r1) continue;
             const int64_t tb = rowoff(t1, ck, D);
             for (int64_t d = 0; d < D; ++d) acc[(size_t)d] += ldt(t1, tb + d * laststride(t1));
@@ -718,13 +749,12 @@ int ref_spec_polar(const RadArgs* a, RadStream) {
  * angle's (k n mod N) exact, rounded once to f32. The definition: an f32 FFT answers within its
  * error, not its bits. */
 int ref_irfft(const RadArgs* a, RadStream) {
-    if (!a || a->n_t < 3) return RAD_E_INVAL;
+    if (!have(a, 3)) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *y = &a->t[2];
     const int64_t N = p_int(a, "n_fft", 0), K = N / 2 + 1;
     if (N < 2 || (N & 1)) return RAD_E_SHAPE;
     const int64_t M = rows_of(y, N);
     if (M <= 0 || rows_of(x, 2 * K) < M || numel(w) < N) return RAD_E_SHAPE;
-    if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     std::vector<double> cs((size_t)(2 * N));
     for (int64_t n = 0; n < N; ++n) {
         const double t = 6.283185307179586476925 * (double)n / (double)N;
@@ -844,8 +874,7 @@ int ref_gauss_sample(const RadArgs* a, RadStream) {
     const int64_t M = rows_of(y, n);
     if (n <= 0 || M <= 0 || stream < 0 || rows_of(x, 2 * n) < M || numel(seed) < 2)
         return RAD_E_SHAPE;
-    const uint64_t sd = (uint64_t)(uint32_t)ld_int(seed->dtype, seed->data, offlin(seed, 0)) |
-                        ((uint64_t)(uint32_t)ld_int(seed->dtype, seed->data, offlin(seed, 1)) << 32);
+    const uint64_t sd = seed_at(seed, 0);
     const uint32_t dt = y->dtype;
     for (int64_t m = 0; m < M; ++m) {
         const int64_t xb = rowoff(x, m, 2 * n), yb = rowoff(y, m, n);

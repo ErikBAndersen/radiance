@@ -81,6 +81,25 @@ static inline int64_t rowoff(const RadTensor* t, int64_t r, int64_t cols) {
 
 static inline int64_t rows_of(const RadTensor* t, int64_t n) { return n > 0 ? numel(t) / n : 0; }
 
+/* The pitch in elements of the rows of an operand read as [rows, n] that rowoff would place as if
+ * dense: one whose last axis is not n. The leading axis's stride where the trailing axes hold one
+ * dense row of n (a per-head [T, heads, head_dim] buffer read whole as [T, heads * head_dim], or a
+ * row slice of one), n where the operand is dense, -1 where no single pitch describes its rows (a
+ * column slice of such a buffer). 0 where rowoff places the rows itself: rank 1, or the last axis
+ * n. A row's elements are then laststride apart, as rowoff's are. The operands libr4d's and
+ * libgeneric's row kernels take (r4d_rows_pitch, gen_rows_pitch). */
+static inline int64_t rows_pitch(const RadTensor* t, int64_t n) {
+    if (!t || n <= 0 || t->rank < 2 || t->shape[t->rank - 1] == n) return 0;
+    if (t->stride[t->rank - 1] != 1) return -1;
+    int64_t acc = 1;
+    for (int i = (int)t->rank - 1; i >= 1; --i) {
+        if (t->shape[i] != 1 && t->stride[i] != acc) return -1;
+        acc *= t->shape[i];
+    }
+    if (acc == n) return t->stride[0];
+    return t->shape[0] == 1 || t->stride[0] == acc ? n : -1;
+}
+
 /* The operand's row count, with the ranged parameter as a ceiling. */
 static inline int64_t band_rows(int64_t from_operand, int64_t band) {
     if (from_operand <= 0) return 0;

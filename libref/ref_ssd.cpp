@@ -75,7 +75,7 @@ int64_t anchor_tokens(int64_t P, int64_t Nst) {
 }  // namespace
 
 int ref_ssd_update(const RadArgs* a, RadStream) {
-    if (!a || a->n_t < 13) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 13) return RAD_E_INVAL;
     for (int i = 0; i < 10; ++i)
         if (!rad_arg_in(a, i)) return RAD_E_INVAL;
     if (!rad_arg_in(a, 12)) return RAD_E_INVAL;
@@ -107,6 +107,7 @@ int ref_ssd_update(const RadArgs* a, RadStream) {
         (init && (init->dtype != RAD_I32 || numel(init) < N)))
         return RAD_E_SHAPE;
     const int64_t width = idx.shape[1], slots = state.shape[0];
+    if (slots < 1) return RAD_E_SHAPE;
     /* Every address is checked before any state is written, so a malformed batch cannot leave a
      * partly committed prefix behind an error. */
     for (int64_t seq = 0; seq < N; ++seq) {
@@ -138,97 +139,103 @@ int ref_ssd_update(const RadArgs* a, RadStream) {
         }
     }
     const int64_t per_group = H / G;
-#pragma omp parallel for schedule(static)
-    for (int64_t sh = 0; sh < N * H; ++sh) {
-        const int64_t seq = sh / H, head = sh % H, grp = head / per_group;
-        const int64_t begin = ld_int(cu.dtype, cu.data, seq * cu.stride[0]);
-        const int64_t end = ld_int(cu.dtype, cu.data, (seq + 1) * cu.stride[0]);
-        if (begin == end) continue;
-        const int64_t na =
-            accepted ? ld_int(accepted->dtype, accepted->data, offlin(accepted, seq)) : 1;
-        const int64_t read =
-            ld_int(idx.dtype, idx.data,
-                   seq * idx.stride[0] + (verify && !anchor ? na - 1 : 0) * idx.stride[1]);
-        if (read < 0) {
-            for (int64_t t = begin; t < end; ++t)
-                for (int64_t e = 0; e < P; ++e) stt(&out, off(out, t, head, e, P), 0);
-            continue;
-        }
-        const bool initialized = !init || ld_int(init->dtype, init->data, offlin(init, seq)) != 0;
-        std::vector<float> S((size_t)(P * Nst)), b((size_t)Nst), c((size_t)Nst);
-        const int64_t sb = read * state.stride[0] + head * state.stride[1];
-        for (int64_t e = 0; e < P; ++e)
-            for (int64_t d = 0; d < Nst; ++d)
-                S[e * Nst + d] =
-                    initialized ? ldt(&state, sb + e * state.stride[2] + d * state.stride[3]) : 0;
-        const int64_t scratch =
-            anchor ? ld_int(idx.dtype, idx.data, seq * idx.stride[0] + (width / 2) * idx.stride[1])
-                   : 0;
-        auto factor_at = [&](int64_t i) {
-            return scratch * state.stride[0] + head * state.stride[1] +
-                   (i / Nst) * state.stride[2] + (i % Nst) * state.stride[3];
-        };
-        if (anchor && verify) {
-            /* The accepted prefix of the previous window, onto the committed state, published. */
-            const int64_t replay = initialized ? (int64_t)ldt(&state, factor_at(0)) : 0;
-            for (int64_t t = 0; t < (replay ? na : 0); ++t) {
-                const int64_t f = 1 + t * rec;
-                const float decay = ldt(&state, factor_at(f));
-                for (int64_t d = 0; d < Nst; ++d)
-                    b[(size_t)d] = ldt(&state, factor_at(f + 1 + P + d));
-                for (int64_t e = 0; e < P; ++e) {
-                    const float u = ldt(&state, factor_at(f + 1 + e));
-                    for (int64_t d = 0; d < Nst; ++d) {
-                        float& s = S[e * Nst + d];
-                        s = s * decay + u * b[d];
-                    }
-                }
+    REF_PAR_REGION(N * H * P * Nst)
+    {
+        float* const ws = ws_get((size_t)(P * Nst + 2 * Nst));
+        float* const S = ws;
+        float* const b = S + P * Nst;
+        float* const c = b + Nst;
+        REF_FOR
+        for (int64_t sh = 0; sh < N * H; ++sh) {
+            const int64_t seq = sh / H, head = sh % H, grp = head / per_group;
+            const int64_t begin = ld_int(cu.dtype, cu.data, seq * cu.stride[0]);
+            const int64_t end = ld_int(cu.dtype, cu.data, (seq + 1) * cu.stride[0]);
+            if (begin == end) continue;
+            const int64_t na =
+                accepted ? ld_int(accepted->dtype, accepted->data, offlin(accepted, seq)) : 1;
+            const int64_t read =
+                ld_int(idx.dtype, idx.data,
+                       seq * idx.stride[0] + (verify && !anchor ? na - 1 : 0) * idx.stride[1]);
+            if (read < 0) {
+                for (int64_t t = begin; t < end; ++t)
+                    for (int64_t e = 0; e < P; ++e) stt(&out, off(out, t, head, e, P), 0);
+                continue;
             }
+            const bool initialized = !init || ld_int(init->dtype, init->data, offlin(init, seq)) != 0;
+            const int64_t sb = read * state.stride[0] + head * state.stride[1];
             for (int64_t e = 0; e < P; ++e)
                 for (int64_t d = 0; d < Nst; ++d)
-                    stt(&state, sb + e * state.stride[2] + d * state.stride[3], S[e * Nst + d]);
-        }
-        const float A = -std::exp(ldt(&alog, head * laststride(&alog)));
-        const float bias = ldt(&dtb, head * laststride(&dtb));
-        const float skip = ldt(&dskip, head * laststride(&dskip));
-        for (int64_t t = begin; t < end; ++t) {
-            const float step = softplus(ldt(&dt, off(dt, t, head, 0, 1)) + bias);
-            const float decay = std::exp(step * A);
-            for (int64_t d = 0; d < Nst; ++d) {
-                b[d] = ldt(&B, off(B, t, grp, d, Nst));
-                c[d] = ldt(&C, off(C, t, grp, d, Nst));
-            }
-            const int64_t f = 1 + (t - begin) * rec;
+                    S[e * Nst + d] =
+                        initialized ? ldt(&state, sb + e * state.stride[2] + d * state.stride[3]) : 0;
+            const int64_t scratch =
+                anchor ? ld_int(idx.dtype, idx.data, seq * idx.stride[0] + (width / 2) * idx.stride[1])
+                       : 0;
+            auto factor_at = [&](int64_t i) {
+                return scratch * state.stride[0] + head * state.stride[1] +
+                       (i / Nst) * state.stride[2] + (i % Nst) * state.stride[3];
+            };
             if (anchor && verify) {
-                stt(&state, factor_at(f), decay);
-                for (int64_t d = 0; d < Nst; ++d) stt(&state, factor_at(f + 1 + P + d), b[d]);
-            }
-            for (int64_t e = 0; e < P; ++e) {
-                const float xe = ldt(&x, off(x, t, head, e, P));
-                const float u = step * xe;
-                if (anchor && verify) stt(&state, factor_at(f + 1 + e), u);
-                float result = 0;
-                for (int64_t d = 0; d < Nst; ++d) {
-                    float& s = S[e * Nst + d];
-                    s = s * decay + u * b[d];
-                    result += s * c[d];
+                /* The accepted prefix of the previous window, onto the committed state, published. */
+                const int64_t replay = initialized ? (int64_t)ldt(&state, factor_at(0)) : 0;
+                for (int64_t t = 0; t < (replay ? na : 0); ++t) {
+                    const int64_t f = 1 + t * rec;
+                    const float decay = ldt(&state, factor_at(f));
+                    for (int64_t d = 0; d < Nst; ++d)
+                        b[d] = ldt(&state, factor_at(f + 1 + P + d));
+                    for (int64_t e = 0; e < P; ++e) {
+                        const float u = ldt(&state, factor_at(f + 1 + e));
+                        for (int64_t d = 0; d < Nst; ++d) {
+                            float& sv = S[e * Nst + d];
+                            sv = sv * decay + u * b[d];
+                        }
+                    }
                 }
-                stt(&out, off(out, t, head, e, P), result + skip * xe);
+                for (int64_t e = 0; e < P; ++e)
+                    for (int64_t d = 0; d < Nst; ++d)
+                        stt(&state, sb + e * state.stride[2] + d * state.stride[3], S[e * Nst + d]);
             }
-            if ((verify && !anchor) || (!verify && t + 1 == end)) {
-                const int64_t write =
-                    ld_int(idx.dtype, idx.data,
-                           seq * idx.stride[0] + (verify ? t - begin : 0) * idx.stride[1]);
-                if (write >= 0)
-                    for (int64_t e = 0; e < P; ++e)
-                        for (int64_t d = 0; d < Nst; ++d)
-                            stt(&state,
-                                write * state.stride[0] + head * state.stride[1] +
-                                    e * state.stride[2] + d * state.stride[3],
-                                S[e * Nst + d]);
+            const float A = -std::exp(ldt(&alog, head * laststride(&alog)));
+            const float bias = ldt(&dtb, head * laststride(&dtb));
+            const float skip = ldt(&dskip, head * laststride(&dskip));
+            for (int64_t t = begin; t < end; ++t) {
+                const float step = softplus(ldt(&dt, off(dt, t, head, 0, 1)) + bias);
+                const float decay = std::exp(step * A);
+                for (int64_t d = 0; d < Nst; ++d) {
+                    b[d] = ldt(&B, off(B, t, grp, d, Nst));
+                    c[d] = ldt(&C, off(C, t, grp, d, Nst));
+                }
+                const int64_t f = 1 + (t - begin) * rec;
+                if (anchor && verify) {
+                    stt(&state, factor_at(f), decay);
+                    for (int64_t d = 0; d < Nst; ++d) stt(&state, factor_at(f + 1 + P + d), b[d]);
+                }
+                for (int64_t e = 0; e < P; ++e) {
+                    const float xe = ldt(&x, off(x, t, head, e, P));
+                    const float u = step * xe;
+                    if (anchor && verify) stt(&state, factor_at(f + 1 + e), u);
+                    float result = 0;
+                    for (int64_t d = 0; d < Nst; ++d) {
+                        float& sv = S[e * Nst + d];
+                        sv = sv * decay + u * b[d];
+                        result += sv * c[d];
+                    }
+                    stt(&out, off(out, t, head, e, P), result + skip * xe);
+                }
+                if ((verify && !anchor) || (!verify && t + 1 == end)) {
+                    const int64_t write =
+                        ld_int(idx.dtype, idx.data,
+                               seq * idx.stride[0] + (verify ? t - begin : 0) * idx.stride[1]);
+                    if (write >= 0)
+                        for (int64_t e = 0; e < P; ++e)
+                            for (int64_t d = 0; d < Nst; ++d)
+                                stt(&state,
+                                    write * state.stride[0] + head * state.stride[1] +
+                                        e * state.stride[2] + d * state.stride[3],
+                                    S[e * Nst + d]);
+                }
             }
+            if (anchor) stt(&state, factor_at(0), verify ? (float)(end - begin) : 0.0f);
         }
-        if (anchor) stt(&state, factor_at(0), verify ? (float)(end - begin) : 0.0f);
     }
     return RAD_OK;
 }

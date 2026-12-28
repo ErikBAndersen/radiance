@@ -252,6 +252,9 @@ public:
     void shutdown();
     /* Both compute lanes must finish before their operands may be reassigned. */
     int quiesce();
+    /* Drops all recorded pass tapes (e.g. before parking all-reduce scratch, whose device
+     * pointers are baked into recorded argument blocks). Caller must ensure no step runs. */
+    void drop_tapes();
 
     /* ---------------------------------------------------------- the hot path */
     int issue(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
@@ -281,10 +284,14 @@ public:
     /* Programmatic op-oracle / op-repeat control (used by --autodiagnose). Must be called while
      * no step is in flight; disables tape playback while active and restores it on stop. */
     struct OracleStats {
-        int64_t checked        = 0;
+        int64_t checked        = 0;   /* compared with the reference, or run twice */
         int64_t differed       = 0;
         int64_t skipped_nohost = 0;
-        int64_t unchecked      = 0;
+        int64_t unchecked      = 0;   /* no comparison could be made: a gap in coverage */
+        int64_t refused        = 0;   /* the reference refused operands of a form it serves */
+        int64_t mostly_off     = 0;   /* agree, with over half an operand off relative to itself */
+        /* The oracle's verdict: nothing compared is not a pass. */
+        bool agrees() const { return checked > 0 && differed == 0; }
     };
     void        oracle_configure(const char* spec, bool repeat, int64_t budget, double tol = 2e-2);
     OracleStats oracle_stop();
@@ -395,9 +402,11 @@ public:
     void ct_kick();
     /* From the step loop's idle branch: nothing is issued or in flight, the workers may sleep. */
     void ct_idle();
-    /* After each step's collect: logs a WARN per merge that ran past the watchdog (the card
-     * recomputed its experts) and an ERR when the tail switched itself off. */
-    void ct_poll();
+    /* After each step's collect and before its tokens are committed: logs a line per merge that ran
+     * past its limit and an ERR when the tail switched itself off. True when the rows of such a
+     * merge were computed by nobody (a form with no on-card recompute): the caller must not use
+     * what the running requests sampled. */
+    [[nodiscard]] bool ct_poll();
     int  xp_predict(const RadPrefetchNext* next, rad_buf h, int64_t r0, int64_t rows, int64_t n_embd);
     int  xp_mark();
     int  xp_step(int layer);
@@ -641,6 +650,7 @@ private:
     };
     WtabBatch wtab_acc_;
     bool      wtab_gather_ = false;
+    int  wtab_append(WtabBatch& b, size_t slot, int64_t e, void* p);
     int  wtab_dispatch(WtabBatch& b);
     int  wtab_flush();
     /* ------------------------------------------------------------------ recorded passes
@@ -664,10 +674,10 @@ private:
      * and compared on the next, and only then played. Every kAuditPlays plays the tape is compared against a fresh
      * issue. A difference means the key misses a dependency; the step fails, naming the first
      * differing dispatch. */
-    enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2, kTapeRoute = 3,
-                              kTapeXp = 4, kTapeXpMark = 5, kTapeXpStep = 6,
-                              kTapeKvStage = 7, kTapeKvStageAfter = 8,
-                              kTapeCtTable = 9 };   /* the CPU tail's early refresh (cputail.cpp) */
+    enum TapeKind : uint8_t { kTapePlay = 0, kTapeTable = 1, kTapeHost = 2,
+                              kTapeXp = 3, kTapeXpMark = 4, kTapeXpStep = 5,
+                              kTapeKvStage = 6, kTapeKvStageAfter = 7,
+                              kTapeCtTable = 8 };   /* the CPU tail's early refresh (cputail.cpp) */
     /* A prefetch call (Ctx::xp_predict), run again where the pass made it. */
     struct TapeXp {
         RadPrefetchNext next{};
@@ -678,7 +688,7 @@ private:
         uint8_t kind = kTapePlay;
         uint8_t lane = 0;        /* the lane the host work ran on */
         int16_t opd = 0;         /* kTapeTable: the operand position, for its error message */
-        int32_t a = 0, b = 0;    /* play [a, b) | table slot, op | host op index | route index */
+        int32_t a = 0, b = 0;    /* play [a, b) | table slot, op | host op index */
     };
     struct TapeHost {
         rad_op           h = 0;
@@ -700,7 +710,7 @@ private:
         std::vector<std::pair<int, RadRouting>> route;
         std::vector<TapeXp> xp;
         /* What the recording added to the Ctx's counters, and the bookkeeping it ended on. */
-        int64_t  issues = 0, ar_calls = 0, ar_bytes = 0, stream_waits = 0, host_syncs = 0;
+        int64_t  issues = 0, ar_calls = 0, ar_bytes = 0;
         LinkTraffic traffic;      /* what the recording added to the kernel library's count */
         bool     touch_pending[2] = {};
         bool     scratch_open[2] = {};
@@ -730,20 +740,25 @@ private:
                   int rec1);
     int  haz_mark(PassTape& t);
 
-    static constexpr size_t  kTapes      = 256;    /* recorded passes kept, least recently used out;
+    static constexpr size_t  kTapes       = 256;   /* recorded passes kept, least recently used out;
                                                     * decode batches vary by active shape and
                                                     * draft width, so 48 evicted hot tapes */
-    static constexpr int64_t kAuditPlays = 1024;
+    static constexpr size_t  kTapeRefused = 1024;
+    static constexpr int64_t kAuditPlays  = 1024;
 
     std::vector<PassTape> tapes_;
+    std::vector<uint64_t> tape_keys_;          /* parallel to tapes_ for L1-resident key lookup */
+    size_t                last_tape_idx_ = 0;  /* 1-entry MRU cache into tapes_/tape_keys_ */
     uint64_t              tape_clock_ = 0;
     /* Keys seen once, and keys recorded once and not yet verified. */
     uint64_t              tape_seen_[32] = {};
     size_t                tape_seen_at_ = 0;
-    std::vector<uint64_t> tape_refused_;       /* keys whose pass could not be recorded */
+    std::vector<uint64_t> tape_refused_;       /* keys whose pass could not be recorded (capped) */
+    size_t                tape_refused_at_ = 0;
     uint64_t              tape_told_ = 0;      /* draft passes whose first recording was logged */
     bool                  tape_on_ = false;    /* the backend can, and nothing needs every issue */
     bool                  record_passes_ = true;   /* CtxDesc::record_passes */
+    bool                  has_dyn_prefill_split_ = false; /* cached in bind_ops() for pass_key() */
     PassTape*             rec_ = nullptr;      /* the tape being recorded, while one is */
     int                   rec_mark_ = 0;       /* the backend record its current play step starts at */
     std::atomic<uint64_t> domain_epoch_{0};    /* bumped by set_op_domain */
@@ -818,7 +833,8 @@ private:
     void  oracle_size(rad_op h, int n_opd);
     int64_t oracle_opd_bytes(int i) const;
     void  oracle_snap(int n_opd, bool post);
-    void  oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd);
+    /* False when the reference refused the issue, so nothing was compared. */
+    bool  oracle_run(rad_op h, const IssuePlan& hip, const IssuePlan& dip, int64_t seq, int n_opd);
     /* Converts a re-laid weight back, through the device row's inverse, into the logical form the
      * host row reads. False (a named skip) when no valid comparison is possible. */
     bool  oracle_unrelayout(rad_op h, const IssuePlan& hip, const IssuePlan& dip, int64_t seq,
@@ -826,7 +842,7 @@ private:
     /* Repeat mode (RADIANCE_OP_REPEAT): re-launches the device plan on the restored inputs and
      * byte-compares the two results, finding kernels that are not a function of their inputs,
      * which a host-vs-device comparison cannot detect. */
-    void  oracle_repeat(rad_op h, const IssuePlan& dip, int64_t seq, int n_opd);
+    bool  oracle_repeat(rad_op h, const IssuePlan& dip, int64_t seq, int n_opd);
     /* The reference library's host plan for (op, band): the band's own host plan when a reference
      * library won it, else one resolved from `registry_` on first use. Null when none exists. */
     const IssuePlan* oracle_reference(rad_op h, int band);
@@ -842,6 +858,15 @@ private:
     std::vector<int64_t> snap_off_, snap_lb_;
     std::vector<std::vector<uint8_t>> snap_done_;   /* [group][model layer] snapshotted */
     ResidencyTable* residency_ = nullptr;
+
+public:
+    /* --vision-tower-placement disk: a weight that had no address at load (its unit is read for
+     * each encode) gets one for the lifetime of that encode. The residency table carries it on
+     * every rank that has a mover; this is for a rank without one, which resolves the template. */
+    void set_weight_data(rad_weight w, void* p) {
+        if ((size_t)w < w_tmpl_.size()) w_tmpl_[w].data = p;
+    }
+private:
     OpStager*       stager_ = nullptr;
     bool            staging_ = false;     /* the stager armed for the pass being issued */
     int issue_body(rad_op h, const RadOperand* opd, int n_opd, int64_t n);
@@ -994,6 +1019,7 @@ private:
     std::vector<OpPlan>                 plans_;
     /* Ops not yet seen issued. flush_issued walks only these and drops each once it fires. */
     std::vector<uint32_t>               unflushed_;
+    bool                                issued_dirty_ = false;
     std::vector<int64_t>                band_table_;
     std::vector<IssuePlan>              issue_table_;
     /* Parameter lists (geometry plus `link_gate`) for the launches that take the gate. A deque,
@@ -1060,6 +1086,7 @@ private:
     std::atomic<int64_t> ar_calls_{0}, ar_bytes_{0};
     /* The traffic of the passes played from tapes (traffic() adds the library's own count). */
     std::atomic<int64_t> tr_to_[kTrafficRanks] = {}, tr_calls_[kTrafficRoutes] = {}, tr_bytes_[kTrafficRoutes] = {};
+    std::atomic<int64_t> tr_uncounted_{0};
     bool traffic_lib(LinkTraffic* out) const;
     std::atomic<int64_t> pc_played_{0}, pc_recorded_{0}, pc_audited_{0};
     std::atomic<int64_t> pc_unkeyed_{0}, pc_refused_{0}, pc_first_{0};

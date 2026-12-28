@@ -6,6 +6,7 @@
 using namespace sched_fake;
 
 #include "gen/driver.h"
+#include "gen/filter_driver.h"
 #include "gen/gen.h"
 
 #include <cmath>
@@ -708,6 +709,62 @@ TEST(a_long_prompt_is_cut_and_its_padding_sits_at_its_own_positions) {
     }
 }
 
+/* A request's shift_terminal replaces the decl's terminal stretch, 0 dropping it: Qwen-Image
+ * 2.1 Lightning is distilled on the base's dynamic shift without the base's 0.02 terminal. A
+ * fixed schedule is not shifted, so it refuses one. */
+TEST(a_request_shift_terminal_replaces_the_decls) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 16;
+    d.pad_multiple = 16;
+    d.pad_token = 99;
+    d.dyn_shift = 1; d.shift_exp = 1;
+    d.base_shift = 0.5; d.max_shift = 0.9; d.base_seq = 256; d.max_seq = 8192;
+    d.shift_terminal = 0.02;
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    auto mk = [](double terminal) {
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 64;
+        r->steps = 4;
+        r->shift_terminal = terminal;
+        r->pos.tokens = { 1, 2, 3 };
+        r->ticket = std::make_shared<gen::Ticket>();
+        return r;
+    };
+    auto sigmas = [&](double terminal) {
+        gen::Driver drv;
+        std::vector<float> s;
+        std::string why;
+        if (drv.init(prog, nullptr, { gen::Driver::RankIO{} }) != RAD_OK ||
+            drv.submit(mk(terminal), &why) != RAD_OK || !drv.next(0) || drv.done() != RAD_OK)
+            return s;
+        for (int step = 0; step < 4; ++step) {
+            const RadBatch* b = drv.next(1 + step);
+            if (!b || b->gen != RAD_GEN_PASS_DENOISE) return s;
+            s.push_back(b->gen_b->sigma[0]);
+            if (drv.done() != RAD_OK) return s;
+        }
+        s.push_back(0.0f);
+        return s;
+    };
+    CHECK(close_to(sigmas(-1.0), diffusers_sigmas(d, 4, 16), 2e-6));
+    RadGeneratorDecl lightning = d;
+    lightning.shift_terminal = 0;
+    CHECK(close_to(sigmas(0.0), diffusers_sigmas(lightning, 4, 16), 2e-6));
+    lightning.shift_terminal = 0.1;
+    CHECK(close_to(sigmas(0.1), diffusers_sigmas(lightning, 4, 16), 2e-6));
+    prog.gen_str.sigmas = { 1.0, 0.5 };
+    gen::Driver drv;
+    std::string why;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    CHECK_EQ(drv.submit(mk(0.0), &why), (int)RAD_E_INVAL);
+}
+
 /* `text_rows` refuses a prompt longer than it after the dropped prefix, though `cond_rows` has room
  * for it beside pictures the request does not carry. */
 TEST(a_prompt_past_text_rows_is_refused_not_cut) {
@@ -952,6 +1009,84 @@ TEST(conditioning_options_ride_in_the_cond_passes_the_generator_declared) {
     CHECK(has(said, "conditioning options 0x80"));
 }
 
+
+/* A flow model whose own schedule is not off a table (MOSS-Image's: shift 5, ending at 5/1004)
+ * runs it by default and ComfyUI's `simple` over 1000 timesteps when asked, the sigmas a
+ * few-step fine-tune distilled in ComfyUI was trained on; a scheduler it does not serve is
+ * refused. */
+TEST(a_flow_model_serves_simple_beside_its_own_schedule) {
+    Program prog;
+    prog.generator = decl_base();
+    RadGeneratorDecl& d = prog.generator;
+    d.layout = RAD_GEN_LAYOUT_JOINT_STEP;
+    d.cond_rows = 16;
+    d.pad_multiple = 16;
+    d.pad_token = 99;
+    d.shift = 5.0;
+    d.sigma_lower = 5.0 / 1004.0;
+    d.samplers = 1u << RAD_GEN_SAMPLER_EULER;
+    d.default_scheduler = RAD_GEN_SCHED_NORMAL;
+    prog.ctx.max_tok = 2048;
+    prog.ctx.max_seqs = 8;
+    prog.kv_groups.emplace_back();
+    auto mk = [](int32_t scheduler) {
+        auto r = std::make_unique<gen::Request>();
+        r->width = 64;
+        r->height = 64;
+        r->steps = 4;
+        r->scheduler = scheduler;
+        r->pos.tokens = { 1, 2, 3 };
+        r->ticket = std::make_shared<gen::Ticket>();
+        return r;
+    };
+    auto sigmas = [&](int32_t scheduler) {
+        gen::Driver drv;
+        std::vector<float> s;
+        std::string why;
+        if (drv.init(prog, nullptr, { gen::Driver::RankIO{} }) != RAD_OK ||
+            drv.submit(mk(scheduler), &why) != RAD_OK || !drv.next(0) || drv.done() != RAD_OK)
+            return s;
+        for (int step = 0; step < 4; ++step) {
+            const RadBatch* b = drv.next(1 + step);
+            if (!b || b->gen != RAD_GEN_PASS_DENOISE) return s;
+            s.push_back(b->gen_b->sigma[0]);
+            if (drv.done() != RAD_OK) return s;
+        }
+        return s;
+    };
+    CHECK(close_to(sigmas(RAD_GEN_SCHED_SIMPLE), { 1.0, 0.9375, 2.5 / 3.0, 0.625 }, 1e-6));
+    const std::vector<float> own = sigmas(RAD_GEN_SCHED_NORMAL);
+    REQUIRE_EQ(own.size(), (size_t)4);
+    CHECK_NEAR(own[3], 25.0 / 1024.0, 2e-6);
+    gen::Driver drv;
+    std::string why;
+    REQUIRE_EQ(drv.init(prog, nullptr, { gen::Driver::RankIO{} }), (int)RAD_OK);
+    CHECK_EQ(drv.submit(mk(RAD_GEN_SCHED_KARRAS), &why), (int)RAD_E_INVAL);
+}
+
+/* Under a dynamic shift (Qwen-Image 2.1's) `simple` and `beta` shift by the image's exp(mu), and
+ * `simple` leaves the terminal stretch to the model's own schedule unless the request names one. */
+TEST(comfyui_schedules_follow_a_dynamic_shift) {
+    RadGeneratorDecl d = decl_base();
+    d.dyn_shift = 1;
+    d.shift_exp = 1;
+    d.shift_empirical_mu = 0;
+    d.base_shift = 0.5;
+    d.max_shift = 0.9;
+    d.base_seq = 256;
+    d.max_seq = 8192;
+    const double e = std::exp(0.5 + 0.4 * (4096.0 - 256.0) / (8192.0 - 256.0));
+    CHECK_NEAR(gen::flow_shift(d, 4, 4096), e, 1e-12);
+    const std::vector<float> s = gen::schedule_flow_beta(d, 4, 4096);
+    REQUIRE_EQ(s.size(), (size_t)5);
+    CHECK_EQ(s[0], 1.0f);
+    CHECK_EQ(s[4], 0.0f);
+    const std::vector<int64_t> k = gen::beta_timesteps(4, 1000, 0.6, 0.6);
+    REQUIRE_EQ(k.size(), (size_t)4);
+    CHECK_EQ(k[1], (int64_t)823);
+    const double t = 824.0 / 1000.0;
+    CHECK_NEAR(s[1], e * t / (1.0 + (e - 1.0) * t), 1e-6);
+}
 
 /* A request with strength below 1 runs its steps over the end of a schedule of steps / strength
  * (ComfyUI's denoise) and its first step starts from its picture (RAD_GEN_F_INIT); a fixed
@@ -1431,8 +1566,8 @@ TEST(generator_waits_for_fleet_flex_kv_instead_of_refusing_prompt) {
     f.kv.free_sequence(1000);
 }
 
-/* Audit 53 (2cd21c5b): Driver::submit() must validate Pixels dimensions and bf16 buffer lengths
- * even when grounded_joint_ is false (preventing heap OOB memcpy during staging). */
+/* Driver::submit() must validate Pixels dimensions and bf16 buffer lengths even when
+ * grounded_joint_ is false (preventing heap OOB memcpy during staging). */
 TEST(submit_rejects_invalid_pixels_and_short_bf16_when_not_grounded_joint) {
     GenFixture f;
     f.build();
@@ -1602,6 +1737,168 @@ TEST(the_joint_layout_places_qwen_positions) {
     }
     CHECK_EQ(G->rope_f[1 * 16 + 4 + 3], 5.0f);        /* the picture's (1, 1) token */
     CHECK_OK(drv.done());
+}
+
+TEST(driver_validates_steps_strength_and_media_bounds_and_shutdown_releases_resources) {
+    GenFixture f;
+    f.build();
+    f.prog.encoder.modalities = RAD_MM_IMAGE;
+    f.prog.encoder.patch_dim = 4;
+    f.prog.ctx.max_enc_patches = 16;
+    f.prog.generator.cond_opts = RAD_GEN_COND_INPAINT | RAD_GEN_COND_INIT;
+    REQUIRE_OK(f.start());
+    std::string why;
+
+    /* Out-of-range steps are rejected. */
+    auto bad_neg = f.req(64, 64);
+    bad_neg->steps = -1;
+    CHECK(f.drv.submit(std::move(bad_neg), &why) < 0);
+    auto bad_big = f.req(64, 64);
+    bad_big->steps = 1001;
+    CHECK(f.drv.submit(std::move(bad_big), &why) < 0);
+
+    /* Extreme tiny strength that would overflow steps / strength is rejected. */
+    auto bad_str = f.req(64, 64);
+    bad_str->steps = 10;
+    bad_str->strength = 1e-6;
+    bad_str->inpaint = true;
+    bad_str->cond_opts = RAD_GEN_COND_INIT;
+    bad_str->inp_src.w = 64; bad_str->inp_src.h = 64; bad_str->inp_src.ch = 4;
+    bad_str->inp_src.bf16.assign(64 * 64 * 4, 0);
+    bad_str->inp_mask.assign(16, 1.0f);
+    CHECK(f.drv.submit(std::move(bad_str), &why) < 0);
+
+    /* Prompt media with a null item is rejected cleanly. */
+    auto null_mm = f.req(64, 64);
+    null_mm->pos.media = std::make_shared<mm::PromptMedia>();
+    null_mm->pos.media->items.push_back(mm::Placed{});
+    CHECK(f.drv.submit(std::move(null_mm), &why) < 0);
+
+    /* Multi-segment item exceeding max_refs + 2 fits R_ENCCU (sized by max_enc_patches). */
+    auto multi_seg = f.req(64, 64);
+    auto item = std::make_shared<mm::Item>();
+    item->kind = mm::Kind::Image;
+    item->grid_t = 6; item->grid_h = 1; item->grid_w = 1;
+    item->n_patch = 6;
+    item->patch_dim = 4;
+    item->n_seg = 6;
+    item->seg_rows = 1;
+    item->rows_h = 1; item->rows_w = 1;
+    item->pixels.assign(6 * 4, 0);
+    item->expand = { 700 };
+    item->seg_at = { 0 };
+    multi_seg->pos.tokens = { 1, 700, 2, 3 };
+    multi_seg->pos.n_drop = 1;
+    multi_seg->pos.media = std::make_shared<mm::PromptMedia>();
+    mm::Placed pl;
+    pl.item = item;
+    pl.tok = 1;
+    multi_seg->pos.media->items.push_back(pl);
+    multi_seg->pos.media->layout();
+    gen::Pixels ref_px;
+    ref_px.w = 32; ref_px.h = 32; ref_px.ch = 4;
+    ref_px.bf16.assign(32 * 32 * 4, 0);
+    multi_seg->refs.push_back(ref_px);
+    REQUIRE_OK(f.drv.submit(std::move(multi_seg), &why));
+    const RadBatch* b = f.drv.next(0);
+    REQUIRE(b != nullptr && b->gen == RAD_GEN_PASS_COND);
+    CHECK_EQ(b->enc_n_seg, (int64_t)6);
+    CHECK_EQ(b->enc_cu[6], (int32_t)6);
+    CHECK_OK(f.drv.done());
+
+    /* shutdown() releases queued/running jobs and frees KV sequences. */
+    f.drv.shutdown("done", RAD_E_STATE);
+    CHECK_EQ(f.drv.running(), (int64_t)0);
+    CHECK_EQ(f.drv.queued(), (int64_t)0);
+
+    /* Empirical mu with max_seq == base_seq == 0 must not compute 0/0 NaN. */
+    RadGeneratorDecl emp = decl_base();
+    emp.dyn_shift = 1;
+    emp.shift_empirical_mu = 1;
+    emp.shift_exp = 1;
+    emp.base_seq = emp.max_seq = 0;
+    const std::vector<float> sigs = gen::schedule(emp, {}, 4, 1024);
+    REQUIRE_EQ(sigs.size(), (size_t)5);
+    for (float v : sigs) CHECK(std::isfinite(v));
+
+    /* build_layout rejects overlapping media runs whose sum exceeds text tokens. */
+    gen::Branch br;
+    br.tokens = { 1, 700, 701, 2 };
+    br.n_drop = 1;
+    br.media = std::make_shared<mm::PromptMedia>();
+    mm::RopeLayout::Run r0; r0.tok = 1; r0.n = 2; r0.item = 0;
+    mm::RopeLayout::Run r1; r1.tok = 2; r1.n = 2; r1.item = 1;
+    br.media->rope.runs.push_back(r0);
+    br.media->rope.runs.push_back(r1);
+    gen::Layout lay;
+    CHECK_EQ(gen::build_layout(br, 4, { { 2, 4 }, { 2, 4 } }, &lay, &why), RAD_E_INVAL);
+}
+
+TEST(filter_driver_level_zero_overlap_hann_cache_and_shutdown) {
+    auto run_hann = [](int32_t overlap) {
+        Program prog;
+        prog.filter.scale = 1;
+        prog.filter.scales = 1u << 1;
+        prog.filter.tile = 4;
+        prog.filter.blend = RAD_FILTER_BLEND_HANN;
+        prog.filter.overlap = overlap;
+        prog.filter.levels = 0;
+        prog.filter.image_out = 1;
+        prog.filt_name = "hann_test";
+        gen::FilterDriver drv;
+        REQUIRE_OK(drv.init(prog, { gen::FilterDriver::RankIO{} }));
+        std::string why;
+
+        /* Model with levels == 0 must reject explicit level == 0. */
+        auto bad_lvl = std::make_unique<gen::FilterRequest>();
+        bad_lvl->picture.w = 4; bad_lvl->picture.h = 4;
+        bad_lvl->picture.rgba.assign(4 * 4 * 4, 255);
+        bad_lvl->level = 0;
+        bad_lvl->ticket = std::make_shared<gen::FilterTicket>();
+        CHECK_EQ(drv.submit(std::move(bad_lvl), &why), RAD_E_INVAL);
+
+        /* 8x8 picture across a 2x2 grid of 4x4 tiles, constant 0.5 output. */
+        auto req = std::make_unique<gen::FilterRequest>();
+        req->picture.w = 8; req->picture.h = 8;
+        req->picture.rgba.assign(8 * 8 * 4, 255);
+        req->ticket = std::make_shared<gen::FilterTicket>();
+        auto tk = req->ticket;
+        REQUIRE_OK(drv.submit(std::move(req), &why));
+        for (int step = 0; step < 32 && !tk->finished(); ++step) {
+            const RadBatch* b = drv.next(step);
+            REQUIRE(b != nullptr);
+            REQUIRE_EQ(drv.readbacks().size(), (size_t)1);
+            float* out = static_cast<float*>(drv.readbacks()[0].host);
+            std::fill_n(out, drv.readbacks()[0].bytes / 4, 0.5f);
+            REQUIRE_OK(drv.done());
+        }
+        REQUIRE(tk->finished());
+        CHECK_OK(tk->status());
+        const mm::FrameRGBA pic = tk->take_picture();
+        REQUIRE_EQ(pic.w, 8);
+        REQUIRE_EQ(pic.h, 8);
+        for (size_t i = 0; i < (size_t)(pic.w * pic.h); ++i) {
+            CHECK_EQ(pic.rgba[4 * i], (uint8_t)128);
+            CHECK_EQ(pic.rgba[4 * i + 1], (uint8_t)128);
+            CHECK_EQ(pic.rgba[4 * i + 2], (uint8_t)128);
+            CHECK_EQ(pic.rgba[4 * i + 3], (uint8_t)255);
+        }
+
+        /* shutdown() clears queued/running jobs. */
+        auto q = std::make_unique<gen::FilterRequest>();
+        q->picture.w = 4; q->picture.h = 4;
+        q->picture.rgba.assign(4 * 4 * 4, 255);
+        q->ticket = std::make_shared<gen::FilterTicket>();
+        auto qtk = q->ticket;
+        REQUIRE_OK(drv.submit(std::move(q), &why));
+        CHECK_EQ(drv.queued(), (int64_t)1);
+        drv.shutdown("stop", RAD_E_STATE);
+        CHECK_EQ(drv.queued(), (int64_t)0);
+        CHECK_EQ(drv.running(), (int64_t)0);
+        CHECK_EQ(qtk->status(), RAD_E_STATE);
+    };
+    run_hann(0);
+    run_hann(25);
 }
 
 RAD_TEST_MAIN()

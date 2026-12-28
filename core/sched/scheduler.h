@@ -93,6 +93,7 @@ struct SchedReq {
     void drafter_reset() {
         n_draft      = 0;
         draft_next   = 0;
+        draft_tree   = false;
         draft_suffix = false;
         suffix_hot   = false;
         conv_cursor  = 0;
@@ -158,6 +159,10 @@ struct SchedReq {
     /* Admission waited a step for a sequence's deferred release before cutting its restore
      * (Scheduler::admit_one); it waits once. */
     bool     restore_waited = false;
+    /* Lowest free-block count at which a hold_for_runners whole-restore check was declined;
+     * avoids repeating cache-evicting restore_plan() and full-prompt hashing on every decode step
+     * until free KV room actually grows or runners finish. */
+    int64_t  restore_wait_free = -1;
     /* That attempt's restore came back cut (SchedMetrics::prefix_restore_cuts, counted once the
      * admission happens). */
     bool     restore_cut = false;
@@ -192,7 +197,9 @@ struct SchedReq {
     bool     exporting = false;
     bool     export_copy = false;
     bool     export_snap_copy = false; /* final GPU snapshot copy queued in tier_tick() */
-    bool     export_busy() const { return export_copy || export_snap_copy; }
+    /* The window behind the end of this reply is still to be copied (Scheduler::ReplyDue). */
+    bool     reply_copy = false;
+    bool     export_busy() const { return export_copy || export_snap_copy || reply_copy; }
     uint32_t export_gen = 0;
     uint32_t export_copy_gen = 0;      /* generation that owns export_copy */
     uint32_t export_snap_gen = 0;      /* generation that owns export_snap_copy */
@@ -273,6 +280,11 @@ public:
     /* A draft batch could not be staged for one request (e.g. its state/KV ran out): fail just
      * that sequence with status/why, as a prefill build fault does, rather than the engine. */
     int      fail_request(uint64_t id, int status, const char* why);
+    /* Rows of a step in flight were lost (Ctx::ct_poll): fail every running request with `status` and
+     * `why` (a string literal; the sink keeps it), publishing nothing of theirs, and drop the
+     * prefix cache, which a request closed or preempted since may have been published to. Waiting and
+     * preempted requests start from their prompts and stay. Call before commit(). */
+    int      fail_running(int status, const char* why);
     Request* find(uint64_t id);
     /* Fail every request prefilling in the step just committed, with `why` for the client: a streamed
      * group's resolve latched overflow, so their selection tables no longer address the pool
@@ -710,6 +722,16 @@ public:
      * inside the step (RadArchProbe::ckpt_snap_ok) and the engine holds a stage for it. Set once
      * by the engine after init; false keeps every checkpoint at a chunk's end. */
     void    set_ckpt_inside(bool on) { ckpt_inside_ = on; builder_.set_ckpt_cut(on); }
+    /* --reply-snapshot. Set once by the engine after init. A request that finishes or is cancelled
+     * past its prompt is then due a window snapshot at `pos`, the last quantum boundary it computed,
+     * and holds its blocks until finish_reply_locked. The engine takes what is due before a step;
+     * the three _locked calls run in one locked(). */
+    struct ReplyDue { uint64_t id = 0; int64_t pos = 0; };
+    void    set_reply_snapshot(bool on) { reply_snap_ = on; }
+    bool    replies_due() const { return reply_due_.load(std::memory_order_acquire); }
+    std::vector<ReplyDue> take_replies_locked();
+    int32_t reserve_reply_locked(const ReplyDue& d);   /* the slot to copy into, -1 for none */
+    void    finish_reply_locked(const ReplyDue& d, int32_t slot);
     void    set_cvec_cast(CvecCastState* st) { builder_.set_cvec_cast(st); }
     /* Whether the step just planned leaves a prompt with at least the stager's smallest pass still
      * to prefill, so the next step most likely carries a chunk the stager arms for. */
@@ -871,8 +893,9 @@ private:
      * `out` (RAD_SCHED_MAX_SPEC entries). Returns its length, 0 for none. */
     int suffix_propose(SchedReq& s, int32_t* out, int* match = nullptr);
     /* The rows one sequence's chain verify may carry: 1 + RAD_SCHED_MAX_SPEC, or fewer when a
-     * gated-delta-net op keeps its state under the anchor form, whose replay records hold
-     * rad_gdn_anchor_tmax rows (abi/rad_gdn_anchor.h). Set by init() from the program's ops. */
+     * gated-delta-net or gated DeltaProduct op keeps its state under the anchor form, whose replay
+     * records hold rad_gdn_anchor_tmax (abi/rad_gdn_anchor.h) or rad_gdp_anchor_tmax rows
+     * (abi/rad_gdp_anchor.h). Set by init() from the program's ops. */
     int verify_rows_ = RAD_SCHED_MAX_SPEC + 1;
     /* The same lookup into `out` rather than s.draft, the match counted up to `match_cap`; never the
      * oracle's ids. For the hybrid, which must not touch a head's published proposal until it
@@ -961,9 +984,14 @@ private:
     std::atomic<int> n_export_due_{0};
     /* Ends that wait (the copy is done, the blocks were taken, the request closed). */
     void export_end(SchedReq& s);
+    /* --reply-snapshot */
+    bool reply_snap_ = false;
+    std::vector<ReplyDue> replies_;
+    std::atomic<bool> reply_due_{false};
+    int64_t reply_end(const SchedReq& s) const;
     /* Recently closed requests kept briefly so periodic observers (History::track_requests,
      * sampled at 1 Hz) read each finished request's exact final token counts and decode speed
-     * instead of its last live snapshot (issue #793). */
+     * instead of its last live snapshot. */
     struct DoneStat {
         int64_t closed_us = 0;
         ReqStat stat;

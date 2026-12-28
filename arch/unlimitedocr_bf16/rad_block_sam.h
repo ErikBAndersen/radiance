@@ -181,6 +181,7 @@ struct DeepEncoder {
     struct Tile {
         int64_t patch0 = 0, gw = 0, t = 0, n = 0, rowbase = 0;
         bool nl = false;
+        bool seg_nl = false;
     };
 
     template <typename G>
@@ -565,7 +566,7 @@ struct DeepEncoder {
         if (max_views40 > kBatchCap) max_views40 = kBatchCap;
         if (max_views64 < 1) max_views64 = 1;
         if (max_views40 < 1) max_views40 = 1;
-        b_out = decl_b(b, "v.out", RAD_BF16, {max_patches / kMerge, kNEmbd});
+        b_out = decl_b(b, "v.out", RAD_BF16, {max_patches / kMerge, kNEmbd}, RAD_BUF_PERSIST);
 
         /* The pass's shared constants, declared FIRST because they are issued first. Liveness is
          * computed over this op order, so an op declared after its readers leaves its buffer with
@@ -698,6 +699,7 @@ struct DeepEncoder {
                 tl.n      = n;
                 tl.rowbase = rowbase;
                 tl.nl     = nl && t == n - 1;
+                tl.seg_nl = nl;
                 tiles.push_back(tl);
             }
             pc += h * sw_;
@@ -1421,8 +1423,9 @@ void DeepEncoder::Tower<G>::batch(RadCtx* c, const RadBatch* batch, const Tile* 
     for (int64_t t = 0; t < nt; ++t) {
         const int64_t rowbase = tiles[t].rowbase;
         const int64_t tt = tiles[t].t, n = tiles[t].n;
+        const int64_t line_cols = n * kMap + (tiles[t].seg_nl ? 1 : 0);
         if (rad_memcpy_2d_async(po + (rowbase + tt * kMap) * DeepEncoder::kNEmbd * 2,
-                                (n * kMap + 1) * DeepEncoder::kNEmbd * 2,
+                                line_cols * DeepEncoder::kNEmbd * 2,
                                 proj + t * kMap * kMap * DeepEncoder::kNEmbd * 2,
                                 wbytes, wbytes, kMap, rad_stream(c)) < 0) {
             rad_step_fail(c, "unlimitedocr: the projected map of the DeepEncoder could not be "

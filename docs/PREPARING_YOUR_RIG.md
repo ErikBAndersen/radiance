@@ -171,7 +171,7 @@ journalctl -u gpu-tune -b --no-pager | tail -2       # -70mV, cap 210 W on both 
 
 ```sh
 git clone https://codeberg.org/StillDeadcode/radiance.git
-cp -r radiance/deploy/compose ~/radiance-compose && cd ~/radiance-compose
+cp -r radiance/deploy ~/radiance-deploy && cd ~/radiance-deploy/compose
 
 mkdir -p ~/models/rad
 curl -L -C - -o ~/models/rad/qwen3.8-next-flash-iqr-v4.rad \

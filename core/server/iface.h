@@ -190,9 +190,11 @@ public:
      * allocated), but it takes the scheduler's lock because a step may be inserting into the map. */
     virtual int64_t reset_prefix_cache() { return RAD_E_UNSUPPORTED; }
 
-    /* Live concurrency cap (`POST /admin/max-in-flight`, #667): 0 when not supported. */
+    /* Live concurrency cap (`POST /admin/max-in-flight`): 0 when not supported. */
     virtual int64_t max_in_flight() const { return 0; }
     virtual int     set_max_in_flight(int64_t) { return RAD_E_UNSUPPORTED; }
+    /* Model vocabulary width (embedding table rows, including padding): 0 when unknown. */
+    virtual int64_t n_vocab() const { return 0; }
 
     /* Forgets one stored conversation (DELETE /sessions): every row carrying `label`, or with
      * `id` nonzero the row of that engine id; `keep_tokens` leaves the chain's start standing.
@@ -845,10 +847,15 @@ struct VideoGenInfo {
      * request may carry (a video's own soundtrack counts with the video), and the encoders' bounds
      * the server fits media to; `max_enc_side` 0 means no video encoder, so no keyframes either. */
     int64_t max_ref_images = 0, max_ref_videos = 0, max_ref_audios = 0;
-    int64_t max_enc_frames = 0, max_enc_side = 0, max_enc_samples = 0, enc_ratio = 0;
+    int64_t max_enc_frames = 0, max_enc_side = 0, max_enc_image_side = 0, max_enc_samples = 0,
+            enc_ratio = 0;
     /* `steps` counts model evaluations rather than sigma grid points (RadVideoGenDecl form 1). */
     bool    step_evals = false;
     bool    unipc_only = false;
+    /* The samplers a request may name (1 << RAD_SAMPLER_*), and whether it may name a schedule
+     * (gen::VIDEO_SCHED_*) other than the model's own. */
+    uint32_t samplers = (1u << RAD_SAMPLER_EULER) | (1u << RAD_SAMPLER_RES_MULTISTEP);
+    bool    schedulers = false;
     /* Guidance (RadVideoGenDecl::guidance): the terms a request may name, their defaults and the
      * negative prompt a guided request gets when it names none. */
     bool    guidance = false;

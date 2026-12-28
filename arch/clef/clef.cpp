@@ -1,6 +1,6 @@
 /* clef.cpp -- Cloudflare's clef and clef-flash decision models (BF16, block FP8, and rotated int8
  * w8a8 in one multi-claim plugin): the Qwen3.5 trunk with ClefHead on the card
- * (arch/common/rad_block_clef.h), served on /v1/systemone. */
+ * (arch/clef/rad_block_clef.h), served on /v1/systemone. */
 #define RAD_ARCH_NO_EXPORTS 1
 #include "../qwen35_bf16/qwen35_bf16.cpp"
 #define QWEN35_NS      qwen35_clef_fp8
@@ -38,6 +38,27 @@ static int pick(const RadModelMeta* meta) {
     return VAR_BF16;
 }
 
+template <class ModelT, class DeclareFn>
+static int declare_one(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx,
+                       int slot, ClefHead& h, ModelT* models, DeclareFn&& decl_trunk) {
+    RAD_ARCH_TRY(decl_trunk(b, meta, ctx));
+    ModelT& m = models[slot];
+    m.op_logits_fill = clef_logits_fill(b, m.g, m.b_logits);
+    if (!m.op_logits_fill) return RAD_E_INVAL;
+    return h.declare(b, meta, ctx, m.nm, m.g, m.a_h.x, m.b_logits, m.w_lm_head, m.kv_full,
+                     (int)m.g.n_layer + 256);
+}
+
+template <class ModelT, class StepFn>
+static void step_one(RadCtx* c, const RadBatch* batch, int slot, ClefHead& h, ModelT* models,
+                     StepFn&& step_trunk) {
+    step_trunk(c, batch);
+    if (batch->enc || batch->draft_pass != 0) return;
+    ModelT& m = models[slot];
+    h.step_tokens(c, batch, m.a_h.x);
+    if (batch->n_out > 0) h.step_heads(c, batch, m.b_logits, m.w_lm_head);
+}
+
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
     const int slot = rad_build_slot(ctx);
@@ -53,63 +74,39 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     g_variant[slot] = v;
     ClefHead& h = g_head[slot];
     h = ClefHead{};
-    if (v == VAR_FP8) {
-        RAD_ARCH_TRY(qwen35_clef_fp8::declare(b, meta, ctx));
-        qwen35_clef_fp8::Model& m = qwen35_clef_fp8::g_model[slot];
-        m.op_logits_fill = clef_logits_fill(b, m.nm, m.g, m.b_logits);
-        if (!m.op_logits_fill) return RAD_E_INVAL;
-        return h.declare(b, meta, ctx, m.nm, m.g, m.a_h.x, m.b_logits, m.w_lm_head, m.kv_full,
-                         (int)m.g.n_layer + 256);
-    }
-    if (v == VAR_W8A8) {
-        RAD_ARCH_TRY(qwen35_clef_w8a8::declare(b, meta, ctx));
-        qwen35_clef_w8a8::Model& m = qwen35_clef_w8a8::g_model[slot];
-        m.op_logits_fill = clef_logits_fill(b, m.nm, m.g, m.b_logits);
-        if (!m.op_logits_fill) return RAD_E_INVAL;
-        return h.declare(b, meta, ctx, m.nm, m.g, m.a_h.x, m.b_logits, m.w_lm_head, m.kv_full,
-                         (int)m.g.n_layer + 256);
-    }
-    RAD_ARCH_TRY(qwen35_bf16::declare(b, meta, ctx));
-    qwen35_bf16::Model& m = qwen35_bf16::g_model[slot];
-    m.op_logits_fill = clef_logits_fill(b, m.nm, m.g, m.b_logits);
-    if (!m.op_logits_fill) return RAD_E_INVAL;
-    return h.declare(b, meta, ctx, m.nm, m.g, m.a_h.x, m.b_logits, m.w_lm_head, m.kv_full,
-                     (int)m.g.n_layer + 256);
+    if (v == VAR_FP8)
+        return declare_one(b, meta, ctx, slot, h, qwen35_clef_fp8::g_model, qwen35_clef_fp8::declare);
+    if (v == VAR_W8A8)
+        return declare_one(b, meta, ctx, slot, h, qwen35_clef_w8a8::g_model, qwen35_clef_w8a8::declare);
+    return declare_one(b, meta, ctx, slot, h, qwen35_bf16::g_model, qwen35_bf16::declare);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
     const int slot = rad_slot(c);
     ClefHead& h = g_head[slot];
     if (g_variant[slot] == VAR_FP8) {
-        qwen35_clef_fp8::step(c, batch);
-        if (batch->enc || batch->draft_pass != 0) return;
-        qwen35_clef_fp8::Model& m = qwen35_clef_fp8::g_model[slot];
-        h.step_tokens(c, batch, m.a_h.x);
-        if (batch->n_out > 0) h.step_heads(c, batch, m.b_logits, m.w_lm_head);
+        step_one(c, batch, slot, h, qwen35_clef_fp8::g_model, qwen35_clef_fp8::step);
         return;
     }
     if (g_variant[slot] == VAR_W8A8) {
-        qwen35_clef_w8a8::step(c, batch);
-        if (batch->enc || batch->draft_pass != 0) return;
-        qwen35_clef_w8a8::Model& m = qwen35_clef_w8a8::g_model[slot];
-        h.step_tokens(c, batch, m.a_h.x);
-        if (batch->n_out > 0) h.step_heads(c, batch, m.b_logits, m.w_lm_head);
+        step_one(c, batch, slot, h, qwen35_clef_w8a8::g_model, qwen35_clef_w8a8::step);
         return;
     }
-    qwen35_bf16::step(c, batch);
-    if (batch->enc || batch->draft_pass != 0) return;
-    qwen35_bf16::Model& m = qwen35_bf16::g_model[slot];
-    h.step_tokens(c, batch, m.a_h.x);
-    if (batch->n_out > 0) h.step_heads(c, batch, m.b_logits, m.w_lm_head);
+    step_one(c, batch, slot, h, qwen35_bf16::g_model, qwen35_bf16::step);
 }
 
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
-    switch (pick(meta)) {
-    case VAR_FP8:  return qwen35_clef_fp8::probe(meta, out);
-    case VAR_W8A8: return qwen35_clef_w8a8::probe(meta, out);
-    default:       break;
-    }
     if (!meta || !out) return RAD_E_INVAL;
+    switch (pick(meta)) {
+    case VAR_FP8:  RAD_ARCH_TRY(qwen35_clef_fp8::probe(meta, out)); break;
+    case VAR_W8A8: RAD_ARCH_TRY(qwen35_clef_w8a8::probe(meta, out)); break;
+    default:       RAD_ARCH_TRY(qwen35_bf16::probe(meta, out)); break;
+    }
+    /* A decision model runs no drafter, tree verify, or control vectors. */
+    out->draft_depth = 0;
+    out->draft_depth_fixed = 0;
+    out->tree_pays = 0;
+    out->control_vector_ok = 0;
     return RAD_OK;
 }
 

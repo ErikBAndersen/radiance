@@ -15,7 +15,10 @@ namespace rad {
 
 struct VramAsk {
     std::vector<int> cards;    /* the engine's cards, rank i on cards[i]; the claim is per card */
-    int64_t need = 0;          /* the fixed part: weights, arena, queues, one full-length context */
+    int64_t need = 0;          /* the fixed part: weights, arena, queues, one full-length context.
+                                * For dense layer_offload the static weights part is the placement
+                                * floor (resident layer bytes + staging ring/slab overhead within
+                                * host room), not the pre-placement statics the host will hold. */
     int64_t want = 0;          /* the most the engine can use: every expert, the cache's ceiling */
     /* The cache's terms, so a broker can price a token count: kv_fixed is state no context uses,
      * (kv_ceiling - kv_fixed) pages max_seqs x max_ctx tokens, and kv_one is the cache's part of
@@ -27,6 +30,13 @@ struct VramAsk {
     int64_t experts = 0;       /* the whole expert plane, 0 for a dense model */
     int64_t expert_floor = 0;  /* the experts the host pool cannot hold */
     bool extra_expert_room = false;  /* allow fixed expert budgets on the roomier ranks */
+
+    /* The on-card minimum of a model whose layers stream: a dense, KV-less generator under an
+     * explicit --placement layer_offload spills the tail of its layers to the host pool, so its
+     * `need` is not a hard floor and a broker may cap the claim to the card's usable VRAM when
+     * this floor fits (fleet.cpp). Model-level weights plus the staging ring. 0 for every other
+     * model, whose `need` is the floor. */
+    int64_t spill_floor = 0;
 };
 
 struct VramGrant {

@@ -31,7 +31,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <vector>
 
 namespace lq {
@@ -124,7 +123,7 @@ int awq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
     if (!err.H && w->importance) {
         err.diag = w->importance;
         std::fprintf(stderr, "libquant: awq: '%s' has no Hessian; the imatrix's diagonal stands "
-                             "in for it\n", w->name);
+                             "in for it\n", w->name ? w->name : "?");
     }
     const bool have = err.H || err.diag;
 
@@ -138,7 +137,8 @@ int awq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
 
     /* The sample: whole row blocks of the scale grid, evenly spread, so a candidate is quantised
      * exactly as the full weight will be. */
-    const int64_t unit = g.br > 0 ? g.br : N;
+    const int64_t rb = grid_row_block(g);
+    const int64_t unit = rb > 0 ? rb : N;
     const int64_t nunits = (N + unit - 1) / unit;
     const int64_t take = std::min<int64_t>(nunits, std::max<int64_t>(1, want / unit));
     std::vector<int64_t> pick;
@@ -155,7 +155,7 @@ int awq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
             mx = std::max(mx, s[(size_t)j]);
             mn = std::min(mn, s[(size_t)j]);
         }
-        const double norm = std::sqrt(mx * mn);
+        const double norm = std::sqrt(mx) * std::sqrt(mn);
         c->resize((size_t)K);
         for (int64_t j = 0; j < K; ++j) {
             float v = (float)(norm / s[(size_t)j]);
@@ -168,7 +168,8 @@ int awq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
     };
 
     /* Search the exponent. */
-    std::vector<float> c, best_c, scaled((size_t)(srows * K)), fake((size_t)(srows * K));
+    std::vector<float> c, best_c, scaled((size_t)(srows * K)), fake((size_t)(srows * K)), imp_k;
+    if (w->importance) imp_k.resize((size_t)K);
     colscales(0.0, &best_c);
     if (have) {
         double best = -1.0;
@@ -178,7 +179,11 @@ int awq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
             for (int64_t r = 0; r < srows; ++r)
                 for (int64_t j = 0; j < K; ++j)
                     scaled[(size_t)(r * K + j)] = ws[(size_t)(r * K + j)] / c[(size_t)j];
-            grid_fake(g, scaled.data(), srows, K, fake.data());
+            if (w->importance)
+                for (int64_t j = 0; j < K; ++j)
+                    imp_k[(size_t)j] = w->importance[j] * c[(size_t)j] * c[(size_t)j];
+            grid_fake(g, scaled.data(), srows, K, fake.data(),
+                      imp_k.empty() ? nullptr : imp_k.data());
             for (int64_t r = 0; r < srows; ++r)
                 for (int64_t j = 0; j < K; ++j) {
                     const size_t i = (size_t)(r * K + j);
@@ -187,18 +192,33 @@ int awq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
             const double e = err(fake.data(), srows);
             if (best < 0.0 || e < best) { best = e; best_k = k; best_c = c; }
         }
-        std::fprintf(stderr, "libquant: awq: '%s' alpha %.3f\n", w->name, (double)best_k / steps);
+        std::fprintf(stderr, "libquant: awq: '%s' alpha %.3f\n", w->name ? w->name : "?",
+                     (double)best_k / steps);
     }
 
     /* Scale the whole weight. */
     for (int64_t r = 0; r < N; ++r)
         for (int64_t j = 0; j < K; ++j) src[r * K + j] /= best_c[(size_t)j];
 
+    /* A column's importance in the scaled weight is its own times c_j^2, since its error grows by
+     * c_j when the reader multiplies the column back. */
+    std::vector<float> imp;
+    if (w->importance) {
+        imp.resize((size_t)K);
+        for (int64_t j = 0; j < K; ++j)
+            imp[(size_t)j] = w->importance[j] * best_c[(size_t)j] * best_c[(size_t)j];
+    }
+
     /* Clip search per block: quantise the clamped block and measure the error in original units
      * against H over the block's columns. */
     if (clip && have) {
         const int64_t br = g.br > 0 ? g.br : N, bc = g.bc > 0 ? g.bc : K;
         const int64_t nr = (N + br - 1) / br, nc = (K + bc - 1) / bc;
+        const int64_t br2 = g.br2 > 0 ? g.br2 : N, bc2 = g.bc2 > 0 ? g.bc2 : K;
+        const float resid = g.fwht ? 1.0f / (float)g.fwht : 1.0f;
+        const Scales base_sc = g.lv2
+                                   ? grid_scales(g, src, N, K, imp.empty() ? nullptr : imp.data())
+                                   : Scales{};
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
 #endif
@@ -206,6 +226,7 @@ int awq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
             const int64_t r0 = (kb / nc) * br, r1 = std::min(r0 + br, N);
             const int64_t c0 = (kb % nc) * bc, c1 = std::min(c0 + bc, K);
             const int64_t m = r1 - r0, n = c1 - c0;
+            const float* blk_imp = imp.empty() ? nullptr : imp.data() + c0;
             std::vector<float> blk((size_t)(m * n)), cl((size_t)(m * n)), dq((size_t)(m * n));
             float lo = 0.0f, hi = 0.0f;
             for (int64_t r = 0; r < m; ++r)
@@ -222,14 +243,35 @@ int awq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
                 const float f = 1.0f - 0.05f * (float)i;
                 const float l = g.asym ? lo * f : -amax * f, h = g.asym ? hi * f : amax * f;
                 for (size_t t = 0; t < cl.size(); ++t) cl[t] = std::min(std::max(blk[t], l), h);
-                const BlockScale b = grid_block_scale(g, cl.data(), n, 0, m, 0, n);
-                double e = 0.0;
-                for (int64_t r = 0; r < m; ++r) {
+                BlockScale b = grid_block_scale(g, cl.data(), n, 0, m, 0, n, blk_imp);
+                if (g.lv2) {
+                    const size_t k2 = (size_t)((r0 / br2) * base_sc.nc2 + (c0 / bc2));
+                    const float t2 = base_sc.s2[k2] / resid;
+                    const float qr = std::min(std::max(b.s / t2, -g.l1max), g.l1max);
+                    float l1;
+                    if (g.l1_int) {
+                        int ci = clampi(round_away(qr), g.l1_lo, g.l1_hi);
+                        if (ci == 0 && b.s != 0.0f)
+                            ci = clampi(qr < 0.0f ? -1 : 1, g.l1_lo, g.l1_hi);
+                        l1 = (float)ci;
+                    } else {
+                        l1 = b.s != 0.0f ? round_nz(g.scale_dt, qr) : 0.0f;
+                    }
+                    b.stored = l1;
+                    b.s = l1 * t2;
+                    if (b.s == 0.0f) b.s = t2;
+                    b.inv = 1.0f / b.s;
+                    b.inv_d = 1.0 / (double)b.s;
+                    if (g.asym) b.zero = clampi(round_away(-b.lo / b.s), 0, g.qmax);
+                }
+                for (int64_t r = 0; r < m; ++r)
                     for (int64_t j = 0; j < n; ++j) {
                         const size_t t = (size_t)(r * n + j);
                         dq[t] = (grid_decode(g, b, grid_code(g, b, cl[t])) - blk[t]) *
                                 best_c[(size_t)(c0 + j)];
                     }
+                double e = 0.0;
+                for (int64_t r = 0; r < m; ++r) {
                     const float* d = dq.data() + r * n;
                     if (err.H) {
                         for (int64_t x = 0; x < n; ++x) {
@@ -254,15 +296,7 @@ int awq_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src
         }
     }
 
-    /* Quantise the scaled, clipped weight, then store the column scales. A column's importance in
-     * the scaled weight is its own times c_j^2, since its error grows by c_j when the reader
-     * multiplies the column back. */
-    std::vector<float> imp;
-    if (w->importance) {
-        imp.resize((size_t)K);
-        for (int64_t j = 0; j < K; ++j)
-            imp[(size_t)j] = w->importance[j] * best_c[(size_t)j] * best_c[(size_t)j];
-    }
+    /* Quantise the scaled, clipped weight, then store the column scales. */
     st = grid_rtn(g, src, 0, N, K, grid_planes(g, K, planes), imp.empty() ? nullptr : imp.data());
     if (st != RAD_OK) return st;
     const int cp = grid_encoding(g).n_planes;

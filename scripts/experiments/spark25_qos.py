@@ -128,7 +128,8 @@ def main():
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     served = "spark-qos-" + uuid.uuid4().hex
-    command = [str(radiance), "--model", str(model), "--radiance-home", str(home),
+    flags_wrapper = str(Path(__file__).resolve().parents[1] / "radiance-flags")
+    command = [flags_wrapper, str(radiance), "--model", str(model), "--radiance-home", str(home),
                "--kernels", args.kernels, "--host", "127.0.0.1", "--port", str(port),
                "--served-model-name", served, "--tp", str(args.tp), "--kv-cache-dtype", "bf16",
                "--max-num-seqs", str(max(concurrencies)), "--max-model-len", str(args.max_model_len),
@@ -158,62 +159,61 @@ def main():
     env = os.environ.copy()
     env.pop("HF_TOKEN", None)
     # Exclusive create refuses existing files and symlinks, including symlinks to inputs.
-    server_log = (out / "server.log").open("x+")
-    proc = subprocess.Popen(command, env=env, stdout=server_log, stderr=subprocess.STDOUT)
-    url = f"http://127.0.0.1:{port}"
-    try:
-        deadline = time.monotonic() + 240
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(f"Radiance exited before readiness; see {out / 'server.log'}")
-            try:
-                with urllib.request.urlopen(url + "/health", timeout=1):
-                    break
-            except (OSError, urllib.error.URLError):
-                time.sleep(0.2)
-        else:
-            raise TimeoutError(f"Radiance did not become ready; see {out / 'server.log'}")
-
-        verify_server(url, served, proc)
-        for concurrency in concurrencies:
-            samples = []
-            started = time.perf_counter()
-            with ThreadPoolExecutor(max_workers=concurrency) as pool:
-                for repeat in range(args.repeats):
-                    for base in range(0, args.requests, concurrency):
-                        prompts_for_batch = [prompts[(repeat * args.requests + base + i) % len(prompts)]
-                                             for i in range(min(concurrency, args.requests - base))]
-                        futures = [pool.submit(request, url, served, item["prompt"],
-                                               args.max_tokens, args.timeout)
-                                   for item in prompts_for_batch]
-                        samples.extend(f.result() for f in futures)
-            wall = time.perf_counter() - started
-            latencies = [x["seconds"] for x in samples]
-            generated = sum(x["completion_tokens"] for x in samples)
-            if (len(samples) != args.requests * args.repeats or
-                    generated != args.requests * args.repeats * args.max_tokens or
-                    not math.isfinite(wall) or wall <= 0):
-                raise ValueError("QoS measurement did not complete the expected work")
-            summary = {"requests": len(samples), "wall_seconds": wall,
-                       "latency_seconds": {"p50": quantile(latencies, 0.50),
-                                           "p95": quantile(latencies, 0.95),
-                                           "max": max(latencies, default=0.0)},
-                       "generated_tokens": generated,
-                       "aggregate_completion_tokens_per_second": generated / wall if wall else 0.0,
-                       "samples": samples}
-            verify_server(url, served, proc)
-            receipt["results"][str(concurrency)] = summary
-            print(f"concurrency={concurrency} requests={len(samples)} p50={summary['latency_seconds']['p50']:.3f}s "
-                  f"p95={summary['latency_seconds']['p95']:.3f}s max={summary['latency_seconds']['max']:.3f}s "
-                  f"aggregate={summary['aggregate_completion_tokens_per_second']:.2f} tok/s")
-    finally:
-        proc.terminate()
+    with (out / "server.log").open("x+") as server_log:
+        proc = subprocess.Popen(command, env=env, stdout=server_log, stderr=subprocess.STDOUT)
+        url = f"http://127.0.0.1:{port}"
         try:
-            proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-        server_log.close()
+            deadline = time.monotonic() + 240
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f"Radiance exited before readiness; see {out / 'server.log'}")
+                try:
+                    with urllib.request.urlopen(url + "/health", timeout=1):
+                        break
+                except (OSError, urllib.error.URLError):
+                    time.sleep(0.2)
+            else:
+                raise TimeoutError(f"Radiance did not become ready; see {out / 'server.log'}")
+
+            verify_server(url, served, proc)
+            for concurrency in concurrencies:
+                samples = []
+                started = time.perf_counter()
+                with ThreadPoolExecutor(max_workers=concurrency) as pool:
+                    for repeat in range(args.repeats):
+                        for base in range(0, args.requests, concurrency):
+                            prompts_for_batch = [prompts[(repeat * args.requests + base + i) % len(prompts)]
+                                                 for i in range(min(concurrency, args.requests - base))]
+                            futures = [pool.submit(request, url, served, item["prompt"],
+                                                   args.max_tokens, args.timeout)
+                                       for item in prompts_for_batch]
+                            samples.extend(f.result() for f in futures)
+                wall = time.perf_counter() - started
+                latencies = [x["seconds"] for x in samples]
+                generated = sum(x["completion_tokens"] for x in samples)
+                if (len(samples) != args.requests * args.repeats or
+                        generated != args.requests * args.repeats * args.max_tokens or
+                        not math.isfinite(wall) or wall <= 0):
+                    raise ValueError("QoS measurement did not complete the expected work")
+                summary = {"requests": len(samples), "wall_seconds": wall,
+                           "latency_seconds": {"p50": quantile(latencies, 0.50),
+                                               "p95": quantile(latencies, 0.95),
+                                               "max": max(latencies, default=0.0)},
+                           "generated_tokens": generated,
+                           "aggregate_completion_tokens_per_second": generated / wall if wall else 0.0,
+                           "samples": samples}
+                verify_server(url, served, proc)
+                receipt["results"][str(concurrency)] = summary
+                print(f"concurrency={concurrency} requests={len(samples)} p50={summary['latency_seconds']['p50']:.3f}s "
+                      f"p95={summary['latency_seconds']['p95']:.3f}s max={summary['latency_seconds']['max']:.3f}s "
+                      f"aggregate={summary['aggregate_completion_tokens_per_second']:.2f} tok/s")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
     if (plugin_hashes(home) != plugins or sha256(radiance) != receipt["radiance_sha256"] or
             sha256(model) != receipt["model_sha256"] or sha256(prompt_path) != prompt_hash):
         raise ValueError("runtime, model, prompt file or plugin inventory changed during the measurement")

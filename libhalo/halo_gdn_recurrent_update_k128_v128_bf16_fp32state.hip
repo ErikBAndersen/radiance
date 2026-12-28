@@ -278,7 +278,8 @@ __device__ __forceinline__ void halo_gdn_recurrent_update_kernel_body(const unsi
   __shared__ float spart[STG ? RU_TMAX * 4 : 1];   // per (token, half): sum q^2, sum k^2
   __shared__ float sscl [STG ? RU_TMAX * 2 : 1];   // per token: the two closed scales
   const int n = blockIdx.x, hv = blockIdx.y;
-  const int bos = cu[n], T = cu[n + 1] - bos;
+  const int bos = cu[n], rawT = cu[n + 1] - bos;
+  const int T = CV ? min(rawT, RU_CVT) : ((STG || ANC) ? min(rawT, RU_TMAX) : rawT);
   // With ANC, T == 0 is valid: it folds the previous step's accepted prefix into the anchor before
   // something else reads the state cache. Without ANC there is nothing to do.
   const bool empty = (T <= 0);
@@ -323,7 +324,7 @@ __device__ __forceinline__ void halo_gdn_recurrent_update_kernel_body(const unsi
       // A negative slot is padding: every workgroup of the sequence leaves here, so none arrives
       // on the counter.
       if (cslot < 0) return;
-      const int off = naccept ? naccept[n] - 1 : 0;
+      const int off = (naccept && naccept[n] > 0) ? naccept[n] - 1 : 0;
       const int ca = tid < RU_K ? hk * RU_K + tid : (Hg + hk) * RU_K + (tid - RU_K);
       const int cb = (2 * Hg + hv) * RU_V + tid;
       const unsigned short* xr = cv.x + (size_t)bos * cv.xpitch;
@@ -441,7 +442,8 @@ __device__ __forceinline__ void halo_gdn_recurrent_update_kernel_body(const unsi
   }
 
   if (ANC) {
-    for (int t = 0; t < nacc; ++t) {
+    const int nrep = min(nacc, RU_TMAX);
+    for (int t = 0; t < nrep; ++t) {
       const ST* f = fr + (size_t)t * RU_FSTR;
       float kk[RU_HK];
 #pragma unroll
@@ -920,7 +922,8 @@ static int ru_update_launch(
   // (indices_width tokens of RU_FSTR) must fit in one head's slice of a slot. Keep these before
   // the staged path, which returns early and is the shipped anchor path.
   if (anc && (indices_width < 6 || indices_width > RU_TMAX)) return -4;
-  if (anc && (long)indices_width * RU_FSTR > state_head_stride) return -3;
+  if (anc && ((long)indices_width * RU_FSTR > state_head_stride ||
+              (RU_ANC_MARK && (long)RU_MARK_OFF >= state_head_stride))) return -3;
   if (ab_is_bf16 && !nm0 && vs == 1 && indices_width <= RU_TMAX) {
 #define RU_PICKSTG2(ANCC, SDTC)                                                               \
   do { if (nt) RU_LAUNCH(1, 0, 1, 1, ANCC, 1, SDTC);                                          \
@@ -998,8 +1001,9 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                                     int H, int Hg, float scale, float thr, int state_fp16,
                                     RadStream stream, int oq_i8, bool anc, bool chain = false) {
   if (sidx_width < 1) return RAD_E_SHAPE;
-  if (anc && sidx_width < 6) return RAD_E_SHAPE;
-  if (anc && (long)sidx_width * RU_FSTR > st_head) return RAD_E_SHAPE;
+  if (anc && (sidx_width < 6 || sidx_width > RU_TMAX)) return RAD_E_SHAPE;
+  if (anc && ((long)sidx_width * RU_FSTR > st_head ||
+              (RU_ANC_MARK && (long)RU_MARK_OFF >= st_head))) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long slots_written = anc ? 1 : (long)sidx_width;
   const long flood = (long)N * slots_written * st_slot * (sdt ? 2 : 4);

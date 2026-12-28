@@ -24,7 +24,7 @@ __global__ void validate_cu(const int* x, int64_t stride, int M, int extra, int 
     const int64_t b = x[(int64_t)s * stride], e = x[(int64_t)(s + 1) * stride];
     ok = ok && b >= 0 && e > b && e <= M && e - b <= limit;
   }
-  if (!ok) __builtin_trap();
+  if (!ok) return;
   *valid = 1;
 }
 
@@ -45,7 +45,7 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
   for (int t = 0; t < D / 16; ++t) {
     typename BF::frag f;
     for (int e = 0; e < 8; ++e)
-      f[e] = __builtin_bit_cast(__bf16, q[(int64_t)qr * ql + head * D + t * 16 + h * 8 + e]);
+      BF::set(f, e, __builtin_bit_cast(__bf16, q[(int64_t)qr * ql + head * D + t * 16 + h * 8 + e]));
     qf[t] = f;
   }
   __shared__ uint16_t sv[D][24];
@@ -71,7 +71,7 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
           typename BF::frag f;
           const int kr = min(kb + c, end - 1);
           for (int e = 0; e < 8; ++e)
-            f[e] = __builtin_bit_cast(__bf16, k[(int64_t)kr * kl + kh * D + t * 16 + h * 8 + e]);
+            BF::set(f, e, __builtin_bit_cast(__bf16, k[(int64_t)kr * kl + kh * D + t * 16 + h * 8 + e]));
           s = BF::wmma(f, qf[t], s);
         }
       }
@@ -112,11 +112,11 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
       __syncthreads();
       typename BF::frag pf;
       for (int e = 0; e < 8; ++e)
-        pf[e] = __builtin_bit_cast(__bf16, f32_to_bf16(p[e] / denom));
+        BF::set(pf, e, __builtin_bit_cast(__bf16, f32_to_bf16(p[e] / denom)));
       for (int t = 0; t < D / 16; ++t) {
         typename BF::frag vf;
         for (int e = 0; e < 8; ++e)
-          vf[e] = __builtin_bit_cast(__bf16, sv[t * 16 + c][h * 8 + e]);
+          BF::set(vf, e, __builtin_bit_cast(__bf16, sv[t * 16 + c][h * 8 + e]));
         acc[t] = BF::wmma(vf, pf, acc[t]);
       }
       __syncthreads();
@@ -155,6 +155,11 @@ extern "C" int r4d_embed_attn_h64_wmma_launch(
     const int* cu, int64_t cu_stride, int heads, int gqa, int num_seqs, int max_seqlen,
     float scale, int64_t q_ld, int64_t k_ld, int64_t v_ld, int64_t o_ld,
     const int* valid, RadStream stream);
+extern "C" int r4d_embed_attn_h128_wmma_launch(
+    const void* q, const void* k, const void* v, void* o,
+    const int* cu, int64_t cu_stride, int heads, int gqa, int num_seqs, int max_seqlen,
+    float scale, int64_t q_ld, int64_t k_ld, int64_t v_ld, int64_t o_ld,
+    const int* valid, RadStream stream);
 
 extern "C" int64_t r4d_nemotron_scratch(const RadArgs*) {
   return 4;
@@ -187,20 +192,23 @@ extern "C" int r4d_rad_embed_attn(const RadArgs* a, RadStream stream) {
                      (uint16_t*)o.data, (const int*)cu.data, cu.stride[0], (int)M, (int)H, (int)G, \
                      q.stride[0], k.stride[0], v.stride[0], o.stride[0], sc,                       \
                      (const int*)a->scratch)
-  if (D == 64) {
-    const uintptr_t ptr_align =
-        (uintptr_t)q.data | (uintptr_t)k.data | (uintptr_t)v.data | (uintptr_t)o.data;
-    const int64_t ld_align = q.stride[0] | k.stride[0] | v.stride[0] | o.stride[0];
-    if ((ptr_align & 15u) == 0 && (ld_align & 7) == 0) {
+  const uintptr_t ptr_align =
+      (uintptr_t)q.data | (uintptr_t)k.data | (uintptr_t)v.data | (uintptr_t)o.data;
+  const int64_t ld_align = q.stride[0] | k.stride[0] | v.stride[0] | o.stride[0];
+  if ((ptr_align & 15u) == 0 && (ld_align & 7) == 0) {
+    if (D == 64) {
       return r4d_embed_attn_h64_wmma_launch(
           q.data, k.data, v.data, o.data, (const int*)cu.data, cu.stride[0], (int)H, (int)G,
           (int)S, (int)limit, sc, q.stride[0], k.stride[0], v.stride[0], o.stride[0],
           (const int*)a->scratch, stream);
     }
-    LAUNCH(64);
-  } else {
-    LAUNCH(128);
+    return r4d_embed_attn_h128_wmma_launch(
+        q.data, k.data, v.data, o.data, (const int*)cu.data, cu.stride[0], (int)H, (int)G,
+        (int)S, (int)limit, sc, q.stride[0], k.stride[0], v.stride[0], o.stride[0],
+        (const int*)a->scratch, stream);
   }
+  if (D == 64) LAUNCH(64);
+  else         LAUNCH(128);
 #undef LAUNCH
   return finish();
 }

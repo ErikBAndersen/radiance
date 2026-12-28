@@ -13,7 +13,6 @@
 #include "util/json.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <limits>
 

@@ -283,7 +283,11 @@ template <uint32_t PITCH, uint32_t ND>
 __device__ __forceinline__ void moeq_stage_i8(uint16_t* __restrict__ lds, uint32_t row, uint32_t k0,
                                               const uint32_t (&w)[ND]) {
     static_assert(ND == 4 || ND == 8, "sixteen or thirty-two elements");
+#if defined(RAD_HIP_STRICT_BUILTINS)
+    typedef _Float16 v2hf __attribute__((ext_vector_type(2)));
+#else
     typedef __fp16 v2hf __attribute__((ext_vector_type(2)));
+#endif
     uint16_t* p = lds + (size_t)row * (PITCH / 2u) + k0;
 #pragma unroll
     for (uint32_t i = 0; i < ND / 4u; ++i) {

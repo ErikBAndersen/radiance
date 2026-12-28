@@ -44,6 +44,7 @@ void RadFile::close() {
     aux_vocab_ = VocabSection{};
     groups_.clear();
     by_name_.clear();
+    keep_.clear();
     path_.clear();
 }
 
@@ -131,10 +132,13 @@ int64_t RadFile::keep_cached(const void* p, int64_t n) {
 void RadFile::drop_blob_cache() const {
     if (!base_ || !hdr_ || fd_ < 0) return;
     const int64_t tables = (int64_t)hdr_->data_off < size_ ? (int64_t)hdr_->data_off : size_;
-    if (tables >= size_) return;
+    int64_t blob_end = std::min(size_, (int64_t)(hdr_->data_off + hdr_->data_bytes));
+    /* Never evict a page shared with tail tables appended past the blob. */
+    if (blob_end < size_) blob_end &= ~(int64_t)4095;
+    if (tables >= blob_end) return;
     /* Unmap first, then drop the cache: the kernel cannot drop a page still mapped here. Only the
      * ranges that are not kept (keep_cached); with none kept this is the whole blob. */
-    for (const auto& r : rad_keep_complement(tables, size_, keep_)) {
+    for (const auto& r : rad_keep_complement(tables, blob_end, keep_)) {
         ::madvise(base_ + r.first, (size_t)r.second, MADV_DONTNEED);
         ::posix_fadvise(fd_, (off_t)r.first, (off_t)r.second, POSIX_FADV_DONTNEED);
     }
@@ -324,11 +328,12 @@ int RadFile::validate() {
     }
 
     /* Refuse an encoding the core cannot read here, by index, rather than pass it to a layout
-     * hook. rad_enc_valid() checks the whole struct: roles, chains, plane kinds, core dtypes. */
+     * hook. Check NUL termination on every fixed string before handing the struct to rad_enc_valid. */
     for (uint64_t i = 0; i < hdr_->enc_count; ++i) {
         RadEncoding e;
         std::memcpy(&e, &encs_[i], sizeof e);
-        if (e.scheme[RAD_ENC_STR - 1] || e.transform[RAD_ENC_STR - 1] || !rad_enc_valid(&e)) {
+        if (e.n_planes < 1 || e.n_planes > RAD_ENC_MAX_PLANES ||
+            e.scheme[RAD_ENC_STR - 1] || e.transform[RAD_ENC_STR - 1]) {
             RAD_ERR("%s: encoding %llu is not one the core can read", path_.c_str(),
                     (unsigned long long)i);
             return RAD_E_FORMAT;
@@ -339,6 +344,11 @@ int RadFile::validate() {
                         (unsigned long long)i, k);
                 return RAD_E_FORMAT;
             }
+        if (!rad_enc_valid(&e)) {
+            RAD_ERR("%s: encoding %llu is not one the core can read", path_.c_str(),
+                    (unsigned long long)i);
+            return RAD_E_FORMAT;
+        }
     }
 
     for (uint64_t i = 0; i < hdr_->dir_count; ++i) {
@@ -612,7 +622,7 @@ int RadFile::index_experts() {
                     if (a.shape[d] != b.shape[d]) return false;
                 return true;
             };
-            bool same_run = e_id > 0 && j + (size_t)g.n_slot <= n;
+            bool same_run = e_id > 0 && j + (int64_t)g.n_slot <= n;
             if (same_run)
                 for (int32_t s = 0; s < g.n_slot && same_run; ++s)
                     same_run = dir_[j + s].enc == dir_[j - g.n_slot + s].enc &&
@@ -756,6 +766,10 @@ int RadWriter::begin(const char* path) {
         return RAD_E_IO;
     }
 
+    seen_expert_layers_.clear();
+    cur_layer_ = cur_expert_ = grp_layer_ = -2;
+    grp_n_slot_ = grp_slot_seen_ = grp_n_expert_ = 0;
+    grp_prev_end_ = 0;
     began_ = true;
     resume_ = false;
     return RAD_OK;
@@ -789,6 +803,10 @@ int RadWriter::begin_resume(const char* path) {
         return RAD_E_IO;
     }
 
+    seen_expert_layers_.clear();
+    cur_layer_ = cur_expert_ = grp_layer_ = -2;
+    grp_n_slot_ = grp_slot_seen_ = grp_n_expert_ = 0;
+    grp_prev_end_ = 0;
     began_ = true;
     resume_ = true;
     return RAD_OK;
@@ -835,6 +853,7 @@ void RadWriter::abort_keep() {
 }
 
 void RadWriter::abort() {
+    if (!began_) return;
     if (append_) {
         /* The file is the caller's container: restore its header (a no-op unless finish_append()
          * failed in that write) and truncate the tail. */
@@ -967,6 +986,10 @@ int RadWriter::begin_append(const char* path, const RadFile& old) {
     }
     kept_expert_layers_.clear();
     new_expert_layers_.clear();
+    seen_expert_layers_.clear();
+    cur_layer_ = cur_expert_ = grp_layer_ = -2;
+    grp_n_slot_ = grp_slot_seen_ = grp_n_expert_ = 0;
+    grp_prev_end_ = 0;
     append_ = true;
     began_  = true;
     return RAD_OK;
@@ -978,13 +1001,30 @@ int64_t RadWriter::add_existing(const Weight& w, const RadFile& old, const RadFi
         RAD_ERR("'%s': the container already holds a weight of this name", w.name.c_str());
         return RAD_E_INVAL;
     }
-    if (w.expert >= 0) {
-        if (new_expert_layers_.count(w.layer)) {
-            RAD_ERR("'%s' is layer %d's expert %d, kept where it is, and this run writes other "
-                    "experts of that layer past the end: a layer is kept whole or written whole.",
-                    w.name.c_str(), w.layer, w.expert);
+    if (w.expert >= 0 && new_expert_layers_.count(w.layer)) {
+        RAD_ERR("'%s' is layer %d's expert %d, kept where it is, and this run writes other "
+                "experts of that layer past the end: a layer is kept whole or written whole.",
+                w.name.c_str(), w.layer, w.expert);
+        return RAD_E_INVAL;
+    }
+    if (w.expert < 0) {
+        const int st = check_unit_invariant(w, 0, 0);
+        if (st < 0) return st;
+    } else {
+        if (grp_layer_ != -2 && grp_n_expert_ >= 2 && grp_slot_seen_ != grp_n_slot_) {
+            RAD_ERR("'%s': layer %d expert %d has %d slots where expert 0 has %d.",
+                    w.name.c_str(), grp_layer_, grp_n_expert_ - 1, grp_slot_seen_, grp_n_slot_);
             return RAD_E_INVAL;
         }
+        if (seen_expert_layers_.count(w.layer) && !(cur_layer_ == w.layer && cur_expert_ >= 0)) {
+            RAD_ERR("'%s': layer %d's experts are not contiguous in the directory",
+                    w.name.c_str(), w.layer);
+            return RAD_E_INVAL;
+        }
+        grp_layer_  = -2;
+        cur_layer_  = w.layer;
+        cur_expert_ = w.expert;
+        seen_expert_layers_.insert(w.layer);
         kept_expert_layers_.insert(w.layer);
     }
     /* Bytes and encoding are the old entry's; provenance and movement group are the caller's. */
@@ -1071,53 +1111,83 @@ void RadWriter::add_profile(int32_t layer, int32_t expert, float share) {
 /* Movement-unit bookkeeping. A unit is a (layer, expert) pair for a routed expert (its gate/up/down
  * slots adjacent, since an expert is the unit of transfer) and one weight for everything else. */
 int RadWriter::check_unit_invariant(const Weight& w, uint64_t off, uint64_t bytes) {
-    const bool new_unit = (w.layer != cur_layer_ || w.expert != cur_expert_);
-    if (new_unit) { cur_layer_ = w.layer; cur_expert_ = w.expert; }
+    int32_t  next_cur_layer     = cur_layer_;
+    int32_t  next_cur_expert    = cur_expert_;
+    int32_t  next_grp_layer     = grp_layer_;
+    int32_t  next_grp_n_slot    = grp_n_slot_;
+    int32_t  next_grp_slot_seen = grp_slot_seen_;
+    int32_t  next_grp_n_expert  = grp_n_expert_;
+    uint64_t next_grp_prev_end  = grp_prev_end_;
 
-    if (w.expert < 0) { grp_layer_ = -2; return RAD_OK; }
+    const bool new_unit = (w.layer != next_cur_layer || w.expert != next_cur_expert);
+    if (new_unit) { next_cur_layer = w.layer; next_cur_expert = w.expert; }
 
-    if (w.layer != grp_layer_) {
+    /* Closing an active expert run: verify its last expert carried expert 0's slot count. */
+    if (next_grp_layer != -2 && (w.expert < 0 || w.layer != next_grp_layer) &&
+        next_grp_n_expert >= 2 && next_grp_slot_seen != next_grp_n_slot) {
+        RAD_ERR("'%s': layer %d expert %d has %d slots where expert 0 has %d.",
+                w.name.c_str(), next_grp_layer, next_grp_n_expert - 1, next_grp_slot_seen,
+                next_grp_n_slot);
+        return RAD_E_INVAL;
+    }
+
+    if (w.expert < 0) {
+        cur_layer_  = next_cur_layer;
+        cur_expert_ = next_cur_expert;
+        grp_layer_  = -2;
+        return RAD_OK;
+    }
+
+    bool new_layer = false;
+    if (w.layer != next_grp_layer) {
+        if (seen_expert_layers_.count(w.layer)) {
+            RAD_ERR("'%s': layer %d's experts are not contiguous in the directory",
+                    w.name.c_str(), w.layer);
+            return RAD_E_INVAL;
+        }
         if (w.expert != 0) {
             RAD_ERR("'%s': layer %d's experts start at %d. A layer's experts must be written "
                     "0..n-1 consecutively, or the directory cannot tell one layer's run from "
                     "another's.", w.name.c_str(), w.layer, w.expert);
             return RAD_E_INVAL;
         }
-        grp_layer_      = w.layer;
-        grp_n_expert_   = 0;
-        grp_n_slot_     = 0;
-        grp_slot_seen_  = 0;
-        grp_prev_end_   = off;
+        new_layer          = true;
+        next_grp_layer     = w.layer;
+        next_grp_n_expert  = 0;
+        next_grp_n_slot    = 0;
+        next_grp_slot_seen = 0;
+        next_grp_prev_end  = off;
     }
 
     if (new_unit) {
-        if (w.expert != grp_n_expert_) {
+        if (w.expert != next_grp_n_expert) {
             RAD_ERR("'%s': layer %d expert %d follows expert %d. Experts must be written in "
-                    "order.", w.name.c_str(), w.layer, w.expert, grp_n_expert_ - 1);
+                    "order.", w.name.c_str(), w.layer, w.expert, next_grp_n_expert - 1);
             return RAD_E_INVAL;
         }
-        if (grp_n_expert_ == 1) grp_n_slot_ = grp_slot_seen_;
-        if (grp_n_expert_ >= 1 && grp_slot_seen_ != grp_n_slot_) {
+        if (next_grp_n_expert == 1) next_grp_n_slot = next_grp_slot_seen;
+        if (next_grp_n_expert >= 1 && next_grp_slot_seen != next_grp_n_slot) {
             RAD_ERR("'%s': layer %d expert %d has %d slots where expert 0 has %d.",
-                    w.name.c_str(), w.layer, grp_n_expert_ - 1, grp_slot_seen_, grp_n_slot_);
+                    w.name.c_str(), w.layer, next_grp_n_expert - 1, next_grp_slot_seen,
+                    next_grp_n_slot);
             return RAD_E_INVAL;
         }
         /* Experts may differ in size and format within a layer (a mixed-rate table), so no stride
          * and no per-slot size is enforced -- but the run may not overlap: the reader walks it in
          * directory order and each unit's bytes are its own entries. */
-        if (off < grp_prev_end_) {
+        if (off < next_grp_prev_end) {
             RAD_ERR("'%s': layer %d expert %d starts at %llu, inside the payload of the expert "
                     "before it, which runs to %llu.", w.name.c_str(), w.layer, w.expert,
-                    (unsigned long long)off, (unsigned long long)grp_prev_end_);
+                    (unsigned long long)off, (unsigned long long)next_grp_prev_end);
             return RAD_E_INVAL;
         }
-        grp_slot_seen_ = 0;
-        ++grp_n_expert_;
+        next_grp_slot_seen = 0;
+        ++next_grp_n_expert;
     }
 
-    if (w.slot != grp_slot_seen_) {
+    if (w.slot != next_grp_slot_seen) {
         RAD_ERR("'%s': layer %d expert %d slot %d follows slot %d. Slots must be written 0..n-1.",
-                w.name.c_str(), w.layer, w.expert, w.slot, grp_slot_seen_ - 1);
+                w.name.c_str(), w.layer, w.expert, w.slot, next_grp_slot_seen - 1);
         return RAD_E_INVAL;
     }
     /* The reader addresses at most this many slots an expert (RadFile::ExpertGroup::slot_off). */
@@ -1129,8 +1199,17 @@ int RadWriter::check_unit_invariant(const Weight& w, uint64_t off, uint64_t byte
         return RAD_E_INVAL;
     }
 
-    if (off + bytes > grp_prev_end_) grp_prev_end_ = off + bytes;
-    ++grp_slot_seen_;
+    if (off + bytes > next_grp_prev_end) next_grp_prev_end = off + bytes;
+    ++next_grp_slot_seen;
+
+    cur_layer_     = next_cur_layer;
+    cur_expert_    = next_cur_expert;
+    grp_layer_     = next_grp_layer;
+    grp_n_slot_    = next_grp_n_slot;
+    grp_slot_seen_ = next_grp_slot_seen;
+    grp_n_expert_  = next_grp_n_expert;
+    grp_prev_end_  = next_grp_prev_end;
+    if (new_layer) seen_expert_layers_.insert(w.layer);
     return RAD_OK;
 }
 
@@ -1150,15 +1229,12 @@ int64_t RadWriter::add_weight(const Weight& w) {
             RAD_ERR("'%s': extent %lld in dim %u", w.name.c_str(), (long long)w.shape[d], d);
             return RAD_E_INVAL;
         }
-    if (append_ && w.expert >= 0) {
-        if (kept_expert_layers_.count(w.layer)) {
-            RAD_ERR("'%s' is layer %d's expert %d, and the container extended in place keeps "
-                    "experts of that layer: a layer is kept whole or written whole, and one "
-                    "written past the end joins no layer. Write the layer's whole table again, or "
-                    "convert to a new file.", w.name.c_str(), w.layer, w.expert);
-            return RAD_E_INVAL;
-        }
-        new_expert_layers_.insert(w.layer);
+    if (append_ && w.expert >= 0 && kept_expert_layers_.count(w.layer)) {
+        RAD_ERR("'%s' is layer %d's expert %d, and the container extended in place keeps "
+                "experts of that layer: a layer is kept whole or written whole, and one "
+                "written past the end joins no layer. Write the layer's whole table again, or "
+                "convert to a new file.", w.name.c_str(), w.layer, w.expert);
+        return RAD_E_INVAL;
     }
 
     /* Every entry starts on a movement-unit boundary (up to 4 KiB padding per matrix, tens of MB on
@@ -1192,6 +1268,7 @@ int64_t RadWriter::add_weight(const Weight& w) {
         written_.resize((size_t)e.plane_first);
         return st;
     }
+    if (append_ && w.expert >= 0) new_expert_layers_.insert(w.layer);
 
     e.name      = intern(w.name);
     e.quantizer = intern(w.quantizer);
@@ -1243,6 +1320,8 @@ int64_t RadWriter::add_same_as(const Weight& w, int64_t of) {
                 w.name.c_str(), strblob_.c_str() + o.name);
         return RAD_E_INVAL;
     }
+    const int st = check_unit_invariant(w, 0, 0);
+    if (st < 0) return st;
     RadFileEntry e = o;   /* the same offset, bytes, encoding and shape */
     e.name        = intern(w.name);
     e.quantizer   = intern(w.quantizer);
@@ -1287,7 +1366,8 @@ int RadWriter::write_plane(int64_t idx, int k, int64_t off, const void* data, in
         const ssize_t w = ::pwrite(fd_spill_, q, (size_t)n, (off_t)at);
         if (w < 0) {
             if (errno == EINTR) continue;
-            RAD_ERR("%s: %s", append_ ? path_.c_str() : spill_path_.c_str(), std::strerror(errno));
+            RAD_ERR("%s: %s", append_ || sealed_ ? path_.c_str() : spill_path_.c_str(),
+                    std::strerror(errno));
             return RAD_E_IO;
         }
         q += w; n -= w; at += w;
@@ -1325,21 +1405,7 @@ static void rebase_vocab(std::vector<uint8_t>& blob, uint64_t at) {
     if (vh->step_off)      vh->step_off      += at;
 }
 
-int RadWriter::set_aux_vocab_section(const void* blob, int64_t bytes) {
-    std::vector<uint8_t> keep;
-    keep.swap(vocab_blob_);
-    const bool had = have_vocab_;
-    const int s = set_vocab_section(blob, bytes);
-    keep.swap(vocab_blob_);
-    have_vocab_ = had;
-    if (s < 0) return s;
-    aux_vocab_blob_.assign((const uint8_t*)blob, (const uint8_t*)blob + bytes);
-    have_aux_vocab_ = true;
-    return RAD_OK;
-}
-
-int RadWriter::set_vocab_section(const void* blob, int64_t bytes) {
-    if (!began_ || sealed_) return RAD_E_STATE;
+static int validate_vocab_section(const void* blob, int64_t bytes) {
     if (!blob || bytes < (int64_t)sizeof(RadVocabHeader)) {
         RAD_ERR("the vocab section is %lld bytes, shorter than its own header (%zu)",
                 (long long)bytes, sizeof(RadVocabHeader));
@@ -1363,7 +1429,20 @@ int RadWriter::set_vocab_section(const void* blob, int64_t bytes) {
                 "rebase them.", (long long)bytes);
         return RAD_E_INVAL;
     }
+    return RAD_OK;
+}
 
+int RadWriter::set_aux_vocab_section(const void* blob, int64_t bytes) {
+    if (!began_ || sealed_) return RAD_E_STATE;
+    RAD_TRY(validate_vocab_section(blob, bytes));
+    aux_vocab_blob_.assign((const uint8_t*)blob, (const uint8_t*)blob + bytes);
+    have_aux_vocab_ = true;
+    return RAD_OK;
+}
+
+int RadWriter::set_vocab_section(const void* blob, int64_t bytes) {
+    if (!began_ || sealed_) return RAD_E_STATE;
+    RAD_TRY(validate_vocab_section(blob, bytes));
     vocab_blob_.assign((const uint8_t*)blob, (const uint8_t*)blob + bytes);
     have_vocab_ = true;
     return RAD_OK;
@@ -1475,6 +1554,12 @@ int RadWriter::finish() {
         RAD_ERR("%s: a table changed after seal() fixed the layout", path_.c_str());
         abort();
         return RAD_E_STATE;
+    }
+    if (grp_layer_ != -2 && grp_n_expert_ >= 2 && grp_slot_seen_ != grp_n_slot_) {
+        RAD_ERR("%s: layer %d expert %d has %d slots where expert 0 has %d.",
+                path_.c_str(), grp_layer_, grp_n_expert_ - 1, grp_slot_seen_, grp_n_slot_);
+        abort();
+        return RAD_E_INVAL;
     }
     if (check_complete() < 0) { abort(); return RAD_E_STATE; }
     if (append_) return finish_append();
