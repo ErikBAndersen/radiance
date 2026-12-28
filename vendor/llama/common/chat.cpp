@@ -883,6 +883,8 @@ static std::string common_chat_template_direct_apply_impl(
     const std::optional<json> & additional_context = std::nullopt,
     std::vector<std::pair<size_t, size_t>> * input_spans = nullptr) {
     jinja::context ctx(tmpl.source());
+    // RADIANCE: strftime_now() tells the time the caller gave, not the clock's (text/chat.cpp).
+    ctx.current_time = std::chrono::system_clock::to_time_t(inputs.now);
 
     // Set the globals straight from the JSON values already held, in the same order (and so
     // with the same overwrites) as the intermediate object this used to build first: copying

@@ -63,6 +63,8 @@ struct ChatOptions {
     bool        quiet = false;                  /* a refusal is not logged: a startup probe */
     /* Split Inkling 2 <__media__> blocks only when the request actually carries media. */
     bool        split_media = true;
+    /* The current time in seconds since the epoch; 0 reads the clock. */
+    int64_t     now = 0;
 };
 
 /* Everything the scheduler and the sampler need for one request, produced in one pass. */
@@ -122,7 +124,8 @@ public:
      * Returns RAD_OK, RAD_E_INVAL when the request does not parse, or RAD_E_UNSUPPORTED when the
      * template refuses it (e.g. a system message without a system role, or tools without tool
      * support). Replayed history is read in other servers' shapes first: a turn's reasoning under
-     * `reasoning` or `thinking`, and a call whose arguments are null, blank or absent. */
+     * `reasoning` or `thinking`, and a call whose arguments are null, blank or absent. A template
+     * that writes the date gets the one the conversation started on. */
     int apply(const Json& messages, const Json& tools,
               const ChatOptions& opt, ChatPrompt* out) const;
 

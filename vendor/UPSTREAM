@@ -791,3 +791,12 @@ headings name the removed patch files, whose diffs are in git history.
       (validating mapping type and string keys), and implement `update()` on `value_object_t`
       (supporting a positional mapping or pair iterable plus keyword arguments).
       tests/chat_test.cpp (dict_unpacks_kwargs_mapping_and_supports_update).
+
+  patches/0029-jinja-strftime-now-takes-the-inputs-time.patch
+
+      strftime_now() read the clock at every render, while common_chat_templates_inputs::now was
+      carried to the render and used only for `date_string`. The render context now takes
+      `inputs.now`, so core/text/chat.cpp decides which time a template sees: a conversation keeps
+      the date of its first turn, or a template that writes the date at the head of the prompt
+      (Muse Glimmer's) would miss the prefix cache on a new day. The default is still the clock.
+      tests/chat_test.cpp (a_conversation_keeps_the_date_it_started_on).

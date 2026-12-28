@@ -1,5 +1,6 @@
 #include "text/chat.h"
 #include "text/tokenizer.h"
+#include "rad_internal.h"
 
 /* Lifted headers: only this file, chatfmt.cpp and chatparse.cpp include them (see chat.h). */
 #include "llama/common/chat.h"
@@ -11,17 +12,67 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <mutex>
+#include <unordered_map>
 
 namespace rad {
 
 using ojson = Json;
+
+/* When each conversation started. A template that writes the date (strftime_now) puts it at the head
+ * of the prompt, so on a new day every running conversation would miss the prefix cache and be
+ * prefilled again in full. A conversation keeps the date of its first turn instead. It is known by
+ * its messages up to the first user message, and a turn is a later one when a reply follows that
+ * message. A first turn always gets the current date, so a request repeated every day does too. */
+class ChatStarts {
+public:
+    int64_t time_of(const ojson& messages, int64_t now) {
+        uint64_t head = kFnv1a64Basis;
+        bool asked = false, replied = false;
+        if (!messages.is_array()) return now;
+        for (const ojson& m : messages) {
+            const std::string role = m.is_object() ? m.value("role", "") : "";
+            if (asked && role == "assistant") {
+                replied = true;
+                break;
+            }
+            if (!asked) head = fnv1a64(m.dump(), head);
+            asked = asked || role == "user";
+        }
+        if (!asked) return now;
+
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto it = starts_.find(head);
+        if (it != starts_.end() && replied && now - it->second.used <= kKeepSeconds) {
+            it->second.used = now;
+            return it->second.at;
+        }
+        if (it == starts_.end() && starts_.size() >= kMax)
+            starts_.erase(std::min_element(starts_.begin(), starts_.end(),
+                                           [](const auto& a, const auto& b) {
+                                               return a.second.used < b.second.used;
+                                           }));
+        starts_[head] = { now, now };
+        return now;
+    }
+
+private:
+    struct Start { int64_t at, used; };
+    static constexpr int64_t kKeepSeconds = 24 * 3600;
+    static constexpr size_t  kMax = 4096;
+    std::mutex mu_;
+    std::unordered_map<uint64_t, Start> starts_;
+};
 
 struct ChatTemplate::Impl {
     common_chat_templates_ptr tmpls;
     ChatCaps                  caps;
     std::string               src;
     bool                      add_bos = false, add_eos = false;
+    bool                      dated = false;   /* the template writes the current date or time */
+    ChatStarts                starts;
 };
 
 /* The template's own words: the lifted autoparser wraps whatever the render threw in a sentence
@@ -85,6 +136,7 @@ int ChatTemplate::load(const std::string& jinja_source, const std::string& bos,
     impl_->src = src;
     impl_->add_bos = add_bos;
     impl_->add_eos = add_eos;
+    impl_->dated   = src.find("strftime_now") != std::string::npos;
 
     const std::map<std::string, bool> m = common_chat_templates_get_caps(impl_->tmpls.get());
     auto get = [&](const char* k, bool dflt) {
@@ -655,6 +707,10 @@ int ChatTemplate::apply(const ojson& messages, const ojson& tools, const ChatOpt
         : opt.continue_final == "content"   ? COMMON_CHAT_CONTINUATION_CONTENT
         : opt.continue_final == "reasoning_content" ? COMMON_CHAT_CONTINUATION_REASONING
                                             : COMMON_CHAT_CONTINUATION_AUTO;
+    using std::chrono::system_clock;
+    int64_t now = opt.now ? opt.now : (int64_t)system_clock::to_time_t(system_clock::now());
+    if (impl_->dated && !opt.quiet) now = impl_->starts.time_of(messages, now);
+    in.now = system_clock::from_time_t((time_t)now);
 
     common_chat_params p;
     try {
