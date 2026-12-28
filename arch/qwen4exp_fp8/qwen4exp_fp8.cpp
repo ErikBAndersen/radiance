@@ -110,8 +110,10 @@ using namespace rad::arch;
  * mostly idle, and the projection behind it otherwise streams its weight cold. All of the weight
  * (the read stops at its end), on steps of up to kPrefetchRows rows and kGdnOutPrefetchSeqs
  * sequences. Flash-Next at tp 2 under the draft head at depth 3: one stream 12.78 -> 12.58 ms a
- * step, four level. Reading the connection matrices the same way cost more than it gave: a read
- * here pays ~2 us of launch for what it saves. */
+ * step, four level. On one card (Qwen4-35B-A3B, DFlash2 at depth 7) all of these reads together
+ * take a step of 8 rows from 11.60 to 11.27 ms and one of 16 rows from 15.48 to 15.21. Reading the
+ * connection matrices the same way cost more than it gave: a read here pays ~2 us of launch for
+ * what it saves. */
 constexpr int64_t kGdnOutPrefetchBytes = (int64_t)8 << 20;
 constexpr int64_t kGdnOutPrefetchSeqs  = 4;
 /* The rows from which a decode step is taken for a speculative verify, a step of several rows:
@@ -1844,8 +1846,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* ---- the delta nets' out projections, read beside their decode recurrent updates
      * (kGdnOutPrefetchBytes), and the full-attention layers' beside the attention
-     * (kAttnOutPrefetchBytes). At more than one rank; --weight-prefetch off declares none. */
-    if (g.world > 1 && !ctx->weight_prefetch_off && rad_op_declared(b, "prefetch")) {
+     * (kAttnOutPrefetchBytes). On one card only with a drafter: without one, a step has one row a
+     * sequence, where the reads gave nothing (Qwen4-35B-A3B, one request 6.37 -> 6.40 ms a step, two
+     * 7.69 -> 7.65, eight 13.45 -> 13.52). --weight-prefetch off declares none. */
+    if ((g.world > 1 || g.max_spec > 0) && !ctx->weight_prefetch_off &&
+        rad_op_declared(b, "prefetch")) {
         for (Layer& lay : m.layers) {
             if (lay.full) {
                 lay.attn.op_pf_o = decl_prefetch(b, lay.attn.o.w, kAttnOutPrefetchBytes);

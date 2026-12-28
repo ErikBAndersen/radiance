@@ -2558,6 +2558,32 @@ TEST(the_declared_id_space_is_the_host_token_budget) {
     CHECK_EQ(resolve_slots(b3), (int64_t)100);
 }
 
+/* The weight reads beside the short launches of a decode step (kGdnOutPrefetchBytes and the rest):
+ * one a layer beside its mixer and one for its router, up to 16 rows, on two cards and with a
+ * drafter also on one. A taller step, --weight-prefetch off and one card without a drafter issue
+ * none. */
+TEST(a_qwen4exp_decode_step_reads_weights_early_on_one_card_with_a_drafter) {
+    RadModelMeta meta = qwen4exp_meta();
+    auto reads = [&](int world, int max_spec, int rows, bool off) {
+        RadBuilder b;
+        RadBuildCtx c = qwen4exp_ctx(0, world, 64, 4, max_spec, 200000);
+        c.weight_prefetch_off = off ? 1 : 0;
+        CHECK_EQ(qwen4exp_fp8::declare(&b, &meta, &c), RAD_OK);
+        auto k = kit(b, { rows }, {});
+        const RadCtx ctx = step_qwen4exp(b, &k->b, 0, world);
+        return count_issued_op(b, ctx, "prefetch");
+    };
+    const int two = reads(2, 3, 1, false);
+    CHECK(two > 0);
+    for (const int world : { 1, 2 }) {
+        for (const int rows : { 1, 8, 16 }) CHECK_EQ(reads(world, 3, rows, false), two);
+        CHECK_EQ(reads(world, 3, 17, false), 0);
+        CHECK_EQ(reads(world, 3, 8, true), 0);
+    }
+    CHECK_EQ(reads(1, 0, 1, false), 0);
+    CHECK_EQ(reads(2, 0, 1, false), two);
+}
+
 /* A streamed group's prefill stage: every layer's mirror row is copied into the one-layer stage
  * view after that layer's store and before its attention, in layer order. The stage is the whole
  * context at identity addressing, so the attention reads block ids straight out of it and issues
@@ -15310,7 +15336,7 @@ struct ArchCases {
             qwen35moe_fp8::step, 3, {}, 0x325d0299495a0dd8ull);
         add("qwen4exp_fp8", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 1); return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0xcfe5f702e43d4da3ull);
+            qwen4exp_fp8::step, 3, {}, 0x42035d6c4aca882bull);
         add("qwen4exp_fp8, two ranks", [this](RadBuilder* b) {
                 auto c = q4_ctx(0, 2); return qwen4exp_fp8::declare(b, &q4, &c); },
             nullptr, 3, {}, 0xc1f25108eef0f2a8ull);
@@ -15325,7 +15351,7 @@ struct ArchCases {
                 auto c = q4_ctx(0, 1);
                 c.kv_dtype = RAD_BF16;
                 return qwen4exp_fp8::declare(b, &q4, &c); },
-            qwen4exp_fp8::step, 3, {}, 0xcfe5f702e43d4da3ull);
+            qwen4exp_fp8::step, 3, {}, 0x42035d6c4aca882bull);
         add("lfm2_bf16", [this, sc](RadBuilder* b) {
                 auto c = sc(1, 0); return lfm2_bf16::declare(b, &lfm, &c); },
             lfm2_bf16::step, 0, {}, 0x5bce917918dbd478ull);
@@ -17092,7 +17118,7 @@ TEST(a_4096_budget_without_a_span_is_the_pinned_graph_and_steps) {
          * front of q|gate, the indexer's keys behind the attention's launches and, at the verify,
          * the shared down projection in front of the routed one. Prefill and mixed steps, past
          * the bound, issue everything a layer in declared order. */
-        { "qwen4exp_fp8", 1, 0, 0x1dc2617972b972feull, 0xc515480735e8a524ull },
+        { "qwen4exp_fp8", 1, 0, 0xaf660ccf672f7b96ull, 0xfc2691e2e21bd98aull },
         { "qwen4exp_fp8", 2, 0, 0x223cb587b99c132eull, 0x25470164d045bfcfull },
         { "qwen4exp_fp8", 2, 1, 0x735a6486c34d7a49ull, 0xec89a1346ef851ddull },
         { "qwen4exp_fp8", 4, 0, 0x43004452ad3c96f8ull, 0x379c83c44a62e6fdull },
