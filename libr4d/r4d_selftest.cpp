@@ -22922,15 +22922,31 @@ static void hc_read_mixers(const Plugin& pl, int64_t M, int64_t n, int64_t lr) {
     double xrel = 0, xrms = 0, irel = 0, irms = 0;
     cmp(out[0].x, out[1].x, &xrel, &xrms);
     cmp(out[0].inj, out[1].inj, &irel, &irms);
-    /* Both rows against the formula on the host (libref's hc_read: N, d and the gates rounded to
-     * bf16, sums in double) over up to 48 rows spread through the call. */
+    /* Both rows against the formula on the host (libref's hc_read: d and the gates rounded to bf16,
+     * sums in double) over up to 48 rows spread through the call. The dots' operand is rounded to
+     * bf16 in one of two places: bf16(h * scale * w), as libref and the tiled forms, or
+     * bf16(h * w) * scale, as decode form S, which has the scale only after the dot. Both are as
+     * far from the unrounded formula (7e-3 rms on these inputs, whose sums cancel), so each row is
+     * held to the nearer of the two at the tolerance of a sum in another order. The second rounds
+     * halves away from zero, as the kernels do (f2bf): h * w has few bits here, and one product in
+     * 300 is a half. */
     const int64_t nref = std::min<int64_t>(M, 48);
-    std::vector<uint8_t> rx((size_t)(nref * n * 2)), ri((size_t)(nref * hc * 2));
+    std::vector<uint8_t> rx[2], ri[2];   /* by the place of the operand's rounding */
     std::vector<uint8_t> sx[2], si[2];
-    for (int k = 0; k < 2; ++k) { sx[k].resize(rx.size()); si[k].resize(ri.size()); }
+    for (int k = 0; k < 2; ++k) {
+        rx[k].resize((size_t)(nref * n * 2)); ri[k].resize((size_t)(nref * hc * 2));
+        sx[k].resize(rx[k].size()); si[k].resize(ri[k].size());
+    }
     {
-        std::vector<float> N((size_t)HN), d((size_t)lr);
+        std::vector<float> N((size_t)HN), A((size_t)HN), d((size_t)lr);
         auto rb = [](double v) { return h_bf16(h_to_bf16((float)v)); };
+        auto ra = [](float v) {
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            u = (u + 0x8000u) & 0xffff0000u;
+            std::memcpy(&v, &u, 4);
+            return v;
+        };
         auto sig = [](double v) { return 1.0 / (1.0 + std::exp(-v)); };
         for (int64_t t = 0; t < nref; ++t) {
             const int64_t m = nref > 1 ? t * (M - 1) / (nref - 1) : 0;
@@ -22944,30 +22960,34 @@ static void hc_read_mixers(const Plugin& pl, int64_t M, int64_t n, int64_t lr) {
                 for (int64_t i = 0; i < n; ++i) {
                     const int64_t j = c * n + i;
                     N[(size_t)j] = (float)rb(h_bf16(hh[(size_t)(m * HN + j)]) * sc * (wg[(size_t)j] + 1.0f));
+                    A[(size_t)j] = ra(h_bf16(hh[(size_t)(m * HN + j)]) * (wg[(size_t)j] + 1.0f)) * sc;
                 }
             }
-            for (int64_t j = 0; j < lr; ++j) {
-                double acc = 0.0;
-                for (int64_t i = 0; i < HN; ++i) acc += (double)N[(size_t)i] * h_bf16(downb[(size_t)(j * HN + i)]);
-                acc /= (double)hc;
-                d[(size_t)j] = (float)rb(acc * sig(acc));
-            }
-            uint16_t* xo = (uint16_t*)rx.data() + t * n;
-            for (int64_t i = 0; i < n; ++i) {
-                double acc = 0.0;
+            for (int v = 0; v < 2; ++v) {
+                const std::vector<float>& op = v ? A : N;
+                for (int64_t j = 0; j < lr; ++j) {
+                    double acc = 0.0;
+                    for (int64_t i = 0; i < HN; ++i) acc += (double)op[(size_t)i] * h_bf16(downb[(size_t)(j * HN + i)]);
+                    acc /= (double)hc;
+                    d[(size_t)j] = (float)rb(acc * sig(acc));
+                }
+                uint16_t* xo = (uint16_t*)rx[v].data() + t * n;
+                for (int64_t i = 0; i < n; ++i) {
+                    double acc = 0.0;
+                    for (int64_t c = 0; c < hc; ++c) {
+                        const int64_t row = c * n + i;
+                        double gv = 0.0;
+                        for (int64_t j = 0; j < lr; ++j) gv += (double)d[(size_t)j] * h_bf16(upb[(size_t)(row * lr + j)]);
+                        acc += rb(sig(gv)) * N[(size_t)row];
+                    }
+                    xo[i] = h_to_bf16((float)(acc / (double)hc));
+                }
+                uint16_t* io = (uint16_t*)ri[v].data() + t * hc;
                 for (int64_t c = 0; c < hc; ++c) {
-                    const int64_t row = c * n + i;
-                    double gv = 0.0;
-                    for (int64_t j = 0; j < lr; ++j) gv += (double)d[(size_t)j] * h_bf16(upb[(size_t)(row * lr + j)]);
-                    acc += rb(sig(gv)) * N[(size_t)row];
+                    double acc = 0.0;
+                    for (int64_t i = 0; i < HN; ++i) acc += (double)op[(size_t)i] * h_bf16(injw[(size_t)(c * HN + i)]);
+                    io[c] = h_to_bf16((float)(2.0 * sig(acc / (double)hc)));
                 }
-                xo[i] = h_to_bf16((float)(acc / (double)hc));
-            }
-            uint16_t* io = (uint16_t*)ri.data() + t * hc;
-            for (int64_t c = 0; c < hc; ++c) {
-                double acc = 0.0;
-                for (int64_t i = 0; i < HN; ++i) acc += (double)N[(size_t)i] * h_bf16(injw[(size_t)(c * HN + i)]);
-                io[c] = h_to_bf16((float)(2.0 * sig(acc / (double)hc)));
             }
             for (int k = 0; k < 2; ++k) {
                 std::memcpy(sx[k].data() + t * n * 2, out[k].x.data() + m * n * 2, (size_t)(n * 2));
@@ -22976,17 +22996,22 @@ static void hc_read_mixers(const Plugin& pl, int64_t M, int64_t n, int64_t lr) {
         }
     }
     double fr[2][4];
+    int at[2] = { 0, 0 };
     for (int k = 0; k < 2; ++k) {
-        cmp(sx[k], rx, &fr[k][0], &fr[k][1]);
-        cmp(si[k], ri, &fr[k][2], &fr[k][3]);
+        double f1[4];
+        cmp(sx[k], rx[0], &fr[k][0], &fr[k][1]); cmp(si[k], ri[0], &fr[k][2], &fr[k][3]);
+        cmp(sx[k], rx[1], &f1[0], &f1[1]);       cmp(si[k], ri[1], &f1[2], &f1[3]);
+        if (f1[1] < fr[k][1]) { std::copy(f1, f1 + 4, fr[k]); at[k] = 1; }
     }
-    bool good = xrel <= 5e-2 && xrms <= 2.5e-3 && irel <= 1e-2 && miss == 0;
+    /* Row against row only where both round in the same place. */
+    bool good = (at[0] != at[1] || (xrel <= 5e-2 && xrms <= 2.5e-3)) && irel <= 1e-2 && miss == 0;
     for (int k = 0; k < 2; ++k) good = good && fr[k][0] <= 5e-2 && fr[k][1] <= 2.5e-3 && fr[k][2] <= 1e-2;
     ok(nm.c_str(), good,
        fmt("x: max %.2e of max|x|, rms %.2e; inj: max %.2e, rms %.2e; %lld int8 codes off; "
-           "against the host formula, e4m3 x %.2e / %.2e inj %.2e, bf16 x %.2e / %.2e inj %.2e",
-           xrel, xrms, irel, irms, (long long)miss, fr[0][0], fr[0][1], fr[0][2], fr[1][0],
-           fr[1][1], fr[1][2]));
+           "against the host formula, e4m3 x %.2e / %.2e inj %.2e (rounding %d), "
+           "bf16 x %.2e / %.2e inj %.2e (rounding %d)",
+           xrel, xrms, irel, irms, (long long)miss, fr[0][0], fr[0][1], fr[0][2], at[0],
+           fr[1][0], fr[1][1], fr[1][2], at[1]));
 }
 
 static void hc_read_i8(const Plugin& pl, int64_t M, bool real_stream, int form) {
@@ -43213,7 +43238,7 @@ static void device_phase(const Plugin& pl) {
         for (int64_t m : { 33, 40, 47, 48 })
             for (bool i8 : { false, true }) hc_decode_forms(pl, m, i8, 2);
     }
-    if (sel("hc_read_mixers")) {
+    if (sel("hc_read_e4m3")) {   /* a row's name: only those get a child in a plain run */
         if (!g_case) std::printf("\nthe gated residual's read over E4M3 mixers against bf16 ones, "
                                  "at Qwen4-35B-A3B's and Flash-Next's shapes\n");
         for (int64_t m : { 1, 2, 7, 16, 17, 33, 48, 49, 64, 65, 300, 1024, 1500 }) hc_read_mixers(pl, m, 2048, 256);
