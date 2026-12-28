@@ -292,6 +292,113 @@ __global__ __launch_bounds__(THR) void add_rmsnorm_kernel(
     if constexpr (CH::on) gen_chain_done();
 }
 
+// ---------------------------------------------------------------------------- rmsnorm_add_rmsnorm
+// A sandwich-norm block's junction: t = rmsnorm(x; wp) at post_eps, res += t, y = rmsnorm(res; w).
+// Each value the three launches store is rounded to bf16 where they store it, and both sums of
+// squares fold in gen_lanes_sumsq's partition over the row held in LDS, so the bytes are theirs.
+//
+// A thread holds eight columns a step in registers, so the row, the residual and the gains are each
+// read once, all in one round trip; the gains are constant and load before the chain wait. Nothing
+// is read behind a write, so y may be x.
+constexpr uint32_t kJunctionCols = 8192;   // the widest row
+template <bool WF32, uint32_t THR, class CH = GenUnchained>
+__global__ __launch_bounds__(THR) void rmsnorm_add_rmsnorm_kernel(
+    const uint16_t* x, uint16_t* res, const void* wp, const void* w, uint16_t* y, uint32_t n,
+    float post_eps, float eps, float wadd, uint32_t x_ld, uint32_t r_ld, uint32_t y_ld) {
+    constexpr uint32_t E = kJunctionCols / (8 * THR);
+    extern __shared__ uint4 row[];
+    __shared__ float part[kGenSumLanes / kWave];
+    const uint32_t tid = threadIdx.x, m = blockIdx.x;
+
+    struct F8 { float v[8]; };
+    auto unpack = [](uint4 q) {
+        F8 o;
+        const uint32_t d[4] = { q.x, q.y, q.z, q.w };
+#pragma unroll
+        for (int k = 0; k < 8; ++k) o.v[k] = bf16_to_f32((uint16_t)(d[k / 2] >> (16 * (k & 1))));
+        return o;
+    };
+    auto gains = [&](const void* g, uint32_t s) {
+        F8 o;
+        if constexpr (WF32) {
+            const float4 a = ((const float4*)g)[2 * s], b = ((const float4*)g)[2 * s + 1];
+            o = F8{ { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w } };
+        } else {
+            o = unpack(((const uint4*)g)[s]);
+        }
+#pragma unroll
+        for (int k = 0; k < 8; ++k) o.v[k] += wadd;
+        return o;
+    };
+
+    uint32_t at[E];     // this thread's steps; step 0 again, not stored, past the row's end
+    bool on[E];
+    F8 gp[E], gw[E], v[E], r[E];
+#pragma unroll
+    for (uint32_t e = 0; e < E; ++e) {
+        on[e] = tid + e * THR < n / 8;
+        at[e] = on[e] ? tid + e * THR : 0u;
+        gp[e] = gains(wp, at[e]);
+        gw[e] = gains(w, at[e]);
+    }
+    if constexpr (CH::on) gen_chain_wait_vec();
+
+    uint4 hx[E], hr[E];
+#pragma unroll
+    for (uint32_t e = 0; e < E; ++e) {
+        hx[e] = ((const uint4*)(x + (size_t)m * x_ld))[at[e]];
+        hr[e] = ((const uint4*)(res + (size_t)m * r_ld))[at[e]];
+    }
+    // rsqrt(mean of squares + e2) of the row whose steps the threads hold in h
+    auto row_scale = [&](const uint4* h, float e2) {
+#pragma unroll
+        for (uint32_t e = 0; e < E; ++e)
+            if (on[e]) row[at[e]] = h[e];
+        gen_lds_barrier();
+        if (tid < kGenSumLanes) {
+            const float ss = gen_wave_sum32(gen_lanes_sumsq(
+                (const uint16_t*)row, n, [](uint16_t b) { return bf16_to_f32(b); }));
+            if (tid % kWave == 0) part[tid / kWave] = ss;
+        }
+        gen_lds_barrier();
+        float s = 0.0f;
+#pragma unroll
+        for (uint32_t k = 0; k < kGenSumLanes / kWave; ++k) s += part[k];
+        return rsqrtf(s / (float)n + e2);
+    };
+    auto pack = [](const uint16_t* h) {
+        return make_uint4((uint32_t)h[0] | (uint32_t)h[1] << 16, (uint32_t)h[2] | (uint32_t)h[3] << 16,
+                          (uint32_t)h[4] | (uint32_t)h[5] << 16, (uint32_t)h[6] | (uint32_t)h[7] << 16);
+    };
+
+    const float s1 = row_scale(hx, post_eps);
+#pragma unroll
+    for (uint32_t e = 0; e < E; ++e) {
+        v[e] = unpack(hx[e]);
+        r[e] = unpack(hr[e]);
+        uint16_t h[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint16_t t = f32_to_bf16(v[e].v[k] * s1 * gp[e].v[k]);
+            h[k] = f32_to_bf16(r[e].v[k] + bf16_to_f32(t));
+        }
+        hr[e] = pack(h);
+    }
+    const float s2 = row_scale(hr, eps);
+#pragma unroll
+    for (uint32_t e = 0; e < E; ++e) {
+        v[e] = unpack(hr[e]);
+        uint16_t h[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) h[k] = f32_to_bf16(v[e].v[k] * s2 * gw[e].v[k]);
+        if (on[e]) {
+            ((uint4*)(res + (size_t)m * r_ld))[at[e]] = hr[e];
+            ((uint4*)(y + (size_t)m * y_ld))[at[e]] = pack(h);
+        }
+    }
+    if constexpr (CH::on) gen_chain_done();
+}
+
 // ---------------------------------------------------------------------------- rmsnorm_p
 // ref_rmsnorm_p: y = x * rsqrt(mean(x^2) + eps), rmsnorm with no gain. Gemma's attention applies
 // it to V (llama.cpp's ggml_rms_norm(V, eps)), which has no checkpoint gain. Accumulates exactly as
@@ -1429,6 +1536,47 @@ extern "C" int gen_rad_add_rmsnorm(const RadArgs* a, RadStream s) {
                         (uint16_t*)gen_wp(y), (uint32_t)n, eps, wadd, mult, (uint32_t)x_ld,
                         (uint32_t)a_ld, (uint32_t)y_ld, (uint32_t)M);
     });
+}
+
+/* ------------------------------------------------------------------ rmsnorm_add_rmsnorm */
+enum { NAN_X = 0, NAN_RES, NAN_WP, NAN_W, NAN_Y };
+
+extern "C" int gen_rad_rmsnorm_add_rmsnorm(const RadArgs* a, RadStream s) {
+    const RadTensor* x = gen_opt(a, NAN_X), *r = gen_opt(a, NAN_RES), *y = gen_opt(a, NAN_Y);
+    const RadTensor* wp = gen_opt(a, NAN_WP), *w = gen_opt(a, NAN_W);
+    if (!x || !r || !wp || !w || !y) return GEN_NO(RAD_E_INVAL);
+    GEN_NEED(dt_bf16(x)); GEN_NEED(dt_bf16(r)); GEN_NEED(dt_bf16(y));
+    if (!gen_contig(w) || !gen_contig(wp)) return GEN_NO(RAD_E_STRIDE);
+    if ((w->dtype != RAD_F32 && w->dtype != RAD_BF16) || wp->dtype != w->dtype)
+        return GEN_NO(RAD_E_DTYPE);
+    const long long n = gen_geti_or(a, "n", gen_dim(w, (int)w->rank - 1));
+    if (n <= 0 || n % 8 || n > (long long)kJunctionCols || gen_numel(w) < n || gen_numel(wp) < n)
+        return GEN_NO(RAD_E_SHAPE);
+    long long M = 0, Mr = 0, My = 0;
+    const long long x_ld = gen_rows_pitch(x, n, &M);
+    const long long r_ld = gen_rows_pitch(r, n, &Mr);
+    const long long y_ld = gen_rows_pitch(y, n, &My);
+    if (x_ld < 0 || r_ld < 0 || y_ld < 0) return GEN_NO(RAD_E_STRIDE);
+    if (M <= 0 || M > 64 || Mr < M || My < M) return GEN_NO(RAD_E_SHAPE);
+    if ((x_ld | r_ld | y_ld) & 7 ||
+        ((gen_addr(x) | gen_addr(r) | gen_addr(y) | gen_addr(w) | gen_addr(wp)) & 15))
+        return GEN_NO(RAD_E_STRIDE);
+    const float eps      = (float)gen_getf(a, "eps", 1e-6);
+    const float post_eps = (float)gen_getf(a, "post_eps", (double)eps);
+    const float wadd     = (float)gen_getf(a, "wadd", 0.0);
+    const bool ch = gen_geti_or(a, "chain", 0) != 0, f32 = w->dtype == RAD_F32;
+    auto emit = [&](auto thr) {
+        constexpr uint32_t T = decltype(thr)::value;
+        auto* kern = f32 ? (ch ? rmsnorm_add_rmsnorm_kernel<true, T, r4dchain>
+                               : rmsnorm_add_rmsnorm_kernel<true, T, GenUnchained>)
+                         : (ch ? rmsnorm_add_rmsnorm_kernel<false, T, r4dchain>
+                               : rmsnorm_add_rmsnorm_kernel<false, T, GenUnchained>);
+        return gen_emit(s, kern, dim3((uint32_t)M), dim3(T), (uint32_t)(n * sizeof(uint16_t)),
+                        (const uint16_t*)gen_p(x), (uint16_t*)gen_wp(r), gen_p(wp), gen_p(w),
+                        (uint16_t*)gen_wp(y), (uint32_t)n, post_eps, eps, wadd, (uint32_t)x_ld,
+                        (uint32_t)r_ld, (uint32_t)y_ld);
+    };
+    return M <= 32 ? emit(ThrTag<1024>{}) : emit(ThrTag<512>{});
 }
 
 /* ------------------------------------------------------------------ rmsnorm_p */

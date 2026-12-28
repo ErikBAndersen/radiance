@@ -265,6 +265,9 @@ static const RadConstraint cRmsNormQuantI8[] = {
 static const RadConstraint cRmsNormQuantI8g[] = {
     C_DIV("n", 128), C_LE("n", 30720), C_IN("dtype", "bf16"),
 };
+static const RadConstraint cRmsNormAddRmsNorm[] = {
+    C_GE("M", 1), C_LE("M", 64), C_DIV("n", 8), C_LE("n", 8192), C_IN("dtype", "bf16"),
+};
 static const int64_t kRmsQ8Reg[] = { 1, 0 };
 static const RadTunable tRmsQ8[] = {
     { "reg", kRmsQ8Reg, NELEM(kRmsQ8Reg), 1,
@@ -2317,6 +2320,12 @@ ROW_DEV_NOTUNE("add_rmsnorm_bf16", "add_rmsnorm", "norm",
     "bf16 x / a / y, f32 or bf16 gain, fp32 reduction; byte-identical to add_bf16 + rmsnorm_bf16",
     GEN_PRIO_ONLY, cLoopCtlBlend, gen_rad_add_rmsnorm, nullptr, nullptr, nullptr, gen_shape_add_rmsnorm, nullptr, gen_fuse_add_rmsnorm),
 
+ROW_DEV_NOTUNE("rmsnorm_add_rmsnorm_bf16", "rmsnorm_add_rmsnorm", "norm",
+    "a sandwich-norm block's junction in one launch: the branch's norm, the add into the residual, the norm of the sum",
+    "decode heights: at most 64 rows; n a multiple of 8, at most 8192; one workgroup a row, the sums folded as rmsnorm_bf16 folds them; rows and gains on 16-byte boundaries; y may be x's own buffer",
+    "bf16 x / residual / y, f32 or bf16 gains (both alike), fp32 reductions; every stored intermediate rounded to bf16; byte-identical to rmsnorm_bf16 + add_bf16 + rmsnorm_bf16",
+    GEN_PRIO_ONLY, cRmsNormAddRmsNorm, gen_rad_rmsnorm_add_rmsnorm, nullptr, nullptr, nullptr, gen_shape_rmsnorm_add_rmsnorm, nullptr, gen_fuse_rmsnorm_add_rmsnorm),
+
 ROW_DEV_NOTUNE("qk_norm_rope_gate", "qk_norm_rope_gate", "attn",
     "the gated-attention QKV preamble in one pass: split [q|gate] per head, QK RMS norm over the head, partial NeoX RoPE and the gate copy",
     "head_dim 64, 128 or 256; rotary_dim even and <= head_dim, with rotary_dim/2 a power-of-two multiple of head_dim/32 so the RoPE pair is one shuffle; NeoX style; bf16; n_head may be 0, which is the K-only form and serves an input with no gate interleaved",
@@ -2626,6 +2635,7 @@ extern "C" int rad_kernel_chain(int i) {
         "qkv_norm_rope_kv_store_fp8",
         "qkv_norm_rope_kv_store_h128_bf16",
         "qkv_norm_rope_kv_store_i8",
+        "rmsnorm_add_rmsnorm_bf16",
         "rmsnorm_bf16",
         "rmsnorm_p_bf16",
         "rope_bf16",

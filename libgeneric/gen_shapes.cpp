@@ -707,6 +707,12 @@ extern "C" int gen_shape_add_rmsnorm(const RadParam* p, int n_p, int operand, Ra
     GEN_RET(opd(D, M, n), opd(D, M, n), opd(kF32, n), opd(D, M, n));
 }
 
+extern "C" int gen_shape_rmsnorm_add_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
+    const int64_t M = PI("M"), n = PI("n");
+    const uint32_t D = DT("dtype");
+    GEN_RET(opd(D, M, n), opd(D, M, n), opd(kF32, n), opd(kF32, n), opd(D, M, n));
+}
+
 extern "C" int gen_shape_embed_lookup(const RadParam* p, int n_p, int operand, RadOpdDesc* out) {
     const int64_t M = PI("M"), ne = PI("n_embd"), nv = PI("n_vocab"), vo = PI("vocab_offset");
     const uint32_t D = DT("dtype");

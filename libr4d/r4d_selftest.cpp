@@ -18295,6 +18295,77 @@ static void add_rmsnorm_numeric(const Plugin& pl) {
         }
 }
 
+/* ---- rmsnorm_add_rmsnorm, against rmsnorm, add and rmsnorm ------------------------------------
+ *
+ * A sandwich-norm block's junction. Byte-identical on the residual and on y at both widths, plain
+ * and chained, with y a buffer of its own and over x, f32 and bf16
+ * gains; the branch normed at 1e-8 and the stream at 1e-5, with rows of the branch so small that
+ * the first epsilon decides their norm. */
+static void rmsnorm_add_rmsnorm_numeric(const Plugin& pl) {
+    const RadKernelInfo* ad  = find(pl, "add_bf16");
+    const RadKernelInfo* nrm = find(pl, "rmsnorm_bf16");
+    const RadKernelInfo* fz  = find(pl, "rmsnorm_add_rmsnorm_bf16");
+    if (!ad || !nrm || !fz) { ok("rmsnorm_add_rmsnorm vs its chain", false, "rows absent"); return; }
+    for (const int64_t K : { (int64_t)4096, (int64_t)6656, (int64_t)5000, (int64_t)8192 })
+        for (const int64_t M : { (int64_t)1, (int64_t)16, (int64_t)32, (int64_t)33, (int64_t)64 }) {
+            const size_t N = (size_t)M * K, nb = N * 2;
+            std::vector<uint16_t> hx(N), hr(N);
+            std::vector<float> hw((size_t)K), hp((size_t)K);
+            for (int64_t r = 0; r < M; ++r)
+                for (int64_t c = 0; c < K; ++c) {
+                    const float sm = r % 3 == 1 ? 1.0e-4f : 1.0f;
+                    hx[(size_t)r * K + c] = h_to_bf16(sm * (0.037f * (float)((r * 29 + c * 13) % 71) - 1.3f));
+                    hr[(size_t)r * K + c] = h_to_bf16(0.019f * (float)((r * 13 + c * 29) % 67) - 0.6f);
+                }
+            for (int64_t c = 0; c < K; ++c) {
+                hw[(size_t)c] = 0.0041f * (float)((c * 19) % 51) - 0.1f;
+                hp[(size_t)c] = 0.0031f * (float)((c * 7) % 41) - 0.05f;
+            }
+            void* dr[2] = { dalloc(nb), dalloc(nb) }, *dy[2] = { dalloc(nb), dalloc(nb) };
+            void* dx = dput(hx), *dw = dalloc((size_t)K * 4), *dp = dalloc((size_t)K * 4);
+            if (!dr[1] || !dy[1] || !dx || !dw || !dp) { ok("rmsnorm_add_rmsnorm alloc", false, "hipMalloc failed"); return; }
+            for (const bool f32 : { true, false }) {
+                const uint32_t wdt = f32 ? RAD_F32 : RAD_BF16;
+                if (f32) { dput_into(dw, hw); dput_into(dp, hp); }
+                else {
+                    std::vector<uint16_t> bw((size_t)K), bp((size_t)K);
+                    for (int64_t c = 0; c < K; ++c) { bw[(size_t)c] = h_to_bf16(hw[(size_t)c]); bp[(size_t)c] = h_to_bf16(hp[(size_t)c]); }
+                    dput_into(dw, bw); dput_into(dp, bp);
+                }
+                auto pn = [&](double eps) {
+                    return std::vector<RadParam>{ PI("M", M), PI("n", K), PF("eps", eps), PS("dtype", "bf16"), PF("wadd", 1.0) };
+                };
+                auto t = [&](void* p) { return T(p, RAD_BF16, { M, K }); };
+                dput_into(dr[0], hr);
+                int rc = launch_row(nrm, { t(dx), T(dp, wdt, { K }), t(dy[0]) }, pn(1e-8));
+                if (rc == RAD_OK)
+                    rc = launch_row(ad, { t(dr[0]), t(dy[0]), t(dr[0]) }, { PI("M", M), PI("n", K), PS("dtype", "bf16") });
+                if (rc == RAD_OK) rc = launch_row(nrm, { t(dr[0]), T(dw, wdt, { K }), t(dy[0]) }, pn(1e-5));
+                std::vector<uint16_t> r0(N), y0(N), r1(N), y1(N);
+                dget_into(dr[0], r0); dget_into(dy[0], y0);
+                for (int form = 0; form < 3; ++form) {   /* plain, chained, chained with y over x */
+                    dput_into(dr[1], hr);
+                    if (form == 2) dput_into(dy[1], hx);
+                    std::vector<RadParam> pf = pn(1e-5);
+                    pf.push_back(PF("post_eps", 1e-8));
+                    if (form) pf.push_back(PI("chain", 1));
+                    int rf = rc != RAD_OK ? rc
+                           : launch_row(fz, { t(form == 2 ? dy[1] : dx), t(dr[1]), T(dp, wdt, { K }), T(dw, wdt, { K }), t(dy[1]) }, pf);
+                    const std::string what = "rmsnorm_add_rmsnorm M=" + std::to_string(M) + " n=" + std::to_string(K) +
+                                             (f32 ? " f32 gains" : " bf16 gains") +
+                                             (form == 0 ? "" : form == 1 ? ", chained" : ", chained, y over x");
+                    if (rf != RAD_OK) { ok(what.c_str(), false, "rc=" + std::to_string(rf)); continue; }
+                    dget_into(dr[1], r1); dget_into(dy[1], y1);
+                    size_t ndr = 0, ndy = 0, moved = 0;
+                    for (size_t i = 0; i < N; ++i) { ndr += r0[i] != r1[i]; ndy += y0[i] != y1[i]; moved += r1[i] != hr[i]; }
+                    ok((what + " is byte-identical to rmsnorm + add + rmsnorm").c_str(), ndr == 0 && ndy == 0 && moved > N / 2,
+                       "residual differs " + std::to_string(ndr) + ", y differs " + std::to_string(ndy) + ", moved " + std::to_string(moved));
+                }
+            }
+            dfree_all();
+        }
+}
+
 /* ---- dflash_conv_had_quant_i8g, against dflash_conv + had_quant_act_i8g --------------------- */
 static void dflash_conv_had_quant_i8g_numeric(const Plugin& pl) {
     const RadKernelInfo* cv  = find(pl, "dflash_conv_t2_g16_bf16");
@@ -44364,6 +44435,10 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
     if (sel("add_rmsnorm_bf16")) {
         if (!g_case) std::printf("\nadd_rmsnorm, against add then rmsnorm\n");
         add_rmsnorm_numeric(pl);
+    }
+    if (sel("rmsnorm_add_rmsnorm_bf16")) {
+        if (!g_case) std::printf("\nrmsnorm_add_rmsnorm, against rmsnorm, add and rmsnorm\n");
+        rmsnorm_add_rmsnorm_numeric(pl);
     }
     if (sel("dflash_conv_had_quant_i8g_bf16")) {
         if (!g_case) std::printf("\ndflash_conv_had_quant_i8g, against dflash_conv + had_quant_act_i8g\n");

@@ -137,6 +137,34 @@ struct MuseJunction {
     }
 };
 
+/* The junction at writing heights, where the next linear reads the norm output in bf16: the branch's
+ * norm, the residual add and the next norm in one launch. `x` holds the branch output going in and
+ * the norm output coming out, as the three ops leave it. The all-reduce stays apart. */
+struct MuseStepJunction {
+    static constexpr int64_t kRows = 64;   /* the op's most rows */
+    rad_op     op = 0;
+    int64_t    hi = 0;
+    rad_buf    x = 0, res = 0;
+    rad_weight w = 0, wp = 0;
+
+    int declare(RadBuilder* b, const Geom& g, double post_eps, rad_buf x_, rad_buf res_,
+                rad_weight w_, rad_weight wp_) {
+        x = x_; res = res_; w = w_; wp = wp_; hi = std::min<int64_t>(g.max_tok, kRows);
+        if (!rad_op_declared(b, "rmsnorm_add_rmsnorm")) return RAD_OK;
+        op = RAD_OP_OPT(b, "rmsnorm_add_rmsnorm",
+                        RAD_PARAMS(RAD_RANGE("M", 1, hi), RAD_INT("n", g.n_embd),
+                                   RAD_F64("eps", g.eps), RAD_F64("post_eps", post_eps),
+                                   RAD_F64("wadd", 1.0), RAD_STR("dtype", g.dtype)),
+                        RAD_WEIGHTS(wp, w));
+        if (op) rw(b, op, {x, res}, {res, x});
+        return RAD_OK;
+    }
+    bool fits(int64_t T) const { return op && T <= hi; }
+    void step(RadCtx* c, int64_t T) const {
+        RAD_ISSUE_N(c, op, T, brows(x, T), brows(res, T), RAD_W(wp), RAD_W(w), brows(x, T));
+    }
+};
+
 /* One trunk layer. The rope ops exist only where layer_rope_theta says so; the branch is fixed
  * per layer by the model. */
 struct Layer {
@@ -157,6 +185,7 @@ struct Layer {
     MuseJunction j_am, j_ma;
     /* Control-vector steering on the single residual stream (arch/common/rad_block_hc.h). */
     HcProject proj;
+    MuseStepJunction s_am, s_ma;    /* attention -> feed-forward, and -> the next layer, at writing heights */
     /* Which of the seven are rotated (kRot*): all in a whole rotated trunk, none in a plain one. A
      * rotated trunk may keep any linear plain bf16 (a recipe's measured promotions); that linear
      * rides gemm_nt over the bf16 plane its producer writes beside the codes. */
@@ -760,6 +789,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 RAD_ARCH_TRY(lay.lk.span_parts(b, &kv_lo, &kv_hi, &kv_all, 1));
                 RAD_ARCH_TRY(lay.lv.span_parts(b, &kv_lo, &kv_hi, &kv_all, 1));
             }
+            /* The writing step's junction behind the previous layer's feed-forward, where no control
+             * vector projects the residual in between. */
+            if (l > 0 && !m.calib.on && !m.b_proj_on) {
+                Layer& prev = m.layers[(size_t)l - 1];
+                RAD_ARCH_TRY(prev.s_ma.declare(b, g, m.post_eps, m.b_h, m.b_x, lay.w_norm,
+                                               prev.w_fpost));
+            }
         }
         /* Fuse weightless Q/K RMSNorm, optional sliding NeoX RoPE (with YaRN), and paged KV store
          * into one chained launch when supported (head_dim 128/256/512, bf16); otherwise declare
@@ -925,6 +961,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               tot2[2] = { g.n_ff_all, g.n_ff_all };
                 RAD_ARCH_TRY(lay.lgu.span_parts(b, lo2, hi2, tot2, 2));
             }
+            if (!m.calib.on)
+                RAD_ARCH_TRY(lay.s_am.declare(b, g, m.post_eps, m.b_h, m.b_x, lay.w_fnorm,
+                                              lay.w_post));
         }
         if ((lay.rot & kRotDown) && m.a_ffn.q8_fed)
             RAD_ARCH_TRY(lay.gq_ffn.declare(b, g, m.b_gu, m.a_ffn, g.n_ff, "silu", 0,
@@ -1277,6 +1316,9 @@ static void step(RadCtx* c, const RadBatch* batch) {
         else               l.lo.step(c, m.b_attn, m.b_h, T);
         if (m.fuse_junc && l.j_am.fits(T)) {
             l.j_am.step(c, T);
+        } else if (l.s_am.fits(T)) {
+            if (l.op_ar) RAD_ISSUE_N(c, l.op_ar, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
+            l.s_am.step(c, T);
         } else {
             if (l.op_ar) RAD_ISSUE_N(c, l.op_ar, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
             RAD_ISSUE(c, l.op_post, brows(m.b_h, T), RAD_W(l.w_post), brows(m.b_h, T));
@@ -1296,6 +1338,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
         if (m.fuse_junc && l.j_ma.fits(T)) {
             l.j_ma.step(c, T);
+            skip_attn_norm = true;
+        } else if (l.s_ma.fits(T)) {
+            if (l.op_far) RAD_ISSUE_N(c, l.op_far, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);
+            l.s_ma.step(c, T);
             skip_attn_norm = true;
         } else {
             if (l.op_far) RAD_ISSUE_N(c, l.op_far, T * m.g.n_embd, brows(m.b_h, T), RAD_NONE);

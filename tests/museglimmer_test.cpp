@@ -102,16 +102,20 @@ RadBuildCtx muse_ctx(int rank = 0, int world = 1, int64_t patches = 0) {
 }
 
 /* One trunk layer's declared ops, in order: the double-norm block with its four norms, the gated
- * attention, and the rotary only where the layer carries one. */
-std::vector<std::string> layer_ops(bool rope, bool ar) {
-    std::vector<std::string> v = { "rmsnorm", "gemm_nt", "gemm_nt", "gemm_nt", "gemm_nt",
-                                   "rmsnorm", "rmsnorm" };
+ * attention, and the rotary only where the layer carries one. `junc`: with the junctions a step of
+ * at most 64 rows issues, each declared behind the linears that read it: the one before this layer
+ * (not in the first) and the one before its feed-forward. */
+std::vector<std::string> layer_ops(bool rope, bool ar, bool junc, bool first) {
+    std::vector<std::string> v = { "rmsnorm", "gemm_nt", "gemm_nt", "gemm_nt", "gemm_nt" };
+    if (junc && !first) v.push_back("rmsnorm_add_rmsnorm");
+    for (const char* s : { "rmsnorm", "rmsnorm" }) v.push_back(s);
     if (rope) { v.push_back("rope"); v.push_back("rope"); }
     for (const char* s : { "attn_paged", "kv_store", "act_mul", "gemm_nt" })
         v.push_back(s);
     if (ar) v.push_back("all_reduce");
-    for (const char* s : { "rmsnorm", "add", "rmsnorm", "gemm_nt", "silu_mul", "gemm_nt" })
-        v.push_back(s);
+    for (const char* s : { "rmsnorm", "add", "rmsnorm", "gemm_nt" }) v.push_back(s);
+    if (junc) v.push_back("rmsnorm_add_rmsnorm");
+    for (const char* s : { "silu_mul", "gemm_nt" }) v.push_back(s);
     if (ar) v.push_back("all_reduce");
     for (const char* s : { "rmsnorm", "add" }) v.push_back(s);
     return v;
@@ -119,13 +123,13 @@ std::vector<std::string> layer_ops(bool rope, bool ar) {
 
 /* The trunk's ops as DECLARED, from the embedding to the capped logits (attn_paged before
  * kv_store, the family's declare convention). */
-std::vector<std::string> trunk_decl(int n_layer, int world) {
+std::vector<std::string> trunk_decl(int n_layer, int world, bool junc = true) {
     std::vector<std::string> want = { "embed_lookup" };
     if (world > 1) want.push_back("all_reduce");
     want.push_back("rmsnorm");                       /* the weightless embedding norm */
     for (int l = 0; l < n_layer; ++l) {
         const bool glob = l % 4 == 3;                /* is_full_attention(l, 4) at 8 layers */
-        for (const std::string& s : layer_ops(!glob, world > 1)) want.push_back(s);
+        for (const std::string& s : layer_ops(!glob, world > 1, junc, l == 0)) want.push_back(s);
     }
     want.push_back("rmsnorm");                       /* the final norm */
     want.push_back("gather_rows");
@@ -134,9 +138,16 @@ std::vector<std::string> trunk_decl(int n_layer, int world) {
     return want;
 }
 
-/* The trunk's ops as ISSUED: kv_store runs before its layer's attention. */
+/* The trunk's ops as ISSUED: kv_store runs before its layer's attention, and the norm, add and norm
+ * between two linears are one launch (the last layer's are the final norm's, which stays apart). */
 std::vector<std::string> trunk_step(int n_layer, int world) {
-    std::vector<std::string> want = trunk_decl(n_layer, world);
+    std::vector<std::string> want = trunk_decl(n_layer, world, false);
+    for (size_t i = 0; i + 3 < want.size(); ++i)
+        if (want[i] == "rmsnorm" && want[i + 1] == "add" && want[i + 2] == "rmsnorm" &&
+            want[i + 3] == "gemm_nt") {
+            want[i] = "rmsnorm_add_rmsnorm";
+            want.erase(want.begin() + (long)i + 1, want.begin() + (long)i + 3);
+        }
     for (size_t i = 0; i + 1 < want.size(); ++i)
         if (want[i] == "attn_paged" && want[i + 1] == "kv_store")
             std::swap(want[i], want[i + 1]);
@@ -1118,6 +1129,98 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         }
         auto pf = kit(b, {}, { 200 });
         check_asym_step(b, pf.get(), world - 1, world, 0, 56, "w4a8i8_asym");
+    }
+}
+
+/* A step of at most 64 rows issues the same 15 junctions as rmsnorm_add_rmsnorm, whose bf16 output
+ * the next linear reads, whatever the trunk's grid; a taller pass, or a build without the op, keeps
+ * the three ops. */
+TEST(museglimmer_ct_fuses_the_junctions_of_a_writing_step) {
+    for (int world : { 1, 2 }) {
+        for (const bool have : { true, false }) {
+            RadBuilder b;
+            b.encs = muse_linears(muse_a4_enc(RAD_U4));
+            b.undeclared.insert("rmsnorm_quant_i8g");
+            if (!have) b.undeclared.insert("rmsnorm_add_rmsnorm");
+            RadBuildCtx ctx = muse_ctx(world - 1, world);
+            REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
+            CHECK_EQ(count_op(b, "rmsnorm_add_rmsnorm"), have ? 15 : 0);
+            for (const int rows : { 1, 16, 64, 65, 200 }) {
+                auto k = kit(b, {}, { rows });
+                auto v = step_checked(b, k.get(), world - 1, world);
+                const auto ops = issued_ops(b, *v[0]);
+                const bool fused = have && rows <= 64;
+                CHECK_EQ(count_issued(ops, "rmsnorm_add_rmsnorm"), fused ? 15 : 0);
+                CHECK_EQ(count_issued(ops, "add"), fused ? 1 : 16);
+                /* embedding, layer 0's input, the last branch and the final norm; four a layer
+                 * and the two weightless ones of q and k */
+                CHECK_EQ(count_issued(ops, "rmsnorm"), 2 + 6 * 8 - (fused ? 30 : 0));
+            }
+            if (!have) continue;
+            /* layer 0's two, in declare order: before its feed-forward, before layer 1 */
+            const RecOp* am = find_op(b, "rmsnorm_add_rmsnorm", 0);
+            const RecOp* ma = find_op(b, "rmsnorm_add_rmsnorm", 1);
+            REQUIRE(am && ma);
+            for (const RecOp* o : { am, ma }) {
+                CHECK(near(pflt(o, "eps"), 1e-5, 1e-12));
+                CHECK(near(pflt(o, "post_eps"), 1e-8, 1e-15));
+                CHECK(near(pflt(o, "wadd"), 1.0, 1e-12));
+                CHECK_EQ(param(o, "M")->ihi, 64LL);
+                CHECK(o->reads == std::vector<rad_buf>({ b_h(b, "h"), b_h(b, "x") }));
+                CHECK(o->writes == std::vector<rad_buf>({ b_h(b, "x"), b_h(b, "h") }));
+                REQUIRE_EQ(o->w.size(), (size_t)2);
+            }
+            CHECK_EQ(am->w[0], w_h(b, "blk.0.attn_post.weight"));
+            CHECK_EQ(am->w[1], w_h(b, "blk.0.ffn_norm.weight"));
+            CHECK_EQ(ma->w[0], w_h(b, "blk.0.ffn_post.weight"));
+            CHECK_EQ(ma->w[1], w_h(b, "blk.1.attn_norm.weight"));
+        }
+    }
+}
+
+/* A step of at most 64 rows issues the same 15 junctions as rmsnorm_add_rmsnorm, whose bf16 output
+ * the next linear reads, whatever the trunk's grid; a taller pass, or a build without the op, keeps
+ * the three ops. */
+TEST(museglimmer_ct_fuses_the_junctions_of_a_writing_step) {
+    for (int world : { 1, 2 }) {
+        for (const bool have : { true, false }) {
+            RadBuilder b;
+            b.encs = muse_linears(muse_a4_enc(RAD_U4));
+            b.undeclared.insert("rmsnorm_quant_i8g");
+            if (!have) b.undeclared.insert("rmsnorm_add_rmsnorm");
+            RadBuildCtx ctx = muse_ctx(world - 1, world);
+            REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
+            CHECK_EQ(count_op(b, "rmsnorm_add_rmsnorm"), have ? 15 : 0);
+            for (const int rows : { 1, 16, 64, 65, 200 }) {
+                auto k = kit(b, {}, { rows });
+                auto v = step_checked(b, k.get(), world - 1, world);
+                const auto ops = issued_ops(b, *v[0]);
+                const bool fused = have && rows <= 64;
+                CHECK_EQ(count_issued(ops, "rmsnorm_add_rmsnorm"), fused ? 15 : 0);
+                CHECK_EQ(count_issued(ops, "add"), fused ? 1 : 16);
+                /* embedding, layer 0's input, the last branch and the final norm; four a layer
+                 * and the two weightless ones of q and k */
+                CHECK_EQ(count_issued(ops, "rmsnorm"), 2 + 6 * 8 - (fused ? 30 : 0));
+            }
+            if (!have) continue;
+            /* layer 0's two, in declare order: before its feed-forward, before layer 1 */
+            const RecOp* am = find_op(b, "rmsnorm_add_rmsnorm", 0);
+            const RecOp* ma = find_op(b, "rmsnorm_add_rmsnorm", 1);
+            REQUIRE(am && ma);
+            for (const RecOp* o : { am, ma }) {
+                CHECK(near(pflt(o, "eps"), 1e-5, 1e-12));
+                CHECK(near(pflt(o, "post_eps"), 1e-8, 1e-15));
+                CHECK(near(pflt(o, "wadd"), 1.0, 1e-12));
+                CHECK_EQ(param(o, "M")->ihi, 64LL);
+                CHECK(o->reads == std::vector<rad_buf>({ b_h(b, "h"), b_h(b, "x") }));
+                CHECK(o->writes == std::vector<rad_buf>({ b_h(b, "x"), b_h(b, "h") }));
+                REQUIRE_EQ(o->w.size(), (size_t)2);
+            }
+            CHECK_EQ(am->w[0], w_h(b, "blk.0.attn_post.weight"));
+            CHECK_EQ(am->w[1], w_h(b, "blk.0.ffn_norm.weight"));
+            CHECK_EQ(ma->w[0], w_h(b, "blk.0.ffn_post.weight"));
+            CHECK_EQ(ma->w[1], w_h(b, "blk.1.attn_norm.weight"));
+        }
     }
 }
 

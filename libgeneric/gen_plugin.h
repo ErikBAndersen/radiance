@@ -420,6 +420,7 @@ int gen_rad_cast(const RadArgs* a, RadStream s);
 int gen_rad_rmsnorm(const RadArgs* a, RadStream s);
 int gen_rad_rmsnorm_rows(const RadArgs* a, RadStream s);
 int gen_rad_add_rmsnorm(const RadArgs* a, RadStream s);
+int gen_rad_rmsnorm_add_rmsnorm(const RadArgs* a, RadStream s);
 int gen_rad_rmsnorm_p(const RadArgs* a, RadStream s);
 int gen_rad_add(const RadArgs* a, RadStream s);
 int gen_rad_mul(const RadArgs* a, RadStream s);
@@ -439,6 +440,7 @@ int gen_rad_kv_store_streamed(const RadArgs* a, RadStream s);
 
 /* --- Round 8 Bucket 1: shape, fuse, and layout hooks --- */
 int gen_shape_add_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
+int gen_shape_rmsnorm_add_rmsnorm(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_embed_lookup(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_embed_lookup_q(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 int gen_shape_fill(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
@@ -479,6 +481,7 @@ int gen_shape_scatter_rows_bf16(const RadParam* p, int n_p, int operand, RadOpdD
 int gen_shape_scatter_rows_u8(const RadParam* p, int n_p, int operand, RadOpdDesc* out);
 
 int gen_fuse_add_rmsnorm(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
+int gen_fuse_rmsnorm_add_rmsnorm(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
 int gen_fuse_qk_norm_rope_gate_kv_store(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
 int gen_fuse_qk_norm_rope_gate_kv_store_streamed(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
 int gen_fuse_qkv_norm_rope_kv_store(const RadParam* p, int n_p, uint64_t present, int step, RadFuseStep* out);
