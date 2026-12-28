@@ -235,6 +235,7 @@ struct Model {
     bool    arm8 = false;
 
     rad_buf b_h_out = 0, b_hout = 0, b_logits = 0;
+    CoarseHead chead{};
 
     /* ---- the multi-token-prediction head (arch/common/rad_block_mtp_hc.h). Declared only when
      * the deployment speculates, since its ~2.5 GiB of weights would otherwise be loaded and never
@@ -410,7 +411,9 @@ static int declare_dflash2(RadBuilder* b, const RadModelMeta* meta, const RadBui
     }
     RAD_ARCH_TRY(declare_dflash2_from_meta(b, m.nm, meta, ctx, m.g, o, &m.df, &m.dfw, &m.kv_draft));
     m.have_df = true;
-    return RAD_OK;
+    return m.chead.declare(b, meta, m.g, m.df.dhead, m.nm.f("output.weight"),
+                           m.gguf ? m.nm.ckpt("output.weight") : m.nm.ckpt("lm_head.weight"),
+                           m.w_lm_head, m.b_hout, 0.0f);
 }
 
 /* Whether the container names a DFlash2 drafter at all (`draft.architectures`), by its
@@ -2554,9 +2557,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
             RAD_ISSUE_N(c, m.op_logits_fill, batch->n_out, brows(m.b_logits, batch->n_out));
             return;
         }
-        RAD_ISSUE_N(c, m.op_logits, batch->n_out,
-                    brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
-                    brows(m.b_logits, batch->n_out));
+        if (batch->coarse_head)
+            m.chead.step(c, batch->n_out, m.b_hout);
+        else
+            RAD_ISSUE_N(c, m.op_logits, batch->n_out,
+                        brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
+                        brows(m.b_logits, batch->n_out));
     }
 }
 
@@ -2693,10 +2699,11 @@ static const RadOptionSpec kOptions[] = {
     { "mtp-draft-head-q2", RAD_OPT_ENUM, "on", kMtpDraftHeadQ2, 3,
       "2-bit MTP draft head: on uses it when present, auto skips it when unreranked "
       "(world > 1 without vocab sharding), off always uses lm_head" },
+    RAD_ARCH_LM_HEAD_SCAN_OPTION,
 };
-extern "C" int rad_plugin_option_count(void) { return 1; }
+extern "C" int rad_plugin_option_count(void) { return 2; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i == 0 ? &kOptions[0] : nullptr;
+    return i >= 0 && i < 2 ? &kOptions[i] : nullptr;
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()

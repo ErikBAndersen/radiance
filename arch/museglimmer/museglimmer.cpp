@@ -194,6 +194,7 @@ struct Model {
     rad_weight w_tok = 0, w_out_norm = 0, w_lm_head = 0;
     rad_op op_embed = 0, op_embed_ar = 0, op_embed_norm = 0;
     rad_op op_final_norm = 0, op_gather = 0, op_logits = 0, op_cap = 0;
+    CoarseHead chead{};
 
     /* ---- media (arch/museglimmer/rad_block_museglimmer_vision.h): the vision tower and the scatter of
      * its rows, declared only when the container carries a tower and the deployment asked for
@@ -1033,6 +1034,9 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(declare_dflash2_from_meta(b, nm, meta, ctx, g, o,
                                                    &m.df2, &m.df2w, &m.kv_draft));
             m.have_df2 = true;
+            RAD_ARCH_TRY(m.chead.declare(b, meta, g, m.df2.dhead, nm.f("output.weight"),
+                                         nm.ckpt("lm_head.weight"), m.w_lm_head, m.b_hout,
+                                         m.op_cap ? m.softcap : 0.0f));
         } else {
             RAD_ARCH_TRY(declare_muse_dflash(&m.df, &m.dfw, &m.kv_draft, b, nm, meta, ctx, g,
                                              m.taps, (int)g.n_layer, m.w_tok, m.w_lm_head));
@@ -1225,6 +1229,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
                     brows(m.b_h, batch->n_tok),
                     praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(m.b_hout, batch->n_out));
+        if (batch->coarse_head) {
+            m.chead.step(c, batch->n_out, m.b_hout);
+            return;
+        }
         RAD_ISSUE_N(c, m.op_logits, batch->n_out,
                     brows(m.b_hout, batch->n_out), RAD_W(m.w_lm_head),
                     brows(m.b_logits, batch->n_out));
@@ -1263,6 +1271,11 @@ static const RadChatFormat* chat_format(const RadModelMeta*) {
 
 #ifndef RAD_ARCH_NO_EXPORTS
 RAD_ARCH_PROBE(museglimmer)
+static const RadOptionSpec kOptions[] = { RAD_ARCH_LM_HEAD_SCAN_OPTION };
+extern "C" int rad_plugin_option_count(void) { return 1; }
+extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
+    return i == 0 ? &kOptions[0] : nullptr;
+}
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
 RAD_ARCH_PLUGIN_CLAIMS(museglimmer, "0.1.0",

@@ -2269,6 +2269,56 @@ TEST(muse_dflash_reduces_the_sharded_embedding_before_the_block) {
     }
 }
 
+/* A coarse step reads the drafter's 2-bit head in place of the lm_head and its softcap, which the
+ * core applies to the candidates. Without that head, with option lm-head-scan=full, on two ranks or
+ * without a library for the second read, the plugin declares none of it. */
+TEST(museglimmer_scores_the_vocabulary_with_the_draft_head) {
+    struct Case { bool q2; const char* scan; int world; bool lib; bool want; };
+    for (const Case& cs : { Case{ true, nullptr, 1, true, true }, Case{ true, "draft", 1, true, true },
+                            Case{ true, "full", 1, true, false }, Case{ false, nullptr, 1, true, false },
+                            Case{ true, nullptr, 2, true, false }, Case{ true, nullptr, 1, false, false } }) {
+        MetaKV mk = muse_dflash2_meta();
+        RadModelMeta meta = *mk.meta();
+        RadParam opt{};
+        opt.key  = "lm-head-scan";
+        opt.kind = RAD_P_STR;
+        opt.sval = cs.scan;
+        if (cs.scan) { meta.options = &opt; meta.n_options = 1; }
+        RadBuilder b;
+        if (cs.q2) b.encs = coarse_head_encs("dflash.draft_head.");
+        const auto rest = muse_dflash2_iqr_encs(true);
+        b.encs.insert(b.encs.end(), rest.begin(), rest.end());
+        if (!cs.lib) b.undeclared.insert("logits_refine");
+        RadBuildCtx ctx = spec_ctx(0, cs.world, 3);
+        REQUIRE_EQ(museglimmer::declare(&b, &meta, &ctx), RAD_OK);
+        const auto& m = museglimmer::g_model[rad_build_slot(&ctx)];
+        CHECK_EQ(b.coarse_logits != 0, cs.want);
+        CHECK_EQ(find_b(b, "coarse_log") != nullptr, cs.want);
+        if (!cs.want) continue;
+        CHECK_EQ(b.coarse_hidden, m.b_hout);
+        CHECK_EQ(b.coarse_exact, m.w_lm_head);
+        CHECK_EQ(b.coarse_cap, 20.0f);
+        CHECK_EQ(find_b(b, "coarse_log")->d.kind, (int32_t)RAD_BUF_PERSIST);
+        for (int coarse : { 0, 1 }) {
+            auto k = kit(b, { 1, 1 }, {});
+            k->b.coarse_head = coarse;
+            auto v = run_passes(b, museglimmer::step, { k.get() }, 0, 1);
+            CHECK_PASSES(b, v);
+            int head = 0, cap = 0, act = 0, scan = 0;
+            for (const RecIssue& is : v[0]->issues) {
+                head += is.op == m.op_logits;
+                cap  += is.op == m.op_cap;
+                act  += is.op == m.chead.h.op_dquant;
+                scan += is.op == m.chead.h.op_dlogits;
+            }
+            CHECK_EQ(head, coarse ? 0 : 1);
+            CHECK_EQ(cap, coarse ? 0 : 1);
+            CHECK_EQ(act, coarse);
+            CHECK_EQ(scan, coarse);
+        }
+    }
+}
+
 TEST(muse_dflash2_shares_only_an_identical_bf16_head) {
     for (bool identical : {false, true}) for (bool softcap : {false, true}) {
         const bool share = identical && !softcap;

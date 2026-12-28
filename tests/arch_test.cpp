@@ -20477,6 +20477,42 @@ TEST(qwen4exp_finds_its_dflash2_drafter_and_leaves_a_malformed_one_out) {
     }
 }
 
+/* A coarse step reads the drafter's 2-bit head in place of the lm_head. */
+TEST(qwen4exp_scores_the_vocabulary_with_the_draft_head) {
+    for (const char* scan : { (const char*)nullptr, "full" }) {
+        MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
+        RadModelMeta meta = *mk.meta();
+        RadParam opt{};
+        opt.key  = "lm-head-scan";
+        opt.kind = RAD_P_STR;
+        opt.sval = scan;
+        if (scan) { meta.options = &opt; meta.n_options = 1; }
+        RadBuilder b;
+        b.encs = coarse_head_encs("dflash.draft_head.");
+        declare_qwen4exp(b, meta, 0, 1, 64, 4, 7, 200000);
+        const qwen4exp_fp8::Model& m = qwen4exp_fp8::g_model[0];
+        REQUIRE(m.have_df);
+        CHECK_EQ(b.coarse_logits != 0, scan == nullptr);
+        if (scan) continue;
+        CHECK_EQ(b.coarse_hidden, m.b_hout);
+        CHECK_EQ(b.coarse_exact, m.w_lm_head);
+        CHECK_EQ(b.coarse_cap, 0.0f);
+        for (int coarse : { 0, 1 }) {
+            auto k = kit(b, { 1, 1 }, {});
+            k->b.coarse_head = coarse;
+            const RadCtx c = step_qwen4exp(b, &k->b, 0, 1, /*check_ok=*/true);
+            int head = 0, cheap = 0;
+            for (const RecIssue& is : c.issues) {
+                head  += is.op == m.op_logits;
+                cheap += is.op == m.chead.h.op_dlogits;
+            }
+            CHECK_EQ(head, coarse ? 0 : 1);
+            CHECK_EQ(cheap, coarse);
+            CHECK_LINT(b, &c);
+        }
+    }
+}
+
 TEST(qwen4exp_spec_ngram_leaves_a_dflash2_drafter_out) {
     MetaKV mk = with_dflash2(MetaKV(qwen4exp_meta()));
     {

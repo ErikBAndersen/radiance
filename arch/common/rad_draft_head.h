@@ -4,6 +4,7 @@
  *                   + row_topk_merge (shortlist of R candidates) or pair_argmax (global top-1).
  *   DraftHeadQ2  -- optional 2-bit / 8-bit / bf16 draft head (weights, quant_act_i8 + gemm_nt_q or
  *                   gemm_nt / logits_gemm, optional logit_rerank, and DraftTopK).
+ *   CoarseHead   -- the trunk's output layer read through that 2-bit head first.
  *
  * Used by DFlash2, DSpark, MTP-Q, MTP-HC, Gemma4-DFlash, Muse-DFlash and ERNIE-DSpark.
  */
@@ -317,5 +318,51 @@ struct DraftHeadQ2 {
         topk.step_merge(c, S, pair, gath, idx, val);
     }
 };
+
+/* ================================================================== CoarseHead */
+
+/* The output layer in two reads (rad_declare_coarse_head): the drafter's 2-bit head, which is the
+ * target's own lm_head at two bits, scores the whole vocabulary at a quarter of the lm_head's bytes,
+ * and the core computes the best candidates' logits from the lm_head itself. Reading the whole
+ * lm_head is 2.2 ms of a 40 ms step of Muse Glimmer 1.5 30B on one R9700. Option `lm-head-scan`:
+ * `draft` where the container allows it, `full` for the whole lm_head every step. */
+struct CoarseHead {
+    DraftHeadQ2 h{};
+    rad_buf q = 0, s = 0, sum = 0, log = 0;
+
+    /* After the drafter declared its head `dh` and the plugin its logits. No-op unless the head is
+     * 2-bit and covers the vocabulary, the lm_head (`lm_name`, from `lm_src` of the checkpoint) is
+     * i8 and no adapter's target, and one rank holds both. */
+    int declare(RadBuilder* b, const RadModelMeta* meta, const Geom& g, const DraftHeadQ2& dh,
+                const char* lm_name, const char* lm_src, rad_weight lm, rad_buf x, float cap) {
+        if (std::strcmp(rad_param_gets(meta->options, meta->n_options, "lm-head-scan", "draft"),
+                        "draft") != 0 ||
+            g.world != 1 || !dh.w_dh || !dh.w_dhs || dh.head_i8 || dh.head_bf16 ||
+            std::strcmp(g.dtype, "bf16") != 0 ||
+            weight_codes_dtype(b, lm_name, RAD_BF16) != RAD_I8 ||
+            rad_lora_source_targeted(b, lm_src) || !rad_op_declared(b, "logits_refine"))
+            return RAD_OK;
+        h.w_dh = dh.w_dh;
+        h.w_dhs = dh.w_dhs;
+        const int64_t mr = g.max_logit_rows, pad = (mr + 15) / 16 * 16;
+        /* Persistent: this runs before the drafter's passes and is declared after them, so shared
+         * storage could lie over the taps they still read. */
+        q   = decl_b(b, "coarse_q",   RAD_I8,   { mr, g.n_embd }, RAD_BUF_PERSIST);
+        s   = decl_b(b, "coarse_s",   RAD_F32,  { mr, 1 }, RAD_BUF_PERSIST);
+        sum = decl_b(b, "coarse_sum", RAD_F32,  { g.n_embd / DraftHeadQ2::W2_GROUP, pad }, RAD_BUF_PERSIST);
+        log = decl_b(b, "coarse_log", RAD_BF16, { mr, g.n_vocab }, RAD_BUF_PERSIST);
+        RAD_ARCH_TRY(h.declare_gemm(b, g, mr, g.n_vocab, x, q, s, sum, log));
+        return rad_declare_coarse_head(b, log, x, lm, cap);
+    }
+    void step(RadCtx* c, int64_t M, rad_buf x) const { h.step_logits(c, M, x, q, s, sum, log); }
+};
+
+/* The option's row for a plugin's table. */
+static const char* const kLmHeadScan[] = { "draft", "full" };
+#define RAD_ARCH_LM_HEAD_SCAN_OPTION \
+    { "lm-head-scan", RAD_OPT_ENUM, "draft", ::rad::arch::kLmHeadScan, 2, \
+      "output layer: draft scores the vocabulary with the drafter's 2-bit head and reads the " \
+      "lm_head for the best 1024 candidates only, where nothing needs the other logits; full " \
+      "always reads the whole lm_head" }
 
 } }  /* namespace rad::arch */

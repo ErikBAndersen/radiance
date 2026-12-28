@@ -96,6 +96,9 @@ struct RadBuilder {
     bool (*same_bf16)(const char*, const char*, int64_t, int64_t) = nullptr;
     rad_buf    score_hidden = 0;   /* rad_declare_scores */
     rad_weight score_table = 0;
+    rad_buf    coarse_logits = 0, coarse_hidden = 0;   /* rad_declare_coarse_head */
+    rad_weight coarse_exact = 0;
+    float      coarse_cap = 0.0f;
     std::vector<RecWeight> weights;
     std::vector<RecBuf>    bufs;
     std::set<std::string>  seen_bufs;   /* buffer names declared so far; a repeat is a duplicate */
@@ -170,8 +173,9 @@ struct RadBuilder {
     struct LoraAliasRec { std::string native, from, to; int64_t from_lo, from_hi, to_lo; };
     std::vector<LoraAliasRec> lora_aliases;
 
-    /* What rad_weight_encoding answers: the first entry whose key the source name contains. Empty
-     * means no model, so every weight is plain in its declared dtype. */
+    /* What rad_weight_encoding answers: the first entry whose key the source name contains, or is
+     * when the key starts with '='. Empty means no model, so every weight is plain in its declared
+     * dtype. */
     std::vector<std::pair<std::string, RadEncoding>> encs;
     /* As rad-convert: rad_weight_encoding answers RAD_E_NOTFOUND for a name with no map yet. */
     bool encs_after_map = false;
@@ -239,7 +243,9 @@ extern "C" int rad_weight_encoding(RadBuilder* b, const char* source, RadEncodin
         if (!mapped) return RAD_E_NOTFOUND;
     }
     for (const auto& [key, e] : b->encs) {
-        if (!source || !std::strstr(source, key.c_str())) continue;
+        if (!source || (key[0] == '=' ? key.compare(1, std::string::npos, source) != 0
+                                      : !std::strstr(source, key.c_str())))
+            continue;
         *out = e;
         if (shape || rank) {
             const auto it = b->shapes.find(source);
@@ -389,6 +395,17 @@ extern "C" void rad_note(RadBuilder* b, const char* fmt, ...) {
 extern "C" int rad_declare_logits(RadBuilder* b, rad_buf logits) {
     if (!b || !logits) return RAD_E_INVAL;
     b->logits = logits;
+    return RAD_OK;
+}
+
+/* The coarse head's scores, hidden rows, exact head and softcap, recorded for the tests. */
+extern "C" int rad_declare_coarse_head(RadBuilder* b, rad_buf coarse, rad_buf hidden,
+                                       rad_weight lm_head, float cap) {
+    if (!b || !coarse || !hidden || !lm_head) return RAD_E_INVAL;
+    b->coarse_logits = coarse;
+    b->coarse_hidden = hidden;
+    b->coarse_exact = lm_head;
+    b->coarse_cap = cap;
     return RAD_OK;
 }
 
@@ -909,6 +926,14 @@ std::string pstr(const RecOp* o, const char* key) {
 const RecWeight* find_w(const RadBuilder& b, const std::string& name) {
     for (const auto& w : b.weights) if (w.name == name) return &w;
     return nullptr;
+}
+
+/* An int8 lm_head and the drafter's 2-bit copy of it, as the containers with a two-read output layer
+ * (rad_declare_coarse_head) hold them. */
+std::vector<std::pair<std::string, RadEncoding>> coarse_head_encs(const char* draft_head) {
+    RadEncoding u2 = rad_enc_affine(RAD_U2, RAD_F16, 1, 128);
+    rad_enc_add_plane(&u2, "zero", RAD_U8, 1, 128);
+    return { { draft_head, u2 }, { "=output.weight", rad_enc_affine(RAD_I8, RAD_BF16, 1, 128) } };
 }
 
 const RecBuf* find_b(const RadBuilder& b, const std::string& name) {

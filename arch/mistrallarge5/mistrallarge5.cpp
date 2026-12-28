@@ -465,6 +465,7 @@ struct Model {
     ActQ    act{}, route{};
     rad_weight token = 0, head = 0;
     rad_op  embed = 0, embed_ar = 0, gather = 0, head_op = 0;
+    CoarseHead chead{};
     /* The vision tower and the scatter of its rows into the embedding (0 when not declared). */
     PixtralNative vision{};
     ImageRows     inject{};
@@ -1374,6 +1375,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (!m.gather || !m.head_op) return RAD_E_INVAL;
     if (m.want_df) RAD_ARCH_TRY(declare_dflash2(b, meta, ctx, m));
     else if (m.want_mtp) RAD_ARCH_TRY(declare_mtp(b, m, meta, ctx));
+    /* Whichever drafter it is: its 2-bit head, when that covers the whole vocabulary. */
+    if (m.draft_vocab.empty())
+        RAD_ARCH_TRY(m.chead.declare(b, meta, g, m.want_df ? m.df.dhead : m.mtp.dhead,
+                                     nm.f("output.weight"), nm.ckpt("output.weight"), m.head,
+                                     m.logit_input, 0.0f));
     rad_note(b,
              "NemoChonk-Nano (mistrallarge5): TP%d, %zu blocks over %lld sublayers: %d GDP, %d "
              "sparse attention, %d dense FFN, %d shortcut MoE (%zu pruned override(s), %zu local "
@@ -1499,8 +1505,11 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.gather, batch->n_out, brows(m.final_hidden, T),
                     praw(batch->out_ids, RAD_I32, batch->n_out),
                     brows(m.logit_input, batch->n_out));
-        RAD_ISSUE_N(c, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out), RAD_W(m.head),
-                    brows(m.logits, batch->n_out));
+        if (batch->coarse_head)
+            m.chead.step(c, batch->n_out, m.logit_input);
+        else
+            RAD_ISSUE_N(c, m.head_op, batch->n_out, brows(m.logit_input, batch->n_out),
+                        RAD_W(m.head), brows(m.logits, batch->n_out));
     }
 }
 
@@ -1564,10 +1573,11 @@ static const RadOptionSpec kOptions[] = {
     { "expert-split", RAD_OPT_ENUM, "experts", kExpertSplit, 2,
       "TP expert sharding: experts keeps whole experts per rank (default, best prefill), "
       "width slices every expert across ranks (faster Flash decode)" },
+    RAD_ARCH_LM_HEAD_SCAN_OPTION,
 };
-extern "C" int rad_plugin_option_count(void) { return 4; }
+extern "C" int rad_plugin_option_count(void) { return 5; }
 extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
-    return i >= 0 && i < 4 ? &kOptions[i] : nullptr;
+    return i >= 0 && i < 5 ? &kOptions[i] : nullptr;
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()

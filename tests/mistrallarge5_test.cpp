@@ -876,6 +876,39 @@ TEST(mistrallarge5_declares_prompt_lookup_speculation) {
     CHECK_PASSES(b, v);
 }
 
+/* A coarse step reads the MTP head's 2-bit copy of the lm_head in its place; without a drafter
+ * there is none. */
+TEST(mistrallarge5_scores_the_vocabulary_with_the_draft_head) {
+    Chonk f;
+    for (int spec : { 3, 0 }) {
+        RadBuilder b;
+        native_encs(b);
+        const auto head = coarse_head_encs("draft_head.");
+        b.encs.insert(b.encs.begin(), head.begin(), head.end());
+        RadBuildCtx ctx = build_ctx(0, 1);
+        ctx.max_spec = spec;
+        REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+        const auto& m = *mistrallarge5::models[0];
+        CHECK_EQ(b.coarse_logits != 0, spec > 0);
+        if (!spec) continue;
+        CHECK_EQ(b.coarse_hidden, m.logit_input);
+        CHECK_EQ(b.coarse_exact, m.head);
+        for (int coarse : { 0, 1 }) {
+            auto k = kit(b, std::vector<int>(3, 1), {});
+            k->b.coarse_head = coarse;
+            auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, 1);
+            CHECK_PASSES(b, v);
+            int whole = 0, cheap = 0;
+            for (const RecIssue& is : v[0]->issues) {
+                whole += is.op == m.head_op;
+                cheap += is.op == m.chead.h.op_dlogits;
+            }
+            CHECK_EQ(whole, coarse ? 0 : 1);
+            CHECK_EQ(cheap, coarse);
+        }
+    }
+}
+
 /* The MTP head at depth 3: the verify window of 1 + 3 rows a sequence, three sequences, and a decode
  * step of one row a sequence, are all lint-clean. */
 TEST(mistrallarge5_speculates_at_mtp_depth_three_lint_clean) {
