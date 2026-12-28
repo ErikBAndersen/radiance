@@ -1616,7 +1616,11 @@ int Checkpoint::open_gguf(const std::string& path) {
     if (meta_.arch == "qwen35") RAD_TRY(qwen35_layouts());
     if (meta_.arch == "museglimmer") RAD_TRY(museglimmer_layouts());
     if (meta_.arch == "nemotronh") RAD_TRY(nemotronh_layouts());
-    if (gguf_llama_cpp_named(meta_.arch, [&](const char* n) { return find(n) != nullptr; }))
+    /* By the file's own architecture: meta_from_gguf calls a llama file "mistral" when it states a
+     * sliding window shorter than its context, and its tensors are llama.cpp's all the same. */
+    std::string arch;
+    gguf_.get_str("general.architecture", &arch);
+    if (gguf_llama_cpp_named(arch, [&](const char* n) { return find(n) != nullptr; }))
         RAD_TRY(llama_cpp_layouts());
     return RAD_OK;
 }

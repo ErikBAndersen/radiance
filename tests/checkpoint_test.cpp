@@ -4904,6 +4904,33 @@ TEST(a_llama_gguf_in_llama_cpp_names_reads_under_the_release_names) {
     CHECK(oc.find("model.embed_tokens.weight") != nullptr);
 }
 
+/* A sliding window shorter than the context makes the file a mistral one, whose window
+ * arch/llama_fp8 checks. Its tensors take the release's names and rotary order like any other
+ * llama file's; a window the context never reaches leaves it a llama one. */
+TEST(a_llama_gguf_with_a_sliding_window_reads_under_the_release_names) {
+    for (const int64_t window : { 1024, 4096 }) {
+        const std::string path = fresh_dir() + "/window.gguf";
+        std::vector<GKv> kvs = llama_cpp_kvs(2, 32, 4, 2, 8, 15);
+        kvs.push_back({ "llama.attention.sliding_window", 4, (double)window, {} });
+        REQUIRE(write_gguf(path, kvs, llama_cpp_tensors()));
+        Checkpoint ck;
+        int rc = -1;
+        stderr_of([&] { rc = ck.open(path); });
+        REQUIRE_EQ(rc, RAD_OK);
+        const bool cut = window < 4096;
+        CHECK_EQ(ck.meta().arch, std::string(cut ? "mistral" : "llama"));
+        const char* stated = ck.meta().get("sliding_window");
+        CHECK_EQ(std::string(stated ? stated : ""), std::string(cut ? "1024" : ""));
+        CHECK(ck.find("model.embed_tokens.weight") != nullptr);
+        for (const SrcTensor& t : ck.tensors()) CHECK(!t.name.starts_with("blk."));
+        const SrcTensor* q = ck.find("model.layers.0.self_attn.q_proj.weight");
+        REQUIRE(q != nullptr);
+        /* row 1 of the release is row 2 of the file, and its row 4 the file's row 1 */
+        CHECK_EQ(((const float*)q->data)[1 * 32], 2000.0f);
+        CHECK_EQ(((const float*)q->data)[4 * 32], 1000.0f);
+    }
+}
+
 /* What arch/llama_fp8 would serve differently from llama.cpp's graph is refused, each by name. */
 TEST(a_llama_gguf_the_plugin_would_serve_otherwise_is_refused) {
     auto open_with = [](const std::vector<GKv>& kvs, const std::vector<GTensor>& ts,
