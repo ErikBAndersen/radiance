@@ -22,6 +22,7 @@
 #include "lora/declare.h"
 #include "lora/lora.h"
 #include "plugin/registry.h"
+#include "../libquant/lq_ggml_dequant.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -895,6 +896,41 @@ TEST(declare_matrix_runtime_lora_on_rotated_int8_trunks) {
                         qwen35_35b_moe_meta("w8a8_fwht128"), q35moe, 1, 0,
                         { "attn_output", "ssm_out", "ffn_down_shexp" });
     }
+}
+
+/* A Qwen4 GGUF is converted whatever its general.file_type is, as long as the converter decodes what
+ * such a file holds: every file type of llama.cpp (llama_ftype) with a decoder for its main tensor
+ * type is claimed, and no other. The types a mixed file adds (Q4_K to Q8_0 for the output and the
+ * value projections, IQ3_S, IQ4_NL where a row is not whole 256-value blocks) are main types here
+ * too. */
+TEST(qwen4exp_claims_the_gguf_file_types_the_converter_decodes) {
+    Registry reg;
+    reg.set_skip_open(true);
+    REQUIRE_EQ(reg.load_plugin(std::string(RAD_MATRIX_HOME) + "/architectures/qwen4exp_fp8.so", 0),
+               RAD_OK);
+    REQUIRE_EQ(reg.plugins().size(), (size_t)1);
+    /* llama_ftype -> the ggml_type llama-quantize gives most tensors of such a file. */
+    static const struct { int ftype; uint32_t ggml; } kFiles[] = {
+        { 2, 2 },   { 3, 3 },   { 7, 8 },   { 8, 6 },   { 9, 7 },   { 10, 10 }, { 11, 11 },
+        { 12, 11 }, { 13, 11 }, { 14, 12 }, { 15, 12 }, { 16, 13 }, { 17, 13 }, { 18, 14 },
+        { 19, 16 }, { 20, 17 }, { 21, 10 }, { 22, 21 }, { 23, 18 }, { 24, 19 }, { 25, 20 },
+        { 26, 21 }, { 27, 21 }, { 28, 17 }, { 29, 22 }, { 30, 23 }, { 31, 29 },
+        { 36, 34 }, { 37, 35 }, { 38, 39 }, { 39, 40 }, { 40, 41 }, { 41, 42 },
+    };
+    std::map<std::string, bool> want = { { "", true } };   /* unquantised, and the float files */
+    for (const auto& f : kFiles)
+        want["gguf_ftype_" + std::to_string(f.ftype)] = lq::ggml::dequant_of(f.ggml) != nullptr;
+    std::map<std::string, bool> got;
+    for (const Plugin::ArchClaim& c : reg.plugins()[0].arch_claims) {
+        CHECK_EQ(c.arch_id, std::string("qwen4exp"));
+        CHECK(got.emplace(c.quant, true).second);          /* no key twice */
+        CHECK_EQ(c.serves_imports, c.quant.empty());
+        if (!want.count(c.quant)) ::radtest::fail(__FILE__, __LINE__, "claims '" + c.quant + "'");
+    }
+    for (const auto& [quant, decoded] : want)
+        if (got.count(quant) != (size_t)decoded)
+            ::radtest::fail(__FILE__, __LINE__, "'" + quant + "' is " +
+                            (decoded ? "decoded and not claimed" : "claimed and not decoded"));
 }
 
 RAD_TEST_MAIN()

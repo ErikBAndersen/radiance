@@ -2700,12 +2700,30 @@ extern "C" const RadOptionSpec* rad_plugin_option_at(int i) {
 }
 /* Every per-instance state above is indexed by slot (rad_build_slot / rad_slot). */
 RAD_ARCH_MULTI_INSTANCE()
+/* A GGUF's descriptor is its general.file_type, which names the type most tensors have; each weight
+ * is read by its own. So this lists the file types whose tensors can all be decoded
+ * (libquant/lq_ggml_dequant.h), in llama.cpp's numbers (llama_ftype):
+ *
+ *   2 Q4_0  3 Q4_1  7 Q8_0  8 Q5_0  9 Q5_1  10 Q2_K  11-13 Q3_K_S/M/L  14-15 Q4_K_S/M
+ *   16-17 Q5_K_S/M  18 Q6_K  19 IQ2_XXS  20 IQ2_XS  21 Q2_K_S  22 IQ3_XS  23 IQ3_XXS  24 IQ1_S
+ *   25 IQ4_NL  26 IQ3_S  27 IQ3_M  28 IQ2_S  29 IQ2_M  30 IQ4_XS  31 IQ1_M
+ *
+ * Not among them: 36 TQ1_0, 37 TQ2_0, 38 MXFP4, 39 NVFP4 and later ones. */
+#define QWEN4EXP_GGUF(FTYPE) \
+    { "qwen4exp", "gguf_ftype_" #FTYPE, RAD_ARCH_CLAIM_NO_IMPORTS, 0 }
 RAD_ARCH_PLUGIN_CLAIMS(qwen4exp_fp8, "0.1.0",
                        "Qwen4-Exp (Qwen3.8-Flash-Next): hybrid Gated DeltaNet / gated attention, a "
                        "gated residual four streams wide and 512 routed experts, from a dense bf16 "
                        "checkpoint or GGUF split",
-                       { "qwen4exp", "",              0,                         0 },
-                       { "qwen4exp", "gguf_ftype_15", RAD_ARCH_CLAIM_NO_IMPORTS, 0 })
+                       { "qwen4exp", "", 0, 0 },
+                       QWEN4EXP_GGUF(2), QWEN4EXP_GGUF(3), QWEN4EXP_GGUF(7), QWEN4EXP_GGUF(8),
+                       QWEN4EXP_GGUF(9), QWEN4EXP_GGUF(10), QWEN4EXP_GGUF(11), QWEN4EXP_GGUF(12),
+                       QWEN4EXP_GGUF(13), QWEN4EXP_GGUF(14), QWEN4EXP_GGUF(15), QWEN4EXP_GGUF(16),
+                       QWEN4EXP_GGUF(17), QWEN4EXP_GGUF(18), QWEN4EXP_GGUF(19), QWEN4EXP_GGUF(20),
+                       QWEN4EXP_GGUF(21), QWEN4EXP_GGUF(22), QWEN4EXP_GGUF(23), QWEN4EXP_GGUF(24),
+                       QWEN4EXP_GGUF(25), QWEN4EXP_GGUF(26), QWEN4EXP_GGUF(27), QWEN4EXP_GGUF(28),
+                       QWEN4EXP_GGUF(29), QWEN4EXP_GGUF(30), QWEN4EXP_GGUF(31))
+#undef QWEN4EXP_GGUF
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
                                       const int32_t* used_max_h) {
     return qwen4exp_fp8::pass_key(c, batch, used_max_h);
