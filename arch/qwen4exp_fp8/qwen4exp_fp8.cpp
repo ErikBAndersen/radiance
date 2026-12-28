@@ -2874,8 +2874,9 @@ RAD_ARCH_MULTI_INSTANCE()
  *   2 Q4_0  3 Q4_1  7 Q8_0  8 Q5_0  9 Q5_1  10 Q2_K  11-13 Q3_K_S/M/L  14-15 Q4_K_S/M
  *   16-17 Q5_K_S/M  18 Q6_K  19 IQ2_XXS  20 IQ2_XS  21 Q2_K_S  22 IQ3_XS  23 IQ3_XXS  24 IQ1_S
  *   25 IQ4_NL  26 IQ3_S  27 IQ3_M  28 IQ2_S  29 IQ2_M  30 IQ4_XS  31 IQ1_M
+ *   36 TQ1_0  37 TQ2_0  38 MXFP4  40 Q1_0  41 Q2_0
  *
- * Not among them: 36 TQ1_0, 37 TQ2_0, 38 MXFP4, 39 NVFP4 and later ones. */
+ * Not among them: 39 NVFP4. */
 #define QWEN4EXP_GGUF(FTYPE) \
     { "qwen4exp", "gguf_ftype_" #FTYPE, RAD_ARCH_CLAIM_NO_IMPORTS, 0 }
 RAD_ARCH_PLUGIN_CLAIMS(qwen4exp_fp8, "0.1.0",
@@ -2889,7 +2890,8 @@ RAD_ARCH_PLUGIN_CLAIMS(qwen4exp_fp8, "0.1.0",
                        QWEN4EXP_GGUF(17), QWEN4EXP_GGUF(18), QWEN4EXP_GGUF(19), QWEN4EXP_GGUF(20),
                        QWEN4EXP_GGUF(21), QWEN4EXP_GGUF(22), QWEN4EXP_GGUF(23), QWEN4EXP_GGUF(24),
                        QWEN4EXP_GGUF(25), QWEN4EXP_GGUF(26), QWEN4EXP_GGUF(27), QWEN4EXP_GGUF(28),
-                       QWEN4EXP_GGUF(29), QWEN4EXP_GGUF(30), QWEN4EXP_GGUF(31))
+                       QWEN4EXP_GGUF(29), QWEN4EXP_GGUF(30), QWEN4EXP_GGUF(31), QWEN4EXP_GGUF(36),
+                       QWEN4EXP_GGUF(37), QWEN4EXP_GGUF(38), QWEN4EXP_GGUF(40), QWEN4EXP_GGUF(41))
 #undef QWEN4EXP_GGUF
 extern "C" uint64_t rad_arch_pass_key(RadCtx* c, const RadBatch* batch,
                                       const int32_t* used_max_h) {
