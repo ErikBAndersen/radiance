@@ -183,11 +183,23 @@ struct Logical {
     std::string first_decl;
     /* the report */
     double  err = -1, err_imp = -1;
+    double  rms = 0;                    /* of the checkpoint's values */
+    double  peak = 0, peak_out = 0;     /* the largest |value| in the checkpoint, and as written */
 };
 
 /* The `cast` quantiser: it changes a weight's dtype and none of its values. */
 bool is_cast_rule(const CompiledRule* r) {
     return r && r->q && std::strcmp(r->q->name, "cast") == 0;
+}
+
+/* The relative error above which a weight is reported as not written well, by the bits its codes
+ * take a value; 0 for a width that is not judged. Taken from conversions in use: the largest error
+ * of one weight was 0.025 at 8 bits and 0.20 at 4, and 0.44 at 2, where nothing can be told from the
+ * error alone (a good ternary fit of a normal distribution leaves 0.44, a binary one 0.60). */
+double err_limit(const RadEncoding& e, int64_t rows, int64_t cols) {
+    const double n = (double)rows * (double)cols;
+    const double bits = n > 0 ? 8.0 * (double)rad_enc_plane_bytes(&e.plane[0], rows, cols) / n : 0;
+    return bits >= 8 ? 0.1 : bits >= 4 ? 0.5 : 0;
 }
 
 RadQuantWeight quant_weight(const Logical& L, const float* importance) {
@@ -2140,7 +2152,7 @@ int main(int argc, char** argv) {
         bool core_decodes = !no_error;   /* --no-error: io.band returns at once, L.err unset */
         const bool own_scheme = !rad_enc_is(&L.enc, "plain") && !rad_enc_is(&L.enc, "affine");
         std::vector<float> dec;
-        double num = 0, den = 0, num_i = 0, den_i = 0;
+        double num = 0, den = 0, num_i = 0, den_i = 0, peak = 0, peak_out = 0;
         QuantIo io;
         io.read = [&](int64_t r0, int64_t n, float* out, std::string* why) {
             return rows_f32(L.src, r0, n, out, why);
@@ -2167,12 +2179,15 @@ int main(int argc, char** argv) {
             }
             const float* pi = imp.empty() ? nullptr : imp.data();
             const int64_t cnt = n * C;
-#pragma omp parallel for reduction(+ : num, den, num_i, den_i) schedule(static)
+#pragma omp parallel for reduction(+ : num, den, num_i, den_i) \
+    reduction(max : peak, peak_out) schedule(static)
             for (int64_t i = 0; i < cnt; ++i) {
                 const double d = (double)ref[(size_t)i] - dec[(size_t)i];
                 const double x = ref[(size_t)i];
                 num += d * d;
                 den += x * x;
+                peak = std::max(peak, std::fabs(x));
+                peak_out = std::max(peak_out, std::fabs((double)dec[(size_t)i]));
                 if (pi) {
                     const double wj = pi[i % C];
                     num_i += wj * d * d;
@@ -2191,6 +2206,9 @@ int main(int argc, char** argv) {
         }
         if (core_decodes && den > 0) L.err = std::sqrt(num / den);
         if (core_decodes && den_i > 0) L.err_imp = std::sqrt(num_i / den_i);
+        L.rms = std::sqrt(den / std::max(1.0, (double)L.src.rows * (double)C));
+        L.peak = peak;
+        L.peak_out = peak_out;
         written += j.bytes;
         if (verbose)
             RAD_DEBUG("  %-52s %-30s %10s %s rel %.3e", name.c_str(), enc_name(L.enc).c_str(),
@@ -2316,6 +2334,9 @@ int main(int argc, char** argv) {
     for (auto& [sharer, of] : sharers) {
         sharer->err = of->err;
         sharer->err_imp = of->err_imp;
+        sharer->rms = of->rms;
+        sharer->peak = of->peak;
+        sharer->peak_out = of->peak_out;
     }
 
     /* What the calibratable fits could not calibrate: those weights rounded to nearest, one line
@@ -2431,6 +2452,31 @@ int main(int argc, char** argv) {
                 RAD_INFO("    %.3e  %-52s %s", L->err, L->src.name.c_str(),
                          enc_name(L->enc).c_str());
         }
+
+        /* Past that error the rule does not fit the weight (a fixed scale of another model, say):
+         * the container loads and the model answers wrongly. A weight of values under 1e-6 is left
+         * out: an f16 scale cannot go below 6e-8, so any rule writes it badly. */
+        std::vector<const Logical*> far;
+        for (const Logical* L : measured) {
+            const double lim = err_limit(L->enc, L->src.rows, L->src.cols);
+            if (lim > 0 && L->err > lim && L->rms > 1e-6) far.push_back(L);
+        }
+        if (!far.empty())
+            RAD_WARN("%zu weight(s) as written are far from the checkpoint: a relative error above "
+                     "0.1 at 8 bits a value or more, or above 0.5 at 4 to 7. Check that their "
+                     "rules fit this model:", far.size());
+        for (size_t i = 0; i < far.size() && i < 8; ++i) {
+            const Logical* L = far[i];
+            /* Rounding to nearest keeps two thirds of the largest value or writes zero; less than
+             * that is the top of the codes' range. */
+            const bool clamped = L->peak_out > 0 && L->peak_out < 0.6 * L->peak;
+            RAD_WARN("    '%s': relative error %.3f by '%s %s' (%s); its largest value is %.3g, "
+                     "the largest written %.3g%s", L->src.name.c_str(), L->err,
+                     L->rule->rule->quantizer.c_str(), L->rule->rule->options_text().c_str(),
+                     L->rule->rule->origin.c_str(), L->peak, L->peak_out,
+                     clamped ? ": what lies above the codes' range was clamped" : "");
+        }
+        if (far.size() > 8) RAD_WARN("    ... and %zu more", far.size() - 8);
     }
     return 0;
 }

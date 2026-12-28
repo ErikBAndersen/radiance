@@ -1661,6 +1661,71 @@ TEST(a_rule_that_matches_no_weight_is_warned_about) {
     CHECK(has(log, "'blk.*.attn_qvk.weight rtn' matches no weight"));
 }
 
+/* A scale stated for another model writes a container that loads and answers wrongly, so a weight
+ * whose error is far from what its width gives is a warning that names it: values above the codes'
+ * range (scale too small) and a weight rounded to nothing (scale too large) alike. */
+TEST(a_weight_written_far_from_the_checkpoint_is_warned_about) {
+    World& w = world();
+    REQUIRE(w.ok);
+    CHECK(!has(w.log, "far from the checkpoint"));   /* the same weights by rule=absmax */
+    tiny::TempDir d("convert_far");
+    auto fixed = [](const char* blk, const char* scale) {
+        return std::string("blk.") + blk + ".ffn_down.weight rtn codes=i8 group=128 scale=bf16 "
+               "transform=fwht128 clamp=sym rule=fixed scale_value=" + scale + "\n";
+    };
+    REQUIRE(tiny::write_text(d / "r", fixed("0", "0.0001") + fixed("1", "100") +
+                                          tiny::kLlamaI8Recipe));
+    std::string log;
+    CHECK_EQ(convert(w.ckpt, { "-o", d / "f.rad", "--recipe", d / "r" }, &log), 0);
+    CHECK(exists(d / "f.rad"));                       /* a warning, not a refusal */
+    const size_t a = log.find("'blk.0.ffn_down.weight': relative error 0.");
+    const size_t b = log.find("'blk.1.ffn_down.weight': relative error 1.000");
+    if (a == std::string::npos || b == std::string::npos) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    REQUIRE(a != std::string::npos && b != std::string::npos);
+    CHECK(has(log, "2 weight(s) as written are far from the checkpoint"));
+    const std::string la = log.substr(a, log.find('\n', a) - a), lb = log.substr(b, log.find('\n', b) - b);
+    CHECK(has(la, "scale_value=0.0001"));
+    CHECK(has(la, "was clamped"));
+    CHECK(has(lb, "the largest written 0"));
+    CHECK(!has(lb, "was clamped"));
+}
+
+/* What must not be warned about: a weight of zeros, one of values too small for an f16 scale, and a
+ * 2-bit weight, whose error is large by nature. */
+TEST(zero_tiny_and_two_bit_weights_are_not_called_far_from_the_checkpoint) {
+    World& w = world();
+    REQUIRE(w.ok);
+    tiny::TempDir d("convert_near");
+    const std::string ck = d / "llama";
+    REQUIRE(mkdir(ck.c_str(), 0755) == 0);
+    std::vector<tiny::Tensor> ts = tiny::read_safetensors(w.ckpt + "/model.safetensors");
+    for (tiny::Tensor& t : ts) {
+        const bool zero = t.name == "model.layers.0.mlp.down_proj.weight";
+        const bool small = t.name == "lm_head.weight";
+        if (!zero && !small) continue;
+        REQUIRE_EQ(t.dtype, std::string("BF16"));
+        for (int64_t i = 0; i < (int64_t)(t.bytes.size() / 2); ++i) {
+            const float v = rad_load_f32(t.bytes.data(), RAD_BF16, i);
+            rad_store_f32(t.bytes.data(), RAD_BF16, i, zero ? 0.0f : v * 1e-8f);
+        }
+    }
+    REQUIRE(tiny::write_safetensors(ck + "/model.safetensors", ts));
+    for (const char* f : { "/config.json", "/tokenizer.json" })
+        REQUIRE(copy_file(w.ckpt + f, ck + f));
+    REQUIRE(tiny::write_text(d / "r",
+        "output.weight            rtn codes=i8 group=128 scale=f16 clamp=sym\n"
+        "blk.0.ffn_gate_up.weight gptq codes=u2 tcq=8 tcq_code=mad tcq_rows=256 block=1x* "
+        "scale=f32 transform=fwht128\n" + std::string(tiny::kLlamaI8Recipe)));
+    std::string log;
+    CHECK_EQ(convert(ck, { "-o", d / "n.rad", "--recipe", d / "r" }, &log), 0);
+    /* the error itself is large, and reported in the list */
+    const size_t at = log.find("  output.weight ");
+    REQUIRE(at != std::string::npos && at >= 9);
+    CHECK(std::atof(log.c_str() + at - 9) > 0.1);
+    if (has(log, "far from the checkpoint")) fprintf(stderr, "    log:\n%s\n", log.c_str());
+    CHECK(!has(log, "far from the checkpoint"));
+}
+
 /* --set writes a key into the container, where declare and the engine both read it; setting the
  * quantization_config makes it the header's descriptor, which selects the plugin. */
 TEST(set_writes_a_metadata_key_and_can_state_the_quantisation) {
