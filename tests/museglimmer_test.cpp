@@ -1217,11 +1217,11 @@ TEST(museglimmer_ct_shares_the_f16_copy_only_where_q_makes_one) {
                    { "ffn_down.", u4 } };
         RadBuildCtx ctx = muse_ctx(0, 1);
         REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
-        for (const int rows : { 4, 40 }) {
+        for (const int rows : { 4, 32, 33 }) {
             auto dec = kit(b, {}, { rows });
-            /* f16 rows a layer: the five-bit ones at 4 rows, all seven at 40 */
+            /* f16 rows a layer: the five-bit ones at 4 rows, all seven at 32, none in int8 above */
             CHECK_EQ(check_f16_rows_are_cast(b, dec.get(), 0, 1, rows),
-                     8 * (rows > 16 ? 7 : q5 ? 1 : 3));
+                     8 * (rows > 32 ? 0 : rows > 16 ? 7 : q5 ? 1 : 3));
         }
     }
 }
