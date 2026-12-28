@@ -862,7 +862,9 @@ __device__ __forceinline__ void gemm_i8_kpar_accum(
 /* Paired 2-tile-per-wave K-parallel accumulation (SB == 128): one wave computes two consecutive
  * 16-row weight tiles `rt0` and `rt0 + 1` against the same activation fragments and scales,
  * halving activation L1/L2 traffic and sharing one v_permlanex16 unpack across both tiles while
- * ping-ponging `abuf[0..1]` between tiles with continuous HBM prefetch overlap. */
+ * ping-ponging `abuf[0..1]` between tiles with continuous HBM prefetch overlap. A chained launch
+ * reads both tiles' first weight group and its scales ahead of the wait; every activation read
+ * stays behind it. */
 template <uint32_t KW, uint32_t NT, bool SINGLE = false, class CH = R4dUnchained>
 __device__ __forceinline__ void gemm_i8_kpar2_accum(
     const uint8_t* __restrict__ Ap, const uint16_t* __restrict__ Sa,
@@ -962,11 +964,17 @@ __device__ __forceinline__ void gemm_i8_kpar2_accum(
     float asbuf[2][NT];
     aload(abase0, kw_id, abuf[0]);
     qbuf[0] = saload(sabase0, kw_id);
-    if constexpr (CH::on) r4d_chain_wait_vec();
+    if constexpr (CH::on) {
+        aload(abase1, kw_id, abuf[1]);
+        qbuf[1] = saload(sabase1, kw_id);
+        r4d_chain_wait_vec();
+    }
     bload(0u, kw_id, bq[0]);
     sbload(kw_id, asbuf[0]);
-    aload(abase1, kw_id, abuf[1]);
-    qbuf[1] = saload(sabase1, kw_id);
+    if constexpr (!CH::on) {
+        aload(abase1, kw_id, abuf[1]);
+        qbuf[1] = saload(sabase1, kw_id);
+    }
 
     auto step2 = [&](auto par_c, uint32_t g, uint32_t gn, auto has_next_c) {
         constexpr uint32_t P = decltype(par_c)::value;
@@ -1135,14 +1143,25 @@ void gemm_i8_kpar_kernel(R4D_I8KPAR_PARAMS) {
     if constexpr (CH::on) r4d_chain_done();
 }
 
-/* Paired 2-tile-per-wave K-parallel kernel (SB == 128, unchained): each block owns 32 output rows
+/* A block of the paired kernels past the weight's rows, which steps the grid past the 2048-wave
+ * cliff. In a chained launch it waits before it adds itself: the counter's target is a count of
+ * blocks, so one added early would let a later launch go ahead of a block still running. */
+template <class CH>
+__device__ __forceinline__ void i8_kpar2_idle_block() {
+    if constexpr (CH::on) {
+        r4d_chain_wait_vec();
+        r4d_chain_done();
+    }
+}
+
+/* Paired 2-tile-per-wave K-parallel kernel (SB == 128): each block owns 32 output rows
  * (`rt0 = 2 * blockIdx.x`, `rt0 + 1`) across KW waves (KW >= 8), halving activation L1/L2 traffic
  * and reducing both tiles and up to 2 token tiles per pass in parallel across 2..4 waves. */
-template <uint32_t KW, uint32_t NT>
+template <uint32_t KW, uint32_t NT, class CH>
 __global__ __launch_bounds__(KW * kWave) R4D_WAVES(kpar2_waves(KW, NT))
 void gemm_i8_kpar2_kernel(R4D_I8KPAR_PARAMS) {
     const uint32_t bx = blockIdx.x;
-    if (bx >= (rows >> 5)) return;
+    if (bx >= (rows >> 5)) { i8_kpar2_idle_block<CH>(); return; }
     constexpr uint32_t kRedT = (NT < 2u) ? NT : 2u;
     __shared__ float4 s_red[KW - 1u][2][kRedT][2][kWave];
     const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u);
@@ -1150,8 +1169,8 @@ void gemm_i8_kpar2_kernel(R4D_I8KPAR_PARAMS) {
     const uint32_t rt0 = bx * 2u;
 
     f8v out0[NT], out1[NT];
-    gemm_i8_kpar2_accum<KW, NT, false, R4dUnchained>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld, rt0,
-                                                     wave, lane, out0, out1);
+    gemm_i8_kpar2_accum<KW, NT, false, CH>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld, rt0, wave, lane,
+                                           out0, out1);
     const uint32_t col = frag_c(lane);
     const uint32_t r0base = rt0 * 16u + acc_row(lane, 0);
 
@@ -1219,6 +1238,7 @@ void gemm_i8_kpar2_kernel(R4D_I8KPAR_PARAMS) {
         reduce_pass(std::integral_constant<uint32_t, kRedT>{},
                     std::integral_constant<uint32_t, NT>{});
     }
+    if constexpr (CH::on) r4d_chain_done();
 }
 #undef R4D_I8KPAR_PARAMS
 
@@ -1933,10 +1953,10 @@ void gemm_i8_kpar_relu2_had_i8g_kernel(
 }
 
 /* Paired 2-tile-per-wave fused clamped relu^2 + FWHT-128 + int8 quantisation (32 cols/block,
- * 4 blocks per 128-col FWHT group, unchained): halves activation L1/L2 traffic and cuts global
+ * 4 blocks per 128-col FWHT group): halves activation L1/L2 traffic and cuts global
  * arrival-counter synchronization and __threadfence() flushes in half while keeping 2 blocks/WGP
  * at 6 waves/SIMD (`R4D_WAVES(6)`, 240 VGPR budget, zero spills across all NT = 1..4). */
-template <uint32_t KW, uint32_t NT>
+template <uint32_t KW, uint32_t NT, class CH>
 __global__ __launch_bounds__(KW * kWave) R4D_WAVES(kpar2_waves(KW, NT))
 void gemm_i8_kpar2_relu2_had_i8g_kernel(
     const uint8_t* __restrict__ Ap, const uint16_t* __restrict__ Sa,
@@ -1948,7 +1968,7 @@ void gemm_i8_kpar2_relu2_had_i8g_kernel(
     uint32_t b_ld, uint32_t sb_ld, uint32_t q_ld, uint32_t s_ld, uint32_t y_ld,
     float limit, float inv_limit, int round) {
     const uint32_t bx = blockIdx.x;
-    if (bx >= (rows >> 5)) return;
+    if (bx >= (rows >> 5)) { i8_kpar2_idle_block<CH>(); return; }
     constexpr uint32_t kRedT = (NT < 2u) ? NT : 2u;
     __shared__ __attribute__((aligned(16))) union {
         float red[KW - 1u][2][kRedT][2][kWave][4];
@@ -1960,8 +1980,8 @@ void gemm_i8_kpar2_relu2_had_i8g_kernel(
     const uint32_t rt0  = bx * 2u;
 
     f8v out0[NT], out1[NT];
-    gemm_i8_kpar2_accum<KW, NT, false, R4dUnchained>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld, rt0,
-                                                     wave, lane, out0, out1);
+    gemm_i8_kpar2_accum<KW, NT, false, CH>(Ap, Sa, Bp, Sb, cols, M, b_ld, sb_ld, rt0, wave, lane,
+                                           out0, out1);
 
     const uint32_t col = frag_c(lane);
     const bool yb_vec  = Yb && ((y_ld & 7u) == 0u) && ((((uintptr_t)Yb) & 15u) == 0u);
@@ -2067,7 +2087,7 @@ void gemm_i8_kpar2_relu2_had_i8g_kernel(
         smem.last = last;
     }
     lds_barrier();
-    if (!smem.last) return;
+    if (!smem.last) { if constexpr (CH::on) r4d_chain_done(); return; }
 
     if (wave < M) {
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
@@ -2106,6 +2126,7 @@ void gemm_i8_kpar2_relu2_had_i8g_kernel(
             }
         }
     }
+    if constexpr (CH::on) r4d_chain_done();
 }
 
 // Sum the split-K partials into bf16 C, in fixed z order with no atomics. Latency bound, so eight
@@ -2366,21 +2387,25 @@ static int gemm_i8a8_nt_m16_emit(long a, long ascale, long wq, long ws, long c,
             ((ngrp >= 12u && (ngrp % 12u) == 0u) || (ngrp % 8u) == 0u)) {
             /* Wide decode shapes (N > 2048, multiple of 32 WGPs at 32 rows/block, M <= 32): pair
              * two 16-row weight tiles per wave (halving activation L1/L2 traffic and aligning grid
-             * width to 32 WGPs). Wave count is always >= 768 (> chain_room), so launch unchained
-             * with cliff padding. */
+             * width to 32 WGPs). Plain and chained launch the same grid, padded past the cliff. */
             const uint32_t nblk2 = (uint32_t)N / 32u;
-#define R4D_I8K2_E(kw_, nt_)                                                                   \
-            emit_rc = R4D_EMIT(stream, (gemm_i8_kpar2_kernel<kw_, nt_>),                       \
+            const bool ch2 = chain && r4d_chain_rows_ok(M);
+#define R4D_I8K2_E(kw_, nt_, ch_)                                                              \
+            emit_rc = R4D_EMIT(stream, (gemm_i8_kpar2_kernel<kw_, nt_, ch_>),                  \
                                dim3(r4d_cliff_rows(nblk2, 1u, kw_)), dim3((kw_) * kWave), 0,   \
                                (const uint8_t*)wq, (const uint16_t*)ws,                        \
                                (const int8_t*)a, (const float*)ascale, (uint16_t*)c,           \
                                (uint32_t)N, (uint32_t)K, (uint32_t)M,                          \
                                (uint32_t)a_ld, (uint32_t)sa_ld)
-#define R4D_I8K2_NT(kw_)                                                                       \
-            do { if (knt == 1u)      R4D_I8K2_E(kw_, 1u);                                      \
-                 else                R4D_I8K2_E(kw_, 2u); } while (0)
-            if (ngrp >= 12u && (ngrp % 12u) == 0u) R4D_I8K2_NT(12u);
-            else                                   R4D_I8K2_NT(8u);
+#define R4D_I8K2_NT(kw_, ch_)                                                                  \
+            do { if (knt == 1u)      R4D_I8K2_E(kw_, 1u, ch_);                                 \
+                 else                R4D_I8K2_E(kw_, 2u, ch_); } while (0)
+#define R4D_I8K2_KW(ch_)                                                                       \
+            do { if (ngrp >= 12u && (ngrp % 12u) == 0u) R4D_I8K2_NT(12u, ch_);                 \
+                 else                                   R4D_I8K2_NT(8u, ch_); } while (0)
+            if (ch2) R4D_I8K2_KW(r4dchain);
+            else     R4D_I8K2_KW(R4dUnchained);
+#undef R4D_I8K2_KW
 #undef R4D_I8K2_NT
 #undef R4D_I8K2_E
             if (emit_rc != RAD_OK || hipGetLastError() != hipSuccess) return -6;
@@ -2844,8 +2869,9 @@ extern "C" int r4d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream strea
     if (nt <= 2u && ((N >= 1024 && ngrp >= 12u && (ngrp % 12u) == 0u) ||
                      (N >= 2048 && ngrp >= 8u && (ngrp % 8u) == 0u))) {
         const uint32_t nblk2 = (uint32_t)(N / 32);
-#define R4D_I8R2_EMIT(KW_, NT_)                                                                  \
-        rc = R4D_EMIT(stream, (gemm_i8_kpar2_relu2_had_i8g_kernel<KW_, NT_>),                    \
+        const bool ch2 = r4d_geti_or(a, "chain", 0) != 0 && r4d_chain_rows_ok(M);
+#define R4D_I8R2_EMIT(KW_, NT_, CH_)                                                             \
+        rc = R4D_EMIT(stream, (gemm_i8_kpar2_relu2_had_i8g_kernel<KW_, NT_, CH_>),               \
                       dim3(r4d_cliff_rows(nblk2, 1u, KW_)), dim3((KW_) * kWave), 0,              \
                       (const uint8_t*)wt->data, (const uint16_t*)ws->data,                       \
                       (const int8_t*)at->data, (const float*)as->data,                           \
@@ -2854,12 +2880,17 @@ extern "C" int r4d_rad_gemm_i8a8_relu2_had_i8g(const RadArgs* a, RadStream strea
                       (uint32_t)N, (uint32_t)K, (uint32_t)M,                                     \
                       (uint32_t)a_ld, (uint32_t)sa_ld, (uint32_t)q_ld, (uint32_t)s_ld,           \
                       (uint32_t)y_ld, lf, inv_limit, round)
-#define R4D_I8R2_NT(KW_) do {                                                                    \
-        if (nt == 1u)      R4D_I8R2_EMIT(KW_, 1u);                                               \
-        else               R4D_I8R2_EMIT(KW_, 2u);                                               \
+#define R4D_I8R2_NT(KW_, CH_) do {                                                               \
+        if (nt == 1u)      R4D_I8R2_EMIT(KW_, 1u, CH_);                                          \
+        else               R4D_I8R2_EMIT(KW_, 2u, CH_);                                          \
 } while (0)
-        if (ngrp >= 12u && (ngrp % 12u) == 0u) R4D_I8R2_NT(12u);
-        else                                   R4D_I8R2_NT(8u);
+#define R4D_I8R2_KW(CH_) do {                                                                    \
+        if (ngrp >= 12u && (ngrp % 12u) == 0u) R4D_I8R2_NT(12u, CH_);                            \
+        else                                   R4D_I8R2_NT(8u, CH_);                             \
+} while (0)
+        if (ch2) R4D_I8R2_KW(r4dchain);
+        else     R4D_I8R2_KW(R4dUnchained);
+#undef R4D_I8R2_KW
 #undef R4D_I8R2_NT
 #undef R4D_I8R2_EMIT
         if (rc != RAD_OK) return rc;

@@ -9383,6 +9383,84 @@ static void moe_iqr_perf(const Plugin& pl, int64_t Mtok, int iters, int64_t E, i
     dfree_all();
 }
 
+/* The paired K-parallel int8 kernels (two 16-row weight tiles a wave), plain against chained byte for
+ * byte: gemm_i8a8_nt_m16, or gemm_i8a8_relu2_had_i8g with `relu2`. The codes are random bytes in
+ * stored order, since only the two forms are compared; the row's own numbers are checked elsewhere.
+ * No engine record here, so the wait passes; the dispatch log checks that `chain` selects another
+ * kernel. Outputs start as 0xa5, so a value nobody writes shows in the plain form's count. */
+static void i8a8_pair_chain_case(const Plugin& pl, int64_t M, int64_t N, int64_t K, bool relu2) {
+    const char* row = relu2 ? "gemm_i8a8_relu2_had_i8g" : "gemm_i8a8_nt_m16";
+    if (!sel(row) && !sel("i8a8_pair_chain")) return;
+    const std::string nm = fmt("%s M=%lld N=%lld K=%lld: chained", row, (long long)M, (long long)N,
+                               (long long)K);
+    const RadKernelInfo* r = find(pl, row);
+    if (!r) { ok(nm.c_str(), false, "row absent"); return; }
+    const int64_t nkb = K / 128, ng = N / 128;
+    StSplitMix64 rnd(0xA24BAED4963EE407ull ^ (uint64_t)(M * 1000003 + N * 31 + K));
+    std::vector<uint8_t> w((size_t)(N * K)), a((size_t)(M * K));
+    for (auto* v : { &w, &a })
+        for (size_t i = 0; i < v->size(); i += 8) {
+            uint64_t x = rnd();
+            for (size_t b = 0; b < 8 && i + b < v->size(); ++b, x >>= 8)
+                (*v)[i + b] = (uint8_t)((x & 0xff) == 0x80 ? 0x81 : (x & 0xff));   /* +-127 */
+        }
+    std::vector<uint16_t> ws((size_t)(N * nkb));
+    for (auto& v : ws) v = h_to_bf16(std::ldexp(1.0f + (float)(rnd() % 64) / 64.0f, -10 - (int)(rnd() % 4)));
+    std::vector<float> as((size_t)(M * nkb));
+    for (auto& v : as) v = std::ldexp(1.0f + (float)(rnd() % 1000) / 1000.0f, -8 - (int)(rnd() % 4));
+    void *d_w = dput(w), *d_a = dput(a), *d_ws = dput(ws), *d_as = dput(as);
+    const size_t yb = (size_t)(M * N) * 2, qb = (size_t)(M * N), sb = (size_t)(M * ng) * 4;
+    void* out[2][3] = {};
+    for (auto& o : out) { o[0] = dalloc(yb); o[1] = dalloc(qb); o[2] = dalloc(sb); }
+    if (!d_w || !d_a || !d_ws || !d_as || !out[1][0] || !out[1][1] || !out[1][2]) {
+        ok(nm.c_str(), false, "hipMalloc failed");
+        dfree_all();
+        return;
+    }
+    const void* fns[2][8] = {};
+    int nd[2] = { 0, 0 }, rc[2] = { 0, 0 };
+    std::vector<uint8_t> got[2][3];
+    for (int c = 0; c < 2; ++c) {
+        st_memset(out[c][0], 0xa5, yb); st_memset(out[c][1], 0xa5, qb); st_memset(out[c][2], 0xa5, sb);
+        std::vector<RadTensor> ts = { T(d_a, RAD_I8, { M, K }), T(d_as, RAD_F32, { M, nkb }),
+                                      T(d_w, RAD_I8, { N, K }), T(d_ws, RAD_BF16, { N, nkb }) };
+        std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
+                                     PS("dtype", relu2 ? "i8a8h" : "i8a8") };
+        if (relu2) {
+            ts.push_back(T(out[c][1], RAD_I8, { M, N }));
+            ts.push_back(T(out[c][2], RAD_F32, { M, ng }));
+            ps.push_back(PF("limit", 16.0));
+            ps.push_back(PI("round", 1));
+        }
+        ts.push_back(T(out[c][0], RAD_BF16, { M, N }));
+        if (c) ps.push_back(PI("chain", 1));
+        if (pl.record) pl.record(fns[c], 8);
+        rc[c] = st_r4d_launch(r, ts, ps);
+        if (pl.record) nd[c] = pl.record(nullptr, 0);
+        got[c][0] = dget<uint8_t>(out[c][0], yb);
+        got[c][1] = dget<uint8_t>(out[c][1], qb);
+        got[c][2] = dget<uint8_t>(out[c][2], sb);
+    }
+    int64_t diff = 0, unwritten = 0;
+    for (int k = 0; k < 3; ++k)
+        for (size_t i = 0; i < got[0][k].size(); ++i) diff += got[0][k][i] != got[1][k][i];
+    for (size_t i = 0; i < yb / 2; ++i) {
+        uint16_t v;
+        std::memcpy(&v, &got[0][0][2 * i], 2);
+        unwritten += v == 0xa5a5u;
+    }
+    ok((nm + " = plain, byte for byte").c_str(),
+       rc[0] == RAD_OK && rc[1] == RAD_OK && diff == 0 && unwritten < (int64_t)(yb / 2) / 1000,
+       fmt("rc %d / %d, %lld bytes differ, %lld of %lld values look unwritten", rc[0], rc[1],
+           (long long)diff, (long long)unwritten, (long long)(yb / 2)));
+    if (pl.record)
+        ok((nm + " launch selects a chained kernel").c_str(),
+           nd[0] == 1 && nd[1] == 1 && fns[0][0] != fns[1][0],
+           fmt("%d and %d dispatches, %s", nd[0], nd[1],
+               fns[0][0] == fns[1][0] ? "the same kernel" : "another kernel"));
+    dfree_all();
+}
+
 /* The rotated int8 trunk against the f32 product it approximates. i8a8_numeric's reference uses
  * the quantiser's own codes, so it would pass with the weight and activation rotated by different
  * transforms; this one measures meaning. The weight is quantised on the host as libquant writes
@@ -41878,6 +41956,14 @@ static void device_phase(const Plugin& pl) {
              })
             bias_gemm_numeric(pl, "gemm_bf16_nt_bias_m64", s.M, s.N, s.K, s.act, s.bias, s.pitch,
                               s.f32);
+        /* NemoChonk-Nano's wide int8 weights at decode and verify heights, plain and chained; the
+         * 8192-row one lands on the cliff, so its grid carries an idle block. */
+        static const int64_t kI8Pair[][3] = { { 18432, 3072, 0 }, { 3072, 1536, 0 }, { 3072, 12288, 0 },
+                                              { 4608, 3072, 0 }, { 3072, 4096, 0 }, { 8192, 1024, 0 },
+                                              { 12288, 3072, 1 }, { 4096, 3072, 1 }, { 8192, 1024, 1 } };
+        for (const auto& s : kI8Pair)
+            for (const int64_t m : { 1, 3, 16, 17, 32 })
+                i8a8_pair_chain_case(pl, m, s[0], s[1], s[2] != 0);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 1, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_nt_m16", 16, 256, 1024);
         i8a8h_rot(pl, "gemm_i8a8_tiled", 200, 256, 1024);
