@@ -1,17 +1,18 @@
 # Radiance and llama.cpp GGUF files (R9700 / RDNA4)
 
-This repository began as a fork of [Radiance](https://codeberg.org/StillDeadcode/radiance), an inference server for AMD GPUs, that served llama.cpp GGUF files. **This branch is upstream Radiance 2.13.0 with no code change**, only this section and [docs/GGUF.md](docs/GGUF.md). The converter half of the fork went upstream, and the serving half became plugins, so a fork of the engine is no longer needed.
+This repository began as a fork of [Radiance](https://codeberg.org/StillDeadcode/radiance), an inference server for AMD GPUs, that served llama.cpp GGUF files. **This branch is upstream Radiance 2.14.0 with no code change**, only this section and [docs/GGUF.md](docs/GGUF.md). The converter half of the fork went upstream, and the serving half became plugins, so a fork of the engine is no longer needed.
 
 | you want to | use |
 |---|---|
 | run a model as fast as the card allows | stock Radiance and a native container made from the BF16 release ([docs/IQR.md](docs/IQR.md)) |
-| turn a GGUF into a native container | stock `rad-convert` with a recipe ([docs/TOOLS.md](docs/TOOLS.md)) |
+| turn a GGUF into a native container: llama, Gemma 3, Qwen3.5 to 3.8, Qwen4-35B-A3B, Muse Glimmer | stock `rad-convert` with a recipe ([docs/TOOLS.md](docs/TOOLS.md)) |
 | serve a GGUF's own blocks, not re-quantised: llama (Llama 3.x, Mistral), Qwen3 dense, Qwen4-35B-A3B | the stock image plus [radiance-gguf-pack](https://codeberg.org/ErikBAndersen/radiance-gguf-pack), mounted as a plugin directory |
-| the same for Qwen3.5 or Prism's Bonsai files | the old full fork, branch [`gguf-2.12.1`](https://codeberg.org/ErikBAndersen/radiance/src/branch/gguf-2.12.1) |
+| the same for Prism's Ternary Bonsai 2 and 2.5 | stock Radiance 2.14.0, one card |
+| the same for other Qwen3.5 files | the old full fork, branch [`gguf-2.12.1`](https://codeberg.org/ErikBAndersen/radiance/src/branch/gguf-2.12.1) |
 
-Serving the file's own blocks gives the weights llama.cpp serves, so a fine-tune can run the day its GGUF appears and two engines can be compared on one file. On Qwen4-35B-A3B UD-Q4_K_XL, one R9700, Radiance 2.13.0 built from source decodes 112 tok/s with the pack's coming release, and its output is the full fork's bit for bit (2026-12-23). That release's README will give the figures and their sources.
+Serving the file's own blocks gives the weights llama.cpp serves, so a fine-tune can run the day its GGUF appears and two engines can be compared on one file. On Qwen4-35B-A3B UD-Q4_K_XL, one R9700, Radiance 2.13.0 built from source decoded 112 tok/s with the pack's 2.13.0 draft, and its output was the full fork's bit for bit (2026-12-23). Nothing has been measured on a card with the pack for 2.14.0 yet.
 
-The pack's published release is 2.10.1-r0.1.0, for Radiance 2.10.1 and for llama and Qwen3 files. The release for 2.13.0, which adds Qwen4, is not out yet.
+The pack's published release is 2.10.1-r0.1.0, for Radiance 2.10.1 and for llama and Qwen3 files. The release for 2.14.0, which adds Qwen4, is not out yet.
 
 [docs/GGUF.md](docs/GGUF.md) has the rest: what upstream accepted, what only the full fork does, and the branches.
 
