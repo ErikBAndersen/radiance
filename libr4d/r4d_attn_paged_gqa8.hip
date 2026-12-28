@@ -280,9 +280,10 @@ template <int HEAD_DIM, int KVP, int XOPT = 0>
 /* Two dispatches: the attention kernel and the split-KV combine. R4DArgs is passed by value (184
  * bytes) like any other kernel argument. Non-null `gq` adds the output gate and quantiser to the
  * combine (attn_paged_gate_quant; R4DGateQuant in r4d_attn_decode_h256_gqa6.hip). `XOPT` adds
- * option bits to the attention kernel's (O_KVI8: the int8 cache). */
+ * option bits to the attention kernel's (O_KVI8: the int8 cache). `kv_blocks` is the blocks of the
+ * cache pool, which the int8 kernel at five and more query positions bounds its offsets by. */
 static int g8_decode_launch(const R4DArgs* a, RadStream stream,
-                            const R4DGateQuant* gq = nullptr) {
+                            const R4DGateQuant* gq = nullptr, long long kv_blocks = 0) {
     int emit_rc = RAD_OK;
     /* The rotated int4 cache's merge un-rotates each row (O_I4R, r4d_kv_i4r.h). */
     constexpr int ROT = (XOPT & O_I4R) ? 1 : 0;
@@ -327,9 +328,30 @@ static int g8_decode_launch(const R4DArgs* a, RadStream stream,
 #define G8_LAUNCH(NW, OPT_)                                                                    \
     do { if (chain) G8_LAUNCH_K(r4dchain_attn_decode, NW, OPT_);                            \
          else          G8_LAUNCH_K(r4d_attn_decode_kernel, NW, OPT_); } while (0)
+    /* The int8 cache at more than four waves: the same segments from r4d_attn_prefill_h128_i8.hip,
+     * with the same bits. */
+    bool seg = false;
+    if constexpr (HEAD_DIM == 128 && G8_GQA == 16 && G8_BLOCK_SIZE == 16 && XOPT == O_KVI8 && (G8_D_OPT & O_PF16)) {
+        const long long ld = (long long)a->q_heads * 128;
+        if (nw > 4 && kv_blocks > 0 && !a->causal_seq && !a->spec_parent && a->kv_rep <= 1 &&
+            (a->q_ld == 0 || a->q_ld == ld) && a->window <= 0) {
+            R4dI8PrefillArgs p{};
+            p.q = (const uint16_t*)a->q;        p.q_rs = ld;  p.q_hs = 128;
+            p.kv = (const unsigned char*)a->kv; p.kv_sh = a->kv_head_stride;
+            p.bt = a->block_table;              p.bt_rs = a->max_blocks;
+            p.seqused = a->seqused_k;           p.cu = a->cu_q;
+            p.kdes = a->k_descale;              p.scale = a->scale;
+            p.n_seq = a->num_seqs;              p.q_len = a->q_len;
+            p.max_blocks = a->max_blocks;       p.kv_heads = a->kv_heads;
+            p.gqa_sh = 4;                       p.causal = a->causal;
+            const int e = r4d_attn_decode_h128_i8_launch(p, a->scratch, splits, r4d_q_total(*a), chain,
+                                                         a->kv_block_stride, kv_blocks, stream);
+            if (e <= 0) { seg = true; emit_rc = e; }
+        }
+    }
     /* One-wave workgroups stage V as codes (O_V8): same conversion count, half the LDS. The int8
      * cache stages V widened (the kernel drops O_V8 under it). */
-    if      (usel)    { /* launched above */ }
+    if      (usel || seg) { /* launched above */ }
     else if (nw == 1) G8_LAUNCH(1, O_V8);
     else if (nw == 2) G8_LAUNCH(2, 0);
     else if (nw == 3) G8_LAUNCH(3, 0);
@@ -738,7 +760,7 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_h128_gqa, _i8)(const RadArgs* a, RadSt
     R4DArgs r;
     const int rc = g8_decode_common(a, &r, 128, 2 * 128 + 4);
     if (rc != RAD_OK) return rc;
-    return g8_decode_launch<128, 0, O_KVI8>(&r, stream);
+    return g8_decode_launch<128, 0, O_KVI8>(&r, stream, nullptr, rad_arg_in(a, AP_KV)->shape[0]);
 }
 #if R4D_ATTN_GQA == 16
 extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _bf16)(const RadArgs* a, RadStream stream) {
@@ -757,7 +779,7 @@ extern "C" int GQ_SYM(r4d_rad_attn_decode_ghq_h128_gqa, _i8)(const RadArgs* a, R
     R4DGateQuant gq{};
     const int gc = g8_gate_quant_args(a, r, &gq, true);
     if (gc != RAD_OK) return gc;
-    return g8_decode_launch<128, 0, O_KVI8>(&r, stream, &gq);
+    return g8_decode_launch<128, 0, O_KVI8>(&r, stream, &gq, rad_arg_in(a, AP_KV)->shape[0]);
 }
 #endif
 #endif

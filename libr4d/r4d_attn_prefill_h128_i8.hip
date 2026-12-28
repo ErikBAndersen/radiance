@@ -24,20 +24,25 @@
 //   Stalls  Everything a tile needs from the card's memory is asked for a tile ahead, and its block-table
 //           entries two tiles ahead, so no wave waits for memory between the barriers.
 //
+// SEG is a decode or verify step of a full layer: what r4d_attn_decode_kernel (h128, int8 cache) computes
+// for one of the segments it cuts the keys into, partials for the merge (r4d_attn_splitkv_combine*). Five
+// to sixteen query positions make 80 to 256 rows on eight waves, one or two blocks of rows a wave. That
+// kernel widens K from the cache in every wave; here a workgroup widens it once.
+//
 // The cache row is 260 bytes: 128 codes of K, 128 of V, K's scale and V's scale in f16.
 #include "r4d_attn_prefill_h128_i8.h"
+#include "r4d_chain.h"
 #include "r4d_common.h"
 #include "r4d_dt16.h"
+#include "r4d_emit.h"
 
 #include <algorithm>
 
 namespace r4d_i8p {
 
 constexpr int HD = 128, NKC = HD / 16, ROWB = 2 * HD + 4;
-constexpr int NW = 16;                           // waves a workgroup
-constexpr int TILE = 64, NB = TILE / 16;         // keys staged at once, and their pages of 16
 constexpr int KSTRB = 2 * HD + 16;               // bytes a key's row of the K tile, 32 banks to a fragment
-constexpr int VSTRB = 2 * TILE + 16;             // bytes a dim's row of the V tile
+constexpr int waves(int seg) { return seg ? 8 : 16; }   // a workgroup's
 
 typedef _Float16 h2 __attribute__((ext_vector_type(2)));
 typedef DT16<1>::frag frag_h;                    // 8 f16
@@ -114,11 +119,20 @@ __device__ __forceinline__ float max8(const float (&s)[8]) {
     return m;
 }
 
+// The segments of a SEG launch and where their partials go: r4d_attn_decode_kernel's layout, O / l in f16,
+// then a row's reference max, then its l. `total_q`: the query rows of all sequences.
+struct Seg {
+    void* scratch;
+    int   splits, total_q;
+};
+
 // RB blocks of 16 query rows a wave.
-template <int WIN, int RB>
-__global__ __launch_bounds__(NW * 32) R4D_WAVES(RB == 1 ? 8 : 4)
-void attn_kernel(const R4dI8PrefillArgs a) {
-    constexpr int NTHR = NW * 32;
+template <int WIN, int RB, int SEG>
+__device__ __forceinline__ void attn_body(const R4dI8PrefillArgs& a, const Seg& sg) {
+    static_assert(!SEG || !WIN, "a segment is a full layer's");
+    constexpr int NW = waves(SEG), NTHR = NW * 32;
+    constexpr int TILE = SEG ? 32 : 64, NB = TILE / 16;   // keys staged at once, and their pages of 16
+    constexpr int VSTRB = 2 * TILE + 16;         // bytes a dim's row of the V tile
     constexpr int KPASS = TILE * 16 / NTHR;      // K items are (key, 8 dims), V items (key pair, 8 dims)
     constexpr int GRP = RB == 1 ? 4 : 2;         // fragments read at once; two blocks leave registers for two
     __shared__ __attribute__((aligned(16))) unsigned char sK[TILE * KSTRB];
@@ -132,14 +146,18 @@ void attn_kernel(const R4dI8PrefillArgs a) {
     const int ctx = a.seqused[seq];
     if (!WIN && ctx <= 0) return;
     const int qoff = r4d_q_off(a.cu, seq, a.q_len), qlen = r4d_q_len(a.cu, seq, a.q_len);
-    const int pfirst = qb * a.bq;
+    const int pfirst = SEG ? 0 : qb * a.bq;      // SEG: every query position is here, blockIdx.x the segment
     if (pfirst >= qlen) return;
     const int plast = min(pfirst + a.bq, qlen) - 1;
+    // The decode kernel's segments: the context's 16-key tiles in runs of equal length.
+    const int ntl = (ctx + 15) >> 4, tps = SEG ? (ntl + sg.splits - 1) / sg.splits : 0;
+    const int t_lo = SEG ? qb * tps : 0, t_hi = SEG ? min(t_lo + tps, ntl) : 0;
+    if (SEG && t_lo >= ntl) return;
 
     // ---- the keys this workgroup walks: kfirst (a page's first) .. kend - 1
     const int qbase = ctx - qlen + pfirst, qlast = ctx - qlen + plast;
-    const int kend = max(0, min(min(a.causal ? qlast + 1 : ctx, ctx), a.max_blocks * 16));
-    const int kfirst = WIN ? max(0, qbase - a.window + 1) & ~15 : 0;
+    const int kend = SEG ? min(t_hi * 16, ctx) : max(0, min(min(a.causal ? qlast + 1 : ctx, ctx), a.max_blocks * 16));
+    const int kfirst = SEG ? t_lo * 16 : WIN ? max(0, qbase - a.window + 1) & ~15 : 0;
     const int nmt = kend > kfirst ? (kend - kfirst + 15) >> 4 : 0;
     const int pg0 = kfirst >> 4, pglast = (kend - 1) >> 4;
     // A tile between these is visible to every row.
@@ -198,12 +216,12 @@ void attn_kernel(const R4dI8PrefillArgs a) {
         thr[b] = WIN ? -__builtin_inff() : live[b] ? -3.0e38f + DT16<1>::GROW : __builtin_inff();
     }
 
-    // ---- what a thread stages. Lane bits 3 and 4 are the page within the tile, for K and V alike, so
+    // ---- what a thread stages. Lane bits 3 (and 4) are the page within the tile, for K and V alike, so
     // one block-table entry serves the thread and every wave sees all the tile's pages.
     const int ps = (lane >> 3) & (NB - 1);
-    const int kch = (lane & 7) | (wave & 1) << 3;
-    auto ksub = [&](int p) { return (wave + p * NW) >> 1; };
-    const int vo = wave;                                         // V's eight dims 8 vo ..
+    const int kch = (lane & 7) | (SEG ? lane >> 4 : wave & 1) << 3;
+    auto ksub = [&](int p) { return SEG ? wave + p * NW : (wave + p * NW) >> 1; };
+    const int vo = SEG ? (lane >> 4) + 2 * wave : wave;          // V's eight dims 8 vo ..
     const bool dov = vo < 16;
     const int vp = lane & 7;                                     // the key pair within the page
     const unsigned char* base = a.kv + (long long)kvh * a.kv_sh;
@@ -386,9 +404,13 @@ void attn_kernel(const R4dI8PrefillArgs a) {
                         for (int t = 0; t < NKC; ++t) acc[b][t] *= corr;
                     }
                 } else {
-                    // Rows move their reference on their own scores only; the others scale by one.
-                    if (__builtin_expect(__builtin_amdgcn_ballot_w32(mx > thr[b]) != 0, 0)) {
-                        const float mref = -off[b], mnew = mx > thr[b] ? mx : mref;
+                    // Rows move their reference on their own scores only; the others scale by one. SEG: the
+                    // sixteen rows of a query position move together, as they do in the decode kernel, and
+                    // the threshold is not kept in a register (two blocks a wave use them all).
+                    const float lim = SEG ? DT16<1>::GROW - off[b] : thr[b];
+                    if (__builtin_expect(__builtin_amdgcn_ballot_w32(mx > lim) != 0, 0)) {
+                        const float mref = -off[b];
+                        const float mnew = SEG ? fmaxf(fmaxf(mref, mx), -3.0e38f) : mx > thr[b] ? mx : mref;
                         const float alpha = ex2(mref - mnew);
 #pragma unroll
                         for (int t = 0; t < NKC; ++t) acc[b][t] *= alpha;
@@ -428,8 +450,26 @@ void attn_kernel(const R4dI8PrefillArgs a) {
     for (int b = 0; b < RB; ++b) {
         const float lt = l[b] + swap16_fi(l[b]);
         if (!live[b]) continue;
-        const float inv = lt > 0.0f ? vds / lt : 0.0f;
         const int row = (wave * RB + b) * 16 + c;
+        if constexpr (SEG) {
+            const int    qh   = a.kv_heads << a.gqa_sh;
+            const size_t idx  = (size_t)((qoff + (row >> a.gqa_sh)) * qh + (kvh << a.gqa_sh) +
+                                         (row & ((1 << a.gqa_sh) - 1))) * sg.splits + qb;
+            const size_t nrow = (size_t)sg.total_q * qh * sg.splits;
+            uint16_t* so = (uint16_t*)sg.scratch;
+            float*    sm = (float*)(so + nrow * HD);
+            const float inv = lt > 0.0f ? 1.0f / lt : 0.0f;
+#pragma unroll
+            for (int t = 0; t < NKC; ++t) {
+                const v8f o = acc[b][t];
+                *(uint4*)(so + idx * HD + 16 * t + 8 * h) =
+                    make_uint4(DT16<1>::pk(o[0] * inv, o[1] * inv), DT16<1>::pk(o[2] * inv, o[3] * inv),
+                               DT16<1>::pk(o[4] * inv, o[5] * inv), DT16<1>::pk(o[6] * inv, o[7] * inv));
+            }
+            if (h == 0) { sm[idx] = -off[b]; sm[nrow + idx] = lt; }
+            continue;
+        }
+        const float inv = lt > 0.0f ? vds / lt : 0.0f;
         uint16_t* op = a.out + (long long)(qoff + pfirst + (row >> a.gqa_sh)) * a.o_rs +
                        (long long)((kvh << a.gqa_sh) + (row & ((1 << a.gqa_sh) - 1))) * a.o_hs + 8 * h;
 #pragma unroll
@@ -439,6 +479,25 @@ void attn_kernel(const R4dI8PrefillArgs a) {
                                                 bf16_pair<WIN>(o[4] * inv, o[5] * inv), bf16_pair<WIN>(o[6] * inv, o[7] * inv));
         }
     }
+}
+
+template <int WIN, int RB>
+__global__ __launch_bounds__(waves(0) * 32) R4D_WAVES(RB == 1 ? 8 : 4)
+void attn_kernel(const R4dI8PrefillArgs a) {
+    attn_body<WIN, RB, 0>(a, Seg{});
+}
+// A segment, plain and chained (r4d_chain.h).
+template <int RB>
+__global__ __launch_bounds__(waves(1) * 32) R4D_WAVES(RB == 1 ? 8 : 4)
+void attn_seg_kernel(const R4dI8PrefillArgs a, const Seg sg) {
+    attn_body<0, RB, 1>(a, sg);
+}
+template <int RB>
+__global__ __launch_bounds__(waves(1) * 32) R4D_WAVES(RB == 1 ? 8 : 4)
+void r4dchain_attn_seg(const R4dI8PrefillArgs a, const Seg sg) {
+    r4d_chain_wait_vec();
+    attn_body<0, RB, 1>(a, sg);
+    r4d_chain_done();
 }
 
 // The kernel for a full layer: 0 the caller's (384 rows a workgroup), 1 256 rows, 2 512 rows.
@@ -460,11 +519,22 @@ static int full_kernel(const R4dI8PrefillArgs& p, long long rows, int wgps) {
 }
 
 template <int WIN, int RB> static int launch(R4dI8PrefillArgs p, hipStream_t s) {
-    p.bq = (RB * NW * 16) >> p.gqa_sh;
+    p.bq = (RB * waves(0) * 16) >> p.gqa_sh;
     hipLaunchKernelGGL((attn_kernel<WIN, RB>), dim3((p.q_len + p.bq - 1) / p.bq, p.kv_heads, p.n_seq),
-                       dim3(NW * 32), 0, s, p);
+                       dim3(waves(0) * 32), 0, s, p);
     const hipError_t e = hipGetLastError();
     return e == hipSuccess ? 0 : -100 - (int)e;
+}
+
+template <int RB> static int launch_seg(const R4dI8PrefillArgs& p, const Seg& sg, bool chain, RadStream s) {
+    const dim3 grid(sg.splits, p.kv_heads, p.n_seq), block(waves(1) * 32);
+    return chain ? R4D_EMIT(s, (r4dchain_attn_seg<RB>), grid, block, 0, p, sg)
+                 : R4D_EMIT(s, (attn_seg_kernel<RB>), grid, block, 0, p, sg);
+}
+
+// One 32-bit offset reaches every block, by a 24-bit multiply.
+static bool offsets_fit(long long kv_sb, long long n_blocks) {
+    return kv_sb > 0 && kv_sb < (1 << 24) && n_blocks < (1 << 24) && kv_sb * n_blocks <= 0xffffffffll;
 }
 
 }  // namespace r4d_i8p
@@ -472,12 +542,24 @@ template <int WIN, int RB> static int launch(R4dI8PrefillArgs p, hipStream_t s) 
 int r4d_attn_prefill_h128_i8_launch(R4dI8PrefillArgs p, long long rows, long long kv_sb, long long n_blocks,
                                     int wgps, hipStream_t s) {
     using namespace r4d_i8p;
-    // One 32-bit offset reaches every block, by a 24-bit multiply.
-    if (kv_sb <= 0 || kv_sb >= (1 << 24) || n_blocks >= (1 << 24) || kv_sb * n_blocks > 0xffffffffll) return 1;
+    if (!offsets_fit(kv_sb, n_blocks)) return 1;
     if (p.gqa_sh < 0 || p.gqa_sh > 4 || (p.window > 0 && !p.causal)) return 1;
     if (((uintptr_t)p.q | (uintptr_t)p.out) % 16 || (p.q_rs | p.q_hs | p.o_rs | p.o_hs) % 8) return 1;
     p.kv_sb = (unsigned)kv_sb;
     if (p.window > 0) return launch<1, 1>(p, s);
     const int k = full_kernel(p, rows, wgps);
     return k == 0 ? 1 : k == 1 ? launch<0, 1>(p, s) : launch<0, 2>(p, s);
+}
+
+int r4d_attn_decode_h128_i8_launch(R4dI8PrefillArgs p, void* scratch, int splits, int total_q, bool chain,
+                                   long long kv_sb, long long n_blocks, void* stream) {
+    using namespace r4d_i8p;
+    const int rows = p.q_len << p.gqa_sh;
+    if (rows <= 64 || rows > 256 || p.gqa_sh != 4 || p.window > 0 || !scratch || splits < 1) return 1;
+    if (!offsets_fit(kv_sb, n_blocks)) return 1;
+    if (((uintptr_t)p.q | (uintptr_t)scratch) % 16 || (p.q_rs | p.q_hs) % 8) return 1;
+    p.kv_sb = (unsigned)kv_sb;
+    p.bq = 256 >> p.gqa_sh;
+    const Seg sg{ scratch, splits, total_q };
+    return rows <= 128 ? launch_seg<1>(p, sg, chain, stream) : launch_seg<2>(p, sg, chain, stream);
 }

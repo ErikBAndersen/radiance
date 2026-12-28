@@ -1845,7 +1845,7 @@ static bool attn_verify_bits_case(const Plugin& pl, const char* name, int64_t gq
     return good;
 }
 
-/* The same check for the verify widths a drafter of 1..7 proposes, over every context from 40 to
+/* The same check for verify widths a drafter of 1..15 proposes, over every context from 40 to
  * 300 keys, then the page edges up to 2048: one line a width, a failure line a context. 2048 keys
  * is where it ends: a verify of more than 32 (query, head) rows has one split target (128
  * segments) and a plain decode another (256), so past 128 tiles the two cut the keys differently
@@ -1856,7 +1856,7 @@ static void attn_verify_sweep(const Plugin& pl, const char* name, int64_t gqa, c
     for (int64_t c = 40; c <= 300; ++c) ctxs.push_back(c);
     for (int64_t c = 301; c <= 2048; ++c)
         if (c % 16 <= 2 || c % 16 >= 14 || c >= 2040) ctxs.push_back(c);
-    for (int64_t q : { 2, 3, 4, 5, 8 }) {
+    for (int64_t q : { 2, 3, 4, 5, 8, 12, 16 }) {
         int64_t bad = 0, n = 0;
         for (int64_t c : ctxs) {
             if (c < q) continue;
@@ -2074,15 +2074,16 @@ static void attn_split_case(const Plugin& pl, const SplitGeo& g, const char* nam
     dfree_all();
 }
 
-/* A windowed row's prompt launches against the oracle (32 query heads over 2, head_dim 128 at gqa 16).
- * attn_numeric_case checks every row of one short sequence; here the launches have the size of a prompt
- * chunk, 64 rows and more, where the row takes its matrix-core path (kWmmaMinQ, r4d_attn_paged_window.hip).
+/* A row's launches over one or more long sequences against the oracle (32 query heads over 2, head_dim 128
+ * at gqa 16). attn_numeric_case checks every row of one short sequence; here a windowed row (`window` > 0)
+ * gets launches the size of a prompt chunk, 64 rows and more, where it takes its matrix-core path (kWmmaMinQ,
+ * r4d_attn_paged_window.hip), and a full layer's decode row (`window` 0) the verify steps of several requests.
  * `seqs` are {q_len, ctx}, ragged as the engine issues them when there are two or more. `hole`: the block
  * of each sequence that is not in the pool (-1: none). Every element must be written and finite; the
  * oracle takes every head of the rows at the workgroup edges, the middle and the last, and of the two rows
  * where the window's lower edge leaves key 0. Control: against the same rows without a window the
  * comparison must fail, where a sampled row has keys behind the window. */
-static void attn_window_prompt_case(const Plugin& pl, const char* name, int64_t head_dim, int64_t gqa,
+static void attn_seqs_case(const Plugin& pl, const char* name, int64_t head_dim, int64_t gqa,
                                     const char* kv_dtype, int window, const std::vector<SplitSeq>& seqs,
                                     int64_t hole = -1) {
     if (!sel(name)) return;
@@ -2092,7 +2093,7 @@ static void attn_window_prompt_case(const Plugin& pl, const char* name, int64_t 
     if (kvq != 3) { ok(name, false, "the case fills an i8 cache"); return; }
     const int64_t rowe = kvq_row_bytes(head_dim, kvq);
     const float scale = 1.0f / std::sqrt((float)head_dim);
-    std::string tag = std::string(name) + " prompt";
+    std::string tag = std::string(name) + (window > 0 ? " prompt" : " verify");
     int64_t mb = 0, qmax = 0;
     std::vector<int32_t> cu{ 0 }, used;
     for (const SplitSeq& s : seqs) {
@@ -2123,8 +2124,8 @@ static void attn_window_prompt_case(const Plugin& pl, const char* name, int64_t 
         ns > 1 ? TI32({ ns + 1 }, cu) : T(nullptr, RAD_I32, { ns + 1 }),
         T(d_out, RAD_BF16, { total_q, q_heads, head_dim }) };
     if (ns == 1) absent(ts[6]);
-    std::vector<RadParam> ps = { PI("q_len", ns > 1 ? 2048 : qmax), PI("head_dim", head_dim), PI("gqa", gqa),
-        PI("block_size", bs), PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"),
+    std::vector<RadParam> ps = { PI("q_len", ns > 1 && window > 0 ? 2048 : qmax), PI("head_dim", head_dim),
+        PI("gqa", gqa), PI("block_size", bs), PI("causal", 1), PI("window", window), PS("q_dtype", "bf16"),
         PS("kv_dtype", kv_dtype) };
     run_case(r, ts, ps);
     const auto oh = dget<uint16_t>(d_out, qh.size());
@@ -2143,7 +2144,7 @@ static void attn_window_prompt_case(const Plugin& pl, const char* name, int64_t 
         std::sort(at.begin(), at.end());
         at.erase(std::unique(at.begin(), at.end()), at.end());
         for (const int64_t i : at)
-            if (i >= 0 && i < q) { rows.push_back({ s, i }); behind |= first + i >= window; }
+            if (i >= 0 && i < q) { rows.push_back({ s, i }); behind |= window > 0 && first + i >= window; }
     }
     std::atomic<int> nbad{ 0 }, nbadc{ 0 };
     std::vector<float> err(rows.size() * (size_t)q_heads, 0.0f);
@@ -40657,10 +40658,17 @@ static void device_phase(const Plugin& pl) {
          * the first window; a chunk that crosses the window's edge; a whole chunk behind it; three
          * sequences in one launch, a block of each missing. */
         const char* gw = "attn_window_h128_gqa16_i8kv";
-        attn_window_prompt_case(pl, gw, 128, 16, "i8", 2048, { { 64, 700 } });
-        attn_window_prompt_case(pl, gw, 128, 16, "i8", 2048, { { 300, 2200 } });
-        attn_window_prompt_case(pl, gw, 128, 16, "i8", 2048, { { 2048, 6144 } });
-        attn_window_prompt_case(pl, gw, 128, 16, "i8", 2048, { { 640, 2700 }, { 70, 900 }, { 33, 90 } }, 2);
+        attn_seqs_case(pl, gw, 128, 16, "i8", 2048, { { 64, 700 } });
+        attn_seqs_case(pl, gw, 128, 16, "i8", 2048, { { 300, 2200 } });
+        attn_seqs_case(pl, gw, 128, 16, "i8", 2048, { { 2048, 6144 } });
+        attn_seqs_case(pl, gw, 128, 16, "i8", 2048, { { 640, 2700 }, { 70, 900 }, { 33, 90 } }, 2);
+        /* Its full layers at the verify step of a drafter: one request, two with as many and with fewer
+         * rows, three of which one is as short as its rows, each over a cache of its own length. */
+        const char* gd = "attn_decode_h128_gqa16_i8";
+        attn_seqs_case(pl, gd, 128, 16, "i8", 0, { { 16, 6144 } });
+        attn_seqs_case(pl, gd, 128, 16, "i8", 0, { { 8, 5000 }, { 8, 700 } });
+        attn_seqs_case(pl, gd, 128, 16, "i8", 0, { { 16, 3000 }, { 5, 900 } });
+        attn_seqs_case(pl, gd, 128, 16, "i8", 0, { { 9, 4100 }, { 12, 70 }, { 16, 16 } });
         /* Rotated int4 and int6 caches at gqa 12 and gqa 6 (4-token pages). */
         for (const char* dt : { "i4r", "i6r" }) {
             const std::string p12 = fmt("attn_prefill_h256_gqa12_%s", dt);
