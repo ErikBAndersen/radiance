@@ -76,7 +76,7 @@ A pattern may instead be `rank:LO-HI` — a **place in the expert order** given 
 ```
 
 **Built-in quantisers (`libquant`):**
-- `rtn` — Round-to-nearest (`rule=absmax|mx|fixed|search`).
+- `rtn` — Round-to-nearest (`rule=absmax|mx|fixed|search`). One scale over a whole weight (`block=*x*`) streams under `absmax` and `mx` too: a first pass over the rows finds the largest value.
 - `gptq` — Hessian error feedback (`act_order=1`, `tcq_order=1`, `cd=N`, `rescale=1`, `dyn=1`).
 - `gptqsim` — Runs `gptq` and stores decoded plain `bf16` (W16A16 simulation).
 - `awq`, `autoround`, `paroquant` — Activation-aware / learned rounding / Givens rotation quantisers.

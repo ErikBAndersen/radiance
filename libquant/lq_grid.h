@@ -39,6 +39,10 @@
  *                   sweep of candidates and their least-squares refits, weighted by the imatrix's
  *                   column importances when the converter has them)
  *   scale_value=X   the fixed scale for rule=fixed
+ *   absmax=X        rtn: the weight's largest |value|, for one scale over the whole weight
+ *                   (block=*x*) under rule=absmax or mx. The scale is then known before the first
+ *                   row, so the weight is taken in row blocks and the codes are those of one call.
+ *                   The converter finds it in a first pass; a recipe need not state it.
  *   clamp=full|sym  a signed code's range: [-2^(b-1), 2^(b-1)-1], or symmetric about zero
  *
  * The rules are exactly those the containers in service were made with (the order of a division,
@@ -69,6 +73,7 @@ struct Grid {
     int      emax = 0;             /* a float code's largest normal exponent, for rule=mx */
     enum Rule { ABSMAX, MX, FIXED, SEARCH } rule = ABSMAX;
     double   fixed = 0.0;
+    double   amax = -1.0;          /* absmax=: the one block's largest |value|; < 0 not given */
 
     /* A scalar codebook: the value of each code, in code order. */
     std::vector<float> table;
@@ -150,6 +155,15 @@ struct Grid {
     }
     /* Whether this grid takes the general path (see the file header). */
     bool general() const { return lv2 || rule == SEARCH || !table.empty() || wide; }
+
+    /* One scale over the whole weight that depends on its largest |value| alone, which absmax= may
+     * therefore give. Not under a transform: the largest value is then the rotated rows'. */
+    bool takes_amax() const {
+        return br == 0 && bc == 0 && (rule == ABSMAX || rule == MX) && !general() && !asym && !fwht &&
+               vq.empty() && !tcq_L;
+    }
+    /* The scale is known before any row is read. */
+    bool scale_known() const { return rule == FIXED || (amax >= 0.0 && takes_amax()); }
 };
 
 /* Parse a grid from options. RAD_OK, or RAD_E_INVAL with `why` naming the option. */

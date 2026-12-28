@@ -53,7 +53,12 @@ namespace {
 
 using namespace lq;
 
-const RadQuantOption kRtnOptions[] = { LQ_GRID_OPTIONS };
+const RadQuantOption kRtnOptions[] = {
+    LQ_GRID_OPTIONS,
+    { "absmax", RAD_P_F64, nullptr,
+      "the weight's largest |value|, for one scale over the whole weight (block=*x*) under "
+      "rule=absmax or mx; found in a first pass over the rows when not given" },
+};
 const RadQuantOption kGptqOptions[] = {
     LQ_GRID_OPTIONS,
     { "gpu", RAD_P_INT, "1",
@@ -88,6 +93,10 @@ int rtn_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncodin
     Grid g;
     const int st = grid_of(o, n_o, w, &g);
     if (st != RAD_OK) return st;
+    if (g.amax >= 0.0 && !g.takes_amax())
+        return refuse(w, "absmax= gives one scale over the whole weight its largest value: "
+                         "block=*x* under rule=absmax or mx, with one scale level, no zero=, no "
+                         "table= and no transform=");
     *out = grid_encoding(g);
     return RAD_OK;
 }

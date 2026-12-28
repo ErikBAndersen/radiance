@@ -749,6 +749,13 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
             return RAD_E_INVAL;
         }
     }
+    if (rad_param_find(o, n_o, "absmax")) {
+        g->amax = rad_param_getf(o, n_o, "absmax", -1.0);
+        if (!(g->amax >= 0.0) || !std::isfinite(g->amax)) {
+            if (why) *why = "absmax= is the weight's largest |value|: a number, zero or more";
+            return RAD_E_INVAL;
+        }
+    }
     return RAD_OK;
 }
 
@@ -783,7 +790,7 @@ RadEncoding grid_encoding(const Grid& g) {
 int64_t grid_row_block(const Grid& g) {
     if (g.lv2) return g.br2;                 /* a multiple of the first level's, or 0 */
     if (g.br > 0) return g.br;
-    return g.rule == Grid::FIXED ? 1 : 0;
+    return g.scale_known() ? 1 : 0;
 }
 
 BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t r0, int64_t r1,
@@ -910,12 +917,16 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
     }
 
     float amax = 0.0f;
-    for (int64_t r = r0; r < r1; ++r)
-        for (int64_t c = c0; c < c1; ++c) {
-            const float v = w[r * cols + c];
-            const float a = v < 0.0f ? -v : v;
-            if (a > amax) amax = a;
-        }
+    if (g.scale_known()) {
+        amax = (float)g.amax;                /* absmax=: the whole weight's, not these rows' */
+    } else {
+        for (int64_t r = r0; r < r1; ++r)
+            for (int64_t c = c0; c < c1; ++c) {
+                const float v = w[r * cols + c];
+                const float a = v < 0.0f ? -v : v;
+                if (a > amax) amax = a;
+            }
+    }
 
     if (g.rule == Grid::MX) {
         /* The OCP rule, saturation included: X = 2^(floor(log2 amax) - emax), so amax / X lands in
@@ -1690,16 +1701,16 @@ int grid_rtn(const Grid& g, const float* w, int64_t row0, int64_t rows, int64_t 
         return RAD_OK;
     }
 
-    const int64_t br = g.br > 0 ? g.br : (g.rule == Grid::FIXED ? 1 : rows);
+    const int64_t br = g.br > 0 ? g.br : (g.scale_known() ? 1 : rows);
     const int64_t bc = g.bc > 0 ? g.bc : cols;
     if (g.br > 0 && row0 % g.br) return RAD_E_SHAPE;
     const int64_t nband = (rows + br - 1) / br;
-    /* A fixed scale over the whole extent is one element, written once here rather than by every
+    /* A known scale over the whole extent is one element, written once here rather than by every
      * band concurrently. */
-    const bool one_scale = g.br == 0;
+    const bool one_scale = g.br == 0 && g.scale_known();
     const bool int4 = g.codes == RAD_I4 && !g.is_float && !g.asym && g.rule != Grid::FIXED &&
                       g.rule != Grid::MX;
-    if (one_scale && g.rule == Grid::FIXED) {
+    if (one_scale) {
         const BlockScale b = grid_block_scale(g, w, cols, 0, 0, 0, 0);
         const int64_t n_sc = (cols + bc - 1) / bc;
         for (int64_t j = 0; j < n_sc; ++j)
@@ -1717,7 +1728,7 @@ int grid_rtn(const Grid& g, const float* w, int64_t row0, int64_t rows, int64_t 
         for (int64_t c0 = 0, j = 0; c0 < cols; c0 += bc, ++j) {
             const int64_t c1 = c0 + bc < cols ? c0 + bc : cols;
             const BlockScale b = grid_block_scale(g, w, cols, r0, r1, c0, c1);
-            if (!(one_scale && g.rule == Grid::FIXED)) grid_store_scale(g, b, sr, zr, j);
+            if (!one_scale) grid_store_scale(g, b, sr, zr, j);
             /* Fast path for symmetric int4 over an even span (every routed expert of a w4 model):
              * grid_code's arithmetic without per-element branches, two codes written as one whole
              * byte instead of a nibble read-modify-write. */

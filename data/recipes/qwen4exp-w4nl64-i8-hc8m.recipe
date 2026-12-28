@@ -74,10 +74,10 @@ blk.*.ffn_down_shexp.weight          rtn  codes=i8 group=128 scale=bf16 clamp=sy
 output.weight                        rtn  codes=i8 group=128 scale=bf16 clamp=sym rule=search
 
 # The n-gram table, 51B parameters: E4M3 with ONE scale for all 320 million rows, fixed rather than
-# measured -- an absmax over the whole table cannot be taken a block of rows at a time, and the
-# table streams. 1.99317932128906e-4 is bf16 0x3951, the value Qwen3.8-Flash-Next-FP8 ships in its
-# own `ngram_embedding.weight_scale`; it sits on a three-octave plateau (2^-13..2^-10 give rel_l2
-# 0.02662 to five digits) with 1.7x headroom over the table's absmax.
+# measured (rule=absmax would measure it). 1.99317932128906e-4 is bf16 0x3951, the value
+# Qwen3.8-Flash-Next-FP8 ships in its own `ngram_embedding.weight_scale`; it sits on a three-octave
+# plateau (2^-13..2^-10 give rel_l2 0.02662 to five digits) with 1.7x headroom over the table's
+# absmax.
 blk.*.ple_ngram.weight               rtn  codes=fp8_e4m3 block=*x* scale=bf16 rule=fixed scale_value=1.99317932128906e-4
 
 # The MTP head's 2-bit draft head.

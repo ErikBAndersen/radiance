@@ -6,6 +6,11 @@
  * per-tensor scale) until the last call. rad-convert writes a container through it, and the
  * quantiser tests (tests/quant_fixture.h) run the same loop into memory, so the tests exercise the
  * path every container is made by.
+ *
+ * One scale over a whole weight needs its largest |value| before the first code, which made such a
+ * weight one call, a table of tens of GB included. A quantiser that lists an option `absmax` can be
+ * told it instead: where the row block is 0 without that option and not with it, a weight larger
+ * than a band is read twice, once for the value and once to quantise it band by band.
  */
 #pragma once
 #include "../rad_internal.h"
@@ -21,7 +26,8 @@ namespace rad {
 constexpr int64_t kQuantBandBytes = (int64_t)64 << 20;
 
 struct QuantIo {
-    /* Rows [r0, r0 + n) of the source weight as f32 [n, cols]. RAD_OK, or a failure with *why. */
+    /* Rows [r0, r0 + n) of the source weight as f32 [n, cols]. RAD_OK, or a failure with *why. A
+     * row may be asked for twice (`absmax`, above). */
     std::function<int(int64_t r0, int64_t n, float* out, std::string* why)> read;
     /* `bytes` of plane `k`, at byte `off` within that plane. RAD_OK, or a failure. */
     std::function<int(int k, int64_t off, const void* data, int64_t bytes)> write;
@@ -36,7 +42,7 @@ struct QuantIo {
  *   RAD_E_STATE    given `qw`'s movement group and importance, the quantiser answers another
  *                  encoding than the one planned;
  *   RAD_E_SHAPE    its row block splits a block of its own encoding's scales;
- *   RAD_E_FORMAT   the read failed;
+ *   RAD_E_FORMAT   the read failed, or the pass for the largest value met a NaN or an infinity;
  *   RAD_E_IO       a write failed;
  *   otherwise      the quantiser's own refusal. */
 int quantise_weight(const RadQuantizerInfo& q, const RadParam* params, int n_params,

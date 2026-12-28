@@ -201,6 +201,110 @@ TEST(a_fixed_per_tensor_scale_streams_a_row_at_a_time) {
     CHECK_EQ(off, 0);
 }
 
+/* The converter's loop over `w` in memory, `blk` rows a band: the planes, the status with its
+ * reason, and the most rows one read asked for. */
+struct Streamed {
+    Quantised q;
+    std::string why;
+    int64_t most = 0, reads = 0;
+};
+
+static Streamed stream(Opts& o, int64_t R, int64_t C, const std::vector<float>& w, int64_t blk) {
+    const RadQuantizerInfo* q = quantizer("rtn");
+    const RadQuantWeight qw = weight_of("blk.1.table.weight", R, C);
+    Streamed s;
+    s.q.status = q->encoding(o.data(), o.n(), &qw, &s.q.enc);
+    if (s.q.status != RAD_OK) return s;
+    for (int i = 0; i < s.q.enc.n_planes; ++i)
+        s.q.planes.emplace_back((size_t)rad_enc_plane_bytes(&s.q.enc.plane[i], R, C), 0);
+    QuantIo io;
+    io.read = [&](int64_t r0, int64_t n, float* dst, std::string*) {
+        s.most = std::max(s.most, n);
+        s.reads += n;
+        std::memcpy(dst, w.data() + r0 * C, (size_t)(n * C) * sizeof(float));
+        return (int)RAD_OK;
+    };
+    io.write = [&](int k, int64_t off, const void* data, int64_t bytes) {
+        std::memcpy(s.q.planes[(size_t)k].data() + off, data, (size_t)bytes);
+        return (int)RAD_OK;
+    };
+    s.q.status = quantise_weight(*q, o.data(), o.n(), qw, s.q.enc, blk * C * 4, io, &s.why);
+    return s;
+}
+
+/* One scale over the whole weight by rule=absmax: a weight larger than a band is read twice, never
+ * more than a band at a time, and gives the bytes one call over all of it gives. */
+TEST(one_absmax_scale_streams_to_the_bytes_of_one_call) {
+    NEED_LIBQUANT();
+    struct Case { const char *codes, *scale, *rule, *clamp; };
+    const Case cases[] = {
+        { "fp8_e4m3", "bf16", "absmax", "full" }, { "fp8_e4m3", "f32", "absmax", "full" },
+        { "fp8_e4m3", "f16", "absmax", "full" },  { "fp8_e5m2", "bf16", "absmax", "full" },
+        { "fp6_e2m3", "bf16", "absmax", "full" }, { "fp4_e2m1", "f32", "absmax", "full" },
+        { "fp4_e2m1", "e8m0", "mx", "full" },     { "i8", "bf16", "absmax", "full" },
+        { "i8", "f32", "absmax", "sym" },         { "i4", "bf16", "absmax", "full" },
+        { "i4", "f16", "absmax", "sym" },         { "i3", "bf16", "absmax", "full" },
+    };
+    const int64_t shapes[][2] = { { 257, 128 }, { 64, 33 }, { 1000, 6 } };
+    for (const Case& c : cases)
+        for (const auto& sh : shapes)
+            for (int kind = 0; kind < 4; ++kind) {
+                const int64_t R = sh[0], C = sh[1];
+                std::vector<float> w = draw(R * C, (uint64_t)(R + kind), 6.0f);
+                /* bf16 values, as a checkpoint has: many lie exactly between two codes */
+                for (float& v : w) v = rad_bf16_to_f32(rad_f32_to_bf16(v));
+                if (kind == 1) w.back() = -3.5f;                     /* the largest comes last */
+                if (kind == 2) std::fill(w.begin(), w.end(), 0.0f);
+                if (kind == 3) for (float& v : w) v *= 1e-30f;
+                Opts o;
+                o.s("codes", c.codes).s("block", "*x*").s("scale", c.scale).s("rule", c.rule)
+                 .s("clamp", c.clamp);
+                const Streamed one = stream(o, R, C, w, R), band = stream(o, R, C, w, 7);
+                REQUIRE_EQ(one.q.status, RAD_OK);
+                REQUIRE_EQ(band.q.status, RAD_OK);
+                CHECK_EQ(one.reads, R);
+                CHECK_EQ(band.most, 7);
+                CHECK_EQ(band.reads, 2 * R);
+                const bool same = one.q.planes == band.q.planes;
+                if (!same)
+                    std::fprintf(stderr, "    differs: codes=%s scale=%s clamp=%s %lldx%lld, draw "
+                                 "%d\n", c.codes, c.scale, c.clamp, (long long)R, (long long)C, kind);
+                CHECK(same);
+            }
+
+    /* A scale that needs more than the largest value still takes the weight in one call. */
+    const std::vector<float> w = draw(64 * 128, 9);
+    for (int k = 0; k < 3; ++k) {
+        Opts o;
+        o.s("block", "*x*").s("scale", "bf16");
+        if (k == 0) o.s("codes", "i8").s("transform", "fwht128");
+        if (k == 1) o.s("codes", "u8").s("zero", "u8");
+        if (k == 2) o.s("codes", "i8").s("rule", "search");
+        const Streamed s = stream(o, 64, 128, w, 8);
+        CHECK_EQ(s.q.status, RAD_OK);
+        CHECK_EQ(s.most, 64);
+        CHECK_EQ(s.reads, 64);
+    }
+}
+
+/* A NaN or an infinity has no place under one scale, and is named rather than passed over. */
+TEST(a_value_that_is_not_finite_stops_the_pass_for_the_largest) {
+    NEED_LIBQUANT();
+    const int64_t R = 100, C = 16;
+    Opts o;
+    o.s("codes", "fp8_e4m3").s("block", "*x*").s("scale", "bf16");
+    std::vector<float> w = draw(R * C, 3);
+    w[(size_t)(57 * C + 5)] = -INFINITY;
+    Streamed s = stream(o, R, C, w, 8);
+    CHECK_EQ(s.q.status, RAD_E_FORMAT);
+    CHECK(s.why.find("row 57, column 5 holds an infinity") != std::string::npos);
+    w[(size_t)(57 * C + 5)] = 0.0f;
+    w[(size_t)(99 * C + 15)] = NAN;
+    s = stream(o, R, C, w, 8);
+    CHECK_EQ(s.q.status, RAD_E_FORMAT);
+    CHECK(s.why.find("row 99, column 15 holds a NaN") != std::string::npos);
+}
+
 TEST(gptq_without_a_hessian_is_round_to_nearest_byte_for_byte) {
     NEED_LIBQUANT();
     const int64_t R = 64, C = 256;
@@ -1276,6 +1380,12 @@ TEST(a_grid_the_options_do_not_describe_is_refused) {
     { Opts o; o.s("codes", "i4").i("group2", 256);                        CHECK(refused(o)); }
     { Opts o; o.s("codes", "fp4_e2m1").s("scale", "e8m0").s("scale2", "f32"); CHECK(refused(o)); }
     { Opts o; o.s("codes", "i4").s("rule", "fixed").f("scale_value", 1.0).s("scale2", "f32");
+                                                                          CHECK(refused(o)); }
+    /* absmax= is for one scale over the whole weight, taken from its largest value */
+    { Opts o; o.s("codes", "i4").s("block", "*x*").f("absmax", 1.0);      CHECK(!refused(o)); }
+    { Opts o; o.s("codes", "i4").s("block", "*x*").f("absmax", -1.0);     CHECK(refused(o)); }
+    { Opts o; o.s("codes", "i4").i("group", 32).f("absmax", 1.0);         CHECK(refused(o)); }
+    { Opts o; o.s("codes", "i4").s("block", "*x*").s("rule", "search").f("absmax", 1.0);
                                                                           CHECK(refused(o)); }
     /* a vector is declined, not an error */
     RadQuantWeight v = qw;
