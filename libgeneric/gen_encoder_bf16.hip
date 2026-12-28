@@ -62,6 +62,36 @@ __global__ __launch_bounds__(kThreads) void act_mul_kernel(
     if (CH::on) gen_chain_done();
 }
 
+// The chained form over whole 16-byte steps, eight columns a thread: an eighth of the wavefronts.
+// A chained launch waits with its wavefronts resident, and a workgroup per 256 columns puts 16 and
+// 32 rows of 4096 at 2048 and 4096 of them, on the full-card cliff (gen_cliff_rows).
+// Bit-identical to act_mul_kernel.
+constexpr uint32_t kAmVecThreads = 128;
+template <int ACT, class CH>
+__global__ __launch_bounds__(kAmVecThreads) void act_mul_vec8_kernel(
+    const uint16_t* a, const uint16_t* b, uint16_t* y,
+    uint32_t ng8, uint32_t a_ld, uint32_t b_ld, uint32_t y_ld, uint32_t M) {
+    if constexpr (CH::on) gen_chain_wait_vec();
+    const uint32_t g = blockIdx.x * kAmVecThreads + threadIdx.x;
+    if (g < ng8)
+        for (uint32_t m = blockIdx.y; m < M; m += gridDim.y) {
+            const uint4 va = ((const uint4*)(a + (size_t)m * a_ld))[g];
+            const uint4 vb = ((const uint4*)(b + (size_t)m * b_ld))[g];
+            const uint32_t da[4] = { va.x, va.y, va.z, va.w };
+            const uint32_t db[4] = { vb.x, vb.y, vb.z, vb.w };
+            uint32_t dy[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float g0 = bf2f(f32_to_bf16(act_of<ACT>(bf2f((uint16_t)(da[q] & 0xFFFFu)))));
+                const float g1 = bf2f(f32_to_bf16(act_of<ACT>(bf2f((uint16_t)(da[q] >> 16)))));
+                dy[q] = (uint32_t)f32_to_bf16(g0 * bf2f((uint16_t)(db[q] & 0xFFFFu))) |
+                        ((uint32_t)f32_to_bf16(g1 * bf2f((uint16_t)(db[q] >> 16))) << 16);
+            }
+            ((uint4*)(y + (size_t)m * y_ld))[g] = make_uint4(dy[0], dy[1], dy[2], dy[3]);
+        }
+    if constexpr (CH::on) gen_chain_done();
+}
+
 // ---------------------------------------------------------------------------- seg_mean
 // ref_seg_mean: row s of y is the mean of x's rows [cu[s], cu[s+1]), summed in f64 and rounded
 // once. A workgroup is 32 columns by 8 row lanes; each lane sums every eighth row of its column
@@ -767,9 +797,17 @@ static int act_mul_launch(long a, long b, long y, int M, int n, int act, int a_l
     if (!a || !b || !y) return -1;
     if (M <= 0 || n <= 0 || act < 0 || act > 5) return -2;
     const dim3 grid = row_grid(n, M);
+    const bool vec = chain && ((n | a_ld | b_ld | y_ld) & 7) == 0 && ((a | b | y) & 15) == 0;
+    const uint32_t ng8 = (uint32_t)n / 8;
     int emit_rc = RAD_OK;
 #define GEN_AM(A)                                                                               \
-    emit_rc = GEN_EMIT((RadStream)(uintptr_t)stream,                                            \
+    emit_rc = vec                                                                               \
+            ? GEN_EMIT((RadStream)(uintptr_t)stream, (act_mul_vec8_kernel<A, r4dchain>),        \
+                       dim3((ng8 + kAmVecThreads - 1) / kAmVecThreads, grid.y),                 \
+                       dim3(kAmVecThreads), 0, (const uint16_t*)a, (const uint16_t*)b,          \
+                       (uint16_t*)y, ng8, (uint32_t)a_ld, (uint32_t)b_ld, (uint32_t)y_ld,       \
+                       (uint32_t)M)                                                             \
+            : GEN_EMIT((RadStream)(uintptr_t)stream,                                            \
                        (chain ? act_mul_kernel<A, r4dchain> : act_mul_kernel<A, GenUnchained>), \
                        grid, dim3(kThreads), 0, (const uint16_t*)a, (const uint16_t*)b,         \
                        (uint16_t*)y, (uint32_t)n, (uint32_t)a_ld, (uint32_t)b_ld,               \

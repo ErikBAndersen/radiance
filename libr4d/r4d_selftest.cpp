@@ -18031,6 +18031,45 @@ static void add_rmsnorm_numeric(const Plugin& pl) {
         }
 }
 
+/* ---- act_mul's chained form, against the plain one --------------------------------------------
+ *
+ * Rows of whole 16-byte steps take eight columns a thread when chained: every activation, the
+ * product over its own second operand as a gated attention issues it, each operand at a pitch of
+ * its own, 16 rows of 4096 (Muse Glimmer's writing step) and a row that leaves threads idle. */
+static void act_mul_chained_numeric(const Plugin& pl) {
+    const RadKernelInfo* am = find(pl, "act_mul_bf16");
+    if (!am) { ok("act_mul chained vs plain", false, "row absent"); return; }
+    struct Case { int64_t M, n, a_ld, b_ld; };
+    for (const Case& c : { Case{16, 4096, 4096, 4096}, Case{32, 4096, 4096, 4096}, Case{3, 1288, 1344, 1304}, Case{5, 645, 645, 645} }) {
+        std::vector<uint16_t> ha((size_t)(c.M * c.a_ld)), hb((size_t)(c.M * c.b_ld));
+        for (size_t i = 0; i < ha.size(); ++i) ha[i] = h_to_bf16(0.173f * (float)((i * 37 + i / 4096 * 11) % 211) - 18.0f);
+        for (size_t i = 0; i < hb.size(); ++i) hb[i] = h_to_bf16(0.029f * (float)((i * 31 + i / 4096 * 17) % 73) - 1.1f);
+        void* da = dput(ha), *db[2] = { dalloc(hb.size() * 2), dalloc(hb.size() * 2) };
+        if (!da || !db[0] || !db[1]) { ok("act_mul chained alloc", false, "hipMalloc failed"); return; }
+        RadTensor ta = T(da, RAD_BF16, { c.M, c.n });
+        ta.stride[0] = c.a_ld;
+        for (const char* act : { "silu", "gelu", "gelu_tanh", "sigmoid", "quick_gelu", "relu" }) {
+            int rc = RAD_OK;
+            for (int k = 0; k < 2 && rc == RAD_OK; ++k) {
+                dput_into(db[k], hb);
+                RadTensor tb = T(db[k], RAD_BF16, { c.M, c.n });
+                tb.stride[0] = c.b_ld;
+                std::vector<RadParam> ps = { PI("M", c.M), PI("n", c.n), PS("act", act), PS("dtype", "bf16") };
+                if (k) ps.push_back(PI("chain", 1));
+                rc = launch_row(am, { ta, tb, tb }, ps);
+            }
+            std::vector<uint16_t> u(hb.size()), v(hb.size());
+            dget_into(db[0], u); dget_into(db[1], v);
+            size_t nd = 0, moved = 0;
+            for (size_t i = 0; i < u.size(); ++i) { nd += u[i] != v[i]; moved += v[i] != hb[i]; }
+            ok(("act_mul " + std::string(act) + " " + std::to_string(c.M) + "x" + std::to_string(c.n) + " chained is byte-identical to the plain launch").c_str(),
+               rc == RAD_OK && nd == 0 && moved > (size_t)(c.M * c.n) / 2,
+               "rc=" + std::to_string(rc) + ", differs " + std::to_string(nd) + ", moved " + std::to_string(moved));
+        }
+        dfree_all();
+    }
+}
+
 /* ---- dflash_conv_had_quant_i8g, against dflash_conv + had_quant_act_i8g --------------------- */
 static void dflash_conv_had_quant_i8g_numeric(const Plugin& pl) {
     const RadKernelInfo* cv  = find(pl, "dflash_conv_t2_g16_bf16");
@@ -43457,6 +43496,10 @@ static void device_phase(const Plugin& pl) {
     if (sel("add_rmsnorm_bf16")) {
         if (!g_case) std::printf("\nadd_rmsnorm, against add then rmsnorm\n");
         add_rmsnorm_numeric(pl);
+    }
+    if (sel("act_mul_bf16")) {
+        if (!g_case) std::printf("\nact_mul's chained form, against the plain one\n");
+        act_mul_chained_numeric(pl);
     }
     if (sel("dflash_conv_had_quant_i8g_bf16")) {
         if (!g_case) std::printf("\ndflash_conv_had_quant_i8g, against dflash_conv + had_quant_act_i8g\n");
