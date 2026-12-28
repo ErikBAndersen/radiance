@@ -23621,6 +23621,33 @@ static void mx_experts_check(const Plugin& pl, int M, int parts, bool pooled, co
            M, OUT, NK, parts, pooled, order, exceptional, holes, NE, top, a_group)
            .c_str(), match);
     ok("MXFP4 grouped output red zones and pitch", guards);
+    /* The per-32 activation scale's forms chain at decode and verify heights: the plain launch's
+     * bytes, from another kernel. No engine record here, so the wait passes. */
+    if (rc == RAD_OK && a_group == 32 && M <= 32 && parts == 1 && NK % 128 == 0) {
+        const void* fns[2][8] = {};
+        int nd[2] = { 0, 0 };
+        std::vector<uint8_t> again;
+        for (int c = 0; c < 2; ++c) {
+            std::vector<RadParam> pc = ps;
+            if (c) pc.push_back(PI("chain", 1));
+            st_memset(dy, 0xa5, ybytes + 256);
+            st_memcpy(dt[8].data, expected.data(), ybytes, hipMemcpyHostToDevice);
+            if (pl.record) pl.record(fns[c], 8);
+            run_case(row, dt, pc);
+            if (pl.record) nd[c] = pl.record(nullptr, 0);
+            if (c) again = dget<uint8_t>(dy, ybytes + 256);
+            else got = dget<uint8_t>(dy, ybytes + 256);
+        }
+        int64_t diff = 0;
+        for (size_t i = 0; i < got.size(); ++i) diff += got[i] != again[i];
+        const std::string cn = fmt("MXFP4 M=%d N=%d K=%d %s holes=%d: chained", M, OUT, NK, order, holes);
+        ok((cn + " = plain, byte for byte").c_str(), diff == 0, fmt("%lld bytes differ", (long long)diff));
+        if (pl.record)
+            ok((cn + " launch selects a chained kernel").c_str(),
+               nd[0] == 1 && nd[1] == 1 && fns[0][0] != fns[1][0],
+               fmt("%d and %d dispatches, %s", nd[0], nd[1],
+                   fns[0][0] == fns[1][0] ? "the same kernel" : "another kernel"));
+    }
     RadEncoding enc{};
     rad_enc_copy_str(enc.scheme, "affine");
     rad_enc_add_plane(&enc, "codes", RAD_FP4E2M1, 1, 1);
@@ -43197,6 +43224,13 @@ static void device_phase(const Plugin& pl) {
         mx_experts_check(pl, 4, 1, true, "sorted", 8, false, 512, 10, true, 32);
         mx_experts_check(pl, 64, 1, false, "sorted", 8, false, 512, 10, false, 32);
     }
+    /* NemoChonk-Nano's two experts' products at the verify heights that chain: three rows, and the
+     * 32-row bound, where the grid is over fifteen thousand blocks. */
+    if (sel("moe_gemm_mxfp4a8") || sel("mxfp4_chain"))
+        for (int m : { 1, 3, 32 }) {
+            mx_experts_check(pl, m, 1, false, "token", 7, false, 512, 10, false, 32);
+            mx_experts_check(pl, m, 1, false, "sorted", 8, false, 512, 10, false, 32);
+        }
     if (sel("relu2_clamped_bf16")) {
         for (int round : { 0, 1 }) {
             relu2_clamped_check(pl, 1, 4096, round, 16.0, 0);      /* one token's shared expert */

@@ -2694,7 +2694,7 @@ __global__ __launch_bounds__(128) R4D_WAVES(12) void moe_mxfp4_small_kpar_kernel
 }
 
 /* Lower wave cap for short latent MoE batches on gfx1201. Same arithmetic and LDS
- * reduction as small_kpar; dispatched only for the unchained launch. */
+ * reduction as small_kpar; it has no chained form and is launched ahead of small_kpar's. */
 __global__ __launch_bounds__(128) R4D_WAVES(7) void moe_mxfp4_small_kpar_decode_kernel(
     const uint8_t* a, const float* as, const void* w0, const void* s0, const void* w1,
     const void* s1, const int* sorted, const int* offset, uint16_t* y, MxMeta m) {
@@ -2778,11 +2778,14 @@ int body(const RadArgs* a, RadStream stream) {
     m.no_zero_tail = r4d_geti_or(a, "no_zero_tail", 0) != 0 ? 1 : 0;
     const bool chain = r4d_geti_or(a, "chain", 0) != 0;
     /* Decode steps of one or two token rows use a compact live-expert grid on the expert-major
-     * form and allow chaining when the grid fits the AQL unbarred occupancy budget (chain_room).
-     * Larger verify steps stay plain so chaining overhead does not regress multi-token runs. */
+     * form, chained up to 96 blocks; its larger steps stay plain, so chaining overhead does not
+     * regress multi-token runs. The per-32 activation scale's small forms below chain at every
+     * decode and verify height and at any width (`verify_chain`). The idle blocks of a padded grid
+     * wait and count as the others do, since the wrapper brackets the body. */
     const bool decode = m.T / m.topk <= 2;
     const bool compact = decode && m.experts < 5 * 128;
     const bool decode_chain = decode && chain;
+    const bool verify_chain = chain && r4d_chain_rows_ok(m.T / m.topk);
     const long tail_row = m.no_zero_tail ? 0 : 1;
     // Validated GLM projections at TP4 and TP8: retain the small/decode path and other models.
     const bool glm_prefill = !m.ag32 && ne == 288 && top == 8 && nn[0] == nn[1] && kk[0] == kk[1] &&
@@ -2848,7 +2851,7 @@ int body(const RadArgs* a, RadStream stream) {
      * - Decode/verify: narrow-N, long-K projections (N <= 1024, K >= 2048) use the register-direct
      *   K-parallel kernel (4 K-waves over BN=16); wide-N projections use ballot-compacted
      *   small_kernel (ColTiles=2 for fused relu2_fp8) so all 4 waves share one
-     *   LDS-staged A tile. Chained only within chain_room (<= 96 4-wave blocks). */
+     *   LDS-staged A tile. Both chain at decode and verify heights. */
     const bool ag32_fast = m.ag32 && nn[0] == nn[1] && kk[0] == kk[1];
     const long p64_min_T = std::max<long>(512, 4L * m.experts);
     if (ag32_fast && m.T >= p64_min_T) {
@@ -2898,7 +2901,7 @@ int body(const RadArgs* a, RadStream stream) {
                                 (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
                                 s[1]->data, (const int*)sorted->data, (const int*)off->data,
                                 (uint16_t*)y->data, m);
-            return (decode_chain && gx * lrows <= 96)
+            return verify_chain
                        ? R4D_EMIT(stream, (moe_mxfp4_small_kpar_kernel<r4dchain>),
                                   dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,
                                   (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,
@@ -2914,7 +2917,7 @@ int body(const RadArgs* a, RadStream stream) {
     [&]() {                                                                                        \
         const long gx = ((long)m.N + 64 * (CT) - 1) / (64 * (CT));                                 \
         const long lrows = (long)r4d_cliff_rows((uint32_t)rows, (uint32_t)gx, 4u);                 \
-        return (decode_chain && gx * lrows <= 96)                                                  \
+        return verify_chain                                                                        \
                    ? R4D_EMIT(stream, (moe_mxfp4_small_kernel<SK, CT, true, r4dchain>),            \
                               dim3(gx, lrows), dim3(128), 0, (const uint8_t*)aq->data,             \
                               (const float*)as->data, w[0]->data, s[0]->data, w[1]->data,          \
