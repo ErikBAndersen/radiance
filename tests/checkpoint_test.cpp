@@ -4899,6 +4899,7 @@ TEST(a_llama_gguf_in_llama_cpp_names_reads_under_the_release_names) {
     for (int64_t r = 0; r < 32; ++r)
         CHECK(std::memcmp((const uint8_t*)q1->data + r * 34,
                           want.bytes.data() + file_row(r) * 34, 34) == 0);
+    check_four_dims_open_alike(ck, llama_cpp_kvs(2, 32, 4, 2, 8, 15), llama_cpp_tensors());
 
     /* Q4_K_M and F16 files alike, and a llama file in other names keeps its own descriptor. */
     const std::string p16 = fresh_dir() + "/f16.gguf";
@@ -5075,6 +5076,14 @@ TEST(a_llama_gguf_rope_freqs_becomes_llama3_rope_scaling) {
                        "32 entries recomputed within 1e-5)") != std::string::npos);
         CHECK(ck.find("rope_freqs.weight") == nullptr);
         CHECK(ck.find("model.embed_tokens.weight") != nullptr);
+        /* llama-quantize states the vector as [32, 1, 1, 1]. */
+        Checkpoint four;
+        REQUIRE_EQ(open_with(kvs, ggufw::four_dims({ rope_freqs(500000.0, 64, 32.0, 1.0, 4.0,
+                                                                8192.0) })[0], &four, &log),
+                   RAD_OK);
+        CHECK_EQ(key(four, "rope_type"), std::string("llama3"));
+        CHECK_EQ(key(four, "factor"), std::string("32"));
+        CHECK(four.find("rope_freqs.weight") == nullptr);
     }
     /* Other low and high factors come back from the blended entries. */
     {
@@ -5232,6 +5241,7 @@ TEST(a_gemma3_gguf_in_llama_cpp_names_reads_under_the_release_names) {
         for (int64_t i = 0; i < t->numel(); ++i)
             CHECK_EQ(((const float*)t->data)[i], 0.25f * (float)i);
     }
+    check_four_dims_open_alike(ck, gemma3_cpp_kvs(7), gemma3_cpp_tensors(7));
     auto key = [&](const char* k) {
         const char* v = ck.meta().get(k);
         return v ? std::string(v) : std::string("(none)");
