@@ -6615,12 +6615,12 @@ TEST(the_gemma4_e4b_form_is_refused_where_it_cannot_run) {
 
 /* The 31B's linears on the asymmetric grids, u4 (a4) or u5 codes with a u8 zero point and an f16
  * scale per [1 x 128], at one and two ranks: each is two GEMMs over the codes and the joined
- * (scale, zero) view, up to 64 rows the input cast to f16 for w4a16_asym / w5a16, above that
+ * (scale, zero) view, up to 32 rows the input cast to f16 for w4a16_asym / w5a16, above that
  * quant_act_i8g's int8 codes for w4a8i8_asym / w5a8i8. q|k|v stay one GEMM; o_proj and down_proj
- * are cut along K, in whole scale groups. A decode step issues only the f16 band, a step of 200
- * rows only the int8 one. The residual junctions are fused (the next case covers them). */
+ * are cut along K, in whole scale groups. A decode step issues only the f16 band, steps of 40
+ * and 200 rows only the int8 one. The residual junctions are fused (the next case covers them). */
 TEST(the_gemma4_31b_form_reads_asymmetric_int4_and_int5_linears) {
-    static const int32_t tall_out[] = { 99, 199 };
+    static const int32_t mid_out[] = { 19, 39 }, tall_out[] = { 99, 199 };
     for (const uint32_t cdt : { (uint32_t)RAD_U4, (uint32_t)RAD_U5 }) {
         const bool five = cdt == RAD_U5;
         const std::string dec = five ? "w5a16" : "w4a16_asym", pre = five ? "w5a8i8" : "w4a8i8_asym";
@@ -6643,7 +6643,7 @@ TEST(the_gemma4_31b_form_reads_asymmetric_int4_and_int5_linears) {
                     REQUIRE(m != nullptr);
                     if (dt == dec) {
                         ++n_dec;
-                        CHECK_EQ(m->ihi, 64LL);
+                        CHECK_EQ(m->ihi, 32LL);
                     } else if (dt == pre) {
                         ++n_pre;
                         CHECK_EQ(m->ihi, (long long)ctx.max_tok);
@@ -6688,10 +6688,13 @@ TEST(the_gemma4_31b_form_reads_asymmetric_int4_and_int5_linears) {
                 RadBatch tall = prefill_batch();
                 tall.n_tok = 200; tall.max_q_len = 100; tall.max_ctx_len = 100;
                 tall.out_ids = tall_out;
-                for (const RadBatch& batch : { decode_batch(), tall }) {
+                RadBatch mid = prefill_batch();   /* past the f16 band by less than one row tile */
+                mid.n_tok = 40; mid.max_q_len = 20; mid.max_ctx_len = 20;
+                mid.out_ids = mid_out;
+                for (const RadBatch& batch : { decode_batch(), mid, tall }) {
                     const StepRun c_run(b, gemma4_bf16::step, batch, rank, world);
                     const RadCtx& c = c_run.c;
-                    const std::string want = batch.n_tok <= 64 ? dec : pre;
+                    const std::string want = batch.n_tok <= 32 ? dec : pre;
                     int gemms = 0, casts = 0;
                     for (const auto& i : c.issues) {
                         const RecOp* o = b.op_of(i.op);
@@ -6703,7 +6706,7 @@ TEST(the_gemma4_31b_form_reads_asymmetric_int4_and_int5_linears) {
                         if (o->op == "cast" && pstr(o, "to") == "f16") ++casts;
                     }
                     CHECK_EQ(gemms, 48);
-                    CHECK_EQ(casts, batch.n_tok <= 64 ? 48 : 0);
+                    CHECK_EQ(casts, batch.n_tok <= 32 ? 48 : 0);
                 }
             }
         }
@@ -9889,7 +9892,7 @@ TEST(a_gemma4_31b_prefill_step_runs_as_two_slices_with_its_reductions_on_the_sec
  * rmsnorm_quant_i8g a junction (2L), one gelu_mul_quant_i8g a feed-forward, at two ranks the
  * all-reduce folded in (ar_rmsnorm_quant_i8g on all but the embedding's and the last
  * feed-forward's) and a prefill of 1024 rows or more in two slices. An a4 or w5 linear reads bf16
- * up to 64 rows: in such a step every junction also writes the norm output into `h`, the row each
+ * up to 32 rows: in such a step every junction also writes the norm output into `h`, the row each
  * linear's cast reads, and the feed-forward keeps gelu_mul and down's own cast; above that no
  * junction writes `h` and no linear casts. Either way the fused step runs the unfused step's GEMMs
  * and casts over the same rows. Without the twins (a CPU-only engine) the chains are declared and no
@@ -9961,10 +9964,10 @@ TEST(the_gemma4_31b_fuses_its_junctions_on_the_grouped_int8_grids) {
                 }
                 return w;
             };
-            for (const int64_t T : { (int64_t)1, (int64_t)16, (int64_t)64, (int64_t)65, (int64_t)200,
-                                     (int64_t)4096 }) {
+            for (const int64_t T : { (int64_t)1, (int64_t)16, (int64_t)32, (int64_t)33, (int64_t)64,
+                                     (int64_t)200, (int64_t)4096 }) {
                 const int32_t out[1] = { (int32_t)(T - 1) };
-                const bool band = f.band && T <= 64;
+                const bool band = f.band && T <= 32;
                 const bool sliced = world == 2 && T >= 1024;
                 RadBuilder b;
                 CHECK_OK(model(b, true, false));

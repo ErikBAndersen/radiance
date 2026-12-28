@@ -30,8 +30,10 @@ struct G4Linear {
     rad_buf    in = 0;            /* the bf16 input row `a` given at declare */
     /* a4 at decode heights, as LinearQ's w4 (rad_linear.h): up to kA4Split rows the bf16 input is
      * cast to f16 (`a16`) for w4a16_asym's skinny kernel; w4a8i8_asym has only a prefill kernel,
-     * which at one row does 16 times the matrix work and reads its weight a quarter as fast. */
-    static constexpr int64_t kA4Split = 64;
+     * which at one row does 16 times the matrix work and reads its weight a quarter as fast. From
+     * the third 16-row tile on the prefill kernel is the faster one: at 39936 x 6656 and 64 rows
+     * it takes 0.38 ms on an R9700 at 240 W, the skinny kernel 0.52 ms at its best tuning. */
+    static constexpr int64_t kA4Split = 32;
     int64_t    a4_split = 0;      /* rows up to which op_dec serves; 0: no decode band */
     rad_buf    a16 = 0;
     rad_op     op_a16 = 0, op_dec = 0;

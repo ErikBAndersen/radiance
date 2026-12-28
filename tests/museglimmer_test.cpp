@@ -1018,7 +1018,7 @@ void check_asym_step(RadBuilder& b, const Kit* pk, int rank, int world,
 
 /* Per layer seven linears, each on the asymmetric u4 grid: quant_act_i8g over the norm output,
  * gemm_nt_q at w4a8i8_asym for prefill and the a16 split (an f16 cast, gemm_nt_q at
- * w4a16_asym under 64 rows) for decode; the views' planes and shapes; gate, k and v keeping
+ * w4a16_asym up to 32 rows) for decode; the views' planes and shapes; gate, k and v keeping
  * their own quantisers (an a4 q writes no pair below its decode band); the fused gate/up concat
  * quantised in the checkpoint's row order; a decode step issuing only the f16 band and a 200-row
  * prefill only the int8 one. */
@@ -1045,7 +1045,7 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
                 ++a16;
                 const RecParam* m = param(&o, "M");
                 REQUIRE(m != nullptr);
-                CHECK_EQ(m->ihi, 64LL);
+                CHECK_EQ(m->ihi, 32LL);
             }
             CHECK(param(&o, "pb1") == nullptr);
         }

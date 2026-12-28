@@ -6,7 +6,7 @@
  * museglimmer-30b-w4a8 recipe writes (`codes=i4/i8 group=128 scale=f16`) rides quant_act_i8 +
  * gemm_nt_q at w4a8 / w8a8; asymmetric int4/int5 affine per
  * [1 x 128] (`codes=u4/u5 zero=u8 group=128 scale=f16`) rides quant_act_i8g + gemm_nt_q at
- * w4a8i8_asym / w5a8i8, with the a16 low-latency decode form w4a16_asym / w5a16 under 64 rows;
+ * w4a8i8_asym / w5a8i8, with the a16 low-latency decode form w4a16_asym / w5a16 up to 32 rows;
  * int8 a 128 (i8g) rides gemm_nt_q at i8a8. Anything else is refused by name. A vision linear is
  * BF16, or int8 with a bf16 scale per (row, 128 of K) read by gemm_i8a8_row; block FP8 is retired.
  * The stem, position table, norms and biases stay BF16 and are refused by name if quantised.
