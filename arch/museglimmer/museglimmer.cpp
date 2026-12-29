@@ -1183,7 +1183,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
  * activation, attention) leave the memory idle. There the next product's first bytes are read into the
  * on-die cache (prefetch_beside, at one row tile): MB of o_proj, gate/up, down and the next layer's q,
  * and the workgroups reading. Of 8 to 128 workgroups 16 gained most; the kernel's own 64 gained little
- * and 128 lost, and so did larger reads. */
+ * and 128 lost. Larger reads of gate/up and the next q gained nothing more. */
 constexpr int64_t kReadO = 14 << 20, kReadGateUp = 3 << 20, kReadDown = 3 << 20, kReadNextQ = 3 << 20;
 constexpr int64_t kReadBlocks = 16;
 static void declare_reads(RadBuilder* b, Model& m, bool off) {
