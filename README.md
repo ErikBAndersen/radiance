@@ -1,5 +1,11 @@
 # radiance
 
+> **IMPORTANT NOTICE: Repository Migration & Reorganization in Progress**
+>
+> We are currently in the middle of moving Radiance to a new Git upstream and making several organizational changes (including splitting the project into core and community repositories and restructuring how model-specific kernels are bundled).
+>
+> You are still welcome to submit pull requests here in the meantime, but please expect that open or new PRs will likely need some refactoring before they can be merged once these changes finish landing.
+
 An inference server for AMD GPUs written in C++20 and HIP. It serves language and vision-language models, embeddings, rerankers, speech recognition, text-to-speech, music, image, video and 3D generation behind one process and one port.
 
 Its HTTP and WebSocket API speaks OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/embeddings`, `/v1/images/*`, `/v1/audio/*`, `/v1/videos`, `/v1/realtime`), Anthropic (`/v1/messages`), vLLM (`/v1/rerank`, `/v1/classify`, `/metrics`, `/tokenize`) and llama-server (`/completion`, `/infill`, `/props`). Architectures, kernel libraries and quantisers are `.so` plugins using a stable C ABI ([`docs/PLUGIN.md`](docs/PLUGIN.md)).
