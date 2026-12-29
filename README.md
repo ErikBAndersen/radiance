@@ -16,7 +16,9 @@ The pack's published release is 2.10.1-r0.1.0, for Radiance 2.10.1 and for llama
 
 ## What this work has added to Radiance
 
-61 pull requests from this repository are in upstream Radiance, 38 of them new in 2.14.0 (28 December 2026). 18 more are open. The GGUF work came first. Running the same file in two engines made it easy to see where the time goes, and much of what followed is speed.
+In plain words: models answer faster on the same card, a model too big for one card still runs well because the processor shares the work, many files made for llama.cpp can be converted to Radiance's own format, and faults that used to pass silently now give a clear message.
+
+61 pull requests from this repository are in upstream Radiance, 38 of them new in 2.14.0 (28 December 2026). 22 more are open. The GGUF work came first. Running the same file in two engines made it easy to see where the time goes, and much of what followed is speed.
 
 **In Radiance now**
 
@@ -34,7 +36,8 @@ The pack's published release is 2.10.1-r0.1.0, for Radiance 2.10.1 and for llama
 | model | result |
 |---|---|
 | Muse Glimmer 1.5 30B, 4 bits | writes 62 to 76 % faster with four or eight requests ([#1871](https://codeberg.org/StillDeadcode/radiance/pulls/1871), which builds on [#1848](https://codeberg.org/StillDeadcode/radiance/pulls/1848)); reads prompts 5.5 % faster ([#1844](https://codeberg.org/StillDeadcode/radiance/pulls/1844)) |
-| Muse Glimmer 1.5 30B | reads long prompts up to 8 % faster ([#1847](https://codeberg.org/StillDeadcode/radiance/pulls/1847)); steps 4.5 % ([#1865](https://codeberg.org/StillDeadcode/radiance/pulls/1865)) and 3.5 % ([#1892](https://codeberg.org/StillDeadcode/radiance/pulls/1892)) shorter |
+| Muse Glimmer 1.5 30B | reads long prompts up to 8 % faster ([#1847](https://codeberg.org/StillDeadcode/radiance/pulls/1847)); steps 4.5 % ([#1865](https://codeberg.org/StillDeadcode/radiance/pulls/1865)), 3.5 % ([#1892](https://codeberg.org/StillDeadcode/radiance/pulls/1892)) and, in conversations of 126,000 tokens, 7 % ([#1910](https://codeberg.org/StillDeadcode/radiance/pulls/1910)) shorter |
+| Muse Glimmer 1.5 30B, 4 bits | steps 3.5 % ([#1911](https://codeberg.org/StillDeadcode/radiance/pulls/1911)) and 1.8 % ([#1912](https://codeberg.org/StillDeadcode/radiance/pulls/1912)) shorter |
 | Cascade-3 30B-A3B | 142 to 172 tok/s ([#1853](https://codeberg.org/StillDeadcode/radiance/pulls/1853)) |
 | Qwen4-35B-A3B | steps 4.7 % shorter ([#1892](https://codeberg.org/StillDeadcode/radiance/pulls/1892)); writes 3 % faster with a drafter ([#1866](https://codeberg.org/StillDeadcode/radiance/pulls/1866)); steps 3 % shorter with eight requests ([#1875](https://codeberg.org/StillDeadcode/radiance/pulls/1875)) |
 | NemoChonk-Nano 95B-A7B | steps 3.9 % shorter ([#1852](https://codeberg.org/StillDeadcode/radiance/pulls/1852)) |
