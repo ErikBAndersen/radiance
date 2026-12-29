@@ -8,9 +8,11 @@
  * zero or a missing rotation all exceed.
  */
 #include "quant_fixture.h"
+#include "lq_common.h"
 #include "format/checkpoint.h"
 #include "format/recipe.h"
 
+#include <cstdint>
 #include <deque>
 #include <fstream>
 #include <sstream>
@@ -152,6 +154,24 @@ TEST(an_asymmetric_two_bit_grid_keeps_its_zero_in_range) {
     for (uint8_t z : q.planes[2]) bad += z > 3;
     CHECK_EQ(bad, 0);
     CHECK(rel_err(w, decode(q, R, C)) < 0.6);
+}
+
+/* {-s, 0, s} is a two-bit grid with its zero at code 1 or 2, one step wider at one end than the
+ * weight's own range: the searched scale holds it exactly, for any s the scale's dtype holds. */
+TEST(a_searched_two_bit_grid_holds_a_ternary_weight_exactly) {
+    NEED_LIBQUANT();
+    const int64_t R = 16, C = 256;
+    const std::vector<float> u = draw(R * C, 5);
+    std::vector<float> w((size_t)(R * C));
+    for (int64_t i = 0; i < R * C; ++i) {
+        const float s = 0.0078125f * (1.0f + (float)(i / 128) * 21.0f / 1024.0f);
+        w[(size_t)i] = std::fabs(u[(size_t)i]) < 0.6f ? 0.0f : std::copysign(s, u[(size_t)i]);
+    }
+    Opts o;
+    o.s("codes", "u2").i("group", 128).s("scale", "f16").s("zero", "u8").s("rule", "search");
+    Quantised q = quantise(quantizer("rtn"), o, "head", R, C, w);
+    REQUIRE_EQ(q.status, RAD_OK);
+    CHECK_EQ(rel_err(w, decode(q, R, C)), 0.0);
 }
 
 TEST(mxfp4_shares_a_power_of_two_a_32) {
@@ -1688,6 +1708,381 @@ TEST(bf16x12_sizes_its_table_from_the_shape_and_declines_what_it_cannot_pack) {
         const std::string err = stderr_of([&] { st = x12->encoding(o.data(), o.n(), &w, &e); });
         CHECK_EQ(st, (int)RAD_E_INVAL);
         CHECK(has(err, "blk.0.attn_k.weight") && has(err, "esc="));
+    }
+}
+
+/* ------------------------------------------------------------------ libquant regression tests */
+
+/* round_nz must clamp overflowing scales to max_finite_of(dt) rather than tiny_of(dt), and
+ * round_away / code_at must clamp non-finite and out-of-range inputs cleanly. */
+TEST(round_nz_clamps_overflow_and_integer_rounding_avoids_sign_flip) {
+    NEED_LIBQUANT();
+    CHECK_EQ(lq::round_nz(RAD_F16, 100000.0f), 65504.0f);
+    CHECK_EQ(lq::round_nz(RAD_F16, -100000.0f), -65504.0f);
+    CHECK_EQ(lq::round_nz(RAD_F16, INFINITY), 65504.0f);
+    CHECK_EQ(lq::round_nz(RAD_F16, -INFINITY), -65504.0f);
+    CHECK_EQ(lq::round_nz(RAD_BF16, INFINITY), 0x1.fep127f);
+    CHECK_EQ(lq::round_nz(RAD_F8E4M3, 1000.0f), 448.0f);
+    CHECK_EQ(lq::round_nz(RAD_F16, 0.0f), 0x1p-24f);
+    CHECK_EQ(lq::round_nz(RAD_F16, 1e-30f), 0x1p-24f);
+    CHECK_EQ(lq::round_nz(RAD_F16, NAN), 0x1p-24f);
+
+    CHECK_EQ(lq::round_away(NAN), 0);
+    CHECK(lq::round_away(INFINITY) > 0);
+    CHECK(lq::round_away(-INFINITY) < 0);
+    CHECK(lq::round_away(1e20f) > 0);
+    CHECK(lq::round_away(-1e20f) < 0);
+
+    /* Outlier row overflowing f16 scale (amax / 7 > 65520): positive outlier stays positive +7*65504
+     * instead of collapsing scale to 2^-24 and sign-flipping via (int) overflow UB. */
+    const int64_t R = 1, C = 32;
+    std::vector<float> w((size_t)C, 100.0f);
+    w[0] = 1.0e6f;
+    w[1] = -1.0e6f;
+    {
+        Opts o;
+        o.s("codes", "i4").i("group", 32).s("scale", "f16");
+        const Quantised q = quantise(quantizer("rtn"), o, "outlier", R, C, w);
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, R, C);
+        REQUIRE_EQ(d.size(), w.size());
+        CHECK(d[0] > 0.0f);
+        CHECK_EQ(d[0], 7.0f * 65504.0f);
+        CHECK(d[1] < 0.0f);
+        CHECK_EQ(d[1], -8.0f * 65504.0f);
+    }
+    /* Asymmetric f16 scale overflow must keep finite scales and in-range zero point: symmetric
+     * [-1e6, 1e6] saturates zero=15 (d[0]=0, d[1]=-15*65504), while [-5e5, 1e6] keeps both signs. */
+    {
+        Opts o;
+        o.s("codes", "u4").s("zero", "u8").i("group", 32).s("scale", "f16");
+        const Quantised q = quantise(quantizer("rtn"), o, "outlier_asym", R, C, w);
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, R, C);
+        REQUIRE_EQ(d.size(), w.size());
+        CHECK(d[0] >= 0.0f && std::isfinite(d[0]));
+        CHECK_EQ(d[1], -15.0f * 65504.0f);
+    }
+    {
+        std::vector<float> wa = w;
+        wa[1] = -5.0e5f;
+        Opts o;
+        o.s("codes", "u4").s("zero", "u8").i("group", 32).s("scale", "f16");
+        const Quantised q = quantise(quantizer("rtn"), o, "outlier_asym_mid", R, C, wa);
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, R, C);
+        REQUIRE_EQ(d.size(), wa.size());
+        CHECK(d[0] > 0.0f && std::isfinite(d[0]));
+        CHECK(d[1] < 0.0f && std::isfinite(d[1]));
+    }
+    /* Wide integer grid (code_at) with overflow and NaN: stays finite with no float-to-int UB. */
+    {
+        std::vector<float> wn = w;
+        wn[2] = NAN;
+        Opts o;
+        o.s("codes", "i16").i("group", 32).s("scale", "f16");
+        const Quantised q = quantise(quantizer("rtn"), o, "outlier_i16", R, C, wn);
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, R, C);
+        REQUIRE_EQ(d.size(), wn.size());
+        CHECK(d[0] > 0.0f && std::isfinite(d[0]));
+        CHECK(d[1] < 0.0f && std::isfinite(d[1]));
+        CHECK_EQ(d[2], 0.0f);
+    }
+}
+
+/* tcq_colf=1 rejects multi-row/non-row-scaled grids without overflowing scales.b, and settles
+ * each row's scale through round_nz(scale_dt, ...) so GPTQ's in-memory decoded values agree with
+ * the stored scale plane. */
+TEST(gptq_tcq_colf_guards_row_block_and_settles_scale_dtype) {
+    NEED_LIBQUANT();
+    const RadQuantizerInfo* gptq = quantizer("gptq");
+    const RadQuantizerInfo* gptqsim = quantizer("gptqsim");
+    REQUIRE(gptq != nullptr && gptqsim != nullptr);
+    const int64_t R = 32, C = 256;
+    std::vector<float> w = draw(R * C, 81, 4.0f);
+    /* Strongly uneven 128-column block energies so tcq_colf produces non-unit f. */
+    for (int64_t r = 0; r < R; ++r)
+        for (int64_t c = 0; c < 128; ++c) w[(size_t)(r * C + c)] *= 4.0f;
+
+    /* Invalid tcq_colf combinations must be refused cleanly. */
+    auto refused = [&](Opts o) {
+        int st = RAD_OK;
+        (void)stderr_of([&] { st = quantise(gptq, o, "x", R, C, w).status; });
+        return st == RAD_E_INVAL;
+    };
+    { Opts o; o.s("codes", "u3").i("tcq", 8).i("tcq_rows", 16).s("block", "16x*").i("tcq_colf", 1); CHECK(refused(o)); }
+    { Opts o; o.s("codes", "u3").i("tcq", 8).i("tcq_rows", 16).s("block", "*x*").i("tcq_colf", 1);  CHECK(refused(o)); }
+    { Opts o; o.s("codes", "u3").i("tcq", 8).i("tcq_rows", 16).i("group", 256).i("tcq_colf", 1);    CHECK(refused(o)); }
+    { Opts o; o.s("codes", "u3").i("tcq", 8).i("tcq_rows", 16).s("block", "1x*").i("tcq_rb", 8).i("tcq_colf", 1); CHECK(refused(o)); }
+
+    /* With scale=fp8_e4m3 (coarse 3-bit mantissa), settling bs.stored before GPTQ ensures the
+     * stored planes decode to the exact same values gptqsim saw in memory (up to bf16 rounding). */
+    Opts o1, o2;
+    o1.s("codes", "u3").i("tcq", 8).i("tcq_rows", 16).s("block", "1x*").s("scale", "fp8_e4m3")
+      .i("tcq_colf", 1);
+    o2.s("codes", "u3").i("tcq", 8).i("tcq_rows", 16).s("block", "1x*").s("scale", "fp8_e4m3")
+      .i("tcq_colf", 1);
+    const Quantised q = quantise(gptq, o1, "colf_e4m3", R, C, w);
+    const Quantised qs = quantise(gptqsim, o2, "colf_e4m3", R, C, w);
+    REQUIRE_EQ(q.status, RAD_OK);
+    REQUIRE_EQ(qs.status, RAD_OK);
+    const std::vector<float> dq = decode(q, R, C);
+    const std::vector<float> dsim = decode(qs, R, C);
+    REQUIRE_EQ(dq.size(), dsim.size());
+    int mismatches = 0;
+    for (size_t i = 0; i < dq.size(); ++i)
+        mismatches += lq::bf16_to_f32(lq::f32_to_bf16(dq[i])) != dsim[i];
+    CHECK_EQ(mismatches, 0);
+}
+
+/* Trellis decode supports non-multiple cols (ceil(cols/bc)), refuses S > 2^16, and gptq/gptqsim
+ * reject short final trellis runs up front at encoding(). */
+TEST(trellis_handles_non_multiple_cols_caps_state_count_and_checks_tail_early) {
+    NEED_LIBQUANT();
+    const RadQuantizerInfo* gptq = quantizer("gptq");
+    const RadQuantizerInfo* gptqsim = quantizer("gptqsim");
+    REQUIRE(gptq != nullptr && gptqsim != nullptr);
+
+    /* Non-multiple cols (200 % 128 != 0) with plain and tcq_rb=8 trellis round-trips cleanly. */
+    const int64_t R = 32, C = 200;
+    const std::vector<float> w = draw(R * C, 82, 4.0f);
+    for (int64_t rb : { (int64_t)0, (int64_t)8 }) {
+        Opts o;
+        o.s("codes", "u2").i("tcq", 8).i("tcq_rows", 16).i("group", 128).s("scale", "bf16");
+        if (rb > 0) o.i("tcq_rb", rb);
+        const Quantised q = quantise(gptq, o, "nonmult", R, C, w);
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, R, C);
+        REQUIRE_EQ(d.size(), w.size());
+        CHECK(rel_err(w, d) < 0.4);
+    }
+
+    /* Oversized state count S > (1 << 16) is refused as RAD_E_FORMAT without shift UB. */
+    {
+        Opts o;
+        o.s("codes", "u2").i("tcq", 8).i("tcq_rows", 16).i("group", 128).s("scale", "bf16");
+        const Quantised q = quantise(gptq, o, "cap", R, 128, draw(R * 128, 83));
+        REQUIRE_EQ(q.status, RAD_OK);
+        RadEncoding bad = q.enc;
+        const int ti = rad_enc_find(&bad, "trellis");
+        REQUIRE(ti >= 0);
+        std::vector<const void*> pd;
+        for (const auto& p : q.planes) pd.push_back(p.data());
+        const RadQuantWeight qw = weight_of("cap", R, 128);
+        std::vector<float> out((size_t)(R * 128));
+        bad.plane[ti].extent[0] = (int64_t)1 << 17;
+        CHECK_EQ(gptq->decode(&bad, &qw, pd.data(), 0, R, out.data()), (int)RAD_E_FORMAT);
+        bad.plane[ti].extent[0] = (int64_t)1 << 32;
+        CHECK_EQ(gptq->decode(&bad, &qw, pd.data(), 0, R, out.data()), (int)RAD_E_FORMAT);
+    }
+
+    /* Final run shorter than ceil(L/k) is rejected at encoding(), not late. */
+    {
+        Opts o;
+        o.s("codes", "u2").i("tcq", 10).i("tcq_rows", 256).i("group", 128).s("scale", "bf16");
+        RadEncoding e{};
+        for (int64_t bad_rows : { (int64_t)1, (int64_t)4, (int64_t)257, (int64_t)260 }) {
+            const RadQuantWeight qw = weight_of("short_tail", bad_rows, 128);
+            int st1 = RAD_OK, st2 = RAD_OK;
+            (void)stderr_of([&] {
+                st1 = gptq->encoding(o.data(), o.n(), &qw, &e);
+                st2 = gptqsim->encoding(o.data(), o.n(), &qw, &e);
+            });
+            CHECK_EQ(st1, (int)RAD_E_SHAPE);
+            CHECK_EQ(st2, (int)RAD_E_SHAPE);
+        }
+        /* Exactly c = 5 rows in the final run is accepted and round-trips. */
+        const RadQuantWeight okw = weight_of("ok_tail", 5, 128);
+        CHECK_EQ(gptq->encoding(o.data(), o.n(), &okw, &e), (int)RAD_OK);
+        const Quantised q = quantise(gptq, o, "ok_tail", 5, 128, draw(5 * 128, 84));
+        REQUIRE_EQ(q.status, RAD_OK);
+        CHECK_EQ(decode(q, 5, 128).size(), (size_t)(5 * 128));
+    }
+}
+
+/* Unrecognized RADIANCE_LQ_TCQ_ISA falls back to auto cleanly under OpenMP without racing and
+ * produces planes identical to auto. */
+TEST(trellis_invalid_isa_env_falls_back_cleanly_to_auto) {
+    NEED_LIBQUANT();
+    const int64_t R = 64, C = 128;
+    const std::vector<float> w = draw(R * C, 85, 4.0f);
+    Opts o1, o2;
+    o1.s("codes", "u2").i("tcq", 8).i("tcq_rows", 16).i("group", 128).s("scale", "bf16");
+    o2.s("codes", "u2").i("tcq", 8).i("tcq_rows", 16).i("group", 128).s("scale", "bf16");
+    Quantised q_auto, q_bad;
+    {
+        radtest::ScopedEnv env("RADIANCE_LQ_TCQ_ISA", "auto");
+        q_auto = quantise(quantizer("gptq"), o1, "isa_auto", R, C, w);
+    }
+    {
+        radtest::ScopedEnv env("RADIANCE_LQ_TCQ_ISA", "bogus_isa_mode");
+        (void)stderr_of([&] { q_bad = quantise(quantizer("gptq"), o2, "isa_bad", R, C, w); });
+    }
+    REQUIRE_EQ(q_auto.status, RAD_OK);
+    REQUIRE_EQ(q_bad.status, RAD_OK);
+    CHECK(q_auto.planes == q_bad.planes);
+}
+
+/* grid_parse rejects non-positive group/group2, trailing garbage on transform= and tcq_lut=, and
+ * grid_scales bumps subnormal level-2 scales under integer sub-scales. */
+TEST(grid_parse_rejects_malformed_options_and_bumps_subnormal_scale2) {
+    NEED_LIBQUANT();
+    const RadQuantizerInfo* rtn = quantizer("rtn");
+    const RadQuantizerInfo* gptq = quantizer("gptq");
+    REQUIRE(rtn != nullptr && gptq != nullptr);
+    const RadQuantWeight qw = weight_of("x", 16, 128);
+    RadEncoding e{};
+    auto refused_enc = [&](const RadQuantizerInfo* q, Opts o) {
+        int st = RAD_OK;
+        (void)stderr_of([&] { st = q->encoding(o.data(), o.n(), &qw, &e); });
+        return st == RAD_E_INVAL;
+    };
+    { Opts o; o.s("codes", "i4").i("group", 0);                                             CHECK(refused_enc(rtn, o)); }
+    { Opts o; o.s("codes", "i4").i("group", -32);                                           CHECK(refused_enc(rtn, o)); }
+    { Opts o; o.s("codes", "i4").i("group", 32).s("scale2", "f16").i("group2", 0);          CHECK(refused_enc(rtn, o)); }
+    { Opts o; o.s("codes", "i4").i("group", 32).s("scale2", "f16").i("group2", -64);        CHECK(refused_enc(rtn, o)); }
+    { Opts o; o.s("codes", "i4").i("group2", 0);                                            CHECK(refused_enc(rtn, o)); }
+    { Opts o; o.s("codes", "i4").s("scale2", "f32").f("scale2_value", 0.0);                 CHECK(refused_enc(rtn, o)); }
+    { Opts o; o.s("codes", "i4").s("transform", "fwht128abc");                              CHECK(refused_enc(rtn, o)); }
+    { Opts o; o.s("codes", "i4").s("transform", "fwht128 ");                                CHECK(refused_enc(rtn, o)); }
+    { Opts o; o.s("codes", "i4").s("transform", "fwht0128");                                CHECK(refused_enc(rtn, o)); }
+
+    /* Malformed tcq_lut tokens (non-numeric, trailing garbage, out of [-127, 127]). */
+    const TempDir td("tcq_lut_bad");
+    auto write_lut = [&](const char* fname, const char* bad_tok) {
+        const std::string p = td.path + "/" + fname;
+        std::FILE* f = std::fopen(p.c_str(), "wb");
+        if (f) {
+            std::fprintf(f, "%s", bad_tok);
+            for (int i = 1; i < 16; ++i) std::fprintf(f, " %d", i - 8);
+            std::fprintf(f, "\n");
+            std::fclose(f);
+        }
+        return p;
+    };
+    for (const auto& [fn, tok] : std::vector<std::pair<const char*, const char*>>{
+             { "alpha.txt", "abc" }, { "trail.txt", "12x" }, { "hi.txt", "128" },
+             { "lo.txt", "-128" } }) {
+        Opts o;
+        o.s("codes", "u2").i("tcq", 4).i("tcq_rows", 16).s("tcq_lut", write_lut(fn, tok).c_str());
+        CHECK(refused_enc(gptq, o));
+    }
+
+    /* Subnormal f16 scale2 under u6 sub-scale: peak/63 = 1.4 * 2^-24 rounds down to 1 * 2^-24
+     * and requires a >50% bump to reach the next f16 subnormal 2 * 2^-24 (bits 0x0002). */
+    const int64_t R = 1, C = 64;
+    std::vector<float> sub((size_t)C, 0.0f);
+    sub[0] = 7.0f * 63.0f * 1.4f * 0x1p-24f;
+    Opts o;
+    o.s("codes", "i4").i("group", 32).s("scale", "u6").s("scale2", "f16").i("group2", 64);
+    const Quantised q = quantise(rtn, o, "subnormal_s2", R, C, sub);
+    REQUIRE_EQ(q.status, RAD_OK);
+    const int s2i = rad_enc_find(&q.enc, "scale.1");
+    REQUIRE(s2i >= 0);
+    uint16_t s2_bits = 0;
+    std::memcpy(&s2_bits, q.planes[(size_t)s2i].data(), 2);
+    CHECK_EQ((unsigned)s2_bits, 0x0002u);
+    const std::vector<float> d = decode(q, R, C);
+    REQUIRE_EQ(d.size(), sub.size());
+    CHECK(std::fabs(d[0] - sub[0]) < 0.25f * sub[0]);
+}
+
+/* x12_decode refuses cap <= 0 and avoids signed overflow in row0 + rows. */
+TEST(bf16x12_decode_rejects_nonpositive_cap_and_row_overflow) {
+    NEED_LIBQUANT();
+    const RadQuantizerInfo* x12 = quantizer("bf16x12");
+    REQUIRE(x12 != nullptr);
+    const int64_t R = 4, C = 32;
+    const std::vector<uint16_t> h = narrow_bf16(R * C, 99);
+    Opts o;
+    const Quantised q = quantise(x12, o, "x12_guard", R, C, from_bf16(h));
+    REQUIRE_EQ(q.status, RAD_OK);
+    std::vector<const void*> pd;
+    for (const auto& p : q.planes) pd.push_back(p.data());
+    const RadQuantWeight qw = weight_of("x12_guard", R, C);
+    std::vector<float> out((size_t)(R * C));
+
+    RadEncoding bad = q.enc;
+    bad.plane[3].extent[0] = 0;
+    CHECK_EQ(x12->decode(&bad, &qw, pd.data(), 0, R, out.data()), (int)RAD_E_FORMAT);
+    bad.plane[3].extent[0] = -4;
+    CHECK_EQ(x12->decode(&bad, &qw, pd.data(), 0, R, out.data()), (int)RAD_E_FORMAT);
+
+    CHECK_EQ(x12->decode(&q.enc, &qw, pd.data(), 1, INT64_MAX, out.data()), (int)RAD_E_SHAPE);
+}
+
+/* Regression tests for small-float/FP4 saturation & sign preservation, damp/fixed/tcq_order+colf
+ * validation, and tcq_colf bf16 overflow clamping. */
+TEST(small_float_fp4_saturation_option_guards_and_tcq_colf_bf16_clamp) {
+    NEED_LIBQUANT();
+    const RadQuantizerInfo* rtn = quantizer("rtn");
+    const RadQuantizerInfo* gptq = quantizer("gptq");
+    REQUIRE(rtn && gptq);
+
+    /* FP6 E2M3 and FP4 E2M1 under fixed tiny scale: +0 stays +0, large positive saturates to
+     * +fmax (never sign-flipped negative or under-saturated to +4.0). */
+    {
+        std::vector<float> w = { 0.0f, 1000.0f, -1000.0f, 0.5f * 1e-10f };
+        Opts o;
+        o.s("codes", "fp6_e2m3").s("scale", "f32").s("rule", "fixed").f("scale_value", 1e-10);
+        const Quantised q = quantise(rtn, o, "fp6_sat", 1, 4, w);
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, 1, 4);
+        CHECK(!std::signbit(d[0]));
+        CHECK(std::fabs(d[1] - 7.5e-10f) <= 1e-13f);
+        CHECK(std::fabs(d[2] - (-7.5e-10f)) <= 1e-13f);
+    }
+    {
+        std::vector<float> w = { 0.0f, 1000.0f, -1000.0f, 2.5e-10f };
+        Opts o;
+        o.s("codes", "fp4_e2m1").s("scale", "f32").s("rule", "fixed").f("scale_value", 1e-10);
+        const Quantised q = quantise(rtn, o, "fp4_sat", 1, 4, w);
+        REQUIRE_EQ(q.status, RAD_OK);
+        const std::vector<float> d = decode(q, 1, 4);
+        CHECK(std::fabs(d[1] - 6.0e-10f) <= 1e-13f);
+        CHECK(std::fabs(d[2] - (-6.0e-10f)) <= 1e-13f);
+    }
+
+    /* Validation refusals: non-finite/negative damp, infinite scale_value, tcq_order + tcq_colf. */
+    const RadQuantWeight qw = weight_of("guard_w", 16, 128);
+    auto refused = [&](const RadQuantizerInfo* qi, Opts& o) {
+        RadEncoding e{};
+        int st = RAD_OK;
+        (void)stderr_of([&] { st = qi->encoding(o.data(), o.n(), &qw, &e); });
+        return st == RAD_E_INVAL;
+    };
+    { Opts o; o.s("codes", "i4").i("group", 32).f("damp", -0.05);                   CHECK(refused(gptq, o)); }
+    { Opts o; o.s("codes", "i4").i("group", 32).f("damp", (double)NAN);             CHECK(refused(gptq, o)); }
+    { Opts o; o.s("codes", "i4").s("rule", "fixed").f("scale_value", INFINITY);     CHECK(refused(rtn, o)); }
+    {
+        Opts o;
+        o.s("codes", "u2").i("tcq", 4).i("tcq_rows", 16).s("block", "1x*")
+         .i("tcq_colf", 1).i("tcq_order", 1);
+        CHECK(refused(gptq, o));
+    }
+
+    /* tcq_colf with BF16 scale + fwht16 on extreme-magnitude weights: RNE overflow clamp must stay
+     * finite after multiplying back by fwht=16 (not round up to 2^(128-4) -> +Inf). */
+    {
+        const int64_t R = 16, C = 256;
+        std::vector<float> w((size_t)(R * C), 0.0f);
+        for (int64_t r = 0; r < R; ++r) {
+            for (int64_t c = 0; c < 128; ++c) w[(size_t)(r * C + c)] = 1e37f * (c & 1 ? 1.0f : -1.0f);
+            for (int64_t c = 128; c < 256; ++c) w[(size_t)(r * C + c)] = 1e30f;
+        }
+        Opts o;
+        o.s("codes", "u2").i("tcq", 4).i("tcq_rows", 16).s("block", "1x*")
+         .s("scale", "bf16").s("transform", "fwht16").i("tcq_colf", 1);
+        const Quantised q = quantise(gptq, o, "colf_bf16_clamp", R, C, w);
+        REQUIRE_EQ(q.status, RAD_OK);
+        const int si = rad_enc_find(&q.enc, "scale");
+        REQUIRE(si >= 0);
+        for (int64_t r = 0; r < R; ++r) {
+            const float sv = rad_load_f32(q.planes[(size_t)si].data(), RAD_BF16, r);
+            CHECK(std::isfinite(sv));
+            CHECK(std::isfinite(sv * 16.0f));
+        }
     }
 }
 

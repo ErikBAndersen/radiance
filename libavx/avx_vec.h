@@ -324,44 +324,50 @@ inline namespace AVX_SUFFIX {
  *
  * The table remains for the scalar level and tails. The checker compares all 256 input bytes,
  * NaN and subnormals included. */
-static inline void cvt_fp8e4m3_to_f32(const uint8_t* src, float* dst, int64_t n) {
-    int64_t i = 0;
 #if AVX_LEVEL == 3
+static inline __m512 fp8e4m3_to_f32_16(__m128i bytes) {
     const __m512i c7f = _mm512_set1_epi32(0x7f);
     const __m512i cbias = _mm512_set1_epi32(120 << 23);
     const __m512  chalf = _mm512_set1_ps(0.0078125f);      /* 2^-7 */
     const __m512  cnan = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fc00000));
-    for (; i + 16 <= n; i += 16) {
-        const __m512i b = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*)(src + i)));
-        const __m512i mag = _mm512_and_si512(b, c7f);
-        const __m512i u = _mm512_add_epi32(_mm512_slli_epi32(mag, 20), cbias);
-        __m512 f = _mm512_castsi512_ps(u);
-        const __mmask16 sub = _mm512_cmplt_epi32_mask(mag, _mm512_set1_epi32(8));
-        f = _mm512_mask_blend_ps(sub, f,
-                                 _mm512_mul_ps(_mm512_sub_ps(f, chalf), _mm512_set1_ps(2.0f)));
-        f = _mm512_mask_blend_ps(_mm512_cmpeq_epi32_mask(mag, c7f), f, cnan);
-        const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(b, _mm512_set1_epi32(0x80)), 24);
-        _mm512_storeu_ps(dst + i, _mm512_castsi512_ps(
-                                      _mm512_or_si512(_mm512_castps_si512(f), sign)));
-    }
+    const __m512i b = _mm512_cvtepu8_epi32(bytes);
+    const __m512i mag = _mm512_and_si512(b, c7f);
+    const __m512i u = _mm512_add_epi32(_mm512_slli_epi32(mag, 20), cbias);
+    __m512 f = _mm512_castsi512_ps(u);
+    const __mmask16 sub = _mm512_cmplt_epi32_mask(mag, _mm512_set1_epi32(8));
+    f = _mm512_mask_blend_ps(sub, f,
+                             _mm512_mul_ps(_mm512_sub_ps(f, chalf), _mm512_set1_ps(2.0f)));
+    f = _mm512_mask_blend_ps(_mm512_cmpeq_epi32_mask(mag, c7f), f, cnan);
+    const __m512i sign = _mm512_slli_epi32(_mm512_and_si512(b, _mm512_set1_epi32(0x80)), 24);
+    return _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(f), sign));
+}
 #elif AVX_LEVEL == 2
+static inline __m256 fp8e4m3_to_f32_8(__m128i bytes) {
     const __m256i c7f = _mm256_set1_epi32(0x7f);
     const __m256i cbias = _mm256_set1_epi32(120 << 23);
-    const __m256  chalf = _mm256_set1_ps(0.0078125f);
+    const __m256  chalf = _mm256_set1_ps(0.0078125f);      /* 2^-7 */
     const __m256  cnan = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fc00000));
-    for (; i + 8 <= n; i += 8) {
-        const __m256i b = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(src + i)));
-        const __m256i mag = _mm256_and_si256(b, c7f);
-        const __m256i u = _mm256_add_epi32(_mm256_slli_epi32(mag, 20), cbias);
-        __m256 f = _mm256_castsi256_ps(u);
-        const __m256i sub = _mm256_cmpgt_epi32(_mm256_set1_epi32(8), mag);
-        f = _mm256_blendv_ps(f, _mm256_mul_ps(_mm256_sub_ps(f, chalf), _mm256_set1_ps(2.0f)),
-                             _mm256_castsi256_ps(sub));
-        f = _mm256_blendv_ps(f, cnan, _mm256_castsi256_ps(_mm256_cmpeq_epi32(mag, c7f)));
-        const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(b, _mm256_set1_epi32(0x80)), 24);
-        _mm256_storeu_ps(dst + i, _mm256_castsi256_ps(
-                                      _mm256_or_si256(_mm256_castps_si256(f), sign)));
-    }
+    const __m256i b = _mm256_cvtepu8_epi32(bytes);
+    const __m256i mag = _mm256_and_si256(b, c7f);
+    const __m256i u = _mm256_add_epi32(_mm256_slli_epi32(mag, 20), cbias);
+    __m256 f = _mm256_castsi256_ps(u);
+    const __m256i sub = _mm256_cmpgt_epi32(_mm256_set1_epi32(8), mag);
+    f = _mm256_blendv_ps(f, _mm256_mul_ps(_mm256_sub_ps(f, chalf), _mm256_set1_ps(2.0f)),
+                         _mm256_castsi256_ps(sub));
+    f = _mm256_blendv_ps(f, cnan, _mm256_castsi256_ps(_mm256_cmpeq_epi32(mag, c7f)));
+    const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(b, _mm256_set1_epi32(0x80)), 24);
+    return _mm256_castsi256_ps(_mm256_or_si256(_mm256_castps_si256(f), sign));
+}
+#endif
+
+static inline void cvt_fp8e4m3_to_f32(const uint8_t* src, float* dst, int64_t n) {
+    int64_t i = 0;
+#if AVX_LEVEL == 3
+    for (; i + 16 <= n; i += 16)
+        _mm512_storeu_ps(dst + i, fp8e4m3_to_f32_16(_mm_loadu_si128((const __m128i*)(src + i))));
+#elif AVX_LEVEL == 2
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(dst + i, fp8e4m3_to_f32_8(_mm_loadl_epi64((const __m128i*)(src + i))));
 #endif
     for (; i < n; ++i) dst[i] = avx_fp8e4m3_tab[src[i]];
 }

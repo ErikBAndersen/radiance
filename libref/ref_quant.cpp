@@ -61,7 +61,7 @@ int ref_quant_act_i8(const RadArgs* a, RadStream) {
         for (int64_t gi = 0; as && gi < n / g; ++gi) {
             int64_t sum = 0;
             for (int64_t i = gi * g; i < (gi + 1) * g; ++i) sum += qr[i8_step_pos(i)];
-            stt(as, gi * mpad + r, (float)sum);
+            stt(as, offlin(as, gi * mpad + r), (float)sum);
         }
     }
     return RAD_OK;
@@ -123,7 +123,8 @@ static float had_i8_row(const V& v, int64_t n, int64_t g, const RadTensor* q, in
         fwht(buf, g);
         for (int64_t i = 0; i < g; ++i) { float m = std::fabs(buf[i]); if (m > amax) amax = m; }
     }
-    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    float inv = (amax > 0.0f && std::isfinite(amax)) ? 127.0f / amax : 0.0f;
+    if (!std::isfinite(inv)) inv = 0.0f;
     for (int64_t b = 0; b < n; b += g) {
         for (int64_t i = 0; i < g; ++i) buf[i] = v(b + i);
         fwht(buf, g);
@@ -153,6 +154,54 @@ int ref_had_quant_act_i8(const RadArgs* a, RadStream) {
     return RAD_OK;
 }
 
+/* ------------------------------------------------------------------ had_rotate */
+/* prism-ml's Walsh-Hadamard basis (Ternary Bonsai; llama.cpp's build_hadamard_input and
+ * its embedding's inverse). Forward, the input of a linear stored rotated: each value times its
+ * column's sign, then per `block` group the butterflies (fwht, r4d_fwht.h's order) and one multiply
+ * by the f32 1/sqrt(block). Inverse, a row looked up from a table stored rotated: the butterflies
+ * and the multiply, then the signs. A sign is exact, so the only roundings are the butterflies' f32
+ * adds, the multiply and the store, the same ones in the same order as the card's rows. Without
+ * `signs` the sign is +1 throughout (llama.cpp's sign_mode identity). Each group is read whole
+ * before it is written, so y may be x. */
+int ref_had_rotate(const RadArgs* a, RadStream) {
+    const RadTensor *x = t_in(a, 0), *sg = t_in(a, 1), *y = t_in(a, 2);
+    if (!x || !y) return RAD_E_INVAL;
+    const int64_t n = p_int(a, "n", 0), blk = p_int(a, "block", 0);
+    const int64_t inv = p_int(a, "inverse", 0);
+    if (n <= 0 || blk < 2 || !pow2(blk) || n % blk) return RAD_E_SHAPE;
+    if (blk > REF_HAD_MAX) return RAD_E_UNSUPPORTED;
+    if (inv != 0 && inv != 1) return RAD_E_INVAL;
+    const int64_t rows = rows_of(y, n);
+    if (rows <= 0 || rows_of(x, n) < rows) return RAD_E_SHAPE;
+    if (sg && (numel(sg) != n || rows_pitch(sg, n) < 0)) return RAD_E_SHAPE;
+    /* A row of n spread over trailing axes (a per-head [T, heads, head_dim] buffer read whole) at
+     * its leading axis's pitch, as the card's kernels read it; elsewhere rowoff's rows. */
+    const int64_t xp = rows_pitch(x, n), yp = rows_pitch(y, n);
+    if (xp < 0 || yp < 0) return RAD_E_STRIDE;
+    std::vector<float> sv((size_t)n, 1.0f);
+    for (int64_t c = 0; sg && c < n; ++c) sv[(size_t)c] = ldt(sg, c * laststride(sg));
+    const float scale = (float)(1.0 / std::sqrt((double)blk));
+    const int64_t xs = laststride(x), ys = laststride(y);
+
+    REF_PAR_FOR(rows * n * 4)
+    for (int64_t r = 0; r < rows; ++r) {
+        float buf[REF_HAD_MAX];
+        const int64_t xb = xp ? r * xp : rowoff(x, r, n), yb = yp ? r * yp : rowoff(y, r, n);
+        for (int64_t b = 0; b < n; b += blk) {
+            for (int64_t i = 0; i < blk; ++i) {
+                const float v = ldt(x, xb + (b + i) * xs);
+                buf[i] = inv ? v : v * sv[(size_t)(b + i)];
+            }
+            fwht(buf, blk);
+            for (int64_t i = 0; i < blk; ++i) {
+                const float v = buf[i] * scale;
+                stt(y, yb + (b + i) * ys, inv ? v * sv[(size_t)(b + i)] : v);
+            }
+        }
+    }
+    return RAD_OK;
+}
+
 /* ------------------------------------------------------------------ rmsnorm_had_quant_i8 */
 /* Fused rmsnorm + hadamard + quant_act_i8, what a w4a8 layer uses in place of a plain rmsnorm
  * (spec §2.3). A plugin asks for this first and falls back to the three unfused ops.
@@ -165,7 +214,7 @@ int ref_had_quant_act_i8(const RadArgs* a, RadStream) {
  * `out_bf16` is the post-norm, pre-rotation tensor for a bf16 consumer; the rotation belongs only
  * to the int8 path. */
 int ref_rmsnorm_had_quant_i8(const RadArgs* a, RadStream) {
-    if (a->n_t < 5) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[2], *q = &a->t[3], *s = &a->t[4];
     const RadTensor* res = t_in(a, 1);
     const RadTensor* ob  = t_in(a, 5);
@@ -223,7 +272,7 @@ int ref_rmsnorm_had_quant_i8(const RadArgs* a, RadStream) {
  * With `b` absent, `a` is the packed [M, 2n] form (gate first half, up second), vLLM's layout and
  * what a fused gate_up projection produces. */
 int ref_gated_had_quant_i8(const RadArgs* a, RadStream) {
-    if (a->n_t < 4) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 4) return RAD_E_INVAL;
     const RadTensor *ga = &a->t[0], *q = &a->t[2], *s = &a->t[3];
     const RadTensor* up = t_in(a, 1);
     if (!ga->data || !q->data || !s->data) return RAD_E_INVAL;
@@ -321,15 +370,14 @@ int ref_dequant_w4(const RadArgs* a, RadStream) {
         const uint32_t w = Wq[idx];
 
         const int kbase = kb * 64 + s * 16 + 4 * lh;
-        const uint32_t sz = Ws[(size_t)(t * ng + kbase / group) * 16 + r];
-        const float sc   = rad_f16_to_f32((uint16_t)(sz & 0xFFFFu));
-        const float nz   = rad_f16_to_f32((uint16_t)(sz >> 16));
-        const float zero = -nz - 1024.f;
-
         for (int i = 0; i < 8; i++) {
+            const int k = kbase + kKOFF[i];
+            const uint32_t sz = Ws[(size_t)(t * ng + k / group) * 16 + r];
+            const float sc   = rad_f16_to_f32((uint16_t)(sz & 0xFFFFu));
+            const float nz   = rad_f16_to_f32((uint16_t)(sz >> 16));
+            const float zero = -nz - 1024.f;
             const int n = (int)((w >> (4 * i)) & 0xF);
             const float q = twos ? (float)((n ^ 8) - 8) : (float)n;
-            const int k = kbase + kKOFF[i];
             stt(y, (int64_t)row_n * y_s0 + (int64_t)k * y_s1, (q - (twos ? 0.f : zero)) * sc);
         }
     }
@@ -353,7 +401,7 @@ int ref_quant_cols_fp8(const RadArgs* a, RadStream) {
     if (n <= 0) return RAD_E_SHAPE;
     const int64_t rows = numel(x) / n;
     if (rows <= 0 || numel(y) < rows * n || numel(s) < n) return RAD_E_SHAPE;
-    const int64_t xs = laststride(x), ys = laststride(y), ss = laststride(s);
+    const int64_t xs = laststride(x), ys = laststride(y);
     REF_PAR_FOR(rows * n)
     for (int64_t c = 0; c < n; ++c) {
         float amax = 0.0f;
@@ -361,15 +409,16 @@ int ref_quant_cols_fp8(const RadArgs* a, RadStream) {
             const float m = std::fabs(ldt(x, rowoff(x, r, n) + c * xs));
             if (m > amax) amax = m;
         }
-        const float sc = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
-        const float inv = 1.0f / sc;
+        float sc = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
+        float inv = (sc > 0.0f && std::isfinite(sc)) ? 1.0f / sc : 0.0f;
+        if (!std::isfinite(inv)) { sc = 1.0f; inv = 0.0f; }
         for (int64_t r = 0; r < rows; ++r) {
             float v = ldt(x, rowoff(x, r, n) + c * xs) * inv;
             if (v > 448.0f) v = 448.0f;
             if (v < -448.0f) v = -448.0f;
             stt(y, rowoff(y, r, n) + c * ys, v);
         }
-        stt(s, c * ss, sc);
+        stt(s, offlin(s, c), sc);
     }
     return RAD_OK;
 }
@@ -439,7 +488,7 @@ int ref_had_quant_act_i8g(const RadArgs* a, RadStream) {
  * meant to be tighter than the kernel, not bit-identical. */
 int ref_gram_accum(const RadArgs* a, RadStream) {
     /* `a_scale` is optional; absent, `a` is read as is (the bf16 form). */
-    if (a->n_t < 3) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 3) return RAD_E_INVAL;
     const RadTensor *x = t_in(a, 0), *s = t_in(a, 1), *h = t_in(a, 2);
     if (!x || !h) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
@@ -517,7 +566,7 @@ static inline void fp8_row(const float* v, int64_t n, int64_t g, const RadTensor
  * f32, as in ref_rmsnorm.
  */
 int ref_rmsnorm_quant_fp8(const RadArgs* a, RadStream) {
-    if (a->n_t < 5) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 5) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[2], *q = &a->t[3], *s = &a->t[4];
     const RadTensor* res = t_in(a, 1);
     const RadTensor* ob  = t_in(a, 5);
@@ -535,30 +584,34 @@ int ref_rmsnorm_quant_fp8(const RadArgs* a, RadStream) {
     if (res && numel(res) < rows * n) return RAD_E_SHAPE;
     if (ob  && numel(ob)  < rows * n) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n)
-    for (int64_t r = 0; r < rows; ++r) {
-        std::vector<float> v((size_t)n);
-        const int64_t xb = rowoff(x, r, n), xs = laststride(x), ws = laststride(w);
-        const int64_t rb = res ? rowoff(res, r, n) : 0;
-        const int64_t rst = res ? laststride(res) : 1;
-        if (res)
-            for (int64_t i = 0; i < n; ++i)
-                stt(res, rb + i * rst, ldt(x, xb + i * xs) + ldt(res, rb + i * rst));
-        auto src = [&](int64_t i) { return res ? ldt(res, rb + i * rst) : ldt(x, xb + i * xs); };
+    REF_PAR_REGION(rows * n) {
+        float* v = ws_get((size_t)n);
+        REF_FOR_STATIC
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t xb = rowoff(x, r, n), xs = laststride(x), ws = laststride(w);
+            const int64_t rb = res ? rowoff(res, r, n) : 0;
+            const int64_t rst = res ? laststride(res) : 1;
+            if (res)
+                for (int64_t i = 0; i < n; ++i)
+                    stt(res, rb + i * rst, ldt(x, xb + i * xs) + ldt(res, rb + i * rst));
+            auto src = [&](int64_t i) {
+                return res ? ldt(res, rb + i * rst) : ldt(x, xb + i * xs);
+            };
 
-        float ss = 0.0f;
-        for (int64_t i = 0; i < n; ++i) { const float t = src(i); ss += t * t; }
-        const float rs = 1.0f / std::sqrt(ss / (float)n + eps);
+            float ss = 0.0f;
+            for (int64_t i = 0; i < n; ++i) { const float t = src(i); ss += t * t; }
+            const float rs = 1.0f / std::sqrt(ss / (float)n + eps);
 
-        /* Narrow to bf16, write `out_bf16` if asked, then quantise those values. */
-        const int64_t obb = ob ? rowoff(ob, r, n) : 0;
-        const int64_t obs = ob ? laststride(ob) : 1;
-        for (int64_t i = 0; i < n; ++i) {
-            const uint16_t h = f32_to_bf16(src(i) * rs * (ldt(w, i * ws) + wadd));
-            if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
-            v[(size_t)i] = bf16_to_f32(h);
+            /* Narrow to bf16, write `out_bf16` if asked, then quantise those values. */
+            const int64_t obb = ob ? rowoff(ob, r, n) : 0;
+            const int64_t obs = ob ? laststride(ob) : 1;
+            for (int64_t i = 0; i < n; ++i) {
+                const uint16_t h = f32_to_bf16(src(i) * rs * (ldt(w, i * ws) + wadd));
+                if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
+                v[i] = bf16_to_f32(h);
+            }
+            fp8_row(v, n, g, q, s, r);
         }
-        fp8_row(v.data(), n, g, q, s, r);
     }
     return RAD_OK;
 }
@@ -573,12 +626,12 @@ int ref_gated_quant_fp8(const RadArgs* a, RadStream) {
     const RadTensor *gu = &a->t[0], *q = &a->t[1], *s = &a->t[2];
     const RadTensor* ob = t_in(a, 3);
     const int64_t n = p_int(a, "n", 0);
-    static const char* kActs[] = { "silu", "sigmoid", "situ" };
-    const int act = p_enum(a, "act", kActs, 3, (int)p_int(a, "mode", 0));
+    static const char* kActs[] = { "silu", "sigmoid", "situ", "gelu_tanh" };
+    const int act = p_enum(a, "act", kActs, 4, (int)p_int(a, "mode", 0));
     const float gcap = p_f32(a, "gate_cap", 0.0f), ucap = p_f32(a, "up_cap", 0.0f);
     const bool ue8m0 = q->dtype != RAD_I8 && p_int(a, "ue8m0", 0) != 0;
     if (n <= 0) return RAD_E_SHAPE;
-    if (act < 0 || act > 2) return RAD_E_INVAL;
+    if (act < 0 || act > 3) return RAD_E_INVAL;
     if (!(gcap >= 0.0f) || !(ucap >= 0.0f) || !std::isfinite(gcap) || !std::isfinite(ucap))
         return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
@@ -588,23 +641,27 @@ int ref_gated_quant_fp8(const RadArgs* a, RadStream) {
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n)
-    for (int64_t r = 0; r < rows; ++r) {
-        std::vector<float> v((size_t)n);
-        const int64_t gb = rowoff(gu, r, 2 * n), gs = laststride(gu);
-        const int64_t obb = ob ? rowoff(ob, r, n) : 0;
-        const int64_t obs = ob ? laststride(ob) : 1;
-        for (int64_t i = 0; i < n; ++i) {
-            const float gt = ldt(gu, gb + i * gs);
-            const float up = ldt(gu, gb + (n + i) * gs);
-            const float prod = (act == 2)
-                ? act_situ_gate(gt, gcap) * act_situ_up(up, ucap)
-                : ((act == 0 ? gt * act_sigmoid(gt) : act_sigmoid(gt)) * up);
-            const uint16_t h = f32_to_bf16(prod);
-            if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
-            v[(size_t)i] = bf16_to_f32(h);
+    REF_PAR_REGION(rows * n) {
+        float* v = ws_get((size_t)n);
+        REF_FOR_STATIC
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t gb = rowoff(gu, r, 2 * n), gs = laststride(gu);
+            const int64_t obb = ob ? rowoff(ob, r, n) : 0;
+            const int64_t obs = ob ? laststride(ob) : 1;
+            for (int64_t i = 0; i < n; ++i) {
+                const float gt = ldt(gu, gb + i * gs);
+                const float up = ldt(gu, gb + (n + i) * gs);
+                const float prod = (act == 2)
+                    ? act_situ_gate(gt, gcap) * act_situ_up(up, ucap)
+                    : (act == 3)
+                    ? act_gelu_tanh(gt) * up
+                    : ((act == 0 ? gt * act_sigmoid(gt) : act_sigmoid(gt)) * up);
+                const uint16_t h = f32_to_bf16(prod);
+                if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
+                v[i] = bf16_to_f32(h);
+            }
+            fp8_row(v, n, g, q, s, r, ue8m0);
         }
-        fp8_row(v.data(), n, g, q, s, r, ue8m0);
     }
     return RAD_OK;
 }
@@ -633,22 +690,24 @@ int ref_relu2_clamped_quant_fp8(const RadArgs* a, RadStream) {
         active = v < 0 ? 0 : (v < rows ? v : rows);
     }
 
-    REF_PAR_FOR(active * n)
-    for (int64_t r = 0; r < active; ++r) {
-        std::vector<float> v((size_t)n);
-        const int64_t xb = rowoff(x, r, n), xs = laststride(x);
-        const int64_t obb = ob ? rowoff(ob, r, n) : 0;
-        const int64_t obs = ob ? laststride(ob) : 1;
-        for (int64_t i = 0; i < n; ++i) {
-            float t = limit * std::tanh(ldt(x, xb + i * xs) / limit);
-            if (round) t = bf16_to_f32(f32_to_bf16(t));
-            if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
-            const uint16_t h = f32_to_bf16(t * t);
-            const float fv = bf16_to_f32(h);
-            if (ob) stt(ob, obb + i * obs, fv);
-            v[(size_t)i] = fv;
+    REF_PAR_REGION(active * n) {
+        float* v = ws_get((size_t)n);
+        REF_FOR_STATIC
+        for (int64_t r = 0; r < active; ++r) {
+            const int64_t xb = rowoff(x, r, n), xs = laststride(x);
+            const int64_t obb = ob ? rowoff(ob, r, n) : 0;
+            const int64_t obs = ob ? laststride(ob) : 1;
+            for (int64_t i = 0; i < n; ++i) {
+                float t = limit * ref_tanh(ldt(x, xb + i * xs) / limit);
+                if (round) t = bf16_to_f32(f32_to_bf16(t));
+                if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+                const uint16_t h = f32_to_bf16(t * t);
+                const float fv = bf16_to_f32(h);
+                if (ob) stt(ob, obb + i * obs, fv);
+                v[i] = fv;
+            }
+            fp8_row(v, n, g, q, s, r, ue8m0);
         }
-        fp8_row(v.data(), n, g, q, s, r, ue8m0);
     }
     return RAD_OK;
 }
@@ -688,22 +747,24 @@ int ref_relu2_clamped_had_quant_i8g(const RadArgs* a, RadStream) {
     if (rows <= 0 || numel(q) < rows * n || numel(s) < rows * ngrp) return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n * 4)
-    for (int64_t r = 0; r < rows; ++r) {
-        std::vector<float> v((size_t)n);
-        const int64_t xb = rowoff(x, r, n), xs = laststride(x);
-        const int64_t obb = ob ? rowoff(ob, r, n) : 0;
-        const int64_t obs = ob ? laststride(ob) : 1;
-        for (int64_t i = 0; i < n; ++i) {
-            float t = limit * std::tanh(ldt(x, xb + i * xs) / limit);
-            if (round) t = bf16_to_f32(f32_to_bf16(t));
-            if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
-            const uint16_t h = f32_to_bf16(t * t);
-            const float fv = bf16_to_f32(h);
-            if (ob) stt(ob, obb + i * obs, fv);
-            v[(size_t)i] = fv;
+    REF_PAR_REGION(rows * n * 4) {
+        float* v = ws_get((size_t)n);
+        REF_FOR_STATIC
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t xb = rowoff(x, r, n), xs = laststride(x);
+            const int64_t obb = ob ? rowoff(ob, r, n) : 0;
+            const int64_t obs = ob ? laststride(ob) : 1;
+            for (int64_t i = 0; i < n; ++i) {
+                float t = limit * ref_tanh(ldt(x, xb + i * xs) / limit);
+                if (round) t = bf16_to_f32(f32_to_bf16(t));
+                if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+                const uint16_t h = f32_to_bf16(t * t);
+                const float fv = bf16_to_f32(h);
+                if (ob) stt(ob, obb + i * obs, fv);
+                v[i] = fv;
+            }
+            had_i8g_row(v, n, g, q, s, r);
         }
-        had_i8g_row(v.data(), n, g, q, s, r);
     }
     return RAD_OK;
 }
@@ -728,27 +789,31 @@ int ref_wres_read_had_quant_i8g(const RadArgs* a, RadStream) {
     const int64_t rls = laststride(rl);
     for (int64_t k = 0; k < ns; ++k) f[k] = round_dt(st->dtype, act_sigmoid(ldt(rl, k * rls)));
 
-    REF_PAR_FOR(rows * n * 4)
-    for (int64_t r = 0; r < rows; ++r) {
-        std::vector<float> rd((size_t)n), v((size_t)n);
-        const int64_t sb = rowoff(st, r, hn), ss = laststride(st);
-        const int64_t ws = laststride(w);
-        const int64_t obb = ob ? rowoff(ob, r, n) : 0, obs = ob ? laststride(ob) : 1;
-        double ss2 = 0.0;
-        for (int64_t i = 0; i < n; ++i) {
-            float acc = 0.0f;
-            for (int64_t k = 0; k < ns; ++k) acc = acc + f[k] * ldt(st, sb + (k * n + i) * ss);
-            const float x = round_dt(st->dtype, acc);
-            rd[(size_t)i] = x;
-            ss2 += (double)x * (double)x;
+    REF_PAR_REGION(rows * n * 4) {
+        float* buf = ws_get((size_t)(2 * n));
+        float* rd = buf;
+        float* v = buf + n;
+        REF_FOR_STATIC
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t sb = rowoff(st, r, hn), ss = laststride(st);
+            const int64_t ws = laststride(w);
+            const int64_t obb = ob ? rowoff(ob, r, n) : 0, obs = ob ? laststride(ob) : 1;
+            double ss2 = 0.0;
+            for (int64_t i = 0; i < n; ++i) {
+                float acc = 0.0f;
+                for (int64_t k = 0; k < ns; ++k) acc = acc + f[k] * ldt(st, sb + (k * n + i) * ss);
+                const float x = round_dt(st->dtype, acc);
+                rd[i] = x;
+                ss2 += (double)x * (double)x;
+            }
+            const float rs = 1.0f / std::sqrt((float)(ss2 / (double)n) + eps);
+            for (int64_t i = 0; i < n; ++i) {
+                const float y = bf16_to_f32(f32_to_bf16(rd[i] * rs * (ldt(w, i * ws) + wadd)));
+                if (ob) stt(ob, obb + i * obs, y);
+                v[i] = y;
+            }
+            had_i8g_row(v, n, g, q, s, r);
         }
-        const float rs = 1.0f / std::sqrt((float)(ss2 / (double)n) + eps);
-        for (int64_t i = 0; i < n; ++i) {
-            const float y = bf16_to_f32(f32_to_bf16(rd[(size_t)i] * rs * (ldt(w, i * ws) + wadd)));
-            if (ob) stt(ob, obb + i * obs, y);
-            v[(size_t)i] = y;
-        }
-        had_i8g_row(v.data(), n, g, q, s, r);
     }
     return RAD_OK;
 }
@@ -770,34 +835,96 @@ int ref_gdp_gate_norm_had_quant_i8g(const RadArgs* a, RadStream) {
         return RAD_E_SHAPE;
     if (ob && numel(ob) < rows * n) return RAD_E_SHAPE;
 
-    REF_PAR_FOR(rows * n * 4)
-    for (int64_t r = 0; r < rows; ++r) {
-        std::vector<float> v((size_t)n);
-        const int64_t zb = rowoff(z, r, n), zs = laststride(z);
-        const int64_t ob0 = rowoff(o, r, n), os0 = laststride(o);
-        const int64_t ws = laststride(w);
-        const int64_t ybb = ob ? rowoff(ob, r, n) : 0, ybs = ob ? laststride(ob) : 1;
-        for (int64_t h0 = 0; h0 < n; h0 += hd) {
-            std::vector<float> u((size_t)hd);
-            float ss2 = 0.0f;
-            for (int64_t i = 0; i < hd; ++i) {
-                const float zv = ldt(z, zb + (h0 + i) * zs);
-                const float ov = ldt(o, ob0 + (h0 + i) * os0);
-                const float uv = (zv * act_sigmoid(zv)) * ov;
-                u[(size_t)i] = uv;
-                ss2 += uv * uv;
+    REF_PAR_REGION(rows * n * 4) {
+        float* buf = ws_get((size_t)(n + hd));
+        float* v = buf;
+        float* u = buf + n;
+        REF_FOR_STATIC
+        for (int64_t r = 0; r < rows; ++r) {
+            const int64_t zb = rowoff(z, r, n), zs = laststride(z);
+            const int64_t ob0 = rowoff(o, r, n), os0 = laststride(o);
+            const int64_t ws = laststride(w);
+            const int64_t ybb = ob ? rowoff(ob, r, n) : 0, ybs = ob ? laststride(ob) : 1;
+            for (int64_t h0 = 0; h0 < n; h0 += hd) {
+                float ss2 = 0.0f;
+                for (int64_t i = 0; i < hd; ++i) {
+                    const float zv = ldt(z, zb + (h0 + i) * zs);
+                    const float ov = ldt(o, ob0 + (h0 + i) * os0);
+                    const float uv = (zv * act_sigmoid(zv)) * ov;
+                    u[i] = uv;
+                    ss2 += uv * uv;
+                }
+                const float rs = 1.0f / std::sqrt(ss2 / (float)hd + eps);
+                for (int64_t i = 0; i < hd; ++i) {
+                    const float y = bf16_to_f32(f32_to_bf16(u[i] * rs * ldt(w, (h0 + i) * ws)));
+                    if (ob) stt(ob, ybb + (h0 + i) * ybs, y);
+                    v[h0 + i] = y;
+                }
             }
-            const float rs = 1.0f / std::sqrt(ss2 / (float)hd + eps);
-            for (int64_t i = 0; i < hd; ++i) {
-                const float y = bf16_to_f32(f32_to_bf16(u[(size_t)i] * rs * ldt(w, (h0 + i) * ws)));
-                if (ob) stt(ob, ybb + (h0 + i) * ybs, y);
-                v[(size_t)(h0 + i)] = y;
-            }
+            had_i8g_row(v, n, g, q, s, r);
         }
-        had_i8g_row(v.data(), n, g, q, s, r);
     }
     return RAD_OK;
 }
+
+namespace {
+
+/* Tiled quantised GEMM into a [R, N] f32 strip buffer for rows [m0, m0 + R). Bit-identical to
+ * calling quant_dot per element, reusing quant_tile's B-panel widening and compile-time loaders. */
+template <class LA, class LB>
+static void quant_strip_t(const Mat& ma, const Mat& mb, const Scales& SA, const Scales& SB,
+                          int64_t m0, int64_t R, int64_t N, int64_t K, float* out) {
+    const int64_t g = SB.group > 0 ? SB.group : K;
+    const bool coarse_a = !SA.p || SA.group >= g;
+    if (!coarse_a) {
+        REF_PAR_FOR(R * N * K)
+        for (int64_t mn = 0; mn < R * N; ++mn) {
+            const int64_t r = mn / N, j = mn % N;
+            out[r * N + j] = quant_dot<LA, LB>(ma, mb, SA, SB, m0 + r, j, K);
+        }
+        return;
+    }
+    const TileGrid tg = tile_grid(R, N);
+    const size_t wsf = tile_ws_floats(tg.rg);
+    REF_PAR_REGION(R * N * K) {
+        float* const ws = ws_get(wsf);
+        std::vector<int64_t> arow((size_t)tg.rg);
+        REF_FOR_STATIC
+        for (int64_t it = 0; it < tg.items(); ++it) {
+            const int64_t rg_i = it / tg.nblk, b = it % tg.nblk;
+            const int64_t r0 = rg_i * tg.rg;
+            const int64_t rr = (r0 + tg.rg < R) ? tg.rg : R - r0;
+            const int64_t n0 = b * REF_NB;
+            const int64_t nb = (n0 + REF_NB < N) ? REF_NB : N - n0;
+            for (int64_t i = 0; i < rr; ++i) arow[(size_t)i] = m0 + r0 + i;
+            const float* acc = quant_tile<LA, LB>(ma, mb, SA, SB, arow.data(), rr, n0, nb, K, ws);
+            for (int64_t i = 0; i < rr; ++i)
+                std::memcpy(out + (r0 + i) * N + n0, acc + i * REF_NB, (size_t)nb * sizeof(float));
+        }
+    }
+}
+
+static void quant_strip(const Mat& ma, const Mat& mb, const Scales& SA, const Scales& SB,
+                        int64_t m0, int64_t R, int64_t N, int64_t K, float* out) {
+    const uint32_t da = ma.t->dtype, db = mb.t->dtype;
+    if (da == RAD_F8E4M3 && db == RAD_F8E4M3)
+        return quant_strip_t<Fix<RAD_F8E4M3>, Fix<RAD_F8E4M3>>(ma, mb, SA, SB, m0, R, N, K, out);
+    if (da == RAD_I8 && db == RAD_I8)
+        return quant_strip_t<Fix<RAD_I8>, Fix<RAD_I8>>(ma, mb, SA, SB, m0, R, N, K, out);
+    if (da == RAD_I8 && db == RAD_I4)
+        return quant_strip_t<Fix<RAD_I8>, Fix<RAD_I4>>(ma, mb, SA, SB, m0, R, N, K, out);
+    if (da == RAD_I8 && db == RAD_FP4E2M1)
+        return quant_strip_t<Fix<RAD_I8>, Fix<RAD_FP4E2M1>>(ma, mb, SA, SB, m0, R, N, K, out);
+    if (da == RAD_BF16 && db == RAD_BF16)
+        return quant_strip_t<Fix<RAD_BF16>, Fix<RAD_BF16>>(ma, mb, SA, SB, m0, R, N, K, out);
+    if (da == RAD_F32 && db == RAD_F32)
+        return quant_strip_t<Fix<RAD_F32>, Fix<RAD_F32>>(ma, mb, SA, SB, m0, R, N, K, out);
+    return quant_strip_t<Dyn, Dyn>(ma, mb, SA, SB, m0, R, N, K, out);
+}
+
+static constexpr int64_t kFusedStripRows = 64;
+
+}  /* namespace */
 
 /* ------------------------------------------------------------- gemm_nt_q_gated */
 /* `a`, `a_scale`, `b`w, `b_scale`w -> `q`, `scale`, `out_bf16`?
@@ -807,18 +934,14 @@ int ref_gdp_gate_norm_had_quant_i8g(const RadArgs* a, RadStream) {
  * `act` is required here, unlike on the quantiser (docs/OPS.md): an implementation may compile one
  * gate, and an optional parameter would let it resolve for the other.
  *
+ * At dtype i8a8h the output feeds a rotated weight, so the epilogue is gated_had_quant_i8g's: each
+ * group rotated by a width-128 FWHT, then its int8 codes at amax / 127 (had_i8g_row).
+ *
  * Byte-identical to gemm_nt_q followed by gated_quant_fp8 (ref_test checks it): the product comes
- * from `quant_dot` as gemm_nt_q's does, and both halves are narrowed to bf16 before the gate, as
- * the unfused pair writes and re-reads a bf16 [M, N] tensor.
- *
- * Comparing against a device kernel on the engine's own operands needs the layout inverted first:
- * libr4d stores fp8a8 weights in WMMA fragment order (r4d.fp8.w.frag64) while libref reads [N, K]
- * row-major, and the two readings are uncorrelated (relative error around 1.35). The per-op oracle
- * applies the row's RadUnrelayoutFn before comparing and says so when a row has none.
- *
- * The product is formed one row at a time; [M, N] at a prefill M would be hundreds of MB. */
+ * from `quant_tile` as gemm_nt_q's does, and both halves are narrowed to bf16 before the gate, as
+ * the unfused pair writes and re-reads a bf16 [M, N] tensor. */
 int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
-    if (a->n_t < 6) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 6) return RAD_E_INVAL;
     const RadTensor *A = &a->t[0], *B = &a->t[2], *q = &a->t[4], *s = &a->t[5];
     const RadTensor* as_ = t_in(a, 1);
     const RadTensor* bs_ = t_in(a, 3);
@@ -834,6 +957,9 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
     if (act != 0 && act != 1) return RAD_E_INVAL;
     int64_t g = p_int(a, "group", 0);
     if (g <= 0 || g > n) g = n;
+    const bool rot = std::strcmp(p_str(a, "dtype", ""), "i8a8h") == 0;
+    if (rot && q->dtype != RAD_I8) return RAD_E_DTYPE;
+    if (rot && ((g != 128 && g != 256) || n % g != 0)) return RAD_E_SHAPE;
     const int64_t ngrp = (n + g - 1) / g;
     const int64_t M = numel(q) / n;
     if (M <= 0 || numel(A) < M * K || numel(B) < N * K) return RAD_E_SHAPE;
@@ -845,22 +971,32 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
     const Scales SB = make_scales(bs_, N, K, mx);
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
 
-    REF_PAR_FOR(M * N * K)
-    for (int64_t m = 0; m < M; ++m) {
-        std::vector<float> row((size_t)N), v((size_t)n);
-        for (int64_t j = 0; j < N; ++j) row[(size_t)j] = quant_dot(ma, mb, SA, SB, m, j, K);
-        const int64_t obb = ob ? rowoff(ob, m, n) : 0;
-        const int64_t obs = ob ? laststride(ob) : 1;
-        /* Both halves narrowed to bf16 before the gate (see above). */
-        for (int64_t i = 0; i < n; ++i) {
-            const float gt = round_dt(RAD_BF16, row[(size_t)i]);
-            const float up = round_dt(RAD_BF16, row[(size_t)(n + i)]);
-            const float sg = act_sigmoid(gt);
-            const uint16_t h = f32_to_bf16((act == 0 ? gt * sg : sg) * up);
-            if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
-            v[(size_t)i] = bf16_to_f32(h);
+    const int64_t strip = M < kFusedStripRows ? M : kFusedStripRows;
+    std::vector<float> plane((size_t)(strip * N));
+    for (int64_t m0 = 0; m0 < M; m0 += strip) {
+        const int64_t R = (m0 + strip < M) ? strip : M - m0;
+        quant_strip(ma, mb, SA, SB, m0, R, N, K, plane.data());
+        REF_PAR_REGION(R * n) {
+            float* v = ws_get((size_t)n);
+            REF_FOR_STATIC
+            for (int64_t r = 0; r < R; ++r) {
+                const int64_t m = m0 + r;
+                const float* row = plane.data() + r * N;
+                const int64_t obb = ob ? rowoff(ob, m, n) : 0;
+                const int64_t obs = ob ? laststride(ob) : 1;
+                /* Both halves narrowed to bf16 before the gate (see above). */
+                for (int64_t i = 0; i < n; ++i) {
+                    const float gt = round_dt(RAD_BF16, row[i]);
+                    const float up = round_dt(RAD_BF16, row[n + i]);
+                    const float sg = act_sigmoid(gt);
+                    const uint16_t h = f32_to_bf16((act == 0 ? gt * sg : sg) * up);
+                    if (ob) stt(ob, obb + i * obs, bf16_to_f32(h));
+                    v[i] = bf16_to_f32(h);
+                }
+                if (rot) had_i8g_row(v, n, g, q, s, m);
+                else     fp8_row(v, n, g, q, s, m);
+            }
         }
-        fp8_row(v.data(), n, g, q, s, m);
     }
     return RAD_OK;
 }
@@ -871,7 +1007,7 @@ int ref_gemm_nt_q_gated(const RadArgs* a, RadStream) {
  * Byte-identical to gemm_nt_q (bf16 output) followed by quant_act_fp8 at `out_group` and `ue8m0`:
  * each product element is rounded to bf16 before optional storage and group-wise E4M3 quantisation. */
 int ref_gemm_nt_q_quant_fp8(const RadArgs* a, RadStream) {
-    if (a->n_t < 6) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 6) return RAD_E_INVAL;
     const RadTensor *A = &a->t[0], *B = &a->t[2], *q = &a->t[4], *s = &a->t[5];
     const RadTensor* as_ = t_in(a, 1);
     const RadTensor* bs_ = t_in(a, 3);
@@ -895,17 +1031,27 @@ int ref_gemm_nt_q_quant_fp8(const RadArgs* a, RadStream) {
     const Scales SB = make_scales(bs_, N, K, mx);
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
 
-    REF_PAR_FOR(M * N * K)
-    for (int64_t m = 0; m < M; ++m) {
-        std::vector<float> v((size_t)N);
-        const int64_t obb = ob ? rowoff(ob, m, N) : 0;
-        const int64_t obs = ob ? laststride(ob) : 1;
-        for (int64_t j = 0; j < N; ++j) {
-            const float y = bf16_to_f32(f32_to_bf16(quant_dot(ma, mb, SA, SB, m, j, K)));
-            if (ob) stt(ob, obb + j * obs, y);
-            v[(size_t)j] = y;
+    const int64_t strip = M < kFusedStripRows ? M : kFusedStripRows;
+    std::vector<float> plane((size_t)(strip * N));
+    for (int64_t m0 = 0; m0 < M; m0 += strip) {
+        const int64_t R = (m0 + strip < M) ? strip : M - m0;
+        quant_strip(ma, mb, SA, SB, m0, R, N, K, plane.data());
+        REF_PAR_REGION(R * N) {
+            float* v = ws_get((size_t)N);
+            REF_FOR_STATIC
+            for (int64_t r = 0; r < R; ++r) {
+                const int64_t m = m0 + r;
+                const float* row = plane.data() + r * N;
+                const int64_t obb = ob ? rowoff(ob, m, N) : 0;
+                const int64_t obs = ob ? laststride(ob) : 1;
+                for (int64_t j = 0; j < N; ++j) {
+                    const float y = bf16_to_f32(f32_to_bf16(row[j]));
+                    if (ob) stt(ob, obb + j * obs, y);
+                    v[j] = y;
+                }
+                fp8_row(v, N, og, q, s, m, ue8m0);
+            }
         }
-        fp8_row(v.data(), N, og, q, s, m, ue8m0);
     }
     return RAD_OK;
 }
@@ -917,7 +1063,7 @@ int ref_gemm_nt_q_quant_fp8(const RadArgs* a, RadStream) {
  * element is narrowed to bf16, passed through max(limit * tanh(x / limit), 0)^2 narrowed to bf16,
  * optionally written to `out_bf16`, rotated by width-128 FWHT, and quantised to per-group int8. */
 int ref_gemm_nt_q_relu2_had_i8g(const RadArgs* a, RadStream) {
-    if (a->n_t < 6) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 6) return RAD_E_INVAL;
     const RadTensor *A = &a->t[0], *B = &a->t[2], *q = &a->t[4], *s = &a->t[5];
     const RadTensor* as_ = t_in(a, 1);
     const RadTensor* bs_ = t_in(a, 3);
@@ -943,21 +1089,31 @@ int ref_gemm_nt_q_relu2_had_i8g(const RadArgs* a, RadStream) {
     const Scales SB = make_scales(bs_, N, K, mx);
     const Mat ma = as_mat(A, K), mb = as_mat(B, K);
 
-    REF_PAR_FOR(M * N * K)
-    for (int64_t m = 0; m < M; ++m) {
-        std::vector<float> v((size_t)N);
-        const int64_t obb = ob ? rowoff(ob, m, N) : 0;
-        const int64_t obs = ob ? laststride(ob) : 1;
-        for (int64_t j = 0; j < N; ++j) {
-            const float x = bf16_to_f32(f32_to_bf16(quant_dot(ma, mb, SA, SB, m, j, K)));
-            float t = limit * std::tanh(x / limit);
-            if (round) t = bf16_to_f32(f32_to_bf16(t));
-            if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
-            const float fv = bf16_to_f32(f32_to_bf16(t * t));
-            if (ob) stt(ob, obb + j * obs, fv);
-            v[(size_t)j] = fv;
+    const int64_t strip = M < kFusedStripRows ? M : kFusedStripRows;
+    std::vector<float> plane((size_t)(strip * N));
+    for (int64_t m0 = 0; m0 < M; m0 += strip) {
+        const int64_t R = (m0 + strip < M) ? strip : M - m0;
+        quant_strip(ma, mb, SA, SB, m0, R, N, K, plane.data());
+        REF_PAR_REGION(R * N * 4) {
+            float* v = ws_get((size_t)N);
+            REF_FOR_STATIC
+            for (int64_t r = 0; r < R; ++r) {
+                const int64_t m = m0 + r;
+                const float* row = plane.data() + r * N;
+                const int64_t obb = ob ? rowoff(ob, m, N) : 0;
+                const int64_t obs = ob ? laststride(ob) : 1;
+                for (int64_t j = 0; j < N; ++j) {
+                    const float x = bf16_to_f32(f32_to_bf16(row[j]));
+                    float t = limit * ref_tanh(x / limit);
+                    if (round) t = bf16_to_f32(f32_to_bf16(t));
+                    if (!(t >= 0.0f) && !std::isnan(t)) t = 0.0f;
+                    const float fv = bf16_to_f32(f32_to_bf16(t * t));
+                    if (ob) stt(ob, obb + j * obs, fv);
+                    v[j] = fv;
+                }
+                had_i8g_row(v, N, g, q, s, m);
+            }
         }
-        had_i8g_row(v.data(), N, g, q, s, m);
     }
     return RAD_OK;
 }
@@ -987,7 +1143,7 @@ struct DflashCandCtx {
 };
 
 static int dflash_cand_setup(const RadArgs* a, bool tree, DflashCandCtx* C) {
-    if (a->n_t < (tree ? 8 : 7)) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < (tree ? 8 : 7)) return RAD_E_INVAL;
     C->cand = &a->t[0]; C->un = &a->t[1]; C->hp = t_in(a, 2); C->anc = &a->t[3];
     C->pred = &a->t[4]; C->succ = &a->t[5]; C->out = &a->t[6];
     C->par  = tree ? &a->t[7] : nullptr;
@@ -1056,7 +1212,7 @@ int ref_dflash_select(const RadArgs* a, RadStream) {
  * the predecessor for the next. Scratch is a 64-token tile decomposition used by the device row;
  * the reference writes the same tile winners before selecting the global winner. */
 static int ref_markov_greedy(const RadArgs* a, uint32_t logits_dtype) {
-    if (a->n_t < 7) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 7) return RAD_E_INVAL;
     const RadTensor *logits = &a->t[0], *anchor = &a->t[1], *pred = &a->t[2];
     const RadTensor *succ = &a->t[3], *tile_scores = &a->t[4], *tile_tokens = &a->t[5];
     const RadTensor *out = &a->t[6];
@@ -1187,8 +1343,8 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
             if (mx == -INFINITY) return;
             float sum = 0.0f;
             for (int64_t c = 0; c < C.K; ++c)
-                if (x[(size_t)c] > -INFINITY) sum += std::exp(x[(size_t)c] - mx);
-            const float lse = mx + std::log(sum);
+                if (x[(size_t)c] > -INFINITY) sum += ref_exp(x[(size_t)c] - mx);
+            const float lse = mx + ref_log(sum);
             for (int64_t c = 0; c < C.K; ++c) {
                 if (!(x[(size_t)c] > -INFINITY)) continue;
                 front.push_back({ nd.lp + (x[(size_t)c] - lse), n, l,
@@ -1200,7 +1356,8 @@ int ref_dflash_tree(const RadArgs* a, RadStream) {
         for (int64_t j = 1; j <= C.N; ++j) {
             int64_t best = -1;
             for (size_t f = 0; f < front.size(); ++f)
-                if (!front[f].taken && (best < 0 || front[f].lp > front[(size_t)best].lp))
+                if (!front[f].taken && !std::isnan(front[f].lp) &&
+                    (best < 0 || front[f].lp > front[(size_t)best].lp))
                     best = (int64_t)f;
             if (best < 0) {
                 sel.push_back({ C.steps, 0, (int64_t)sel.size() - 1, -INFINITY });

@@ -8,10 +8,12 @@
  * as row AXPYs over head_v. Every decay factor is e^{x}, x <= 0 (ref_gdp.cpp). */
 #include "avx_vec.h"
 #include "avx_common.h"
+#include "rad_gdp_anchor.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 using namespace avx;
 
@@ -81,9 +83,6 @@ struct Gdp {
     bool warm(int64_t s) const { return !init || ldi(init, offlin(init, s)) != 0; }
     int64_t soff(int64_t slot, int64_t h) const {
         return slot * state->stride[0] + h * state->stride[1];
-    }
-    bool state_dense() const {
-        return state->stride[3] == 1 && state->stride[2] == K;
     }
     float dot_ab(int64_t t, int64_t row) const {
         float acc = 0.0f;
@@ -324,34 +323,41 @@ void store_o(const Gdp& g, int64_t t, int64_t h, const float* raw) {
         ss2 += uv * uv;
     }
     const float rs = 1.0f / std::sqrt(ss2 / (float)V + g.norm_eps);
-    const int64_t ws = laststride(g.o_norm_w);
-    for (int64_t e = 0; e < V; ++e) u[e] = u[e] * rs * ldt(g.o_norm_w, (h * V + e) * ws);
+    for (int64_t e = 0; e < V; ++e) u[e] = u[e] * rs * ldt(g.o_norm_w, offlin(g.o_norm_w, h * V + e));
     out_row(g.o.t, g.o.at(t, h * V), V, u);
 }
 
 void quant_o_had_i8g(const Gdp& g) {
     const int64_t zd = g.H * g.V, ngrp = zd / 128;
-    AVX_PARALLEL_FOR_IF(g.T * zd >= AVX_PAR_MIN)
-    for (int64_t s = 0; s < g.N; ++s) {
-        const int64_t b0 = g.begin(s), e0 = g.end(s);
+    bool dense = (g.N > 0 && g.begin(0) == 0 && g.end(g.N - 1) == g.T);
+    for (int64_t s = 0; dense && s + 1 < g.N; ++s) dense = (g.end(s) == g.begin(s + 1));
+    std::vector<int64_t> rows;
+    if (!dense) {
+        rows.reserve((size_t)g.T);
+        for (int64_t s = 0; s < g.N; ++s)
+            for (int64_t t = g.begin(s); t < g.end(s); ++t) rows.push_back(t);
+    }
+    const int64_t n_rows = dense ? g.T : (int64_t)rows.size();
+    const int64_t* rptr = dense ? nullptr : rows.data();
+    AVX_PARALLEL_FOR_IF(n_rows * zd >= AVX_PAR_MIN)
+    for (int64_t ri = 0; ri < n_rows; ++ri) {
+        const int64_t t = rptr ? rptr[ri] : ri;
         float buf[128], codes[128];
-        for (int64_t t = b0; t < e0; ++t) {
-            for (int64_t gi = 0; gi < ngrp; ++gi) {
-                const int64_t c0 = gi * 128;
-                for (int64_t i = 0; i < 128; ++i) buf[i] = ldt(g.o.t, g.o.at(t, c0 + i));
-                fwht(buf, 128);
-                float sc = 1.0f;
-                fp8_group(buf, codes, 0, 128, &sc, 127.0f, false);
-                for (int64_t i = 0; i < 128; ++i) stt(g.o_q.t, g.o_q.at(t, c0 + i), codes[i]);
-                stt(g.o_scale.t, g.o_scale.at(t, gi), sc);
-            }
+        for (int64_t gi = 0; gi < ngrp; ++gi) {
+            const int64_t c0 = gi * 128;
+            for (int64_t i = 0; i < 128; ++i) buf[i] = ldt(g.o.t, g.o.at(t, c0 + i));
+            fwht(buf, 128);
+            float sc = 1.0f;
+            fp8_group(buf, codes, 0, 128, &sc, 127.0f, false);
+            for (int64_t i = 0; i < 128; ++i) stt(g.o_q.t, g.o_q.at(t, c0 + i), codes[i]);
+            stt(g.o_scale.t, g.o_scale.at(t, gi), sc);
         }
     }
 }
 
 /* The anchor form (state_form "anchor"): libref/ref_gdp.cpp's, the records in the factor block. */
 int64_t rec_len(const Gdp& g) { return 1 + g.n * (g.K + g.V + 1); }
-int64_t rec_tmax(const Gdp& g) { return g.V * g.K / rec_len(g); }
+int64_t rec_tmax(const Gdp& g) { return rad_gdp_anchor_tmax(g.K, g.V, g.n); }
 
 int64_t rec_off(const Gdp& g, int64_t slot, int64_t h, int64_t p) {
     return g.soff(slot, h) + (p / g.K) * g.state->stride[2] + (p % g.K) * g.state->stride[3];
@@ -439,8 +445,9 @@ AVX_KERNEL(gdp_update) {
     const bool verify = !std::strcmp(mode, "verify");
     if (!verify && std::strcmp(mode, "prefill")) return RAD_E_INVAL;
     const char* form = p_str(a, "state_form", "per_candidate");
-    const bool anchor = verify && !std::strcmp(form, "anchor");
-    if (verify && !anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
+    const bool form_anchor = !std::strcmp(form, "anchor");
+    if (!form_anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
+    const bool anchor = verify && form_anchor;
     Gdp g;
     const int rc = gdp_parse(a, 10, verify, &g);
     if (rc != RAD_OK) return rc;
@@ -448,8 +455,11 @@ AVX_KERNEL(gdp_update) {
      * factor block: checked before any write. */
     if (anchor) {
         if (g.width < 4 || rec_tmax(g) < 1) return RAD_E_SHAPE;
-        for (int64_t s = 0; s < g.N; ++s)
+        for (int64_t s = 0; s < g.N; ++s) {
             if (g.end(s) - g.begin(s) > rec_tmax(g) || g.na(s) > rec_tmax(g)) return RAD_E_SHAPE;
+            const int64_t anc = g.slot(s, 0), fac = g.slot(s, 3);
+            if (anc >= 0 && anc == fac) return RAD_E_INVAL;
+        }
     }
     const int64_t H = g.H, K = g.K, V = g.V, n = g.n;
     AVX_PARALLEL_FOR_IF(g.N * H * V * K * n >= AVX_PAR_MIN)
@@ -529,7 +539,9 @@ AVX_KERNEL(gdp_chunk) {
               *KK = B + L, *EG = KK + L * L, *ov = EG + L;
         /* The decay cumsum in double: a strongly decaying head spans thousands of nats in a
          * chunk, where f32 offsets would lose the differences between neighbours. */
-        double* GD = reinterpret_cast<double*>(scratch_f32_b((size_t)(2 * L)));
+        static thread_local std::vector<double> gd_buf;
+        gd_buf.resize((size_t)L);
+        double* GD = gd_buf.data();
         g.load_state(slot, h, g.warm(s), S);
         const int64_t steps = (e0 - b0) * n;
         for (int64_t c0 = 0; c0 < steps; c0 += L) {

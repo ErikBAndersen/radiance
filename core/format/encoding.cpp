@@ -2,11 +2,14 @@
  * abi/rad_encoding.h for what each plane means. */
 #include "encoding.h"
 #include "rad_plugin.h"
+#include "util/rowpool.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -43,6 +46,22 @@ std::string enc_name(const RadEncoding& e) {
 }
 
 namespace {
+
+bool checked_mul_i64(int64_t a, int64_t b, int64_t* out) {
+    if (a < 0 || b < 0) return false;
+    if (a == 0 || b == 0) { *out = 0; return true; }
+    if (a > std::numeric_limits<int64_t>::max() / b) return false;
+    *out = a * b;
+    return true;
+}
+
+bool float_to_index(float q, int64_t limit, int64_t* out) {
+    if (!std::isfinite(q) || limit <= 0 || q < 0.0f || (double)q >= (double)limit) return false;
+    const int64_t idx = (int64_t)q;
+    if (idx < 0 || idx >= limit) return false;
+    *out = idx;
+    return true;
+}
 
 std::string fmt(const char* f, long long a = 0, long long b = 0, long long c = 0) {
     char m[256];
@@ -125,7 +144,15 @@ int givens_part(const EncodedView& v, int64_t r, GivensPart* g, std::string* why
         return RAD_E_SHAPE;
     }
     int64_t part = 0;
-    while (bound && part + 1 < P && r >= (int64_t)bound.at(0, part)) ++part;
+    while (bound && part + 1 < P) {
+        const float bv = bound.at(0, part);
+        if (!std::isfinite(bv)) {
+            if (why) *why = fmt("givens bound %lld is not finite", part);
+            return RAD_E_FORMAT;
+        }
+        if ((double)r < (double)bv) break;
+        ++part;
+    }
     if (g->part == part) return RAD_OK;
     g->part = part;
     g->S = pairs.v->rows / P;
@@ -134,9 +161,9 @@ int givens_part(const EncodedView& v, int64_t r, GivensPart* g, std::string* why
     g->sn.assign((size_t)(g->S * K / 2), 0.0);
     for (int64_t s = 0; s < g->S; ++s) {
         for (int64_t k = 0; k < K; ++k) {
-            const int64_t c = (int64_t)pairs.at(part * g->S + s, k);
-            if (c < 0 || c >= K) {
-                if (why) *why = fmt("givens stage %lld names column %lld", s, c);
+            int64_t c = 0;
+            if (!float_to_index(pairs.at(part * g->S + s, k), K, &c)) {
+                if (why) *why = fmt("givens stage %lld names out-of-range column", s);
                 return RAD_E_SHAPE;
             }
             g->pair[(size_t)(s * K + k)] = (int32_t)c;
@@ -171,16 +198,20 @@ int givens_inverse(const GivensPart& g, int64_t K, float* row, std::string* why)
             row[b] = (float)(sn * x + c * y);
         }
     if (!g.scale.empty())
-        for (int64_t k = 0; k < K; ++k) row[k] /= g.scale[(size_t)k];
+        for (int64_t k = 0; k < K; ++k) {
+            const float sc = g.scale[(size_t)k];
+            if (!std::isfinite(sc) || sc == 0.0f) {
+                if (why) *why = fmt("givens scale at column %lld is invalid", k);
+                return RAD_E_FORMAT;
+            }
+            row[k] /= sc;
+        }
     return RAD_OK;
 }
 
-}  /* namespace */
-
-namespace {
 std::mutex                     g_dec_mu;
 std::vector<RadQuantDecodeFn>  g_decoders;
-}  // namespace
+}  /* namespace */
 
 void enc_add_decoder(RadQuantDecodeFn fn) {
     if (!fn) return;
@@ -240,7 +271,6 @@ int enc_decode_rows(const EncodedView& v, int64_t row0, int64_t n, float* out, s
         if (why) *why = fmt("an fwht%lld transform does not divide a %lld-column row", fw, v.cols);
         return RAD_E_SHAPE;
     }
-    if (row0 < 0 || n < 0 || row0 + n > v.rows) return RAD_E_SHAPE;
 
     const Rd codes = plane(v, 0);
     const Rd grid  = plane(v, rad_enc_find(&e, "grid"));
@@ -271,7 +301,7 @@ int enc_decode_rows(const EncodedView& v, int64_t row0, int64_t n, float* out, s
     /* Fast path for the common form (no codebook, sign, zero or minimum; at most one scale level,
      * e.g. int4 experts, fp8 rows): dtype resolved once per row and the scale read once per group,
      * instead of per element (a third of a Flash-Next conversion). Same products, same floats. */
-    const bool direct = V <= 1 && !table && !signs && !zero && mins.empty() && scales.size() <= 1;
+    const bool direct = V <= 1 && !grid && !table && !signs && !zero && mins.empty() && scales.size() <= 1;
 
     for (int64_t i = 0; i < n; ++i) {
         const int64_t r = row0 + i;
@@ -291,21 +321,22 @@ int enc_decode_rows(const EncodedView& v, int64_t row0, int64_t n, float* out, s
         }
         for (int64_t c = 0; !direct && c < v.cols; ++c) {
             float q;
-            if (V > 1) {
-                const int64_t code = (int64_t)codes.at(r, c / V);
-                if (code < 0 || code >= grid.v->rows) {
-                    if (why) *why = fmt("row %lld: code %lld is outside a %lld-entry grid", r, code,
+            if (V > 1 || grid) {
+                int64_t code = 0;
+                const int64_t vw = V > 1 ? V : 1;
+                if (!float_to_index(codes.at(r, c / vw), grid.v->rows, &code)) {
+                    if (why) *why = fmt("row %lld: code is outside a %lld-entry grid", r,
                                         grid.v->rows);
                     return RAD_E_FORMAT;
                 }
-                q = grid.at(code, c % V);
+                q = grid.at(code, c % vw);
             } else {
                 q = codes.at(r, c);
                 if (table) {
-                    const int64_t code = (int64_t)q;
-                    if (code < 0 || code >= table.v->cols) {
-                        if (why) *why = fmt("row %lld: code %lld is outside a %lld-entry table", r,
-                                            code, table.v->cols);
+                    int64_t code = 0;
+                    if (!float_to_index(q, table.v->cols, &code)) {
+                        if (why) *why = fmt("row %lld: code is outside a %lld-entry table", r,
+                                            table.v->cols);
                         return RAD_E_FORMAT;
                     }
                     q = table.at(0, code);
@@ -325,9 +356,9 @@ int enc_decode_rows(const EncodedView& v, int64_t row0, int64_t n, float* out, s
             for (int64_t g = 0; g < v.cols; g += fw) fwht_inplace(o + g, fw);
         } else if (perm) {
             for (int64_t c = 0; c < v.cols; ++c) {
-                const int64_t to = (int64_t)pm.at(0, c);
-                if (to < 0 || to >= v.cols) {
-                    if (why) *why = fmt("perm sends column %lld to %lld", c, to);
+                int64_t to = 0;
+                if (!float_to_index(pm.at(0, c), v.cols, &to)) {
+                    if (why) *why = fmt("perm column %lld has out-of-range target", c);
                     return RAD_E_FORMAT;
                 }
                 tmp[(size_t)to] = o[c];
@@ -349,18 +380,44 @@ int enc_selection_logical(const RadEncoding& e, const int* sel, int n_sel, const
         if (why) *why = std::move(m);
         return RAD_E_SHAPE;
     };
-    if (n_sel < 1 || n_sel > e.n_planes) return refuse("no planes are selected");
+    if (e.n_planes < 1 || e.n_planes > RAD_ENC_MAX_PLANES || n_sel < 1 || n_sel > e.n_planes ||
+        !sel || !rows || !cols || !data || n < 0)
+        return refuse("invalid plane selection");
+    uint64_t seen_sel = 0;
+    for (int k = 0; k < n_sel; ++k) {
+        if (sel[k] < 0 || sel[k] >= e.n_planes)
+            return refuse("selected plane index is out of range");
+        const uint64_t bit = 1ull << sel[k];
+        if (seen_sel & bit) return refuse("duplicate plane in selection");
+        seen_sel |= bit;
+        if (rows[k] < 0 || cols[k] < 0) return refuse("negative plane dimensions");
+    }
     if (n_sel == 1) {
         const RadEncPlane& p = e.plane[sel[0]];
         const int64_t r = rows[0], c = cols[0];
-        if (r * c != n)
-            return refuse("its plane holds " + std::to_string(r * c) + " elements and the reader "
-                          "wants " + std::to_string(n));
+        int64_t rc = 0;
+        if (!checked_mul_i64(r, c, &rc) || rc != n)
+            return refuse("plane dimensions do not match requested element count " +
+                          std::to_string(n));
         const int64_t rb = rad_enc_row_bytes(p.dtype, c);
+        int64_t total_bytes = 0;
+        if (rb < 0 || !checked_mul_i64(r, rb, &total_bytes))
+            return refuse("plane byte size overflow");
         const uint8_t* src = (const uint8_t*)data[0];
-        if (p.dtype == dt && rb == rad_dtype_bytes(dt, c)) {
-            std::memcpy(out, src, (size_t)(r * rb));
-            return RAD_OK;
+        const int bits = rad_dtype_bits(dt);
+        if (p.dtype == dt && bits > 0) {
+            if (r <= 1 || ((c % 8) * bits) % 8 == 0) {
+                if (total_bytes > 0) std::memcpy(out, src, (size_t)total_bytes);
+                return RAD_OK;
+            }
+            if (bits < 16) {
+                const int64_t obytes = rad_dtype_bytes(dt, n);
+                if (obytes > 0) std::memset(out, 0, (size_t)obytes);
+                for (int64_t i = 0; i < r; ++i)
+                    for (int64_t j = 0; j < c; ++j)
+                        rad_store_bits(out, bits, i * c + j, rad_load_bits(src + i * rb, bits, j));
+                return RAD_OK;
+            }
         }
         for (int64_t i = 0; i < r; ++i)
             for (int64_t j = 0; j < c; ++j)
@@ -376,17 +433,19 @@ int enc_selection_logical(const RadEncoding& e, const int* sel, int n_sel, const
         const RadEncPlane& pc = e.plane[sel[0]];
         const RadEncPlane& pt = e.plane[sel[1]];
         const int64_t r = rows[0], c = cols[0], entries = pt.extent[1];
-        if (r * c != n)
-            return refuse("its codes hold " + std::to_string(r * c) + " elements and the reader "
-                          "wants " + std::to_string(n));
+        int64_t rc = 0;
+        if (!checked_mul_i64(r, c, &rc) || rc != n)
+            return refuse("codes dimensions do not match requested element count " +
+                          std::to_string(n));
         const int64_t rb = rad_enc_row_bytes(pc.dtype, c);
+        int64_t dummy = 0;
+        if (rb < 0 || !checked_mul_i64(r, rb, &dummy)) return refuse("codes byte size overflow");
         const uint8_t* src = (const uint8_t*)data[0];
         for (int64_t i = 0; i < r; ++i)
             for (int64_t j = 0; j < c; ++j) {
-                const int64_t code = (int64_t)rad_load_f32(src + i * rb, pc.dtype, j);
-                if (code < 0 || code >= entries)
-                    return refuse("code " + std::to_string(code) + " indexes a table of " +
-                                  std::to_string(entries));
+                int64_t code = 0;
+                if (!float_to_index(rad_load_f32(src + i * rb, pc.dtype, j), entries, &code))
+                    return refuse("code indexes outside a table of " + std::to_string(entries));
                 rad_store_f32(out, dt, i * c + j, rad_load_f32(data[1], pt.dtype, code));
             }
         return RAD_OK;
@@ -406,9 +465,10 @@ int enc_selection_logical(const RadEncoding& e, const int* sel, int n_sel, const
         if (chain) {
             const RadEncPlane& p0 = e.plane[sel[0]];
             const int64_t r = rows[0], c = cols[0];
-            if (r * c != n)
-                return refuse("its scales hold " + std::to_string(r * c) + " elements and the "
-                              "reader wants " + std::to_string(n));
+            int64_t rc = 0;
+            if (!checked_mul_i64(r, c, &rc) || rc != n)
+                return refuse("scale dimensions do not match requested element count " +
+                              std::to_string(n));
             auto covers = [](int64_t b0, int64_t b) { return b <= 0 || (b0 > 0 && b % b0 == 0); };
             for (int k = 1; k < n_sel; ++k) {
                 const RadEncPlane& p = e.plane[sel[k]];
@@ -458,16 +518,23 @@ int enc_selection_logical(const RadEncoding& e, const int* sel, int n_sel, const
         }
         if (meta && codes >= 0) {
             int64_t bytes = 0;
-            for (int k = 0; k < n_sel; ++k)
-                bytes += rows[k] * rad_enc_row_bytes(e.plane[sel[k]].dtype, cols[k]);
+            for (int k = 0; k < n_sel; ++k) {
+                const int64_t rb = rad_enc_row_bytes(e.plane[sel[k]].dtype, cols[k]);
+                int64_t pb = 0;
+                if (rb < 0 || !checked_mul_i64(rows[k], rb, &pb) ||
+                    bytes > std::numeric_limits<int64_t>::max() - pb)
+                    return refuse("plane byte size overflow");
+                bytes += pb;
+            }
             if (bytes != n)
                 return refuse("its planes hold " + std::to_string(bytes) +
                               " bytes and the reader wants " + std::to_string(n));
             uint8_t* dst = (uint8_t*)out;
             for (int k = 0; k < n_sel; ++k) {
                 const int64_t rb = rad_enc_row_bytes(e.plane[sel[k]].dtype, cols[k]);
-                std::memcpy(dst, data[k], (size_t)(rows[k] * rb));
-                dst += rows[k] * rb;
+                const int64_t pb = rows[k] * rb;
+                if (pb > 0) std::memcpy(dst, data[k], (size_t)pb);
+                dst += pb;
             }
             return RAD_OK;
         }
@@ -478,8 +545,9 @@ int enc_selection_logical(const RadEncoding& e, const int* sel, int n_sel, const
     /* Logical rows from the first plane and its block height; columns are what remains of `n`,
      * since a vector-code plane does not carry them. */
     const RadEncPlane& p0 = e.plane[sel[0]];
-    const int64_t r = rows[0] * (p0.kind == RAD_PLANE_TILED && p0.block[0] > 0 ? p0.block[0] : 1);
-    if (r <= 0 || n % r)
+    const int64_t bh = (p0.kind == RAD_PLANE_TILED && p0.block[0] > 0) ? p0.block[0] : 1;
+    int64_t r = 0;
+    if (!checked_mul_i64(rows[0], bh, &r) || r <= 0 || n % r)
         return refuse("its planes do not tile the " + std::to_string(n) +
                       " elements the reader wants");
     const int64_t c = n / r;
@@ -487,6 +555,49 @@ int enc_selection_logical(const RadEncoding& e, const int* sel, int n_sel, const
     for (int k = 0; k < n_sel; ++k) d[sel[k]] = data[k];
     EncodedView v;
     enc_view(e, r, c, d, &v);
+    const int dt_bits = rad_dtype_bits(dt);
+    const bool byte_aligned_rows = dt_bits >= 8 || (dt_bits > 0 && (c * dt_bits) % 8 == 0);
+    if (byte_aligned_rows && n >= 65536 && r >= 8) {
+        const int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(r, 65536 / std::max<int64_t>(c, 1)));
+        const int64_t n_chunks = (r + chunk_rows - 1) / chunk_rows;
+        std::atomic<int> first_rc{RAD_OK};
+        std::mutex why_mu;
+        std::string first_why;
+        const int width = std::min<int>(row_pool_workers() + 1, (int)std::min<int64_t>(n_chunks, 16));
+        row_pool_run(n_chunks, width, [&](int64_t ch) {
+            if (first_rc.load(std::memory_order_relaxed) != RAD_OK) return;
+            const int64_t r0 = ch * chunk_rows;
+            const int64_t nr = std::min<int64_t>(chunk_rows, r - r0);
+            thread_local std::vector<float> buf;
+            buf.resize((size_t)(nr * c));
+            std::string lwhy;
+            const int rc = enc_decode_rows(v, r0, nr, buf.data(), why ? &lwhy : nullptr);
+            if (rc != RAD_OK) {
+                int expect = RAD_OK;
+                if (first_rc.compare_exchange_strong(expect, rc, std::memory_order_acq_rel) && why) {
+                    std::lock_guard<std::mutex> lk(why_mu);
+                    first_why = std::move(lwhy);
+                }
+                return;
+            }
+            const int64_t base = r0 * c;
+            const int64_t cnt = nr * c;
+            if (dt == RAD_BF16) {
+                uint16_t* dst = static_cast<uint16_t*>(out) + base;
+                for (int64_t i = 0; i < cnt; ++i) dst[i] = rad_f32_to_bf16(buf[(size_t)i]);
+            } else if (dt == RAD_F32) {
+                std::memcpy(static_cast<float*>(out) + base, buf.data(), (size_t)cnt * sizeof(float));
+            } else {
+                for (int64_t i = 0; i < cnt; ++i) rad_store_f32(out, dt, base + i, buf[(size_t)i]);
+            }
+        });
+        const int rc = first_rc.load(std::memory_order_acquire);
+        if (rc != RAD_OK) {
+            if (why) *why = std::move(first_why);
+            return rc;
+        }
+        return RAD_OK;
+    }
     std::vector<float> f((size_t)n);
     const int rc = enc_decode_rows(v, 0, r, f.data(), why);
     if (rc != RAD_OK) return rc;

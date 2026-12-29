@@ -12,7 +12,6 @@
 #include "runtime/ctx.h"
 
 #include <cstring>
-#include <deque>
 #include <functional>
 #include <string>
 #include <vector>

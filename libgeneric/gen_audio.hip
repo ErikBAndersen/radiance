@@ -689,8 +689,11 @@ __global__ __launch_bounds__(kT) void rvq_embed_kernel(
         const float e0 = ldtab(t0, t0_f32, (size_t)c0 * D + d);
         float acc = round1 ? e0 : 0.0f;
         for (int k = 1; k < K; ++k) {
-            const int ck = cl(codes[(size_t)k * kp + (size_t)r * rp]) + (k - 1) * voc;
-            if (ck >= 0 && ck < r1) acc += ldtab(t1, t1_f32, (size_t)ck * D + d);
+            const int raw = cl(codes[(size_t)k * kp + (size_t)r * rp]);
+            if (raw >= 0 && raw < voc) {
+                const int ck = raw + (k - 1) * voc;
+                if (ck < r1) acc += ldtab(t1, t1_f32, (size_t)ck * D + d);
+            }
         }
         const float v = (round1 ? acc : bfr(e0 + bfr(acc))) * scale;
         if (y_f32) ((float*)y)[(size_t)r * y_ld + d] = v;

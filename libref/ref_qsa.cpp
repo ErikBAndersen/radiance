@@ -11,7 +11,6 @@
  * operand, and cu[0] need not be 0.
  */
 #include "ref_common.h"
-#include "ref_gemm.h"   /* row_stride */
 #include "ref_ops.h"
 
 #include <algorithm>
@@ -66,7 +65,7 @@ int ref_qsa_score(const RadArgs* a, RadStream) {
     const int64_t n_seq = numel(cu) - 1, pages = bk->shape[0];
     if (M <= 0 || nb <= 0 || n_seq <= 0 || pages <= 0) return RAD_E_SHAPE;
     if (bt->shape[0] < n_seq || numel(nc) < n_seq || rows_of(q, heads * n) < M) return RAD_E_SHAPE;
-    if (numel(bk) / pages != n) return RAD_E_SHAPE;
+    if (numel(bk) % pages != 0 || numel(bk) / pages != n) return RAD_E_SHAPE;
     if (!rows_dense(bk)) return RAD_E_STRIDE;
     const int64_t bt_rs = bt->stride[0], bt_cs = bt->stride[1];
     /* Every page id the loop will read must name a page of `bk`. */
@@ -218,7 +217,7 @@ int ref_qsa_tail_store(const RadArgs* a, RadStream) {
  * q >= p0, else from tail row q % ring. Items past the count get page -1 and position 0 and
  * leave `stage` alone. nc[s] = (last position + 1) / ratio, 0 for an empty sequence. */
 int ref_qsa_work(const RadArgs* a, RadStream) {
-    if (a->n_t < 11) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 11) return RAD_E_INVAL;
     const RadTensor *k = t_in(a, 0), *po = t_in(a, 1), *cu = t_in(a, 2), *tl = t_in(a, 3);
     const RadTensor *sx = t_in(a, 4), *bt = t_in(a, 5), *rp = t_in(a, 6), *stg = t_in(a, 7);
     const RadTensor *pg = t_in(a, 8), *bp = t_in(a, 9), *nc = t_in(a, 10);
@@ -261,9 +260,10 @@ int ref_qsa_work(const RadArgs* a, RadStream) {
             if (b >= bt->shape[1]) return RAD_E_SHAPE;
             const int64_t si = ldi(sx, col0(sx, s));
             if (si >= slots) return RAD_E_INVAL;
+            if (rp && b * ratio >= p0 && t0 + (b * ratio - p0) >= t1) return RAD_E_SHAPE;
             for (int64_t i = 0; si >= 0 && i < ratio; ++i) {
                 const int64_t q = b * ratio + i;
-                if (q >= p0 && t0 + (q - p0) >= T) return RAD_E_SHAPE;
+                if (q >= p0 && t0 + (q - p0) >= t1) return RAD_E_SHAPE;
             }
             items.push_back({ s, b });
         }
@@ -328,10 +328,33 @@ int ref_dflash_conv(const RadArgs* a, RadStream) {
     const int64_t taps = p_int(a, "taps", 0), group = p_int(a, "group_size", 0);
     const int64_t NG = p_int(a, "NG", 0), bsz = p_int(a, "block_size", 0);
     if (taps <= 0 || group <= 0 || NG <= 0 || bsz <= 0) return RAD_E_INVAL;
-    if (x->data == o->data) return RAD_E_INVAL;
     if (x->rank != 2 || o->rank != 2) return RAD_E_SHAPE;
     const int64_t T = x->shape[0], H = x->shape[1];
     if (T <= 0 || o->shape[0] != T || o->shape[1] != H || H != NG * group) return RAD_E_SHAPE;
+    if (x->data == o->data) return RAD_E_INVAL;
+    if (x->stride[0] > 0 && x->stride[1] > 0 && o->stride[0] > 0 && o->stride[1] > 0) {
+        const uintptr_t xb = (uintptr_t)x->data, ob = (uintptr_t)o->data;
+        const uint64_t xeb = (uint64_t)(rad_dtype_bits(x->dtype) + 7) / 8;
+        const uint64_t oeb = (uint64_t)(rad_dtype_bits(o->dtype) + 7) / 8;
+        const uint64_t xend = ((uint64_t)(T - 1) * (uint64_t)x->stride[0] +
+                               (uint64_t)(H - 1) * (uint64_t)x->stride[1] + 1) * xeb;
+        const uint64_t oend = ((uint64_t)(T - 1) * (uint64_t)o->stride[0] +
+                               (uint64_t)(H - 1) * (uint64_t)o->stride[1] + 1) * oeb;
+        if (xb < ob + oend && ob < xb + xend) {
+            const uint64_t xrb = (uint64_t)x->stride[0] * xeb;
+            const uint64_t orb = (uint64_t)o->stride[0] * oeb;
+            const uint64_t xspan = ((uint64_t)(H - 1) * (uint64_t)x->stride[1] + 1) * xeb;
+            const uint64_t ospan = ((uint64_t)(H - 1) * (uint64_t)o->stride[1] + 1) * oeb;
+            bool disjoint = false;
+            if (xrb == orb && xrb > 0) {
+                const uint64_t diff = (xb < ob ? ob - xb : xb - ob) % xrb;
+                const uint64_t first_span = xb < ob ? xspan : ospan;
+                const uint64_t second_span = xb < ob ? ospan : xspan;
+                disjoint = (diff >= first_span && xrb - diff >= second_span);
+            }
+            if (!disjoint) return RAD_E_INVAL;
+        }
+    }
     if (numel(bs) < taps * H) return RAD_E_SHAPE;
     int64_t d_rs = 0, d_ts = 0, d_gs = 0;
     if (dl->rank == 3) {

@@ -11,6 +11,8 @@
  *                  none does), else the model's own
  *   creativity     the strength level, 0..levels-1, for a model with levels (`level` the same);
  *                  default the model's
+ *   strength       the restored picture's share over the resized input's, 0..1 (default 1), for a
+ *                  restoration model
  *   outscale       the result's side over the picture's (default: `scale`), e.g. 2 from a 4x
  *                  model; the network's result is resized to it (Lanczos)
  *   size           WIDTHxHEIGHT at the picture's aspect, the result's size when `outscale` is
@@ -100,8 +102,14 @@ int read_picture(const HttpRequest& req, const OaiLimits& lim, const char* what,
 /* output_format and output_compression, as the images API reads them; `alpha` refuses jpeg. */
 int read_output(json& body, bool alpha, std::string* format, int32_t* comp, ApiError* err) {
     *format = "png";
-    if (body.contains("output_format") && body["output_format"].is_string())
+    if (has_nonnull(body, "output_format")) {
+        if (!body["output_format"].is_string()) {
+            *err = err_bad("output_format", "expected png, jpeg or webp");
+            err->supported = { "png", "jpeg", "webp" };
+            return -1;
+        }
         *format = body["output_format"].get<std::string>();
+    }
     if (*format != "png" && *format != "jpeg" && *format != "webp") {
         *err = err_bad("output_format", "expected png, jpeg or webp");
         err->supported = { "png", "jpeg", "webp" };
@@ -113,7 +121,8 @@ int read_output(json& body, bool alpha, std::string* format, int32_t* comp, ApiE
     }
     double c = 100.0;
     if (has_nonnull(body, "output_compression") &&
-        (!json_or_str_num(body["output_compression"], &c) || !(c >= 0.0 && c <= 100.0))) {
+        (!json_or_str_num(body["output_compression"], &c) || c != std::floor(c) ||
+         !(c >= 0.0 && c <= 100.0))) {
         *err = err_bad("output_compression", "an integer 0..100");
         return -1;
     }
@@ -143,6 +152,26 @@ std::optional<ApiError> wait_for(const std::shared_ptr<gen::FilterTicket>& ticke
     e.type = client ? "invalid_request_error" : "server_error";
     e.message = ticket->why().empty() ? std::string(what) + " failed" : ticket->why();
     return e;
+}
+
+ApiError submit_error(int s, const std::string& why) {
+    ApiError e = err_bad("", why.empty() ? std::string(rad_strerror(s)) : why);
+    if (s != RAD_E_INVAL) { e.status = 503; e.type = "server_error"; }
+    return e;
+}
+
+ApiError encode_error(const std::string& why) {
+    ApiError e;
+    e.status = 500;
+    e.type = "server_error";
+    e.message = "the picture could not be encoded: " + why;
+    return e;
+}
+
+std::string response_model(const json& body, const std::string& fallback) {
+    const auto named = body.find("model");
+    return named != body.end() && named->is_string() && *named != ""
+               ? named->get<std::string>() : fallback;
 }
 
 }  /* namespace */
@@ -175,14 +204,22 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
         return error_response(err_bad("outscale", "a number in (0, 16], the result's side over "
                                                    "the picture's"), req.peer);
     double sc_d = 0.0, lv_d = -1.0;
-    if (num("scale", &sc_d) < 0 || sc_d != std::floor(sc_d) || sc_d < 0.0 || sc_d > 8.0)
+    const int sc_set = num("scale", &sc_d);
+    if (sc_set < 0 || (sc_set > 0 && (sc_d != std::floor(sc_d) || sc_d < 1.0 || sc_d > 8.0)))
         return error_response(err_bad("scale", "an integer: 1, 2, 4 or 8, one the model serves"),
                               req.peer);
-    const char* lk = body.contains("creativity") ? "creativity" : "level";
-    if (num(lk, &lv_d) < 0 || lv_d != std::floor(lv_d) || lv_d < -1.0 || lv_d > 64.0)
+    const char* lk = has_nonnull(body, "creativity") ? "creativity" : "level";
+    const int lv_set = num(lk, &lv_d);
+    if (lv_set < 0 || (lv_set > 0 && (lv_d != std::floor(lv_d) || lv_d < 0.0 || lv_d > 64.0)))
         return error_response(err_bad(lk, info.levels ? "an integer 0.." +
                                           std::to_string(info.levels - 1)
                                                       : std::string("this model has no levels")),
+                              req.peer);
+    double strength = 1.0;
+    if (const int set = num("strength", &strength);
+        set < 0 || (set > 0 && (!info.strength || !(strength >= 0.0 && strength <= 1.0))))
+        return error_response(err_bad("strength", info.strength ? "a number in [0, 1]"
+                                                                : "this model has no strength"),
                               req.peer);
     std::string format;
     int32_t comp = 100;
@@ -191,9 +228,11 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
         if (read_output(body, false, &format, &comp, &e) < 0) return error_response(e, req.peer);
     }
     int64_t width = 0, height = 0;
-    if (outscale == 0.0 && body.contains("size") && body["size"].is_string() &&
-        body["size"] != "auto" && !parse_size(body["size"].get<std::string>(), &width, &height))
-        return error_response(err_bad("size", "expected WIDTHxHEIGHT"), req.peer);
+    if (outscale == 0.0 && has_nonnull(body, "size")) {
+        if (!body["size"].is_string() ||
+            (body["size"] != "auto" && !parse_size(body["size"].get<std::string>(), &width, &height)))
+            return error_response(err_bad("size", "expected WIDTHxHEIGHT"), req.peer);
+    }
 
     /* ---- the picture */
     auto r = std::make_unique<gen::FilterRequest>();
@@ -224,22 +263,18 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
     r->height = (int32_t)height;
     r->scale = (int32_t)sc_d;
     r->level = (int32_t)lv_d;
+    r->strength = strength;
     r->ticket = std::make_shared<gen::FilterTicket>();
     std::shared_ptr<gen::FilterTicket> ticket = r->ticket;
     const int32_t in_w = r->picture.w, in_h = r->picture.h;
     const int32_t r_scale = r->scale, r_level = r->level;
 
     if (auto no = admit(1, req.peer)) return *no;
-    auto release_admission = [this](Server*) { release(1); };
-    std::unique_ptr<Server, decltype(release_admission)> admission(this, release_admission);
+    AdmissionGuard admission(this);
     {
         std::string why;
         const int s = deps_.filter->submit(std::move(r), &why);
-        if (s < 0) {
-            ApiError e = err_bad("", why.empty() ? std::string(rad_strerror(s)) : why);
-            if (s != RAD_E_INVAL) { e.status = 503; e.type = "server_error"; }
-            return error_response(e, req.peer);
-        }
+        if (s < 0) return error_response(submit_error(s, why), req.peer);
     }
     const int32_t run_scale = r_scale ? r_scale : info.scale;
     RAD_INFO("images: upscale %dx%d by %s with '%s' (x%d%s, %lld tiles)", in_w, in_h,
@@ -269,27 +304,20 @@ HttpResponse Server::handle_filter(const HttpRequest& req, bool edit) {
             for (int c = 0; c < 3; ++c) rgb[3 * i + c] = pic.rgba[4 * i + c];
         s = mm::encode_image(rgb.data(), pic.w, pic.h, 3, format, comp, &enc, &why);
     }
-    if (s < 0) {
-        ApiError e;
-        e.status = 500;
-        e.type = "server_error";
-        e.message = "the picture could not be encoded: " + why;
-        return error_response(e, req.peer);
-    }
+    if (s < 0) return error_response(encode_error(why), req.peer);
     const double secs = (double)(ticket->t_done_ns - ticket->t_start_ns) * 1e-9;
     RAD_INFO("images: upscaled to %dx%d in %.2f s", pic.w, pic.h, secs);
     json out;
     out["created"] = (int64_t)std::time(nullptr);
     /* The model that made it, as an image generator's response names it: the name the request
      * reached this server by (a pool's member), else the server's own. */
-    const auto named = body.find("model");
-    out["model"] = named != body.end() && named->is_string() && *named != ""
-                       ? named->get<std::string>() : opt_.model_id;
+    out["model"] = response_model(body, opt_.model_id);
     out["data"] = json::array({ json{ { "b64_json", base64_encode(enc.data(), enc.size()) } } });
     out["output_format"] = format;
     out["size"] = std::to_string(pic.w) + "x" + std::to_string(pic.h);
     out["scale"] = run_scale;
     if (info.levels) out["creativity"] = r_level >= 0 ? r_level : info.default_level;
+    if (info.strength) out["strength"] = strength;
     out["usage"] = json{ { "tiles", ticket->tiles }, { "seconds", secs } };
     metrics_.observe_http(200);
     return HttpResponse::json_body(200, json_dump(out));
@@ -300,7 +328,7 @@ HttpResponse Server::handle_mask(const HttpRequest& req) {
     if (!deps_.filter || !deps_.filter->info().mask())
         return error_response(err_not_implemented(
             deps_.filter ? "this model upscales pictures: /v1/images/mask requires a mask model"
-                         : "/v1/images/mask requires a mask model (U^2-Net)"), req.peer);
+                         : "/v1/images/mask requires a mask model (U^2-Net, BEN2)"), req.peer);
     const gen::FilterInfo& info = deps_.filter->info();
     json body = json::object();
     std::vector<uint8_t> file;
@@ -310,8 +338,14 @@ HttpResponse Server::handle_mask(const HttpRequest& req) {
             return error_response(err, req.peer);
     }
     std::string bg = "auto";
-    if (has_nonnull(body, "background") && body["background"].is_string())
+    if (has_nonnull(body, "background")) {
+        if (!body["background"].is_string()) {
+            ApiError e = err_bad("background", "auto answers the mask, transparent the subject cut out");
+            e.supported = { "auto", "transparent" };
+            return error_response(e, req.peer);
+        }
         bg = body["background"].get<std::string>();
+    }
     if (bg != "auto" && bg != "transparent") {
         ApiError e = err_bad("background", "auto answers the mask, transparent the subject cut out");
         e.supported = { "auto", "transparent" };
@@ -346,16 +380,11 @@ HttpResponse Server::handle_mask(const HttpRequest& req) {
     const int32_t in_w = r->picture.w, in_h = r->picture.h;
 
     if (auto no = admit(1, req.peer)) return *no;
-    auto release_admission = [this](Server*) { release(1); };
-    std::unique_ptr<Server, decltype(release_admission)> admission(this, release_admission);
+    AdmissionGuard admission(this);
     {
         std::string why;
         const int s = deps_.filter->submit(std::move(r), &why);
-        if (s < 0) {
-            ApiError e = err_bad("", why.empty() ? std::string(rad_strerror(s)) : why);
-            if (s != RAD_E_INVAL) { e.status = 503; e.type = "server_error"; }
-            return error_response(e, req.peer);
-        }
+        if (s < 0) return error_response(submit_error(s, why), req.peer);
     }
     RAD_INFO("images: mask %dx%d with '%s'%s", in_w, in_h, info.name.c_str(),
              cut ? ", cut out" : "");
@@ -377,20 +406,13 @@ HttpResponse Server::handle_mask(const HttpRequest& req) {
     }
     std::vector<uint8_t> enc;
     std::string why;
-    if (mm::encode_image(px.data(), pic.w, pic.h, cut ? 4 : 1, format, comp, &enc, &why) < 0) {
-        ApiError e;
-        e.status = 500;
-        e.type = "server_error";
-        e.message = "the picture could not be encoded: " + why;
-        return error_response(e, req.peer);
-    }
+    if (mm::encode_image(px.data(), pic.w, pic.h, cut ? 4 : 1, format, comp, &enc, &why) < 0)
+        return error_response(encode_error(why), req.peer);
     const double secs = (double)(ticket->t_done_ns - ticket->t_start_ns) * 1e-9;
     RAD_INFO("images: masked in %.2f s", secs);
     json out;
     out["created"] = (int64_t)std::time(nullptr);
-    const auto named = body.find("model");
-    out["model"] = named != body.end() && named->is_string() && *named != ""
-                       ? named->get<std::string>() : opt_.model_id;
+    out["model"] = response_model(body, opt_.model_id);
     out["data"] = json::array({ json{ { "b64_json", base64_encode(enc.data(), enc.size()) } } });
     out["output_format"] = format;
     out["background"] = bg;

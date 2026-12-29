@@ -63,7 +63,7 @@ struct GlmMtp {
         hidden = decl_b(b, nm.f("hidden"), RAD_BF16, { g.max_tok, E }, RAD_BUF_PERSIST);
         embedding = decl_b(b, nm.f("embedding"), RAD_BF16, { g.max_tok, E });
         concat = decl_b(b, nm.f("concat"), RAD_BF16, { g.max_tok, 2 * E });
-        out = decl_b(b, nm.f("final"), RAD_BF16, { g.max_tok, E });
+        out = 0;
         const char* pre = prefix;
         auto gain = [&](const char* n, const char* src) {
             const char* name = nm.f("%s", n);
@@ -77,7 +77,7 @@ struct GlmMtp {
         RAD_ARCH_TRY(map_copy(b, nm.f("eh_proj.weight"), nm.ckpt("%s.eh_proj.weight", pre)));
         eh = decl_w(b, nm.f("eh_proj.weight"), RAD_BF16, { E, 2 * E }, RAD_ACCESS_PER_TOKEN,
                     RAD_SHARD_NONE, grp_layer(layer));
-        if (!x || !hidden || !embedding || !concat || !out || !en || !hn || !norm || !eh)
+        if (!x || !hidden || !embedding || !concat || !en || !hn || !norm || !eh)
             return RAD_E_INVAL;
         op_prev = rw(b,
                      RAD_OP(b, "gather_rows",
@@ -128,8 +128,8 @@ struct GlmMtp {
     /* After the layer: the head's norm, its output kept as the next round's hidden, the logits,
      * and the drafter's declaration. */
     int declare_head(RadBuilder* b) {
-        op_norm = rmsnorm(b, norm, x, out);
-        op_copy = cast(b, out, hidden);
+        op_norm = rmsnorm(b, norm, x, hidden);
+        op_copy = 0;
         op_head = rw(b,
                      RAD_OP(b, "logits_gemm",
                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
@@ -137,7 +137,7 @@ struct GlmMtp {
                                        RAD_STR("dtype", "bf16")),
                             RAD_WEIGHTS(w.head)),
                      { hidden }, { w.logits });
-        if (!op_norm || !op_copy || !op_head) return RAD_E_INVAL;
+        if (!op_norm || !op_head) return RAD_E_INVAL;
         RadDrafterDecl dd{};
         dd.name = "mtp";
         dd.kind = RAD_DRAFT_SERIAL;
@@ -175,8 +175,7 @@ struct GlmMtp {
     }
     void step_head(RadCtx* c, const RadBatch* batch) const {
         const int64_t L = head_rows(batch);
-        RAD_ISSUE_N(c, op_norm, L, brows(x, L), RAD_W(norm), brows(out, L));
-        RAD_ISSUE_N(c, op_copy, L, brows(out, L), brows(hidden, L));
+        RAD_ISSUE_N(c, op_norm, L, brows(x, L), RAD_W(norm), brows(hidden, L));
         RAD_ISSUE_N(c, op_head, L, brows(hidden, L), RAD_W(w.head), brows(w.logits, L));
     }
 

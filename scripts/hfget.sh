@@ -37,15 +37,24 @@
 # saturate the link and more only make the destination seek.
 set -e
 
-# Run curl without exposing HF_TOKEN in process argv, restricting protocol to HTTPS and disabling globbing.
-hf_curl() {
-    if [ -n "$HF_TOKEN" ]; then
+# Validate HF_TOKEN before passing it to curl -K (config-file directive injection guard).
+validate_token() {
+    if [ -n "${HF_TOKEN:-}" ]; then
+        _cr=$(printf '\r')
+        _nl=$(printf '\nX'); _nl=${_nl%X}
+        _tab=$(printf '\t')
         case "$HF_TOKEN" in
-            *'"'*|*'\\'*|*'
-'*|*''*)
+            *'"'*|*'\'*|*"$_cr"*|*"$_nl"*|*"$_tab"*)
                 echo "hfget: HF_TOKEN contains invalid characters" >&2
                 exit 2;;
         esac
+    fi
+}
+
+# Run curl without exposing HF_TOKEN in process argv, restricting protocol to HTTPS and disabling globbing.
+hf_curl() {
+    validate_token
+    if [ -n "${HF_TOKEN:-}" ]; then
         printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN" \
             | curl --proto =https --proto-redir =https --globoff -K - "$@"
     else
@@ -59,29 +68,54 @@ hf_curl() {
 # sh cannot export a function, so each file is a re-entry of this script under `xargs -P`.
 if [ -n "$HFGET_CHILD" ]; then
     size=${1%%	*}; rest=${1#*	}; oid=${rest%%	*}; path=${rest#*	}
+    case "$size" in
+        ""|*[!0-9]*)
+            echo "hfget: invalid size '$size' for '$path'" >&2
+            exit 1;;
+    esac
     # The parent has vetted every name; this holds anyway, because $out is written straight
     # from it and an escape writes outside the directory the operator named. The `*/..` arm
     # closes the trailing-segment gap (../.. is the prefix arm, a/../b the interior one), and
     # the quoted `?` is literal, where a bare one would be the single-character wildcard.
+    _clean_path=$(printf '%s' "$path" | tr -d '[:cntrl:]')
+    if [ "$_clean_path" != "$path" ]; then
+        echo "hfget: refusing a file name with control characters" >&2
+        exit 1
+    fi
     case "$path" in
-        ""|/*|*/|.|..|../*|*/../*|*/..|*'#'*|*'?'*)
+        ""|/*|*/|.|..|../*|*/../*|*/..|*'#'*|*'?'*|.hfget-manifest*|*/.hfget-manifest*)
             echo "hfget: refusing a file named '$path', which does not land inside the destination" >&2
             exit 1;;
     esac
     key=${oid:-$size}                                  # LFS: sha256, non-LFS: size
     out=$HFGET_DEST/$path
-    man=$HFGET_DEST/.hfget-manifest
+    if [ -L "$out" ]; then
+        echo "hfget: refusing to write through symlink '$out'" >&2
+        exit 1
+    fi
+    man=${HFGET_MAN_IN:-$HFGET_DEST/.hfget-manifest}
     rec=""; [ -f "$man" ] && rec=$(p="$path" awk -F'\t' '$2==ENVIRON["p"]{print $1; exit}' "$man")
-    if [ -f "$out" ] && [ "$(stat -c %s "$out")" = "$size" ]; then
-        if [ -z "$rec" ] || [ "$rec" = "$key" ]; then  # warm: size ok AND content-key matches (or unrecorded)
-            echo "  = $path"
-            printf '%s\t%s\n' "$key" "$path" >> "$HFGET_MAN_OUT"
-            exit 0
+    resume=0
+    if [ -f "$out" ]; then
+        cur=$(stat -c %s "$out")
+        if [ "$cur" = "$size" ]; then
+            if [ -z "$rec" ] || [ "$rec" = "$key" ]; then  # warm: size ok AND content-key matches (or unrecorded)
+                echo "  = $path"
+                printf '%s\t%s\n' "$key" "$path" >> "$HFGET_MAN_OUT"
+                exit 0
+            fi
+            rm -f "$out"                               # same size, new content: resume is size-based, so start fresh
+            echo "  ~ $path (same size, new content)"
+        elif [ "$cur" -gt "$size" ]; then
+            rm -f "$out"                               # remote shrunk: -C - would trigger HTTP 416
+            echo "  ~ $path (shrunk from $cur to $size, refetching)"
+        elif [ -z "$oid" ]; then
+            rm -f "$out"                               # non-LFS has no hash to validate a spliced resume
+            echo "  ~ $path (changed non-LFS $cur -> $size, refetching)"
+        else
+            resume=1
+            echo "  + $path (resuming at $cur of $size)"
         fi
-        rm -f "$out"                                   # same size, new content: resume is size-based, so start fresh
-        echo "  ~ $path (same size, new content)"
-    elif [ -f "$out" ]; then
-        echo "  + $path (resuming at $(stat -c %s "$out") of $size)"
     else
         echo "  > $path"
     fi
@@ -90,8 +124,14 @@ if [ -n "$HFGET_CHILD" ]; then
         echo "hfget: refusing to write through symlink '$out'" >&2
         exit 1
     fi
-    hf_curl -sSL --fail --retry 5 --retry-delay 5 --retry-all-errors -C - \
-            -o "$out" -- "https://huggingface.co/$HFGET_REPO/resolve/$HFGET_REV/$path"
+    url_path=$(printf '%s' "$path" | jq -Rr 'split("/") | map(@uri) | join("/")')
+    if [ "$resume" -eq 1 ]; then
+        hf_curl -sSL --fail --retry 5 --retry-delay 5 --retry-all-errors -C - \
+                -o "$out" -- "https://huggingface.co/$HFGET_REPO/resolve/$HFGET_REV/$url_path"
+    else
+        hf_curl -sSL --fail --retry 5 --retry-delay 5 --retry-all-errors \
+                -o "$out" -- "https://huggingface.co/$HFGET_REPO/resolve/$HFGET_REV/$url_path"
+    fi
     got=$(stat -c %s "$out")
     [ "$got" = "$size" ] || { echo "hfget: $path is $got bytes, listing says $size" >&2; exit 1; }
     # An LFS name carries the sha256 the hub claims. Believe it only after computing it: the
@@ -125,9 +165,19 @@ case "$rev" in
         echo "hfget: invalid revision '$rev'" >&2; exit 2;;
 esac
 jobs=${HFGET_JOBS:-4}
+case "$jobs" in
+    ""|*[!0-9]*|0) echo "hfget: invalid HFGET_JOBS '$jobs'" >&2; exit 2;;
+esac
+validate_token
 command -v jq >/dev/null || { echo "hfget: jq is required" >&2; exit 2; }
 command -v curl >/dev/null || { echo "hfget: curl is required" >&2; exit 2; }
 command -v sha256sum >/dev/null || { echo "hfget: sha256sum is required to verify LFS files" >&2; exit 2; }
+
+hdr="" list="" man_tmp=""
+cleanup() { rm -f "$hdr" "$list" "$man_tmp"; }
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 echo "hfget: listing $repo@$rev"
 # The listing is paginated (fifty entries per page, next page in a `Link: ...; rel="next"`
@@ -143,15 +193,27 @@ while [ -n "$api" ]; do
     st=0
     body=$(hf_curl -sSL --fail-with-body -D "$hdr" -- "$api") || st=$?
     [ "$(printf '%s' "$body" | jq -r 'type' 2>/dev/null)" = "array" ] || {
-        rm -f "$hdr"
+        rm -f "$hdr"; hdr=""
         echo "hfget: listing $repo@$rev failed (curl exit $st)" >&2
         [ -n "$body" ] && {
             echo "hfget: $(printf '%s' "$body" | jq -r '.error // .message // .' 2>/dev/null)" >&2
             echo "hfget: a gated or private repo needs HF_TOKEN in the environment" >&2; }
         exit 3; }
     listing=$(printf '%s\n%s' "$listing" "$body" | jq -s 'add')
-    api=$(tr -d '\r' < "$hdr" | sed -n 's/^[Ll]ink: *<\([^>]*\)>; *rel="next".*/\1/p' | head -1)
-    rm -f "$hdr"
+    api=$(tr -d '\r' < "$hdr" | awk '
+        tolower($0) ~ /^link:[[:space:]]*/ {
+            sub(/^[^:]*:[[:space:]]*/, "")
+            n = split($0, parts, ",")
+            for (i = 1; i <= n; i++) {
+                if (parts[i] ~ /;[[:space:]]*rel=("next"|next)([[:space:];]|$)/) {
+                    if (match(parts[i], /<[^>]+>/)) {
+                        print substr(parts[i], RSTART + 1, RLENGTH - 2)
+                        exit
+                    }
+                }
+            }
+        }')
+    rm -f "$hdr"; hdr=""
     if [ -n "$api" ]; then
         case "$api" in
             https://huggingface.co/*) ;;
@@ -176,38 +238,62 @@ bad=$(printf '%s' "$listing" | jq -r '[.[] | select(.type == "file")
              or (.path | test("[#?]"))
              or (.path | test("(^|/)[.]hfget-manifest")))] | map(.path) | join(", ")')
 [ -n "$bad" ] && { echo "hfget: the listing names '$bad', which does not land inside the destination" >&2; exit 1; }
+bad_size=$(printf '%s' "$listing" | jq -r '[.[] | select(.type == "file")
+       | select((.size | type) != "number" or .size < 0 or (.size != (.size | floor)))]
+       | map(.path) | join(", ")')
+[ -n "$bad_size" ] && { echo "hfget: the listing has invalid size for '$bad_size'" >&2; exit 1; }
 have_st=$(printf '%s' "$listing" | jq '[.[] | select(.path | endswith(".safetensors"))] | length')
 sel='.[] | select(.type == "file")'
 [ "$have_st" -gt 0 ] && sel="$sel"' | select((.path | test("\\.(bin|msgpack|h5|onnx|onnx_data|gguf|rad)$") or test("(^|/)(pytorch_model|consolidated)[^/]*\\.pth$")) | not)'
 
 list=$(mktemp "${TMPDIR:-/tmp}/hfget.XXXXXX")
-trap 'rm -f "$list" "$dest/.hfget-manifest.tmp"' EXIT INT TERM
 printf '%s' "$listing" | jq -r "$sel"' | "\(.size)\t\(.lfs.oid // "")\t\(.path)"' > "$list"
 
 n=$(wc -l < "$list")
 [ "$n" -gt 0 ] || { echo "hfget: the listing has no files" >&2; exit 3; }
 need=$(awk -F'\t' '{s += $1} END {printf "%.1f", s / 1073741824}' "$list")
-mkdir -p "$dest"
-: > "$dest/.hfget-manifest.tmp"
-# Count what is still to fetch, not the repo's size, so a mostly complete copy larger than the free
-# space does not read as a download that does not fit. A file counts from its local length, or in
-# full when the manifest says its content changed.
+# Count what is still to fetch before creating $dest or touching any file on disk, so an
+# out-of-space exit 3 leaves the filesystem unchanged.
 todo=0
+need_fetch=0
+man_prev=$dest/.hfget-manifest.prev
+man_in=$dest/.hfget-manifest
+[ -f "$man_in" ] || [ ! -f "$man_prev" ] || man_in=$man_prev
 # Split by expansion, as the child does: a tab is IFS whitespace, so `read` would merge a non-LFS
 # file's empty key into the next field.
 while IFS= read -r line; do
     size=${line%%	*}; rest=${line#*	}; oid=${rest%%	*}; path=${rest#*	}
-    cur=0
-    if [ -f "$dest/$path" ]; then cur=$(stat -c %s "$dest/$path"); fi
-    if [ "$cur" = "$size" ] && [ -f "$dest/.hfget-manifest" ]; then
-        rec=$(p="$path" awk -F'\t' '$2==ENVIRON["p"]{print $1; exit}' "$dest/.hfget-manifest")
-        if [ -n "$rec" ] && [ "$rec" != "${oid:-$size}" ]; then cur=0; fi
+    if [ -L "$dest/$path" ] || [ ! -f "$dest/$path" ]; then
+        need_fetch=1
+        todo=$((todo + size))
+        continue
     fi
-    if [ "$cur" -lt "$size" ]; then todo=$((todo + size - cur)); fi
+    cur=$(stat -c %s "$dest/$path")
+    if [ "$cur" = "$size" ]; then
+        if [ -f "$man_in" ]; then
+            rec=$(p="$path" awk -F'\t' '$2==ENVIRON["p"]{print $1; exit}' "$man_in")
+            if [ -n "$rec" ] && [ "$rec" != "${oid:-$size}" ]; then
+                need_fetch=1
+                todo=$((todo + size))
+            fi
+        fi
+    elif [ "$cur" -gt "$size" ] || [ -z "$oid" ]; then
+        need_fetch=1
+        todo=$((todo + size))
+    else
+        need_fetch=1
+        todo=$((todo + size - cur))
+    fi
 done < "$list"
-# Free space in KiB from POSIX `df -Pk` (1024-byte blocks); the container image's busybox df lacks
-# GNU's `-BG --output=avail`.
-free=$(df -Pk "$dest" | awk 'NR == 2 { print $4 }')
+# Free space in KiB from POSIX `df -Pk` on the nearest existing ancestor of $dest; the container
+# image's busybox df lacks GNU's `-BG --output=avail`.
+probe=$dest
+while [ ! -e "$probe" ]; do
+    parent=$(dirname "$probe")
+    [ "$parent" = "$probe" ] && break
+    probe=$parent
+done
+free=$(df -Pk "$probe" | awk 'NR == 2 { print $4 }')
 echo "hfget: $n file(s), $need GiB -> $dest"
 [ "$have_st" -gt 0 ] && echo "hfget: safetensors present, pickle weight formats skipped"
 echo "hfget: $(awk -v t="$todo" 'BEGIN { printf "%.1f", t / 1073741824 }') GiB to fetch," \
@@ -215,9 +301,28 @@ echo "hfget: $(awk -v t="$todo" 'BEGIN { printf "%.1f", t / 1073741824 }') GiB t
 awk -v t="$todo" -v f="$free" 'BEGIN { exit !(t > f * 1024) }' \
     && { echo "hfget: THE DOWNLOAD DOES NOT FIT" >&2; exit 3; }
 
-export HFGET_CHILD=1 HFGET_DEST="$dest" HFGET_REPO="$repo" HFGET_REV="$rev" HFGET_MAN_OUT="$dest/.hfget-manifest.tmp"
+mkdir -p "$dest"
+man_tmp=$dest/.hfget-manifest.tmp
+: > "$man_tmp"
+# When updating an existing directory, preserve the prior manifest at .hfget-manifest.prev while
+# removing the live .hfget-manifest so an interrupted update neither claims the directory is a
+# complete revision nor loses the prior OIDs needed to detect same-size changed files on resume.
+if [ "$need_fetch" -eq 1 ] && [ -f "$dest/.hfget-manifest" ]; then
+    mv "$dest/.hfget-manifest" "$man_prev"
+    export HFGET_MAN_IN="$man_prev"
+elif [ -f "$dest/.hfget-manifest" ]; then
+    export HFGET_MAN_IN="$dest/.hfget-manifest"
+elif [ -f "$man_prev" ]; then
+    export HFGET_MAN_IN="$man_prev"
+else
+    export HFGET_MAN_IN="$dest/.hfget-manifest"
+fi
+
+export HFGET_CHILD=1 HFGET_DEST="$dest" HFGET_REPO="$repo" HFGET_REV="$rev" HFGET_MAN_OUT="$man_tmp"
 self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
 tr '\n' '\0' < "$list" | xargs -0 -P "$jobs" -I{} sh "$self" "{}" \
     || { echo "hfget: incomplete -- re-run to resume" >&2; exit 1; }
-mv "$HFGET_MAN_OUT" "$dest/.hfget-manifest"
+mv "$man_tmp" "$dest/.hfget-manifest"
+rm -f "$man_prev"
+man_tmp=""
 echo "hfget: complete -- $(du -sh "$dest" | cut -f1) in $dest"

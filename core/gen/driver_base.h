@@ -35,7 +35,14 @@ public:
         closed_ = true;
         closed_why_ = why ? why : "the engine stopped";
         closed_status_ = status;
-        for (auto& j : jobs_) j->req->ticket->finish(status, closed_why_);
+        for (auto& j : jobs_) {
+            j->req->ticket->finish(status, closed_why_);
+            self().release_locked(*j);
+        }
+        jobs_.clear();
+        pass_ = Pass{};
+        self().on_next_reset();
+        rb_.clear();
     }
 
     const RadBatch* next(int step) override {
@@ -65,11 +72,6 @@ public:
         return RAD_OK;
     }
 
-    bool busy() const {
-        std::lock_guard<std::mutex> lk(mu_);
-        return !jobs_.empty();
-    }
-
     int64_t queued() const override { return count_admitted(false); }
     int64_t running() const override { return count_admitted(true); }
 
@@ -87,10 +89,6 @@ protected:
     }
 
     int upload() { return slab_.upload(reg_, NReg, ranks_, &fatal_); }
-
-    static int64_t carve(const int64_t* want, int64_t (*bytes)[2], int n) {
-        return carve_regions(want, bytes, n);
-    }
 
     int init_staging(const int64_t (*carved)[2], int64_t total_bytes,
                      const std::vector<RankIO>& ranks, const char* tag) {

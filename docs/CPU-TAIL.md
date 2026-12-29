@@ -11,11 +11,17 @@ The CPU tail moves that work to the CPU for small passes (16 tokens or fewer, wh
 verify and draft passes). The CPU reads the same bytes from its own DRAM while the card computes
 the experts that live in VRAM.
 
-It serves one layer form: MoeQ (`arch/common/rad_block_moe_q.h`) with int8 rotated experts read at
-`i8a8h` for both projections, two parity classes, no protected experts, no trellis gate_up and a
-gather that does not read the scatter's inverse. Every other layer and model is untouched. Recipes
-that produce the form use `rtn codes=i8 group=128 scale=bf16 transform=fwht128` for the routed
-experts, as `data/recipes/q36-35b-a3b-iq8r.recipe` does.
+It serves MoeQ (`arch/common/rad_block_moe_q.h`) layers with two parity classes and no protected
+experts, in the forms listed under "Layer forms" below: int8 rotated experts read at `i8a8h` for
+both projections, and, with `RADIANCE_CPU_TAIL_RESCUE=1`, IQR-V4 trellis and MXFP4 experts. The int8
+and trellis forms compute the plain `silu(gate) * up`, so a layer that clamps that product, as
+Ling-3.0-flash does in its last seven, stays on the card and a line says so. At `--tp` 2 and up the
+ranks must split each expert by width: a rank that holds whole experts of its own (NemoChonk's
+default, `expert-split=experts`) sees only its part of the routed slots, so its layers stay on the
+card and say so. NemoChonk's `-o expert-split=width` splits by width where the experts' width
+allows it. Every other layer and model is untouched. Recipes that produce the int8 form use
+`rtn codes=i8 group=128 scale=bf16 transform=fwht128` for the routed experts, as
+`data/recipes/q36-35b-a3b-iq8r.recipe` does.
 
 Per routed layer and rank (`core/runtime/cputail.h`):
 
@@ -38,12 +44,27 @@ Per routed layer and rank (`core/runtime/cputail.h`):
 5. The merge kernel (after the down GEMM) waits for the done word and copies the rows into `edn`.
    The gather downstream reads the permuted `sorted` and `edn` consistently.
 
-A late CPU never gives wrong rows and never fails a request. The merge waits up to a watchdog
-(`RADIANCE_CPU_TAIL_WATCHDOG_MS`, 2000 by default; a layer normally takes about 0.35 ms) and past
-it the card recomputes the layer's CPU jobs from the mailbox with the same arithmetic. After
-`RADIANCE_CPU_TAIL_MAX_TIMEOUTS` such events (3) the tail switches itself off for the rest of the
-process, on every rank, and the engine keeps serving on the card alone. Each event is a WARN line
-and the switch-off an ERR line.
+Between the post and the merge the workers race the card. NemoChonk's shortcut blocks route from
+the block input, so at one rank `mistrallarge5` issues a block's routed arm up to the post before
+the block's mixer and the routed GEMMs after it (`MoeQ::step_route` / `step_experts`): the workers
+compute beside the mixer as well as beside the card's experts. The block's shared expert goes in
+front of the routed GEMMs there, so it too runs before the merge and not after it. The MTP head's
+routed experts are posted ahead of the head's attention in the same way.
+
+A late CPU never gives a client wrong tokens. What it costs depends on the form:
+
+- int8: no request fails. The merge waits up to a watchdog (`RADIANCE_CPU_TAIL_WATCHDOG_MS`, 2000
+  by default; a layer normally takes about 0.35 ms) and past it the card recomputes the layer's CPU
+  jobs from the mailbox with the same arithmetic. Each event is a WARN line.
+- trellis and MXFP4 (`RADIANCE_CPU_TAIL_RESCUE=1`): the card has no recompute for them. Past
+  `RADIANCE_CPU_TAIL_RESCUE_MS` (5000 by default) the rows are missing, so every request running at
+  that moment fails with an error that says so, before a token of the step is sent, and the prefix
+  cache is dropped. The engine keeps serving; waiting requests are not touched. Each event is an
+  ERR line. A run that scores, calibrates or generates media stops instead.
+
+After `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` such events (3) the tail switches itself off for the rest of
+the process, on every rank, and the engine keeps serving on the card alone; an ERR line says so.
+Every line names the limit that applied.
 
 A pass recorded before a layer's tables exist (the first sighting of a decode pass, where the
 tables are made by the GEMMs' first issue later in the same pass) leaves that layer on the card,
@@ -63,7 +84,9 @@ from its recording") and stops the engine.
 | `RADIANCE_CPU_TAIL_WATCHDOG_MS` | 2000 | merge wait before the card recomputes |
 | `RADIANCE_CPU_TAIL_MAX_TIMEOUTS` | 3 | events before the tail switches off |
 | `RADIANCE_CPU_TAIL_IDLE_MS` | 50 | idle time before the workers sleep |
-| `RADIANCE_CPU_TAIL_TEST_STALL` / `_AFTER` | off | stalls rank 0's workers 2.5 s once at that layer, to prove the watchdog path |
+| `RADIANCE_CPU_TAIL_RESCUE` | off | serve forms that have no card recompute (trellis, MXFP4); a CPU later than the next limit fails the running requests |
+| `RADIANCE_CPU_TAIL_RESCUE_MS` | 5000 | how long the merge of such a form waits for the CPU (clamped to 5000) |
+| `RADIANCE_CPU_TAIL_TEST_STALL` / `_AFTER` | off | stalls rank 0's workers once at that layer, 500 ms past the limit its merge has, to prove the late path |
 
 Requirements: an x86 host with AVX-512 F, BW and VNNI, or else AVX2, FMA and AVX-VNNI (the
 256-bit VEX form: Intel Alder Lake and later client parts), or else plain AVX2 and FMA (Xeons
@@ -87,6 +110,25 @@ keeps the routed GEMM it has with the tail off. A weight held in two weight tabl
 gate_up op `moe_gemm_q_gated` is declared beside the plain one, so every expert's gate_up weights
 are) is read through the table made first, the one the plain form uses on a pass the tail posts; a
 weight in more than two tables stays on the card.
+
+## Layer forms
+
+Each form has a format tag (`RadCpuTail::format`) and a table of kernels by ISA level
+(`core/runtime/cputail_state.h`, `CtKernel`/`CtFormat`):
+
+| format | gate_up | down | card recompute | where |
+|---|---|---|---|---|
+| `RAD_CPU_TAIL_FMT_INT8_GATED` | int8 rotated, group 128 | int8 rotated | yes | `cputail.cpp` |
+| `RAD_CPU_TAIL_FMT_TRELLIS_GATED` | IQR-V4 trellis, 3 to 6 bits, scale per row and per 128 columns | w4nl64 codebook, scale per 64 | no | `cputail_trellis.cpp` |
+| `RAD_CPU_TAIL_FMT_MXFP4_RELU2` | MXFP4 (E2M1, E8M0 exponent per 32), ungated relu^2 with limit 16, E4M3 activations | MXFP4 | no | `cputail_mxfp4.cpp` |
+
+The MXFP4 form reads the experts as stored (NemoChonk's routed layers: one cohort, ungated, no rotation, a per-32
+E4M3 activation under E8M0 scales); any other MXFP4 layer stays on the card and says why.
+The trellis form reads the card's own tile layout in place (the bytes the host pool holds), so no
+relayout runs. The card has no recompute kernel for either of these forms: the merge cannot rebuild
+a late CPU result. A layer of such a form is therefore posted only with `RADIANCE_CPU_TAIL_RESCUE=1`,
+and a merge that times out fails the running requests (above). Both forms have a scalar level as
+well (`RADIANCE_CPU_TAIL_ISA=scalar`), used by the tests and as a reference.
 
 ## Placement
 

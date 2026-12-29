@@ -434,6 +434,18 @@ TEST(weight_cache_keys_separate_encodings_and_selections) {
     CHECK(kb::device_weight_key("l", "k", w, 0, 64) != kb::device_weight_key("l", "k", other_enc, 0, 64));
     CHECK(kb::device_weight_key("l", "k", w, 0, 64) != kb::device_weight_key("l", "k2", w, 0, 64));
     CHECK(kb::device_weight_key("l", "k", w, 0, 64) == kb::device_weight_key("l", "k", w, 0, 64));
+
+    /* Distinct (k, shape) pairs that collide in kf_weight_seed ((5+1)^1 == (2+1)^4 == 7) must
+     * remain separate in the weight cache. */
+    KfOperand b1, b4;
+    b1.role = RAD_OPD_WEIGHT; b1.dtype = RAD_BF16; b1.shape = { 1 };
+    b4.role = RAD_OPD_WEIGHT; b4.dtype = RAD_BF16; b4.shape = { 4 };
+    CHECK_EQ(kf_weight_seed(b1, 5), kf_weight_seed(b4, 2));
+    CHECK(kb::host_weight_key(b1, 5) != kb::host_weight_key(b4, 2));
+
+    KfOperand wt = w;
+    wt.role = RAD_OPD_WTAB;
+    CHECK(kb::host_weight_key(w, 0) != kb::host_weight_key(wt, 0));
 }
 
 /* ================================================================== memory */

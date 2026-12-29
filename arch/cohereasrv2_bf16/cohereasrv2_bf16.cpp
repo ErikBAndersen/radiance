@@ -62,16 +62,10 @@
  * A clip is staged as a whole number of rows, so its last row can cover frames the clip does not
  * have. The reference masks them out of the convolutions -- `2^k t < valid` is the mask plane the
  * core stages (RadBatch::enc_coord plane 1) read at `valid_stride` 2^k -- and the subsampler does
- * the same. What it does NOT mask is the conformer's own convolution module: its `conv_mask` is the
- * subsampled attention mask, whose length the encoder sets to the row count, so no row of a staged
- * clip is ever masked there and a frame past the clip's real count contributes a real state.
- *
- * One further leak, measured and immaterial: `conv2d` masks each convolution's INPUT rows while the
- * reference zeroes each Conv2d's OUTPUT rows past the stage length. Every stage's leak is erased by
- * the next stage's input mask, so only the last pointwise conv `c6` differs -- there the row at
- * `real / 8` reaches the 4096 -> 1280 linear as `silu(bias)` instead of 0. On a clip whose real
- * frame count is a whole number of rows, that row's correlation with the reference is 0.851 in
- * `hidden_states[0]` and 0.992 by layer 1, and the encoder's output is unchanged at 1.0000.
+ * the same. The rows staged are the ones its attention mask keeps, `ceil(real / 8)`: when `real` is
+ * a multiple of 8 its subsampler returns one row more, which it masks out of the self-attention, the
+ * convolution module and the decoder's cross-attention, so that row is never staged here
+ * (Processor::audio_cohereasr).
  *
  * The conformer's two feed-forwards join the residual at half weight, its attention and its
  * convolution module at full weight, and its batch norm is folded into the affine it is at convert
@@ -181,7 +175,7 @@ struct Encoder {
      * RAD_NULL_HANDLE and the runtime fatals on it at the first issue, naming neither the op nor
      * where it was issued -- so the whole table is checked here, once, instead of one missing op
      * per server run. */
-    void check_ops() const {
+    int check_ops() const {
         int bad = 0;
         auto ck = [&](const char* what, rad_op h) {
             if (!h) { ++bad; fprintf(stderr, "cohereasrv2: encoder op '%s' is null\n", what); }
@@ -218,6 +212,7 @@ struct Encoder {
                                                    "is null\n", i, e.n); }
         }
         if (bad) fprintf(stderr, "cohereasrv2: %d null op(s) in the encoder pass\n", bad);
+        return bad ? RAD_E_INVAL : RAD_OK;
     }
 
     static bool present(const RadModelMeta* m) {
@@ -681,7 +676,6 @@ struct Encoder {
                                       RAD_WEIGHTS(sub_w)),
                             {b_proj}, {b_sub});
                 op_mel = rw(b, conv1(P, nmel, bh, kbd, 1, 1, mel_w, mel_b), {b_sub}, {b_bd});
-                op_cls = rw(b, conv1(P, bh, 2, 1, 1, 1, cls_w, cls_b), {b_bd}, {b_bound});
                 for (Bound& bd : BD) {
                     /* `residual = hidden_states; ... ; return residual + hidden_states`. The
                      * block's own buffer holds the residual, so the convolution and the activation
@@ -700,6 +694,7 @@ struct Encoder {
                     bd.op_pw   = rw(b, conv1(P, bh, bh, 1, 1, 1, bd.pw, bd.pb), {b_bd3}, {b_bd2});
                     bd.op_add  = rw(b, add(P, bh), {b_bd, b_bd2}, {b_bd});
                 }
+                op_cls = rw(b, conv1(P, bh, 2, 1, 1, 1, cls_w, cls_b), {b_bd}, {b_bound});
             }
         }
 
@@ -734,7 +729,7 @@ struct Encoder {
                  (long long)depth, (long long)H, (long long)heads, (long long)hd, (long long)ffn,
                  (long long)cv, (long long)P, (long long)nmel, (long long)R, (long long)n_embd,
                  (long long)align_v);
-        check_ops();
+        RAD_ARCH_TRY(check_ops());
         on = true;
         return RAD_OK;
     }
@@ -745,25 +740,32 @@ struct Encoder {
     void step(RadCtx* c, const RadBatch* batch) {
         if (!on || !batch->enc) return;
         const int64_t Pn = batch->enc_n_patch;
-        if (Pn <= 0 || Pn > P || Pn % kMerge != 0) return;
+        if (Pn <= 0 || Pn > P || Pn % kMerge != 0) {
+            char msg[128];
+            std::snprintf(msg, sizeof msg,
+                          "cohereasrv2: encoder patch count must be a positive multiple of %lld "
+                          "within declared bound", (long long)kMerge);
+            rad_step_fail(c, msg);
+            return;
+        }
         const int64_t Rn = Pn / kMerge;
         const RadOperand cu    = praw(batch->enc_cu, RAD_I32, batch->enc_n_seg + 1);
-        const RadOperand valid = praw(batch->enc_coord + Pn, RAD_I32, Pn);
+        const RadOperand valid = praw(batch->enc_coord ? batch->enc_coord + Pn : nullptr, RAD_I32, Pn);
         const RadOperand pix   = praw2(batch->enc_pixels, RAD_BF16, Pn, nmel);
         RAD_ISSUE_N(c, op_pos, Rn, brows(b_pos, Rn));
 
 
-        RAD_ISSUE_N(c, op_c0, Pn, pix, RAD_W(w_c0), cu, valid, brows(b_s0, Pn / 2), RAD_NONE);
+        RAD_ISSUE_N(c, op_c0, Pn, pix, RAD_W(w_c0), cu, valid, brows(b_s0, Pn / 2), RAD_W(b_c0));
         RAD_ISSUE_N(c, op_s0, Pn / 2, brows(b_s0, Pn / 2), brows(b_s0, Pn / 2));
         RAD_ISSUE_N(c, op_c2, Pn / 2, brows(b_s0, Pn / 2), RAD_W(w_c2), cu, valid,
-                    brows(b_s1, Pn / 4), RAD_NONE);
+                    brows(b_s1, Pn / 4), RAD_W(b_c2));
         RAD_ISSUE_N(c, op_c3, Pn / 4, brows(b_s1, Pn / 4), RAD_W(w_c3), cu, valid,
-                    brows(b_s2, Pn / 4), RAD_NONE);
+                    brows(b_s2, Pn / 4), RAD_W(b_c3));
         RAD_ISSUE_N(c, op_s2, Pn / 4, brows(b_s2, Pn / 4), brows(b_s2, Pn / 4));
         RAD_ISSUE_N(c, op_c5, Pn / 4, brows(b_s2, Pn / 4), RAD_W(w_c5), cu, valid,
-                    brows(b_s3, Pn / 8), RAD_NONE);
+                    brows(b_s3, Pn / 8), RAD_W(b_c5));
         RAD_ISSUE_N(c, op_c6, Pn / 8, brows(b_s3, Pn / 8), RAD_W(w_c6), cu, valid,
-                    brows(b_s4, Rn), RAD_NONE);
+                    brows(b_s4, Rn), RAD_W(b_c6));
         RAD_ISSUE_N(c, op_s4, Rn, brows(b_s4, Rn), brows(b_s4, Rn));
         RAD_ISSUE_N(c, op_uo, Rn, brows(b_s4, Rn), cu, valid, brows(b_uo, Rn));
         RAD_ISSUE_N(c, op_lin, Rn, brows(b_uo, Rn), RAD_W(w_out), RAD_W(b_out), RAD_NONE,
@@ -942,17 +944,19 @@ struct CrossAttn {
     void step(RadCtx* c, const RadBatch* batch, rad_buf x, const void* mm,
               const int32_t* mm_cu, int64_t mm_rows) const {
         const int64_t T = batch->n_tok;
+        if (mm_rows <= 0 || !mm || !mm_cu) {
+            rad_step_fail(c, "cohereasrv2: decoder cross-attention requires staged audio encoder rows");
+            return;
+        }
         RAD_ISSUE_N(c, op_norm, T, brows(x, T), RAD_W(norm), brows(ch, T));
         RAD_ISSUE_N(c, op_q, T, brows(ch, T), RAD_W(qw), brows(cq, T));
         RAD_ISSUE_N(c, op_qn, T * n_head, brows(cq, T), RAD_W(qn), brows(cq, T));
-        if (mm_rows > 0) {
-            RAD_ISSUE_N(c, op_k, mm_rows, praw2(mm, RAD_BF16, mm_rows, n_embd), RAD_W(kw),
-                        brows(ck, mm_rows));
-            RAD_ISSUE_N(c, op_v, mm_rows, praw2(mm, RAD_BF16, mm_rows, n_embd), RAD_W(vw),
-                        brows(cv, mm_rows));
-            RAD_ISSUE_N(c, op_kn, mm_rows * n_head, brows(ck, mm_rows), RAD_W(kn),
-                        brows(ck, mm_rows));
-        }
+        RAD_ISSUE_N(c, op_k, mm_rows, praw2(mm, RAD_BF16, mm_rows, n_embd), RAD_W(kw),
+                    brows(ck, mm_rows));
+        RAD_ISSUE_N(c, op_v, mm_rows, praw2(mm, RAD_BF16, mm_rows, n_embd), RAD_W(vw),
+                    brows(cv, mm_rows));
+        RAD_ISSUE_N(c, op_kn, mm_rows * n_head, brows(ck, mm_rows), RAD_W(kn),
+                    brows(ck, mm_rows));
         RAD_ISSUE_N(c, op_attn, T, brows(cq, T), brows(ck, mm_rows), brows(cv, mm_rows),
                     praw(batch->cu_seqlens, RAD_I32, batch->n_seq + 1),
                     praw(mm_cu, RAD_I32, batch->n_seq + 1), brows(ca, T));
@@ -998,10 +1002,18 @@ static std::mutex g_declare_mx[MAX_SLOTS];
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    const int slot = rad_build_slot(ctx);
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || slot < 0 || slot >= MAX_SLOTS)
         return RAD_E_INVAL;
-    Model& m = g_model[rad_build_slot(ctx)];
-    std::lock_guard<std::mutex> guard(g_declare_mx[rad_build_slot(ctx)]);
+    if (ctx->world_size > 1) {
+        fprintf(stderr, "radiance: cohereasrv2: tensor parallelism (world_size=%d) is not served\n",
+                ctx->world_size);
+        return RAD_E_UNSUPPORTED;
+    }
+    static thread_local Model probe_model;
+    std::unique_lock<std::mutex> guard(g_declare_mx[slot], std::defer_lock);
+    if (!ctx->shape_probe) guard.lock();
+    Model& m = ctx->shape_probe ? probe_model : g_model[slot];
     m = Model{};
     /* The name pool is LOCAL, not per-slot state. A sizing pass and the real pass are both
      * `declare`, and the server may run them on different threads: with the pool in g_model the
@@ -1030,6 +1042,8 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     fd.n_head_kv = g.n_head_kv;
     fd.head_dim  = g.head_dim;
     m.kv = rad_decl_kv_group(b, nm.f("kv_attn"), &fd);
+    if (!m.kv) return RAD_E_INVAL;
+    g.kv_dtype = rad_dtype_name(fd.dtype);
 
     m.b_x       = decl_b(b, nm.f("x"),        g.act_dtype, {g.max_tok, g.n_embd});
     m.b_h       = decl_b(b, nm.f("h"),        g.act_dtype, {g.max_tok, g.n_embd});
@@ -1064,25 +1078,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                    RAD_INT("vocab_offset", g.vocab_off)),
                         RAD_WEIGHTS(m.w_tok)),
                     {}, {m.b_x});
-
-    m.op_final_norm = rw(b, RAD_OP(b, "rmsnorm",
-                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
-                                        RAD_F64("eps", g.eps), RAD_F64("wadd", 0.0),
-                                        RAD_STR("dtype", g.dtype)),
-                             RAD_WEIGHTS(m.w_out_norm)),
-                         {m.b_x}, {m.b_h});
-    m.op_gather = rw(b, RAD_OP(b, "gather_rows",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                    RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
-                         RAD_NOWEIGHTS),
-                     {m.b_h}, {m.b_hout});
-    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
-                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                    RAD_INT("n_vocab", g.n_vocab),
-                                    RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
-                         RAD_WEIGHTS(m.w_lm_head)),
-                     {m.b_hout}, {m.b_logits});
-
 
     /* The cross-attention's key and value buffers hold every sequence's whole clip, which is what
      * the core stages on a step (BatchBuilder sizes RadBatch::mm_embd the same way). */
@@ -1119,6 +1114,24 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         ms.down = nm.ckpt("%s.layers.%lld.ffn.down_proj.weight", lp, li);
         RAD_ARCH_TRY(lay.mlp.declare(b, nm, g, (int)l, mw, ms));
     }
+
+    m.op_final_norm = rw(b, RAD_OP(b, "rmsnorm",
+                             RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
+                                        RAD_F64("eps", g.eps), RAD_F64("wadd", 0.0),
+                                        RAD_STR("dtype", g.dtype)),
+                             RAD_WEIGHTS(m.w_out_norm)),
+                         {m.b_x}, {m.b_h});
+    m.op_gather = rw(b, RAD_OP(b, "gather_rows",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                    RAD_INT("n", g.n_embd), RAD_STR("dtype", g.dtype)),
+                         RAD_NOWEIGHTS),
+                     {m.b_h}, {m.b_hout});
+    m.op_logits = rw(b, RAD_OP(b, "logits_gemm",
+                         RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                    RAD_INT("n_vocab", g.n_vocab),
+                                    RAD_INT("n_embd", g.n_embd), RAD_STR("dtype", g.dtype)),
+                         RAD_WEIGHTS(m.w_lm_head)),
+                     {m.b_hout}, {m.b_logits});
 
     rad_note(b, "rank %d/%d: %lld decoder layers, n_head=%lld n_head_kv=%lld head_dim=%lld "
                 "n_ff=%lld theta=%g vocab=[%lld,%lld), lm_head tied, every layer cross-attending "

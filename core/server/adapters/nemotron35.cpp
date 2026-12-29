@@ -143,9 +143,11 @@ int nemotron35_format(const json& messages, std::vector<Nemotron35Piece>* pieces
             }
         } else
             return no("system content must be a string or a list of text blocks");
+        if (prefix.find("[IMG]") != std::string::npos)
+            return no("a retrieval system prefix cannot add image placeholders");
         while (!prefix.empty() && prefix.back() == ' ')
             prefix.pop_back();
-        text(prefix + " ");
+        text(escape_special_openers(prefix) + " ");
     }
     const auto& user = messages.back()["content"];
     if (user.is_string())
@@ -180,13 +182,6 @@ int nemotron35_format(const json& messages, std::vector<Nemotron35Piece>* pieces
             }
     } else
         return no("user content must be a string or a list of text and image blocks");
-    bool has_image = false;
-    for (const auto& p : *pieces)
-        has_image |= p.image;
-    if (has_image)
-        for (const auto& p : *pieces)
-            if (!p.image && p.text.find("[IMG]") != std::string::npos)
-                return no("a retrieval system prefix cannot add image placeholders");
     return RAD_OK;
 }
 } // namespace rad::server

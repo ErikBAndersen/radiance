@@ -84,7 +84,7 @@ const RadOpSchema kSchemas[] = {
     { "dflash_couple_propose", kDflashParams, 8, kDflashOperands, 10,
       "DFlash2's candidate walk, sampled: at each step Q = FP64 softmax of (unary + low-rank edge "
       "from the previous token) / q_temp over the best eight in-vocabulary candidates, x~Q at the "
-      "draw's (seed, base, KEY_DRAFT + step + 1), x the next step's predecessor; tokens and "
+      "draw's (seed, base) and round step + 1, x the next step's predecessor; tokens and "
       "state[step][row] written. mode0 rows keep tokens (status 0); a Q that cannot be built or "
       "seq_ids != draw.card takes the walk's argmax (status -1)." },
     { "mtp_trav_verify", kVerifyParams, 3, kTravOperands, 6,
@@ -218,7 +218,10 @@ int rad_mtp_couple_verify_shape(const RadParam* p, int n, int i, RadOpdDesc* out
  * kernels take the row count from operand 0. Dim 0 is narrowed to the live rows before each
  * operand's extent is checked, the wire planes must be eight-byte aligned with an even row stride,
  * and separate storage is part of the contract: an aliased pair would let a write land on a read. */
-int rad_couple_validate(const RadArgs* a, int op, int64_t* M, int64_t* vocab, int64_t* n_cand) {
+namespace {
+
+int couple_validate_impl(const RadArgs* a, int op, int64_t* M, int64_t* vocab, int64_t* n_cand,
+                         uint64_t out_bytes[7]) {
     if (!a || !a->t || (op ? (a->n_t != 5) : (a->n_t < 5 || a->n_t > 7))) return RAD_E_INVAL;
     int rc = couple_geometry(a->p, a->n_p, op, false, M, vocab, n_cand);
     if (rc != RAD_OK) return rc;
@@ -269,7 +272,16 @@ int rad_couple_validate(const RadArgs* a, int op, int64_t* M, int64_t* vocab, in
             if (x < y + bytes[j] && y < x + bytes[i]) return RAD_E_INVAL;
         }
     }
+    if (out_bytes) {
+        for (int i = 0; i < 7; ++i) out_bytes[i] = bytes[i];
+    }
     return RAD_OK;
+}
+
+}  /* namespace */
+
+int rad_couple_validate(const RadArgs* a, int op, int64_t* M, int64_t* vocab, int64_t* n_cand) {
+    return couple_validate_impl(a, op, M, vocab, n_cand, nullptr);
 }
 
 int rad_mtp_couple_propose_args(const RadArgs* a, RadMtpCoupleProposeCall* out) {
@@ -344,14 +356,34 @@ int rad_mtp_trav_verify_args(const RadArgs* a, RadMtpTravCall* out) {
     if (!out || !a || !a->t || a->n_t != 6) return RAD_E_INVAL;
     RadArgs five = *a;
     five.n_t = 5;
-    RadMtpTravCall c{};
-    int rc = rad_mtp_couple_verify_args(&five, &c.v);
+    int64_t M = 0, v = 0, nc = 0;
+    uint64_t bytes[7] = {};
+    int rc = couple_validate_impl(&five, 1, &M, &v, &nc, bytes);
     if (rc != RAD_OK) return rc;
+    RadMtpTravCall c{};
+    c.v.M = M;
+    c.v.vocab = v;
+    c.v.n_cand = nc;
+    c.v.idx    = (const int32_t*)a->t[0].data;
+    c.v.val    = (const float*)a->t[1].data;
+    c.v.params = (const uint32_t*)a->t[2].data;
+    c.v.state  = (const uint32_t*)a->t[3].data;
+    c.v.token  = (int32_t*)a->t[4].data;
+    for (int i = 0; i < 5; ++i) c.v.ld[i] = a->t[i].stride[0];
     const RadTensor& t = a->t[5];
     if (!t.data || (uintptr_t)t.data % 4) return RAD_E_INVAL;
     if (t.dtype != RAD_I32) return RAD_E_DTYPE;
     if (t.rank != 2 || t.shape[0] < c.v.M || t.shape[1] != 2) return RAD_E_SHAPE;
     if (t.stride[1] != 1 || t.stride[0] < 2) return RAD_E_STRIDE;
+    if (c.v.M > 1 && (uint64_t)t.stride[0] > (INT64_MAX / 4 - 2) / (uint64_t)(c.v.M - 1))
+        return RAD_E_SHAPE;
+    const uint64_t topo_bytes = ((uint64_t)(c.v.M - 1) * (uint64_t)t.stride[0] + 2) * 4;
+    const uintptr_t topo_lo = (uintptr_t)t.data;
+    if (topo_lo > UINTPTR_MAX - topo_bytes) return RAD_E_INVAL;
+    for (int i = 0; i < 5; ++i) {
+        const uintptr_t y = (uintptr_t)a->t[i].data;
+        if (topo_lo < y + bytes[i] && y < topo_lo + topo_bytes) return RAD_E_INVAL;
+    }
     c.topo = (const int32_t*)t.data;
     c.ld_topo = t.stride[0];
     *out = c;
@@ -374,7 +406,8 @@ int dflash_geometry(const RadParam* p, int n, bool range, int64_t* M, int64_t* s
     *vocab  = rad_param_geti(p, n, "n_vocab", 0);
     *astr   = rad_param_geti(p, n, "anchor_stride", 1);
     *rounds = rad_param_geti(p, n, "max_rounds", 0);
-    if (*M < 1 || *M > INT32_MAX || *vocab < 1 || *vocab > INT32_MAX || *astr < 1)
+    if (*M < 1 || *M > INT32_MAX || *vocab < 1 || *vocab > INT32_MAX ||
+        *astr < 1 || *astr > INT32_MAX)
         return RAD_E_UNSUPPORTED;
     if (*rounds < 1 || *rounds > RAD_MTP_COUPLE_MAX_ROUNDS || *steps < 1 || *steps > *rounds)
         return RAD_E_UNSUPPORTED;
@@ -395,6 +428,27 @@ bool dense_at_least(const RadTensor& t, uint32_t dtype, int64_t numel) {
     if (!t.data || t.dtype != dtype || t.rank < 1) return false;
     if (!rad_tensor_is_contiguous(&t)) return false;
     return rad_tensor_numel(&t) >= numel;
+}
+
+bool plane2_bytes(const RadTensor& t, int64_t rows, int64_t width, uint64_t elem_bytes,
+                  uint64_t* out) {
+    if (rows < 1 || width < 1 || t.stride[0] < width) return false;
+    if (rows > 1 &&
+        (uint64_t)t.stride[0] > (INT64_MAX / elem_bytes - (uint64_t)width) / (uint64_t)(rows - 1))
+        return false;
+    const uint64_t bytes = ((uint64_t)(rows - 1) * (uint64_t)t.stride[0] + (uint64_t)width) *
+                           elem_bytes;
+    if ((uintptr_t)t.data > UINTPTR_MAX - bytes) return false;
+    *out = bytes;
+    return true;
+}
+
+bool dense_bytes(const RadTensor& t, int64_t numel, uint64_t elem_bytes, uint64_t* out) {
+    if (numel < 1 || (uint64_t)numel > (uint64_t)INT64_MAX / elem_bytes) return false;
+    const uint64_t bytes = (uint64_t)numel * elem_bytes;
+    if ((uintptr_t)t.data > UINTPTR_MAX - bytes) return false;
+    *out = bytes;
+    return true;
 }
 
 }  /* namespace */
@@ -460,12 +514,46 @@ int rad_dflash_couple_args(const RadArgs* a, RadDflashCoupleCall* out) {
     const RadTensor& st = t[9];
     if (!st.data || st.dtype != RAD_U32 || st.rank != 3 || st.shape[0] < steps ||
         st.shape[1] < M || st.shape[2] != (int64_t)RAD_MTP_COUPLE_STATE_WORDS || st.stride[2] != 1 ||
-        st.stride[1] < (int64_t)RAD_MTP_COUPLE_STATE_WORDS || st.stride[0] < st.stride[1] * M)
+        st.stride[1] < (int64_t)RAD_MTP_COUPLE_STATE_WORDS ||
+        st.stride[1] > INT64_MAX / M || st.stride[0] < st.stride[1] * M)
         return RAD_E_SHAPE;
-    /* The wire rows are loaded whole as structs with doubles. */
-    if ((uintptr_t)t[7].data % 8 || c.ld_draw % 2 || (uintptr_t)st.data % 8 || st.stride[0] % 2 ||
+    /* The wire rows are loaded whole as structs with doubles; rank-256 device loads use uint4. */
+    if (((uintptr_t)t[0].data & 3) || ((uintptr_t)t[1].data & 3) ||
+        (t[2].data && ((uintptr_t)t[2].data & 1)) || ((uintptr_t)t[3].data & 3) ||
+        ((uintptr_t)t[4].data & 1) || ((uintptr_t)t[5].data & 1) ||
+        ((uintptr_t)t[6].data & 3) || ((uintptr_t)t[8].data & 3) ||
+        (uintptr_t)t[7].data % 8 || c.ld_draw % 2 || (uintptr_t)st.data % 8 || st.stride[0] % 2 ||
         st.stride[1] % 2)
         return RAD_E_INVAL;
+    if (R == 32 * RAD_DFLASH_EDGE_PARTS && ((uintptr_t)t[5].data & 15) != 0)
+        return RAD_E_INVAL;
+    uint64_t bytes[10] = {};
+    if (!plane2_bytes(t[0], M * steps, K, 4, &bytes[0]) ||
+        !plane2_bytes(t[1], M * steps, K, 4, &bytes[1]) ||
+        (t[2].data && !plane2_bytes(t[2], M * steps, R, 2, &bytes[2])) ||
+        !dense_bytes(t[3], (M - 1) * astr + 1, 4, &bytes[3]) ||
+        !dense_bytes(t[4], v * R, 2, &bytes[4]) ||
+        !dense_bytes(t[5], v * R, 2, &bytes[5]) ||
+        !dense_bytes(t[6], M, 4, &bytes[6]) ||
+        !plane2_bytes(t[7], M, RAD_MTP_COUPLE_DRAW_WORDS, 4, &bytes[7]) ||
+        !plane2_bytes(t[8], M, steps, 4, &bytes[8]))
+        return RAD_E_SHAPE;
+    const uint64_t st_row_span = (uint64_t)(M - 1) * (uint64_t)st.stride[1] +
+                                 (uint64_t)RAD_MTP_COUPLE_STATE_WORDS;
+    if (st_row_span > INT64_MAX / 4 ||
+        (steps > 1 && (uint64_t)st.stride[0] > (INT64_MAX / 4 - st_row_span) / (uint64_t)(steps - 1)))
+        return RAD_E_SHAPE;
+    bytes[9] = ((uint64_t)(steps - 1) * (uint64_t)st.stride[0] + st_row_span) * 4;
+    if ((uintptr_t)st.data > UINTPTR_MAX - bytes[9]) return RAD_E_INVAL;
+    /* Writable operands (`tokens` and `state`) must not alias each other or any read operand. */
+    for (int w = 8; w <= 9; ++w) {
+        const uintptr_t x = (uintptr_t)t[w].data;
+        for (int j = 0; j < 10; ++j) {
+            if (j == w || !t[j].data) continue;
+            const uintptr_t y = (uintptr_t)t[j].data;
+            if (x < y + bytes[j] && y < x + bytes[w]) return RAD_E_INVAL;
+        }
+    }
     c.cand   = (const int32_t*)t[0].data;
     c.unary  = (const float*)t[1].data;
     c.hp     = (const uint16_t*)t[2].data;
@@ -483,16 +571,44 @@ int rad_dflash_couple_args(const RadArgs* a, RadDflashCoupleCall* out) {
 }
 
 RadKernelInfo rad_spechub_row(int i, RadLaunchFn launch) {
+    static const RadConstraint kProposeConstraints[] = {
+        RAD_CGE("M", 1),
+        RAD_CGE("n_vocab", 1),
+        RAD_CGE("round", 1),
+        RAD_CGE("max_rounds", 1),
+        RAD_CLE("max_rounds", RAD_MTP_COUPLE_MAX_ROUNDS),
+    };
+    static const RadConstraint kVerifyConstraints[] = {
+        RAD_CGE("M", 1),
+        RAD_CGE("n_cand", 1),
+        RAD_CGE("n_vocab", 1),
+    };
+    static const RadConstraint kDflashConstraints[] = {
+        RAD_CGE("M", 1),
+        RAD_CGE("steps", 1),
+        RAD_CLE("steps", RAD_MTP_COUPLE_MAX_ROUNDS),
+        RAD_CGE("top_k", 1),
+        RAD_CLE("top_k", RAD_DFLASH_COUPLE_MAX_K),
+        RAD_CGE("rank", RAD_DFLASH_EDGE_PARTS),
+        RAD_CLE("rank", RAD_DFLASH_COUPLE_MAX_R),
+        RAD_CDIV("rank", RAD_DFLASH_EDGE_PARTS),
+        RAD_CGE("n_vocab", 1),
+        RAD_CGE("anchor_stride", 1),
+        RAD_CGE("max_rounds", 1),
+        RAD_CLE("max_rounds", RAD_MTP_COUPLE_MAX_ROUNDS),
+    };
     RadKernelInfo r{};
     if (i == 2) {
         r.name = "spechub_dflash_couple_propose";
         r.op = "dflash_couple_propose";
         r.family = "draft";
         r.computes = "DFlash2's candidate walk with x~Q per step, FP64 softmax of the edge scores";
-        r.shape = "M,steps<=max_rounds<=8,top_k<=32,rank%8==0<=512,n_vocab,anchor_stride";
+        r.shape = "M,steps<=max_rounds<=15,top_k<=32,rank%8==0<=512,n_vocab,anchor_stride";
         r.dtypes = "bf16,f32,i32,u32";
         r.domain = RAD_DOMAIN_DEVICE;
         r.priority = 100;
+        r.constraints = kDflashConstraints;
+        r.n_constraints = (int)(sizeof(kDflashConstraints) / sizeof(kDflashConstraints[0]));
         r.launch = launch;
         r.opd_shape = rad_dflash_couple_shape;
         return r;
@@ -506,6 +622,8 @@ RadKernelInfo rad_spechub_row(int i, RadLaunchFn launch) {
         r.dtypes = "f32,i32,u32";
         r.domain = RAD_DOMAIN_DEVICE;
         r.priority = 100;
+        r.constraints = kVerifyConstraints;
+        r.n_constraints = (int)(sizeof(kVerifyConstraints) / sizeof(kVerifyConstraints[0]));
         r.launch = launch;
         r.opd_shape = rad_mtp_trav_verify_shape;
         return r;
@@ -515,10 +633,13 @@ RadKernelInfo rad_spechub_row(int i, RadLaunchFn launch) {
     r.family = "draft";
     r.computes = i ? "maximal coupling over the surviving target candidates, FP64 P"
                    : "x~Q over the final top8, FP64 T1 softmax";
-    r.shape = i ? "M,n_cand,n_vocab" : "M,n_vocab,round,max_rounds<=8";
+    r.shape = i ? "M,n_cand,n_vocab" : "M,n_vocab,round,max_rounds<=15";
     r.dtypes = "f32,i32,u32";
     r.domain = RAD_DOMAIN_DEVICE;
     r.priority = 100;
+    r.constraints = i ? kVerifyConstraints : kProposeConstraints;
+    r.n_constraints = i ? (int)(sizeof(kVerifyConstraints) / sizeof(kVerifyConstraints[0]))
+                        : (int)(sizeof(kProposeConstraints) / sizeof(kProposeConstraints[0]));
     r.launch = launch;
     r.opd_shape = i ? rad_mtp_couple_verify_shape : rad_mtp_couple_propose_shape;
     return r;

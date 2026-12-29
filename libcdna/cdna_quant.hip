@@ -153,8 +153,15 @@ gated_quant_fp8_kernel(const uint16_t* __restrict__ gu, uint8_t* __restrict__ q,
             if (c < n) {
                 const float g = bf16_to_f32(gur[c]);
                 const float u = bf16_to_f32(gur[n + c]);
-                const float sig = 1.0f / (1.0f + expf(-g));
-                const float prod = (ACT == 0 ? (g * sig) : sig) * u;
+                float a;
+                if constexpr (ACT == 2) {
+                    const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                    a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+                } else {
+                    const float sig = 1.0f / (1.0f + expf(-g));
+                    a = ACT == 0 ? (g * sig) : sig;
+                }
+                const float prod = a * u;
                 const uint16_t pb = f32_to_bf16(prod);
                 if constexpr (HAS_OUT) orw[c] = pb;
                 v = bf16_to_f32(pb);
@@ -302,13 +309,27 @@ gated_had_quant_i8g_kernel(const uint16_t* __restrict__ gu, int8_t* __restrict__
 
         const float g0 = bf16_to_f32(gur[c]);
         const float u0 = bf16_to_f32(gur[n + c]);
-        const float s0 = 1.0f / (1.0f + expf(-g0));
-        const uint16_t p0 = f32_to_bf16((ACT == 0 ? (g0 * s0) : s0) * u0);
+        float a0;
+        if constexpr (ACT == 2) {
+            const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+            a0 = 0.5f * g0 * (1.0f + tanhf(k0 * (g0 + k1 * g0 * g0 * g0)));
+        } else {
+            const float s0 = 1.0f / (1.0f + expf(-g0));
+            a0 = ACT == 0 ? (g0 * s0) : s0;
+        }
+        const uint16_t p0 = f32_to_bf16(a0 * u0);
 
         const float g1 = bf16_to_f32(gur[c + 1]);
         const float u1 = bf16_to_f32(gur[n + c + 1]);
-        const float s1 = 1.0f / (1.0f + expf(-g1));
-        const uint16_t p1 = f32_to_bf16((ACT == 0 ? (g1 * s1) : s1) * u1);
+        float a1;
+        if constexpr (ACT == 2) {
+            const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+            a1 = 0.5f * g1 * (1.0f + tanhf(k0 * (g1 + k1 * g1 * g1 * g1)));
+        } else {
+            const float s1 = 1.0f / (1.0f + expf(-g1));
+            a1 = ACT == 0 ? (g1 * s1) : s1;
+        }
+        const uint16_t p1 = f32_to_bf16(a1 * u1);
 
         if constexpr (HAS_OUT) {
             orw[lc]     = p0;
@@ -447,12 +468,17 @@ extern "C" int cdna_rad_gated_quant_fp8(const RadArgs* a, RadStream stream)
         return CDNA_NO(RAD_E_DTYPE);
     if (Out && Out->dtype != RAD_BF16) return CDNA_NO(RAD_E_DTYPE);
     const bool qi8 = Q->dtype == RAD_I8;
+    if (cdna_geti_or(a, "ue8m0", 0) != 0 ||
+        cdna_getf_or(a, "gate_cap", 0.0) > 0.0 ||
+        cdna_getf_or(a, "up_cap", 0.0) > 0.0)
+        return CDNA_NO(RAD_E_UNSUPPORTED);
 
     const char* act_s = cdna_gets(a, "act");
     int act = 0;
     if (act_s && *act_s) {
-        if      (!std::strcmp(act_s, "silu"))    act = 0;
-        else if (!std::strcmp(act_s, "sigmoid")) act = 1;
+        if      (!std::strcmp(act_s, "silu"))      act = 0;
+        else if (!std::strcmp(act_s, "sigmoid"))   act = 1;
+        else if (!std::strcmp(act_s, "gelu_tanh")) act = 2;
         else return CDNA_NO(RAD_E_UNSUPPORTED);
     }
 
@@ -481,8 +507,9 @@ extern "C" int cdna_rad_gated_quant_fp8(const RadArgs* a, RadStream stream)
                  OUTV ? (uint16_t*)cdna_p(Out) : nullptr, (int)M, (int)n, (int)ng, gu_ld, q_ld,    \
                  s_ld, o_ld)
 #define GQ_I8(ACTV, OUTV) do { if (qi8) GQ_LAUNCH(ACTV, OUTV, true); else GQ_LAUNCH(ACTV, OUTV, false); } while (0)
-    if (act == 0) { if (Out) GQ_I8(0, true); else GQ_I8(0, false); }
-    else          { if (Out) GQ_I8(1, true); else GQ_I8(1, false); }
+    if (act == 0)      { if (Out) GQ_I8(0, true); else GQ_I8(0, false); }
+    else if (act == 1) { if (Out) GQ_I8(1, true); else GQ_I8(1, false); }
+    else               { if (Out) GQ_I8(2, true); else GQ_I8(2, false); }
 #undef GQ_I8
 #undef GQ_LAUNCH
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);
@@ -541,8 +568,9 @@ extern "C" int cdna_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream)
     const char* act_s = cdna_gets(a, "act");
     int act = 0;
     if (act_s && *act_s) {
-        if      (!std::strcmp(act_s, "silu"))    act = 0;
-        else if (!std::strcmp(act_s, "sigmoid")) act = 1;
+        if      (!std::strcmp(act_s, "silu"))      act = 0;
+        else if (!std::strcmp(act_s, "sigmoid"))   act = 1;
+        else if (!std::strcmp(act_s, "gelu_tanh")) act = 2;
         else return CDNA_NO(RAD_E_UNSUPPORTED);
     }
 
@@ -568,11 +596,13 @@ extern "C" int cdna_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream)
                  (const uint16_t*)cdna_p(GU), (int8_t*)cdna_p(Q), (float*)cdna_p(S), \
                  Out ? (uint16_t*)cdna_p(Out) : nullptr, (int)M, (int)n, (int)ng, gu_ld, q_ld, s_ld, o_ld)
     if (group == 128) {
-        if (act == 0) { if (Out) LAUNCH_GHQ(128, 0, true); else LAUNCH_GHQ(128, 0, false); }
-        else          { if (Out) LAUNCH_GHQ(128, 1, true); else LAUNCH_GHQ(128, 1, false); }
+        if (act == 0)      { if (Out) LAUNCH_GHQ(128, 0, true); else LAUNCH_GHQ(128, 0, false); }
+        else if (act == 1) { if (Out) LAUNCH_GHQ(128, 1, true); else LAUNCH_GHQ(128, 1, false); }
+        else               { if (Out) LAUNCH_GHQ(128, 2, true); else LAUNCH_GHQ(128, 2, false); }
     } else {
-        if (act == 0) { if (Out) LAUNCH_GHQ(256, 0, true); else LAUNCH_GHQ(256, 0, false); }
-        else          { if (Out) LAUNCH_GHQ(256, 1, true); else LAUNCH_GHQ(256, 1, false); }
+        if (act == 0)      { if (Out) LAUNCH_GHQ(256, 0, true); else LAUNCH_GHQ(256, 0, false); }
+        else if (act == 1) { if (Out) LAUNCH_GHQ(256, 1, true); else LAUNCH_GHQ(256, 1, false); }
+        else               { if (Out) LAUNCH_GHQ(256, 2, true); else LAUNCH_GHQ(256, 2, false); }
     }
 #undef LAUNCH_GHQ
     return hipGetLastError() == hipSuccess ? RAD_OK : CDNA_NO(RAD_E_DEVICE);

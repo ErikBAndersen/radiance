@@ -147,12 +147,7 @@ __global__ __launch_bounds__(WM * WN * 32, 8) void r4d_gemm_w4a8_prefill_kernel(
     }
   };
   auto bar = [&]() {
-    // The release fence makes commit's LDS stores land before the signal. Unlike
-    // __syncthreads(), s_barrier_signal emits no s_wait_dscnt, so without the fence other
-    // waves would read the previous k block's LDS contents.
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
-    __builtin_amdgcn_s_barrier_signal(-1);
-    __builtin_amdgcn_s_barrier_wait(-1);
+    lds_barrier();
   };
 
   issue(0);

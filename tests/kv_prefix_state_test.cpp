@@ -17,7 +17,6 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -261,8 +260,8 @@ TEST(real_kv_and_prefix_cache_preserve_pool_and_active_chain_invariants_under_pr
     CHECK_EQ(rig.kv.free_checkpoint_slots(), rig.kv.checkpoint_slots());
 }
 
-/* Regression for ea03f049: saving a prefix cache with session ID 1, loading into a fresh
- * process/rig, and then allocating fresh session ID 1 must NEVER collide or corrupt state. */
+/* Saving a prefix cache with session ID 1, loading into a fresh process/rig, and then allocating
+ * fresh session ID 1 must never collide or corrupt state. */
 TEST(prefix_cache_save_reload_avoids_session_id_collision_with_fresh_sid_1) {
     const std::string path = radtest::tmp_path("kv_state_sid_collision.pcs");
 

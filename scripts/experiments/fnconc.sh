@@ -12,7 +12,7 @@
 # Decoders use ignore_eos so their length is fixed: one that stopped early would leave the
 # contended window with fewer streams than the alone window, hiding the cost.
 #
-#   P=8100 C=4 DEC=300 PROMPT=24000 scripts/fnconc.sh
+#   P=8100 C=4 DEC=300 PROMPT=24000 scripts/experiments/fnconc.sh
 #
 # Reports, per arm: the decoders' wall alone, their wall with the prefill landing beside them,
 # and the prefill's own wall.

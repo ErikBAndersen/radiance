@@ -136,7 +136,7 @@ struct Model {
 
     /* ---- the language model */
     rad_weight w_tok = 0, w_norm = 0, w_head = 0;
-    rad_op  op_embed = 0, op_norm = 0;
+    rad_op  op_embed = 0;
     rad_buf b_x = 0, b_q = 0, b_k = 0, b_v = 0, b_h2 = 0, b_gu = 0, b_last = 0;
     ActQ  a_h{}, a_attn{}, a_ffn{};
     std::vector<LmLayer> lm;
@@ -151,7 +151,7 @@ struct Model {
     rad_op  op_hsel = 0, op_sem = 0, op_status = 0, op_iota[kCodes] = {};
     rad_op  op_mix = 0, op_fb = 0, op_store = 0, op_plast = 0, op_pnorm = 0;
     rad_weight w_dproj = 0, w_dpos = 0, w_dnorm = 0, w_dheads = 0, w_demb = 0;
-    rad_op  op_dproj[kCodes] = {}, op_dscat = 0, op_dgather = 0;
+    rad_op  op_dzero = 0, op_dproj[kCodes] = {}, op_dscat = 0, op_dgather = 0;
     rad_op  op_dnorm = 0, op_dhead = 0, op_dsamp[kCodes] = {}, op_demb[kCodes] = {};
     rad_buf b_dseq = 0, b_dx = 0, b_dq = 0, b_dk = 0, b_dv = 0, b_dh2 = 0, b_dgu = 0;
     rad_buf b_dsel = 0, b_drow = 0, b_dlog = 0, b_demb = 0, b_dcu = 0;
@@ -305,7 +305,7 @@ static void step_qwen3_layer(RadCtx* c, const Model& m, const Geom& g, const LmL
                              const ActQ& aattn, rad_buf h2, rad_buf gu, const ActQ& affn,
                              const RadOperand& cu) {
     const int layer = (int)(&L - (L.op_kv ? m.lm.data() : m.dep.data()));
-    RAD_ISSUE(c, L.op_n1, brows(x_in, T), RAD_W(L.w_n1), brows(ah.x, T));
+    RAD_ISSUE_N(c, L.op_n1, T, brows(x_in, T), RAD_W(L.w_n1), brows(ah.x, T));
     L.q_h.step(c, T);
     L.q.step(c, ah, bq, T);
     L.k.step(c, ah, bk, T);
@@ -314,8 +314,8 @@ static void step_qwen3_layer(RadCtx* c, const Model& m, const Geom& g, const LmL
         const RadOperand pos = praw(batch->positions, RAD_I32, T);
         RAD_ISSUE_N(c, L.op_qn, T * g.n_head, brows(bq, T), RAD_W(L.w_qn), brows(bq, T));
         RAD_ISSUE_N(c, L.op_kn, T * g.n_head_kv, brows(bk, T), RAD_W(L.w_kn), brows(bk, T));
-        RAD_ISSUE(c, L.op_rq, brows(bq, T), pos);
-        RAD_ISSUE(c, L.op_rk, brows(bk, T), pos);
+        RAD_ISSUE_N(c, L.op_rq, T, brows(bq, T), pos);
+        RAD_ISSUE_N(c, L.op_rk, T, brows(bk, T), pos);
     }
     if (L.op_kv) {
         const RadKVGroupBatch* kvb = kv_batch(batch, m.kv);
@@ -341,14 +341,14 @@ static void step_qwen3_layer(RadCtx* c, const Model& m, const Geom& g, const LmL
     L.q_attn.step(c, T);
     L.o.step(c, aattn, h2, T);
     if (L.op_ar1) RAD_ISSUE_N(c, L.op_ar1, T * g.n_embd, brows(h2, T), RAD_NONE);
-    RAD_ISSUE(c, L.op_add1, brows(x_in, T), brows(h2, T), brows(x, T));
-    RAD_ISSUE(c, L.op_n2, brows(x, T), RAD_W(L.w_n2), brows(ah.x, T));
+    RAD_ISSUE_N(c, L.op_add1, T, brows(x_in, T), brows(h2, T), brows(x, T));
+    RAD_ISSUE_N(c, L.op_n2, T, brows(x, T), RAD_W(L.w_n2), brows(ah.x, T));
     L.q_h2.step(c, T);
     L.gate_up.step(c, ah, gu, T);
     L.gq.step(c, gu, T);
     L.down.step(c, affn, h2, T);
     if (L.op_ar2) RAD_ISSUE_N(c, L.op_ar2, T * g.n_embd, brows(h2, T), RAD_NONE);
-    RAD_ISSUE(c, L.op_add2, brows(x, T), brows(h2, T), brows(x, T));
+    RAD_ISSUE_N(c, L.op_add2, T, brows(x, T), brows(h2, T), brows(x, T));
 }
 
 static int declare_lm(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx, Model& m) {
@@ -410,7 +410,6 @@ static int declare_lm(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx
     RAD_ARCH_TRY(map_copy(b, nm.f("lm.norm.weight"), "model.norm.weight"));
     m.w_norm = decl_w(b, nm.f("lm.norm.weight"), RAD_F32, { g.n_embd }, RAD_ACCESS_PER_TOKEN,
                       RAD_SHARD_NONE, grp_model());
-    m.op_norm = norm_op(b, T, g.n_embd, g.eps, m.w_norm, m.b_x, m.b_last);
 
     /* The head over the rows a frame can be: the semantic codes, then the end of the song. */
     RAD_ARCH_TRY(map_rows(b, nm.f("lm.head.weight"),
@@ -514,14 +513,42 @@ static int declare_frame(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     m.a_dffn.x = decl_b(b, nm.f("dep.ffn"), RAD_BF16, { R, gd.n_ff });
     RAD_ARCH_TRY(m.a_dffn.declare_qs(b, nm, gd, "dep.ffn", gd.n_ff, R));
     m.b_dcu = decl_b(b, nm.f("dep.cu"), RAD_I32, { S + 1 });
-    m.op_dcu = rw(b, RAD_OP(b, "cu_repeat",
-                            RAD_PARAMS(RAD_RANGE("M", 1, S + 1), RAD_INT("mult", kCodes)),
-                            RAD_NOWEIGHTS),
-                  {}, { m.b_dcu });
     m.b_dsel = decl_b(b, nm.f("dep.sel"), RAD_BF16, { S, D });
     m.b_drow = decl_b(b, nm.f("dep.row"), RAD_BF16, { S, D });
     m.b_dlog = decl_b(b, nm.f("dep.log"), RAD_BF16, { S, kResCodes });
     m.b_demb = decl_b(b, nm.f("dep.emb"), RAD_BF16, { S, D });
+
+    /* A code's embedding: position 1 reads the language model's table at the semantic code,
+     * position p > 1 the residual table at code p - 1's block. */
+    auto embed1 = [&](rad_weight t, int64_t off) {
+        return rw(b, RAD_OP(b, "rvq_embed",
+                            RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n_embd", D), RAD_INT("n_codes", 1),
+                                       RAD_INT("vocab", kResCodes), RAD_INT("off0", off),
+                                       RAD_F64("scale", 1.0), RAD_STR("dtype", "bf16")),
+                            RAD_WEIGHTS(t, m.w_demb)),
+                  { m.b_codes }, { m.b_demb });
+    };
+    auto dproj = [&](rad_buf src) {
+        return rw(b, RAD_OP(b, "gemm_nt_bias",
+                            RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("N", D), RAD_INT("K", D),
+                                       RAD_STR("dtype", "bf16")),
+                            RAD_WEIGHTS(m.w_dproj, m.w_dpos)),
+                  { src }, { m.b_drow });
+    };
+    /* Seed positions 0 and 1 before the depth layers so b_dseq, b_dcu, b_drow, and b_demb are
+     * declared in issue order before the depth transformer runs. */
+    m.op_dzero = rw(b, RAD_OP(b, "fill",
+                              RAD_PARAMS(RAD_RANGE("M", 1, R), RAD_INT("n", D),
+                                         RAD_STR("dtype", "bf16"), RAD_F64("value", 0.0)),
+                              RAD_NOWEIGHTS),
+                    {}, { m.b_dseq });
+    m.op_dproj[0] = dproj(m.b_planes);
+    m.op_demb[1] = embed1(m.w_tok, kCodeOffset);
+    m.op_dproj[1] = dproj(m.b_demb);
+    m.op_dcu = rw(b, RAD_OP(b, "cu_repeat",
+                            RAD_PARAMS(RAD_RANGE("M", 1, S + 1), RAD_INT("mult", kCodes)),
+                            RAD_NOWEIGHTS),
+                  {}, { m.b_dcu });
 
     m.dep.resize((size_t)gd.n_layer);
     for (int64_t l = 0; l < gd.n_layer; ++l)
@@ -535,34 +562,20 @@ static int declare_frame(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     /* Each layer's attention also reads the frame's sequence offsets. */
     for (const LmLayer& L : m.dep) RAD_ARCH_TRY(rad_op_reads(b, L.op_attn, &m.b_dcu, 1));
 
-    /* A depth position's input row: projection plus the position's embedding (one bias row of the
-     * table), scattered to the position in every sequence. */
-    for (int p = 0; p < kCodes; ++p)
-        m.op_dproj[p] = rw(b, RAD_OP(b, "gemm_nt_bias",
-                                     RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("N", D), RAD_INT("K", D),
-                                                RAD_STR("dtype", "bf16")),
-                                     RAD_WEIGHTS(m.w_dproj, m.w_dpos)),
-                           { m.b_demb }, { m.b_drow });
-    m.op_dscat = rw(b, RAD_OP(b, "scatter_rows",
-                              RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", D), RAD_STR("dtype", "bf16")),
-                              RAD_NOWEIGHTS),
-                    { m.b_drow, m.b_idx }, { m.b_dseq });
     m.op_dgather = rows_op(b, "gather_rows", S, D, { m.b_dx, m.b_idx }, { m.b_dsel });
     m.op_dnorm = norm_op(b, S, D, gd.eps, m.w_dnorm, m.b_dsel, m.b_planes);
     m.op_dhead = gemm_op(b, S, kResCodes, D, m.w_dheads, m.b_planes, m.b_dlog);
     for (int p = 1; p < kCodes; ++p) m.op_dsamp[p] = sampler(kResCodes, p, 0, m.b_dlog);
-    /* A code's embedding: position 1 reads the language model's table at the semantic code,
-     * position p > 1 the residual table at code p - 1's block. */
-    auto embed1 = [&](rad_weight t, int64_t off) {
-        return rw(b, RAD_OP(b, "rvq_embed",
-                            RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n_embd", D), RAD_INT("n_codes", 1),
-                                       RAD_INT("vocab", kResCodes), RAD_INT("off0", off),
-                                       RAD_F64("scale", 1.0), RAD_STR("dtype", "bf16")),
-                            RAD_WEIGHTS(t, m.w_demb)),
-                  { m.b_codes }, { m.b_demb });
-    };
-    m.op_demb[1] = embed1(m.w_tok, kCodeOffset);
-    for (int p = 2; p < kCodes; ++p) m.op_demb[p] = embed1(m.w_demb, (int64_t)(p - 2) * kResCodes);
+    for (int p = 2; p < kCodes; ++p) {
+        m.op_demb[p] = embed1(m.w_demb, (int64_t)(p - 2) * kResCodes);
+        m.op_dproj[p] = dproj(m.b_demb);
+    }
+    /* Closing op of the depth loop: reads b_dcu, b_dseq, and b_idx so loop-carried state stays
+     * live across all iterations of the depth decoder. */
+    m.op_dscat = rw(b, RAD_OP(b, "scatter_rows",
+                              RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", D), RAD_STR("dtype", "bf16")),
+                              RAD_NOWEIGHTS),
+                    { m.b_drow, m.b_idx, m.b_dseq, m.b_dcu }, { m.b_dseq });
 
     /* ---- the frame's conditioning row, and the next input of the language model */
     m.w_mixl = wcopy(b, nm, nm.f("cond.mix.logits"), "condition_encoder.layer_weight_logits", RAD_F32,
@@ -591,8 +604,10 @@ static int declare_frame(RadBuilder* b, const RadModelMeta* meta, Model& m) {
                               RAD_PARAMS(RAD_RANGE("M", 1, S), RAD_INT("n", D), RAD_STR("dtype", "bf16")),
                               RAD_NOWEIGHTS),
                     { m.b_last }, { m.b_hid });
-    return m.w_dproj && m.w_dpos && m.w_dheads && m.w_demb && m.w_mixl && m.w_mixs ? RAD_OK
-                                                                                  : RAD_E_INVAL;
+    return m.w_dproj && m.w_dpos && m.w_dheads && m.w_demb && m.w_mixl && m.w_mixs &&
+                   m.op_dzero && m.op_dscat
+               ? RAD_OK
+               : RAD_E_INVAL;
 }
 
 /* ================================================================== the window */
@@ -604,9 +619,9 @@ static int declare_window(RadBuilder* b, const RadModelMeta* meta, Model& m) {
     const int64_t Dc = rad_meta_geti(meta, "transformer.condition_dim", 2048);
     m.C = C;
     m.Dc = Dc;
-    const int64_t T = gt.max_tok;
 
     gt = m.gl;
+    const int64_t T = gt.max_tok;
     gt.n_layer = rad_meta_geti(meta, "transformer.num_layers", 36);
     gt.head_dim = rad_meta_geti(meta, "transformer.attention_head_dim", 64);
     gt.n_head_all = rad_meta_geti(meta, "transformer.num_attention_heads", 32);
@@ -947,7 +962,8 @@ static int check_format(const RadModelMeta* meta) {
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
     Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};
@@ -956,7 +972,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     RAD_ARCH_TRY(geom_from(m.gl, meta, ctx, "bf16", RAD_BF16));
     m.lanes = std::min<int64_t>(kMaxLanes, std::max<int64_t>(1, ctx->max_seqs / 2));
     m.S = 2 * m.lanes;
-    m.gt.max_tok = m.gl.max_tok;
     if (m.gl.max_tok < 2 * (1 + (int64_t)kWinLat)) {
         fprintf(stderr, "radiance: minimaxmusic3: a pass carries %lld rows; a window's step needs "
                         "%lld\n", (long long)m.gl.max_tok, (long long)(2 * (1 + kWinLat)));
@@ -1064,9 +1079,10 @@ static void step_frame(RadCtx* c, const RadBatch* batch, const Model& m) {
                 RAD_NONE, RAD_NONE);
     RAD_ISSUE_N(c, m.op_status, n, codes_s(0), lanes, brows(m.b_status, m.lanes));
 
-    /* 2. the depth decoder's sequence: the hidden state at position 0, the semantic code's
-     * embedding at 1, then a code a step. */
+    /* 2. the depth decoder's sequence: zero-init before filling positions 0 and 1,
+     * then one code a step. */
     auto pos_row = [&](int p) { RadOperand o = RAD_W(m.w_dpos); o.offset = (int64_t)p * D; o.rows = 1; return o; };
+    RAD_ISSUE_N(c, m.op_dzero, R, brows(m.b_dseq, R));
     RAD_ISSUE_N(c, m.op_dproj[0], S, plane(0), RAD_W(m.w_dproj), pos_row(0), RAD_NONE,
                 brows(m.b_drow, S));
     RAD_ISSUE_N(c, m.op_dscat, S, brows(m.b_drow, S), idx_s(0), brows(m.b_dseq, R));

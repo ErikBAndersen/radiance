@@ -255,7 +255,13 @@ static std::string adapter_sha256(const std::string& path) {
         hs.todo.push_back(path);
         if (!hs.running) {
             hs.running = true;
-            std::thread(hash_queued).detach();
+            try {
+                std::thread(hash_queued).detach();
+            } catch (...) {
+                hs.running = false;
+                hs.todo.pop_back();
+                hs.queued.erase(path);
+            }
         }
     }
     return {};

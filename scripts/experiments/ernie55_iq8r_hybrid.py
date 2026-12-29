@@ -3,7 +3,7 @@
 paired with symlinked MXFP4 routed expert shards (and config/tokenizer) from the official release.
 
 Usage:
-    python3 scripts/ernie55_iq8r_hybrid.py <official_mxfp4_dir> <bf16_dir> <out_hybrid_dir>
+    python3 scripts/experiments/ernie55_iq8r_hybrid.py <official_mxfp4_dir> <bf16_dir> <out_hybrid_dir>
 """
 import argparse
 import collections
@@ -64,8 +64,6 @@ def main():
     for k in trunk:
         new_wm[k] = "model-trunk-bf16.safetensors"
         new_wm.pop(k + "_scale_inv", None)
-        if k.endswith(".weight"):
-            new_wm.pop(k.replace(".weight", ".weight_scale_inv"), None)
     idx = {"metadata": oi.get("metadata", {}), "weight_map": new_wm}
     with open(os.path.join(out_dir, "model.safetensors.index.json"), "w") as f:
         json.dump(idx, f)

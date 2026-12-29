@@ -216,11 +216,11 @@ static const RadConstraint cGemmQFp8a16[] = {
     C_GE("M", 1), C_LE("M", 8), C_DIV("K", 128), C_GE("N", 1)
 };
 static const RadConstraint cGemmQFp8a8M16[] = {
-    C_IN("dtype", "fp8a8 fp8a8f32"), C_EQ("group", CDNA_FP8_BLOCK),
+    C_IN("dtype", "fp8a8"), C_EQ("group", CDNA_FP8_BLOCK),
     C_GE("M", 1), C_LE("M", 16), C_DIV("K", 128), C_GE("N", 1)
 };
 static const RadConstraint cGemmQFp8a8Tiled[] = {
-    C_IN("dtype", "fp8a8 fp8a8f32"), C_EQ("group", CDNA_FP8_BLOCK),
+    C_IN("dtype", "fp8a8"), C_EQ("group", CDNA_FP8_BLOCK),
     C_GE("M", 17), C_DIV("K", 128), C_GE("N", 1)
 };
 

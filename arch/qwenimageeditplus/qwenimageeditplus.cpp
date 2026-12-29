@@ -246,7 +246,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m, const R
     Geom gq = g;
     gq.max_tok = T;
     auto decl_probe = [&](const char* suffix, std::initializer_list<int64_t> shp) {
-        const char* full = nm.f(suffix);
+        const char* full = nm.f("%s", suffix);
         return decl_b(b, full, RAD_BF16, shp,
                       probe_buf_wants(full) ? RAD_BUF_PERSIST : RAD_BUF_TRANSIENT);
     };
@@ -318,6 +318,7 @@ static int declare_te(RadBuilder* b, const RadModelMeta* meta, Model& m, const R
 
         L.op_n1 = dit_rmsnorm(b, T, D, g.eps, L.w_n1, m.b_tx, m.a_th.x);
         RAD_ARCH_TRY(L.q_h.declare(b, gq, m.a_th, D));
+        if (l == 0) L.qkv = m.te_qkv0;
         L.qkv.access = acc;
         RAD_ARCH_TRY(L.qkv.declare(b, nm, g, nm.f("te.blk.%d.attn_qkv", li), q_dim + 2 * kv_dim, D,
                                    RAD_SHARD_ROW, grp_layer(grp),
@@ -669,6 +670,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m, const 
             }
             RAD_ARCH_TRY(st.a_hm.declare_pair(b, nm, gs, nm.f("%s.%s_hm", dn, sn.tag), D, Ts,
                                               m.dit_i8, m.dit_g8, "had_quant_act_i8g"));
+            if (m.dit_norm_i8 && !st.a_hm.q8_fed) return RAD_E_INVAL;
             st.t_qkv    = decl_b(b, nm.f("%s.%s_qkv", dn, sn.tag), RAD_BF16, { Ts, 3 * qd });
             st.a_attn.x = decl_b(b, nm.f("%s.%s_attn", dn, sn.tag), RAD_BF16, { Ts, qd });
             RAD_ARCH_TRY(st.a_attn.declare_pair(b, nm, gs, nm.f("%s.%s_attn", dn, sn.tag), qd, Ts,
@@ -684,6 +686,7 @@ static int declare_dit(RadBuilder* b, const RadModelMeta* meta, Model& m, const 
                                     cu_buf, m.b_stream_h[si], st.a_hm, colmap);
             if (!m.dit_norm_i8) RAD_ARCH_TRY(st.q_n1.declare(b, gs, st.a_hm, D));
 
+            if (l == 0 && si == 0) st.qkv = m.dit_qkv0;
             st.qkv.access = acc_tok;
             RAD_ARCH_TRY(st.qkv.declare(b, nm, gs, nm.f("%s.%s_qkv", dn, sn.tag), 3 * qd, D,
                                         RAD_SHARD_ROW, grp_layer(grp),
@@ -827,7 +830,7 @@ static int declare_decoder(RadBuilder* b, const RadModelMeta* meta, Model& m) {
 /* ================================================================== declare */
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx || ctx->max_seqs <= 0 || ctx->rank < 0 ||
-        ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+        ctx->rank >= MAX_RANKS || rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
 
     Model& m = g_model[rad_build_slot(ctx)];

@@ -93,8 +93,9 @@ struct Model {
     int64_t side = 320, conv_in = 0;   /* conv_in: IS-Net's stem width, 0 for U^2-Net */
     int64_t mid[kStageCount] = {}, out[kStageCount] = {};
     int64_t sz[kLevels] = {};
-    int64_t kmax = 0, midmax = 0, outmax = 0;
-    rad_buf b_xn = 0, b_col = 0, b_geom = 0, b_out = 0;
+    int64_t midmax = 0, outmax = 0;
+    size_t  n_col = 0;
+    rad_buf b_xn = 0, b_geom = 0, b_out = 0;
     rad_buf enc[kLevels] = {}, dec[kLevels] = {}, tmp[kLevels] = {}, pool[kLevels] = {};
     rad_buf H[kLevels] = {}, Q[kLevels] = {}, D[kLevels] = {}, U[kLevels] = {};
     rad_buf b_side = 0, b_sideup = 0, b_cat6 = 0, b_d0 = 0;
@@ -176,7 +177,10 @@ static int conv(RadBuilder* b, Model& m, const char* wname, const Map& a, const 
                                    grp_layer(0));
     if (!w || !bias) return RAD_E_INVAL;
     Opd A = raw(a.b, RAD_BF16, P, K);
+    rad_buf col_buf = 0;
     if (k > 1) {
+        col_buf = decl_b(b, nm.f("col.%zu", m.n_col++), RAD_BF16, { P, K });
+        if (!col_buf) return RAD_E_INVAL;
         int64_t c0 = 0;
         for (const Map* x : { &a, c }) {
             if (!x) continue;
@@ -187,20 +191,21 @@ static int conv(RadBuilder* b, Model& m, const char* wname, const Map& a, const 
                                                 RAD_STR("dtype", "bf16"), RAD_INT("dil", dil)),
                                      RAD_NOWEIGHTS);
             if (!op) return RAD_E_INVAL;
-            rw(b, op, { x->b }, { m.b_col });
-            record(m, op, P, { img(*x), col(m.b_col, c0, x->ch * k * k, P) });
+            rw(b, op, { x->b }, { col_buf });
+            record(m, op, P, { img(*x), col(col_buf, c0, x->ch * k * k, P) });
             c0 += x->ch * k * k;
         }
-        A = col(m.b_col, 0, K, P);
+        A = col(col_buf, 0, K, P);
     } else if (c || stride != 1) {
         return RAD_E_INVAL;   /* a 1x1 convolution reads one dense map */
     }
+    if (relu && y_cols) return RAD_E_INVAL;
     const rad_op g = RAD_OP(b, "gemm_nt_bias",
                             RAD_PARAMS(RAD_RANGE("M", 1, P), RAD_INT("N", N), RAD_INT("K", K),
                                        RAD_STR("dtype", "bf16"), RAD_STR("act", "none")),
                             RAD_WEIGHTS(w, bias));
     if (!g) return RAD_E_INVAL;
-    rw(b, g, { k > 1 ? m.b_col : a.b }, { y });
+    rw(b, g, { k > 1 ? col_buf : a.b }, { y });
     const Opd Y = y_cols ? col(y, y0, N, P) : raw(y, RAD_BF16, P, N);
     record(m, g, P, { A, wgt(w), wgt(bias), none(), Y });
     if (relu) {
@@ -331,7 +336,8 @@ static rad_op const_op(RadBuilder* b, const std::vector<int64_t>& v, rad_buf y) 
 }
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
-    if (!b || !meta || !ctx || ctx->rank < 0 || rad_build_slot(ctx) >= RAD_MAX_SLOTS)
+    if (!b || !meta || !ctx || ctx->rank < 0 || rad_build_slot(ctx) < 0 ||
+        rad_build_slot(ctx) >= RAD_MAX_SLOTS)
         return RAD_E_INVAL;
     Model& m = g_model[rad_build_slot(ctx)];
     m = Model{};
@@ -367,31 +373,54 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                 (long long)m.side, (int)(kLevels - 1) + (m.conv_in ? 1 : 0));
         return RAD_E_UNSUPPORTED;
     }
-    /* The widest im2col: each stage's rebnconvin and its decoder's concatenations. */
-    for (int i = 0; i < kStageCount; ++i) {
-        const int64_t in = i == 0 ? (m.conv_in ? m.conv_in : 3) : i < 6 ? m.out[i - 1] : m.out[i - 1] + m.out[10 - i];
-        m.kmax = std::max({ m.kmax, in * 9, 2 * m.mid[i] * 9, m.out[i] * 9 });
+    /* Size each RSU-internal slot by the maximum elements any stage writes into it, and each
+     * inter-stage feature map by its exact level resolution and channel count. */
+    int64_t enc_el[kLevels] = {}, tmp_el[kLevels] = {}, pool_el[kLevels] = {};
+    for (int si = 0; si < kStageCount; ++si) {
+        const StageDef& S = kStages[si];
+        const int64_t D = S.depth;
+        auto lv = [&](int64_t j) { return S.flat ? S.level : S.level + j; };
+        tmp_el[0] = std::max(tmp_el[0], m.sz[lv(0)] * m.sz[lv(0)] * m.out[si]);
+        for (int64_t j = 0; j < D - 1; ++j) {
+            const int64_t el = m.sz[lv(j)] * m.sz[lv(j)] * m.mid[si];
+            enc_el[j] = std::max(enc_el[j], el);
+            if (!S.flat && j > 0) {
+                pool_el[j] = std::max(pool_el[j], el);
+                tmp_el[j] = std::max(tmp_el[j], el);
+            }
+        }
     }
-    const int64_t wide = std::max(m.midmax, m.outmax);
     Names& nm = m.nm;
-    const int64_t P0 = m.side * m.side, F0 = m.sz[0] * m.sz[0];
+    const int64_t P0 = m.side * m.side;
     auto pb = [&](const char* name, uint32_t dt, int64_t r, int64_t c) {
         return decl_b(b, nm.f("%s", name), dt, { r, c });
     };
     m.b_xn = pb("xn", RAD_BF16, P0, 3);
-    m.b_col = pb("col", RAD_BF16, F0, std::max<int64_t>(m.kmax, 27));
     for (int l = 0; l < kLevels; ++l) {
         const int64_t P = m.sz[l] * m.sz[l];
         char t[32];
-        std::snprintf(t, sizeof t, "enc%d", l);   m.enc[l] = pb(t, RAD_BF16, P, m.midmax);
-        std::snprintf(t, sizeof t, "dec%d", l);   m.dec[l] = pb(t, RAD_BF16, P, m.midmax);
-        std::snprintf(t, sizeof t, "tmp%d", l);   m.tmp[l] = pb(t, RAD_BF16, P, wide);
-        std::snprintf(t, sizeof t, "pool%d", l);  m.pool[l] = pb(t, RAD_BF16, P, m.midmax);
-        std::snprintf(t, sizeof t, "hx%d", l);    m.H[l] = pb(t, RAD_BF16, P, m.outmax);
-        std::snprintf(t, sizeof t, "hxp%d", l);
-        m.Q[l] = pb(t, RAD_BF16, P, std::max(m.outmax, m.conv_in));   /* hxp0: conv_in's */
-        std::snprintf(t, sizeof t, "hxd%d", l);   m.D[l] = pb(t, RAD_BF16, P, m.outmax);
-        std::snprintf(t, sizeof t, "hxup%d", l);  m.U[l] = pb(t, RAD_BF16, P, m.outmax);
+        if (enc_el[l] > 0) {
+            std::snprintf(t, sizeof t, "enc%d", l);   m.enc[l] = pb(t, RAD_BF16, enc_el[l], 1);
+            std::snprintf(t, sizeof t, "dec%d", l);   m.dec[l] = pb(t, RAD_BF16, enc_el[l], 1);
+        }
+        if (tmp_el[l] > 0) {
+            std::snprintf(t, sizeof t, "tmp%d", l);   m.tmp[l] = pb(t, RAD_BF16, tmp_el[l], 1);
+        }
+        if (pool_el[l] > 0) {
+            std::snprintf(t, sizeof t, "pool%d", l);  m.pool[l] = pb(t, RAD_BF16, pool_el[l], 1);
+        }
+        std::snprintf(t, sizeof t, "hx%d", l);    m.H[l] = pb(t, RAD_BF16, P, m.out[l]);
+        if (l == 0) {
+            if (m.conv_in > 0) m.Q[0] = pb("hxp0", RAD_BF16, P, m.conv_in);
+        } else {
+            std::snprintf(t, sizeof t, "hxp%d", l);
+            m.Q[l] = pb(t, RAD_BF16, P, m.out[l - 1]);
+        }
+        if (l < kLevels - 1) {
+            std::snprintf(t, sizeof t, "hxd%d", l);  m.D[l] = pb(t, RAD_BF16, P, m.out[10 - l]);
+            std::snprintf(t, sizeof t, "hxup%d", l);
+            m.U[l] = pb(t, RAD_BF16, P, l == kLevels - 2 ? m.out[5] : m.out[9 - l]);
+        }
     }
     m.b_side = pb("side", RAD_BF16, m.sz[m.conv_in ? 0 : 1] * m.sz[m.conv_in ? 0 : 1], kSidePad);
     m.b_sideup = pb("side_up", RAD_BF16, P0, kSidePad);
@@ -539,24 +568,28 @@ static void step(RadCtx* c, const RadBatch* batch) {
         rad_step_fail(c, "u2net: a filter pass of another size than declared");
         return;
     }
-    std::vector<RadOperand> o;
+    RadOperand o[8];
     for (const Call& k : m.calls) {
-        o.clear();
+        if (k.o.size() > 8) {
+            rad_step_fail(c, "u2net: call exceeds operand capacity");
+            return;
+        }
+        int no = 0;
         for (const Opd& p : k.o) {
             switch (p.kind) {
             case Opd::Raw:
-                o.push_back(RAD_P_T2(rad_buf_ptr(c, p.b), p.dt, p.rows, p.cols));
+                o[no++] = RAD_P_T2(rad_buf_ptr(c, p.b), p.dt, p.rows, p.cols);
                 break;
             case Opd::Pixels:
-                o.push_back(RAD_P_T2(F->pixels, RAD_F32, p.rows, p.cols));
+                o[no++] = RAD_P_T2(F->pixels, RAD_F32, p.rows, p.cols);
                 break;
-            case Opd::Col:    o.push_back(bcol(p.b, p.first, p.cols, p.rows)); break;
-            case Opd::Rows:   o.push_back(brow_slice(p.b, p.first, p.rows, 1)); break;
-            case Opd::Weight: o.push_back(RAD_W(p.w)); break;
-            case Opd::None:   o.push_back(RAD_NONE); break;
+            case Opd::Col:    o[no++] = bcol(p.b, p.first, p.cols, p.rows); break;
+            case Opd::Rows:   o[no++] = brow_slice(p.b, p.first, p.rows, 1); break;
+            case Opd::Weight: o[no++] = RAD_W(p.w); break;
+            case Opd::None:   o[no++] = RAD_NONE; break;
             }
         }
-        rad_issue(c, k.op, o.data(), (int)o.size(), k.n);
+        rad_issue(c, k.op, o, no, k.n);
     }
 }
 

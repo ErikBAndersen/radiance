@@ -411,7 +411,17 @@ struct DsScoreArgs {
     long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0;
     int nbt, S, M, Mv, C, H, ratio, cbs, slot;     /* slot: cache elements (KF8: bytes) a slot */
     float wscale;
+    const int* keep;                               /* null, or index_candidates' bits, a row a score row */
+    long kr;
+    int block;
 };
+
+/* Whether keep holds entry j of row m. */
+__device__ __forceinline__ bool ds_kept(const DsScoreArgs& a, long m, long j) {
+    if (!a.keep) return true;
+    const uint32_t b = a.block == 8 ? (uint32_t)j >> 3 : (uint32_t)j / (uint32_t)a.block;
+    return ((uint32_t)a.keep[m * a.kr + (long)(b >> 5)] >> (b & 31u)) & 1u;
+}
 
 /* Entry j's key at block blk: bf16 elements, or (KF8) the E4M3 entry's bytes. */
 template <bool KF8>
@@ -442,7 +452,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
         }
         const int s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
         const uint16_t* kp = nullptr;
-        if (j < a.C && j < reach) {
+        if (j < a.C && j < reach && ds_kept(a, m, j)) {
             const long col = (j * a.ratio) / a.cbs;
             if (col < a.nbt) {
                 const long blk = a.bt[(long)s * a.btr + col * a.btc];
@@ -944,6 +954,17 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
+    if (a->n_t > 7 && a->t[7].data) {
+        const RadTensor& kp = a->t[7];
+        const long long block = r3d_geti_or(a, "block", 0);
+        if (block < 1 || block > INT_MAX || kp.rank != 2 || kp.shape[0] < Mv || kp.stride[1] != 1 ||
+            kp.shape[1] != keep_words(sc.shape[1], block))
+            return R3D_NO(RAD_E_SHAPE);
+        if (kp.dtype != RAD_I32) return R3D_NO(RAD_E_DTYPE);
+        s.keep = (const int*)kp.data;
+        s.kr = (long)kp.stride[0];
+        s.block = (int)block;
+    }
     /* Head split: more workgroups while the grid is short of the card. The head sum is closed in
      * head order either way, so every split gives the same bits. (r4d's WMMA prefill form is not
      * ported -- the scalar kernel serves every height; see the header comment.) */

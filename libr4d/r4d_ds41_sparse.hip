@@ -227,7 +227,17 @@ struct DsScoreArgs {
     long qr, wr, wc, btr, btc, nblk, ps, cs, sr, scs, row0;
     int nbt, S, M, Mv, C, H, ratio, cbs, slot;     /* slot: cache elements (KF8: bytes) a slot */
     float wscale;
+    const int* keep;                               /* null, or index_candidates' bits, a row a score row */
+    long kr;
+    int block;
 };
+
+/* Whether keep holds entry j of row m. */
+__device__ __forceinline__ bool ds_kept(const DsScoreArgs& a, long m, long j) {
+    if (!a.keep) return true;
+    const uint32_t b = a.block == 8 ? (uint32_t)j >> 3 : (uint32_t)j / (uint32_t)a.block;
+    return ((uint32_t)a.keep[m * a.kr + (long)(b >> 5)] >> (b & 31u)) & 1u;
+}
 
 /* Entry j's key at block blk: bf16 elements, or (KF8) the E4M3 entry's bytes. */
 template <bool KF8>
@@ -236,7 +246,8 @@ __device__ __forceinline__ const uint16_t* ds_iptr(const DsScoreArgs& a, long bl
     return KF8 ? (const uint16_t*)((const unsigned char*)a.kc + off) : a.kc + off;
 }
 
-/* Single-sequence FP8 verification with one compressed entry per block. Keep
+/* FP8 verification with one compressed entry per block, of a whole step or a run of its rows
+ * (row_part; a row from Mv on scores -inf). Keep
  * eight dots in flight and stream the key eight values at a time instead of
  * holding 128 floats per lane. Four waves share 32 entries. Preserve the
  * scalar kernel's FMA order, bf16 rounding points and head reduction order. */
@@ -247,14 +258,24 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
     const int wave = __builtin_amdgcn_readfirstlane((int)(threadIdx.x >> 5));
     const int e = wave / 4 * 32 + (threadIdx.x & 31), h0 = (wave % 4) * N;
     const long j = (long)blockIdx.x * EPB + e, m = blockIdx.y;
-    const long reach = ((long)a.pos[m * a.ps] + 1) / a.ratio;
-    const long blk = j < a.C && j < reach && j < a.nbt ? a.bt[j] : -1;
+    const long reach = m < a.Mv ? ((long)a.pos[m * a.ps] + 1) / a.ratio : 0;
+    const int seq = a.S == 1 || m >= a.Mv ? 0 : ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
+    const long blk = j < a.C && j < reach && j < a.nbt ? a.bt[(long)seq * a.btr + j] : -1;
     const bool valid = blk >= 0 && blk < a.nblk;
     float* part = (float*)r4d_ds41_sparse_dyn;
-    if (valid) {
+    const bool live = valid && ds_kept(a, m, j);
+    if (live) {
         const auto* b = (const unsigned char*)ds_iptr<true>(a, blk, j);
         const uint32_t s4 = *(const uint32_t*)(b + kDsIdxScales);
-        const auto* qrow = a.q + m * a.qr;
+        /* q and w are the same for the whole wave, and the plain form loads them as scalars. Behind
+         * the chained wait the compiler no longer does so by itself, and every lane fetched every
+         * head's q: 1.5 x the time. There the constant address space brings the scalar loads back.
+         * The wait emptied the scalar cache, and the asm keeps the loads behind it. */
+        typedef const __attribute__((address_space(4))) ds_gv4u cq4;
+        typedef const __attribute__((address_space(4))) uint16_t cu16;
+        const uint16_t* qrow = a.q + m * a.qr;
+        const uint16_t* wrow = a.w + m * a.wr;
+        if constexpr (CH::on) asm volatile("" : "+s"(qrow), "+s"(wrow));
         float dots[N] = {};
 #pragma unroll 1
         for (int d = 0; d < 128; d += 8) {
@@ -266,7 +287,14 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
                                  lo2.x * scale, lo2.y * scale, hi2.x * scale, hi2.y * scale };
             uint4 q[N];
 #pragma unroll
-            for (int h = 0; h < N; ++h) q[h] = *(const uint4*)(qrow + (h0 + h) * 128 + d);
+            for (int h = 0; h < N; ++h) {
+                if constexpr (CH::on) {
+                    const ds_gv4u v4 = *(cq4*)(qrow + (h0 + h) * 128 + d);
+                    q[h] = make_uint4(v4.x, v4.y, v4.z, v4.w);
+                } else {
+                    q[h] = *(const uint4*)(qrow + (h0 + h) * 128 + d);
+                }
+            }
 #pragma unroll
             for (int h = 0; h < N; ++h) {
                 const uint32_t qw[4] = { q[h].x, q[h].y, q[h].z, q[h].w };
@@ -280,16 +308,19 @@ __global__ __launch_bounds__(256) void ds41_index_score_decode(DsScoreArgs a) {
 #pragma unroll
         for (int h = 0; h < N; ++h) {
             const float dot = ds_round_bf16(dots[h]);
-            const float wh = ds_round_bf16(ds_bf(a.w[m * a.wr + h0 + h]) * a.wscale);
+            uint16_t wv;
+            if constexpr (CH::on) wv = ((cu16*)wrow)[h0 + h];
+            else wv = wrow[h0 + h];
+            const float wh = ds_round_bf16(ds_bf(wv) * a.wscale);
             part[(h0 + h) * EPB + e] = ds_round_bf16((dot < 0.0f ? 0.0f : dot) * wh);
         }
     }
     __syncthreads();
     if (h0 == 0 && j < a.C) {
         float acc = 0.0f;
-        if (valid)
+        if (live)
             for (int h = 0; h < 32; ++h) acc += part[h * EPB + e];
-        a.sc[m * a.sr + j] = valid ? ds_round_bf16(acc) : -kDsInf;
+        a.sc[m * a.sr + j] = live ? ds_round_bf16(acc) : -kDsInf;
     }
     if (CH::on) r4d_chain_done();
 }
@@ -319,7 +350,7 @@ __global__ __launch_bounds__(256) void ds41_index_score_kernel(DsScoreArgs a) {
         }
         const int s = ds_seq_of_row(a.cu, a.cs, a.S, a.row0 + m);
         const uint16_t* kp = nullptr;
-        if (j < a.C && j < reach) {
+        if (j < a.C && j < reach && ds_kept(a, m, j)) {
             const long col = (j * a.ratio) / a.cbs;
             if (col < a.nbt) {
                 const long blk = a.bt[(long)s * a.btr + col * a.btc];
@@ -612,6 +643,9 @@ struct DsSplitArgs {
     unsigned long long* cand;
     int* cnt;
     int nch, chunk;
+    unsigned long long* cand2;                       /* the register form's merged groups, ng a row */
+    int* cnt2;
+    int ng;
 };
 
 template <class CH>
@@ -939,11 +973,13 @@ __global__ __launch_bounds__(256) void ds41_attn_sparse_sink_kernel(DsAttnArgs a
         for (int h = 0; h < HG; ++h) {
             if (h >= hmax) break;
             const float dn = sden[h];
+            const float v0 = dn > 0.0f ? acc[h][0] / dn : 0.0f;
             if constexpr (DPT == 2) {
-                const uint32_t lo = ds_bf16_bits(acc[h][0] / dn), hi = ds_bf16_bits(acc[h][DPT - 1] / dn);
+                const float v1 = dn > 0.0f ? acc[h][DPT - 1] / dn : 0.0f;
+                const uint32_t lo = ds_bf16_bits(v0), hi = ds_bf16_bits(v1);
                 *(uint32_t*)(orow + (long)h * D) = lo | (hi << 16);
             } else {
-                orow[(long)h * D] = (uint16_t)ds_bf16_bits(acc[h][0] / dn);
+                orow[(long)h * D] = (uint16_t)ds_bf16_bits(v0);
             }
         }
         __syncthreads();
@@ -1476,7 +1512,11 @@ __global__ __launch_bounds__(NT) void ds41_attn_dec_kernel(DsAttnArgs a) {
  * Not libref's bits: q.k products are exact but sum in WMMA order, the exponential is v_exp_f32
  * and the softmax online; the decode band keeps the exact kernels above. A key
  * with no entry reads a zero row and scores -inf (0 * NaN from a recycled slot would be NaN). */
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h
+typedef short   ds_v8bf __attribute__((ext_vector_type(8)));
+#else
 typedef __bf16 ds_v8bf __attribute__((ext_vector_type(8)));
+#endif
 typedef float ds_v8f __attribute__((ext_vector_type(8)));
 typedef short ds_v8s __attribute__((ext_vector_type(8)));
 typedef __attribute__((address_space(1))) ds_v8s ds_gv8s;
@@ -1506,7 +1546,7 @@ __device__ __forceinline__ uint4 ds_load_tr(const uint16_t* p) {
 }
 __device__ __forceinline__ float ds_xor16(float v) {
     const int x = __builtin_bit_cast(int, v);
-    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, false, false));
+    return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(x, x, 0x76543210, 0xfedcba98, true, false));
 }
 __device__ __forceinline__ float ds_ex2(float x) { return __builtin_amdgcn_exp2f(x); }
 __device__ __forceinline__ uint32_t ds_rne_hi(float f) {        /* bf16 of a finite f, high half */
@@ -1759,7 +1799,12 @@ __global__ __launch_bounds__(256) void ds41_index_score_wm_kernel(DsScoreArgs a)
         }
         const long j = j0 + (lane & 15);
         const uint16_t* kp = nullptr;
-        if (j < jend && j < reach) {
+        /* a tile wholly outside keep: no key read, no dot */
+        if (a.keep && !__builtin_amdgcn_ballot_w32(j < jend && j < reach && ds_kept(a, m, j))) {
+            if (hf == 1 && j < jend) srow[j * a.scs] = -kDsInf;
+            continue;
+        }
+        if (j < jend && j < reach && ds_kept(a, m, j)) {
             const long col = (j * a.ratio) / a.cbs;
             if (col < a.nbt) {
                 const long blk = a.bt[(long)s * a.btr + col * a.btc];
@@ -1822,6 +1867,7 @@ constexpr int kDsChunk = 8192;                       /* index_topk's split: posi
 constexpr int kDsSplitRows = 16;                     /* ... at up to this many rows */
 constexpr int kDsSplitMinChunks = 4;                 /* ... over at least this many chunks */
 constexpr int kDsSplitMaxK = 2048;
+constexpr int kDsMergeCh = 16;                       /* chunks' top 512 one merge workgroup holds */
 
 /* index_candidates' keep words a row: a bit a block of `block` positions over `width`. */
 long long keep_words(long long width, long long block) {
@@ -1831,7 +1877,9 @@ long long keep_words(long long width, long long block) {
 int64_t topk_split_bytes(long rows, long C, long K) {
     const long nch = (C + kDsChunk - 1) / kDsChunk;
     if (rows < 1 || nch < kDsSplitMinChunks || K < 1 || K > kDsSplitMaxK) return 0;
-    return (int64_t)rows * nch * K * 8 + (int64_t)rows * nch * 4 + 16;
+    /* over kDsMergeCh chunks the register form merges groups of them first: their partials too */
+    const long ng = nch > kDsMergeCh ? (nch + kDsMergeCh - 1) / kDsMergeCh : 0;
+    return (int64_t)rows * (nch + ng) * K * 8 + (int64_t)rows * (nch + ng) * 4 + 16;
 }
 
 static_assert(sizeof(DsScoreArgs) <= RAD_CHAIN_KARG_OFF && sizeof(DsSplitArgs) <= RAD_CHAIN_KARG_OFF &&
@@ -1923,6 +1971,17 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cs = cs;
     s.sr = (long)sc.stride[0];
     s.scs = (long)sc.stride[1];
+    if (a->n_t > 7 && a->t[7].data) {
+        const RadTensor& kp = a->t[7];
+        const long long block = r4d_geti_or(a, "block", 0);
+        if (block < 1 || block > INT_MAX || kp.rank != 2 || kp.shape[0] < Mv || kp.stride[1] != 1 ||
+            kp.shape[1] != keep_words(sc.shape[1], block))
+            return R4D_NO(RAD_E_SHAPE);
+        if (kp.dtype != RAD_I32) return R4D_NO(RAD_E_DTYPE);
+        s.keep = (const int*)kp.data;
+        s.kr = (long)kp.stride[0];
+        s.block = (int)block;
+    }
     s.nbt = (int)bt.shape[1];
     s.S = (int)(r4d_numel(&cu) - 1);
     s.M = (int)sc.shape[0];
@@ -1933,8 +1992,8 @@ int index_score_body(const RadArgs* a, RadStream stream) {
     s.cbs = (int)kc.shape[2];
     s.slot = (int)(kslots / ratio);
     s.wscale = wscale;
-    if (kf8 && s.S == 1 && s.M == s.Mv && !s.row0 && s.M <= 8 && H == 32 &&
-        s.C >= 2048 && s.C <= 262145 && s.cbs == ratio && ratio <= 2 &&
+    if (kf8 && s.S >= 1 && s.M <= 8 && H == 32 &&
+        s.C >= 2048 && s.C <= 65535 * 64 && s.cbs == ratio && ratio <= 2 &&
         s.btc == 1 && s.wc == 1 && s.scs == 1 && s.qr % 8 == 0 && aligned(s.q, 16)) {
         const dim3 grid((unsigned)((s.C + 63) / 64), (unsigned)s.M);
         constexpr unsigned lds = 32 * 64 * sizeof(float);
@@ -2140,6 +2199,8 @@ __device__ __forceinline__ unsigned ds_topk_emit_keys(const unsigned (&key)[U], 
     }
     return s->total;
 }
+/* STAGE 0: a row of one chunk; 1: a chunk's best 512; 2: the row's, over nch <= 16 partials; 3: group
+ * c's, over partials 16 c .. 16 c + 15, which stage 2 then takes as its partials. */
 template <int NT, int REP, int STAGE, class CH>
 __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
     if (CH::on) r4d_chain_wait();
@@ -2147,7 +2208,8 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
     static_assert(NT == 1024 && kDsChunk == 8192);
     static_assert(REP == 4);
     const unsigned m = blockIdx.y, t = threadIdx.x, c = blockIdx.x;
-    const long off = (m * a.nch + c) * 512L;
+    const int first = STAGE == 3 ? c * kDsMergeCh : c;
+    const long off = (m * a.nch + first) * 512L;
     const int base = c * 8192;
     __shared__ DsTopkHist<REP> s;
     unsigned key[U];
@@ -2166,8 +2228,8 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
             key[i] = (base + j < reach) ? get(j) : 0;
         }
     } else {
-        const unsigned n = a.nch * 512;
-        const DsCandKey get{a.cand + off, a.cnt + m * a.nch, 512};
+        const unsigned n = (STAGE == 3 ? min(a.nch - first, kDsMergeCh) : a.nch) * 512;
+        const DsCandKey get{a.cand + off, a.cnt + m * a.nch + first, 512};
 #pragma unroll
         for (int i = 0; i < U; i++) {
             const unsigned j = i * NT + t;
@@ -2180,6 +2242,12 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
             a.cand[off + rank] = ((unsigned long long)k << 32) | (base + j);
         });
         if (!t) a.cnt[m * a.nch + c] = n;
+    } else if constexpr (STAGE == 3) {
+        const long gi = m * a.ng + c;
+        const unsigned n = ds_topk_emit_keys<NT, REP>(key, &s, [&](unsigned j, unsigned rank, unsigned k) {
+            a.cand2[gi * 512 + rank] = ((unsigned long long)k << 32) | (unsigned)a.cand[off + j];
+        });
+        if (!t) a.cnt2[gi] = n;
     } else {
         int* out = a.t.sel + m * a.t.selr;
         const unsigned n = ds_topk_emit_keys<NT, REP>(key, &s, [&](unsigned j, unsigned rank, unsigned) {
@@ -2193,8 +2261,15 @@ __global__ __launch_bounds__(NT) void ds_topk_select_512(DsSplitArgs a) {
 template <int NT, int REP, class CH> static int ds_topk_radix_go(RadStream stream, DsSplitArgs s) {
     const dim3 bl(NT), g(s.nch, s.t.M), final(1, s.t.M);
     if (s.nch == 1) return R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 0, CH>), g, bl, 0, s);
-    const int rc = R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 1, CH>), g, bl, 0, s);
+    int rc = R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 1, CH>), g, bl, 0, s);
     if (rc != RAD_OK) return rc;
+    if (s.nch > kDsMergeCh) {
+        rc = R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 3, CH>), dim3(s.ng, s.t.M), bl, 0, s);
+        if (rc != RAD_OK) return rc;
+        s.cand = s.cand2;
+        s.cnt = s.cnt2;
+        s.nch = s.ng;
+    }
     return R4D_EMIT(stream, (ds_topk_select_512<NT, REP, 2, CH>), final, bl, 0, s);
 }
 
@@ -2242,11 +2317,11 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
      * the same bits, as the one-block-a-row kernel. */
     const int64_t need = t.M <= kDsSplitRows ? topk_split_bytes(t.M, t.C, t.K) : 0;
     const bool chain = ds_chain(a, t.M);
-    /* Each workgroup keeps eight keys per thread. With at most sixteen
-     * chunks the merged row also fits in one workgroup. Use only the
-     * existing split scratch, with the usual fallback when unavailable. */
+    /* Each workgroup keeps eight keys per thread, so one merges up to sixteen chunks' partials. A
+     * longer row merges groups of sixteen first (up to 16 * 16 chunks, 2 Mi positions). Use only the
+     * split scratch, with the usual fallback when unavailable. */
     // The ordinary path wins at 2048 columns on gfx1201, including chained launches.
-    const bool reg = t.K == 512 && t.M <= 8 && t.C > 2048 && t.C <= 16 * kDsChunk &&
+    const bool reg = t.K == 512 && t.M <= 8 && t.C > 2048 && t.C <= kDsMergeCh * kDsMergeCh * kDsChunk &&
                      (t.ratio == 1 || t.ratio == 2);
     if (reg && t.C <= kDsChunk) {
         DsSplitArgs sp{ t, nullptr, nullptr, 1, kDsChunk };
@@ -2259,7 +2334,10 @@ int index_topk_body(const RadArgs* a, RadStream stream) {
         sp.chunk = kDsChunk;
         sp.nch = (t.C + kDsChunk - 1) / kDsChunk;
         sp.cand = (unsigned long long*)a->scratch;
-        sp.cnt = (int*)((unsigned char*)a->scratch + (int64_t)t.M * sp.nch * t.K * 8);
+        sp.ng = sp.nch > kDsMergeCh ? (sp.nch + kDsMergeCh - 1) / kDsMergeCh : 0;
+        sp.cand2 = sp.cand + (int64_t)t.M * sp.nch * t.K;
+        sp.cnt = (int*)(sp.cand2 + (int64_t)t.M * sp.ng * t.K);
+        sp.cnt2 = sp.cnt + (int64_t)t.M * sp.nch;
         if (reg) {
             if (chain) return ds_topk_radix_go<1024, 4, r4dchain>(stream, sp);
             return ds_topk_radix_go<1024, 4, R4dUnchained>(stream, sp);

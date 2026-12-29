@@ -33,7 +33,7 @@ struct StTensor {
     const uint8_t*       data   = nullptr;
 
     int64_t numel() const {
-        if (shape.empty()) return 0;
+        if (shape.empty()) return data != nullptr ? 1 : 0;
         int64_t n = 1;
         for (int64_t d : shape) n *= d;
         return n;

@@ -18,8 +18,6 @@
 #include "rad_plugin.h"
 
 #include <cctype>
-#include <cstdlib>
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -103,9 +101,10 @@ int ggml_encoding(const RadParam* o, int n_o, const RadQuantWeight* w, RadEncodi
 int64_t ggml_row_block(const RadParam*, int, const RadQuantWeight*) { return 1; }
 
 /* Unpack a band of GGUF blocks the card wrote into the planes the host loop writes. */
-static void unpack_gpu_blocks(const Kind* k, const RadEncoding& e, const int64_t* row_bytes,
-                              const bool* per_row, const uint8_t* blocks, int64_t rsz,
-                              int64_t rows, int64_t C, void* const* planes) {
+[[maybe_unused]] void unpack_gpu_blocks(const Kind* k, const RadEncoding& e,
+                                        const int64_t* row_bytes, const bool* per_row,
+                                        const uint8_t* blocks, int64_t rsz, int64_t rows,
+                                        int64_t C, void* const* planes) {
 #ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic, 1)
 #endif
@@ -123,7 +122,7 @@ int ggml_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* sr
     const int st = kind_of(o, n_o, w, &k);
     if (st != RAD_OK) return st;
     if (!w || w->rank < 2 || w->cols <= 0 || w->rows <= 0 || w->cols % k->block || row0 < 0 ||
-        rows < 0 || row0 + rows > w->rows)
+        rows < 0 || row0 > w->rows || rows > w->rows - row0)
         return RAD_E_SHAPE;
     /* llama.cpp's iq2_xxs, iq2_xs and iq1_s require the imatrix and have no other path;
      * substituting one would write, under llama.cpp's type name, data llama.cpp could not have

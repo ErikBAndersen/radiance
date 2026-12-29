@@ -20,7 +20,7 @@ extern "C" {
  * (rad_abi_layout.h), so two layouts given one number are refused as well. A new optional export
  * (e.g. rad_plugin_reference, rad_plugin_option_count) is not a change of shape: a plugin without it
  * gets the default. */
-#define RAD_ABI_VERSION 53u
+#define RAD_ABI_VERSION 54u
 /* Extra encoder feature planes carried with each request. */
 #define RAD_ENCODER_MAX_AUX 4
 /* Maximum rank (directions per layer) a control vector package may carry. */
@@ -148,9 +148,9 @@ typedef struct RadArgs {
 /* Read a parameter by key. Inline definitions, because a plugin links only the ABI headers and
  * nothing of the engine's. See the note in rad_types.h. */
 static inline int rad_args_geti(const RadArgs* a, const char* key, long long* out) {
-    if (!a || !key) return 0;
+    if (!a || !a->p || !key) return 0;
     for (int i = 0; i < a->n_p; ++i)
-        if (a->p[i].kind == RAD_P_INT && strcmp(a->p[i].key, key) == 0) {
+        if (a->p[i].kind == RAD_P_INT && a->p[i].key && strcmp(a->p[i].key, key) == 0) {
             if (out) *out = a->p[i].ival;
             return 1;
         }
@@ -159,9 +159,10 @@ static inline int rad_args_geti(const RadArgs* a, const char* key, long long* ou
 
 /* Null if absent. */
 static inline const char* rad_args_gets(const RadArgs* a, const char* key) {
-    if (!a || !key) return 0;
+    if (!a || !a->p || !key) return 0;
     for (int i = 0; i < a->n_p; ++i)
-        if (a->p[i].kind == RAD_P_STR && strcmp(a->p[i].key, key) == 0) return a->p[i].sval;
+        if (a->p[i].kind == RAD_P_STR && a->p[i].key && strcmp(a->p[i].key, key) == 0)
+            return a->p[i].sval;
     return 0;
 }
 

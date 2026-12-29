@@ -22,7 +22,6 @@
 #include "avx_vec.h"
 #include "avx_common.h"
 
-#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -30,9 +29,19 @@ using namespace avx;
 
 namespace {
 
+/* Prevent -ffp-contract=fast from fusing scalar dot/accum products against libref. */
+inline float keep(float x) {
+#if AVX_LEVEL == 3
+    __asm__("" : "+v"(x));
+#else
+    __asm__("" : "+x"(x));
+#endif
+    return x;
+}
+
 /* A rel_pos table as f32 rows of `hd`, resampled to `want` rows when its own length differs:
  * F.interpolate(..., size=want, mode="linear") with align_corners False. */
-static std::vector<float> table_rows(const RadTensor* t, int64_t hd, int64_t want) {
+std::vector<float> table_rows(const RadTensor* t, int64_t hd, int64_t want) {
     const int64_t rows = hd > 0 ? numel(t) / hd : 0;
     std::vector<float> raw((size_t)(rows * hd), 0.0f);
     const int64_t st = laststride(t);
@@ -61,7 +70,7 @@ static std::vector<float> table_rows(const RadTensor* t, int64_t hd, int64_t wan
 }  /* namespace */
 
 AVX_KERNEL(sam_attn) {
-    if (!a || a->n_t < 7) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 7) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *cu = &a->t[3];
     const RadTensor *o = &a->t[4], *th_tab = &a->t[5], *tw_tab = &a->t[6];
 
@@ -98,6 +107,21 @@ AVX_KERNEL(sam_attn) {
     const std::vector<float> Rh = table_rows(th_tab, hd, 2 * th - 1);
     const std::vector<float> Rw = table_rows(tw_tab, hd, 2 * tw - 1);
 
+    /* Widen K and V once per launch so each key row is converted once instead of once per query. */
+    std::vector<float> Kf((size_t)(M * W)), Vf((size_t)(M * W));
+    const int64_t ks = laststride(k), vs = laststride(v);
+    AVX_PARALLEL_FOR_IF(M * W >= AVX_PAR_MIN)
+    for (int64_t r = 0; r < M; ++r) {
+        float* kd = Kf.data() + r * W;
+        float* vd = Vf.data() + r * W;
+        const int64_t kb = rowoff(k, r, W), vb = rowoff(v, r, W);
+        if (ks == 1) row_to_f32(k->dtype, byte_at(k->data, k->dtype, kb), kd, W);
+        else for (int64_t c = 0; c < W; ++c) kd[c] = ldt(k, kb + c * ks);
+        if (vs == 1) row_to_f32(v->dtype, byte_at(v->data, v->dtype, vb), vd, W);
+        else for (int64_t c = 0; c < W; ++c) vd[c] = ldt(v, vb + c * vs);
+    }
+
+    const int64_t qst = laststride(q), os = laststride(o);
     AVX_PARALLEL_FOR_IF(nseq * R * nh * keys * hd >= AVX_PAR_MIN)
     for (int64_t work = 0; work < nseq * R; ++work) {
         const int64_t s  = work / R, r = work % R;
@@ -108,39 +132,36 @@ AVX_KERNEL(sam_attn) {
         const int64_t out_row = base + r;
 
         float* logits = scratch_f32((size_t)keys);
-        float* acc = scratch_f32_b((size_t)(2 * hd));
+        float* acc = scratch_f32_b((size_t)(2 * hd + tw));
         float* qt = acc + hd;
+        float* wr = qt + hd;
 
         for (int64_t h = 0; h < nh; ++h) {
-            const int64_t qbase = rowoff(q, out_row, W) + h * hd;
-            const int64_t qst = laststride(q);
+            const int64_t qbase = rowoff(q, out_row, W) + h * hd * qst;
             for (int64_t c = 0; c < hd; ++c) qt[c] = ldt(q, qbase + c * qst);
 
             /* The w rel-pos dot depends on (lw, jw) alone, not on jh: dot it once per query
-             * row and reuse it through the tile rows. The same scalar loop in the same order,
-             * so every reused value is bit-identical to the per-(jh, jw) recompute. */
-            std::vector<float> wr((size_t)tw);
+             * row and reuse it through the tile rows. */
             for (int64_t jw = 0; jw < tw; ++jw) {
                 const float* rwrow = &Rw[(size_t)((lw - jw + tw - 1) * hd)];
                 float wv = 0.0f;
-                for (int64_t c = 0; c < hd; ++c) wv += qt[c] * rwrow[c];
-                wr[(size_t)jw] = wv;
+                for (int64_t c = 0; c < hd; ++c) wv += keep(qt[c] * rwrow[c]);
+                wr[jw] = wv;
             }
 
             for (int64_t jh = 0; jh < th; ++jh) {
                 const float* rhrow = &Rh[(size_t)((lh - jh + th - 1) * hd)];
                 float hr = 0.0f;
-                for (int64_t c = 0; c < hd; ++c) hr += qt[c] * rhrow[c];
+                for (int64_t c = 0; c < hd; ++c) hr += keep(qt[c] * rhrow[c]);
                 for (int64_t jw = 0; jw < tw; ++jw) {
-                    float lgt = hr + wr[(size_t)jw];
+                    float lgt = hr + wr[jw];
                     const int64_t kh = ty * th + jh, kw = tx * tw + jw;
                     if (kh < gh && kw < gw) {
                         const int64_t krow = base + kh * gw + kw;
-                        const int64_t kb = rowoff(k, krow, W) + h * hd;
-                        const int64_t ks = laststride(k);
+                        const float* kr = Kf.data() + krow * W + h * hd;
                         float s_ = 0.0f;
-                        for (int64_t c = 0; c < hd; ++c) s_ += qt[c] * ldt(k, kb + c * ks);
-                        lgt += scale * s_;
+                        for (int64_t c = 0; c < hd; ++c) s_ += keep(qt[c] * kr[c]);
+                        lgt += keep(scale * s_);
                     }
                     logits[jh * tw + jw] = lgt;
                 }
@@ -149,12 +170,16 @@ AVX_KERNEL(sam_attn) {
             float m = -INFINITY;
             for (int64_t j = 0; j < keys; ++j) m = logits[j] > m ? logits[j] : m;
             float sum = 0.0f;
-            for (int64_t j = 0; j < keys; ++j) {
-                logits[j] = sc_exp(logits[j] - m);
-                sum += logits[j];
+            if (m > -INFINITY) {
+                for (int64_t j = 0; j < keys; ++j) {
+                    logits[j] = sc_exp(logits[j] - m);
+                    sum += logits[j];
+                }
+            } else {
+                for (int64_t j = 0; j < keys; ++j) logits[j] = 0.0f;
             }
             for (int64_t c = 0; c < hd; ++c) acc[c] = 0.0f;
-            const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+            const float inv = sum == 0.0f ? 0.0f : 1.0f / sum;
             for (int64_t jh = 0; jh < th; ++jh) {
                 const int64_t kh = ty * th + jh;
                 if (kh >= gh) continue;
@@ -164,14 +189,12 @@ AVX_KERNEL(sam_attn) {
                     const float p = logits[jh * tw + jw] * inv;
                     if (p == 0.0f) continue;
                     const int64_t krow = base + kh * gw + kw;
-                    const int64_t vb = rowoff(v, krow, W) + h * hd;
-                    const int64_t vs = laststride(v);
-                    for (int64_t c = 0; c < hd; ++c) acc[c] += p * ldt(v, vb + c * vs);
+                    const float* vr = Vf.data() + krow * W + h * hd;
+                    for (int64_t c = 0; c < hd; ++c) acc[c] += keep(p * vr[c]);
                 }
             }
 
-            const int64_t ob = rowoff(o, out_row, W) + h * hd;
-            const int64_t os = laststride(o);
+            const int64_t ob = rowoff(o, out_row, W) + h * hd * os;
             for (int64_t c = 0; c < hd; ++c) stt(o, ob + c * os, acc[c]);
         }
     }

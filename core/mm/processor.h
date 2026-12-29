@@ -36,6 +36,7 @@
 struct RadModelMeta;
 
 namespace rad {
+struct Config;
 namespace mm {
 
 enum class Kind { Image, Video, Audio };
@@ -209,6 +210,12 @@ struct VisionConfig {
      * engine again after command-line overrides. */
     int check(std::string* why) const;
 
+    /* Applies the size flags (--image-min/max-pixels, --image-tokens, --video-min/max-pixels,
+     * --video-min-frames, --video-max-frame-tokens) for MuseGlimmer, Pixtral and the pixel-band
+     * families; the engine handles the rest itself. RAD_E_INVAL names in `why` the flags this
+     * family's processor would not read, and the one that does the job. */
+    int apply_size_flags(const Config& flags, std::string* why);
+
     int64_t patch_dim() const {
         /* Radio's row is a tubelet's frames and then the picture's patch (Family::Radio). */
         if (family == Family::Radio) return 3LL * (1 + radio_tubelet) * patch * patch;
@@ -321,14 +328,12 @@ struct AudioConfig {
     int32_t merge = 0;
     int64_t max_frames = 0;
 
-    /* CohereAsr: what the word times need beyond the features. `align_blank` is the alignment
-     * vocabulary's blank, whose spelling the container's processor_config names; the three
-     * constants are the reference processor's word-boundary window in frames, its penalty per
-     * frame away from the CTC anchor and a word's minimum length in frames. `align_word` is the
-     * word-start token the blank is spelled by, which is also what cuts a transcript into words
-     * under Metaspace. An empty `align_word` leaves the alignment off. */
+    /* CohereAsr: what the word times need beyond the features. The three constants are the
+     * reference processor's word-boundary window in frames, its penalty per frame away from the
+     * CTC anchor and a word's minimum length in frames. `align_word` is the word-start token the
+     * blank is spelled by, which is also what cuts a transcript into words under Metaspace. An
+     * empty `align_word` leaves the alignment off. */
     std::string align_word;
-    int32_t align_blank = -1;
     double  align_window = 48, align_penalty = 0.05;
     int64_t align_min_duration = 6;
 
@@ -342,8 +347,6 @@ struct AudioConfig {
     /* Qwen3ASR: the encoder rows a chunk of `frames` real frames keeps -- three convolutions of
      * kernel 3, stride 2 and padding 1, so a whole chunk of 100 is 13. */
     static int64_t chunk_rows(int64_t frames);
-    /* CohereAsr: the encoder rows a clip of `frames` real frames keeps -- the same three
-     * stride-2 convolutions -- and the frames it is staged as, a whole number of rows. */
 };
 
 /* One media part after processing: its patches, its place in the prompt's token stream and, once
@@ -665,8 +668,6 @@ void radio_video_size(int64_t w, int64_t h, const VisionConfig& c, int32_t* wp, 
  * filter's overshoot. Separable, width first, as ATen's CPU kernel; a side that keeps its size is
  * the identity. */
 void resize_bicubic_aa_f32(const Frame& in, int32_t w, int32_t h, std::vector<float>* out);
-/* The Muse Glimmer reference's resize filter, torchvision's antialiased Lanczos on the uint8
- * pixels (see processor.cpp). */
 /* PIL's antialiased bicubic resample of packed RGB, bit for bit: fixed-point coefficients, a
  * horizontal pass into an 8-bit intermediate and then a vertical one. */
 void resize_bicubic(const Frame& in, int32_t w, int32_t h, Frame* out);
@@ -716,8 +717,6 @@ int uocr_mode(const VisionConfig& c, const ImageMode& mode, bool* crop, int32_t*
 /* Runs the resample and patch staging on their scalar path even where AVX2 is available, for a
  * test that compares the two; process-wide. */
 void mm_force_scalar(bool on);
-/* PIL's ImageOps.pad: `in` fitted inside w x h keeping its aspect (its bicubic), centred on `fill`
- * in the channels' order (127 127 127 for the reference's 0.5 mean). */
 
 }  /* namespace mm */
 }  /* namespace rad */

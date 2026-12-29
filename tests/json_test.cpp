@@ -462,4 +462,44 @@ TEST(json_pointer_unescaping_and_malformed_hops) {
     CHECK_EQ(j.at(Json::json_pointer("/tags/0")).get<std::string>(), std::string("x"));
 }
 
+TEST(json_pointer_rejects_invalid_tilde_escapes_and_dump_handles_deep_nesting) {
+    const Json j = Json::parse(R"({"~":1,"~2":2,"a~":3,"tags":["x","y"]})");
+    /* RFC 6901: only ~0 and ~1 are valid escapes; ~2 and trailing ~ must fail to resolve. */
+    CHECK(!j.contains(Json::json_pointer("/~2")));
+    CHECK(!j.contains(Json::json_pointer("/a~")));
+    CHECK(!j.contains(Json::json_pointer("/~")));
+    CHECK_THROWS(j.at(Json::json_pointer("/~2")));
+    CHECK(!j.contains(Json::json_pointer("/tags/999999999999999999999999999")));
+    CHECK_EQ(j.at(Json::json_pointer("/~0")).get<int>(), 1);
+
+    /* Iterative Dumper::write handles deep nesting without call-stack recursion and matches
+     * compact and pretty formatting. */
+    constexpr int kDepth = 2500;
+    Json deep = Json::array();
+    Json* cur = &deep;
+    for (int i = 0; i < kDepth; ++i) {
+        if (i % 2 == 0) {
+            cur->push_back(Json::object());
+            cur = &(*cur)[0];
+        } else {
+            (*cur)["k"] = Json::array();
+            cur = &(*cur)["k"];
+        }
+    }
+    cur->push_back(42);
+
+    const std::string compact = deep.dump();
+    CHECK(compact.find("42") != std::string::npos);
+    CHECK(compact.size() > (size_t)kDepth * 4);
+
+    const std::string pretty = deep.dump(2);
+    CHECK(pretty.find("42") != std::string::npos);
+    CHECK(pretty.find('\n') != std::string::npos);
+
+    /* Small tree equivalence between compact and pretty formatting. */
+    const Json small = Json::parse(R"({"a":[1,true,null,{},[]],"b":{"c":"hi"}})");
+    CHECK_EQ(small.dump(), std::string(R"({"a":[1,true,null,{},[]],"b":{"c":"hi"}})"));
+    CHECK_EQ(Json::parse(small.dump(2)), small);
+}
+
 RAD_TEST_MAIN()

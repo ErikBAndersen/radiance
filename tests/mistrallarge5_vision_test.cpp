@@ -622,6 +622,33 @@ TEST(mistrallarge5_vision_processor_follows_mistral_common) {
     }
 }
 
+/* A pass smaller than the longest edge's square (--mm-max-patches below 12100) shrinks the pictures
+ * that would not fit it and leaves the rest at the reference's size. */
+TEST(mistrallarge5_vision_pictures_fit_a_smaller_encoder_pass) {
+    auto kv = chonk(true);
+    const auto grid = [&](int64_t max_patches, int w, int h) {
+        const auto proc = processor(kv.meta(), max_patches);
+        rad::mm::Frame f;
+        f.w = w;
+        f.h = h;
+        f.rgb.assign((size_t)w * h * 3, 128);
+        std::shared_ptr<rad::mm::Item> it;
+        std::string why;
+        const int rc = proc.image_from(f, &it, &why);
+        if (rc != RAD_OK) std::fprintf(stderr, "    %dx%d: %s\n", w, h, why.c_str());
+        return rc == RAD_OK ? std::make_pair(it->grid_w, it->grid_h) : std::make_pair(0, 0);
+    };
+    CHECK(grid(16384, 1024, 1024) == std::make_pair(74, 74));
+    CHECK(grid(4096, 1024, 1024) == std::make_pair(64, 64));
+    CHECK(grid(4096, 3000, 2000) == std::make_pair(78, 52));
+    CHECK(grid(16384, 1540, 400) == std::make_pair(110, 30));
+    CHECK(grid(4096, 1540, 400) == std::make_pair(110, 30));
+    CHECK(grid(4096, 640, 480) == grid(16384, 640, 480));
+    CHECK(grid(4, 1024, 1024) == std::make_pair(2, 2));
+    CHECK_EQ(processor(kv.meta(), 4096).config().image_max_pixels, (int64_t)4096 * 14 * 14);
+    CHECK_EQ(processor(kv.meta(), 16384).config().image_max_pixels, (int64_t)1540 * 1540);
+}
+
 /* OpenCV INTER_AREA's three paths (whole-number shrink, fractional shrink, the linear emulation
  * when a side grows) and the unchanged size, against the reference's matrices. */
 TEST(mistrallarge5_vision_resize_matches_opencv_inter_area) {

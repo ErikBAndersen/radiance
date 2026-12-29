@@ -450,16 +450,6 @@ TEST(absorbed_mla_shards_complete_heads_and_reads_one_latent_cache) {
     }
 }
 
-/* GLM's MLA from the TP split threshold: each rank runs its run of the step's rows with all 64
- * heads, through q_b, kv_b and o at full width, and an all_gather lays the runs out, instead of
- * its heads over every row and an all-reduce. Runs are ceil(T / world) rows, the last one short;
- * the gather sends whole runs into an output of world runs. Below the threshold, and at TP1, the
- * head form is unchanged, as it is unless the row form is opted into (the default). */
-/* From the split threshold each rank scores its run of the step's query rows (rows past the step
- * included, which score -inf) and selects for the rows of it that exist, against the bounds the
- * scorer rebased to the run's first row; two all_gathers join the runs' page tables and lengths
- * into planes that hold every run. The query side (projection, cast, quantiser, head gates) runs
- * on the run's rows that exist. Below the threshold the indexer stays replicated. */
 /* The engine's arena levels declare again at a smaller max_tok (RadBuildCtx::shape_probe) and
  * must get the real declare's graph: the same ops with the same fixed parameters, only ranged row
  * counts and buffer rows smaller. The 2.x fixture is head-form only: an IQ8R trunk refuses the
@@ -2160,58 +2150,6 @@ TEST(glm53_v2_protected_bf16_experts_need_a_full_pair) {
     CHECK_EQ(stderr_of_rc([&] { return declare({ 72, 73 }, { 72 }); }), RAD_E_DTYPE);
 }
 
-/* The width split is for all-MXFP4 experts alone: anything else keeps whole experts at four ranks
- * and up, because a plain bf16 expert, even one protected among MXFP4 ones, cannot be sliced. */
-/* ==================================================================== GLM-5.3's vision tower */
-namespace {
-
-/* GLM-5.3-Flash's container keys with its vision_config, the tower cut to two blocks at the real
- * widths, enough to see a block repeat. */
-MetaKV glm53_vl_meta() {
-    RadModelMeta m{};
-    m.n_layers = 45;
-    m.n_embd = 4096;
-    m.n_vocab = 154880;
-    m.rms_eps = 1e-5f;
-    MetaKV k(m);
-    k.set("num_nextn_predict_layers", "1").set("hc_mult", "4").set("n_routed_experts", "288")
-     .set("index_topk", "2048")
-     .set("vision_config.model_type", "glm5_next_vision")
-     .set("vision_config.depth", "2")
-     .set("vision_config.hidden_size", "1024")
-     .set("vision_config.num_heads", "16")
-     .set("vision_config.intermediate_size", "4096")
-     .set("vision_config.patch_size", "14")
-     .set("vision_config.temporal_patch_size", "2")
-     .set("vision_config.in_channels", "3")
-     .set("vision_config.spatial_merge_size", "2")
-     .set("vision_config.out_hidden_size", "4096")
-     .set("vision_config.projection_intermediate_size", "10240")
-     .set("vision_config.swiglu_limit", "10")
-     .set("vision_config.hidden_act", "silu")
-     .set("vision_config.attention_bias", "1")
-     .set("vision_config.rms_norm_eps", "1.0000000000000001e-05");
-    return k;
-}
-
-void glm53_encs(RadBuilder& b) {
-    const auto mx = rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
-    const auto fp8 = rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
-    b.kv_block = 4;
-    b.encs = glm_mx_encs();
-}
-
-RadBuildCtx glm53_vl_ctx(int rank, int world, int64_t patches, int max_spec = 3) {
-    RadBuildCtx c = spec_ctx(rank, world, max_spec);
-    c.max_tok = 512;
-    c.max_seqs = 4;
-    c.max_ctx = 4096;
-    c.max_enc_patches = patches;
-    return c;
-}
-
-}  /* namespace */
-
 /* The latent and the index cache are computed whole on every rank (rad_block_glm_mla.h,
  * rad_block_glm_indexer.h) and the plugin says so, which lets the host tier keep each once a slot
  * under tensor parallelism instead of once a rank. The linear groups travel in the checkpoint
@@ -2240,21 +2178,6 @@ TEST(glm53_declares_its_latent_and_index_caches_replicated) {
         }
     }
 }
-
-/* The tower is declared only with an encoder budget, last, its weights replicated in their own
- * groups past the 45 layers and the MTP layer's, its 2-D rotary the axial one at sixteen
- * frequencies an axis, gate and up joined gate first; one scatter over the trunk's embedding and
- * one over the draft head's. */
-/* What the tower does not serve is refused by name at declare, not computed as another model. */
-/* An encoder pass issues the tower and nothing else: the stem, two blocks, the post-norm, the
- * downsample's unfold and GEMM, and the merger, over two pictures of 8 x 8 patches. The rotary
- * reads the row and column planes, attention and the unfold the segment bounds. */
-/* A prefill chunk whose tokens 1..4 are a picture's rows: the trunk writes them over the lookup
- * before the embedding's all-reduce, and so does the draft head's history pass over its own
- * lookup; a text-only step on the same program issues no scatter. */
-/* A sizing declare with the tower is the real graph at fewer rows: the same ops with the same
- * fixed parameters (the attention's longest segment included), and nothing declared to the core. */
-RAD_TEST_MAIN()
 
 /* ==================================================================== the row rule */
 
@@ -2406,198 +2329,6 @@ TEST(glm53_issues_every_op_with_the_operand_count_its_schema_declares) {
     if (lib.r4d) CHECK(uncovered.empty());
 }
 
-/* ==================================================================== the container's names */
-namespace {
-
-/* The served container, GLM-5.3-Flash-Quark-MXFP4-vision.rad, as `rad-info -v` lists it: each
- * weight's name and stored encoding, for the model, one KDA layer (0, with the dense feed-forward
- * of layers 0 to 2), one MLA layer (3, with its experts 0 and 287), the MTP layer under its
- * `mtp.` scope (the fp8 linears of its layer under `mtp.mtp.`, as the converter wrote them) and
- * the tower's first block. The other layers of a kind carry the same names at their own index. */
-struct ContainerWeight {
-    const char* name;
-    const char* enc;
-};
-const ContainerWeight kGlm53Container[] = {
-    { "output.weight", "bf16" },
-    { "output_norm.weight", "bf16" },
-    { "token_embd.weight", "bf16" },
-    { "v.downsample.bias", "bf16" },
-    { "v.downsample.weight", "bf16" },
-    { "v.merger.down.weight", "bf16" },
-    { "v.merger.gate_up.weight", "bf16" },
-    { "v.merger.norm.bias", "bf16" },
-    { "v.merger.norm.weight", "bf16" },
-    { "v.merger.proj.weight", "bf16" },
-    { "v.patch.bias", "bf16" },
-    { "v.patch.weight", "bf16" },
-    { "v.post_norm.weight", "bf16" },
-    { "blk.0.attn_beta.weight", "bf16" },
-    { "blk.0.attn_forget_a.weight", "bf16" },
-    { "blk.0.attn_forget_b.weight", "bf16" },
-    { "blk.0.attn_gate_a.weight", "bf16" },
-    { "blk.0.attn_gate_b.weight", "bf16" },
-    { "blk.0.attn_norm.weight", "bf16" },
-    { "blk.0.attn_output.weight", "bf16" },
-    { "blk.0.attn_qkv.weight", "bf16" },
-    { "blk.0.ffn_down.weight", "fp8_e4m3*f32[128x128]" },
-    { "blk.0.ffn_gate_up.weight", "fp8_e4m3*f32[128x128]" },
-    { "blk.0.ffn_norm.weight", "bf16" },
-    { "blk.0.hc_attn.base", "f32" },
-    { "blk.0.hc_attn.fn", "bf16" },
-    { "blk.0.hc_attn.scale", "f32" },
-    { "blk.0.hc_ffn.base", "f32" },
-    { "blk.0.hc_ffn.fn", "bf16" },
-    { "blk.0.hc_ffn.scale", "f32" },
-    { "blk.0.ssm_a", "f32" },
-    { "blk.0.ssm_conv.weight", "bf16" },
-    { "blk.0.ssm_dt_bias", "f32" },
-    { "blk.0.ssm_norm.weight", "bf16" },
-    { "blk.3.attn_kv_a.weight", "fp8_e4m3*f32[128x128]" },
-    { "blk.3.attn_kv_a_norm.weight", "bf16" },
-    { "blk.3.attn_kv_b.weight", "bf16" },
-    { "blk.3.attn_norm.weight", "bf16" },
-    { "blk.3.attn_output.weight", "fp8_e4m3*f32[128x128]" },
-    { "blk.3.attn_q_a.weight", "fp8_e4m3*f32[128x128]" },
-    { "blk.3.attn_q_a_norm.weight", "bf16" },
-    { "blk.3.attn_q_b.weight", "fp8_e4m3*f32[128x128]" },
-    { "blk.3.ffn_down_shexp.weight", "fp4_e2m1*e8m0[1x32]" },
-    { "blk.3.ffn_gate_up_shexp.weight", "fp4_e2m1*e8m0[1x32]" },
-    { "blk.3.ffn_norm.weight", "bf16" },
-    { "blk.3.glm_router.correction", "f32" },
-    { "blk.3.glm_router.weight", "bf16" },
-    { "blk.3.hc_attn.base", "f32" },
-    { "blk.3.hc_attn.fn", "bf16" },
-    { "blk.3.hc_attn.scale", "f32" },
-    { "blk.3.hc_ffn.base", "f32" },
-    { "blk.3.hc_ffn.fn", "bf16" },
-    { "blk.3.hc_ffn.scale", "f32" },
-    { "blk.3.index_ape", "bf16" },
-    { "blk.3.index_head.weight", "bf16" },
-    { "blk.3.index_key_gate.weight", "bf16" },
-    { "blk.3.index_norm.bias", "bf16" },
-    { "blk.3.index_norm.weight", "bf16" },
-    { "blk.3.index_query.weight", "bf16" },
-    { "blk.3.ffn_gate_up_exps.0.weight", "fp4_e2m1*e8m0[1x32]" },
-    { "blk.3.ffn_down_exps.0.weight", "fp4_e2m1*e8m0[1x32]" },
-    { "blk.3.ffn_gate_up_exps.287.weight", "fp4_e2m1*e8m0[1x32]" },
-    { "blk.3.ffn_down_exps.287.weight", "fp4_e2m1*e8m0[1x32]" },
-    { "mtp.blk.45.attn_kv_a_norm.weight", "bf16" },
-    { "mtp.blk.45.attn_kv_b.weight", "bf16" },
-    { "mtp.blk.45.attn_norm.weight", "bf16" },
-    { "mtp.blk.45.attn_q_a_norm.weight", "bf16" },
-    { "mtp.blk.45.ffn_norm.weight", "bf16" },
-    { "mtp.blk.45.index_ape", "bf16" },
-    { "mtp.blk.45.index_head.weight", "bf16" },
-    { "mtp.blk.45.index_norm.bias", "bf16" },
-    { "mtp.blk.45.index_norm.weight", "bf16" },
-    { "mtp.eh_proj.weight", "bf16" },
-    { "mtp.enorm.weight", "bf16" },
-    { "mtp.hnorm.weight", "bf16" },
-    { "mtp.mtp.blk.45.attn_kv_a.weight", "fp8_e4m3*f32[128x128]" },
-    { "mtp.mtp.blk.45.attn_output.weight", "fp8_e4m3*f32[128x128]" },
-    { "mtp.mtp.blk.45.attn_q_a.weight", "fp8_e4m3*f32[128x128]" },
-    { "mtp.mtp.blk.45.attn_q_b.weight", "fp8_e4m3*f32[128x128]" },
-    { "mtp.mtp.blk.45.ffn_down_shexp.weight", "fp8_e4m3*f32[128x128]" },
-    { "mtp.mtp.blk.45.ffn_gate_up_shexp.weight", "fp8_e4m3*f32[128x128]" },
-    { "mtp.mtp.blk.45.glm_router.correction", "f32" },
-    { "mtp.mtp.blk.45.glm_router.weight", "bf16" },
-    { "mtp.mtp.blk.45.index_key_gate.weight", "bf16" },
-    { "mtp.mtp.blk.45.index_query.weight", "bf16" },
-    { "mtp.output_norm.weight", "bf16" },
-    { "mtp.blk.45.ffn_gate_up_exps.0.weight", "fp8_e4m3*f32[128x128]" },
-    { "mtp.blk.45.ffn_down_exps.0.weight", "fp8_e4m3*f32[128x128]" },
-    { "mtp.blk.45.ffn_gate_up_exps.287.weight", "fp8_e4m3*f32[128x128]" },
-    { "mtp.blk.45.ffn_down_exps.287.weight", "fp8_e4m3*f32[128x128]" },
-    { "v.blk.0.down.bias", "bf16" },
-    { "v.blk.0.down.weight", "bf16" },
-    { "v.blk.0.gate_up.bias", "bf16" },
-    { "v.blk.0.gate_up.weight", "bf16" },
-    { "v.blk.0.k_norm.weight", "bf16" },
-    { "v.blk.0.norm1.weight", "bf16" },
-    { "v.blk.0.norm2.weight", "bf16" },
-    { "v.blk.0.proj.bias", "bf16" },
-    { "v.blk.0.proj.weight", "bf16" },
-    { "v.blk.0.q_norm.weight", "bf16" },
-    { "v.blk.0.qkv.bias", "bf16" },
-    { "v.blk.0.qkv.weight", "bf16" },
-};
-
-RadEncoding container_enc(const std::string& e) {
-    if (e == "fp8_e4m3*f32[128x128]") return rad_enc_affine(RAD_F8E4M3, RAD_F32, 128, 128);
-    if (e == "fp4_e2m1*e8m0[1x32]") return rad_enc_affine(RAD_FP4E2M1, RAD_E8M0, 1, 32);
-    if (e == "f32") return rad_enc_plain(RAD_F32);
-    if (e != "bf16") fprintf(stderr, "    unknown container encoding '%s'\n", e.c_str());
-    return rad_enc_plain(RAD_BF16);
-}
-
-/* The table above expanded to every layer: a KDA layer's names from layer 0 (its dense
- * feed-forward in layers 0 to 2 only), an MLA layer's from layer 3, the MoE's from layer 3 into
- * every layer from 3, the tower's 24 blocks from block 0. `encs` answers rad_weight_encoding as
- * the container would; an expert's key stands without its index, so every expert matches it,
- * and the keys run longest first, because the fake matches a key anywhere in the name asked
- * (`output.weight` is inside `blk.3.attn_output.weight`). */
-struct Glm53Container {
-    std::set<std::string> names;
-    std::map<std::string, std::string> enc;
-    std::vector<std::pair<std::string, RadEncoding>> encs;
-};
-const Glm53Container& glm53_container() {
-    static Glm53Container c;
-    static bool built = false;
-    if (built) return c;
-    built = true;
-    std::set<std::string> keys;
-    auto put = [&](const std::string& name, const char* e) {
-        if (!c.names.insert(name).second) return;
-        c.enc[name] = e;
-        std::string key = name;
-        const size_t ex = key.find("_exps.");
-        if (ex != std::string::npos) key = key.substr(0, ex + 5);
-        if (keys.insert(key).second) c.encs.push_back({ key, container_enc(e) });
-    };
-    auto at_layer = [](const std::string& n, size_t prefix, int l) {
-        return "blk." + std::to_string(l) + "." + n.substr(prefix);
-    };
-    for (const ContainerWeight& w : kGlm53Container) {
-        const std::string n = w.name;
-        if (n.rfind("blk.0.", 0) == 0) {
-            const bool dense = n.find(".ffn_") != std::string::npos;
-            for (int l = 0; l < 45; ++l)
-                if (l % 4 != 3 && (!dense || l < 3)) put(at_layer(n, 6, l), w.enc);
-        } else if (n.rfind("blk.3.", 0) == 0) {
-            const bool moe = n.find(".ffn_") != std::string::npos ||
-                             n.find(".glm_router.") != std::string::npos;
-            for (int l = 3; l < 45; ++l)
-                if (moe || l % 4 == 3) put(at_layer(n, 6, l), w.enc);
-        } else if (n.rfind("v.blk.0.", 0) == 0) {
-            for (int l = 0; l < 24; ++l) put("v.blk." + std::to_string(l) + "." + n.substr(8), w.enc);
-        } else {
-            put(n, w.enc);
-        }
-    }
-    std::stable_sort(c.encs.begin(), c.encs.end(), [](const auto& a, const auto& b) {
-        return a.first.size() > b.first.size();
-    });
-    return c;
-}
-
-/* An expert's entry stands for its siblings: any index reads as expert 0's. */
-std::string as_expert_zero(std::string n) {
-    const size_t ex = n.find("_exps.");
-    if (ex == std::string::npos) return n;
-    const size_t dot = n.find('.', ex + 6);
-    return dot == std::string::npos ? n : n.substr(0, ex + 6) + "0" + n.substr(dot);
-}
-
-}  /* namespace */
-
-/* Every weight the plugin declares reads an entry the served container holds: under its own name,
- * or through `source` for a view (a scale plane, the row form's full-width projections), and
- * every GEMM names the dtype its weight's stored encoding calls for: `fp8a8f32` on the f32-scaled
- * block FP8, `mxfp4a8` on the MXFP4 experts, `bf16` on the plain linears. The encodings come
- * from the table, as the container would answer. A full-width view declared as its own weight
- * at `fp8a8` passed every host test and left 88 bands with no kernel at the eight-card start. */
 /* plugin/glm declines a machine whose cards are all another family's (rad_plugin_open, as libr4d
  * does), so its schema cannot pick a fused form no device row serves there. Its check reads the
  * KFD topology from a directory, here fake trees: no topology and a CPU node alone keep it, a
@@ -2648,3 +2379,5 @@ TEST(glm5next_probe_guards_enc_merge_overflow) {
         CHECK_EQ(q.enc_merge, 0);
     }
 }
+
+RAD_TEST_MAIN()
