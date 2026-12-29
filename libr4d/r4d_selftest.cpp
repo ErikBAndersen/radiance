@@ -7952,7 +7952,9 @@ static void w4asym_split_keeps_bytes(const Plugin& pl, int64_t N, int64_t K, int
  * and walked in turn, as in perf_row, so the printed GB/s is the weight stream's. */
 static void w5a16_perf(const Plugin& pl, int bits, int64_t M, int64_t N, int64_t K,
                        int min_iters = 12, uint32_t adt = RAD_F16) {
-    const char* row = bits == 5 ? "gemm_w5a16_nt_m64" : "gemm_w4a16_asym_nt_m64";
+    const bool i8 = adt == RAD_I8;   /* --perfw4i8: the int8 activation with a scale per (row, 128) */
+    const char* const dt = i8 ? "w4a8i8_asym" : bits == 5 ? "w5a16" : "w4a16_asym";
+    const char* row = i8 ? "gemm_w4a8i8_nt_m64" : bits == 5 ? "gemm_w5a16_nt_m64" : "gemm_w4a16_asym_nt_m64";
     const RadKernelInfo* r = find(pl, row);
     if (!r) { std::printf("row absent\n"); return; }
     const int64_t G = K / 128;
@@ -7966,7 +7968,7 @@ static void w5a16_perf(const Plugin& pl, int bits, int64_t M, int64_t N, int64_t
         p.data[2][(size_t)i] = 8;
     }
     std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128),
-                                 PS("dtype", bits == 5 ? "w5a16" : "w4a16_asym") };
+                                 PS("dtype", dt) };
     std::vector<uint8_t> wq, ws;
     if (stored(r, lp, 2, p, { "codes" }, &wq) != RAD_OK || stored(r, lp, 3, p, { "scale", "zero" }, &ws) != RAD_OK) {
         std::printf("relayout failed\n");
@@ -7974,12 +7976,16 @@ static void w5a16_perf(const Plugin& pl, int bits, int64_t M, int64_t N, int64_t
     }
     const size_t copies = std::max<size_t>(2, (size_t)(256u << 20) / wq.size() + 1);
     void* d_w = dalloc(wq.size() * copies), *d_s = dalloc(ws.size() * copies);
-    void* d_a = dalloc((size_t)(M * K * 2)), *d_y = dalloc((size_t)(M * N * 2));
-    if (!d_w || !d_s || !d_a || !d_y) { std::printf("hipMalloc failed\n"); return; }
+    void* d_a = dalloc((size_t)(M * K * 2)), *d_as = dalloc((size_t)(M * G * 4)), *d_y = dalloc((size_t)(M * N * 2));
+    if (!d_w || !d_s || !d_a || !d_as || !d_y) { std::printf("hipMalloc failed\n"); return; }
     std::vector<uint16_t> ha((size_t)(M * K));
-    for (size_t i = 0; i < ha.size(); ++i)
-        rad_store_f32(ha.data(), adt, (int64_t)i, 0.003f * (float)((int)(i % 97) - 48));
+    if (i8)
+        for (size_t i = 0; i < (size_t)(M * K); ++i) ((int8_t*)ha.data())[i] = (int8_t)((int)(i % 97) - 48);
+    else
+        for (size_t i = 0; i < ha.size(); ++i)
+            rad_store_f32(ha.data(), adt, (int64_t)i, 0.003f * (float)((int)(i % 97) - 48));
     dput_into(d_a, ha);
+    dput_into(d_as, std::vector<float>((size_t)(M * G), 0.003f));
     for (size_t c = 0; c < copies; ++c) {
         dput_into((uint8_t*)d_w + c * wq.size(), wq);
         dput_into((uint8_t*)d_s + c * ws.size(), ws);
@@ -7990,7 +7996,7 @@ static void w5a16_perf(const Plugin& pl, int bits, int64_t M, int64_t N, int64_t
     std::vector<Cfg> cfgs;
     for (int sk : { 0, 1, 2, 4, 5, 8 })
         for (int mb : { 0, 1, 2, 4 })
-            for (int npw : { 1, 4 })
+            for (int npw : { 1, 2, 4 })
                 for (int wv : { 1, 2, 4 }) cfgs.push_back({ wv, sk, mb, npw, 1 });
     double best = 1e30;
     Cfg bc{};
@@ -7999,9 +8005,10 @@ static void w5a16_perf(const Plugin& pl, int bits, int64_t M, int64_t N, int64_t
             T(d_a, adt, { M, K }), T(nullptr, RAD_F32, { 1 }), T(d_w, RAD_U8, { (int64_t)wq.size() }),
             T(d_s, RAD_U8, { (int64_t)ws.size() }), T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }),
             T(nullptr, RAD_F32, { 1 }) };
-        absent(ts[1]); absent(ts[5]); absent(ts[6]);
+        if (i8) ts[1] = T(d_as, RAD_F32, { M, G }); else absent(ts[1]);
+        absent(ts[5]); absent(ts[6]);
         std::vector<RadParam> ps = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128),
-            PS("dtype", bits == 5 ? "w5a16" : "w4a16_asym"), PI("wv", c.wv), PI("sk", c.sk),
+            PS("dtype", dt), PI("wv", c.wv), PI("sk", c.sk),
             PI("mb", c.mb), PI("npw", c.npw), PI("nt", c.nt) };
         RadArgs a = make_args(ts, ps);
         if (r->launch(&a, nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) continue;
@@ -8166,6 +8173,142 @@ static void wpa_perf(const Plugin& pl, int64_t N, int64_t K, int64_t M, int iter
     }
 }
 
+
+/* The operands of an a4 linear at one shape, for the rows that can serve it: the stored weight and
+ * (scale, zero) planes (the w4 layout every one of them shares), quant_act_i8g's int8 activation
+ * with an f32 scale per (row, part, 128), and that activation's value as f16 and bf16 rows. */
+struct A4Ops {
+    int64_t M = 0, N = 0, K = 0, G = 0, pb1 = 0, pb2 = 0;
+    int     parts = 1;
+    std::vector<uint8_t> wq, ws;
+    void* d_a8 = nullptr, *d_as = nullptr, *d_af = nullptr, *d_ab = nullptr;
+    void* d_w = nullptr, *d_s = nullptr, *d_y = nullptr;
+    size_t copies = 1;
+    bool  ok = false;
+    std::vector<RadTensor> i8() const {
+        std::vector<RadTensor> ts = { T(d_a8, RAD_I8, { M, parts * K }), T(d_as, RAD_F32, { M, parts * G }),
+            T(d_w, RAD_U8, { (int64_t)wq.size() }), T(d_s, RAD_U8, { (int64_t)ws.size() }),
+            T(d_y, RAD_BF16, { M, N }), T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_F32, { 1 }) };
+        absent(ts[5]); absent(ts[6]);
+        return ts;
+    }
+    std::vector<RadTensor> fl(uint32_t adt) const {
+        std::vector<RadTensor> ts = { T(adt == RAD_BF16 ? d_ab : d_af, adt, { M, parts * K }),
+            T(nullptr, RAD_F32, { 1 }), T(d_w, RAD_U8, { (int64_t)wq.size() }),
+            T(d_s, RAD_U8, { (int64_t)ws.size() }), T(d_y, RAD_BF16, { M, N }),
+            T(nullptr, RAD_F32, { 1 }), T(nullptr, RAD_F32, { 1 }) };
+        absent(ts[1]); absent(ts[5]); absent(ts[6]);
+        return ts;
+    }
+    std::vector<RadParam> ps(const char* dt) const {
+        std::vector<RadParam> v = { PI("M", M), PI("N", N), PI("K", K), PI("group", 128), PS("dtype", dt) };
+        if (pb1) v.push_back(PI("pb1", pb1));
+        if (pb2) v.push_back(PI("pb2", pb2));
+        return v;
+    }
+};
+
+static A4Ops a4_ops(const RadKernelInfo* r, int64_t M, int64_t N, int64_t K, int64_t pb1, int64_t pb2,
+                    size_t cold_bytes) {
+    A4Ops o;
+    o.M = M; o.N = N; o.K = K; o.G = K / 128; o.pb1 = pb1; o.pb2 = pb2;
+    o.parts = PartCut(N, pb1, pb2).parts;
+    const Planes p = asym_planes(4, N, K, RAD_U8);
+    std::vector<RadParam> lp = { PI("N", N), PI("K", K), PI("group", 128), PS("dtype", "w4a8i8_asym") };
+    if (stored(r, lp, 2, p, { "codes" }, &o.wq) != RAD_OK ||
+        stored(r, lp, 3, p, { "scale", "zero" }, &o.ws) != RAD_OK) return o;
+    const int64_t PK = o.parts * K, PG = o.parts * o.G;
+    std::vector<uint8_t> ha((size_t)(M * PK));
+    std::vector<float> as((size_t)(M * PG));
+    std::vector<uint16_t> hf((size_t)(M * PK)), hb((size_t)(M * PK));
+    for (int64_t i = 0; i < M; ++i) {
+        for (int64_t c = 0; c < PG; ++c)
+            as[(size_t)(i * PG + c)] = 0.002f * (float)(1 + st_mix32((uint32_t)(i * PG + c) ^ 0xa5u) % 97);
+        for (int64_t k = 0; k < PK; ++k) {
+            const int q8 = (int)(st_mix32((uint32_t)(i * PK + k) ^ 0x3cu) % 255u) - 127;
+            ha[(size_t)(i * PK + k)] = (uint8_t)(int8_t)q8;
+            const float x = (float)q8 * as[(size_t)(i * PG + k / 128)];
+            rad_store_f32(hf.data(), RAD_F16, i * PK + k, x);
+            rad_store_f32(hb.data(), RAD_BF16, i * PK + k, x);
+        }
+    }
+    o.copies = cold_bytes ? std::max<size_t>(2, cold_bytes / o.wq.size() + 1) : 1;
+    o.d_a8 = dput(ha); o.d_as = dput(as); o.d_af = dput(hf); o.d_ab = dput(hb);
+    o.d_w = dalloc(o.wq.size() * o.copies); o.d_s = dalloc(o.ws.size() * o.copies);
+    o.d_y = dalloc((size_t)(M * N * 2) + 64);
+    if (!o.d_a8 || !o.d_as || !o.d_af || !o.d_ab || !o.d_w || !o.d_s || !o.d_y) return o;
+    for (size_t c = 0; c < o.copies; ++c) {
+        dput_into((uint8_t*)o.d_w + c * o.wq.size(), o.wq);
+        dput_into((uint8_t*)o.d_s + c * o.ws.size(), o.ws);
+    }
+    o.ok = true;
+    return o;
+}
+
+/* One launch of `r` over `ts` with `ps`, the output's M * N bf16 read back; false if refused. */
+static bool a4_run(const RadKernelInfo* r, const A4Ops& o, std::vector<RadTensor> ts, std::vector<RadParam> ps,
+                   std::vector<uint16_t>* out) {
+    RadArgs a = make_args(ts, ps, r);
+    st_memset(o.d_y, 0xa5, (size_t)(o.M * o.N * 2) + 64);
+    if (r->launch(&a, nullptr) != RAD_OK || st_stream_sync(nullptr) != hipSuccess) return false;
+    out->assign((size_t)(o.M * o.N) + 32, 0);
+    dget_into(o.d_y, *out);
+    return true;
+}
+
+/* gemm_w4a8i8_nt_m64 against gemm_w4a8i8_tiled over the same operands. The two fold the same
+ * exact group sums in the same expression and order, so at one k split (sk 1) every byte is the
+ * tiled kernel's, at every wv / mb / npw; at the row's own split the f32 partials are summed in
+ * another order, which is checked against the tiled result's values. */
+static void w4a8i8_m64_matches_tiled(const Plugin& pl, int64_t M, int64_t N, int64_t K, int64_t pb1 = 0,
+                                     int64_t pb2 = 0) {
+    const char* row = "gemm_w4a8i8_nt_m64";
+    char nm[160];
+    std::snprintf(nm, sizeof nm, "%s against gemm_w4a8i8_tiled M=%lld N=%lld K=%lld pb1=%lld pb2=%lld", row,
+                  (long long)M, (long long)N, (long long)K, (long long)pb1, (long long)pb2);
+    const RadKernelInfo* r = find(pl, row), *rt = find(pl, "gemm_w4a8i8_tiled");
+    if (!r || !rt || !rt->layout || !rt->relayout) { ok(nm, false, "row or hooks absent"); return; }
+    const A4Ops o = a4_ops(rt, M, N, K, pb1, pb2, 0);
+    if (!o.ok) { ok(nm, false, "operands"); return; }
+    std::vector<uint16_t> want, got;
+    if (!a4_run(rt, o, o.i8(), o.ps("w4a8i8_asym"), &want)) { ok(nm, false, "tiled launch refused"); return; }
+    const auto guard = [&](const std::vector<uint16_t>& v) {
+        return std::all_of(v.end() - 32, v.end(), [](uint16_t x) { return x == 0xa5a5; });
+    };
+    int points = 0;
+    for (int wv : { 1, 2 })
+        for (int mb : { 0, 1, 2, 4 })
+            for (int npw : { 1, 2, 4 }) {
+                const int mt = mb ? mb : (int)std::min<int64_t>(4, (M + 15) / 16);
+                if (npw > 1 && mt > 2) continue;   /* the geometries the row refuses */
+                std::vector<RadParam> ps = o.ps("w4a8i8_asym");
+                ps.insert(ps.end(), { PI("wv", wv), PI("sk", 1), PI("mb", mb), PI("npw", npw), PI("nt", 1) });
+                char pt[224];
+                std::snprintf(pt, sizeof pt, "%s bytes wv=%d sk=1 mb=%d npw=%d", nm, wv, mb, npw);
+                if (!a4_run(r, o, o.i8(), ps, &got)) { ok(pt, false, "launch refused"); return; }
+                size_t diff = 0;
+                for (size_t i = 0; i < (size_t)(M * N); ++i) diff += got[i] != want[i];
+                ok(pt, diff == 0 && guard(got),
+                   diff ? std::to_string(diff) + " of " + std::to_string(M * N) + " elements differ"
+                        : guard(got) ? "" : "output guard overwritten");
+                ++points;
+            }
+    /* the row's own point (its split) */
+    if (!a4_run(r, o, o.i8(), o.ps("w4a8i8_asym"), &got)) { ok(nm, false, "launch refused"); return; }
+    double num = 0, den = 0;
+    size_t diff = 0;
+    for (size_t i = 0; i < (size_t)(M * N); ++i) {
+        const double w = h_bf16(want[i]), d = (double)h_bf16(got[i]) - w;
+        num += d * d; den += w * w;
+        diff += got[i] != want[i];
+    }
+    const double rel = den > 0 ? std::sqrt(num / den) : std::sqrt(num);
+    char d[128];
+    std::snprintf(d, sizeof d, "%d sk=1 points equal; own split: rel_l2 %.3e, %zu of %lld bf16 differ", points,
+                  rel, diff, (long long)(M * N));
+    std::printf("        %s\n", d);
+    ok(nm, points > 0 && rel < 2e-3 && guard(got), d);
+}
 
 /* Two decode GEMMs the engine may overlap (gemm_mxfp4a8_decode is a concurrent row: its split
  * partial is the op's scratch and its arrival counters are keyed on the output). Each GEMM has its
@@ -44185,6 +44328,15 @@ static void device_cases(const Plugin& pl, const std::vector<int>& devs) {
                 wpa8i8_numeric(pl, 4, w.M, w.N, w.K, 0, 0, RAD_U4);
     }
 
+    if (sel("gemm_w4a8i8_nt_m64")) {
+        if (!g_case) std::printf("\nthe 4-bit asymmetric int8 decode GEMM, against the tiled kernel's bytes\n");
+        struct Wp { int64_t M, N, K, pb1 = 0, pb2 = 0; };
+        for (const Wp& w : { Wp{ 1, 272, 1280 }, { 5, 400, 640 }, { 16, 1280, 1024 }, { 17, 256, 2560 },
+                             { 33, 512, 2560, 128, 384 }, { 48, 2560, 1280, 1536 }, { 64, 1024, 5120 },
+                             { 16, 17408, 5120 }, { 16, 5120, 17408 } })
+            w4a8i8_m64_matches_tiled(pl, w.M, w.N, w.K, w.pb1, w.pb2);
+    }
+
     if (sel("gemm_w4a16_asym_nt_m64")) {
         if (!g_case) std::printf("\nthe 4-bit asymmetric f16 GEMM, against the planes' meaning\n");
         w4_bf16_activation_matches_cast(pl);
@@ -45134,8 +45286,10 @@ int main(int argc, char** argv) {
             opt_int(i, perf_it);
         } else if (!std::strcmp(argv[i], "--perfq")) {
             if (!parse_nkm(i, perf_q)) { usage(); return 2; }
-        } else if (!std::strcmp(argv[i], "--perfw4") || !std::strcmp(argv[i], "--perfw4bf16")) {
-            if (!parse_nkm(i, perf_w4, !std::strcmp(argv[i], "--perfw4bf16") ? 2 : 1)) { usage(); return 2; }
+        } else if (!std::strcmp(argv[i], "--perfw4") || !std::strcmp(argv[i], "--perfw4bf16") ||
+                   !std::strcmp(argv[i], "--perfw4i8")) {
+            if (!parse_nkm(i, perf_w4, !std::strcmp(argv[i], "--perfw4bf16") ? 2
+                                       : !std::strcmp(argv[i], "--perfw4i8") ? 3 : 1)) { usage(); return 2; }
             if (perf_n <= 0 || perf_n % 16 || perf_k <= 0 || perf_k % 128 ||
                 perf_m < 1 || perf_m > 64 || perf_it < 1) {
                 std::fprintf(stderr, "--perfw4: positive N in 16s, K in 128s, M 1..64, iters > 0\n");
@@ -45495,7 +45649,7 @@ int main(int argc, char** argv) {
         else if (perf_mx)    mx_perf(pl, perf_n, perf_k, perf_m, perf_it);
         else if (perf_bf)    bf16_perf(pl, perf_n, perf_k, perf_m, perf_it);
         else if (perf_w4)    w5a16_perf(pl, 4, perf_m, perf_n, perf_k, perf_it,
-                                        perf_w4 == 2 ? RAD_BF16 : RAD_F16);
+                                        perf_w4 == 3 ? RAD_I8 : perf_w4 == 2 ? RAD_BF16 : RAD_F16);
         else if (perf_w8)    w8_perf(pl, perf_n, perf_k, perf_m, perf_it);
         else if (perf_w2)    w2_perf(pl, perf_n, perf_k, perf_m, perf_it);
         dfree_all();

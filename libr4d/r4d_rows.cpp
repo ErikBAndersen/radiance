@@ -2074,6 +2074,17 @@ static const RadConstraint cGemmNtW4A8I8[] = {
     C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16),
     C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a8i8_asym"),
 };
+/* The same contract at decode heights: the skinny int8 kernel (r4d_gemm_wa8_nt_m64.hip). Up to 32
+ * rows only: from the third row tile on the tiled row is the faster one (39936 x 6656, 6656 x 19968
+ * and 4096 x 6656 together: 645 us against 701 at 48 rows, 648 against 745 at 64, R9700, 240 W). Its
+ * heights are a subset of the tiled row's unbounded M under one dtype, so it must outrank that row
+ * (R4D_PRIO_GEMM_SKINNY) in its band, as the narrow int8 rows outrank theirs (R4D_PRIO_GEMM_I8_M16). */
+extern "C" int r4d_rad_gemm_w4a8i8_m64(const RadArgs*, RadStream);
+enum { R4D_PRIO_GEMM_W4I8_M64 = 60 };
+static const RadConstraint cGemmNtW4A8I8M64[] = {
+    C_GE("M", 1), C_LE("M", 32), C_DIV("K", 128), C_DIV("N", 16),
+    C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w4a8i8_asym"),
+};
 static const RadConstraint cGemmNtW5A8I8[] = {
     C_GE("M", 1), C_DIV("K", 128), C_DIV("N", 16),
     C_EQ("group", R4D_W4_GROUP), C_IN("dtype", "w5a8i8"),
@@ -5303,6 +5314,12 @@ ROW_DEV("gemm_w4a16_asym_nt_m64", "gemm_nt_q", "gemm",
     "f16 or bf16 A (parts side by side; bf16 is narrowed on load as cast_bf16_f16 does), 4-bit W with an f16 scale and integer zero per 128 K, bf16 C, fp32 accumulate",
     R4D_PRIO_GEMM_SKINNY, cGemmNtW4Asym, ROW(tGemmSkinny), r4d_tune_valid_gemm, nullptr, nullptr, r4d_rad_gemm_w4a16asym_m64, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4, nullptr, r4d_rad_unrelayout_w4),
 
+ROW_DEV("gemm_w4a8i8_nt_m64", "gemm_nt_q", "gemm",
+    "the 4-bit ASYMMETRIC weight x int8 activation GEMM at decode heights: gemm_w4a8_nt_m64's skinny int8 WMMA kernel over (code - zero), reading quant_act_i8g's row-major activation where it lies, the weight and activation scales folded per 128 of K as gemm_w4a8i8_tiled folds them (its bytes at sk = 1); split-K reduced in LDS; a partitioned weight (pb1/pb2) one launch a part",
+    "M <= 32; N a multiple of 16; K divisible by SK*128; the activation scale per (row, 128 of K); weight in the f16 kernel's fragment order",
+    "I8 A (parts side by side) with an f32 scale per (row, part, 128), 4-bit W with an f16 scale and integer zero per 128 K, bf16 C, int32 accumulate per 128 of K",
+    R4D_PRIO_GEMM_W4I8_M64, cGemmNtW4A8I8M64, ROW(tGemmSkinny), r4d_tune_valid_gemm, nullptr, nullptr, r4d_rad_gemm_w4a8i8_m64, nullptr, r4d_rad_layout_w4, r4d_rad_relayout_w4, nullptr, r4d_rad_unrelayout_w4),
+
 ROW_DEV("gemm_w4a8i8_tiled", "gemm_nt_q", "gemm",
     "the 4-bit ASYMMETRIC weight x int8 activation GEMM for prefill row counts (z-lab's ParoQuant int4): int8 WMMA over (code - zero), the weight and activation scales folded per 128 of K",
     "N a multiple of 16; K a multiple of 128; the activation scale per (row, 128 of K); weight in the f16 kernel's fragment order; a partitioned weight (pb1/pb2) one launch a part",
@@ -6835,6 +6852,8 @@ extern "C" int rad_kernel_chain(int i) {
          * as one launch of up to 32 rows */
         "gemm_w4a16_asym_nt_m64",
         "qkv_norm_rope_kv_store_i8", "qkv_norm_rope_kv_store_bf16",
+        /* and its int8 decode GEMM (one part): behind a quantiser or a fused junction's pair */
+        "gemm_w4a8i8_nt_m64",
         /* the split-KV decode and its merge (r4d_decode_launch_win); their prefill kernel stays
          * plain, and the backend chains only the kernels named r4dchain* */
         "attn_decode_h256_gqa2_i8", "attn_decode_h256_gqa2_bf16kv",

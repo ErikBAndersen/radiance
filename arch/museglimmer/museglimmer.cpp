@@ -5,7 +5,7 @@
  * museglimmer-30b-w4a8 recipe writes (`codes=i4/i8 group=128 scale=f16`) rides quant_act_i8 +
  * gemm_nt_q at w4a8 / w8a8; asymmetric int4/int5 affine per
  * [1 x 128] (`codes=u4/u5 zero=u8 group=128 scale=f16`) rides quant_act_i8g + gemm_nt_q at
- * w4a8i8_asym / w5a8i8, with the a16 low-latency decode form w4a16_asym / w5a16 up to 32 rows;
+ * w4a8i8_asym / w5a8i8, with the a16 low-latency decode forms w4a16_asym up to 16 rows and w5a16 up to 32;
  * int8 a 128 (i8g) rides gemm_nt_q at i8a8. Anything else is refused by name. A vision linear is
  * BF16, or int8 with a bf16 scale per (row, 128 of K) read by gemm_i8a8_row; block FP8 is retired.
  * The stem, position table, norms and biases stay BF16 and are refused by name if quantised.
@@ -747,6 +747,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
              * int8 pair (MlLinear::in_from). o and down are cut along K, in whole scale groups. */
             RAD_ARCH_TRY(plain_linear(lay, 0, lay.lq, nm.f("blk.%d.attn_q", (int)l), {src_q},
                                       q_dim, g.n_embd, RAD_SHARD_ROW, (int)l, m.b_h, m.b_q));
+            lay.lq.lends_a4 = true;
             RAD_ARCH_TRY(plain_linear(lay, 1, lay.lgate, nm.f("blk.%d.attn_gate", (int)l),
                                       {src_gate}, q_dim, g.n_embd, RAD_SHARD_ROW, (int)l, m.b_h,
                                       m.b_gate, {}, &lay.lq));

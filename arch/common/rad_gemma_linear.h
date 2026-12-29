@@ -35,18 +35,17 @@ struct G4Linear {
     /* the pair's scales a row: one, or one per 128 columns */
     int64_t    scale_w() const { return grouped() ? K / RAD_SCALE_GROUP : 1; }
     rad_buf    in = 0;            /* the bf16 input row `a` given at declare */
-    /* a4 at decode heights, as LinearQ's w4 (rad_linear.h): up to kA4Split rows w4a16_asym's
-     * skinny kernel, over f16 rows; w4a8i8_asym has only a prefill kernel, which at one row does
-     * 16 times the matrix work and reads its weight a quarter as fast. From the third 16-row tile
-     * on the prefill kernel is the faster one: at 39936 x 6656 and 64 rows it takes 0.38 ms on an
-     * R9700 at 240 W, the skinny kernel 0.52 ms at its best tuning.
+    /* a4 at decode heights, as LinearQ's w4 (rad_linear.h).
      *
-     * Up to kA4Narrow rows (one row tile, a verify pass of one sequence) the GEMM reads the bf16
-     * input itself and narrows it on load, with the cast's rounding: one launch a linear, and the
-     * weight stream hides the conversion. Every wave of the GEMM converts the rows it multiplies,
-     * so the work grows with the row tiles and with N, and from the second tile on it costs more
-     * than the launch it saves (R9700, 39936 x 6656 at 32 rows: 486 us over f16 rows, 578 over
-     * bf16 ones). There `cast` writes an f16 copy (`a16`) once, and gate, k and v read q's. */
+     * u4 codes: up to kA4Narrow rows (one row tile, a verify pass of one sequence) w4a16_asym's
+     * skinny kernel reads the bf16 input itself and narrows it on load, with the cast's rounding:
+     * one launch a linear, and the weight stream hides the conversion. Every wave converts the
+     * rows it multiplies, so from the second tile on the int8 pair is the faster input: there
+     * w4a8i8_asym has a skinny kernel up to 32 rows and the prefill kernel above. A 30B dense
+     * model's step of 32 rows takes 41.2 ms this way and 45.8 over an f16 copy (R9700, 240 W).
+     *
+     * u5 codes have no skinny int8 kernel: up to kA4Split rows they take w5a16's, over an f16 copy
+     * of the rows (`a16`) that `cast` writes once and gate, k and v read from q. */
     static constexpr int64_t kA4Split = 32, kA4Narrow = 16;
     int64_t    a4_split = 0;      /* rows up to which the f16 kernel serves; 0: no decode band */
     int64_t    a4_narrow = 0;     /* ...and up to which op_nar reads the bf16 row; 0: never */
@@ -66,6 +65,10 @@ struct G4Linear {
      * per-row grid, so with `in_from` set at declare this linear reads that linear's pair and
      * declares no quantiser of its own: one dispatch instead of three. */
     bool       shared_in = false;
+    /* Set before the readers are declared: this linear's pair serves them where both are a4 too.
+     * Neither side touches the pair up to q's a4_split. Off by default: a trunk that fuses its
+     * norms by `shared_in` would take another path. */
+    bool       lends_a4 = false;
 
     int  declare(RadBuilder* b, Names& nm, const Geom& g, const char* base,
                  std::initializer_list<const char*> src,
@@ -158,8 +161,10 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
                            RAD_ACCESS_PER_TOKEN, shard, grp, parts, np);
         }
         if (!w || !ws) return RAD_E_INVAL;
-        /* not an a4 linear's pair: below its decode band it writes none */
-        if (in_from && in_from->grouped() && !in_from->a4 && in_from->q8 && in_from->K == K) {
+        /* an a4 linear's pair only for another a4 one, where it lends it: in its decode band it
+         * writes none, and there an a4 reader reads none */
+        const bool lent = in_from && (!in_from->a4 || (in_from->lends_a4 && a4 && in_from->in == a));
+        if (lent && in_from->grouped() && in_from->q8 && in_from->K == K) {
             q8 = in_from->q8;
             s8 = in_from->s8;
             shared_in = true;
@@ -185,9 +190,12 @@ inline int G4Linear::declare(RadBuilder* b, Names& nm, const Geom& g, const char
                          w5 ? "w5a8i8" : a4 ? "w4a8i8_asym" : "i8a8", w, ws, { q8, s8 }, y);
         if (!op) return RAD_E_INVAL;
         if (a4) {
-            a4_split = std::min<int64_t>(kA4Split, g.max_tok);
+            const bool nar = !w5 && !std::strcmp(g.dtype, "bf16");   /* w5a16 takes f16 rows only */
+            a4_split = std::min<int64_t>(nar ? kA4Narrow : kA4Split, g.max_tok);
+            /* in its own band q writes no pair, so a linear that reads q's follows q's band */
+            if (shared_in && in_from->a4) a4_split = std::max(a4_split, in_from->a4_split);
             const char* dt = w5 ? "w5a16" : "w4a16_asym";
-            if (!w5 && !std::strcmp(g.dtype, "bf16")) {   /* w5a16 takes f16 rows only */
+            if (nar) {
                 a4_narrow = std::min<int64_t>(kA4Narrow, a4_split);
                 op_nar = decl_gemm_q(b, a4_narrow, N, K, RAD_SCALE_GROUP, dt, w, ws, { a }, y);
                 if (!op_nar) return RAD_E_INVAL;

@@ -15,6 +15,7 @@
 
 #define R4D_GEMM_W4A8_MAX_M 8192
 #define R4D_GEMM_W8A8_MAX_M 32768
+#define R4D_GEMM_W4A8I8_MAX_M 64
 #define R4D_GEMM_W8A8_KPB   32
 #define WAVE32 32
 
@@ -308,6 +309,259 @@ __global__ __launch_bounds__(R4D_W8A8_BOUNDS(MT, NPW)) void r4dchain_gemm_w8a8_n
   r4d_chain_done();
 }
 
+// ---- the four-bit asymmetric weight against quant_act_i8g's activation, at decode heights
+//
+// r4d_gemm_w4a8_nt_m64's wave layout, split and reduction over the same stored weight, for the
+// activation the prefill kernel of this grid reads (r4d_gemm_wpa8i8_tiled.hip): PLAIN ROW-MAJOR int8
+// codes with an f32 scale per (row, 128 of K). What differs from the body above:
+//
+//   * the activation is row-major, so a lane takes a k step as two dwords 8 bytes apart (the
+//     weight's fragment order puts true k 4h..4h+3 and 8+4h..8+4h+3 in half h), as the f16 kernel
+//     takes its two quadwords; nothing is re-tiled and the op needs no scratch;
+//   * the weight fragment is (code - zero) as signed bytes, made in registers with the prefill
+//     kernel's wpt_sub_zero (a lane's eight weights are one column's, so one zero): no row sums of
+//     the activation are needed, which quant_act_i8g does not write;
+//   * the activation scale is folded with the weight's, a group at a time, in the prefill kernel's
+//     own expression:  acc = fmaf(S, a_scale[row][g] * w_scale[col][g], acc),  S the group's exact
+//     int32 sum of a * (code - zero). At one k split (SK 1) that is the prefill kernel's result bit
+//     for bit, group by group in the same order; a split sums its SK partials in LDS, as every
+//     skinny kernel does, which moves the f32 sum's last bits before the bf16 rounding.
+//
+// Against the f16 kernel that served these heights (r4d_gemm_w5a16_nt_m64): the int8 matrix
+// instruction issues at twice the f16 one's rate (libr4d/README.md), and a step's rows see the
+// arithmetic a prefill pass gave them, so a verify pass and the prefill that cached its prefix
+// agree where the f16 form's activation differs from the int8 one in every element.
+__device__ __forceinline__ v2i dequant4_sub_zero(unsigned w, unsigned kz) {
+  // ((c | 0x80) - z) ^ 0x80 a byte, as wpt_sub_zero; kz = 0x80808080 - zero in every byte
+  v2i r;
+  r[0] = (int)(((w & 0x0F0F0F0Fu) + kz) ^ 0x80808080u);
+  r[1] = (int)((((w >> 4) & 0x0F0F0F0Fu) + kz) ^ 0x80808080u);
+  return r;
+}
+
+template <int MT, int NPW, bool NT>
+__device__ __forceinline__ void r4d_gemm_w4a8i8_nt_m64_body(
+    const signed char* __restrict__ A, const float* __restrict__ As,
+    const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK,
+    int lda, int as_rs, int ldc) {
+  constexpr int GRP = R4D_GEMM_W4A8_GROUP;
+  constexpr int KPB = 64;
+  extern __shared__ float red[];
+  const int tid = threadIdx.x, wave = tid / WAVE32, lane = tid % WAVE32;
+  const int col_local = wave / SK, ksplit = wave % SK;
+  const int nt0 = (blockIdx.x * WV + col_local) * NPW;
+  const int n0 = nt0 * 16;
+  const int mt0 = blockIdx.y * MT;
+  const int Ks = K / SK;
+  const int groups = Ks / GRP;
+  const int kbase = ksplit * Ks;
+
+  v8f acc[NPW][MT];
+#pragma unroll
+  for (int j = 0; j < NPW; j++)
+#pragma unroll
+    for (int i = 0; i < MT; i++) acc[j][i] = (v8f)(0.f);
+
+  if (n0 < N) {
+    r4d_gh1 pa[MT];
+#pragma unroll
+    for (int i = 0; i < MT; i++) {
+      int r = (mt0 + i) * 16 + (lane & 15);
+      r = r < M - 1 ? r : M - 1;
+      const size_t off = (size_t)r * lda + kbase + 4 * (lane >> 4);
+      pa[i] = (r4d_gh1)(const unsigned*)(A + off);
+    }
+    // The rows this lane's accumulators hold, element e of M tile i: 8 * half + e. Their scales
+    // are read as (a base every lane shares: the plane's start + the group) + (this lane's 32-bit
+    // byte offset, its K split's first group included: the split is a wave's, which the compiler
+    // cannot prove uniform), the form a global load takes with a scalar base: no 64-bit lane
+    // address is built in the K loop.
+    const int mb = mt0 * 16 + 8 * (lane >> 4);
+    unsigned so[MT][8];
+#pragma unroll
+    for (int i = 0; i < MT; i++)
+#pragma unroll
+      for (int e = 0; e < 8; e++) {
+        int m = mb + i * 16 + e;
+        m = m < M - 1 ? m : M - 1;
+        so[i][e] = (unsigned)(m * as_rs + kbase / GRP) * 4u;
+      }
+
+    const int kpb = K / KPB;
+    const int nsz = K / GRP;
+    r4d_gw4 pw[NPW];
+    r4d_gh1 ps4[NPW];
+    const int ntlast = N / 16 - 1;
+#pragma unroll
+    for (int j = 0; j < NPW; j++) {
+      const int t = (nt0 + j) < ntlast ? (nt0 + j) : ntlast;
+      pw[j] = (r4d_gw4)(const uint4v*)(Wq) +
+              (size_t)(t * kpb + kbase / KPB) * WAVE32 + lane;
+      ps4[j] = (r4d_gh1)(const unsigned*)(Ws) +
+               (size_t)(t * nsz + kbase / GRP) * 16 + (lane & 15);
+    }
+
+    constexpr int bpg = GRP / KPB;
+
+    for (int g = 0; g < groups; g++) {
+      float sc[NPW];
+      unsigned kz[NPW];
+#pragma unroll
+      for (int j = 0; j < NPW; j++) {
+        const unsigned sz = ps4[j][(size_t)g * 16];
+        sc[j] = __half2float(__ushort_as_half((unsigned short)(sz & 0xFFFFu)));
+        // the high half is -(1024 + zero) in f16: its low mantissa bits are the zero itself
+        kz[j] = 0x80808080u - ((sz >> 16) & 0x1Fu) * 0x01010101u;
+      }
+      // This group's activation scales, issued ahead of the WMMAs that hide their latency.
+      const char* psa = (const char*)(As + g);
+      float sa[MT][8];
+#pragma unroll
+      for (int i = 0; i < MT; i++)
+#pragma unroll
+        for (int e = 0; e < 8; e++) sa[i][e] = *(const float*)(psa + so[i][e]);
+
+      v8i g_acc[NPW][MT];
+#pragma unroll
+      for (int b = 0; b < bpg; b++) {
+        uint4v wv[NPW];
+#pragma unroll
+        for (int j = 0; j < NPW; j++) {
+          const size_t o = (size_t)(g * bpg + b) * WAVE32;
+          wv[j] = NT ? __builtin_nontemporal_load(&pw[j][o]) : pw[j][o];
+        }
+#pragma unroll
+        for (int s = 0; s < 4; s++) {
+          const int u = b * 4 + s;
+          v2i afrag[MT];
+#pragma unroll
+          for (int i = 0; i < MT; i++) {
+            afrag[i][0] = (int)pa[i][4 * u];
+            afrag[i][1] = (int)pa[i][4 * u + 2];
+          }
+#pragma unroll
+          for (int j = 0; j < NPW; j++) {
+            const v2i bfrag = dequant4_sub_zero(wv[j][s], kz[j]);
+#pragma unroll
+            for (int i = 0; i < MT; i++)
+              g_acc[j][i] = (u == 0) ? mmai<true>(afrag[i], bfrag, (v8i)(0))
+                                     : mmai<true>(afrag[i], bfrag, g_acc[j][i]);
+          }
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < NPW; j++)
+#pragma unroll
+        for (int i = 0; i < MT; i++)
+#pragma unroll
+          for (int e = 0; e < 8; e++)
+            acc[j][i][e] = fmaf((float)g_acc[j][i][e], sa[i][e] * sc[j], acc[j][i][e]);
+#pragma unroll
+      for (int i = 0; i < MT; i++) pa[i] += GRP / 4;
+    }
+  }
+
+  const int ncols = WV * NPW;
+  const int nthreads = WV * SK * WAVE32;
+#pragma unroll
+  for (int i = 0; i < MT; i++) {
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < NPW; j++) {
+      const int slot = ((col_local * NPW + j) * SK + ksplit) * 256;
+#pragma unroll
+      for (int e = 0; e < 8; e++) red[slot + e * WAVE32 + lane] = acc[j][i][e];
+    }
+    __syncthreads();
+    for (int idx = tid; idx < ncols * 256; idx += nthreads) {
+      const int col = idx >> 8, off = idx & 255;
+      float v = 0.f;
+      for (int s = 0; s < SK; s++) v += red[(col * SK + s) * 256 + off];
+      const int l = off & 31;
+      const int n = (blockIdx.x * ncols + col) * 16 + (l & 15);
+      const int m = (mt0 + i) * 16 + 8 * (l >> 4) + (off >> 5);
+      if (n < N && m < M) C[(size_t)m * ldc + n] = (__hip_bfloat16)v;
+    }
+  }
+}
+
+template <int MT, int NPW, bool NT>
+__global__ __launch_bounds__(R4D_W4A8_BOUNDS(NPW)) void r4d_gemm_w4a8i8_nt_m64_kernel(
+    const signed char* __restrict__ A, const float* __restrict__ As,
+    const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK,
+    int lda, int as_rs, int ldc) {
+  r4d_gemm_w4a8i8_nt_m64_body<MT, NPW, NT>(A, As, Wq, Ws, C, M, K, N, WV, SK, lda, as_rs, ldc);
+}
+
+// The chained form, behind the full acquire: the activation scales are a launch in front's output.
+template <int MT, int NPW, bool NT>
+__global__ __launch_bounds__(R4D_W4A8_BOUNDS(NPW)) void r4dchain_gemm_w4a8i8_nt_m64(
+    const signed char* __restrict__ A, const float* __restrict__ As,
+    const unsigned* __restrict__ Wq, const unsigned* __restrict__ Ws,
+    __hip_bfloat16* __restrict__ C, int M, int K, int N, int WV, int SK,
+    int lda, int as_rs, int ldc) {
+  r4d_chain_wait();
+  r4d_gemm_w4a8i8_nt_m64_body<MT, NPW, NT>(A, As, Wq, Ws, C, M, K, N, WV, SK, lda, as_rs, ldc);
+  r4d_chain_done();
+}
+
+void r4d_gemm_w4a8i8_m64_impl(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
+                              int WV, int SK, int MB, int NPW, int NT, int lda, int as_rs,
+                              int ldc, long stream, bool chain) {
+  if (M < 1 || M > R4D_GEMM_W4A8I8_MAX_M)
+    throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: M out of range");
+  if (N % 16) throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: N must be a multiple of 16");
+  if (K % (SK * R4D_GEMM_W4A8_GROUP))
+    throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: K must be divisible by SK*group");
+  if (WV * SK * WAVE32 > R4D_W4A8_BOUNDS(NPW))
+    throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: WV*SK*32 exceeds this tile's launch bound");
+  if (MB < 1 || MB > 4) throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: MB must be 1..4");
+  if (NPW != 1 && NPW != 2 && NPW != 4)
+    throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: NPW must be 1, 2 or 4");
+  if (NPW > 1 && MB > 2)
+    throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: MB > 2 at NPW 2 or 4 would spill");
+  if (lda < K || ldc < N || as_rs < K / R4D_GEMM_W4A8_GROUP)
+    throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: a row pitch under its row");
+  const int ntiles = N / 16, mtiles = (M + 15) / 16;
+  const int ncols = WV * NPW;
+  dim3 grid((ntiles + ncols - 1) / ncols, (mtiles + MB - 1) / MB), block(WV * SK * WAVE32);
+  const size_t smem = (size_t)ncols * SK * 256 * sizeof(float);
+  if (smem > 64 * 1024) throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: WV*NPW*SK too large");
+  auto Ap = (const signed char*)a;
+  auto Sp = (const float*)ascale;
+  auto Wp = (const unsigned*)wq;
+  auto Zp = (const unsigned*)ws;
+  auto Cp = (__hip_bfloat16*)c;
+  hipStream_t st = (hipStream_t)stream;
+#define LAUNCH(MT, NP, TT) do { if (chain) \
+    hipLaunchKernelGGL((r4dchain_gemm_w4a8i8_nt_m64<MT, NP, TT>), \
+    grid, block, smem, st, Ap, Sp, Wp, Zp, Cp, M, K, N, WV, SK, lda, as_rs, ldc); else \
+    hipLaunchKernelGGL((r4d_gemm_w4a8i8_nt_m64_kernel<MT, NP, TT>), \
+    grid, block, smem, st, Ap, Sp, Wp, Zp, Cp, M, K, N, WV, SK, lda, as_rs, ldc); } while (0)
+#define LAUNCH_MB4(NP, TT) switch (MB) { \
+    case 1: LAUNCH(1, NP, TT); break; \
+    case 2: LAUNCH(2, NP, TT); break; \
+    case 3: LAUNCH(3, NP, TT); break; \
+    case 4: LAUNCH(4, NP, TT); break; \
+    default: throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: MB unsupported"); }
+#define LAUNCH_MB2(NP, TT) switch (MB) { \
+    case 1: LAUNCH(1, NP, TT); break; \
+    case 2: LAUNCH(2, NP, TT); break; \
+    default: throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: MB > 2 at NPW 2 or 4 would spill"); }
+#define LAUNCH_NPW(TT) switch (NPW) { \
+    case 1: LAUNCH_MB4(1, TT); break; \
+    case 2: LAUNCH_MB2(2, TT); break; \
+    case 4: LAUNCH_MB2(4, TT); break; \
+    default: throw std::runtime_error("r4d gemm_w4a8i8_nt_m64: NPW must be 1, 2 or 4"); }
+  if (NT) { LAUNCH_NPW(true); } else { LAUNCH_NPW(false); }
+#undef LAUNCH_NPW
+#undef LAUNCH_MB2
+#undef LAUNCH_MB4
+#undef LAUNCH
+}
+
 void r4d_gemm_w4a8_impl(long a, long ascale, long wq, long ws, long asum, long c,
                         int M, int K, int N, int WV, int SK, int MB, int NPW, int NT,
                         bool asym, long stream, bool chain = false) {
@@ -429,6 +683,22 @@ void multi_user_point(const RadArgs* a, long long M, long long N, long long K, C
     c->npw = npw;
 }
 
+/* The int8-group kernel's own split at 17 to 32 rows (two row tiles), where nothing was tuned: two
+ * column tiles a wave over both row tiles, the weight read once. Timed launch by launch inside a
+ * serving run of a 30B dense model (R9700, 240 W): 39936 x 6656 261 us (476 with one row tile a
+ * wave), 6656 x 19968 147 with two K blocks (152 with four), 6656 x 4096 37 (56), and 4096 x 6656
+ * twice with 256 x 6656, launched over each other, 62 (104). A sweep of one product at a time picks
+ * other points, which lose there. */
+void two_tile_point(const RadArgs* a, long long M, long long K, Cfg* c) {
+    if (M <= 16 || M > 32) return;
+    R4dGemmCfg cv;
+    r4d_cfg_gemm(a, &cv);
+    if (cv.mb > 0 || cv.npw > 1 || cv.sk > 0 || cv.wv > 1) return;
+    c->npw = 2;
+    c->sk  = std::min(c->sk, K > 8192 ? 2 : 4);
+    if (K % ((long long)c->sk * R4D_GEMM_W4A8_GROUP)) c->sk = 1;
+}
+
 }  // namespace
 
 void r4d_gemm_w4a8_nt_m64(long a, long ascale, long wq, long ws, long c, int M, int K, int N,
@@ -485,6 +755,49 @@ extern "C" int r4d_rad_gemm_w4a8_m64(const RadArgs* a, RadStream s) {
                            r4d_addr(g.bscale), 0, r4d_addr(g.y),
                            (int)g.M, (int)g.K, (int)g.N, c.wv, c.sk, c.mb, c.npw, c.nt,
                            false, (long)(uintptr_t)s, chain));
+    return RAD_OK;
+}
+
+/* gemm_nt_q at w4a8i8_asym at decode heights (the row stops at 32): the operands of r4d_rad_gemm_w4a8i8_tiled (the int8
+ * activation's parts side by side, an f32 scale per (row, part, 128), the f16 kernel's weight and
+ * (scale, zero) planes), one launch a part. No scratch: the activation is read where it lies. */
+extern "C" int r4d_rad_gemm_w4a8i8_m64(const RadArgs* a, RadStream s) {
+    GemmOps g;
+    int rc = gemm_ops(a, &g, 1, /*parts=*/1);
+    if (rc != RAD_OK) return rc;
+    if (g.N < 16 || g.N % 16) return R4D_NO(RAD_E_SHAPE);
+    if (g.M > R4D_GEMM_W4A8I8_MAX_M) return R4D_NO(RAD_E_SHAPE);
+    if (!g.ascale) return R4D_NO(RAD_E_INVAL);
+    MxParts mp;
+    rc = mx_parts(a, &g, &mp);
+    if (rc != RAD_OK) return rc;
+    if (g.K % R4D_GEMM_W4A8_GROUP) return R4D_NO(RAD_E_SHAPE);
+    int as_group = 0, as_rs = 1;
+    rc = mx_ascale_grid(g, &as_group, &as_rs, mp.n);
+    if (rc != RAD_OK) return rc;
+    if (as_group != R4D_GEMM_W4A8_GROUP) return R4D_NO(RAD_E_SHAPE);   // one scale a (row, 128)
+    Cfg c;
+    rc = cfg_for(a, g.K, g.M, R4D_GEMM_W4A8_GROUP, BR_NPW, &c);
+    if (rc != RAD_OK) return rc;
+    two_tile_point(a, g.M, g.K, &c);
+    multi_user_point(a, g.M, g.N, g.K, &c);
+    /* The kernel has no eight-tile wave, and past two row tiles at two or four column tiles a
+     * wave it spills registers: a tuned point past either is refused, so the tuner never records
+     * it. multi_user_point's own points (1x2, 1x4, 2x4, 2x1) are all inside. */
+    if (c.npw > 4 || (c.npw > 1 && c.mb > 2)) return R4D_NO(RAD_E_UNSUPPORTED);
+    const long long kb = g.K / R4D_GEMM_W4A8_GROUP, lda = mp.lda ? mp.lda : g.K;
+    /* Chained only as one launch: one part. */
+    const bool chain = mp.n == 1 && r4d_geti_or(a, "chain", 0) != 0;
+    for (int p = 0; p < mp.n; ++p) {
+        const long long n0 = mp.n0[p], np = mp.n1[p] - mp.n0[p];
+        R4D_TRY("gemm_w4a8i8_nt_m64",
+            r4d_gemm_w4a8i8_m64_impl(r4d_addr(g.a) + p * g.K, r4d_addr(g.ascale) + p * kb * 4,
+                                     r4d_addr(g.b) + n0 * g.K / 2,
+                                     r4d_addr(g.bscale) + (n0 / 16) * kb * 16 * 4,
+                                     r4d_addr(g.y) + n0 * 2, (int)g.M, (int)g.K, (int)np,
+                                     c.wv, c.sk, c.mb, c.npw, c.nt, (int)lda, as_rs, (int)g.N,
+                                     (long)(uintptr_t)s, chain));
+    }
     return RAD_OK;
 }
 

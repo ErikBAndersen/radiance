@@ -1042,13 +1042,10 @@ int check_f16_rows_are_cast(RadBuilder& b, const Kit* pk, int rank, int world, i
 
 }  /* namespace */
 
-/* Per layer seven linears, each on the asymmetric u4 grid: quant_act_i8g over the norm output,
- * gemm_nt_q at w4a8i8_asym for prefill and w4a16_asym up to 32 rows for decode, over the bf16 input
- * row itself up to 16 rows and over an f16 cast of it above, gate, k and v reading q's; the views'
- * planes and shapes; gate, k and v keeping
- * their own quantisers (an a4 q writes no pair below its decode band); the fused gate/up concat
- * quantised in the checkpoint's row order; a decode step issuing only the f16 band and a 200-row
- * prefill only the int8 one. */
+/* Per layer seven linears, each on the asymmetric u4 grid: gemm_nt_q at w4a16_asym up to 16 rows,
+ * over the bf16 input row itself, and quant_act_i8g + gemm_nt_q at w4a8i8_asym above, gate, k and v
+ * reading q's int8 pair; the views' planes and shapes; the fused gate/up concat quantised in the
+ * checkpoint's row order. No f16 copy at any height. */
 TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
     const RadEncoding e = muse_a4_enc(RAD_U4);
     for (int world : { 1, 2 }) {
@@ -1057,13 +1054,18 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         RadBuildCtx ctx = muse_ctx(world - 1, world);
         REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
 
-        /* Per linear: the codes view, the joined scale+zero view, the quantiser, the int8 GEMM,
-         * the decode GEMM over the bf16 row, the f16 cast (q's, o's, gate_up's and down's) and the
-         * decode GEMM over it. */
-        CHECK_EQ(count_op(b, "quant_act_i8g"), 56);        /* 7 linears x 8 layers */
-        CHECK_EQ(count_op(b, "cast"), 32);
+        /* Per linear: the codes view, the joined scale+zero view, the quantiser (q's, o's,
+         * gate_up's and down's), the int8 GEMM and the decode GEMM over the bf16 row. */
+        CHECK_EQ(count_op(b, "quant_act_i8g"), 32);        /* 4 a layer x 8 layers */
+        {
+            const RecOp* q = q_gemm_of(b, "blk.0.attn_q");
+            REQUIRE(q != nullptr);
+            CHECK_EQ(q->reads[0], b_h(b, "blk.0.attn_q.q8"));
+            check_q_shared_pair(b, q);
+        }
+        CHECK_EQ(count_op(b, "cast"), 0);
         const auto a_dtype = [&b](rad_buf h) { return b.bufs[(size_t)h - 1].d.dtype; };
-        int a8 = 0, a16 = 0, nar = 0;
+        int a8 = 0, nar = 0;
         for (const RecOp& o : b.ops) {
             if (o.op != "gemm_nt_q") continue;
             const std::string dt = pstr(&o, "dtype");
@@ -1074,15 +1076,13 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
                 const RecParam* m = param(&o, "M");
                 REQUIRE(m != nullptr);
                 REQUIRE_EQ(o.reads.size(), (size_t)1);
-                const bool narrow = a_dtype(o.reads[0]) == RAD_BF16;
-                if (!narrow) CHECK_EQ(a_dtype(o.reads[0]), (uint32_t)RAD_F16);
-                CHECK_EQ(m->ihi, narrow ? 16LL : 32LL);
-                ++(narrow ? nar : a16);
+                CHECK_EQ(a_dtype(o.reads[0]), (uint32_t)RAD_BF16);
+                CHECK_EQ(m->ihi, 16LL);
+                ++nar;
             }
             CHECK(param(&o, "pb1") == nullptr);
         }
         CHECK_EQ(a8, 56);
-        CHECK_EQ(a16, 56);
         CHECK_EQ(nar, 56);
 
         /* The views: codes u4, the joined scale+zero f16 over the same row. Row-sharded weights
@@ -1107,18 +1107,15 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
         CHECK_EQ(find_w(b, "blk.0.attn_norm.weight")->d.dtype, (uint32_t)RAD_F32);
         CHECK(find_w(b, "v.patch.weight") == nullptr);
 
-        /* The steps: up to 16 rows a decode batch issues only w4a16_asym per linear, over the bf16
-         * row; from there to 32 also the four casts a layer; steps of 33, 64 and 200 rows issue only
-         * quant_act_i8g + w4a8i8_asym. */
-        for (const int rows : { 1, 4, 16, 17, 32 }) {
+        /* The steps: up to 16 rows only w4a16_asym per linear, over the bf16 row; above only the
+         * four quantisers a layer and w4a8i8_asym. */
+        for (const int rows : { 1, 4, 16 }) {
             auto dec = kit(b, {}, { rows });
-            check_asym_step(b, dec.get(), world - 1, world, rows <= 16 ? 0 : 32, 0, "w4a16_asym");
-            CHECK_EQ(check_f16_rows_are_cast(b, dec.get(), world - 1, world, rows),
-                     rows <= 16 ? 0 : 56);
+            check_asym_step(b, dec.get(), world - 1, world, 0, 0, "w4a16_asym");
         }
-        for (const int rows : { 33, 64, 200 }) {
-            auto pf = kit(b, {}, { rows });
-            check_asym_step(b, pf.get(), world - 1, world, 0, 56, "w4a8i8_asym");
+        for (const int rows : { 17, 32, 33, 64, 200 }) {
+            auto k = kit(b, {}, { rows });
+            check_asym_step(b, k.get(), world - 1, world, 0, 32, "w4a8i8_asym");
         }
     }
 }
@@ -1205,8 +1202,9 @@ TEST(museglimmer_ct_serves_a_bf16_container_as_the_bf16_plugin_does) {
     }
 }
 
-/* A u4 q makes no f16 copy up to 16 rows, so a five-bit gate, k or v beside it, which reads f16
- * rows at every height, keeps a cast of its own; beside a five-bit q a u4 one reads q's copy. */
+/* A u4 q makes no f16 copy, so a five-bit gate, k or v beside it, which reads f16 rows up to 32,
+ * keeps a cast of its own. Beside a five-bit q, which writes no int8 pair there, a u4 one reads q's
+ * copy above 16 rows. */
 TEST(museglimmer_ct_shares_the_f16_copy_only_where_q_makes_one) {
     const RadEncoding u4 = muse_a4_enc(RAD_U4), u5 = muse_a4_enc(RAD_U5);
     for (const bool q5 : { false, true }) {
@@ -1219,9 +1217,9 @@ TEST(museglimmer_ct_shares_the_f16_copy_only_where_q_makes_one) {
         REQUIRE_EQ(museglimmer_ct::declare(&b, muse_meta_quant().meta(), &ctx), RAD_OK);
         for (const int rows : { 4, 32, 33 }) {
             auto dec = kit(b, {}, { rows });
-            /* f16 rows a layer: the five-bit ones at 4 rows, all seven at 32, none in int8 above */
+            /* f16 rows a layer: the five-bit ones, and q's u4 readers at 32 rows; none above */
             CHECK_EQ(check_f16_rows_are_cast(b, dec.get(), 0, 1, rows),
-                     8 * (rows > 32 ? 0 : rows > 16 ? 7 : q5 ? 1 : 3));
+                     8 * (rows > 32 ? 0 : !q5 ? 3 : rows > 16 ? 4 : 1));
         }
     }
 }
