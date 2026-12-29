@@ -3228,8 +3228,8 @@ inline void MoeQ::pass_experts(RadCtx* c_, int64_t T, int64_t r0, int64_t rows, 
         }
     };
     const bool use_gu_gated = op_gu_gated && !ct_posted && !split_on && !op_gu_bias;
-    const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !ct_posted && !split_on &&
-                                  !op_gu_bias;
+    /* Also with a checkpoint inside the step: the MXFP4 GEMMs do not read `split`. */
+    const bool use_gu_relu2_fp8 = !use_gu_gated && op_gu_relu2_fp8 && !ct_posted && !op_gu_bias;
     const bool use_gu_fused = use_gu_gated || use_gu_relu2_fp8;
     if (act_bf16())
         RAD_ISSUE_N(c_, op_gu, rows, brow_slice(w.h.x, r0, rows, g.n_embd),

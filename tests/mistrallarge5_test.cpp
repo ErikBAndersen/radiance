@@ -273,6 +273,7 @@ TEST(mistrallarge5_takes_a_checkpoint_inside_a_prefill_step) {
     const int n_gdp = (int)s9.n_gdp;
     REQUIRE(n_gdp > 0);
     int32_t cu[3] = { 0, 48, 64 };
+    int n_fused = 0;
     for (const int cut : { 0, 48 }) {
         auto k = kit(b, {}, { 64 }, 128);
         k->b.ckpt_cut = cut;
@@ -283,6 +284,10 @@ TEST(mistrallarge5_takes_a_checkpoint_inside_a_prefill_step) {
         const int pieces = cut ? 2 : 1;
         CHECK_EQ(count_issued(is, "gdp_chunk"), pieces * n_gdp);
         CHECK_EQ(count_issued(is, "ple_conv"), pieces * n_gdp);
+        /* The MXFP4 experts keep their fused up projection beside the cut. */
+        if (!cut) n_fused = count_issued(is, "moe_gemm_q_relu2_fp8");
+        CHECK(n_fused > 0);
+        CHECK_EQ(count_issued(is, "moe_gemm_q_relu2_fp8"), n_fused);
         const auto& sn = v[0]->snaps;
         REQUIRE_EQ(sn.size(), (size_t)(cut ? 2 * n_gdp : 0));
         /* Layer l's two snapshots sit behind 2 l + 1 pieces: its first and both of every layer
