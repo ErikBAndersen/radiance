@@ -52,6 +52,8 @@
  * and gdp_update in `verify` mode (one candidate a row: state_idx column num_accepted - 1 read,
  * each row's state written to its own column), prefill sequences run `ple_conv` with has_init
  * (ctx_lens) and gdp_chunk, which commits only the final state. Both start from zeros at context 0.
+ * A checkpoint inside a lone prefill step (RadBatch::ckpt_cut) runs both in two pieces and
+ * snapshots the two caches between them.
  *
  * Speculative decoding. Under max_spec > 0 gdp_update runs in the `anchor` state form (ref_gdp.cpp
  * anchor_head): the core gives a LINEAR group two copies and a six-column state_idx row, so the
@@ -368,6 +370,12 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
      * arrays are offset; token operands are not, since cu offsets are absolute. */
     int64_t D = 0, DT = 0;
     batch_split(batch, &D, &DT);
+    if (batch->ckpt_cut > 0 &&
+        (batch->ckpt_cut >= T || !batch->ckpt_cu || !batch->positions || S != 1 || D != 0)) {
+        rad_step_fail(c, "mistrallarge5 GDP: a checkpoint inside the step needs one prefill "
+                         "sequence alone and a cut inside its rows");
+        return;
+    }
     if (!fuse_ab || D < S)
         RAD_ISSUE_N(c, op_ab, T, brows(w.h.x, T), RAD_W(w_ab), brows(w.ab, T));
     for (int verify = 1; verify >= 0; --verify) {
@@ -400,6 +408,30 @@ inline void GdpQ::step(RadCtx* c, const RadBatch* batch) const {
             RAD_ISSUE_N(c, op_update, rows, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
                         kv_cache(kv_state, layer), idx, cu, accepted, init, brows(w.core, rows),
                         RAD_W(w_conv), kv_cache(kv_conv, layer), cidx);
+        } else if (!verify && batch->ckpt_cut > 0) {
+            /* The convolution and the recurrence in two pieces, each the chunk of its rows: the
+             * window and the state are handed on through the caches as between two chunks, and the
+             * second piece's context is the position of its first row. Both caches go to the
+             * checkpoint stage between them. The rest of the block runs over the whole step. */
+            const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
+            const RadOperand q = bcol(w.qkv, 0, qd, rows), k = bcol(w.qkv, qd, kd, rows),
+                             v = bcol(w.qkv, qd + kd, vd, rows);
+            const int64_t cut = batch->ckpt_cut;
+            for (int p = 0; p < 2; ++p) {
+                const int64_t n = p == 0 ? cut : T - cut;
+                const RadOperand pcu = praw(batch->ckpt_cu + p, RAD_I32, 2);
+                const RadOperand pinit =
+                    praw(p == 0 ? batch->ctx_lens : batch->positions + cut, RAD_I32, 1);
+                RAD_ISSUE_N(c, op_conv, n, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),
+                            kv_cache(kv_conv, layer), pcu, RAD_NONE, cidx, pinit, RAD_NONE,
+                            brows(w.qkv, rows));
+                RAD_ISSUE_N(c, op_chunk, n, q, k, v, a, bb, RAD_W(w_a_log), RAD_W(w_dt_bias),
+                            kv_cache(kv_state, layer), idx, pcu, pinit, brows(w.core, rows));
+                if (p == 0) {
+                    rad_ckpt_snap(c, kv_state, layer);
+                    rad_ckpt_snap(c, kv_conv, layer);
+                }
+            }
         } else {
             const RadOperand a = bcol(w.ab, 0, H, rows), bb = bcol(w.ab, H, H * cfg.householder, rows);
             RAD_ISSUE_N(c, op_conv, rows, bcol(w.in, 0, conv_dim, rows), RAD_W(w_conv),

@@ -258,6 +258,53 @@ TEST(mistrallarge5_declares_and_steps_lint_clean) {
         }
 }
 
+/* A checkpoint inside a prefill step (RadBatch::ckpt_cut): every GDP mixer runs its convolution and
+ * recurrence once a piece and snapshots both caches between the two, before the second piece
+ * advances them. A step without a cut runs each once and snapshots nothing, and a cut in a step of
+ * two sequences, which the core never plans, fails the step. */
+TEST(mistrallarge5_takes_a_checkpoint_inside_a_prefill_step) {
+    Chonk f;
+    RadBuilder b;
+    native_encs(b);
+    const RadBuildCtx ctx = build_ctx(0, 1);
+    REQUIRE_EQ(mistrallarge5::declare(&b, f.meta(), &ctx), RAD_OK);
+    mistrallarge5::Shape s9;
+    REQUIRE_EQ(mistrallarge5::read_shape(f.meta(), s9), RAD_OK);
+    const int n_gdp = (int)s9.n_gdp;
+    REQUIRE(n_gdp > 0);
+    int32_t cu[3] = { 0, 48, 64 };
+    for (const int cut : { 0, 48 }) {
+        auto k = kit(b, {}, { 64 }, 128);
+        k->b.ckpt_cut = cut;
+        k->b.ckpt_cu = cut ? cu : nullptr;
+        auto v = run_passes(b, mistrallarge5::step, { k.get() }, 0, 1);
+        CHECK_PASSES(b, v);
+        const auto is = issued_ops(b, *v[0]);
+        const int pieces = cut ? 2 : 1;
+        CHECK_EQ(count_issued(is, "gdp_chunk"), pieces * n_gdp);
+        CHECK_EQ(count_issued(is, "ple_conv"), pieces * n_gdp);
+        const auto& sn = v[0]->snaps;
+        REQUIRE_EQ(sn.size(), (size_t)(cut ? 2 * n_gdp : 0));
+        /* Layer l's two snapshots sit behind 2 l + 1 pieces: its first and both of every layer
+         * before it. */
+        for (size_t i = 0; i < sn.size(); ++i) {
+            int conv = 0, chunk = 0;
+            for (size_t j = 0; j < sn[i].at && j < is.size(); ++j) {
+                conv += is[j] == "ple_conv";
+                chunk += is[j] == "gdp_chunk";
+            }
+            CHECK_EQ(conv, (int)(i / 2) * 2 + 1);
+            CHECK_EQ(chunk, (int)(i / 2) * 2 + 1);
+            if (i % 2 == 1) CHECK_EQ(sn[i].layer, sn[i - 1].layer);
+        }
+    }
+    auto two = kit(b, {}, { 32, 32 }, 128);
+    two->b.ckpt_cut = 48;
+    two->b.ckpt_cu = cu;
+    auto v = run_passes(b, mistrallarge5::step, { two.get() }, 0, 1);
+    CHECK(v[0]->step_fail.find("checkpoint inside the step") != std::string::npos);
+}
+
 /* `expert-split` gives each rank its own run of whole routed experts, on the trunk and the MTP
  * head's MoE: the router's scatter carries the rank's window and first global expert, the rank's
  * weights are named from its window, and a list that does not fit the model is refused. */

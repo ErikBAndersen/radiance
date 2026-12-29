@@ -1677,6 +1677,8 @@ static int probe(const RadModelMeta* meta, RadArchProbe* out) {
      * went 74.2 -> 80.4 tok/s with no drafter and 110.4 -> 116.1 with the MTP head (greedy text
      * identical), so they are on with or without one. */
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    /* The GDP mixer snapshots inside a lone prefill step (RadBatch::ckpt_cut, rad_block_gdp.h). */
+    out->ckpt_snap_ok = 1;
     if (PixtralNative::present(meta)) {
         if (rad_meta_geti(meta, "vision_encoder.spatial_merge_size", 0) != 2)
             return RAD_E_UNSUPPORTED;
