@@ -174,6 +174,10 @@ struct Layer {
     rad_op op_post = 0, op_add = 0;
     rad_op op_fnorm = 0, op_act = 0, op_far = 0, op_fpost = 0, op_fadd = 0;
 
+    /* The weight reads at one row tile (prefetch_beside): o_proj's while the attention runs, gate/up's
+     * and the next layer's q's beside the junctions, down's beside the activation. 0: none. */
+    rad_op op_pf_o = 0, op_pf_gu = 0, op_pf_down = 0, op_pf_next = 0;
+
     /* The layer's calibration inputs (rad_calib_full.h): -1 where the run does not record it. */
     int cs_in = -1, cs_o = -1, cs_mlp = -1, cs_down = -1;
 };
@@ -236,6 +240,8 @@ struct Model {
 /* Declare runs once per rank of an instance, on the rank's own thread (spec §1, §9); every
  * instance's state is its slot's (rad_build_slot / rad_slot). */
 static Model g_model[MAX_SLOTS];
+
+static void declare_reads(RadBuilder* b, Model& m, bool off);
 
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
@@ -1165,11 +1171,38 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     if (m.rotated_i8 && n_plain > 0)
         rad_note(b, "%d of the trunk's %lld linears are plain bf16 beside the rotated ones "
                     "(gemm_nt over the producers' bf16 rows)", n_plain, (long long)(7 * g.n_layer));
+    declare_reads(b, m, ctx->weight_prefetch_off != 0);
     rad_note(b, "logits for at most %lld sampled rows a step (of %lld tokens): gather_rows "
                 "selects RadBatch::out_ids before the lm_head", (long long)g.max_logit_rows,
             (long long)g.max_tok);
 
     return RAD_OK;
+}
+
+/* On one card a writing step waits for its weights, and the small kernels between two products (norms,
+ * activation, attention) leave the memory idle. There the next product's first bytes are read into the
+ * on-die cache (prefetch_beside, at one row tile): MB of o_proj, gate/up, down and the next layer's q,
+ * and the workgroups reading. Of 8 to 128 workgroups 16 gained most; the kernel's own 64 gained little
+ * and 128 lost, and so did larger reads. */
+constexpr int64_t kReadO = 14 << 20, kReadGateUp = 3 << 20, kReadDown = 3 << 20, kReadNextQ = 3 << 20;
+constexpr int64_t kReadBlocks = 16;
+static void declare_reads(RadBuilder* b, Model& m, bool off) {
+    if (off || m.g.world != 1) return;
+    int made = 0;
+    for (size_t l = 0; l < m.layers.size(); ++l) {
+        Layer& y = m.layers[l];
+        auto rd = [&](const MlLinear& L, int64_t bytes) {
+            const rad_op o = L.a4 ? decl_prefetch(b, L.w, bytes, kReadBlocks) : 0;
+            made += o != 0;
+            return o;
+        };
+        y.op_pf_o    = rd(y.lo, kReadO);
+        y.op_pf_gu   = rd(y.lgu, kReadGateUp);
+        y.op_pf_down = rd(y.ldown, kReadDown);
+        if (l + 1 < m.layers.size()) y.op_pf_next = rd(m.layers[l + 1].lq, kReadNextQ);
+    }
+    if (made) rad_note(b, "%d weight reads beside the small kernels of a step of at most %lld rows", made,
+                       (long long)kPrefetchRows);
 }
 
 static void step(RadCtx* c, const RadBatch* batch) {
@@ -1237,6 +1270,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.rot & kRotGate) l.rgate.step(c, m.a_h, m.b_gate, T); else l.lgate.step(c, m.b_h, m.b_gate, T);
         if (l.rot & kRotK) l.rk.step(c, m.a_h, m.b_k, T);          else l.lk.step(c, m.b_h, m.b_k, T);
         if (l.rot & kRotV) l.rv.step(c, m.a_h, m.b_v, T);          else l.lv.step(c, m.b_h, m.b_v, T);
+        prefetch_beside(c, l.op_pf_o, l.lo.w, T);
         if (l.op_qkv_store) {
             RAD_ISSUE(c, l.op_qkv_store,
                       brows(m.b_q, T), brows(m.b_k, T), brows(m.b_v, T),
@@ -1275,6 +1309,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.cs_o >= 0) m.calib.tap(c, (size_t)l.cs_o, T);
         if (l.rot & kRotO) l.ro.step(c, m.a_attn, m.b_h, T);
         else               l.lo.step(c, m.b_attn, m.b_h, T);
+        prefetch_beside(c, l.op_pf_gu, l.lgu.w, T);
         if (m.fuse_junc && l.j_am.fits(T)) {
             l.j_am.step(c, T);
         } else {
@@ -1289,10 +1324,12 @@ static void step(RadCtx* c, const RadBatch* batch) {
         if (l.cs_mlp >= 0) m.calib.tap(c, (size_t)l.cs_mlp, T);
         if (l.rot & kRotGU) l.rgu.step(c, m.a_h, m.b_gu, T);
         else                l.lgu.step(c, m.b_h, m.b_gu, T);
+        prefetch_beside(c, l.op_pf_down, l.ldown.w, T);
         if (l.gq_ffn.op) l.gq_ffn.step(c, m.b_gu, T);
         else RAD_ISSUE(c, l.op_act, brows(m.b_gu, T), brows(m.b_ffn, T));
         if (l.rot & kRotDown) l.rdown.step(c, m.a_ffn, m.b_h, T);
         else                  l.ldown.step(c, m.b_ffn, m.b_h, T);
+        if (l.op_pf_next) prefetch_beside(c, l.op_pf_next, m.layers[li + 1].lq.w, T);
         if (l.cs_down >= 0) m.calib.tap(c, (size_t)l.cs_down, T);
         if (m.fuse_junc && l.j_ma.fits(T)) {
             l.j_ma.step(c, T);

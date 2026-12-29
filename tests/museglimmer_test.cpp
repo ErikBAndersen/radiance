@@ -1121,6 +1121,39 @@ TEST(museglimmer_ct_declares_the_asymmetric_int4_form) {
     }
 }
 
+/* On one card an asymmetric 4-bit trunk reads the next product's first bytes beside a writing step's
+ * small kernels: o_proj's, gate/up's and down's in each layer and the next layer's q's, at one row tile
+ * at most. No read on two cards, with --weight-prefetch off, or on a bf16 trunk. */
+TEST(museglimmer_ct_reads_the_next_weight_beside_a_writing_steps_small_kernels) {
+    struct Case { int world; bool off, a4; };
+    for (const Case& t : { Case{ 1, false, true }, Case{ 1, true, true }, Case{ 2, false, true },
+                           Case{ 1, false, false } }) {
+        RadBuilder b;
+        if (t.a4) b.encs = muse_linears(muse_a4_enc(RAD_U4));
+        RadBuildCtx ctx = muse_ctx(t.world - 1, t.world);
+        ctx.weight_prefetch_off = t.off ? 1 : 0;
+        REQUIRE_EQ(museglimmer_ct::declare(&b, t.a4 ? muse_meta_quant().meta() : muse_meta().meta(), &ctx),
+                   RAD_OK);
+        const bool on = t.a4 && t.world == 1 && !t.off;
+        CHECK_EQ(count_op(b, "prefetch"), on ? 4 * 8 - 1 : 0);
+        for (const int rows : { 1, 16, 17, 200 }) {
+            auto k = kit(b, {}, { rows });
+            auto v = step_checked(b, k.get(), t.world - 1, t.world);
+            CHECK_EQ(count_issued(issued_ops(b, *v[0]), "prefetch"), on && rows <= 16 ? 4 * 8 - 1 : 0);
+        }
+        if (!on) continue;
+        const char* const want[] = { "blk.0.attn_output.weight", "blk.0.ffn_gate_up.weight",
+                                     "blk.0.ffn_down.weight", "blk.1.attn_q.weight" };
+        for (int i = 0; i < 4; ++i) {
+            const RecOp* o = find_op(b, "prefetch", i);
+            REQUIRE(o != nullptr);
+            REQUIRE_EQ(o->w.size(), (size_t)1);
+            CHECK_EQ(o->w[0], w_h(b, want[i]));
+            CHECK_EQ(param(o, "blocks")->ival, 16LL);
+        }
+    }
+}
+
 /* gate, k and v quantise q's same norm output on the same per-row grid: on the int8-a-128 grid
  * (where the shared pair is written at every height) the later three read q's int8 pair and the
  * layer declares one quantiser for the four, k after q. */
