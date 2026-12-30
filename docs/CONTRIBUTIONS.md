@@ -10,6 +10,8 @@ This is the complete list of what I have sent to [Radiance](https://codeberg.org
 | **Replaced** by a newer copy of my own | 3 |
 | **Sent in all** | 114 |
 
+Of the accepted code, 96 % is word for word in Radiance 2.14.0; [the figures](#the-accepted-code-in-radiance-2140) are at the end.
+
 The maintainer merges accepted work by hand, so an accepted pull request shows as "closed" on Codeberg, not as "merged". Codeberg shows the project's pages only to signed-in users at the moment. The titles are the pull requests' own. The figures in them were measured on my machine, each against the release it was written for, so they do not add up.
 
 ## Accepted
@@ -172,3 +174,73 @@ The first 19 were one series, sent from 10 to 14 December: serve a GGUF's own bl
 ## A neighbouring project
 
 [semcode](https://github.com/facebookexperimental/semcode) indexes source code so that AI coding agents can look up functions, callers and types. Four pull requests are merged: it reads HIP and CUDA sources as C++ ([#215](https://github.com/facebookexperimental/semcode/pull/215)), records a GPU kernel launch as a call to that kernel ([#217](https://github.com/facebookexperimental/semcode/pull/217)), reads a header as C++ when it uses C++ ([#222](https://github.com/facebookexperimental/semcode/pull/222)), and says what was searched when it finds nothing ([#216](https://github.com/facebookexperimental/semcode/pull/216)). Five more, #227 to #231, add C# and are open.
+
+## The accepted code in Radiance 2.14.0
+
+The 61 accepted pull requests added about 17,500 lines, counting each line once, and 96 % of them are word for word in Radiance 2.14.0. Nearly half of them are tests. Radiance's releases are single commits, so its history does not show who wrote which part; its [NOTICE](../NOTICE) lists the contributors. The original commits, with author and date, are in this repository's branches.
+
+How it was counted: the lines each pull request added to the version it was last brought up to date with, leaving out lines shorter than 12 characters, and only as far as version 2.14.0 (commit 9de96b5f) has more of the same line in the same file than there was before. Some pull requests build on another one of mine and contain its lines too, so the rows below add up to more than the total. Where a row falls short, later work changed those lines again.
+
+| pull request | lines added | in 2.14.0 |
+|---|---|---|
+| [#1290](https://codeberg.org/StillDeadcode/radiance/pulls/1290) | 10 | 10 |
+| [#1291](https://codeberg.org/StillDeadcode/radiance/pulls/1291) | 107 | 107 |
+| [#1296](https://codeberg.org/StillDeadcode/radiance/pulls/1296) | 202 | 41 |
+| [#1319](https://codeberg.org/StillDeadcode/radiance/pulls/1319) | 48 | 36 |
+| [#1351](https://codeberg.org/StillDeadcode/radiance/pulls/1351) | 63 | 58 |
+| [#1352](https://codeberg.org/StillDeadcode/radiance/pulls/1352) | 180 | 178 |
+| [#1355](https://codeberg.org/StillDeadcode/radiance/pulls/1355) | 248 | 245 |
+| [#1362](https://codeberg.org/StillDeadcode/radiance/pulls/1362) | 69 | 67 |
+| [#1388](https://codeberg.org/StillDeadcode/radiance/pulls/1388) | 14 | 0 |
+| [#1391](https://codeberg.org/StillDeadcode/radiance/pulls/1391) | 97 | 93 |
+| [#1400](https://codeberg.org/StillDeadcode/radiance/pulls/1400) | 60 | 59 |
+| [#1403](https://codeberg.org/StillDeadcode/radiance/pulls/1403) | 219 | 215 |
+| [#1542](https://codeberg.org/StillDeadcode/radiance/pulls/1542) | 142 | 123 |
+| [#1547](https://codeberg.org/StillDeadcode/radiance/pulls/1547) | 20 | 20 |
+| [#1551](https://codeberg.org/StillDeadcode/radiance/pulls/1551) | 652 | 612 |
+| [#1552](https://codeberg.org/StillDeadcode/radiance/pulls/1552) | 3,532 | 3,486 |
+| [#1553](https://codeberg.org/StillDeadcode/radiance/pulls/1553) | 370 | 357 |
+| [#1555](https://codeberg.org/StillDeadcode/radiance/pulls/1555) | 122 | 122 |
+| [#1556](https://codeberg.org/StillDeadcode/radiance/pulls/1556) | 19 | 18 |
+| [#1557](https://codeberg.org/StillDeadcode/radiance/pulls/1557) | 88 | 88 |
+| [#1558](https://codeberg.org/StillDeadcode/radiance/pulls/1558) | 48 | 47 |
+| [#1559](https://codeberg.org/StillDeadcode/radiance/pulls/1559) | 128 | 119 |
+| [#1560](https://codeberg.org/StillDeadcode/radiance/pulls/1560) | 246 | 240 |
+| [#1609](https://codeberg.org/StillDeadcode/radiance/pulls/1609) | 2,348 | 2,295 |
+| [#1624](https://codeberg.org/StillDeadcode/radiance/pulls/1624) | 63 | 57 |
+| [#1657](https://codeberg.org/StillDeadcode/radiance/pulls/1657) | 344 | 281 |
+| [#1709](https://codeberg.org/StillDeadcode/radiance/pulls/1709) | 4 | 3 |
+| [#1726](https://codeberg.org/StillDeadcode/radiance/pulls/1726) | 354 | 348 |
+| [#1742](https://codeberg.org/StillDeadcode/radiance/pulls/1742) | 153 | 153 |
+| [#1744](https://codeberg.org/StillDeadcode/radiance/pulls/1744) | 102 | 101 |
+| [#1746](https://codeberg.org/StillDeadcode/radiance/pulls/1746) | 916 | 915 |
+| [#1747](https://codeberg.org/StillDeadcode/radiance/pulls/1747) | 1,968 | 1,940 |
+| [#1756](https://codeberg.org/StillDeadcode/radiance/pulls/1756) | 217 | 209 |
+| [#1757](https://codeberg.org/StillDeadcode/radiance/pulls/1757) | 49 | 30 |
+| [#1758](https://codeberg.org/StillDeadcode/radiance/pulls/1758) | 69 | 67 |
+| [#1760](https://codeberg.org/StillDeadcode/radiance/pulls/1760) | 366 | 362 |
+| [#1767](https://codeberg.org/StillDeadcode/radiance/pulls/1767) | 139 | 137 |
+| [#1768](https://codeberg.org/StillDeadcode/radiance/pulls/1768) | 35 | 30 |
+| [#1769](https://codeberg.org/StillDeadcode/radiance/pulls/1769) | 69 | 68 |
+| [#1772](https://codeberg.org/StillDeadcode/radiance/pulls/1772) | 151 | 150 |
+| [#1782](https://codeberg.org/StillDeadcode/radiance/pulls/1782) | 30 | 29 |
+| [#1783](https://codeberg.org/StillDeadcode/radiance/pulls/1783) | 41 | 39 |
+| [#1784](https://codeberg.org/StillDeadcode/radiance/pulls/1784) | 89 | 81 |
+| [#1785](https://codeberg.org/StillDeadcode/radiance/pulls/1785) | 3,986 | 3,904 |
+| [#1786](https://codeberg.org/StillDeadcode/radiance/pulls/1786) | 94 | 90 |
+| [#1787](https://codeberg.org/StillDeadcode/radiance/pulls/1787) | 108 | 108 |
+| [#1788](https://codeberg.org/StillDeadcode/radiance/pulls/1788) | 15 | 10 |
+| [#1789](https://codeberg.org/StillDeadcode/radiance/pulls/1789) | 180 | 177 |
+| [#1790](https://codeberg.org/StillDeadcode/radiance/pulls/1790) | 182 | 171 |
+| [#1791](https://codeberg.org/StillDeadcode/radiance/pulls/1791) | 242 | 228 |
+| [#1792](https://codeberg.org/StillDeadcode/radiance/pulls/1792) | 76 | 65 |
+| [#1793](https://codeberg.org/StillDeadcode/radiance/pulls/1793) | 71 | 71 |
+| [#1794](https://codeberg.org/StillDeadcode/radiance/pulls/1794) | 52 | 52 |
+| [#1801](https://codeberg.org/StillDeadcode/radiance/pulls/1801) | 143 | 143 |
+| [#1803](https://codeberg.org/StillDeadcode/radiance/pulls/1803) | 151 | 146 |
+| [#1804](https://codeberg.org/StillDeadcode/radiance/pulls/1804) | 171 | 171 |
+| [#1805](https://codeberg.org/StillDeadcode/radiance/pulls/1805) | 513 | 507 |
+| [#1820](https://codeberg.org/StillDeadcode/radiance/pulls/1820) | 157 | 156 |
+| [#1821](https://codeberg.org/StillDeadcode/radiance/pulls/1821) | 242 | 220 |
+| [#1822](https://codeberg.org/StillDeadcode/radiance/pulls/1822) | 668 | 647 |
+| [#1823](https://codeberg.org/StillDeadcode/radiance/pulls/1823) | 544 | 543 |
