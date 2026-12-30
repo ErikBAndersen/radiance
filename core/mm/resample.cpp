@@ -47,6 +47,12 @@ std::string Resampler::rates() {
 }
 
 Resampler::Resampler(int32_t from, int32_t to) {
+    if (from <= 0 || to <= 0) {
+        up_ = 1;
+        down_ = 1;
+        reset();
+        return;
+    }
     const int32_t g = std::gcd(from, to);
     up_ = to / g;
     down_ = from / g;
@@ -89,6 +95,7 @@ void Resampler::reset() {
 }
 
 void Resampler::push(const float* in, size_t n, std::vector<float>* out) {
+    if (!in || n == 0 || !out) return;
     if (up_ == down_) {
         out->insert(out->end(), in, in + n);
         return;
@@ -114,6 +121,7 @@ void Resampler::push(const float* in, size_t n, std::vector<float>* out) {
 }
 
 void Resampler::flush(std::vector<float>* out) {
+    if (!out) return;
     if (up_ != down_) {
         /* Every output sample the input spans, the last ones read against silence. */
         const int64_t total = (n_in_ * up_ + down_ - 1) / down_;

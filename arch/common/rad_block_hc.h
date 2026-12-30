@@ -307,7 +307,10 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
         if (w.x.g8 != RAD_SCALE_GROUP) return RAD_E_INVAL;
         wr[n_wr++] = w.x.q8; wr[n_wr++] = w.x.s8;
     } else {
-        if (c.quant)  { wr[n_wr++] = c.codes_i8 ? w.x.q8 : w.x.q; wr[n_wr++] = c.codes_i8 ? w.x.s8 : w.x.s; }
+        if (c.quant)  {
+            if (c.codes_i8 && w.x.g8 != RAD_SCALE_GROUP) return RAD_E_INVAL;
+            wr[n_wr++] = c.codes_i8 ? w.x.q8 : w.x.q; wr[n_wr++] = c.codes_i8 ? w.x.s8 : w.x.s;
+        }
         if (c.rotate) { wr[n_wr++] = w.rq;  wr[n_wr++] = w.rs; }
     }
 
@@ -347,7 +350,7 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
          * misspelling rather than leaving the handle 0, so ask first. */
         const int64_t ar_rows = ar_exact_write_rows(g);
         if (c.reduce && ar_rows >= 1 && rad_op_declared(b, "ar_hc_write"))
-            op_ar_write = rw(b, RAD_OP(b, "ar_hc_write",
+            op_ar_write = rw(b, RAD_OP_OPT(b, "ar_hc_write",
                                 RAD_PARAMS(RAD_RANGE("M", 1, ar_rows), RAD_INT("n", g.n_embd),
                                            RAD_INT("hc", c.hc), RAD_INT("world_size", g.world),
                                            RAD_STR("dtype", g.dtype), RAD_INT("wire", 0)),
@@ -357,7 +360,7 @@ inline int HyperConn::declare(RadBuilder* b, Names& nm, const Geom& geom, const 
          * (docs/OPS.md), and an unresolvable op would be reported at startup as an unservable
          * band. */
         if (op_ar_write && !g.wire_exact && g.world == 2)
-            op_ar_write6 = rw(b, RAD_OP(b, "ar_hc_write",
+            op_ar_write6 = rw(b, RAD_OP_OPT(b, "ar_hc_write",
                                  RAD_PARAMS(RAD_RANGE("M", 1, g.max_tok), RAD_INT("n", g.n_embd),
                                             RAD_INT("hc", c.hc), RAD_INT("world_size", g.world),
                                             RAD_STR("dtype", g.dtype), RAD_INT("wire", 6)),
@@ -386,7 +389,7 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
     const rad_buf wr[2] = { w.x.x, w.h };
     /* One op per wire, the rotated form only beside the rotated write. An unresolved handle is 0:
      * the block keeps its gather and that wire's bound stays 0. */
-    op_ar_gather_write = RAD_OP(b, "ar_gather_hc_write",
+    op_ar_gather_write = RAD_OP_OPT(b, "ar_gather_hc_write",
                                 RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                            RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
                                            RAD_INT("world_size", g.world),
@@ -400,7 +403,7 @@ inline int HyperConn::declare_gather(RadBuilder* b, const GatherSrc& src) {
         gather_rows = rows;
     }
     if (op_ar_write6) {
-        op_ar_gather_write6 = RAD_OP(b, "ar_gather_hc_write",
+        op_ar_gather_write6 = RAD_OP_OPT(b, "ar_gather_hc_write",
                                      RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("n", g.n_embd),
                                                 RAD_INT("hc", c.hc), RAD_INT("top_k", src.top_k),
                                                 RAD_INT("world_size", g.world),

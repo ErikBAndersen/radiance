@@ -68,7 +68,7 @@ Eleven more exports are optional, each looked up by exactly this name:
 |---|---|
 | `int rad_plugin_open(void)` | called once after load. `RAD_E_UNSUPPORTED` declines this machine: the library is unloaded and the rest of the installation carries on. Any other negative status is an error |
 | `void rad_plugin_close(void)` | called once at shutdown |
-| `void rad_plugin_freed(void* ptr)` | optional cache-invalidation hook called when the engine frees a device/host allocation the plugin may have cached metadata against (`abi/rad_abi.h`) |
+| `void rad_plugin_freed(const void* base, int64_t bytes)` | optional cache-invalidation hook called when the engine frees a device/host allocation the plugin may have cached metadata against (`abi/rad_abi.h`) |
 | `int rad_kernel_concurrent(int i)` | nonzero: kernel `i` touches nothing but its operands and scratch, so independent launches may overlap |
 | `int rad_kernel_collective(int i)` | nonzero: kernel `i` exchanges data with the other ranks' cards, so the engine keeps its own bulk link traffic away while it runs. 2: each launch ends that hold itself once the other ranks' bytes have landed, through the `link_gate` parameter (`rad_abi.h`). Without this export only the `all_reduce` op is a collective |
 | `int rad_kernel_fetches_rows(int i)` | nonzero: kernel `i`, gathering rows of a table read in place from the container (the mapped tier, e.g. `--ngram-placement disk`), reads them itself (direct reads, a row cache of its own). Without it the engine asks the page cache for every page a host gather's rows cover before the launch, so the faults wait on reads issued together (`core/runtime/rowprefetch.h`); for such a kernel that would read each row twice. libavx's `embed_lookup_q` says so |
@@ -367,7 +367,7 @@ them by that spelling.
 ```c
 const char* rad_arch_id(void);          /* "llama" -- what a container's header names */
 const char* rad_arch_quant(void);       /* optional: "" unquantised, or the descriptor served */
-int         rad_arch_claims(const RadArchClaim** out); /* optional: multi-claim table (ABI 47+) */
+const RadArchClaim* rad_arch_claims(int* n_out); /* optional: multi-claim table (ABI 47+) */
 int         rad_arch_serves_imports(void);  /* optional: 0 declines an imported quantisation */
 int         rad_arch_multi_instance(void);  /* optional: 1 if plugin supports concurrent instances */
 int         rad_arch_declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx);

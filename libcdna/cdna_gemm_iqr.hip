@@ -1985,7 +1985,11 @@ int moe_params(const RadParam* p, int n_p, int operand, bool mod4, MoeParams* v)
 
 }  /* namespace */
 
-extern "C" int cdna_rad_moe_gemm_iqr(const RadArgs* a, RadStream s) { return moe_iqr_entry(a, s, 2); }
+extern "C" int cdna_rad_moe_gemm_iqr(const RadArgs* a, RadStream s)
+{
+    if (a && cdna_geti_or(a, "no_zero_tail", 0) != 0) return CDNA_NO(RAD_E_UNSUPPORTED);
+    return moe_iqr_entry(a, s, 2);
+}
 extern "C" int cdna_rad_moe_gemm_iqr_mod4(const RadArgs* a, RadStream s) { return moe_iqr_entry(a, s, 4); }
 extern "C" int64_t cdna_rad_moe_gemm_iqr_scratch(const RadArgs* a) { return moe_iqr_scratch(a); }
 

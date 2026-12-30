@@ -35,7 +35,7 @@ using namespace ref;
  *   cand  = id_j                                                              -> cand [M, k] i32
  */
 int ref_lili_cand(const RadArgs* a, RadStream) {
-    if (a->n_t < 11) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 11) return RAD_E_INVAL;
     for (int i = 0; i < 11; ++i) if (!a->t[i].data) return RAD_E_INVAL;
     const RadTensor *st = &a->t[0], *pas = &a->t[1], *lnw = &a->t[2], *lnb = &a->t[3];
     const RadTensor *upw = &a->t[4], *upb = &a->t[5], *slot = &a->t[6], *rank = &a->t[7];
@@ -71,10 +71,14 @@ int ref_lili_cand(const RadArgs* a, RadStream) {
         all.reserve((size_t)(world * k));
         for (int64_t r = 0; r < world; ++r)
             for (int64_t j = 0; j < k; ++j) {
-                const int64_t id = (int64_t)S(r, 2 + 2 * j);
-                if (id >= 0) all.push_back({ S(r, 3 + 2 * j), id });
+                const float idf = S(r, 2 + 2 * j);
+                if (!std::isfinite(idf) || idf < 0.0f || idf > 2147483647.0f) continue;
+                all.push_back({ S(r, 3 + 2 * j), (int64_t)idf });
             }
         std::sort(all.begin(), all.end(), [](const auto& x, const auto& y) {
+            const bool nx = std::isnan(x.first), ny = std::isnan(y.first);
+            if (nx != ny) return !nx;
+            if (nx) return x.second < y.second;
             return x.first > y.first || (x.first == y.first && x.second < y.second);
         });
         float lp[64];
@@ -87,7 +91,7 @@ int ref_lili_cand(const RadArgs* a, RadStream) {
         }
         const int64_t s = m % steps;
         for (int64_t j = 0; j < k; ++j) {
-            const float f[5] = { lp[j], std::exp(lp[j]), lp[j] - lp[0],
+            const float f[5] = { lp[j], ref_exp(lp[j]), lp[j] - lp[0],
                                  (float)j / (float)(k - 1), j == 0 ? 1.0f : 0.0f };
             float mean = 0.0f;
             for (int i = 0; i < 5; ++i) mean += f[i];
@@ -97,14 +101,15 @@ int ref_lili_cand(const RadArgs* a, RadStream) {
             var /= 5.0f;
             const float rs = 1.0f / std::sqrt(var + eps);
             float y[5];
-            for (int i = 0; i < 5; ++i) y[i] = (f[i] - mean) * rs * ldt(lnw, i) + ldt(lnb, i);
+            for (int i = 0; i < 5; ++i)
+                y[i] = (f[i] - mean) * rs * ldt(lnw, offlin(lnw, i)) + ldt(lnb, offlin(lnb, i));
             const int64_t row = m * k + j;
             const int64_t fb = rowoff(fo, row, n), fs = laststride(fo);
             const int64_t bb = rowoff(bo, row, n), bs = laststride(bo);
             for (int64_t c = 0; c < n; ++c) {
-                float u = ldt(upb, c);
-                for (int i = 0; i < 5; ++i) u += ldt(upw, c * 5 + i) * y[i];
-                stt(fo, fb + c * fs, u / (1.0f + std::exp(-u)));
+                float u = ldt(upb, offlin(upb, c));
+                for (int i = 0; i < 5; ++i) u += ldt(upw, offlin(upw, c * 5 + i)) * y[i];
+                stt(fo, fb + c * fs, u / (1.0f + ref_exp(-u)));
                 const float b = ldt(pas, rowoff(pas, m, n) + c * laststride(pas)) +
                                 ldt(slot, rowoff(slot, s, n) + c * laststride(slot)) +
                                 ldt(rank, rowoff(rank, j, n) + c * laststride(rank));
@@ -150,19 +155,23 @@ int ref_lili_attn(const RadArgs* a, RadStream) {
             for (int64_t d = 0; d < hd; ++d) dot += ldt(qkv, qb + d * qs) * ldt(qkv, kb + d * qs);
             const int64_t sj = j / k;
             float b = ldt(rel, rowoff(rel, h, rw) + (si - sj + steps) * laststride(rel));
-            if (si == sj) b += ldt(same, h);
+            if (si == sj) b += ldt(same, offlin(same, h));
             sc[(size_t)j] = dot * scale + b;
             mx = std::max(mx, sc[(size_t)j]);
         }
         float sum = 0.0f;
-        for (int64_t j = 0; j < L; ++j) { sc[(size_t)j] = std::exp(sc[(size_t)j] - mx); sum += sc[(size_t)j]; }
+        for (int64_t j = 0; j < L; ++j) {
+            sc[(size_t)j] = mx > -INFINITY ? ref_exp(sc[(size_t)j] - mx) : 0.0f;
+            sum += sc[(size_t)j];
+        }
+        const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
         const int64_t ob = rowoff(o, i, n) + h * hd * os;
         for (int64_t d = 0; d < hd; ++d) {
             float acc = 0.0f;
             for (int64_t j = 0; j < L; ++j)
                 acc += sc[(size_t)j] * ldt(qkv,
                                            rowoff(qkv, q0 + j, 3 * n) + (2 * n + h * hd + d) * qs);
-            stt(o, ob + d * os, acc / sum);
+            stt(o, ob + d * os, acc * inv);
         }
     }
     return RAD_OK;
@@ -258,7 +267,7 @@ int ref_lili_walk(const RadArgs* a, RadStream) {
         }
         if (sco)
             for (int64_t e = 0; e < steps * k * k; ++e)
-                stt(sco, m * steps * k * k + e, sc[(size_t)e]);
+                stt(sco, offlin(sco, m * steps * k * k + e), sc[(size_t)e]);
     }
     return RAD_OK;
 }

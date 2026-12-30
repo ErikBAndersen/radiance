@@ -32,8 +32,6 @@
 #include "ref_common.h"
 #include "ref_ops.h"
 
-#include <cmath>
-
 using namespace ref;
 
 namespace {

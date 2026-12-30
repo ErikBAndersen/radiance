@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <type_traits>
 
 namespace {
 __device__ float bf2f(uint16_t x) {
@@ -49,7 +50,7 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
   for (int t = 0; t < D / 16; ++t) {
     typename BF::frag f;
     for (int e = 0; e < 16; ++e)
-      f[e] = __builtin_bit_cast(__bf16, q[(int64_t)qr * ql + head * D + t * 16 + e]);
+      f[e] = __builtin_bit_cast(std::decay_t<decltype(f[0])>, q[(int64_t)qr * ql + head * D + t * 16 + e]);
     qf[t] = f;
   }
   __shared__ uint16_t sv[D][24];
@@ -75,7 +76,7 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
           typename BF::frag f;
           const int kr = min(kb + c, end - 1);
           for (int e = 0; e < 16; ++e)
-            f[e] = __builtin_bit_cast(__bf16, k[(int64_t)kr * kl + kh * D + t * 16 + e]);
+            f[e] = __builtin_bit_cast(std::decay_t<decltype(f[0])>, k[(int64_t)kr * kl + kh * D + t * 16 + e]);
           s = BF::wmma(f, qf[t], s);
         }
       }
@@ -118,13 +119,13 @@ __global__ __launch_bounds__(32) void attention(const uint16_t* q, const uint16_
       for (int e = 0; e < 8; ++e) po[e] = __shfl_xor(p[e], 16);
       typename BF::frag pf;
       for (int e = 0; e < 8; ++e) {
-        pf[2 * e + h] = __builtin_bit_cast(__bf16, f32_to_bf16(p[e] / denom));
-        pf[2 * e + 1 - h] = __builtin_bit_cast(__bf16, f32_to_bf16(po[e] / denom));
+        pf[2 * e + h] = __builtin_bit_cast(std::decay_t<decltype(pf[0])>, f32_to_bf16(p[e] / denom));
+        pf[2 * e + 1 - h] = __builtin_bit_cast(std::decay_t<decltype(pf[0])>, f32_to_bf16(po[e] / denom));
       }
       for (int t = 0; t < D / 16; ++t) {
         typename BF::frag vf;
         for (int e = 0; e < 16; ++e)
-          vf[e] = __builtin_bit_cast(__bf16, sv[t * 16 + c][e]);
+          vf[e] = __builtin_bit_cast(std::decay_t<decltype(vf[0])>, sv[t * 16 + c][e]);
         acc[t] = BF::wmma(vf, pf, acc[t]);
       }
       __syncthreads();

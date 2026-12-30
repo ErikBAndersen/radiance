@@ -1,10 +1,8 @@
-/* audio_driver.cpp -- the audio generator's pass driver (audio_driver.h), and the ticket a caller
- * waits on (audio.h). */
+/* audio_driver.cpp -- the audio generator's pass driver (audio_driver.h). */
 #include "audio_driver.h"
 #include "sched/mem_iface.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -178,10 +176,14 @@ int AudioDriver::init(const Program& prog, IKVManager* kv, const std::vector<Ran
     if (!status_host_ || !audio_host_) {
         RAD_ERR("audio generator: no pinned host memory for the audio outputs (%lld bytes)",
                 (long long)audio_bytes_);
+        fini();
         return RAD_E_NOMEM;
     }
     aout_.assign(ranks_.size(), RadAudioGenBatch{});
     kout_.assign(ranks_.size() * (1 + state_groups_.size()), RadKVGroupBatch{});
+    scratch_seqs_.reserve((size_t)(nb_ * decl_.max_lanes));
+    scratch_ctx_.reserve((size_t)(nb_ * decl_.max_lanes));
+    ref_audio_job_ = 0;
     init_lanes(decl_.max_lanes);
     return RAD_OK;
 }
@@ -191,6 +193,7 @@ void AudioDriver::fini_extra() {
     if (audio_host_) rad_dev_free(audio_host_, RAD_MEM_HOST_PINNED);
     status_host_ = nullptr;
     audio_host_ = nullptr;
+    ref_audio_job_ = 0;
 }
 
 /* ================================================================== requests */
@@ -218,6 +221,10 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
     if (T < 1 || std::max(T, Tn) > d.max_prompt)
         return no("the prompt is " + std::to_string(std::max(T, Tn)) + " tokens; this model takes "
                   "1.." + std::to_string(d.max_prompt));
+    if (max_ctx_ > 0 && std::max(T, Tn) + std::max<int64_t>(d.first_frame, 0) >= max_ctx_)
+        return no("the prompt (" + std::to_string(std::max(T, Tn)) +
+                  " tokens) leaves no context room for audio frames (max_ctx " +
+                  std::to_string(max_ctx_) + ")");
     if (r->max_frames < 1 || r->max_frames > d.max_frames)
         return no("the length must be 1.." + std::to_string(d.max_frames) + " frames (" +
                   std::to_string(d.max_frames * d.frame_rate_den / d.frame_rate_num) +
@@ -270,12 +277,12 @@ int AudioDriver::submit(std::unique_ptr<AudioRequest> r, std::string* why) {
 }
 
 void AudioDriver::release_locked(Job& j) {
+    if (ref_audio_job_ == j.id) ref_audio_job_ = 0;
     for (int b = 0; b < 2; ++b)
         if (j.seq[b]) {
-            kv_->free_sequence(j.seq[b]);
+            if (kv_) kv_->free_sequence(j.seq[b]);
             j.seq[b] = 0;
         }
-    j.have_kv = false;
     Base::release_locked(j);
 }
 
@@ -330,7 +337,6 @@ int AudioDriver::admit_locked() {
                                         "that would free it; ask for a shorter piece");
             continue;
         }
-        j.have_kv = true;
         j.lane = free_lanes_.back();
         free_lanes_.pop_back();
         j.neg = std::move(neg);
@@ -563,16 +569,16 @@ const RadBatch* AudioDriver::build_prompt(Job& j, int step) {
     }
     const int64_t rows = cu[nb_];
     const bool last = p0 + cb[0] == j.T;
-    std::vector<uint64_t> seqs;
-    std::vector<int32_t> ctx;
+    scratch_seqs_.clear();
+    scratch_ctx_.clear();
     for (int b = 0; b < nb_; ++b) {
         hptr<int32_t>(R_ESLOT)[b] = nb_ * j.lane + b;
         hptr<int32_t>(R_LROW)[b] = cu[b + 1] - 1;
         hptr<int32_t>(R_PREFIX)[b] = (int32_t)p0;
-        seqs.push_back(j.seq[b]);
-        ctx.push_back((int32_t)p0);
+        scratch_seqs_.push_back(j.seq[b]);
+        scratch_ctx_.push_back((int32_t)p0);
     }
-    stage_state(seqs, ctx);
+    stage_state(scratch_seqs_, scratch_ctx_);
     reg_[R_ESLOT].used = reg_[R_LROW].used = reg_[R_PREFIX].used = nb_ * 4;
     hptr<int32_t>(R_LANE)[0] = j.lane;
     hptr<int32_t>(R_LAST)[0] = last ? 1 : 0;
@@ -584,19 +590,23 @@ const RadBatch* AudioDriver::build_prompt(Job& j, int step) {
     reg_[R_USED].used = nb_ * 4;
     reg_[R_LANE].used = reg_[R_LAST].used = 4;
     reg_[R_SEED].used = 8;
-    /* The references: their clips, bounds and each row's frame (a whole prompt, so the rows are
-     * the prompt's own). */
+    /* The references: their clips, bounds and each row's frame. R_RAUD and R_RCU are static for
+     * the job and stay resident on the device across multi-chunk prompts. */
     const AudioRequest& q = *j.req;
     const int64_t n_ref = q.ref_cu.empty() ? 0 : (int64_t)q.ref_cu.size() - 1;
     h_rcu_.clear();
     h_rfrm_.clear();
     h_rlen_.clear();
+    bool staged_ref_audio = false;
     if (n_ref > 0) {
-        std::memcpy(hptr<float>(R_RAUD), q.ref_audio.data(), q.ref_audio.size() * 4);
-        std::memset(hptr<float>(R_RAUD) + q.ref_audio.size(), 0, (size_t)decl_.ref_hop * 4);
-        std::memcpy(hptr<int32_t>(R_RCU), q.ref_cu.data(), q.ref_cu.size() * 4);
-        reg_[R_RAUD].used = ((int64_t)q.ref_audio.size() + decl_.ref_hop) * 4;
-        reg_[R_RCU].used = (int64_t)q.ref_cu.size() * 4;
+        if (ref_audio_job_ != j.id) {
+            std::memcpy(hptr<float>(R_RAUD), q.ref_audio.data(), q.ref_audio.size() * 4);
+            std::memset(hptr<float>(R_RAUD) + q.ref_audio.size(), 0, (size_t)decl_.ref_hop * 4);
+            std::memcpy(hptr<int32_t>(R_RCU), q.ref_cu.data(), q.ref_cu.size() * 4);
+            reg_[R_RAUD].used = ((int64_t)q.ref_audio.size() + decl_.ref_hop) * 4;
+            reg_[R_RCU].used = (int64_t)q.ref_cu.size() * 4;
+            staged_ref_audio = true;
+        }
         h_rcu_ = q.ref_cu;
         h_rlen_ = q.ref_len;
         h_rfrm_.assign(q.ref_frame.begin() + p0, q.ref_frame.begin() + p0 + cb[0]);
@@ -615,7 +625,11 @@ const RadBatch* AudioDriver::build_prompt(Job& j, int step) {
         std::memcpy(hptr<int32_t>(R_RFRM), h_rfrm_.data(), h_rfrm_.size() * 4);
         reg_[R_RFRM].used = (int64_t)h_rfrm_.size() * 4;
     }
-    if (upload() < 0) return nullptr;
+    if (upload() < 0) {
+        if (staged_ref_audio) ref_audio_job_ = 0;
+        return nullptr;
+    }
+    if (staged_ref_audio) ref_audio_job_ = j.id;
     base_batches(rows, nb_, (int32_t)cmax, (int32_t)(p0 + cmax), step, true, pitch);
     h_lane_.assign(1, j.lane);
     h_last_.assign(1, last ? 1 : 0);
@@ -645,7 +659,7 @@ const RadBatch* AudioDriver::build_prompt(Job& j, int step) {
 }
 
 const RadBatch* AudioDriver::build_frame(const std::vector<Job*>& js, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     const int64_t L = (int64_t)js.size(), S = nb_ * L;
     int32_t* tok = hptr<int32_t>(R_TOK);
     int32_t* pos = hptr<int32_t>(R_POS);
@@ -664,8 +678,8 @@ const RadBatch* AudioDriver::build_frame(const std::vector<Job*>& js, int step) 
     h_lane_.assign((size_t)L, 0);
     h_frame_.assign((size_t)L, 0);
     pass_.jobs.clear();
-    std::vector<uint64_t> seqs;
-    std::vector<int32_t> ctx;
+    scratch_seqs_.clear();
+    scratch_ctx_.clear();
     for (int64_t i = 0; i < L; ++i) {
         const Job& j = *js[(size_t)i];
         for (int b = 0; b < nb_; ++b) {
@@ -688,8 +702,8 @@ const RadBatch* AudioDriver::build_frame(const std::vector<Job*>& js, int step) 
             hptr<int32_t>(R_ESLOT)[e] = nb_ * j.lane + b;
             hptr<int32_t>(R_LROW)[e] = (int32_t)e;
             max_ctx = std::max<int32_t>(max_ctx, (int32_t)(p + 1));
-            seqs.push_back(j.seq[b]);
-            ctx.push_back((int32_t)p);
+            scratch_seqs_.push_back(j.seq[b]);
+            scratch_ctx_.push_back((int32_t)p);
         }
         hptr<float>(R_CFG)[i] = j.cfg;
         lane[i] = h_lane_[(size_t)i] = j.lane;
@@ -699,7 +713,7 @@ const RadBatch* AudioDriver::build_frame(const std::vector<Job*>& js, int step) 
         pass_.jobs.push_back(j.id);
     }
     cu[S] = (int32_t)S;
-    stage_state(seqs, ctx);
+    stage_state(scratch_seqs_, scratch_ctx_);
     reg_[R_TOK].used = reg_[R_POS].used = reg_[R_SLOT].used = S * 4;
     reg_[R_CU].used = (S + 1) * 4;
     reg_[R_BT].used = S * pitch * 4;
@@ -729,7 +743,7 @@ const RadBatch* AudioDriver::build_frame(const std::vector<Job*>& js, int step) 
 }
 
 const RadBatch* AudioDriver::build_window(const std::vector<Job*>& js, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     int32_t* tok = hptr<int32_t>(R_TOK);
     int32_t* pos = hptr<int32_t>(R_POS);
     int32_t* cu = hptr<int32_t>(R_CU);
@@ -823,7 +837,7 @@ const RadBatch* AudioDriver::build_window(const std::vector<Job*>& js, int step)
 }
 
 const RadBatch* AudioDriver::build_vocode(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     const int32_t k = j.voc_due;
     const int64_t nl = win_latents(window_frames(j, k));
     int64_t left = k > 0 ? decl_.win_crop_left : 0;
@@ -857,7 +871,7 @@ const RadBatch* AudioDriver::build_vocode(Job& j, int step) {
 /* A chunk of a lane's kept frames, after the frames it reads again for context and before the
  * ones it looks ahead to. Its rows are the frames, at their positions in the piece. */
 const RadBatch* AudioDriver::build_chunk(Job& j, int step) {
-    for (int g = 0; g < R_N; ++g) reg_[g].used = 0;
+    clear_regions();
     const int64_t n = std::min<int64_t>(decl_.voc_chunk, j.kept - j.played);
     const int64_t ctx = std::min<int64_t>(decl_.voc_context, j.played);
     const int64_t right = std::min<int64_t>(decl_.voc_lookahead, j.kept - j.played - n);
@@ -917,7 +931,10 @@ void AudioDriver::finish_pass_locked(int64_t now) {
             } else {
                 if (j->frame >= decl_.first_frame) j->kept = j->frame - decl_.first_frame + 1;
                 ++j->frame;
-                if (j->kept >= j->req->max_frames) j->ar_done = true;
+                const int64_t max_prompt = nb_ > 1 ? std::max(j->T, j->Tn) : j->T;
+                if (j->kept >= j->req->max_frames ||
+                    (max_ctx_ > 0 && max_prompt + j->frame >= max_ctx_))
+                    j->ar_done = true;
             }
             if (j->ar_done) {
                 j->req->ticket->frames = j->kept;

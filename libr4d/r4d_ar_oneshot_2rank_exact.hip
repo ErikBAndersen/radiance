@@ -290,7 +290,7 @@ __device__ __forceinline__ void ar_archk_publish(
   hck = ar_wave_sum_u32(hck);
   if (lane == 0u) s_ck_put[wave] = hck;
   if (drain == 1 || late) __threadfence_system();
-  else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  else asm volatile("s_wait_storecnt 0x0" ::: "memory");
   r4d_lds_barrier();
   if (tid == 0u) {
     unsigned int t = 0u;
@@ -366,7 +366,7 @@ __device__ __forceinline__ void ar_word_handshake_prefetch(
   hck = ar_wave_sum_u32(hck);
   if (lane == 0u) s_wput[wave] = hck;
   if (drain == 1 || late) __threadfence_system();
-  else if (drain == 3) asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  else asm volatile("s_wait_storecnt 0x0" ::: "memory");
   r4d_lds_barrier();
   if (tid == 0u) {
     unsigned int t = 0u;

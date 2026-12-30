@@ -73,11 +73,17 @@ private:
             std::vector<float> v;
             double             last = 0;   /* newest sample time that wrote a finite value */
         };
+        struct Snapshot {
+            std::vector<double> t;
+            std::vector<std::pair<std::string, std::vector<float>>> cols;
+            void to_json(json& out) const;
+            std::string write_body(const std::vector<json>* requests, const std::string& live) const;
+        };
         std::vector<double>        t;
         std::map<std::string, Col> c;
         size_t                     head = 0;
         void push(double at, const Row& row);
-        void write(json& out, double since) const;
+        Snapshot snapshot(double since) const;
     };
     struct Model {
         Series series;

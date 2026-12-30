@@ -3,7 +3,7 @@
  *   rmsnorm -> quant_act_fp8 -> gate_up gemm_nt_q -> silu_mul -> quant_act_fp8 -> down gemm_nt_q
  *   -> [all_reduce] -> residual add
  *
- * rad_block_mlp_q.h documents the architecture. Differences:
+ * Key design points:
  *
  *   - Both projections are LinearQ (rad_linear.h): an E4M3 weight with a bf16 [N/128][K/128]
  *     scale plane, through `gemm_nt_q` at dtype fp8a8.
@@ -172,6 +172,9 @@ inline int MlpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, cons
     const char* down_base = nm.f("blk.%d.ffn_down", l);
     RAD_ARCH_TRY(down.probe(b, nm, g, down_base, { src.down }));
     gq_ffn.fuse_clamped = swiglu_quant && !situ;
+    /* With no code pair to write, the down projection quantises the product itself (LinearQ::op_q),
+     * behind its rotation in a Hadamard basis (ActQ::had). */
+    gq_ffn.silu_only = !g.w_bf16 && !w.ffn.cq();
     if (situ) {
         gq_ffn.silu_only = true;
         if (situ_gate_cap > 0) gq_ffn.situ_beta = situ_gate_cap;
@@ -193,7 +196,8 @@ inline int MlpQ::declare(RadBuilder* b, Names& nm, const Geom& geom, int l, cons
                                        ? std::initializer_list<rad_buf>{ w.ffn.q, w.ffn.s, w.ffn.x }
                                        : std::initializer_list<rad_buf>{ w.ffn.q, w.ffn.s },
                                    &gated_rows, wide_fold);
-    else if (fold_ok && gate_up.iqr && w.h.q8_fed && w.h.q8_rot && w.ffn.q8_fed && w.ffn.q8_rot)
+    else if (fold_ok && gate_up.iqr && w.h.q8_fed && w.h.q8_rot && w.h.g8 == RAD_SCALE_GROUP &&
+             w.ffn.q8_fed && w.ffn.q8_rot && w.ffn.g8 == RAD_SCALE_GROUP)
         op_gated = decl_gated_fold_iqr(b, g.max_tok, gate_up.N, gate_up.K, gate_up.w, gate_up.ws,
                                        { w.h.q8, w.h.s8 },
                                        gq_ffn.want_x
@@ -251,7 +255,7 @@ inline void MlpQ::body(RadCtx* c, int64_t T, int64_t r0, int64_t rows) const {
 }
 
 inline void MlpQ::tail(RadCtx* c, int64_t r0, int64_t rows) const {
-    if (op_ar && !(ar_out && (bf16_pack ? ar_wire_is_exact(g, rows) : ar_fused_ok(g, rows))))
+    if (op_ar && !(ar_out && ((bf16_pack || nq_h.plain) ? ar_wire_is_exact(g, rows) : ar_fused_ok(g, rows))))
         RAD_ISSUE_N(c, op_ar, rows * g.n_embd, brow_slice(w.h.x, r0, rows, g.n_embd), RAD_NONE);
     if (op_add)
         RAD_ISSUE_N(c, op_add, rows, brow_slice(w.x, r0, rows, g.n_embd),

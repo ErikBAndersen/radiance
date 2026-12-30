@@ -13,7 +13,6 @@
 
 #include <cstdio>
 #include <string>
-#include <vector>
 
 static const char kUsage[] =
     "usage: rad-yaml FLAGS...   print the YAML file these radiance flags configure\n";

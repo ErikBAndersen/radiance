@@ -13,11 +13,13 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <ctime>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <thread>
 
 #include <fcntl.h>
@@ -32,6 +34,17 @@ namespace {
 
 constexpr const char* kFormat    = "radiance-kld-1";
 constexpr const char* kFormatTop = "radiance-kld-top-1";
+
+bool write_all(int fd, const void* p, size_t n) {
+    const auto* b = static_cast<const char*>(p);
+    for (size_t done = 0; done < n;) {
+        const ssize_t w = ::write(fd, b + done, n - done);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return false;
+        done += (size_t)w;
+    }
+    return true;
+}
 
 bool pwrite_all(int fd, const void* p, size_t n, int64_t off) {
     const auto* b = static_cast<const char*>(p);
@@ -105,6 +118,10 @@ struct Summary {
     int64_t n = 0;
     double mean = 0, median = 0, p90 = 0, p95 = 0, p99 = 0, p999 = 0, p9999 = 0, max = 0;
     double top1 = 0, ppl_q = 0, ppl_p = 0;
+    /* Positions the reference is sure of (kKldSure), those of them where the candidate's top
+     * token is another one, and the largest KL among the latter. */
+    int64_t sure = 0, sure_off = 0;
+    double sure_kl_max = 0;
 };
 
 Summary summarise(std::vector<float> kl, int64_t top1, double nll_q, double nll_p) {
@@ -138,6 +155,9 @@ json summary_json(const Summary& s) {
     j["kld"] = { {"mean", s.mean}, {"median", s.median}, {"p90", s.p90}, {"p95", s.p95},
                  {"p99", s.p99}, {"p99_9", s.p999}, {"p99_99", s.p9999}, {"max", s.max} };
     j["top1_agreement"] = s.top1;
+    j["sure"] = { {"threshold", kKldSure}, {"positions", s.sure}, {"top1_differs", s.sure_off},
+                  {"share", s.sure > 0 ? (double)s.sure_off / (double)s.sure : 0.0},
+                  {"kld_max", s.sure_kl_max} };
     j["ppl"] = { {"candidate", s.ppl_q}, {"reference", s.ppl_p},
                  {"ratio", s.ppl_p > 0 ? s.ppl_q / s.ppl_p : 0.0} };
     return j;
@@ -161,11 +181,35 @@ inline bool worse(const TopEntry& a, const TopEntry& b) {
     return a.id < b.id;
 }
 
+inline void heap_push_top(TopEntry* top, int& n_top, int cap, int32_t id, float val) {
+    if (n_top < cap) {
+        top[n_top++] = { id, val };
+        std::push_heap(top, top + n_top, worse);
+    } else if (!std::isnan(val) && (std::isnan(top[0].lp) || val > top[0].lp)) {
+        std::pop_heap(top, top + n_top, worse);
+        top[n_top - 1] = { id, val };
+        std::push_heap(top, top + n_top, worse);
+    }
+}
+
+void row_argmax(const std::vector<KldShard>& sh, int64_t at, float* m_out, int64_t* arg_out) {
+    float m = -std::numeric_limits<float>::infinity();
+    int64_t arg = 0;
+    for (const KldShard& s : sh) {
+        const float* l = s.rows + at * s.width;
+        for (int64_t i = 0; i < s.width; ++i)
+            if (l[i] > m) { m = l[i]; arg = s.vocab0 + i; }
+    }
+    *m_out = m;
+    *arg_out = arg;
+}
+
 /* e^x for x <= 0 in f32, within 2 ulp: x = n ln 2 + r with |r| <= ln 2 / 2, Cephes's degree-6
  * polynomial in r, and 2^n through the exponent bits. Plain arithmetic, so the row loops below
  * vectorise; below -87.3 (where expf leaves the normal range) it returns 0. */
 #define RAD_KLD_EXP_BODY                                                                        \
-    const float xc = std::max(x, -87.3f);                                                       \
+    const bool  ok = (x >= -87.3f && x <= 0.0f);                                                \
+    const float xc = ok ? x : -87.3f;                                                           \
     const float n  = std::floor(xc * 1.44269504088896341f + 0.5f);                              \
     const float r  = xc - n * 0.693359375f + n * 2.12194440e-4f;                                \
     float y = 1.9875691500e-4f;                                                                 \
@@ -178,7 +222,7 @@ inline bool worse(const TopEntry& a, const TopEntry& b) {
     const int32_t bits = ((int32_t)n + 127) << 23;                                              \
     float scale;                                                                                \
     std::memcpy(&scale, &bits, 4);                                                              \
-    return x < -87.3f ? 0.0f : y * scale;
+    return (x != x) ? x : (ok ? y * scale : 0.0f);
 
 inline float exp_le0(float x) { RAD_KLD_EXP_BODY }
 __attribute__((target("avx2,fma"), always_inline)) inline float exp_le0_avx2(float x) { RAD_KLD_EXP_BODY }
@@ -242,11 +286,80 @@ struct Kld::Scratch {
     std::vector<uint8_t>  mark;
 };
 
+struct Kld::Pool {
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    std::vector<std::thread> threads;
+    std::vector<Scratch> scratch;
+    uint64_t gen = 0;
+    int active_workers = 0;
+    int pending = 0;
+    bool stop = false;
+    Kld* self = nullptr;
+    const std::vector<Job>* jobs = nullptr;
+    const std::vector<KldShard>* shards = nullptr;
+    std::atomic<size_t> next{0};
+
+    explicit Pool(int nt) : scratch((size_t)nt) {
+        threads.reserve((size_t)nt);
+        for (int tid = 0; tid < nt; ++tid) {
+            threads.emplace_back([this, tid] {
+                uint64_t seen_gen = 0;
+                for (;;) {
+                    {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&] {
+                            return stop || (gen != seen_gen && tid < active_workers);
+                        });
+                        if (stop) return;
+                        seen_gen = gen;
+                    }
+                    self->run_worker_jobs(*jobs, *shards, next, scratch[(size_t)tid]);
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        if (--pending == 0) cv_done.notify_one();
+                    }
+                }
+            });
+        }
+    }
+
+    ~Pool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto& t : threads)
+            if (t.joinable()) t.join();
+    }
+
+    void run(Kld* s, const std::vector<Job>& j, const std::vector<KldShard>& sh, int nt) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            self = s;
+            jobs = &j;
+            shards = &sh;
+            next.store(0, std::memory_order_relaxed);
+            active_workers = nt;
+            pending = nt;
+            ++gen;
+        }
+        cv_work.notify_all();
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&] { return pending == 0; });
+    }
+};
+
 Kld::Kld() {
-    for (uint32_t h = 0; h < 65536; ++h) f16_lut_[h] = rad_f16_to_f32((uint16_t)h);
+    for (uint32_t h = 0; h < 65536; ++h) {
+        f16_lut_[h] = rad_f16_to_f32((uint16_t)h);
+        f16_exp_lut_[h] = std::exp((double)f16_lut_[h]);
+    }
 }
 
 Kld::~Kld() {
+    pool_.reset();
     for (int fd : { fd_logp_, fd_top_, fd_rows_, fd_prog_, fd_prog_kl_ }) if (fd >= 0) ::close(fd);
 }
 
@@ -296,6 +409,7 @@ void Kld::size_rows() {
     nll_q_.assign((size_t)n_rows_, 0.0f);
     nll_p_.assign((size_t)n_rows_, 0.0f);
     top1_.assign((size_t)n_rows_, 0);
+    sure_.assign((size_t)n_rows_, 0);
 }
 
 int Kld::add_doc(const std::string& source, const std::vector<int32_t>& ids, int64_t score_from) {
@@ -436,7 +550,26 @@ int Kld::record_into(const std::string& dir, int64_t n_vocab, const std::string&
     sparse_  = top > 0;
     top_     = sparse_ ? top : kKldTop;
     rows_w_  = sparse_ ? 3 : 2;
-    if (docs_.empty() || top < 0 || top > kKldTopMax || top_ > n_vocab_) return RAD_E_INVAL;
+    if (docs_.empty() || n_rows_ <= 0 || n_vocab_ <= 0 || top < 0 || top > kKldTopMax ||
+        top_ > n_vocab_)
+        return RAD_E_INVAL;
+    auto mul_ok = [](int64_t a, int64_t b, int64_t* out) {
+        if (a < 0 || b < 0 || (b > 0 && a > INT64_MAX / b)) return false;
+        *out = a * b;
+        return true;
+    };
+    int64_t logp_bytes = 0, top_row_bytes = 0, top_bytes = 0, rows_bytes = 0;
+    if ((!sparse_ && (!mul_ok(n_vocab_, 2, &logp_bytes) ||
+                      !mul_ok(n_rows_, logp_bytes, &logp_bytes))) ||
+        !mul_ok(top_, (int64_t)sizeof(TopEntry), &top_row_bytes) ||
+        !mul_ok(n_rows_, top_row_bytes, &top_bytes) ||
+        !mul_ok(n_rows_, rows_w_ * 4, &rows_bytes) ||
+        logp_bytes > INT64_MAX - top_bytes ||
+        logp_bytes + top_bytes > INT64_MAX - rows_bytes) {
+        RAD_ERR("kld: reference size exceeds 64-bit byte range (rows=%lld vocab=%lld top=%d)",
+                (long long)n_rows_, (long long)n_vocab_, top_);
+        return RAD_E_INVAL;
+    }
     size_rows();
     /* Never overwrite a reference; a directory without a manifest is an interrupted run and is
      * reused. */
@@ -450,16 +583,15 @@ int Kld::record_into(const std::string& dir, int64_t n_vocab, const std::string&
         RAD_ERR("kld: cannot write %s/tokens.i32: %s", dir_.c_str(), std::strerror(errno));
         return RAD_E_IO;
     }
-    if (!sparse_) fd_logp_ = create_sized(dir_ + "/logp.f16", n_rows_ * n_vocab_ * 2);
-    fd_top_  = create_sized(dir_ + "/top.bin", n_rows_ * top_ * (int64_t)sizeof(TopEntry));
-    fd_rows_ = create_sized(dir_ + "/rows.f32", n_rows_ * rows_w_ * 4);
+    if (!sparse_) fd_logp_ = create_sized(dir_ + "/logp.f16", logp_bytes);
+    fd_top_  = create_sized(dir_ + "/top.bin", top_bytes);
+    fd_rows_ = create_sized(dir_ + "/rows.f32", rows_bytes);
     if ((!sparse_ && fd_logp_ < 0) || fd_top_ < 0 || fd_rows_ < 0) {
         RAD_ERR("kld: cannot create the reference files in %s: %s", dir_.c_str(),
                 std::strerror(errno));
         return RAD_E_IO;
     }
-    const int64_t bytes = (sparse_ ? 0 : n_rows_ * n_vocab_ * 2) +
-                          n_rows_ * (top_ * (int64_t)sizeof(TopEntry) + rows_w_ * 4);
+    const int64_t bytes = logp_bytes + top_bytes + rows_bytes;
     RAD_INFO("kld: recording %lld positions over %zu documents (%zu tokens) into %s, %s, %.1f GiB",
              (long long)n_rows_, docs_.size(), tokens_.size(), dir_.c_str(),
              sparse_ ? fmt("the %d most likely tokens and the tail's mass", top_).c_str()
@@ -486,7 +618,7 @@ int Kld::prepare_media(Doc& d, const std::string& where) {
             return s < 0 ? s : RAD_E_INVAL;
         }
         const int64_t at = d.media_at[i], len = (int64_t)item->expand.size();
-        if (at < 0 || at + len > d.n ||
+        if (at < 0 || len < 0 || at > d.n || len > d.n - at ||
             !std::equal(item->expand.begin(), item->expand.end(), tokens_.begin() + d.off + at)) {
             RAD_ERR("kld: %s, document '%s': %s does not expand to the reference's %lld tokens at "
                     "position %lld (another processor configuration: --image-*-pixels, "
@@ -621,34 +753,42 @@ int Kld::score(const std::vector<KldSpan>& spans, const std::vector<KldShard>& s
     }
     if (jobs.empty()) return RAD_OK;
 
-    std::atomic<size_t> next{0};
-    auto work = [&] {
-        Scratch w;
-        if (sparse_) w.mark.assign((size_t)n_vocab_, 0);
-        else         w.f16.resize((size_t)n_vocab_);
-        w.top.resize((size_t)top_);
-        for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < jobs.size();) {
-            const Job& j = jobs[i];
-            if (record_)      record_row(j, shards, w);
-            else if (sparse_) score_row_top(j, shards, w);
-            else              score_row(j, shards, w);
-            if (!seen_[(size_t)j.row]) {
-                seen_[(size_t)j.row] = 1;
-                done_n_.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-    };
-    const int nt = (int)std::min<size_t>((size_t)worker_count(), jobs.size());
-    std::vector<std::thread> th;
-    th.reserve((size_t)nt);
-    for (int t = 0; t < nt; ++t) th.emplace_back(work);
-    for (auto& t : th) t.join();
+    const int max_w = worker_count();
+    const int nt = (int)std::min<size_t>((size_t)max_w, jobs.size());
+    if (nt <= 1) {
+        if (!inline_scratch_) inline_scratch_ = std::make_unique<Scratch>();
+        std::atomic<size_t> next{0};
+        run_worker_jobs(jobs, shards, next, *inline_scratch_);
+    } else {
+        if (!pool_) pool_ = std::make_unique<Pool>(max_w);
+        pool_->run(this, jobs, shards, nt);
+    }
     if (io_err_.load()) {
         RAD_ERR("kld: reading or writing the reference in %s failed", dir_.c_str());
         return RAD_E_IO;
     }
     if (fd_prog_ >= 0) return progress(spans);
     return RAD_OK;
+}
+
+void Kld::run_worker_jobs(const std::vector<Job>& jobs, const std::vector<KldShard>& shards,
+                          std::atomic<size_t>& next, Scratch& w) {
+    if (sparse_) {
+        if (w.mark.size() != (size_t)n_vocab_) w.mark.assign((size_t)n_vocab_, 0);
+    } else if (w.f16.size() != (size_t)n_vocab_) {
+        w.f16.resize((size_t)n_vocab_);
+    }
+    if (w.top.size() != (size_t)top_) w.top.resize((size_t)top_);
+    for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < jobs.size();) {
+        const Job& j = jobs[i];
+        if (record_)      record_row(j, shards, w);
+        else if (sparse_) score_row_top(j, shards, w);
+        else              score_row(j, shards, w);
+        if (!seen_[(size_t)j.row]) {
+            seen_[(size_t)j.row] = 1;
+            done_n_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
 }
 
 int Kld::progress(const std::vector<KldSpan>& spans) {
@@ -666,12 +806,9 @@ int Kld::progress(const std::vector<KldSpan>& spans) {
         }
         doc_out_[(size_t)(s.id - 1)] = 1;
         const size_t nb = (size_t)d.rows() * sizeof(float);
-        const auto* b = reinterpret_cast<const char*>(kl_.data() + d.row0);
-        for (size_t done = 0; done < nb;) {
-            const ssize_t w = ::write(fd_prog_kl_, b + done, nb - done);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) { RAD_ERR("kld: cannot write %s.kl", progress_.c_str()); return RAD_E_IO; }
-            done += (size_t)w;
+        if (!write_all(fd_prog_kl_, kl_.data() + d.row0, nb)) {
+            RAD_ERR("kld: cannot write %s.kl", progress_.c_str());
+            return RAD_E_IO;
         }
         const double t = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - t_open_;
         json j;
@@ -685,14 +822,9 @@ int Kld::progress(const std::vector<KldSpan>& spans) {
         j["t"] = std::round(t * 1000.0) / 1000.0;
         prog_off_ += (int64_t)nb;
         const std::string line = j.dump() + "\n";
-        for (size_t done = 0; done < line.size();) {
-            const ssize_t w = ::write(fd_prog_, line.data() + done, line.size() - done);
-            if (w < 0 && errno == EINTR) continue;
-            if (w <= 0) {
-                RAD_ERR("kld: cannot write %s", progress_.c_str());
-                return RAD_E_IO;
-            }
-            done += (size_t)w;
+        if (!write_all(fd_prog_, line.data(), line.size())) {
+            RAD_ERR("kld: cannot write %s", progress_.c_str());
+            return RAD_E_IO;
         }
     }
     return RAD_OK;
@@ -712,16 +844,8 @@ void Kld::record_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) 
         /* The head kept exactly (worse() is its heap order), holding logits until lse is known. */
         for (const KldShard& s : sh) {
             const float* l = s.rows + j.at * s.width;
-            for (int64_t i = 0; i < s.width; ++i) {
-                if (n_top < top_) {
-                    top[n_top++] = { (int32_t)(s.vocab0 + i), l[i] };
-                    std::push_heap(top, top + n_top, worse);
-                } else if (!std::isnan(l[i]) && (std::isnan(top[0].lp) || l[i] > top[0].lp)) {
-                    std::pop_heap(top, top + n_top, worse);
-                    top[n_top - 1] = { (int32_t)(s.vocab0 + i), l[i] };
-                    std::push_heap(top, top + n_top, worse);
-                }
-            }
+            for (int64_t i = 0; i < s.width; ++i)
+                heap_push_top(top, n_top, top_, (int32_t)(s.vocab0 + i), l[i]);
         }
         std::sort(top, top + n_top, worse);
         const float m = top[0].lp, thr = top[n_top - 1].lp;
@@ -744,28 +868,22 @@ void Kld::record_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) 
             const float* l = s.rows + j.at * s.width;
             for (int64_t i = 0; i < s.width; ++i) m = std::max(m, l[i]);
         }
-        double sum = 0;
+        double S = 0, T = 0;
         for (const KldShard& s : sh) {
-            const float* l = s.rows + j.at * s.width;
-            for (int64_t i = 0; i < s.width; ++i) sum += std::exp(l[i] - m);
+            const RowSums o = row_sums(s.rows + j.at * s.width, s.width, m,
+                                       -std::numeric_limits<float>::infinity(), nullptr);
+            S += o.s;
+            T += o.t;
         }
-        lse = (double)m + std::log(sum);
+        lse = (double)m + std::log(S);
+        ent = std::log(S) - T / S;
         for (const KldShard& s : sh) {
             const float* l = s.rows + j.at * s.width;
             for (int64_t i = 0; i < s.width; ++i) {
                 const float lp = (float)((double)l[i] - lse);
                 const int64_t id = s.vocab0 + i;
                 w.f16[(size_t)id] = rad_f32_to_f16(lp);
-                const double p = std::exp((double)lp);
-                if (p > 0) ent -= p * (double)lp;
-                if (n_top < top_) {
-                    top[n_top++] = { (int32_t)id, lp };
-                    std::push_heap(top, top + n_top, worse);
-                } else if (!std::isnan(lp) && (std::isnan(top[0].lp) || lp > top[0].lp)) {
-                    std::pop_heap(top, top + n_top, worse);
-                    top[n_top - 1] = { (int32_t)id, lp };
-                    std::push_heap(top, top + n_top, worse);
-                }
+                heap_push_top(top, n_top, top_, (int32_t)id, lp);
             }
         }
         std::sort(top, top + n_top, worse);
@@ -789,17 +907,14 @@ void Kld::record_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) 
  * log S. */
 void Kld::score_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) {
     std::vector<uint16_t>& f16 = w.f16;
-    float m = -std::numeric_limits<float>::infinity();
+    float m = 0;
     int64_t arg = 0;
-    for (const KldShard& s : sh) {
-        const float* l = s.rows + j.at * s.width;
-        for (int64_t i = 0; i < s.width; ++i)
-            if (l[i] > m) { m = l[i]; arg = s.vocab0 + i; }
-    }
+    row_argmax(sh, j.at, &m, &arg);
     double sum = 0;
     for (const KldShard& s : sh) {
-        const float* l = s.rows + j.at * s.width;
-        for (int64_t i = 0; i < s.width; ++i) sum += std::exp(l[i] - m);
+        const RowSums o = row_sums(s.rows + j.at * s.width, s.width, m,
+                                   -std::numeric_limits<float>::infinity(), nullptr);
+        sum += o.s;
     }
     const double lse = (double)m + std::log(sum);
 
@@ -818,11 +933,11 @@ void Kld::score_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) {
         const float* l = s.rows + j.at * s.width;
         const uint16_t* h = f16.data() + s.vocab0;
         for (int64_t i = 0; i < s.width; ++i) {
-            const float lp = f16_lut_[h[i]];
-            const double p = std::exp((double)lp);
+            const uint16_t hv = h[i];
+            const double p = f16_exp_lut_[hv];
             if (!(p > 0)) continue;
             S += p;
-            A += p * ((double)lp - ((double)l[i] - lse));
+            A += p * ((double)f16_lut_[hv] - ((double)l[i] - lse));
         }
     }
     for (const TopEntry& t : top) {
@@ -831,13 +946,15 @@ void Kld::score_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) {
             return;
         }
         const double lq  = (double)logit_at(sh, j.at, t.id) - lse;
-        const float lp16 = f16_lut_[f16[(size_t)t.id]];
-        const double p16 = std::exp((double)lp16), px = std::exp((double)t.lp);
+        const uint16_t hv = f16[(size_t)t.id];
+        const float lp16 = f16_lut_[hv];
+        const double p16 = f16_exp_lut_[hv], px = std::exp((double)t.lp);
         if (p16 > 0) { S -= p16; A -= p16 * ((double)lp16 - lq); }
         if (px > 0)  { S += px;  A += px * ((double)t.lp - lq); }
     }
     kl_[(size_t)r]    = (float)(A / S - std::log(S));
     top1_[(size_t)r]  = arg == (int64_t)top[0].id;
+    sure_[(size_t)r]  = std::exp((double)top[0].lp) >= kKldSure;
     nll_q_[(size_t)r] = (float)(lse - (double)logit_at(sh, j.at, j.next));
     nll_p_[(size_t)r] = rows[0];
 }
@@ -851,13 +968,9 @@ void Kld::score_row(const Job& j, const std::vector<KldShard>& sh, Scratch& w) {
  * own row (one minus its head would cancel to noise). p is renormalised over H and T as score_row
  * renormalises: with S = sum p and A the sum above, KL = A / S - log S. */
 void Kld::score_row_top(const Job& j, const std::vector<KldShard>& sh, Scratch& w) {
-    float m = -std::numeric_limits<float>::infinity();
+    float m = 0;
     int64_t arg = 0;
-    for (const KldShard& s : sh) {
-        const float* l = s.rows + j.at * s.width;
-        for (int64_t i = 0; i < s.width; ++i)
-            if (l[i] > m) { m = l[i]; arg = s.vocab0 + i; }
-    }
+    row_argmax(sh, j.at, &m, &arg);
 
     TopEntry* top = w.top.data();
     float rows[3];
@@ -913,6 +1026,7 @@ void Kld::score_row_top(const Job& j, const std::vector<KldShard>& sh, Scratch& 
     }
     kl_[(size_t)r]    = (float)(A / S - std::log(S));
     top1_[(size_t)r]  = arg == (int64_t)top[0].id;
+    sure_[(size_t)r]  = std::exp((double)top[0].lp) >= kKldSure;
     nll_q_[(size_t)r] = (float)(lse - (double)logit_at(sh, j.at, j.next));
     nll_p_[(size_t)r] = rows[0];
 }
@@ -964,8 +1078,8 @@ int Kld::finish() {
 int Kld::report() {
     auto group = [&](const std::vector<size_t>& docs) {
         std::vector<float> kl;
-        int64_t t1 = 0;
-        double nq = 0, np = 0;
+        int64_t t1 = 0, sure = 0, off = 0;
+        double nq = 0, np = 0, off_max = 0;
         for (size_t di : docs) {
             const Doc& d = docs_[di];
             for (int64_t r = d.row0; r < d.row0 + d.rows(); ++r) {
@@ -973,9 +1087,17 @@ int Kld::report() {
                 t1 += top1_[(size_t)r];
                 nq += nll_q_[(size_t)r];
                 np += nll_p_[(size_t)r];
+                if (!sure_[(size_t)r]) continue;
+                ++sure;
+                if (top1_[(size_t)r]) continue;
+                ++off;
+                /* A NaN row counts as overturned, and its NaN stays the maximum. */
+                if (const double k = kl_[(size_t)r]; std::isnan(k) || k > off_max) off_max = k;
             }
         }
-        return summarise(std::move(kl), t1, nq, np);
+        Summary g = summarise(std::move(kl), t1, nq, np);
+        g.sure = sure; g.sure_off = off; g.sure_kl_max = off_max;
+        return g;
     };
     std::vector<size_t> all(docs_.size());
     std::map<std::string, std::vector<size_t>> by_src;
@@ -988,6 +1110,17 @@ int Kld::report() {
              s.mean, s.median, s.p99, s.p999, s.p9999, s.max);
     RAD_INFO("kld: top-1 agreement %.3f%%   PPL %.4f vs reference %.4f (x%.4f)",
              100.0 * s.top1, s.ppl_q, s.ppl_p, s.ppl_p > 0 ? s.ppl_q / s.ppl_p : 0.0);
+    const double off_share = s.sure > 0 ? (double)s.sure_off / (double)s.sure : 0.0;
+    RAD_INFO("kld: sure positions (reference top token >= %.0f%%): %lld; the candidate's top token "
+             "differs at %lld (%.3f%%), largest KL there %.4f",
+             100.0 * kKldSure, (long long)s.sure, (long long)s.sure_off, 100.0 * off_share,
+             s.sure_kl_max);
+    if (kld_sure_warns(s.sure_off, s.sure))
+        RAD_WARN("kld: the candidate's top token differs at %lld of the %lld positions the reference "
+                 "is sure of (%.2f%%, the report warns above %.2f%%). Text with a fixed form (a tool "
+                 "call, JSON, code syntax) is made of such positions; docs/TOOLS.md says what the "
+                 "count means, also when the reference is another model or the same container.",
+                 (long long)s.sure_off, (long long)s.sure, 100.0 * off_share, 100.0 * kKldSureWarn);
     json rep;
     rep["model"]     = model_;
     rep["reference"] = ref_model_;
@@ -1001,9 +1134,10 @@ int Kld::report() {
     json src = json::object();
     for (const auto& [name, docs] : by_src) {
         const Summary g = group(docs);
-        RAD_INFO("kld:   %-24s %6lld pos  mean %.5f  median %.6f  p99 %.4f  p99.9 %.4f  top-1 %.2f%%",
+        RAD_INFO("kld:   %-24s %6lld pos  mean %.5f  median %.6f  p99 %.4f  p99.9 %.4f  top-1 %.2f%%  "
+                 "sure %lld, differs %lld",
                  name.empty() ? "(no source)" : name.c_str(), (long long)g.n, g.mean, g.median,
-                 g.p99, g.p999, 100.0 * g.top1);
+                 g.p99, g.p999, 100.0 * g.top1, (long long)g.sure, (long long)g.sure_off);
         src[name] = summary_json(g);
         src[name]["docs"] = (int64_t)docs.size();
     }

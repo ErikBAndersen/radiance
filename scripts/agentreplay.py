@@ -158,8 +158,6 @@ def parent(i, a, srv, model, text, system, log, lock):
     while prev + a.turn[1] < a.context and (not a.turns or turns < a.turns):
         reply, prev = turn(kind, "p%d" % i, kept + tail, prev)
         kind = KINDS[0]
-        if not a.rewrite:
-            kept += tail
         kept += "\nAssistant: " + reply + "\nTool result:\n" + chunk(rng.randint(*a.turn)) + "\n"
         if a.rewrite:
             tail = "\nNotes:\n" + chunk(rng.randint(*a.turn) // 2) + "\n"
@@ -212,33 +210,37 @@ def main():
     if a.api_key_file:
         with open(a.api_key_file) as h:
             key = h.read().strip()
-    a.out = open(a.out, "w") if a.out else None
-
-    srv = Server(a.url, key, a.timeout)
+    out_path = a.out
+    a.out = open(out_path, "w") if out_path else None
     try:
-        model = a.model or srv.model()
-    except (RuntimeError, OSError) as e:
-        sys.exit("agentreplay: %s: %s" % (a.url, e))
-    text = corpus()
-    rng = random.Random(a.seed)
-    at = rng.randrange(0, len(text) - int(a.system * CHARS_PER_TOKEN))
-    system = "Session nonce %016x.\n" % random.SystemRandom().getrandbits(64) + \
-        text[at:at + int(a.system * CHARS_PER_TOKEN)]
+        srv = Server(a.url, key, a.timeout)
+        try:
+            model = a.model or srv.model()
+        except (RuntimeError, OSError) as e:
+            sys.exit("agentreplay: %s: %s" % (a.url, e))
+        text = corpus()
+        rng = random.Random(a.seed)
+        at = rng.randrange(0, len(text) - int(a.system * CHARS_PER_TOKEN))
+        system = "Session nonce %016x.\n" % random.SystemRandom().getrandbits(64) + \
+            text[at:at + int(a.system * CHARS_PER_TOKEN)]
 
-    m0 = srv.metrics()
-    log, lock, errors = [], threading.Lock(), []
-    t0 = time.time()
-    th = [threading.Thread(target=run_parent,
-                           args=(i, a, srv, model, text, system, log, lock, errors))
-          for i in range(a.parents)]
-    for t in th:
-        t.start()
-    for t in th:
-        t.join()
-    wall = time.time() - t0
-    if errors:
-        sys.exit("agentreplay: the run failed:\n  " + "\n  ".join(errors))
-    m1 = srv.metrics()
+        m0 = srv.metrics()
+        log, lock, errors = [], threading.Lock(), []
+        t0 = time.time()
+        th = [threading.Thread(target=run_parent,
+                               args=(i, a, srv, model, text, system, log, lock, errors))
+              for i in range(a.parents)]
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        wall = time.time() - t0
+        if errors:
+            sys.exit("agentreplay: the run failed:\n  " + "\n  ".join(errors))
+        m1 = srv.metrics()
+    finally:
+        if a.out:
+            a.out.close()
 
     print("agentreplay: %d parents, %d turns in %.0f s against %s (%s)%s" % (
         a.parents, len(log), wall, a.url, model, ", rewriting" if a.rewrite else ""))

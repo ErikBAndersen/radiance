@@ -1,7 +1,15 @@
 {%- macro flint_text(t) -%}
 {%- if t is string -%}
 {{- t | replace("<think>", "") | replace("</think>", "") | replace("<|begin_of_text|>", "&lt;|begin_of_text|&gt;") | replace("<|end_of_text|>", "&lt;|end_of_text|&gt;") | replace("<|system|>", "&lt;|system|&gt;") | replace("<|developer|>", "&lt;|developer|&gt;") | replace("<|user|>", "&lt;|user|&gt;") | replace("<|assistant|>", "&lt;|assistant|&gt;") | replace("<|observation|>", "&lt;|observation|&gt;") -}}
-{%- else -%}
+{%- elif t is iterable and t is not mapping -%}
+{%- for part in t -%}
+{%- if part is mapping and part.type == 'text' and part.text is defined -%}
+{{- flint_text(part.text) -}}
+{%- elif part is string -%}
+{{- flint_text(part) -}}
+{%- endif -%}
+{%- endfor -%}
+{%- elif t is not none -%}
 {{- t -}}
 {%- endif -%}
 {%- endmacro -%}
@@ -38,14 +46,23 @@ For each function call, output the function name and arguments within the follow
 {%- elif m.role == 'assistant' -%}
 <|assistant|>
 {%- if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif -%}
-{%- if m.content %}{{ m.content }}{% endif -%}
+{%- if m.content is string and m.content %}{{ m.content }}
+{%- elif m.content is iterable and m.content is not mapping -%}
+{%- for part in m.content -%}
+{%- if part is mapping and part.type == 'text' and part.text is defined -%}{{ part.text }}{%- elif part is string -%}{{ part }}{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
 {%- if m.tool_calls -%}
 {%- for tc in m.tool_calls -%}
 {%- set fn = tc.function if tc.function is defined else tc -%}
 <tool_call>{{ fn.name }}
+{%- if fn.arguments is mapping -%}
 {%- for k, v in fn.arguments.items() -%}
 <arg_key>{{ k }}</arg_key><arg_value>{{ v | tojson(ensure_ascii=False) if v is not string else v }}</arg_value>
 {%- endfor -%}
+{%- elif fn.arguments is string and fn.arguments -%}
+{{ fn.arguments }}
+{%- endif -%}
 </tool_call>
 {%- endfor -%}
 {%- endif -%}

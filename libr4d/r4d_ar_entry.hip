@@ -220,6 +220,7 @@ extern "C" int r4d_rad_ar_wres_write_4rank(const RadArgs* a, RadStream s) {
     if (((uintptr_t)u->data & 15u) || ((uintptr_t)st->data & 15u) ||
         (u2 && ((uintptr_t)u2->data & 15u)))
         return RAD_E_ALIGN;
+    if (u->data == st->data || (u2 && u2->data == st->data)) return RAD_E_INVAL;
     const long wcap = in->window;
     if (wcap <= 0) return RAD_E_SHAPE;
     long rows_w = M;
@@ -293,6 +294,7 @@ extern "C" int r4d_rad_ar_wres_write(const RadArgs* a, RadStream s) {
     if (((uintptr_t)u->data & 15u) || ((uintptr_t)st->data & 15u) ||
         (u2 && ((uintptr_t)u2->data & 15u)))
         return RAD_E_ALIGN;
+    if (u->data == st->data || (u2 && u2->data == st->data)) return RAD_E_INVAL;
     const long words16 = (long)(M * n * 2 / 16);
     if (words16 > in->slot16) return RAD_E_SCRATCH;
 
@@ -571,6 +573,7 @@ extern "C" int r4d_rad_ar_wres_write_read_had_quant_i8g(const RadArgs* a, RadStr
         (u2 && ((uintptr_t)u2->data & 15u)))
         return RAD_E_ALIGN;
 
+    if (u->data == st->data || (u2 && u2->data == st->data)) return RAD_E_INVAL;
     const long words16 = (long)(M * n * 2 / 16);
     if (words16 > in->slot16) return RAD_E_SCRATCH;
 

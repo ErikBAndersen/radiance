@@ -277,7 +277,13 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float g = bf2f(gb[j]);
-                    const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
+                    float a;
+                    if constexpr (ACT == 4) {
+                        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                        a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+                    } else {
+                        a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
+                    }
                     const uint16_t h = f2bf(a * bf2f(ub[j]));
                     if (yr) yr[c0[b] + j] = h;
                     v[b][j] = bf2f(h);
@@ -572,7 +578,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_fp8_kernel(
     halo_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, sq);
     /* The drain modes are halo_ar_oneshot_2rank_exact's, selected by the same variant table. */
     if (drain == 1) __threadfence_system();
-    else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+    else if (drain == 3) asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");  // gfx10/11 store wait
     __syncthreads();
     if (tid == 0) {
         if (drain == 2) __threadfence_system();
@@ -834,7 +840,7 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
     if (!gu || !q || !s) return -1;
     if (M <= 0 || n <= 0) return -2;
     if (n % 4) return -3;
-    if (mode != 0 && mode != 1) return -5;
+    if (mode != 0 && mode != 1 && mode != 4) return -5;
     if (rot && (n % (int)kGroup)) return -6;
     if (wide && (!rot || !i8 || n % (2 * (int)kGroup))) return -6;
     if (!gu_ld) gu_ld = 2 * n;
@@ -864,8 +870,9 @@ static int gated_quant_fp8_launch(long gu, long y, long q, long s, int M, int n,
          else if (rot) HALO_GQ_R(a, true, false);                                                \
          else if (i8) HALO_GQ_R(a, false, true);                                                 \
          else HALO_GQ_R(a, false, false); } while (0)
-    if (mode == 0) HALO_GQ(0);
-    else           HALO_GQ(1);
+    if (mode == 0)      HALO_GQ(0);
+    else if (mode == 1) HALO_GQ(1);
+    else                HALO_GQ(4);
 #undef HALO_GQ
 #undef HALO_GQ_R
 #undef HALO_GQ_RS
@@ -1137,13 +1144,14 @@ extern "C" int halo_rad_rmsnorm_had_quant_i8g(const RadArgs* a, RadStream s) {
     return rad_rmsnorm_quant(a, s, true);
 }
 
-/* The gate's activation: `act` by name overrides `mode` (libhalo's integer: 0 silu, 1 sigmoid) when
- * both are given, as for halo_gated_had_quant_i8. Returns -1 for an unknown name. */
+/* The gate's activation: `act` by name overrides `mode` (libhalo's integer: 0 silu, 1 sigmoid,
+ * 4 gelu_tanh) when both are given, as for halo_gated_had_quant_i8. Returns -1 for an unknown name. */
 static int act_mode(const RadArgs* a, int dflt) {
     const char* act = halo_gets(a, "act");
     if (!act) return (int)halo_geti_or(a, "mode", dflt);
     if (!std::strcmp(act, "silu")) return 0;
     if (!std::strcmp(act, "sigmoid")) return 1;
+    if (!std::strcmp(act, "gelu_tanh")) return 4;
     return -1;
 }
 
@@ -1255,7 +1263,7 @@ static int rad_gate_quant(const RadArgs* a, RadStream stream, bool rot) {
     const long long yp = y ? tq_pitch(y, K) : 0;
     if (gp < 0 || xp < 0 || qp < 0 || sp < 0 || yp < 0) return HALO_NO(RAD_E_STRIDE);
     const int mode = act_mode(a, 1);                 /* sigmoid: gated attention */
-    if (mode < 0) return HALO_NO(RAD_E_UNSUPPORTED);
+    if (mode != 0 && mode != 1) return HALO_NO(RAD_E_UNSUPPORTED);
     const int e = gate_quant_fp8_emit(halo_addr(g), halo_addr(x), y ? halo_addr(y) : 0,
                                       halo_addr(q), halo_addr(sc), (int)M, (int)K, mode,
                                       (int)gp, (int)xp, (int)yp, (int)qp, (int)sp, stream,

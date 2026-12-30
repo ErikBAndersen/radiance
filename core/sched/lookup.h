@@ -33,7 +33,8 @@
  * the real cost.
  *
  * Only which proposals are verified changes, never what is emitted: output is the same as with
- * speculation off.
+ * speculation off, but for a near-tie a kernel rounds differently at another row count. Where a
+ * run must repeat, the cost is given instead of measured (--spec-ngram-cost, --deterministic).
  */
 #pragma once
 #include <cstdint>
@@ -91,7 +92,10 @@ public:
     /* The shape an untimed row count is priced on: each query row adds 6% to a step. */
     static constexpr double kRowCost = 0.06;
 
-    void configure(int max_depth);
+    /* `row_cost_pct` > 0 fixes a verify row's cost (percent of a plain step) and no step is timed,
+     * so which steps carry drafts no longer follows the clock. A kernel may round a row
+     * differently at another row count (spec §17), and a near-tie then ends in another token. */
+    void configure(int max_depth, int row_cost_pct = 0);
     int  max_depth() const { return max_depth_; }
 
     /* ---------------------------------------------------------- one sequence */
@@ -133,6 +137,7 @@ private:
     int    max_depth_ = 0;
     double alpha_ = 0.0;
     StepCost cost_{kRowCost};
+    bool   timed_ = true;
     mutable int64_t proposed_ = 0, held_ = 0, held_drafts_ = 0, held_hits_ = 0;
 
     void start(LookupSeq& q) const;

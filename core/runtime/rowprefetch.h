@@ -40,7 +40,7 @@
  *   pages the sample missed are still asked for without the kernel waiting on the asking.
  * The hints are the same pages either way, so the output cannot change.
  *
- * --row-prefetch off (CtxDesc::row_prefetch) turns it off, for an A/B of the gather's cost.
+ * --row-prefetch off (CtxDesc::row_prefetch) disables read-ahead.
  */
 #pragma once
 #include <algorithm>
@@ -186,9 +186,24 @@ int64_t row_page_runs(const RowPrefetch& rp, const RadTensor& ids, int64_t m, co
     const size_t cap = s->cap ? s->cap : 1024;
     const bool remember = !s->recent.empty() && (uint64_t)m > cap / (unsigned)rp.n;
     if (remember) std::fill(s->recent.begin(), s->recent.end(), -1);
+    /* Fast path for packed contiguous 1D/2D id tensors, avoiding per-element stride division and
+     * dtype dispatch while falling back to row_id_at() for strided or wrapped layouts. */
+    bool packed = (ids.rank == 0);
+    if (ids.rank == 1) {
+        packed = ids.stride[0] == 1 && ids.shape[0] >= m;
+    } else if (ids.rank == 2 && ids.stride[1] == 1 && ids.shape[1] > 0 &&
+               ids.stride[0] == ids.shape[1] && ids.shape[0] > 0) {
+        packed = ids.shape[0] >= (m + ids.shape[1] - 1) / ids.shape[1];
+    }
+    const int32_t* const p32 = (packed && ids.dtype == RAD_I32) ? (const int32_t*)ids.data : nullptr;
+    const int64_t* const p64 = (packed && ids.dtype == RAD_I64) ? (const int64_t*)ids.data : nullptr;
+    const uint32_t* const pu32 = (packed && ids.dtype == RAD_U32) ? (const uint32_t*)ids.data : nullptr;
     for (int64_t i = 0; i < m && go; ++i) {
         int64_t id;
-        row_id_at(ids, i, &id);
+        if (p32) id = (int64_t)p32[i];
+        else if (p64) id = p64[i];
+        else if (pu32) id = (int64_t)pu32[i];
+        else row_id_at(ids, i, &id);
         id -= rp.voff;
         if (id < 0 || id >= rp.rows) continue;
         if (remember) {

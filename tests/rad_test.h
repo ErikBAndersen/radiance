@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -41,6 +42,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -73,17 +75,43 @@ inline void fail(const char* file, int line, const std::string& what) {
     fprintf(stderr, "  FAIL %s\n    %s:%d: %s\n", current(), file, line, what.c_str());
 }
 
+template <class T>
+inline std::string show_one(const T& v) {
+    using D = std::decay_t<T>;
+    char buf[256];
+    if constexpr (std::is_same_v<D, std::nullptr_t>) {
+        return "nullptr";
+    } else if constexpr (std::is_same_v<D, const char*> || std::is_same_v<D, char*>) {
+        if constexpr (std::is_pointer_v<T>) {
+            if (!v) return "(null)";
+        }
+        snprintf(buf, sizeof buf, "\"%s\"", static_cast<const char*>(v));
+        return buf;
+    } else if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, std::string_view>) {
+        std::string out;
+        out.reserve(v.size() + 2);
+        out.push_back('"');
+        out.append(v.data(), v.size());
+        out.push_back('"');
+        return out;
+    } else if constexpr (std::is_pointer_v<D>) {
+        snprintf(buf, sizeof buf, "%p", (const void*)v);
+        return buf;
+    } else if constexpr (std::is_floating_point_v<D>) {
+        snprintf(buf, sizeof buf, "%g", (double)v);
+        return buf;
+    } else if constexpr (std::is_convertible_v<D, std::string>) {
+        std::string s(v);
+        return "\"" + s + "\"";
+    } else {
+        snprintf(buf, sizeof buf, "%lld", (long long)v);
+        return buf;
+    }
+}
+
 template <class A, class B>
 inline std::string show(const A& a, const B& b) {
-    char buf[512];
-    if constexpr (std::is_convertible_v<A, std::string> && std::is_convertible_v<B, std::string>)
-        snprintf(buf, sizeof buf, "\"%s\" vs \"%s\"",
-                 std::string(a).c_str(), std::string(b).c_str());
-    else if constexpr (std::is_floating_point_v<A> || std::is_floating_point_v<B>)
-        snprintf(buf, sizeof buf, "%g vs %g", (double)a, (double)b);
-    else
-        snprintf(buf, sizeof buf, "%lld vs %lld", (long long)a, (long long)b);
-    return buf;
+    return show_one(a) + " vs " + show_one(b);
 }
 
 /* The one spelling of a skip line, "  SKIP <case>: <reason>". SKIP() also leaves the case. */
@@ -217,12 +245,20 @@ inline bool parse(int argc, char** argv, Options& o) {
     return true;
 }
 
+/* A leading '^' anchors the pattern to the start of the case name; otherwise it matches any
+ * substring. `-^prefix` excludes only cases starting with `prefix`. */
+inline bool match_pattern(const char* name, const std::string& pat) {
+    if (pat.size() > 1 && pat[0] == '^')
+        return std::strncmp(name, pat.c_str() + 1, pat.size() - 1) == 0;
+    return std::strstr(name, pat.c_str()) != nullptr;
+}
+
 inline bool selected(const char* name, const Options& o) {
     for (const std::string& x : o.exclude)
-        if (std::strstr(name, x.c_str())) return false;
+        if (match_pattern(name, x)) return false;
     if (o.include.empty()) return true;
     for (const std::string& x : o.include)
-        if (std::strstr(name, x.c_str())) return true;
+        if (match_pattern(name, x)) return true;
     return false;
 }
 
@@ -364,6 +400,39 @@ struct TempDir {
     }
 };
 
+/* Restores an environment variable on scope exit, including on early REQUIRE returns or
+ * exceptions. Passing nullptr unsets the variable for the scope. */
+struct ScopedEnv {
+    std::string name;
+    std::string prev;
+    bool        had = false;
+    ScopedEnv(std::string n, const char* val) : name(std::move(n)) {
+        if (const char* p = std::getenv(name.c_str())) {
+            had = true;
+            prev = p;
+        }
+        if (val) ::setenv(name.c_str(), val, 1);
+        else     ::unsetenv(name.c_str());
+    }
+    ~ScopedEnv() {
+        if (had) ::setenv(name.c_str(), prev.c_str(), 1);
+        else     ::unsetenv(name.c_str());
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
+
+/* OMP_NUM_THREADS=N for subprocess tests: caps the team size at `cap` while preserving a stricter
+ * inherited bound such as OMP_NUM_THREADS=1 under ThreadSanitizer. */
+inline std::string capped_omp_env(int cap = 2) {
+    int n = cap;
+    if (const char* env = std::getenv("OMP_NUM_THREADS")) {
+        const int cur = std::atoi(env);
+        if (cur > 0 && cur < n) n = cur;
+    }
+    return "OMP_NUM_THREADS=" + std::to_string(n);
+}
+
 }  /* namespace radtest */
 
 #ifndef RAD_TEST_SUITE
@@ -479,16 +548,29 @@ inline std::string stderr_of(const std::function<void()>& fn) {
         fn();
         return out;
     }
+    struct Guard {
+        int   saved;
+        FILE* tmp;
+        bool  restored = false;
+        void restore() {
+            if (restored) return;
+            restored = true;
+            std::fflush(stderr);
+            dup2(saved, 2);
+            close(saved);
+        }
+        ~Guard() {
+            restore();
+            if (tmp) std::fclose(tmp);
+        }
+    } guard{saved, tmp};
     dup2(fileno(tmp), 2);
     fn();
-    std::fflush(stderr);
-    dup2(saved, 2);
-    close(saved);
+    guard.restore();
     std::rewind(tmp);
     char buf[4096];
     size_t n;
     while ((n = std::fread(buf, 1, sizeof buf, tmp)) > 0) out.append(buf, n);
-    std::fclose(tmp);
     return out;
 }
 

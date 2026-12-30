@@ -203,9 +203,11 @@ int x12_decode(const RadEncoding* e, const RadQuantWeight* w, const void* const*
                int64_t row0, int64_t rows, float* out) {
     if (!rad_enc_is(e, kScheme)) return RAD_E_UNSUPPORTED;
     const int64_t cap = e->plane[kEsc].extent[0];
+    if (cap <= 0) return RAD_E_FORMAT;
     const RadEncoding want = encoding_of(cap);
     if (!rad_enc_equal(e, &want)) return RAD_E_FORMAT;
-    if (!w || w->cols <= 0 || w->cols % kB || row0 < 0 || rows < 0 || row0 + rows > w->rows)
+    if (!w || w->rows < 0 || w->cols <= 0 || w->cols % kB || row0 < 0 || rows < 0 ||
+        row0 > w->rows || rows > w->rows - row0)
         return RAD_E_SHAPE;
     const int64_t K = w->cols, nb = K / kB;
     const uint8_t* const codes = (const uint8_t*)planes[kCodes];

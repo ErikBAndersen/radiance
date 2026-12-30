@@ -35,7 +35,11 @@
 #include "r3dh_wmma.h"       // v16bf / v16hf / v8f, halo::mma, pk_bf16, pk_f16, f32_to_bf16
 #include "r3dh_fp8_wmma.h"   // e4m3_pk: the exact e4m3 unpack (no fp8 convert insts on gfx11)
 
+#if defined(RAD_HIP_STRICT_BUILTINS)
+typedef _Float16 v2hf_dt __attribute__((ext_vector_type(2)));
+#else
 typedef __fp16 v2hf_dt __attribute__((ext_vector_type(2)));
+#endif
 
 // GROW = how many octaves the running row max may exceed the reference max before the
 // accumulator must be rescaled, exactly as r4d_dt16.h defines it for each format.

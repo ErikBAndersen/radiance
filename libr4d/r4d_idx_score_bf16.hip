@@ -84,7 +84,7 @@ __device__ __forceinline__ float idx_head_sum(v8f acc, const unsigned short* gp,
         const float d = acc[e];
         s = s + w * (d < 0.0f ? 0.0f : d);
     }
-    const float other = swap16(s);
+    const float other = swap16_fi(s);
     return half == 0 ? s + other : other + s;
 }
 

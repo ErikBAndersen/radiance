@@ -433,6 +433,7 @@ int r3d_rad_wres_read         (const RadArgs*, RadStream);
 int r3d_rad_wres_write        (const RadArgs*, RadStream);
 /* NemoChonk's power-of-two E4M3 quantisers (r3d_quant_pow2_e4m3.hip). */
 int r3d_rad_dsa_quant_pow2    (const RadArgs*, RadStream);
+int r3d_rad_kv_store_streamed_fp8ds(const RadArgs*, RadStream);
 int r3d_rad_kv_store_fp8ds    (const RadArgs*, RadStream);
 /* NemoChonk's gated DeltaProduct (r3d_gdp.hip): the recurrent and chunked forms. */
 int r3d_rad_gdp_update(const RadArgs*, RadStream);
@@ -968,6 +969,7 @@ int r3d_shape_mla_q_pack         (const RadParam*, int, int, RadOpdDesc*);
 int r3d_rad_dsa_score            (const RadArgs* a, RadStream s);
 int r3d_rad_dsa_index_store      (const RadArgs* a, RadStream s);
 int r3d_rad_dsa_token_score      (const RadArgs* a, RadStream s);
+int64_t r3d_rad_dsa_token_select_scratch(const RadArgs* a);
 int r3d_rad_dsa_token_select     (const RadArgs* a, RadStream s);
 int r3d_rad_mla_attn_sparse      (const RadArgs* a, RadStream s);
 int64_t r3d_rad_mla_attn_sparse_scratch(const RadArgs* a);

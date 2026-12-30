@@ -29,7 +29,7 @@ except ImportError:  # outside ComfyUI
 from .radiance_client import (LOG, MAX_SEED, Client, Pace, RadianceError, audio_from_wav,
                               caps_of, chat_request, chat_text, image_request,
                               image_tensor_from_png, leading, mask_png, png_from_image_tensor,
-                              progress_line, proxy_target, rgba_png, shape_request,
+                              progress_line, proxy_fetch, proxy_target, rgba_png, shape_request,
                               speech_request, video_request)
 
 KEEPALIVE_SECONDS = 30.0
@@ -74,12 +74,17 @@ def _png_part(name, image):
     return (f"{name}.png", png_from_image_tensor(image), "image/png")
 
 
-def _save(data, ext):
-    """Write `data` under radiance/ in the output folder; (path, file, subfolder)."""
+def _output_path(ext):
+    """Allocate an output path under radiance/ in the output folder; (path, file, subfolder)."""
     folder, name, counter, subfolder, _ = folder_paths.get_save_image_path(
         SAVE_PREFIX, folder_paths.get_output_directory(), 0, 0)
     file = f"{name}_{counter:05}_.{ext}"
-    path = os.path.join(folder, file)
+    return os.path.join(folder, file), file, subfolder
+
+
+def _save(data, ext):
+    """Write `data` under radiance/ in the output folder; (path, file, subfolder)."""
+    path, file, subfolder = _output_path(ext)
     with open(path, "wb") as f:
         f.write(data)
     return path, file, subfolder
@@ -163,7 +168,7 @@ class RadianceImage(io.ComfyNode):
         )
 
     @classmethod
-    def validate_inputs(cls, model=None, lora=None):
+    def validate_inputs(cls, model=None):
         """The model list is the server's, filled in by the frontend, so a chosen model is not
         among the schema's options. ComfyUI checks an input against its options only when
         validate_inputs does not take it; the server checks the names."""
@@ -173,30 +178,30 @@ class RadianceImage(io.ComfyNode):
     def execute(cls, server_url, model, prompt, size, n, seed, negative, cfg, steps,
                 output_format, background="auto", lora="", timeout=1800, image_1=None,
                 image_2=None, image_3=None, image_4=None, mask=None):
-        t0 = time.time()
-        client = Client(server_url, timeout)
-        caps = _caps(client, model, "RadianceImage")
+        t0 = time.monotonic()
+        with Client(server_url, timeout) as client:
+            caps = _caps(client, model, "RadianceImage")
 
-        images = [image_1, image_2, image_3, image_4]
-        refs = [_png_part(f"image_{i + 1}", images[i]) for i in range(leading(images, "image"))]
-        mask_part = None
-        if mask is not None:
-            if image_1 is not None:
-                w, h = int(image_1.shape[2]), int(image_1.shape[1])
-                mask_part = ("mask.png", mask_png(mask, size=(w, h)), "image/png")
-                if str(size).strip().lower() != f"{w}x{h}":
-                    logging.info(f"[{LOG}] RadianceImage: size {size} replaced by image_1's "
-                                 f"{w}x{h}, since a mask repaints that picture")
-                size = f"{w}x{h}"
-            else:  # the builder refuses it with the reason
-                mask_part = ("mask.png", mask_png(mask), "image/png")
+            images = [image_1, image_2, image_3, image_4]
+            refs = [_png_part(f"image_{i + 1}", images[i]) for i in range(leading(images, "image"))]
+            mask_part = None
+            if mask is not None:
+                if image_1 is not None:
+                    w, h = int(image_1.shape[2]), int(image_1.shape[1])
+                    mask_part = ("mask.png", mask_png(mask, size=(w, h)), "image/png")
+                    if str(size).strip().lower() != f"{w}x{h}":
+                        logging.info(f"[{LOG}] RadianceImage: size {size} replaced by image_1's "
+                                     f"{w}x{h}, since a mask repaints that picture")
+                    size = f"{w}x{h}"
+                else:  # the builder refuses it with the reason
+                    mask_part = ("mask.png", mask_png(mask), "image/png")
 
-        body, files, path = image_request(model, prompt, size, n, seed, negative, cfg, steps,
-                                          lora, caps, refs=refs, mask=mask_part,
-                                          output_format=output_format, background=background)
-        reply = _send(client, path, body, files)
+            body, files, path = image_request(model, prompt, size, n, seed, negative, cfg, steps,
+                                              lora, caps, refs=refs, mask=mask_part,
+                                              output_format=output_format, background=background)
+            reply = _send(client, path, body, files)
 
-        tensors = [image_tensor_from_png(raw) for raw in client.images_b64(reply)]
+            tensors = [image_tensor_from_png(raw) for raw in client.images_b64(reply)]
         shapes = {tuple(t.shape[1:]) for t in tensors}
         if len(shapes) > 1:
             raise RadianceError("the server returned pictures of different sizes ("
@@ -209,7 +214,7 @@ class RadianceImage(io.ComfyNode):
             if key in (reply or {}):
                 info[f"reply_{key}"] = reply[key]
         logging.info(f"[{LOG}] RadianceImage: model={model} size={body['size']} "
-                     f"n={len(tensors)} route={path} in {time.time() - t0:.1f}s")
+                     f"n={len(tensors)} route={path} in {time.monotonic() - t0:.1f}s")
         return io.NodeOutput(images_out, json.dumps(info),
                              ui=ui.PreviewImage(images_out, cls=cls))
 
@@ -269,7 +274,7 @@ class RadianceVideo(io.ComfyNode):
         )
 
     @classmethod
-    def validate_inputs(cls, model=None, sampler=None, lora=None):
+    def validate_inputs(cls, model=None, sampler=None):
         """The model and sampler lists are the server's, filled in by the frontend, so a chosen
         value is not among the schema's options. ComfyUI checks an input against its options
         only when validate_inputs does not take it; the server checks the names."""
@@ -279,63 +284,65 @@ class RadianceVideo(io.ComfyNode):
     def execute(cls, server_url, model, prompt, size, seconds, seed, steps, sampler, shift,
                 audio_shift, negative="", task="auto", lora="", timeout=1800, first_frame=None,
                 last_frame=None, ref_image_1=None, ref_image_2=None, ref_image_3=None):
-        t0 = time.time()
-        client = Client(server_url, timeout)
-        caps = _caps(client, model, "RadianceVideo")
+        t0 = time.monotonic()
+        with Client(server_url, timeout) as client:
+            caps = _caps(client, model, "RadianceVideo")
 
-        ref_images = [ref_image_1, ref_image_2, ref_image_3]
-        refs = [_png_part(f"ref_image_{i + 1}", ref_images[i])
-                for i in range(leading(ref_images, "ref_image"))]
-        first = _png_part("first_frame", first_frame) if first_frame is not None else None
-        last = _png_part("last_frame", last_frame) if last_frame is not None else None
+            ref_images = [ref_image_1, ref_image_2, ref_image_3]
+            refs = [_png_part(f"ref_image_{i + 1}", ref_images[i])
+                    for i in range(leading(ref_images, "ref_image"))]
+            first = _png_part("first_frame", first_frame) if first_frame is not None else None
+            last = _png_part("last_frame", last_frame) if last_frame is not None else None
 
-        body, files, route = video_request(model, prompt, size, seconds, seed, steps, sampler,
-                                           shift, audio_shift, lora, negative, caps, refs=refs,
-                                           task=task, first_frame=first, last_frame=last)
-        bar = _progress_bar(cls)
-        if bar is not None:
-            bar.update_absolute(0.0)
-        logging.info(f"[{LOG}] RadianceVideo: sending the job to {client.base} (model={model}); "
-                     f"a server that has to load the model first answers only once it is loaded")
-        job_id = _send(client, route, body, files)["id"]
-        logging.info(f"[{LOG}] RadianceVideo: job {job_id} queued, model={model} "
-                     f"task={body['task']} size={body['size']}")
+            body, files, route = video_request(model, prompt, size, seconds, seed, steps, sampler,
+                                               shift, audio_shift, lora, negative, caps, refs=refs,
+                                               task=task, first_frame=first, last_frame=last)
+            bar = _progress_bar(cls)
+            if bar is not None:
+                bar.update_absolute(0.0)
+            logging.info(f"[{LOG}] RadianceVideo: sending the job to {client.base} (model={model}); "
+                         f"a server that has to load the model first answers only once it is loaded")
+            job_id = _send(client, route, body, files)["id"]
+            req_size = body.get("size", "auto")
+            logging.info(f"[{LOG}] RadianceVideo: job {job_id} queued, model={model} "
+                         f"task={body['task']} size={req_size}")
 
-        import comfy.model_management
+            import comfy.model_management
 
-        pace = Pace()
-        state = {"key": None, "line": 0.0}
+            pace = Pace()
+            state = {"key": None, "line": 0.0}
 
-        def on_progress(progress, job):
-            if progress is not None and bar is not None:
-                bar.update_absolute(min(max(progress, 0.0), 100.0))
-            # A line when a step finishes or the status changes, and every 30 s otherwise.
-            now = time.time()
-            sps = pace.update(job, now)
-            key = (job.get("status"), job.get("steps_done"))
-            if key != state["key"] or now - state["line"] >= KEEPALIVE_SECONDS:
-                logging.info(f"[{LOG}] {job_id}: {progress_line(job, now - t0, sps)}")
-                state["key"], state["line"] = key, now
-            comfy.model_management.throw_exception_if_processing_interrupted()
+            def on_progress(progress, job):
+                if progress is not None and bar is not None:
+                    bar.update_absolute(min(max(progress, 0.0), 100.0))
+                # A line when a step finishes or the status changes, and every 30 s otherwise.
+                now = time.monotonic()
+                sps = pace.update(job, now)
+                key = (job.get("status"), job.get("steps_done"))
+                if key != state["key"] or now - state["line"] >= KEEPALIVE_SECONDS:
+                    logging.info(f"[{LOG}] {job_id}: {progress_line(job, now - t0, sps)}")
+                    state["key"], state["line"] = key, now
+                comfy.model_management.throw_exception_if_processing_interrupted()
 
-        try:
-            client.poll_job(f"/v1/videos/{job_id}", timeout=timeout, interval=POLL_SECONDS,
-                            on_progress=on_progress)
-        except BaseException:
-            # A failed, timed-out or cancelled wait frees the server's GPU.
             try:
-                client.delete(f"/v1/videos/{job_id}")
-            except Exception as e:
-                logging.warning(f"[{LOG}] {job_id}: could not cancel the job: {e}")
-            raise
+                client.poll_job(f"/v1/videos/{job_id}", timeout=timeout, interval=POLL_SECONDS,
+                                on_progress=on_progress)
+            except BaseException as exc:
+                # A timed-out or cancelled wait frees the server's GPU; skip if already terminal.
+                if not getattr(exc, "job_terminal", False):
+                    try:
+                        client.delete(f"/v1/videos/{job_id}")
+                    except Exception as e:
+                        logging.warning(f"[{LOG}] {job_id}: could not cancel the job: {e}")
+                raise
 
-        data = client.get_bytes(f"/v1/videos/{job_id}/content", timeout=600)
-        path, file, subfolder = _save(data, "mp4")
+            path, file, subfolder = _output_path("mp4")
+            client.download_to(f"/v1/videos/{job_id}/content", path, timeout=600)
         if bar is not None:
             bar.update_absolute(100.0)
         logging.info(f"[{LOG}] RadianceVideo: model={model} task={body['task']} "
-                     f"size={body['size']} job={job_id} file={file} "
-                     f"in {time.time() - t0:.1f}s")
+                     f"size={req_size} job={job_id} file={file} "
+                     f"in {time.monotonic() - t0:.1f}s")
         return io.NodeOutput(
             VideoFromFile(path),
             os.path.join(subfolder, file) if subfolder else file,
@@ -386,20 +393,20 @@ class RadianceSpeech(io.ComfyNode):
     @classmethod
     def execute(cls, server_url, model, input, voice, instructions, speed, duration, seed,
                 timeout=1800):
-        t0 = time.time()
-        client = Client(server_url, timeout)
-        # No capability is checked for speech. The lookup still runs: it fails within seconds
-        # on a server that cannot be reached, and warns about a model the server does not list.
-        _caps(client, model, "RadianceSpeech")
-        body, path = speech_request(model, input, voice, instructions, speed, duration,
-                                    seed=seed)
-        raw = client.post_json_bytes(path, body)
+        t0 = time.monotonic()
+        with Client(server_url, timeout) as client:
+            # No capability is checked for speech. The lookup still runs: it fails within seconds
+            # on a server that cannot be reached, and warns about a model the server does not list.
+            _caps(client, model, "RadianceSpeech")
+            body, path = speech_request(model, input, voice, instructions, speed, duration,
+                                        seed=seed)
+            raw = client.post_json_bytes(path, body)
         audio = audio_from_wav(raw)
         _, file, _ = _save(raw, "wav")
         samples = int(audio["waveform"].shape[-1])
         logging.info(f"[{LOG}] RadianceSpeech: model={model} "
                      f"length={samples / audio['sample_rate']:.1f}s file={file} "
-                     f"in {time.time() - t0:.1f}s")
+                     f"in {time.monotonic() - t0:.1f}s")
         return io.NodeOutput(audio, ui=ui.PreviewAudio(audio, cls=cls))
 
 
@@ -442,17 +449,17 @@ class RadianceText(io.ComfyNode):
     @classmethod
     def execute(cls, server_url, model, prompt, system_prompt, max_tokens, temperature=-1.0,
                 timeout=1800):
-        t0 = time.time()
-        client = Client(server_url, timeout)
-        # No capability is checked for text. The lookup still runs: it fails within seconds
-        # on a server that cannot be reached, and warns about a model the server does not list.
-        _caps(client, model, "RadianceText")
-        body, path = chat_request(model, prompt, system_prompt, max_tokens, temperature)
-        reply = client.post_json(path, body) or {}
+        t0 = time.monotonic()
+        with Client(server_url, timeout) as client:
+            # No capability is checked for text. The lookup still runs: it fails within seconds
+            # on a server that cannot be reached, and warns about a model the server does not list.
+            _caps(client, model, "RadianceText")
+            body, path = chat_request(model, prompt, system_prompt, max_tokens, temperature)
+            reply = client.post_json(path, body) or {}
         text = chat_text(reply)
         usage = reply.get("usage") or {}
         logging.info(f"[{LOG}] RadianceText: model={model} chars={len(text)} "
-                     f"tokens={usage.get('total_tokens', '?')} in {time.time() - t0:.1f}s")
+                     f"tokens={usage.get('total_tokens', '?')} in {time.monotonic() - t0:.1f}s")
         return io.NodeOutput(text, json.dumps(usage), ui=ui.PreviewText(text))
 
 
@@ -504,20 +511,20 @@ class RadianceShape(io.ComfyNode):
     @classmethod
     def execute(cls, server_url, model, image, mask=None, type="glb", seed=1234,
                 octree_resolution=0, steps=0, guidance=0.0, timeout=1800):
-        t0 = time.time()
-        client = Client(server_url, timeout)
-        caps = _caps(client, model, "RadianceShape")
-        png = rgba_png(image, mask)
-        body, route = shape_request(model, png, seed, octree_resolution, steps, guidance,
-                                    type, caps)
-        logging.info(f"[{LOG}] RadianceShape: model={model} type={type} route={route}; a "
-                     f"server that has to load the model first answers only once it is loaded")
-        data = client.post_json_bytes(route, body)
+        t0 = time.monotonic()
+        with Client(server_url, timeout) as client:
+            caps = _caps(client, model, "RadianceShape")
+            png = rgba_png(image, mask)
+            body, route = shape_request(model, png, seed, octree_resolution, steps, guidance,
+                                        type, caps)
+            logging.info(f"[{LOG}] RadianceShape: model={model} type={type} route={route}; a "
+                         f"server that has to load the model first answers only once it is loaded")
+            data = client.post_json_bytes(route, body)
         ftype = body.get("type", "glb")
         path, file, subfolder = _save(data, ftype)
         info = {"model": model, "type": ftype, "path": path, "seed": body.get("seed")}
         logging.info(f"[{LOG}] RadianceShape: model={model} type={ftype} bytes={len(data)} "
-                     f"file={file} in {time.time() - t0:.1f}s")
+                     f"file={file} in {time.monotonic() - t0:.1f}s")
         return io.NodeOutput(
             Types.File3D(path),
             json.dumps(info),
@@ -562,16 +569,16 @@ async def _proxy(kind, request):
         url = proxy_target(kind, server_url, query.get("model"))
     except ValueError as e:
         return _proxy_error(400, str(e))
-    get = functools.partial(requests.get, url, timeout=PROXY_TIMEOUT, allow_redirects=False)
+    fetch = functools.partial(proxy_fetch, url, timeout=PROXY_TIMEOUT)
     try:
-        r = await asyncio.get_running_loop().run_in_executor(None, get)
-    except requests.RequestException as e:
+        status, ctype, content = await asyncio.get_running_loop().run_in_executor(None, fetch)
+    except (requests.RequestException, TimeoutError, ValueError) as e:
         base = str(server_url).strip().rstrip("/")
         logging.warning(f"[{LOG}] cannot reach {url}: {e}")
         return _proxy_error(502, f"cannot reach the radiance server at {base}: {e}")
-    mime = r.headers.get("Content-Type", "").split(";")[0].strip().lower()
+    mime = ctype.split(";")[0].strip().lower()
     is_json = mime == "application/json" or mime.endswith("+json")
-    return web.Response(body=r.content, status=r.status_code,
+    return web.Response(body=content, status=status,
                         content_type="application/json" if is_json else "text/plain")
 
 

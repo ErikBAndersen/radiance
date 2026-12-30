@@ -60,10 +60,12 @@
  */
 #include "ref_common.h"
 #include "ref_ops.h"
+#include "rad_gdp_anchor.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <vector>
 
 using namespace ref;
 
@@ -363,26 +365,33 @@ void store_o(const Gdp& g, int64_t t, int64_t h, const float* raw) {
         ss2 += uv * uv;
     }
     const float rs = 1.0f / std::sqrt(ss2 / (float)V + g.norm_eps);
-    const int64_t ws = laststride(g.o_norm_w);
     for (int64_t e = 0; e < V; ++e)
-        stt(g.o.t, g.o.at(t, h * V + e), u[e] * rs * ldt(g.o_norm_w, (h * V + e) * ws));
+        stt(g.o.t, g.o.at(t, h * V + e), u[e] * rs * ldt(g.o_norm_w, offlin(g.o_norm_w, h * V + e)));
 }
 
 void quant_o_had_i8g(const Gdp& g) {
     const int64_t zd = g.H * g.V, ngrp = zd / 128;
-#pragma omp parallel for schedule(static)
-    for (int64_t s = 0; s < g.N; ++s) {
-        const int64_t b0 = g.begin(s), e0 = g.end(s);
+    bool dense = (g.N > 0 && g.begin(0) == 0 && g.end(g.N - 1) == g.T);
+    for (int64_t s = 0; dense && s + 1 < g.N; ++s) dense = (g.end(s) == g.begin(s + 1));
+    std::vector<int64_t> rows;
+    if (!dense) {
+        rows.reserve((size_t)g.T);
+        for (int64_t s = 0; s < g.N; ++s)
+            for (int64_t t = g.begin(s); t < g.end(s); ++t) rows.push_back(t);
+    }
+    const int64_t n_rows = dense ? g.T : (int64_t)rows.size();
+    const int64_t* rptr = dense ? nullptr : rows.data();
+    REF_PAR_FOR(n_rows * zd)
+    for (int64_t ri = 0; ri < n_rows; ++ri) {
+        const int64_t t = rptr ? rptr[ri] : ri;
         float buf[128];
-        for (int64_t t = b0; t < e0; ++t) {
-            for (int64_t gi = 0; gi < ngrp; ++gi) {
-                const int64_t c0 = gi * 128;
-                for (int64_t i = 0; i < 128; ++i) buf[i] = ldt(g.o.t, g.o.at(t, c0 + i));
-                fwht(buf, 128);
-                const float sc = q8_group([&](int64_t i) { return buf[i]; }, 128, 127.0f,
-                                          g.o_q.t, g.o_q.at(t, c0), g.o_q.es);
-                stt(g.o_scale.t, g.o_scale.at(t, gi), sc);
-            }
+        for (int64_t gi = 0; gi < ngrp; ++gi) {
+            const int64_t c0 = gi * 128;
+            for (int64_t i = 0; i < 128; ++i) buf[i] = ldt(g.o.t, g.o.at(t, c0 + i));
+            fwht(buf, 128);
+            const float sc = q8_group([&](int64_t i) { return buf[i]; }, 128, 127.0f,
+                                      g.o_q.t, g.o_q.at(t, c0), g.o_q.es);
+            stt(g.o_scale.t, g.o_scale.at(t, gi), sc);
         }
     }
 }
@@ -393,7 +402,7 @@ void quant_o_had_i8g(const Gdp& g) {
  * the next step replays the first num_accepted records onto the anchor, then runs its own tokens.
  * A fresh slot's records are zero, and a zero record replays as the identity. */
 int64_t rec_len(const Gdp& g) { return 1 + g.n * (g.K + g.V + 1); }
-int64_t rec_tmax(const Gdp& g) { return g.V * g.K / rec_len(g); }
+int64_t rec_tmax(const Gdp& g) { return rad_gdp_anchor_tmax(g.K, g.V, g.n); }
 
 float rec_get(const Gdp& g, int64_t slot, int64_t h, int64_t p) {
     return ldt(g.state, g.soff(slot, h, p / g.K, p % g.K));
@@ -495,8 +504,9 @@ int ref_gdp_update(const RadArgs* a, RadStream) {
     const bool verify = !std::strcmp(mode, "verify");
     if (!verify && std::strcmp(mode, "prefill")) return RAD_E_INVAL;
     const char* form = p_str(a, "state_form", "per_candidate");
-    const bool anchor = verify && !std::strcmp(form, "anchor");
-    if (verify && !anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
+    const bool form_anchor = !std::strcmp(form, "anchor");
+    if (!form_anchor && std::strcmp(form, "per_candidate")) return RAD_E_INVAL;
+    const bool anchor = verify && form_anchor;
     Gdp g;
     const int rc = gdp_parse(a, 10, verify, &g);
     if (rc != RAD_OK) return rc;
@@ -504,11 +514,14 @@ int ref_gdp_update(const RadArgs* a, RadStream) {
      * and replay must fit in one factor block. Checked before any write. */
     if (anchor) {
         if (g.width < 4 || rec_tmax(g) < 1) return RAD_E_SHAPE;
-        for (int64_t s = 0; s < g.N; ++s)
+        for (int64_t s = 0; s < g.N; ++s) {
             if (g.end(s) - g.begin(s) > rec_tmax(g) || g.na(s) > rec_tmax(g)) return RAD_E_SHAPE;
+            const int64_t anc = g.slot(s, 0), fac = g.slot(s, 3);
+            if (anc >= 0 && anc == fac) return RAD_E_INVAL;
+        }
     }
     const int64_t H = g.H, K = g.K, V = g.V, n = g.n;
-#pragma omp parallel for schedule(static)
+    REF_PAR_FOR(g.N * H * V * K * n)
     for (int64_t sh = 0; sh < g.N * H; ++sh) {
         const int64_t s = sh / H, h = sh % H;
         const int64_t b0 = g.begin(s), e0 = g.end(s);
@@ -585,7 +598,7 @@ int ref_gdp_chunk(const RadArgs* a, RadStream) {
     const int64_t L = p_int(a, "chunk", 64);
     if (L < 1 || L > 1024) return RAD_E_SHAPE;
     const int64_t H = g.H, K = g.K, V = g.V, n = g.n;
-#pragma omp parallel for schedule(static)
+    REF_PAR_FOR(g.N * H * V * K * n)
     for (int64_t sh = 0; sh < g.N * H; ++sh) {
         const int64_t s = sh / H, h = sh % H;
         const int64_t b0 = g.begin(s), e0 = g.end(s);
@@ -596,11 +609,13 @@ int ref_gdp_chunk(const RadArgs* a, RadStream) {
             continue;
         }
         /* One request, carved: the state, the chunk's keys, values (then u), queries (rows only
-         * on a token's last step), betas, a query flag and the decay cumsum in double. */
-        const size_t want = (size_t)(V * K + L * K + L * V + L * K + L + V) + 2 * (size_t)L + 4;
+         * on a token's last step), betas and output scratch; decay cumsum in its own double buf. */
+        const size_t want = (size_t)(V * K + L * K + L * V + L * K + L + V);
         float* S = ws_get(want);
         float *Kc = S + V * K, *U = Kc + L * K, *Qc = U + L * V, *B = Qc + L * K, *tmp = B + L;
-        double* G = reinterpret_cast<double*>(((uintptr_t)(tmp + V) + 7) & ~(uintptr_t)7);
+        static thread_local std::vector<double> g_buf;
+        g_buf.resize((size_t)L);
+        double* G = g_buf.data();
         const bool warm = g.warm(s);
         for (int64_t e = 0; e < V; ++e)
             for (int64_t d = 0; d < K; ++d)

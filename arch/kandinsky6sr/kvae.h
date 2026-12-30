@@ -244,7 +244,6 @@ struct KvaeEncoder {
     int64_t cap = 0;                       /* voxels of the largest clip */
     rad_buf color = 0, rgb = 0, mean = 0, latent = 0;
     rad_op to_bf16 = 0, to_bf16_bytes = 0, shift = 0, squeeze = 0, copy = 0, zero = 0, take = 0, mode = 0;
-    rad_weight factor = 0;
     Conv3 stem, moments;
     std::vector<Res> res;                  /* every level's blocks, then the two mid blocks */
     std::vector<Down> down;

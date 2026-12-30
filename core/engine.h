@@ -140,7 +140,7 @@ public:
      * host tier, as configured, and a prefill end's handoff pool as opened. */
     int64_t host_pinned_bytes() const {
         return (((int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) +
-                 cfg_.tower_host_mib + cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
+                 cfg_.tower_host_mib_all() + cfg_.prefix_cache_mib) << 20) + handoff_host_bytes_;
     }
     void bringup_pause()  { if (bringup_lk_ && bringup_lk_->owns_lock()) bringup_lk_->unlock(); }
     void bringup_resume() { if (bringup_lk_ && !bringup_lk_->owns_lock()) bringup_lk_->lock(); }
@@ -198,6 +198,8 @@ public:
     /* The engine's owner id for the device layer (engine_owner): every thread it starts files its
      * allocations under it. */
     int  owner() const { return owner_; }
+    /* Device bytes of parked all-reduce scratch per card (0 when none are parked). */
+    std::map<int, int64_t> parked_ar_bytes() const;
 
     /* ---- flex (docs/MULTIMODEL.md §6). What the cache and the expert slab hold on each card
      * beyond the claim, and giving it back: the step loop recalls the slab's loan first, then
@@ -631,7 +633,10 @@ private:
     /* A hold on the weights holding `key`: at once when they do, after `swap` when no request
      * holds them, else RAD_E_FULL (the caller retries in its turn). */
     int merge_gate(const std::string& key, const std::function<int(std::string*)>& swap,
-                   std::shared_ptr<void>* hold, std::string* err);
+                   std::shared_ptr<void>* hold, std::string* err,
+                   const std::function<int(std::string*)>& validate = {});
+    int gen_adapters_current(const std::vector<LoraUse>& uses,
+                             const std::vector<uint64_t>& versions, std::string* err) const;
     /* Put the pristine bytes back into every weight a merge changed. Under merge_->mu. */
     int merge_restore(std::string* err);
     /* Compose `ss` exactly and add it into the weights (restored first), from the plan cache
@@ -795,6 +800,9 @@ private:
     VramBroker*                   broker_ = nullptr;
     std::unique_lock<std::mutex>* bringup_lk_ = nullptr;   /* start()'s, while it runs */
     const int                     owner_;
+    long long (*ar_park_fn_)(long long) = nullptr;
+    long long (*ar_parked_bytes_fn_)(long long, int) = nullptr;
+    int       (*ar_restore_fn_)(long long) = nullptr;
     std::atomic<bool>             parked_{false};
     /* The step loop's rest for a park: the fleet sets hold_req_, the loop answers with hold_ack_
      * once it is idle with nothing in flight and waits there until hold_req_ clears. */
@@ -942,6 +950,7 @@ private:
     std::mutex                    build_mu_;
     std::condition_variable       build_cv_;
     bool                          build_ready_  = false;
+    int                           fwd_done_     = 0;
     int                           build_status_ = RAD_OK;
 
     /* Scratch for the checkpoint copies: one sequence's state slots, reused so the step path
@@ -997,6 +1006,8 @@ private:
         int32_t  group = -1;
     };
     std::vector<StreamRead> stream_prev_;   /* what metrics have already been charged */
+    /* Groups that went past-ring on non-final chunks whose probe was deferred until a synced step. */
+    uint32_t                stream_pending_past_ring_ = 0;
     /* Pinned landing area for the copies: [n_kv_groups][16] i32, grown on first use. */
     int32_t*                stream_ctl_p_ = nullptr;
     size_t                  stream_ctl_n_ = 0;
@@ -1038,9 +1049,37 @@ private:
         void* p = nullptr;
         int64_t bytes = 0;
         void* reserve(int64_t want);
+        /* Frees now. Not move-assigned: the destructor suppresses the implicit move, so
+         * `x = PinnedBytes{}` would copy the fields and leak the old allocation. */
+        void reset();
         ~PinnedBytes();
     };
     PinnedBytes enc_readback_;
+    /* --vision-tower-placement disk. The encoder towers are nowhere between images: no VRAM, no
+     * pinned host memory. Before a pass that encodes, load_towers reads them out of the container
+     * into `tower_buf_`, one pinned allocation every rank reads zero-copy, and hands each rank the
+     * address (Mover::set_tower_address); release_towers takes it back once every stream has
+     * drained. Built by load_weights from rank 0's plan. */
+    struct DiskTower {
+        std::string          key;       /* the first weight's name: the same unit on every rank */
+        int64_t              offset = 0;/* of the unit inside the buffer */
+        int64_t              bytes = 0;  /* the unit's padded extent */
+        std::vector<rad_weight> weights;
+        std::vector<int32_t> unit;      /* per rank: the plan's unit index, -1 if it has none */
+    };
+    std::vector<DiskTower> disk_towers_;
+    int        load_towers(std::string* why);
+    void       release_towers();
+    /* Called every idle turn of the step loop, with the card gate dropped: lets the buffer go
+     * once no encode has used it for the hold. A conversation's next turn usually carries the
+     * same picture again (a linear-state model resumes no prefix shorter than its first
+     * checkpoint), so releasing at once would re-read the towers for every turn. */
+    void       tower_idle_tick();
+    /* True when a held tower buffer is past its hold and the gate must drop for the tick. */
+    bool       tower_hold_expired() const;
+    static int64_t tower_hold_ms();
+    PinnedBytes tower_buf_;
+    std::chrono::steady_clock::time_point tower_last_use_{};
     /* Embedding program (rad_declare_pooled): no sampler; a step's answer is the pooled buffer's
      * first n_seq rows. `pooled_host_` is their pinned landing area, [max_seqs, pooled_dim_] f32;
      * collect_pooled copies them behind the step and hands each row to its sink after the
@@ -1251,6 +1290,9 @@ private:
     bool ckpt_inside_ = false;
     std::vector<std::vector<int64_t>> ck_stage_off_, ck_stage_lb_;
     int  ckpt_stage_open();
+    /* --reply-snapshot: switch it on where it can work, and issue the copies that are due. */
+    void reply_snapshot_open();
+    int  save_replies(bool* issued);
     /* Before a step: a step with a checkpoint inside it arms every rank's Ctx
      * (Ctx::set_ckpt_snap); every other step disarms them. */
     int  ckpt_stage_arm(const RadBatch* b);

@@ -28,8 +28,9 @@
 {%- endif -%}
 {{- '<|ernie:im_end|>\n' -}}
 {%- for m in messages -%}
-{%- if m.role == 'user' or (m.role == 'system' and not loop.first) -%}
-{{- '<|ernie:im_start|>' + m.role + '\n' + ernie_content(m.content) + '<|ernie:im_end|>\n' -}}
+{%- if m.role == 'user' or m.role == 'developer' or (m.role == 'system' and not loop.first) -%}
+{%- set hdr_role = 'system' if m.role == 'developer' else m.role -%}
+{{- '<|ernie:im_start|>' + hdr_role + '\n' + ernie_content(m.content) + '<|ernie:im_end|>\n' -}}
 {%- elif m.role == 'assistant' -%}
 {%- set raw_c = ernie_content(m.content) -%}
 {%- set reason = m.thoughts if (m.thoughts is defined and m.thoughts is string) else (m.reasoning_content if (m.reasoning_content is defined and m.reasoning_content is string) else '') -%}
@@ -38,7 +39,7 @@
 {%- set parts = raw_c.split('</ernie:think>') -%}
 {%- set first = parts[0] -%}
 {%- set reason = first.split('<ernie:think>')[-1] if '<ernie:think>' in first else first -%}
-{%- set body = parts[-1] -%}
+{%- set body = parts[1:] | join('</ernie:think>') -%}
 {%- endif -%}
 {{- '<|ernie:im_start|>assistant\n<ernie:think>' -}}
 {%- if not thinking_off and reason | trim -%}

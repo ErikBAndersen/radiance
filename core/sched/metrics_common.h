@@ -64,9 +64,11 @@ struct SchedMetricsCommon {
     };
     LoraCount loras[MAX_LORA_SLOTS] = {};
 
-    /* Cumulative nanoseconds spent inside steps, total and for decode steps only. */
+    /* Cumulative nanoseconds spent inside steps, total and by completed phase. */
     int64_t step_ns = 0;
     int64_t step_ns_decode = 0;
+    int64_t step_ns_mixed = 0;
+    int64_t steps_mixed_completed = 0;  /* steps_mixed counts issues, not completions. */
 
     /* The single-sequence decode floor and the most recent window, nanoseconds (DecodeFloor). */
     int64_t step_ns_decode_best = 0;

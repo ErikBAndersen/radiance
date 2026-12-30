@@ -1,4 +1,5 @@
 #include "text/unicode_norm.h"
+#include "util/simd.h"
 #include "llama/src/unicode.h"
 
 #include <algorithm>
@@ -136,9 +137,7 @@ void unorm_compose(std::vector<uint32_t>& cpts) {
 std::string unorm_utf8(const std::string& in, bool compat, bool compose) {
     /* ASCII is unchanged by every normalisation form and is most of every prompt, so pure-ASCII
      * text skips the decode/normalise/encode round trip. */
-    bool ascii = true;
-    for (unsigned char ch : in) { if (ch >= 0x80) { ascii = false; break; } }
-    if (ascii) return in;
+    if (simd::first_non_ascii(in.data(), in.size()) == in.size()) return in;
 
     std::vector<uint32_t> cpts = unicode_cpts_from_utf8(in);
     unorm_decompose(cpts, compat);

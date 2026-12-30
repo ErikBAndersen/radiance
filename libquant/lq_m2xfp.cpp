@@ -50,7 +50,6 @@
 #include "lq_quant.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstring>
 
 namespace lq {
@@ -118,15 +117,21 @@ void quant_group(const float* w, int64_t c0, int64_t c1, int adaptive, int wide,
     const int lo = adaptive ? (wide ? -2 : -1) : 0;
     const int hi = adaptive ? (wide ? 2 : 1) : 0;
     int best_b = 0;
+    int best_k[4] = { 0, 0, 0, 0 };
     double best_err = -1.0;
     for (int b = lo; b <= hi; ++b) {
         const float s = rad_e8m0_to_f32((uint8_t)clampi(e0 + b + 127, 0, 254));
         double err = 0.0;
-        for (int64_t c = c0; c < c1; c += 8)
-            err += subgroup_sse(w, c, c + 8 < c1 ? c + 8 : c1, s, nullptr);
+        int cur_k[4] = { 0, 0, 0, 0 };
+        for (int sl = 0; sl < 4; ++sl) {
+            const int64_t c = c0 + 8 * sl;
+            if (c >= c1) break;
+            err += subgroup_sse(w, c, c + 8 < c1 ? c + 8 : c1, s, &cur_k[sl]);
+        }
         if (best_err < 0.0 || err < best_err) {
             best_err = err;
             best_b = b;
+            for (int sl = 0; sl < 4; ++sl) best_k[sl] = cur_k[sl];
         }
     }
 
@@ -137,8 +142,7 @@ void quant_group(const float* w, int64_t c0, int64_t c1, int adaptive, int wide,
     for (int sl = 0; sl < 4; ++sl) {
         const int64_t c = c0 + 8 * sl;
         if (c >= c1) break;                      /* a short final group's absent subgroups */
-        int k = 0;
-        subgroup_sse(w, c, c + 8 < c1 ? c + 8 : c1, s, &k);
+        const int k = best_k[sl];
         mb |= (uint8_t)k << (2 * sl);
         const float sm = s * (1.0f + 0.25f * (float)k);
         for (int64_t j = c; j < c + 8 && j < c1; ++j)
@@ -170,7 +174,7 @@ int64_t m2xfp_row_block(const RadParam*, int, const RadQuantWeight*) { return 1;
 int m2xfp_quantize(const RadParam* o, int n_o, const RadQuantWeight* w, float* src, int64_t row0,
                    int64_t rows, void* const* planes) {
     if (!w || w->cols <= 0 || w->rows <= 0) return RAD_E_SHAPE;
-    if (row0 < 0 || rows < 0 || row0 + rows > w->rows) return RAD_E_SHAPE;
+    if (row0 < 0 || rows < 0 || row0 > w->rows || rows > w->rows - row0) return RAD_E_SHAPE;
     const int adaptive = (int)rad_param_geti(o, n_o, "adaptive", 1);
     const int wide = (int)rad_param_geti(o, n_o, "wide", 0);
     const int64_t C = w->cols;
@@ -236,7 +240,7 @@ int m2xfp_decode(const RadEncoding* e, const RadQuantWeight* w, const void* cons
     return RAD_OK;
 }
 
-}  // namespace
+}  /* namespace */
 
 const RadQuantizerInfo& m2xfp_info() {
     static const RadQuantizerInfo q = {
@@ -252,4 +256,4 @@ const RadQuantizerInfo& m2xfp_info() {
     return q;
 }
 
-}  // namespace lq
+}  /* namespace lq */

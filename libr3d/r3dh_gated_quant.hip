@@ -134,7 +134,13 @@ __global__ __launch_bounds__(1024) void gated_quant_fp8_kernel(
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float g = bf2f(gb[j]);
-                    const float a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
+                    float a;
+                    if constexpr (ACT == 4) {
+                        const float k0 = 0.7978845608028654f, k1 = 0.044715f;
+                        a = 0.5f * g * (1.0f + tanhf(k0 * (g + k1 * g * g * g)));
+                    } else {
+                        a = ACT == 0 ? g / (1.0f + expf(-g)) : 1.0f / (1.0f + expf(-g));
+                    }
                     const uint16_t h = f2bf(a * bf2f(ub[j]));
                     if (yr) yr[c0[b] + j] = h;
                     v[b][j] = bf2f(h);
@@ -172,9 +178,10 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
     if (r3dh_getf(a, "gate_cap", 0.0) != 0.0 || r3dh_getf(a, "up_cap", 0.0) != 0.0)
         return R3DH_NO(RAD_E_UNSUPPORTED);
     const char* act = r3dh_gets(a, "act");
-    bool sigmoid = false;
+    int mode = 0;
     if (act && *act) {
-        if (0 == std::strcmp(act, "sigmoid")) sigmoid = true;
+        if (0 == std::strcmp(act, "sigmoid")) mode = 1;
+        else if (0 == std::strcmp(act, "gelu_tanh")) mode = 4;
         else if (0 != std::strcmp(act, "silu")) return R3DH_NO(RAD_E_UNSUPPORTED);
     }
     const unsigned waves = (unsigned)std::min<long long>(nkb, 8);
@@ -186,9 +193,12 @@ extern "C" int r3dh_rad_gated_had_quant_i8g(const RadArgs* a, RadStream stream) 
                          (uint32_t)qp, (uint32_t)sp);
     };
     /* The chained form at decode heights (r3dh_chain.h), where the row resolved with `chain` (libhalo's rule for the rotated forms: M <= 64 * 16, a row a (token, head) pair). Every block, including those past the last group, runs the wait and the add. */
-    if (r3dh_geti_or(a, "chain", 0) != 0 && M <= 64 * 16)
-        return sigmoid ? go(gated_quant_fp8_kernel<1, true, true, 1u, r4dchain>)
-                       : go(gated_quant_fp8_kernel<0, true, true, 1u, r4dchain>);
-    return sigmoid ? go(gated_quant_fp8_kernel<1, true, true, 1u, HaloUnchained>)
-                   : go(gated_quant_fp8_kernel<0, true, true, 1u, HaloUnchained>);
+    if (r3dh_geti_or(a, "chain", 0) != 0 && M <= 64 * 16) {
+        if (mode == 0) return go(gated_quant_fp8_kernel<0, true, true, 1u, r4dchain>);
+        if (mode == 1) return go(gated_quant_fp8_kernel<1, true, true, 1u, r4dchain>);
+        return go(gated_quant_fp8_kernel<4, true, true, 1u, r4dchain>);
+    }
+    if (mode == 0) return go(gated_quant_fp8_kernel<0, true, true, 1u, HaloUnchained>);
+    if (mode == 1) return go(gated_quant_fp8_kernel<1, true, true, 1u, HaloUnchained>);
+    return go(gated_quant_fp8_kernel<4, true, true, 1u, HaloUnchained>);
 }

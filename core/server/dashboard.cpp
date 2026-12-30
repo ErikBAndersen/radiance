@@ -650,6 +650,8 @@ HttpResponse Server::handle_stats(const HttpRequest& req) {
          * covers idle time (see SchedMetrics::step_ns). */
         o["step_ns"]         = m.step_ns;
         o["step_ns_decode"]  = m.step_ns_decode;
+        o["step_ns_mixed"] = m.step_ns_mixed;
+        o["steps_mixed_completed"] = m.steps_mixed_completed;
         o["step_ns_decode_best"] = m.step_ns_decode_best;
         o["step_ns_decode_recent"] = m.step_ns_decode_recent;
         /* The step running now, which a long prefill chunk keeps open for seconds while every
@@ -697,7 +699,7 @@ HttpResponse Server::handle_stats(const HttpRequest& req) {
             j["draft"]     = q.n_draft;
             j["slot"]      = q.slot;
             if (!q.lora.empty()) j["lora"] = q.lora;
-            if (!q.session_id.empty()) j["session_id"] = q.session_id;
+            if (privileged && !q.session_id.empty()) j["session_id"] = q.session_id;
             j["age_s"]     = q.age_s;
             if (q.ttft_s >= 0) j["ttft_s"] = q.ttft_s;
             if (q.prefill_s >= 0) j["prefill_s"] = q.prefill_s;
