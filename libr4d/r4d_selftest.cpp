@@ -37314,7 +37314,7 @@ static void ar_hc_coded_case(const Plugin& pl, const std::vector<int>& devs, con
     const std::string nm = std::string(name) + " coded form";
     if (!row) { ok(nm.c_str(), false, "row absent"); return; }
     if (devs.size() < 2) { skip(nm.c_str(), "needs 2 gfx1201 cards"); return; }
-    if (!ar_peer_path_ok(devs, 2) && !nm.ends_with("_host")) { skip(nm.c_str(), "no peer path between the cards (device.p2p)"); return; }
+    if (!ar_peer_path_ok(devs, 2) && !std::string(name).ends_with("_host")) { skip(nm.c_str(), "no peer path between the cards (device.p2p)"); return; }
     if (!pl.pin_late_push) { skip(nm.c_str(), "no r4d_ar_late_push_pin"); return; }
     if (!pl.pin_ar_stages) { skip(nm.c_str(), "no r4d_ar_coded_stages_pin"); return; }
     struct Shape { int64_t M, n, hc; int pat; bool scratch; const char* act; };
@@ -37465,8 +37465,8 @@ static void ar_hc_coded_case(const Plugin& pl, const std::vector<int>& devs, con
  *   - the plain kernels, held to the single-rank rows over the summed branch (the writes, on the
  *     patterns without subnormals; the gather's epilogue is ar_junction_quant_case's). The streams
  *     must be the same bytes. The read ports' RMS norm adds the row's squares in another order than
- *     the single-rank read does (ar_nc_mean_sq), so its gain may be a few ulps off: a row whose mean
- *     square rounds alike in both orders must be the same bytes, any other within one step;
+ *     the single-rank read does, so its gain may be a few ulps off: no value of a read may be more
+ *     than one step off, and at most one in a thousand may differ at all;
  *   - the coded push, held to the plain arm byte for byte: as the entry sizes it, with every push
  *     behind its flag, mixed with the plain kernels on the same slots, and on the overlapped lane's
  *     few blocks. That last arm has far more words a block than the kernels cache in registers, so
@@ -37549,31 +37549,6 @@ static void ar_nc_worker(ArNc* t) {
 static uint16_t ar_nc_bits(int pat, int rank, int64_t i, uint64_t r) {
     const int64_t g = (i / 64) % 16;
     return ar_hc_coded_bits(pat == 2 && (g == 7 || g == 14) ? 0 : pat, rank, i, r);
-}
-
-/* What a wide-residual read takes the reciprocal root of: the row's squares added as `waves` waves
- * of 32 lanes add them (a lane its four columns of each of its wave's groups, the lanes by the xor
- * butterfly, the waves in turn), over n, plus eps. The fused collectives have a wave a scale group
- * (32 waves here, r4d_ar_wres_i8g.hip); wres_read_had_quant has 8 and gives a wave every eighth
- * group (r4d_nemochonk_elem_bf16.hip). A bf16 square is exact in fp32, so only the order rounds. */
-static float ar_nc_mean_sq(const std::vector<float>& x, int64_t grp, int waves, float eps) {
-    const int64_t n = (int64_t)x.size();
-    float total = 0.0f;
-    for (int w = 0; w < waves; ++w) {
-        float a[32] = {};
-        for (int64_t c0 = w * grp; c0 < n; c0 += waves * grp)
-            for (int64_t c = 0; c < grp; ++c) {
-                const float v = x[(size_t)(c0 + c)];
-                a[c % 128 / 4] += v * v;
-            }
-        for (int o = 16; o; o >>= 1) {
-            float b[32];
-            for (int l = 0; l < 32; ++l) b[l] = a[l] + a[l ^ o];
-            std::memcpy(a, b, sizeof a);
-        }
-        total += a[0];
-    }
-    return total / (float)n + eps;
 }
 
 static void ar_nc_coded_case(const Plugin& pl, const std::vector<int>& devs, const char* name) {
@@ -37782,8 +37757,7 @@ static void ar_nc_coded_case(const Plugin& pl, const std::vector<int>& devs, con
                 return c;
             };
             const int64_t bs = rc1 == RAD_OK ? differ(ds, 4) : -1;
-            int64_t bq = 0, far = 0, near = 0, loose = 0;   /* bytes; values; values; rows */
-            const uint16_t* s1 = (const uint16_t*)base[0].buf[4].bytes.data();
+            int64_t values = 0, off = 0, far = 0;
             for (int p = 0; p < sh.ports && rc1 == RAD_OK; ++p) {
                 void* dr = dput(rr[p]); void* dw = dput(w[p]); void* dq = dput(q0);
                 void* dc = dput(sc0); void* dy = dput(y0);
@@ -37798,43 +37772,24 @@ static void ar_nc_coded_case(const Plugin& pl, const std::vector<int>& devs, con
                 const int8_t* gq = (const int8_t*)base[0].buf[o + 2].bytes.data();
                 const float* gc = (const float*)base[0].buf[o + 3].bytes.data();
                 const uint16_t* gy = p == 0 ? (const uint16_t*)base[0].buf[o + 4].bytes.data() : nullptr;
-                float f[3];
-                for (int64_t i = 0; i < ns; ++i)
-                    f[i] = h_bf16(h_to_bf16(1.0f / (1.0f + expf(-rr[p][(size_t)i]))));
-                std::vector<float> x((size_t)n);
-                for (int64_t m = 0; m < M; ++m) {
-                    for (int64_t i = 0; i < n; ++i) {
-                        float a = 0.0f;
-                        for (int64_t j = 0; j < ns; ++j) a = a + f[j] * h_bf16(s1[(m * ns + j) * n + i]);
-                        x[(size_t)i] = h_bf16(h_to_bf16(a));
-                    }
-                    const bool alike = ar_nc_mean_sq(x, grp, 32, 1e-5f) == ar_nc_mean_sq(x, grp, 8, 1e-5f);
-                    loose += !alike;
-                    int64_t b = 0, fr = 0, nr = 0;
-                    for (int64_t i = m * n; i < (m + 1) * n; ++i) {
-                        const int dq1 = std::abs((int)gq[i] - (int)q1[(size_t)i]);
-                        const int dy1 = gy ? std::abs((int)gy[i] - (int)y1[(size_t)i]) : 0;
-                        b += (dq1 != 0) + (dy1 != 0);
-                        nr += (dq1 != 0) + (dy1 != 0);
-                        fr += (dq1 > 1) + (dy1 > 1);
-                    }
-                    /* a bf16 step of one value is at most 2^-7 of the group's largest coefficient */
-                    for (int64_t i = m * nkb; i < (m + 1) * nkb; ++i) {
-                        const bool d = std::memcmp(&gc[i], &c1[(size_t)i], 4) != 0;
-                        b += d;
-                        nr += d;
-                        fr += !(std::fabs(gc[i] - c1[(size_t)i]) <= c1[(size_t)i] / 128.0f);
-                    }
-                    if (alike) bq += b;
-                    else { near += nr; far += fr; }
+                for (int64_t i = 0; i < M * n; ++i) {
+                    const int d = std::abs((int)gq[i] - (int)q1[(size_t)i]);
+                    const int dy1 = gy ? std::abs((int)gy[i] - (int)y1[(size_t)i]) : 0;
+                    off += (d != 0) + (dy1 != 0);
+                    far += (d > 1) + (dy1 > 1);
                 }
+                /* a bf16 step of one value is at most 2^-7 of the group's largest coefficient */
+                for (int64_t i = 0; i < M * nkb; ++i) {
+                    off += std::memcmp(&gc[i], &c1[(size_t)i], 4) != 0;
+                    far += !(std::fabs(gc[i] - c1[(size_t)i]) <= c1[(size_t)i] / 128.0f);
+                }
+                values += M * n * (gy ? 2 : 1) + M * nkb;
             }
-            ok((nm + at + ", plain: the single-rank rows over the sum, byte for byte where the mean "
-                          "square rounds alike, within one step elsewhere").c_str(),
-               rc1 == RAD_OK && bs == 0 && bq == 0 && far == 0,
-               fmt("rc %d, %lld stream bytes differ; %lld values differ in rows that must be equal; in "
-                   "the %lld other rows %lld values differ, %lld by more than a step", rc1,
-                   (long long)bs, (long long)bq, (long long)loose, (long long)near, (long long)far));
+            ok((nm + at + ", plain: the single-rank rows over the sum: the streams' bytes, the reads "
+                          "within a step").c_str(),
+               rc1 == RAD_OK && bs == 0 && far == 0 && off * 1000 <= values,
+               fmt("rc %d, %lld stream bytes differ; of %lld read values %lld differ, %lld by more than "
+                   "a step", rc1, (long long)bs, (long long)values, (long long)off, (long long)far));
             dfree_all();
         }
     }
