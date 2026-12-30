@@ -10,6 +10,8 @@
  * The error bounds carry margin and catch a wrong plane layout, which decodes to noise.
  */
 #include "quant_fixture.h"
+#include "lq_ggml_layout.h"
+#include "lq_ggml_planes.h"
 #include "lq_ggml_port.h"
 
 #include <cstdint>
@@ -135,26 +137,68 @@ TEST(ggml_writes_each_type_as_its_affine_planes) {
     }
 }
 
+namespace {
+
+struct SharedGgmlFixture {
+    int64_t C = 1024;
+    std::vector<float> w32;
+    std::vector<float> imp;
+    struct Entry {
+        int64_t R = 0;
+        Quantised plain;
+        Quantised im;
+        std::vector<float> dec_plain;
+        std::vector<float> dec_im;
+    };
+    std::vector<Entry> by_type;
+    bool built = false;
+};
+
+const SharedGgmlFixture& shared_ggml_fixture() {
+    static SharedGgmlFixture fx;
+    if (!fx.built) {
+        fx.w32 = draw(32 * fx.C, 11, 10.0f);
+        fx.imp = importance(fx.C, 12);
+        fx.by_type.resize(sizeof(kTypes) / sizeof(kTypes[0]));
+        for (size_t i = 0; i < fx.by_type.size(); ++i) {
+            const Type& t = kTypes[i];
+            auto& e = fx.by_type[i];
+            /* The 1- and 2-bit grid types search llama.cpp's neighbour grids exhaustively, so they
+             * are measured on the first 8 rows (8192 values) and the rest on all 32. */
+            e.R = grid_search(t) ? 8 : 32;
+            const std::vector<float> w(fx.w32.begin(), fx.w32.begin() + e.R * fx.C);
+            if (!t.needs_im) {
+                e.plain = quantise_ggml(t.name, e.R, fx.C, w, nullptr, 8);
+                if (e.plain.status == RAD_OK) e.dec_plain = decode(e.plain, e.R, fx.C);
+            }
+            e.im = quantise_ggml(t.name, e.R, fx.C, w, fx.imp.data(), 8);
+            if (e.im.status == RAD_OK) e.dec_im = decode(e.im, e.R, fx.C);
+        }
+        fx.built = true;
+    }
+    return fx;
+}
+
+}  // namespace
+
 TEST(every_type_decodes_within_its_bound) {
     NEED_LIBQUANT();
-    const int64_t C = 1024;
-    const std::vector<float> w32 = draw(32 * C, 11, 10.0f);
-    const std::vector<float> imp = importance(C, 12);
-    for (const Type& t : kTypes) {
-        /* The 1- and 2-bit grid types search llama.cpp's neighbour grids exhaustively, so they are
-         * measured on the first 8 rows (8192 values) and the rest on all 32. */
-        const int64_t R = grid_search(t) ? 8 : 32;
-        const std::vector<float> w(w32.begin(), w32.begin() + R * C);
+    const SharedGgmlFixture& fx = shared_ggml_fixture();
+    for (size_t i = 0; i < fx.by_type.size(); ++i) {
+        const Type& t = kTypes[i];
+        const auto& ent = fx.by_type[i];
+        const std::vector<float> w(fx.w32.begin(), fx.w32.begin() + ent.R * fx.C);
         double e[2] = { 0, 0 };
-        for (int m = 0; m < 2; ++m) {
-            if (m == 0 && t.needs_im) continue;
-            Quantised qz = quantise_ggml(t.name, R, C, w, m ? imp.data() : nullptr, 8);
-            REQUIRE_EQ(qz.status, RAD_OK);
-            const std::vector<float> d = decode(qz, R, C);
-            REQUIRE(!d.empty());
-            e[m] = rel_err(w, d);
-            CHECK(e[m] < t.bound);
+        if (!t.needs_im) {
+            REQUIRE_EQ(ent.plain.status, RAD_OK);
+            REQUIRE(!ent.dec_plain.empty());
+            e[0] = rel_err(w, ent.dec_plain);
+            CHECK(e[0] < t.bound);
         }
+        REQUIRE_EQ(ent.im.status, RAD_OK);
+        REQUIRE(!ent.dec_im.empty());
+        e[1] = rel_err(w, ent.dec_im);
+        CHECK(e[1] < t.bound);
         std::fprintf(stderr, "    %-8s rel_err plain %.4f, imatrix %.4f\n", t.name, e[0], e[1]);
     }
 }
@@ -164,21 +208,20 @@ TEST(the_imatrix_reaches_the_search) {
     /* With importances the search minimises the importance-weighted error, so every type that
      * has a search must lower it measurably (2.5-25% on this weight). q8_0 has no search
      * (llama.cpp rounds to nearest either way) and must not change at all. */
-    const int64_t R = 32, C = 1024;
-    const std::vector<float> w = draw(R * C, 11, 10.0f);
-    const std::vector<float> imp = importance(C, 12);
-    for (const Type& t : kTypes) {
+    const SharedGgmlFixture& fx = shared_ggml_fixture();
+    for (size_t i = 0; i < fx.by_type.size(); ++i) {
+        const Type& t = kTypes[i];
         if (t.needs_im) continue;
-        Quantised a = quantise_ggml(t.name, R, C, w, nullptr, 8);
-        Quantised b = quantise_ggml(t.name, R, C, w, imp.data(), 8);
-        REQUIRE_EQ(a.status, RAD_OK);
-        REQUIRE_EQ(b.status, RAD_OK);
+        const auto& ent = fx.by_type[i];
+        REQUIRE_EQ(ent.plain.status, RAD_OK);
+        REQUIRE_EQ(ent.im.status, RAD_OK);
         if (!std::strcmp(t.name, "q8_0")) {
-            CHECK(a.planes == b.planes);
+            CHECK(ent.plain.planes == ent.im.planes);
             continue;
         }
-        const double ea = weighted_err(w, decode(a, R, C), imp, C);
-        const double eb = weighted_err(w, decode(b, R, C), imp, C);
+        const std::vector<float> w(fx.w32.begin(), fx.w32.begin() + ent.R * fx.C);
+        const double ea = weighted_err(w, ent.dec_plain, fx.imp, fx.C);
+        const double eb = weighted_err(w, ent.dec_im, fx.imp, fx.C);
         CHECK(eb < 0.99 * ea);
     }
 }
@@ -409,7 +452,72 @@ TEST(quantize_refuses_rows_outside_the_weight) {
     void* pp[2] = { codes.data(), scale.data() };
     CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), 2, 3, pp), RAD_E_SHAPE);
     CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), -1, 1, pp), RAD_E_SHAPE);
+    CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), 1, INT64_MAX, pp), RAD_E_SHAPE);
     CHECK_EQ(q->quantize(o.data(), o.n(), &qw, src.data(), 0, 4, pp), RAD_OK);
+}
+
+/* pack_iq2_xxs / pack_iq3_xxs / pack_iq1_s must not unsigned-underflow on scale==0, and
+ * lq_ggml_layout must return permanent static "ggml_<name>" tags that do not alias across calls
+ * on the same thread. */
+TEST(ggml_pack_handles_zero_scale_and_layout_tags_do_not_alias) {
+    /* Zero scale plane -> packed scale nibble/field must be 0 (decoding to 2*0+1 = 1), not
+     * wrapped to 15 (iq2_xxs/iq3_xxs) or 7 (iq1_s). */
+    const struct { lq::ggml::ggml_type type; int scale_plane; } iq_cases[] = {
+        { lq::ggml::GGML_TYPE_IQ2_XXS, 3 },
+        { lq::ggml::GGML_TYPE_IQ3_XXS, 3 },
+        { lq::ggml::GGML_TYPE_IQ1_S,   2 },
+    };
+    for (const auto& c : iq_cases) {
+        const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind((uint32_t)c.type);
+        const lq::ggml::PackFn pack = lq::ggml::pack_of((uint32_t)c.type);
+        REQUIRE(pk != nullptr && pack != nullptr);
+        const RadEncoding enc = lq::ggml::encoding_of(c.type);
+        std::vector<std::vector<uint8_t>> in_planes((size_t)enc.n_planes);
+        std::vector<std::vector<uint8_t>> out_planes((size_t)enc.n_planes);
+        const uint8_t* in_row[RAD_ENC_MAX_PLANES] = {};
+        uint8_t* out_row[RAD_ENC_MAX_PLANES] = {};
+        for (int i = 0; i < enc.n_planes; ++i) {
+            const RadEncPlane& p = enc.plane[i];
+            if (p.kind == RAD_PLANE_TABLE || (p.block[0] == 0 && p.block[1] == 0)) continue;
+            int64_t pr = 0, pc = 0;
+            rad_enc_plane_dims(&p, 1, pk->block, &pr, &pc);
+            const size_t rb = (size_t)rad_enc_row_bytes(p.dtype, pc);
+            in_planes[(size_t)i].assign(rb, 0u);
+            out_planes[(size_t)i].assign(rb, 0xFFu);
+            in_row[i] = in_planes[(size_t)i].data();
+            out_row[i] = out_planes[(size_t)i].data();
+        }
+        std::vector<uint8_t> blk(pk->block_bytes, 0xAAu);
+        pack(in_row, 1, blk.data());
+        pk->unpack(blk.data(), 1, out_row);
+        const RadEncPlane& sp = enc.plane[c.scale_plane];
+        const int bits = rad_dtype_bits(sp.dtype);
+        int64_t pr = 0, pc = 0;
+        rad_enc_plane_dims(&sp, 1, pk->block, &pr, &pc);
+        for (int64_t g = 0; g < pc; ++g)
+            CHECK_EQ(rad_load_bits(out_row[c.scale_plane], bits, g), 1u);
+    }
+
+    /* Two consecutive lq_ggml_layout calls on the same thread must retain distinct static tags. */
+    auto query_layout = [](const char* type_name, lq::ggml::ggml_type ty, RadLayout* out) {
+        const RadEncoding enc = lq::ggml::encoding_of(ty);
+        int sel[RAD_ENC_MAX_PLANES] = {};
+        RadTensor pl[RAD_ENC_MAX_PLANES] = {};
+        for (int i = 0; i < enc.n_planes; ++i) {
+            sel[i] = i;
+            pl[i].rank = 2;
+            rad_enc_plane_dims(&enc.plane[i], 4, 256, &pl[i].shape[0], &pl[i].shape[1]);
+        }
+        Opts p;
+        p.s("type", type_name).i("K", 256);
+        return lq::ggml::lq_ggml_layout(p.data(), p.n(), 1, &enc, sel, pl, enc.n_planes, out);
+    };
+    RadLayout l1{}, l2{};
+    REQUIRE_EQ(query_layout("q8_0", lq::ggml::GGML_TYPE_Q8_0, &l1), RAD_OK);
+    REQUIRE_EQ(query_layout("q6_K", lq::ggml::GGML_TYPE_Q6_K, &l2), RAD_OK);
+    REQUIRE(l1.tag != nullptr && l2.tag != nullptr);
+    CHECK_EQ(std::string(l1.tag), std::string("ggml_q8_0"));
+    CHECK_EQ(std::string(l2.tag), std::string("ggml_q6_K"));
 }
 
 RAD_TEST_MAIN()

@@ -3,7 +3,7 @@
     mkseedvr2golden.py SRC OUT_DIR
 
 SRC is a checkout of ComfyUI-SeedVR2_VideoUpscaler at f7362118d67d (numz), whose
-src/models/dit_3b is checked by hash; it runs under CPU Torch with the checkout's requirements
+src/models/dit_3b and dit_7b are checked by hash; they run under CPU Torch with the checkout's requirements
 (diffusers, einops, omegaconf, psutil, rotary-embedding-torch).
 
 Writes OUT_DIR/seedvr2_tiny/, a tiny random SeedVR2 laid out as ComfyUI-SeedVR2 ships it: the
@@ -20,6 +20,12 @@ The file is little-endian, a grid at a time, latents as [voxels, 16] in THW rast
 noise and the encoded latent (bf16), then the endpoint (f32 from the f64 run, then bf16 from the
 bf16 run).
 
+OUT_DIR/seedvr2_7b_tiny/ and seedvr2_7b_golden.bin are the same of 7B's network
+(configs_7b/main.yaml at that width: a 512-wide MLP, every block with separate weights). Both of
+its runs turn by the rotary's exact frequencies and angles, as the converter's table does and
+ByteDance's code did; ComfyUI-SeedVR2 rounds angles of up to 402 to bf16, off by up to a radian,
+which would hide any error of radiance's.
+
 Run by hand, like the other mk*golden.py; the build and the suite never call it.
 """
 import copy
@@ -29,22 +35,48 @@ import sys
 from pathlib import Path
 
 import torch
+from rotary_embedding_torch import apply_rotary_emb
 from safetensors.torch import save_file
 
 torch.set_grad_enabled(False)
 torch.set_num_threads(1)
 
-DIT_SHA256 = "3c84eb0b6123d1c35d95738c81c5d7eaa93bddc31ba1959e23e6199f18fb2acd"
+DIT_SHA256 = {"dit_3b": "3c84eb0b6123d1c35d95738c81c5d7eaa93bddc31ba1959e23e6199f18fb2acd",
+              "dit_7b": "00b03d05cd6a6fa4a206800d7b27d2f8b1185cd47684b957060936ee3a0ae5db"}
 WIDTH, TEXT_WIDTH, TEXT_ROWS, BLOCKS, MM_LAYERS = 128, 64, 58, 3, 1
 GRIDS = ((1, 48, 48), (5, 4, 4))
 
 
-def dit_hash(src):
-    root = src / "src/models/dit_3b"
+def dit_hash(src, dit):
+    root = src / "src/models" / dit
     h = hashlib.sha256()
     for p in sorted(root.rglob("*.py")):
         h.update(p.relative_to(root).as_posix().encode() + b"\0" + p.read_bytes())
     return h.hexdigest()
+
+
+def make_dit_7b(nadit):
+    windows = ["720pwin_by_size_bysize", "720pswin_by_size_bysize"]
+    return nadit.NaDiT(
+        vid_in_channels=33, vid_out_channels=16, vid_dim=WIDTH, txt_in_dim=TEXT_WIDTH, txt_dim=WIDTH,
+        emb_dim=6 * WIDTH, heads=WIDTH // 128, head_dim=128, expand_ratio=4, norm="fusedrms", norm_eps=1e-5,
+        ada="single", qk_bias=False, qk_rope=True, qk_norm="fusedrms", patch_size=[1, 2, 2], num_layers=BLOCKS,
+        shared_mlp=False, shared_qkv=False, mlp_type="normal", block_type=["mmdit_sr"] * BLOCKS,
+        window=[(4, 3, 3)] * BLOCKS, window_method=[windows[i % 2] for i in range(BLOCKS)])
+
+
+def exact_rotary(model):
+    """7B's rotary in float64 from pi linspace(1, 128, 10), its result rounded to the run's dtype."""
+    for block in model.blocks:
+        rope = block.attn.rope
+        rope.rope.freqs = torch.linspace(1, 128, 10, dtype=torch.float64) * math.pi
+
+        def forward(q, k, shape, cache, rope=rope):
+            freqs = rope.get_freqs(shape)
+            return tuple(apply_rotary_emb(freqs, x.double().transpose(0, 1)).transpose(0, 1).to(x.dtype)
+                         for x in (q, k))
+
+        rope.forward = forward
 
 
 def make_dit(nadit):
@@ -84,26 +116,23 @@ def step(model, x_t, lq, text, grid, dtype):
     return x_t.to(dtype) - v
 
 
-def main():
-    src, out = Path(sys.argv[1]), Path(sys.argv[2])
-    assert dit_hash(src) == DIT_SHA256, dit_hash(src)
-    sys.path.insert(0, str(src))
-    from src.models.dit_3b import nadit
-
+def write(out, name, model):
     gen = torch.Generator().manual_seed(0)
-    model = make_dit(nadit)
     randomise(model, gen)
     text = (0.5 * torch.randn((TEXT_ROWS, TEXT_WIDTH), generator=gen)).to(torch.bfloat16)
 
-    (out / "seedvr2_tiny").mkdir(parents=True, exist_ok=True)
+    (out / f"{name}_tiny").mkdir(parents=True, exist_ok=True)
     state = {k: v.to(torch.float8_e4m3fn if is_fp8(k, v) else torch.bfloat16).contiguous()
              for k, v in model.state_dict().items()}
-    save_file(state, out / "seedvr2_tiny/seedvr2_tiny.safetensors")
-    torch.save(text.clone(), out / "seedvr2_tiny/pos_emb.pt")
+    save_file(state, out / f"{name}_tiny/{name}_tiny.safetensors")
+    torch.save(text.clone(), out / f"{name}_tiny/pos_emb.pt")
 
     m64, m16 = copy.deepcopy(model).double(), model.to(torch.bfloat16)
+    if name == "seedvr2_7b":
+        exact_rotary(m64)
+        exact_rotary(m16)
     bf16 = torch.bfloat16
-    with open(out / "seedvr2_golden.bin", "wb") as f:
+    with open(out / f"{name}_golden.bin", "wb") as f:
         for grid in GRIDS:
             voxels = math.prod(grid)
             x_t = torch.randn((voxels, 16), generator=gen).to(bf16)
@@ -115,8 +144,20 @@ def main():
             f.write(precise.float().contiguous().numpy().tobytes())
             f.write(upstream.contiguous().view(torch.int16).numpy().tobytes())
             err = (upstream.double() - precise).flatten()
-            print(f"{grid}: rms {precise.square().mean().sqrt():.4g}, bf16 run relative rms "
+            print(f"{name} {grid}: rms {precise.square().mean().sqrt():.4g}, bf16 run relative rms "
                   f"{err.norm() / precise.flatten().norm():.4g}, max {err.abs().max():.4g}")
+
+
+def main():
+    src, out = Path(sys.argv[1]), Path(sys.argv[2])
+    for dit, sha in DIT_SHA256.items():
+        assert dit_hash(src, dit) == sha, (dit, dit_hash(src, dit))
+    sys.path.insert(0, str(src))
+    from src.models.dit_3b import nadit as nadit_3b
+    from src.models.dit_7b import nadit as nadit_7b
+
+    write(out, "seedvr2", make_dit(nadit_3b))
+    write(out, "seedvr2_7b", make_dit_7b(nadit_7b))
 
 
 if __name__ == "__main__":

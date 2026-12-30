@@ -82,11 +82,21 @@ int decode_video(const uint8_t* data, size_t n, SampleFn sample, const void* use
                  int64_t max_pixels, Video* out, std::string* why);
 
 struct AacTrack;
-/* Decode all CFR frames. If requested, retain the optional supported AAC track for remuxing. */
-int decode_restoration_clip(const uint8_t* data, size_t n, int max_frames, int max_side,
-                            int64_t decoder_pixel_limit, std::vector<Frame>* frames,
-                            int* fps_num, int* fps_den, std::string* why,
-                            std::shared_ptr<AacTrack>* audio = nullptr);
+/* A clip's frames, read one at a time in order from the first. */
+class FrameSource {
+public:
+    virtual ~FrameSource() = default;
+    virtual int next(Frame* out, std::string* why) = 0;
+    /* Start over from the first frame. */
+    virtual int rewind(std::string* why) = 0;
+    int width = 0, height = 0, frames = 0;
+};
+/* A constant-rate clip, decoded once here to check every frame and again as `clip` is read, so its
+ * RGB is never all held. If requested, retain the optional supported AAC track for remuxing. */
+int open_restoration_clip(std::vector<uint8_t> data, int max_frames, int max_side,
+                          int64_t decoder_pixel_limit, std::unique_ptr<FrameSource>* clip,
+                          int* fps_num, int* fps_den, std::string* why,
+                          std::shared_ptr<AacTrack>* audio = nullptr);
 
 /* The first audio stream as mono float samples at `rate` Hz. Resampled with libswresample at the
  * source's channel layout, then averaged across channels: the plain mean reference loaders

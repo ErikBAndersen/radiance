@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -134,11 +133,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "rad-tokcheck: %s needs a value\n", a.c_str());
-                std::exit(2);
-            }
-            return argv[++i];
+            return rad_flag_value("rad-tokcheck", argc, argv, &i, a.c_str());
         };
         if (a == "-h" || a == "--help") { usage(); return 0; }
         else if (a == "--hf-dir")  hf_dir = next();
@@ -195,22 +190,26 @@ int main(int argc, char** argv) {
          * tokens merge back to themselves, so repeats are faster. */
         std::vector<int32_t> ids;
         double best = 1e30, first = 0;
+        bool enc_ok = true;
         for (int r = 0; r < repeat; ++r) {
             ids.clear();
             const auto t0 = Clock::now();
             if (tok.encode(text, ids, false, parse_special) < 0) {
                 std::printf("    encode failed\n");
                 ++bad;
+                enc_ok = false;
                 break;
             }
             const double t = secs(t0);
             if (r == 0) first = t;
             best = std::min(best, t);
         }
+        if (!enc_ok) continue;
+        const double mb_best = best > 0.0 ? (double)text.size() / best / 1e6 : 0.0;
+        const double mb_first = first > 0.0 ? (double)text.size() / first / 1e6 : 0.0;
         std::printf("    tokenizer  %8zu ids  %8.2f ms  %7.1f MB/s  (first encode %.2f ms, "
                     "%.1f MB/s)\n",
-                    ids.size(), best * 1e3, text.size() / best / 1e6, first * 1e3,
-                    text.size() / first / 1e6);
+                    ids.size(), best * 1e3, mb_best, first * 1e3, mb_first);
         total_bytes += text.size();
         total_new += best;
         total_ids += ids.size();
@@ -235,9 +234,11 @@ int main(int argc, char** argv) {
             const double rs = secs(t0);
             if (st < 0) {
                 std::printf("    reference  failed (%d)\n", st);
+                ++bad;
             } else {
+                const double mb_ref = rs > 0.0 ? (double)text.size() / rs / 1e6 : 0.0;
                 std::printf("    reference  %8zu ids  %8.2f ms  %7.1f MB/s\n", rids.size(),
-                            rs * 1e3, text.size() / rs / 1e6);
+                            rs * 1e3, mb_ref);
                 total_ref += rs;
                 if (report_diff(tok, "reference", ids, rids, text, ctx)) ++bad;
                 else std::printf("    reference  identical\n");
@@ -249,6 +250,11 @@ int main(int argc, char** argv) {
             const std::string path = hf_dir + "/" + basename_of(args[f]) + ".ids";
             if (!read_file_bytes(path, &raw)) {
                 std::printf("    huggingface: no %s\n", path.c_str());
+                ++bad;
+            } else if (raw.size() % 4 != 0) {
+                std::printf("    huggingface: %s has truncated size %zu (not multiple of 4)\n",
+                            path.c_str(), raw.size());
+                ++bad;
             } else {
                 std::vector<int32_t> hids(raw.size() / 4);
                 std::memcpy(hids.data(), raw.data(), hids.size() * 4);

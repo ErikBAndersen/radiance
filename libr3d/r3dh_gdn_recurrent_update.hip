@@ -175,7 +175,8 @@ static int ru_update_launch(
   // (indices_width tokens of RU_FSTR) must fit in one head's slice of a slot. Keep these before
   // the staged path, which returns early and is the shipped anchor path.
   if (anc && (indices_width < 6 || indices_width > RU_TMAX)) return -4;
-  if (anc && (long)indices_width * RU_FSTR > state_head_stride) return -3;
+  if (anc && ((long)indices_width * RU_FSTR > state_head_stride ||
+              (RU_ANC_MARK && (long)RU_MARK_OFF >= state_head_stride))) return -3;
   if (ab_is_bf16 && !nm0 && vs == 1 && indices_width <= RU_TMAX) {
 #define RU_PICKSTG2(ANCC, SDTC)                                                               \
   do { if (nt) RU_LAUNCH(1, 0, 1, 1, ANCC, 1, SDTC);                                          \
@@ -279,8 +280,9 @@ static int ru_conv_recurrent_launch(const RuConv& cv, const void* a, const void*
                                     int H, int Hg, float scale, float thr, int state_fp16,
                                     RadStream stream, int oq_i8, bool anc, bool chain = false) {
   if (sidx_width < 1) return RAD_E_SHAPE;
-  if (anc && sidx_width < 6) return RAD_E_SHAPE;
-  if (anc && (long)sidx_width * RU_FSTR > st_head) return RAD_E_SHAPE;
+  if (anc && (sidx_width < 6 || sidx_width > RU_TMAX)) return RAD_E_SHAPE;
+  if (anc && ((long)sidx_width * RU_FSTR > st_head ||
+              (RU_ANC_MARK && (long)RU_MARK_OFF >= st_head))) return RAD_E_SHAPE;
   const int sdt = state_fp16 ? 1 : 0;
   const long slots_written = anc ? 1 : (long)sidx_width;
   const long flood = (long)N * slots_written * st_slot * (sdt ? 2 : 4);

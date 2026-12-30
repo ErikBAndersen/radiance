@@ -108,10 +108,12 @@ RAD_ADV_FN void adv_pos(const AdvanceArgs& a, int32_t* pos, int32_t row, int32_t
 }
 
 RAD_ADV_FN void adv_rc_push(int32_t open, int32_t close, int32_t known,
-                            int32_t tok, int32_t& st, int32_t& body) {
+                            int32_t tok, int32_t& st, int32_t& body,
+                            int32_t frame_plus1 = 0) {
     if (!known || st == 2 /* Done */) { st = 2; return; }
     if (st == 0 /* Lead */) {
         if (open >= 0 && tok == open) st = 1; /* Think */
+        else if (frame_plus1 > 0 && tok == frame_plus1 - 1) {} /* frame before opener */
         else st = 2; /* Done */
     } else { /* Think */
         if (tok == close) st = 2; /* Done */
@@ -208,19 +210,21 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
                 S.cvec_rc_st       = init.rc_st;
                 S.cvec_rc_body     = init.rc_body;
                 S.cvec_skip_answer = init.skip_answer;
+                S.cvec_frame_plus1 = init.frame_plus1;
                 if (init.is_prefill) return;
             }
             if (S.cvec_active) {
                 int32_t st = S.cvec_rc_st, body = S.cvec_rc_body;
-                adv_rc_push(S.cvec_open, S.cvec_close, S.cvec_known, tok[rtok], st, body);
+                adv_rc_push(S.cvec_open, S.cvec_close, S.cvec_known, tok[rtok], st, body,
+                            S.cvec_frame_plus1);
                 if (is_tree) {
                     for (int32_t t = 0; t < S.acc; ++t)
                         adv_rc_push(S.cvec_open, S.cvec_close, S.cvec_known,
-                                    tok[rtok + S.path[t]], st, body);
+                                    tok[rtok + S.path[t]], st, body, S.cvec_frame_plus1);
                 } else {
                     for (int32_t t = 1; t <= S.acc; ++t)
                         adv_rc_push(S.cvec_open, S.cvec_close, S.cvec_known,
-                                    tok[rtok + t], st, body);
+                                    tok[rtok + t], st, body, S.cvec_frame_plus1);
                 }
                 S.cvec_rc_st   = st;
                 S.cvec_rc_body = body;
@@ -252,7 +256,8 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
                     if (upd_cvec) {
                         int32_t st   = (p < 0) ? S.cvec_rc_st   : rc_st[p];
                         int32_t body = (p < 0) ? S.cvec_rc_body : rc_body[p];
-                        adv_rc_push(S.cvec_open, S.cvec_close, S.cvec_known, S.tok[j], st, body);
+                        adv_rc_push(S.cvec_open, S.cvec_close, S.cvec_known, S.tok[j], st, body,
+                                    S.cvec_frame_plus1);
                         rc_st[j]   = st;
                         rc_body[j] = body;
                         a.proj_on[k + j] = adv_cvec_flag(S, base + dep[j], st, body);
@@ -273,7 +278,8 @@ RAD_ADV_FN void adv_row(const AdvanceArgs& a, int i) {
             tok[k + j] = S.tok[j];
             adv_pos(a, pos, k + j, base + j);
             if (upd_cvec) {
-                adv_rc_push(S.cvec_open, S.cvec_close, S.cvec_known, S.tok[j], st, body);
+                adv_rc_push(S.cvec_open, S.cvec_close, S.cvec_known, S.tok[j], st, body,
+                            S.cvec_frame_plus1);
                 a.proj_on[k + j] = adv_cvec_flag(S, base + j, st, body);
             } else if (a.proj_on) {
                 a.proj_on[k + j] = 0;

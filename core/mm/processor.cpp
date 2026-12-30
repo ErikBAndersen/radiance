@@ -4,6 +4,7 @@
 #include "util/simd.h"
 #include "mm/imaging.h"
 
+#include "rad_core.h"
 #include "rad_internal.h"
 #include "rad_plugin.h"
 
@@ -11,10 +12,12 @@
 #include <atomic>
 #include <cfloat>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <iterator>
 #include <sstream>
 
 #if defined(__x86_64__) || defined(__i386__) || defined(_M_X64)
@@ -71,6 +74,8 @@ static void read_triple_any(const RadModelMeta& m, std::initializer_list<const c
         if (k && read_triple(m, k, out)) return;
     if (fallback) std::copy(fallback, fallback + 3, out);
 }
+
+namespace {
 
 struct VisionFamilySpec {
     Family family;
@@ -133,8 +138,8 @@ static constexpr VisionFamilySpec kVisionSpecs[] = {
       nullptr, nullptr, 0,
       nullptr, nullptr, 1,
       "img_context_token_id", nullptr, nullptr, nullptr,
-      nullptr, nullptr, "processor.image_processor.norm_mean", "preprocessor.norm_mean",
-      "processor.image_processor.norm_std", "preprocessor.norm_std",
+      nullptr, nullptr, nullptr, nullptr,
+      nullptr, nullptr,
       "the container's Nemotron-H Omni processor configuration is inconsistent" },
     { Family::MuseGlimmer, "vision_config.model_type", "muse_glimmer_vision",
       "vision_config.patch_size", nullptr, 0,
@@ -166,6 +171,8 @@ static constexpr VisionFamilySpec kVisionSpecs[] = {
       nullptr, nullptr, "preprocessor.image_mean", nullptr, "preprocessor.image_std", nullptr,
       "the container's preprocessor configuration is inconsistent" },
 };
+
+}  /* namespace */
 
 /* Tencent Hy4-flash (model_type hy_v4_flash): the tower states the geometry, config.json numbers
  * every marker, and the processor configs (HYV4VL's classes) the bands, with the classes' own
@@ -265,10 +272,9 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
     const char* mt  = rad_meta_gets(&m, "model_type", "");
 
     /* Pixtral in Mistral's native release (params.json's `vision_encoder` block, flattened by
-     * meta_from_params_json; NemoChonk's mistrallarge5): mistral_common's ImageEncoder is the
-     * processor (nemochonk-ref spec mtp_vision_io.md §2.6), its geometry tekken.json's `image`
-     * section, which repeats vision_encoder's patch_size / max_image_size / spatial_merge_size.
-     * The placeholder ids are the block's own; the spellings are tekken's. */
+     * meta_from_params_json): mistral_common's ImageEncoder is the processor, its geometry
+     * tekken.json's `image` section, which repeats vision_encoder's patch_size / max_image_size /
+     * spatial_merge_size. The placeholder ids are the block's own; the spellings are tekken's. */
     if (!std::strcmp(rad_meta_gets(&m, "mistral.params_json", ""), "1") &&
         rad_meta_geti(&m, "vision_encoder.hidden_size", 0) > 0) {
         family = Family::Pixtral;
@@ -454,12 +460,10 @@ int VisionConfig::from_meta(const RadModelMeta& m, std::string* why) {
         radio_max_patches   = (int32_t)geti("max_num_patches", 13312);
         radio_max_len       = (int32_t)geti("max_model_len", 16384);
         radio_video_patches = (int32_t)geti("video_target_num_patches", 1024);
-        if (!read_triple(m, "processor.image_processor.norm_mean", mean) &&
-            !read_triple(m, "preprocessor.norm_mean", mean))
-            read_triple(m, "norm_mean", mean);
-        if (!read_triple(m, "processor.image_processor.norm_std", stdv) &&
-            !read_triple(m, "preprocessor.norm_std", stdv))
-            read_triple(m, "norm_std", stdv);
+        read_triple_any(m, { "processor.image_processor.norm_mean", "preprocessor.norm_mean",
+                             "norm_mean" }, mean);
+        read_triple_any(m, { "processor.image_processor.norm_std", "preprocessor.norm_std",
+                             "norm_std" }, stdv);
         fps = 2.0; min_frames = radio_tubelet; max_frames = 128; max_frame_rows = 0;
         const int64_t p2 = (int64_t)patch * patch;
         const int64_t imin = (int64_t)radio_min_patches * p2;
@@ -649,6 +653,44 @@ int VisionConfig::check(std::string* why) const {
             return no("the video frame soft-token budget " + std::to_string(video_soft_tokens) +
                       " is not one of 70, 140, 280, 560, 1120");
     }
+    return RAD_OK;
+}
+
+int VisionConfig::apply_size_flags(const Config& flags, std::string* why) {
+    auto no = [why](const std::string& w) {
+        if (why) *why = w;
+        return RAD_E_INVAL;
+    };
+    const bool image_band = flags.image_min_pixels || flags.image_max_pixels;
+    if (family == Family::MuseGlimmer) {
+        if (image_band || flags.video_min_pixels || flags.video_max_pixels || flags.video_min_frames)
+            return no("this model's processor sizes images and video frames by a token cap, so "
+                      "--image-min/max-pixels, --video-min/max-pixels and --video-min-frames do "
+                      "nothing; use --image-tokens and --video-max-frame-tokens");
+        if (flags.image_tokens) {
+            max_image_tokens = *flags.image_tokens;
+            image_max_pixels = (int64_t)max_image_tokens * factor() * factor();
+        }
+        if (flags.video_max_frame_tokens) max_frame_rows = *flags.video_max_frame_tokens;
+        return RAD_OK;
+    }
+    if (family == Family::Pixtral) {
+        if (image_band || flags.image_tokens)
+            return no("this model's processor fits a picture's longer side to " +
+                      std::to_string(pixtral_longest_edge) + " pixels, so --image-min/max-pixels "
+                      "and --image-tokens do nothing; --mm-max-patches bounds the patches a "
+                      "picture becomes");
+        return RAD_OK;
+    }
+    if (flags.image_tokens)
+        return no("--image-tokens is a token budget, and this model's processor sizes images by "
+                  "pixels (--image-min-pixels, --image-max-pixels)");
+    if (flags.image_min_pixels)       image_min_pixels = *flags.image_min_pixels;
+    if (flags.image_max_pixels)       image_max_pixels = *flags.image_max_pixels;
+    if (flags.video_min_pixels)       video_min_pixels = *flags.video_min_pixels;
+    if (flags.video_max_pixels)       video_max_pixels = *flags.video_max_pixels;
+    if (flags.video_min_frames)       min_frames       = *flags.video_min_frames;
+    if (flags.video_max_frame_tokens) max_frame_rows   = *flags.video_max_frame_tokens;
     return RAD_OK;
 }
 
@@ -881,6 +923,8 @@ static inline uint64_t py_tuple_hash(int64_t a, int64_t b) {
     return acc;
 }
 
+namespace {
+
 /* CPython's set of those pairs, as an 8-slot open table (PySet_MINSIZE) with its probing, and
  * iteration in slot order -- what `list(set(...))` gives, which fixes which of equally-near
  * candidate grids Python's `min` keeps. */
@@ -917,6 +961,8 @@ private:
     struct Slot { bool used = false; int64_t h = 0, w = 0; };
     Slot slots_[8];
 };
+
+}  /* namespace */
 
 /* MuseGlimmer{Image,Video}Processor.smart_resize, in Python's doubles: the ideal merged-token
  * sides are capped to the token budget by area, then the whole grids at their floor and ceiling
@@ -1105,6 +1151,8 @@ static bool mm_use_avx2() {
 }
 
 #if defined(RAD_MM_HAVE_AVX2)
+namespace {
+
 #define RAD_MM_AVX2 __attribute__((target("avx2")))
 #define RAD_MM_INLINE_AVX2 __attribute__((target("avx2"), always_inline)) inline
 #define RAD_MM_EXTRACT16(v) _mm256_extracti128_si256((v), 1)
@@ -1241,6 +1289,13 @@ RAD_MM_AVX2 void patch_row(const uint8_t* row, uint16_t* dst, int32_t P, size_t 
         for (int32_t x = (P / 8) * 8; x < P; ++x)
             dst[(size_t)ch * chstride + x] = lut[ch * 256 + row[(size_t)x * 3 + ch]];
 }
+
+void build_norm_lut32(const uint16_t lut[3][256], uint32_t lut32[3 * 256]) {
+    for (int ch = 0; ch < 3; ++ch)
+        for (int v = 0; v < 256; ++v) lut32[ch * 256 + v] = lut[ch][v];
+}
+
+}  /* namespace */
 #endif  /* RAD_MM_HAVE_AVX2 */
 
 /* One pass over an axis. `horizontal` reads rows [y0, y0 + rows) of `src` and writes w columns;
@@ -1255,30 +1310,16 @@ static void run_rows(int32_t rows, const std::function<void(int32_t)>& row) {
     row_pool_run(rows, 8, [&row](int64_t y) { row((int32_t)y); });
 }
 
-static void pass_horizontal(const Frame& src, int32_t y0, int32_t rows, int32_t w,
-                            const std::vector<int32_t>& bh, const std::vector<int32_t>& kh,
-                            int32_t ksh, int prec, Frame* out) {
+namespace {
+
+void pass_horizontal(const Frame& src, int32_t y0, int32_t rows, int32_t w,
+                     const std::vector<int32_t>& bh, const std::vector<int32_t>& kh,
+                     int32_t ksh, int prec, int32_t ngroups, const std::vector<int32_t>& plans,
+                     Frame* out) {
     out->w = w;
     out->h = rows;
-    out->rgb.assign((size_t)w * (size_t)rows * 3, 0);
-    const bool simd = mm_use_avx2();
-    const int32_t ngroups = simd ? w / 8 : 0;
-    std::vector<int32_t> plans;
-    if (ngroups) {
-        plans.resize((size_t)ngroups * (size_t)ksh * 24);
-        for (int32_t g = 0; g < ngroups; ++g)
-            for (int32_t t = 0; t < ksh; ++t) {
-                int32_t* p = plans.data() + ((size_t)g * (size_t)ksh + (size_t)t) * 24;
-                for (int32_t j = 0; j < 8; ++j) {
-                    const int32_t xx = g * 8 + j;
-                    const int32_t xmin = bh[(size_t)xx * 2], xmax = bh[(size_t)xx * 2 + 1];
-                    const bool on = t < xmax;
-                    p[j] = on ? (xmin + t) * 3 : 0;
-                    p[8 + j] = on ? kh[(size_t)xx * (size_t)ksh + (size_t)t] : 0;
-                    p[16 + j] = on ? -1 : 0;
-                }
-            }
-    }
+    out->rgb.resize((size_t)w * (size_t)rows * 3);
+    (void)plans;
     auto scalar_row = [&](const uint8_t* row, uint8_t* o, int32_t x0) {
         for (int32_t xx = x0; xx < w; ++xx) {
             const int32_t xmin = bh[(size_t)xx * 2], xmax = bh[(size_t)xx * 2 + 1];
@@ -1308,13 +1349,12 @@ static void pass_horizontal(const Frame& src, int32_t y0, int32_t rows, int32_t 
     });
 }
 
-static void pass_vertical(const Frame& src, int32_t shift, int32_t h,
-                          const std::vector<int32_t>& bv, const std::vector<int32_t>& kv,
-                          int32_t ksv, int prec, Frame* out) {
+void pass_vertical(const Frame& src, int32_t shift, int32_t h,
+                   const std::vector<int32_t>& bv, const std::vector<int32_t>& kv,
+                   int32_t ksv, int prec, bool simd, Frame* out) {
     out->w = src.w;
     out->h = h;
-    out->rgb.assign((size_t)src.w * (size_t)h * 3, 0);
-    const bool simd = mm_use_avx2();
+    out->rgb.resize((size_t)src.w * (size_t)h * 3);
     run_rows(h, [&](int32_t yy) {
         const int32_t ymin = bv[(size_t)yy * 2] - shift, ymax = bv[(size_t)yy * 2 + 1];
         const int32_t* k = kv.data() + (size_t)yy * (size_t)ksv;
@@ -1338,41 +1378,107 @@ static void pass_vertical(const Frame& src, int32_t shift, int32_t h,
     });
 }
 
+/* Reusable fixed-point filter plan and intermediate buffer so multi-frame video resizes build
+ * axis coefficients and AVX2 gather tables once per distinct frame geometry. */
+struct ResizePlan {
+    int32_t iw = 0, ih = 0, ow = 0, oh = 0;
+    bool    torch = false;
+    double (*filter)(double) = nullptr;
+    double  support_scale = 0.0;
+    bool    built_simd = false;
+    bool    need_h = false, need_v = false, horizontal_first = true;
+    int     ph = kPrec, pv = kPrec;
+    int32_t ksh = 0, ksv = 0, ngroups = 0;
+    std::vector<int32_t> bh, kh, bv, kv, plans;
+    Frame   tmp;
+
+    void prepare(int32_t in_w, int32_t in_h, int32_t w, int32_t h, bool use_torch,
+                 double (*fn)(double), double sup) {
+        const bool simd = mm_use_avx2();
+        if (iw == in_w && ih == in_h && ow == w && oh == h && torch == use_torch &&
+            filter == fn && support_scale == sup && built_simd == simd)
+            return;
+        iw = in_w; ih = in_h; ow = w; oh = h;
+        torch = use_torch; filter = fn; support_scale = sup; built_simd = simd;
+        need_h = w != in_w;
+        need_v = h != in_h;
+        /* Pillow's pass order (libImaging/Resample.c): vertical first when the height shrinks and
+         * by more than twice what the width does, so the horizontal pass runs over fewer rows. The
+         * intermediate is eight bits, so the order changes the picture: both are the reference's.
+         * torchvision's on a uint8 tensor (ATen's CPU kernel) is horizontal first at every size. */
+        horizontal_first =
+            use_torch || !((int64_t)in_h - h > 0 && (int64_t)in_h - h > 2 * ((int64_t)in_w - w));
+        if (need_h) {
+            ksh = coeffs(in_w, w, &bh, &kh, use_torch, &ph, fn, sup);
+            ngroups = simd ? w / 8 : 0;
+            if (ngroups) {
+                plans.resize((size_t)ngroups * (size_t)ksh * 24);
+                for (int32_t g = 0; g < ngroups; ++g)
+                    for (int32_t t = 0; t < ksh; ++t) {
+                        int32_t* p = plans.data() + ((size_t)g * (size_t)ksh + (size_t)t) * 24;
+                        for (int32_t j = 0; j < 8; ++j) {
+                            const int32_t xx = g * 8 + j;
+                            const int32_t xmin = bh[(size_t)xx * 2], xmax = bh[(size_t)xx * 2 + 1];
+                            const bool on = t < xmax;
+                            p[j] = on ? (xmin + t) * 3 : 0;
+                            p[8 + j] = on ? kh[(size_t)xx * (size_t)ksh + (size_t)t] : 0;
+                            p[16 + j] = on ? -1 : 0;
+                        }
+                    }
+            } else {
+                plans.clear();
+            }
+        } else {
+            ksh = 0;
+            ngroups = 0;
+        }
+        if (need_v) ksv = coeffs(in_h, h, &bv, &kv, use_torch, &pv, fn, sup);
+        else ksv = 0;
+    }
+
+    void run(const Frame& in, int32_t w, int32_t h, Frame* out, bool use_torch,
+             double (*fn)(double) = bicubic, double sup = 2.0) {
+        if (!out) return;
+        if (out == &in) {
+            Frame copy;
+            run(in, w, h, &copy, use_torch, fn, sup);
+            *out = std::move(copy);
+            return;
+        }
+        if (in.w <= 0 || in.h <= 0 || w <= 0 || h <= 0 ||
+            in.rgb.size() < (size_t)in.w * (size_t)in.h * 3) {
+            out->w = 0; out->h = 0; out->rgb.clear();
+            return;
+        }
+        if (in.w == w && in.h == h) { *out = in; return; }
+        prepare(in.w, in.h, w, h, use_torch, fn, sup);
+        if (need_h && need_v) {
+            if (horizontal_first) {
+                /* Only the source rows the vertical pass reads are resampled horizontally. */
+                const int32_t y0 = bv[0];
+                const int32_t rows = bv[(size_t)h * 2 - 2] + bv[(size_t)h * 2 - 1] - y0;
+                pass_horizontal(in, y0, rows, w, bh, kh, ksh, ph, ngroups, plans, &tmp);
+                pass_vertical(tmp, y0, h, bv, kv, ksv, pv, built_simd, out);
+            } else {
+                pass_vertical(in, 0, h, bv, kv, ksv, pv, built_simd, &tmp);
+                pass_horizontal(tmp, 0, h, w, bh, kh, ksh, ph, ngroups, plans, out);
+            }
+            return;
+        }
+        if (need_h) {
+            pass_horizontal(in, 0, in.h, w, bh, kh, ksh, ph, ngroups, plans, out);
+            return;
+        }
+        pass_vertical(in, 0, h, bv, kv, ksv, pv, built_simd, out);
+    }
+};
+
+}  /* namespace */
+
 static void resize_bicubic_impl(const Frame& in, int32_t w, int32_t h, Frame* out, bool torch,
                                 double (*filter)(double) = bicubic, double support_scale = 2.0) {
-    if (in.w == w && in.h == h) { *out = in; return; }
-    std::vector<int32_t> bh, kh, bv, kv;
-    int ph = kPrec, pv = kPrec;
-    const int ksh = coeffs(in.w, w, &bh, &kh, torch, &ph, filter, support_scale);
-    const int ksv = coeffs(in.h, h, &bv, &kv, torch, &pv, filter, support_scale);
-    const bool need_h = w != in.w, need_v = h != in.h;
-
-    /* Pillow's pass order (libImaging/Resample.c): vertical first when the height shrinks and by
-     * more than twice what the width does, so the horizontal pass runs over fewer rows. The
-     * intermediate is eight bits, so the order changes the picture: both are the reference's.
-     * torchvision's on a uint8 tensor (ATen's CPU kernel) is horizontal first at every size. */
-    const bool horizontal_first =
-        torch || !((int64_t)in.h - h > 0 && (int64_t)in.h - h > 2 * ((int64_t)in.w - w));
-
-    Frame tmp;
-    if (need_h && need_v) {
-        if (horizontal_first) {
-            /* Only the source rows the vertical pass reads are resampled horizontally. */
-            const int32_t y0 = bv[0];
-            const int32_t rows = bv[(size_t)h * 2 - 2] + bv[(size_t)h * 2 - 1] - y0;
-            pass_horizontal(in, y0, rows, w, bh, kh, ksh, ph, &tmp);
-            pass_vertical(tmp, y0, h, bv, kv, ksv, pv, out);
-        } else {
-            pass_vertical(in, 0, h, bv, kv, ksv, pv, &tmp);
-            pass_horizontal(tmp, 0, h, w, bh, kh, ksh, ph, out);
-        }
-        return;
-    }
-    if (need_h) {
-        pass_horizontal(in, 0, in.h, w, bh, kh, ksh, ph, out);
-        return;
-    }
-    pass_vertical(in, 0, h, bv, kv, ksv, pv, out);
+    ResizePlan plan;
+    plan.run(in, w, h, out, torch, filter, support_scale);
 }
 
 void resize_bicubic(const Frame& in, int32_t w, int32_t h, Frame* out) {
@@ -1482,57 +1588,102 @@ AaTaps aa_taps_f32(int32_t in, int32_t out) {
     }
     return t;
 }
+template <class T>
+void aa_horiz_pass(const T* src, int32_t sw, int32_t sh, int32_t w, const AaTaps& t,
+                   std::vector<float>* dst) {
+    dst->resize((size_t)w * (size_t)sh * 3);
+    float* d = dst->data();
+    run_rows(sh, [&](int32_t y) {
+        const T* srow = src + (size_t)y * (size_t)sw * 3;
+        float* drow = d + (size_t)y * (size_t)w * 3;
+        for (int32_t x = 0; x < w; ++x) {
+            const float* wt = &t.w[(size_t)x * (size_t)t.width];
+            const int32_t lo = t.lo[(size_t)x], n = t.n[(size_t)x];
+            const T* p = srow + (size_t)lo * 3;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+            for (int32_t j = 0; j < n; ++j) {
+                const float wj = wt[j];
+                a0 += (float)p[(size_t)j * 3 + 0] * wj;
+                a1 += (float)p[(size_t)j * 3 + 1] * wj;
+                a2 += (float)p[(size_t)j * 3 + 2] * wj;
+            }
+            drow[(size_t)x * 3 + 0] = a0;
+            drow[(size_t)x * 3 + 1] = a1;
+            drow[(size_t)x * 3 + 2] = a2;
+        }
+    });
+}
+
+template <class T>
+void aa_vert_pass(const T* src, int32_t sw, int32_t h, const AaTaps& t, std::vector<float>* dst) {
+    dst->resize((size_t)sw * (size_t)h * 3);
+    float* d = dst->data();
+    run_rows(h, [&](int32_t y) {
+        const float* wt = &t.w[(size_t)y * (size_t)t.width];
+        const int32_t lo = t.lo[(size_t)y], n = t.n[(size_t)y];
+        float* drow = d + (size_t)y * (size_t)sw * 3;
+        for (int32_t x = 0; x < sw; ++x) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+            for (int32_t j = 0; j < n; ++j) {
+                const float wj = wt[j];
+                const T* p = src + ((size_t)(lo + j) * (size_t)sw + (size_t)x) * 3;
+                a0 += (float)p[0] * wj;
+                a1 += (float)p[1] * wj;
+                a2 += (float)p[2] * wj;
+            }
+            drow[(size_t)x * 3 + 0] = a0;
+            drow[(size_t)x * 3 + 1] = a1;
+            drow[(size_t)x * 3 + 2] = a2;
+        }
+    });
+}
+
+struct AaResizePlan {
+    int32_t iw = 0, ih = 0, ow = 0, oh = 0;
+    AaTaps tx, ty;
+    std::vector<float> mid;
+
+    void run(const Frame& in, int32_t w, int32_t h, std::vector<float>* out) {
+        if (!out) return;
+        if (w <= 0 || h <= 0 || in.w <= 0 || in.h <= 0 ||
+            in.rgb.size() < (size_t)in.w * (size_t)in.h * 3) {
+            out->clear();
+            return;
+        }
+        if (w == in.w && h == in.h) {
+            const size_t n = (size_t)in.w * (size_t)in.h * 3;
+            out->resize(n);
+            for (size_t i = 0; i < n; ++i) (*out)[i] = (float)in.rgb[i];
+            return;
+        }
+        if (iw != in.w || ih != in.h || ow != w || oh != h) {
+            iw = in.w; ih = in.h; ow = w; oh = h;
+            if (w != in.w) tx = aa_taps_f32(in.w, w);
+            if (h != in.h) ty = aa_taps_f32(in.h, h);
+        }
+        /* Pick whichever axis order yields the smaller intermediate buffer so extreme aspect
+         * ratios cannot blow up memory; fuse uint8->float directly into the first pass. */
+        const bool horiz_first = (int64_t)w * in.h <= (int64_t)in.w * h;
+        if (w != in.w && h != in.h) {
+            if (horiz_first) {
+                aa_horiz_pass(in.rgb.data(), in.w, in.h, w, tx, &mid);
+                aa_vert_pass(mid.data(), w, h, ty, out);
+            } else {
+                aa_vert_pass(in.rgb.data(), in.w, h, ty, &mid);
+                aa_horiz_pass(mid.data(), in.w, h, w, tx, out);
+            }
+        } else if (w != in.w) {
+            aa_horiz_pass(in.rgb.data(), in.w, in.h, w, tx, out);
+        } else {
+            aa_vert_pass(in.rgb.data(), in.w, h, ty, out);
+        }
+    }
+};
 }  /* namespace */
 
 void resize_bicubic_aa_f32(const Frame& in, int32_t w, int32_t h, std::vector<float>* out) {
-    if (w <= 0 || h <= 0 || in.w <= 0 || in.h <= 0) { out->clear(); return; }
-    std::vector<float> src((size_t)in.w * in.h * 3);
-    for (size_t i = 0; i < src.size(); ++i) src[i] = (float)in.rgb[i];
-    /* Pick whichever axis order yields the smaller intermediate buffer so extreme aspect ratios
-     * cannot blow up memory; a side that keeps its size is skipped (its taps are the identity). */
-    const bool horiz_first = (int64_t)w * in.h <= (int64_t)in.w * h;
-    std::vector<float> mid;
-    const std::vector<float>* cur = &src;
-    int32_t cw = in.w, ch = in.h;
-    auto do_horiz = [&](std::vector<float>* dst) {
-        const AaTaps t = aa_taps_f32(cw, w);
-        dst->assign((size_t)w * ch * 3, 0.0f);
-        for (int32_t y = 0; y < ch; ++y)
-            for (int32_t x = 0; x < w; ++x)
-                for (int c = 0; c < 3; ++c) {
-                    float acc = 0.0f;
-                    const float* wt = &t.w[(size_t)x * t.width];
-                    for (int32_t j = 0; j < t.n[(size_t)x]; ++j)
-                        acc += (*cur)[((size_t)y * cw + t.lo[(size_t)x] + j) * 3 + c] * wt[j];
-                    (*dst)[((size_t)y * w + x) * 3 + c] = acc;
-                }
-        cur = dst;
-        cw = w;
-    };
-    auto do_vert = [&](std::vector<float>* dst) {
-        const AaTaps t = aa_taps_f32(ch, h);
-        dst->assign((size_t)cw * h * 3, 0.0f);
-        for (int32_t y = 0; y < h; ++y) {
-            const float* wt = &t.w[(size_t)y * t.width];
-            for (int32_t x = 0; x < cw; ++x)
-                for (int c = 0; c < 3; ++c) {
-                    float acc = 0.0f;
-                    for (int32_t j = 0; j < t.n[(size_t)y]; ++j)
-                        acc += (*cur)[((size_t)(t.lo[(size_t)y] + j) * cw + x) * 3 + c] * wt[j];
-                    (*dst)[((size_t)y * cw + x) * 3 + c] = acc;
-                }
-        }
-        cur = dst;
-        ch = h;
-    };
-    if (horiz_first) {
-        if (w != in.w) do_horiz(h != in.h ? &mid : out);
-        if (h != in.h) do_vert(out);
-    } else {
-        if (h != in.h) do_vert(w != in.w ? &mid : out);
-        if (w != in.w) do_horiz(out);
-    }
-    if (cur != out) *out = *cur;
+    AaResizePlan plan;
+    plan.run(in, w, h, out);
 }
 
 void cap_area(const Frame& in, int64_t max_pixels, Frame* out) {
@@ -1555,9 +1706,19 @@ void content_key(const Item& it, uint64_t* hi, uint64_t* lo) {
                                                (uint64_t)it.grid_h << 21 ^ (uint64_t)it.grid_w);
     uint64_t b = 0xbb67ae8584caa73bull ^
                  mix64(it.kind == Kind::Image ? 1u : it.kind == Kind::Video ? 2u : 3u);
+    /* Include validity, chunking, prefix, layout flags, and segment separator metadata so items
+     * with identical padded pixel buffers but different encoder masks never collide in the cache. */
+    a = mix64(a ^ ((uint64_t)(uint32_t)it.valid << 32 | (uint32_t)it.chunk_staged));
+    b = mix64(b ^ ((uint64_t)(uint32_t)it.chunk_read << 32 | (uint32_t)it.seg_prefix));
+    const uint64_t flags = (it.patch_raster ? 1ull : 0ull) | (it.prefix_at_origin ? 2ull : 0ull) |
+                           (it.rope_1d ? 4ull : 0ull);
+    a = mix64(a ^ flags);
+    b = mix64(b ^ ((uint64_t)(uint32_t)it.rows_h << 32 | (uint32_t)it.rows_w));
     /* The tiling: the same patches cut into different segments are different encoder inputs. */
-    for (const Item::Segment& sg : it.segments)
+    for (const Item::Segment& sg : it.segments) {
         a = mix64(a ^ ((uint64_t)(uint32_t)sg.h << 32 | (uint32_t)sg.w)) + (uint64_t)sg.patch0;
+        b = mix64(b ^ ((uint64_t)sg.patch0 << 1 | (sg.sep ? 1ull : 0ull)));
+    }
     const uint8_t* p = reinterpret_cast<const uint8_t*>(it.pixels.data());
     const size_t n = it.pixels.size() * sizeof(uint16_t);
     /* The pixels' whole 64-byte stripes through eight independent lanes (util/simd.h, XXH3's
@@ -1614,26 +1775,47 @@ void patchify(const VisionConfig& c, const std::vector<const Frame*>& frames, It
     const int gh = it->grid_h, gw = it->grid_w;
     uint16_t lut[3][256];
     build_norm_lut(c, lut);
+    const bool simd = mm_use_avx2();
+#ifdef RAD_MM_HAVE_AVX2
+    uint32_t lut32[3 * 256];
+    if (simd) build_norm_lut32(lut, lut32);
+#endif
 
     const int64_t dim = it->patch_dim;
+    const int32_t bmh = gh / M, bmw = gw / M;
+    const size_t chstride = (size_t)T * (size_t)P * (size_t)P;
     it->pixels.assign((size_t)it->n_patch * (size_t)dim, 0);
-    uint16_t* dst = it->pixels.data();
-    for (int g = 0; g < it->grid_t; ++g)
-        for (int bh = 0; bh < gh / M; ++bh)
-            for (int bw = 0; bw < gw / M; ++bw)
-                for (int mh = 0; mh < M; ++mh)
-                    for (int mw = 0; mw < M; ++mw) {
-                        const int py0 = (bh * M + mh) * P, px0 = (bw * M + mw) * P;
-                        for (int ch = 0; ch < 3; ++ch)
-                            for (int t = 0; t < T; ++t) {
-                                const Frame& f = *frames[(size_t)(g * T + t)];
-                                for (int y = 0; y < P; ++y) {
-                                    const uint8_t* row = f.rgb.data() +
-                                        ((size_t)(py0 + y) * f.w + px0) * 3 + ch;
-                                    for (int x = 0; x < P; ++x) *dst++ = lut[ch][row[x * 3]];
-                                }
+    run_rows(it->grid_t * bmh, [&](int32_t ridx) {
+        const int g = ridx / bmh, bh = ridx % bmh;
+        uint16_t* dst = it->pixels.data() +
+            (size_t)ridx * (size_t)bmw * (size_t)(M * M) * (size_t)dim;
+        for (int bw = 0; bw < bmw; ++bw)
+            for (int mh = 0; mh < M; ++mh)
+                for (int mw = 0; mw < M; ++mw) {
+                    const int py0 = (bh * M + mh) * P, px0 = (bw * M + mw) * P;
+                    for (int t = 0; t < T; ++t) {
+                        const Frame& f = *frames[(size_t)(g * T + t)];
+                        for (int y = 0; y < P; ++y) {
+                            const uint8_t* row = f.rgb.data() +
+                                ((size_t)(py0 + y) * (size_t)f.w + (size_t)px0) * 3;
+                            uint16_t* o = dst + ((size_t)t * (size_t)P + (size_t)y) * (size_t)P;
+#ifdef RAD_MM_HAVE_AVX2
+                            if (simd) {
+                                patch_row(row, o, P, chstride, lut32, &lut[0][0]);
+                                continue;
                             }
+#endif
+                            (void)simd;
+                            for (int ch = 0; ch < 3; ++ch) {
+                                const uint8_t* r = row + (size_t)ch;
+                                uint16_t* q = o + (size_t)ch * chstride;
+                                for (int x = 0; x < P; ++x) q[x] = lut[ch][r[(size_t)x * 3]];
+                            }
+                        }
                     }
+                    dst += dim;
+                }
+    });
 }
 
 /* Muse Glimmer's patch rows, in raster order like the reference's processor emits them (row by
@@ -1646,28 +1828,49 @@ void patchify(const VisionConfig& c, const std::vector<const Frame*>& frames, It
  * rounded to bf16.
  */
 void patchify_muse(const VisionConfig& c, const std::vector<const Frame*>& frames, Item* it) {
-    const int P = c.patch, T = c.temporal, M = c.merge;
+    const int P = c.patch, T = c.temporal;
     const int gh = it->grid_h, gw = it->grid_w;
     uint16_t lut[3][256];
     build_norm_lut(c, lut);
+    const bool simd = mm_use_avx2();
+#ifdef RAD_MM_HAVE_AVX2
+    uint32_t lut32[3 * 256];
+    if (simd) build_norm_lut32(lut, lut32);
+#endif
     const int64_t dim = it->patch_dim;
+    const size_t pp = (size_t)P * (size_t)P;
     it->pixels.assign((size_t)it->n_patch * (size_t)dim, 0);
     it->patch_raster = true;
-    uint16_t* dst = it->pixels.data();
-    for (int g = 0; g < it->grid_t; ++g)
-        for (int y = 0; y < gh; ++y)
-            for (int x = 0; x < gw; ++x) {
-                const int py0 = y * P, px0 = x * P;
-                for (int t = 0; t < T; ++t) {
-                    const Frame& f = *frames[(size_t)(g * T + t)];
-                    for (int ch = 0; ch < 3; ++ch)
-                        for (int yy = 0; yy < P; ++yy) {
-                            const uint8_t* row = f.rgb.data() +
-                                ((size_t)(py0 + yy) * f.w + px0) * 3 + ch;
-                            for (int xx = 0; xx < P; ++xx) *dst++ = lut[ch][row[xx * 3]];
-                        }
+    run_rows(it->grid_t * gh, [&](int32_t ridx) {
+        const int g = ridx / gh, y = ridx % gh;
+        uint16_t* dst = it->pixels.data() + (size_t)ridx * (size_t)gw * (size_t)dim;
+        const int py0 = y * P;
+        for (int x = 0; x < gw; ++x) {
+            const int px0 = x * P;
+            for (int t = 0; t < T; ++t) {
+                const Frame& f = *frames[(size_t)(g * T + t)];
+                uint16_t* td = dst + (size_t)t * 3 * pp;
+                for (int yy = 0; yy < P; ++yy) {
+                    const uint8_t* row = f.rgb.data() +
+                        ((size_t)(py0 + yy) * (size_t)f.w + (size_t)px0) * 3;
+                    uint16_t* o = td + (size_t)yy * (size_t)P;
+#ifdef RAD_MM_HAVE_AVX2
+                    if (simd) {
+                        patch_row(row, o, P, pp, lut32, &lut[0][0]);
+                        continue;
+                    }
+#endif
+                    (void)simd;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const uint8_t* r = row + (size_t)ch;
+                        uint16_t* q = o + (size_t)ch * pp;
+                        for (int xx = 0; xx < P; ++xx) q[xx] = lut[ch][r[(size_t)xx * 3]];
+                    }
                 }
             }
+            dst += dim;
+        }
+    });
 }
 
 /* Gemma 4's patch rows, in merge-block order like patchify's: each pooling window's patches are
@@ -1690,21 +1893,23 @@ void patchify_gemma4(const VisionConfig& c, const std::vector<const Frame*>& fra
         lut[v] = rad_f32_to_bf16(c.unit_pixels ? p : 2.0f * (p - 0.5f));
     }
     const int64_t dim = it->patch_dim;
+    const int32_t bmh = gh / M, bmw = gw / M;
     it->pixels.assign((size_t)it->n_patch * (size_t)dim, 0);
-    uint16_t* dst = it->pixels.data();
-    for (int g = 0; g < it->grid_t; ++g) {
+    run_rows(it->grid_t * bmh, [&](int32_t ridx) {
+        const int g = ridx / bmh, bh = ridx % bmh;
         const Frame& f = *frames[(size_t)g];
-        for (int bh = 0; bh < gh / M; ++bh)
-            for (int bw = 0; bw < gw / M; ++bw)
-                for (int mh = 0; mh < M; ++mh)
-                    for (int mw = 0; mw < M; ++mw) {
-                        const int py0 = (bh * M + mh) * P, px0 = (bw * M + mw) * P;
-                        for (int y = 0; y < P; ++y) {
-                            const uint8_t* row = f.rgb.data() + ((size_t)(py0 + y) * f.w + px0) * 3;
-                            for (int x = 0; x < 3 * P; ++x) *dst++ = lut[row[x]];
-                        }
+        uint16_t* dst = it->pixels.data() +
+            (size_t)ridx * (size_t)bmw * (size_t)(M * M) * (size_t)dim;
+        for (int bw = 0; bw < bmw; ++bw)
+            for (int mh = 0; mh < M; ++mh)
+                for (int mw = 0; mw < M; ++mw) {
+                    const int py0 = (bh * M + mh) * P, px0 = (bw * M + mw) * P;
+                    for (int y = 0; y < P; ++y) {
+                        const uint8_t* row = f.rgb.data() + ((size_t)(py0 + y) * f.w + px0) * 3;
+                        for (int x = 0; x < 3 * P; ++x) *dst++ = lut[row[x]];
                     }
-    }
+                }
+    });
 }
 
 /* Radio's patch rows (Family::Radio), segment by segment: `n_prefix` zero rows, then the patches
@@ -1719,30 +1924,33 @@ void patchify_radio(const VisionConfig& c, const std::vector<const std::vector<f
     const int P = c.patch, M = c.merge, T = c.radio_tubelet;
     const int gh = it->grid_h, gw = it->grid_w, W = gw * P;
     const int64_t dim = it->patch_dim, pp = 3LL * P * P;
+    const int32_t bmh = gh / M, bmw = gw / M;
+    const int64_t seg_patches = (int64_t)it->seg_prefix + (int64_t)gh * gw;
     it->pixels.assign((size_t)it->n_patch * (size_t)dim, 0);
-    uint16_t* dst = it->pixels.data();
     auto norm = [&](float u, int ch) {
         return rad_f32_to_bf16((u / 255.0f - c.mean[ch]) / c.stdv[ch]);
     };
-    for (int g = 0; g < it->grid_t; ++g) {
-        dst += (size_t)it->seg_prefix * dim;
-        for (int bh = 0; bh < gh / M; ++bh)
-            for (int bw = 0; bw < gw / M; ++bw)
-                for (int mh = 0; mh < M; ++mh)
-                    for (int mw = 0; mw < M; ++mw) {
-                        const int py0 = (bh * M + mh) * P, px0 = (bw * M + mw) * P;
-                        const int nf = video ? T : 1;
-                        uint16_t* o = dst + (video ? 0 : (int64_t)T * pp);
-                        for (int t = 0; t < nf; ++t) {
-                            const std::vector<float>& f = *frames[(size_t)(g * nf + t)];
-                            for (int ch = 0; ch < 3; ++ch)
-                                for (int y = 0; y < P; ++y)
-                                    for (int x = 0; x < P; ++x)
-                                        *o++ = norm(f[((size_t)(py0 + y) * W + px0 + x) * 3 + ch], ch);
-                        }
-                        dst += dim;
+    run_rows(it->grid_t * bmh, [&](int32_t ridx) {
+        const int g = ridx / bmh, bh = ridx % bmh;
+        uint16_t* dst = it->pixels.data() +
+            ((size_t)g * (size_t)seg_patches + (size_t)it->seg_prefix +
+             (size_t)bh * (size_t)bmw * (size_t)(M * M)) * (size_t)dim;
+        const int nf = video ? T : 1;
+        for (int bw = 0; bw < bmw; ++bw)
+            for (int mh = 0; mh < M; ++mh)
+                for (int mw = 0; mw < M; ++mw) {
+                    const int py0 = (bh * M + mh) * P, px0 = (bw * M + mw) * P;
+                    uint16_t* o = dst + (video ? 0 : (int64_t)T * pp);
+                    for (int t = 0; t < nf; ++t) {
+                        const std::vector<float>& f = *frames[(size_t)(g * nf + t)];
+                        for (int ch = 0; ch < 3; ++ch)
+                            for (int y = 0; y < P; ++y)
+                                for (int x = 0; x < P; ++x)
+                                    *o++ = norm(f[((size_t)(py0 + y) * W + px0 + x) * 3 + ch], ch);
                     }
-    }
+                    dst += dim;
+                }
+    });
 }
 
 /* RAD_E_INVAL, with `why` set, when an image of `patches` patches is more than one encoder pass
@@ -1813,6 +2021,9 @@ int Processor::init(const VisionConfig& cfg,
         if (cfg_.tok_image < 0 || cfg_.tok_image != cfg.tok_image || cfg_.tok_break < 0 ||
             cfg_.tok_end < 0)
             return RAD_E_NOTFOUND;
+        /* A picture past one pass is resized to fit it (pixtral_grid), so no picture is larger. */
+        cfg_.image_max_pixels = std::min(cfg_.image_max_pixels,
+                                         cfg.max_patches * cfg.patch * cfg.patch);
         encode_text_ = std::move(encode_text);
         return cfg_.check(nullptr);
     }
@@ -1907,6 +2118,8 @@ int Processor::init(const VisionConfig& cfg,
             (int64_t)cfg_.max_frame_rows * v_per_row > cfg.max_patches)
             return RAD_E_INVAL;
         if (cfg_.max_image_tokens > pass_tok) cfg_.max_image_tokens = (int32_t)pass_tok;
+        cfg_.image_max_pixels = std::min(cfg_.image_max_pixels, (int64_t)cfg_.max_image_tokens *
+                                                                    cfg.factor() * cfg.factor());
         if (cfg_.max_video_patches <= 0)
             cfg_.max_video_patches =
                 (int64_t)((cfg.max_frames + cfg.temporal - 1) / cfg.temporal) *
@@ -1947,9 +2160,10 @@ int Processor::init(const VisionConfig& cfg,
         if (cfg_.tok_image < 0) cfg_.tok_image = token_id(cfg_.image_token);
         if (cfg_.tok_image < 0) return RAD_E_NOTFOUND;
         /* A tile's line and the global view are each one segment, so each must fit one pass. */
+        const int64_t d = cfg.downsample > 0 ? cfg.downsample : cfg.merge;
         const int64_t q = cfg.tile / cfg.patch;
         const int64_t g = std::max(cfg.base_size, cfg.image_size) / cfg.patch;
-        if (q * (q + 4) > cfg.max_patches || g * (g + 4) > cfg.max_patches) return RAD_E_INVAL;
+        if (q * (q + d) > cfg.max_patches || g * (g + d) > cfg.max_patches) return RAD_E_INVAL;
         encode_text_ = std::move(encode_text);
         return RAD_OK;
     }
@@ -2107,9 +2321,11 @@ int Processor::image_lfm2(const Frame& f, std::shared_ptr<Item>* out, std::strin
         it->expand.insert(it->expand.end(), (size_t)gh * gw / (M * M), c.tok_image);
         const size_t at = it->pixels.size();
         it->pixels.resize(at + (size_t)gh * gw * it->patch_dim);
-        uint16_t* dst = it->pixels.data() + at;
-        for (int bh = 0; bh < gh / M; ++bh)
-            for (int bw = 0; bw < gw / M; ++bw)
+        uint16_t* base = it->pixels.data() + at;
+        const int bmh = gh / M, bmw = gw / M;
+        run_rows(bmh, [&](int32_t bh) {
+            uint16_t* dst = base + (size_t)bh * (size_t)bmw * (size_t)(M * M) * (size_t)it->patch_dim;
+            for (int bw = 0; bw < bmw; ++bw)
                 for (int mh = 0; mh < M; ++mh)
                     for (int mw = 0; mw < M; ++mw)
                         for (int y = 0; y < P; ++y) {
@@ -2118,6 +2334,7 @@ int Processor::image_lfm2(const Frame& f, std::shared_ptr<Item>* out, std::strin
                                  x0 + (bw * M + mw) * P) * 3;
                             for (int x = 0; x < 3 * P; ++x) *dst++ = lut[x % 3][row[x]];
                         }
+        });
     };
     if (tiled) {
         Frame big;
@@ -2281,8 +2498,8 @@ int Processor::image_unlimitedocr(const Frame& f, const ImageMode& mode,
         pad_bicubic(f, image_size, image_size, 127, &global);
     }
     const int32_t g = (crop ? base_size : image_size) / P;
-    if ((int64_t)g * (g + 4) > c.max_patches) {
-        if (why) *why = "the global view's " + std::to_string((long long)g * (g + 4)) +
+    if ((int64_t)g * (g + M) > c.max_patches) {
+        if (why) *why = "the global view's " + std::to_string((long long)g * (g + M)) +
                         " patches are more than one encoder pass holds (" +
                         std::to_string(c.max_patches) + ")";
         return RAD_E_INVAL;
@@ -2290,14 +2507,16 @@ int Processor::image_unlimitedocr(const Frame& f, const ImageMode& mode,
 
     /* ToTensor then Normalize, in f32: (u / 255 - mean) / std, rounded to bf16. */
     uint16_t lut[3][256];
-    uint32_t lut32[3 * 256];
     for (int ch = 0; ch < 3; ++ch)
         for (int v = 0; v < 256; ++v) {
             const float p = (float)v / 255.0f;
             lut[ch][v] = rad_f32_to_bf16((p - c.mean[ch]) / c.stdv[ch]);
-            lut32[ch * 256 + v] = lut[ch][v];
         }
     const bool simd = mm_use_avx2();
+#ifdef RAD_MM_HAVE_AVX2
+    uint32_t lut32[3 * 256];
+    if (simd) build_norm_lut32(lut, lut32);
+#endif
 
     auto it = std::make_shared<Item>();
     it->kind = Kind::Image;
@@ -2349,7 +2568,7 @@ int Processor::image_unlimitedocr(const Frame& f, const ImageMode& mode,
         /* A chunk of a line must fit one pass: q rows of q patches a tile, plus the newline
          * column its last chunk holds. */
         int64_t per_row = c.max_patches / q;
-        const int64_t chunk = per_row > 4 ? (per_row - 4) / q : 0;
+        const int64_t chunk = per_row > M ? (per_row - M) / q : 0;
         if (chunk < 1) {
             if (why) *why = "one encoder pass holds no line of " + std::to_string(q) +
                             "-patch tiles (" + std::to_string(c.max_patches) + " patches)";
@@ -2359,10 +2578,10 @@ int Processor::image_unlimitedocr(const Frame& f, const ImageMode& mode,
             for (int32_t c0 = 0; c0 < cols; c0 += (int32_t)chunk) {
                 const int32_t n = std::min<int32_t>((int32_t)chunk, cols - c0);
                 const bool last = c0 + n == cols;
-                append(big, c0 * c.tile, r * c.tile, q, q * n + (last ? 4 : 0), q * n);
+                append(big, c0 * c.tile, r * c.tile, q, q * n + (last ? M : 0), q * n);
             }
     }
-    append(global, 0, 0, g, g + 4, g);
+    append(global, 0, 0, g, g + M, g);
     /* The view separator: one output row, from a grid of exactly one merged cell and no pixels. */
     append(global, 0, 0, M, M, 0, /*sep=*/true);
 
@@ -2407,18 +2626,38 @@ int check_rgb_frame(const VisionConfig& c, const Frame& f, std::shared_ptr<Item>
 }
 
 void pack_raster_patches(const Frame& src, int32_t patch, const uint16_t lut[3][256], Item* it) {
-    const int64_t raw = 3LL * patch * patch, tail = it->patch_dim - raw;
-    it->pixels.assign((size_t)it->n_patch * (size_t)it->patch_dim, 0);
-    auto* dst = it->pixels.data();
-    for (int py = 0; py < it->grid_h; ++py)
+    const int64_t dim = it->patch_dim;
+    const size_t pp = (size_t)patch * (size_t)patch;
+    const bool simd = mm_use_avx2();
+#ifdef RAD_MM_HAVE_AVX2
+    uint32_t lut32[3 * 256];
+    if (simd) build_norm_lut32(lut, lut32);
+#endif
+    it->pixels.assign((size_t)it->n_patch * (size_t)dim, 0);
+    run_rows(it->grid_h, [&](int32_t py) {
+        uint16_t* dst = it->pixels.data() + (size_t)py * (size_t)it->grid_w * (size_t)dim;
         for (int px = 0; px < it->grid_w; ++px) {
-            for (int ch = 0; ch < 3; ++ch)
-                for (int y = 0; y < patch; ++y)
-                    for (int x = 0; x < patch; ++x)
-                        *dst++ = lut[ch][src.rgb[
-                            ((size_t)(py * patch + y) * src.w + px * patch + x) * 3 + ch]];
-            dst += tail;
+            const int32_t py0 = py * patch, px0 = px * patch;
+            for (int y = 0; y < patch; ++y) {
+                const uint8_t* row = src.rgb.data() +
+                    ((size_t)(py0 + y) * (size_t)src.w + (size_t)px0) * 3;
+                uint16_t* o = dst + (size_t)y * (size_t)patch;
+#ifdef RAD_MM_HAVE_AVX2
+                if (simd) {
+                    patch_row(row, o, patch, pp, lut32, &lut[0][0]);
+                    continue;
+                }
+#endif
+                (void)simd;
+                for (int ch = 0; ch < 3; ++ch) {
+                    const uint8_t* r = row + (size_t)ch;
+                    uint16_t* q = o + (size_t)ch * pp;
+                    for (int x = 0; x < patch; ++x) q[x] = lut[ch][r[(size_t)x * 3]];
+                }
+            }
+            dst += dim;
         }
+    });
 }
 
 int pad_video_frames(const Video& v, int32_t temporal, std::vector<const Frame*>* frames,
@@ -2451,6 +2690,18 @@ int push_video_seg(const std::function<std::vector<int32_t>(const std::string&)>
     it->expand.insert(it->expand.end(), (size_t)it->seg_rows, tok_pad);
     if (tok_post >= 0) it->expand.push_back(tok_post);
     return RAD_OK;
+}
+
+void finish_pixtral_tokens(const VisionConfig& c, Item* it) {
+    it->seg_at.push_back(0);
+    for (int y = 0; y < it->rows_h; ++y) {
+        for (int x = 0; x < it->rows_w; ++x) {
+            it->row_tokens.push_back((int32_t)it->expand.size());
+            it->expand.push_back(c.tok_image);
+        }
+        it->expand.push_back(y + 1 == it->rows_h ? c.tok_end : c.tok_break);
+    }
+    content_key(*it, &it->key_hi, &it->key_lo);
 }
 
 }  /* namespace */
@@ -2486,6 +2737,24 @@ int Processor::image_glm5next(const Frame& f, std::shared_ptr<Item>* out, std::s
     return RAD_OK;
 }
 
+/* A Pixtral picture's sides in pixels: `shrink(edge)` sets *h and *w to the picture under the
+ * reference's rule at that longest edge, and both are then ceiled to patch * merge. The edge is the
+ * reference's own, stepped down only for a picture whose patches would not fit one encoder pass. */
+template <class Shrink>
+static int pixtral_grid(const VisionConfig& c, int64_t* h, int64_t* w, std::string* why,
+                        Shrink shrink) {
+    const int64_t factor = c.factor();
+    for (int64_t edge = c.pixtral_longest_edge; edge >= factor; edge -= factor) {
+        shrink(edge);
+        *h = ((*h + factor - 1) / factor) * factor;
+        *w = ((*w + factor - 1) / factor) * factor;
+        if (*h <= 0 || *w <= 0) break;
+        if ((*h / c.patch) * (*w / c.patch) <= c.max_patches) return RAD_OK;
+    }
+    if (why) *why = "Pixtral image is empty after resize or exceeds one encoder pass";
+    return RAD_E_INVAL;
+}
+
 /* The official PIL processor: cap the longest edge without enlarging, floor the aspect-ratio
  * resize, then ceil both sides to patch * merge. Patch rows are raster order, (channel, y, x).
  * The merger needs that order; merge-block ordering here would silently rotate the wrong grid. */
@@ -2493,20 +2762,16 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
     const VisionConfig& c = cfg_;
     RAD_TRY(check_rgb_frame(c, f, out, "Pixtral", why));
     if (c.pixtral_mistral_common) return image_pixtral_mistral(f, out, why);
-    const double ratio =
-        std::max((double)f.h / c.pixtral_longest_edge, (double)f.w / c.pixtral_longest_edge);
-    int64_t h = f.h, w = f.w;
-    if (ratio > 1) {
-        h = (int64_t)std::floor(h / ratio);
-        w = (int64_t)std::floor(w / ratio);
-    }
-    const int64_t factor = c.factor();
-    h = ((h + factor - 1) / factor) * factor;
-    w = ((w + factor - 1) / factor) * factor;
-    if (h <= 0 || w <= 0 || (h / c.patch) * (w / c.patch) > c.max_patches) {
-        if (why) *why = "Pixtral image is empty after resize or exceeds one encoder pass";
-        return RAD_E_INVAL;
-    }
+    int64_t h = 0, w = 0;
+    RAD_TRY(pixtral_grid(c, &h, &w, why, [&](int64_t edge) {
+        h = f.h;
+        w = f.w;
+        const double ratio = std::max((double)h / edge, (double)w / edge);
+        if (ratio > 1) {
+            h = (int64_t)std::floor(h / ratio);
+            w = (int64_t)std::floor(w / ratio);
+        }
+    }));
     Frame resized;
     resize_bicubic(f, (int32_t)w, (int32_t)h, &resized);
     auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch),
@@ -2518,15 +2783,7 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
             lut[ch][v] = rad_f32_to_bf16((scaled - c.mean[ch]) / c.stdv[ch]);
         }
     pack_raster_patches(resized, c.patch, lut, it.get());
-    it->seg_at.push_back(0);
-    for (int y = 0; y < it->rows_h; ++y) {
-        for (int x = 0; x < it->rows_w; ++x) {
-            it->row_tokens.push_back((int32_t)it->expand.size());
-            it->expand.push_back(c.tok_image);
-        }
-        it->expand.push_back(y + 1 == it->rows_h ? c.tok_end : c.tok_break);
-    }
-    content_key(*it, &it->key_hi, &it->key_lo);
+    finish_pixtral_tokens(c, it.get());
     *out = std::move(it);
     return RAD_OK;
 }
@@ -2539,8 +2796,14 @@ int Processor::image_pixtral(const Frame& f, std::shared_ptr<Item>* out, std::st
  * (sx + 1) / scale wrapped into [0, 1), edges clamped). Float arithmetic in OpenCV's order, so
  * the result matches to float rounding. `out` is [dh, dw, 3]. */
 void resize_area_cv(const Frame& src, int32_t dw, int32_t dh, std::vector<float>* out) {
+    if (!out) return;
     const int32_t sw = src.w, sh = src.h;
-    out->assign((size_t)dw * dh * 3, 0.0f);
+    if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+        src.rgb.size() < (size_t)sw * (size_t)sh * 3) {
+        out->clear();
+        return;
+    }
+    out->assign((size_t)dw * (size_t)dh * 3, 0.0f);
     float* d = out->data();
     auto S = [&](int64_t y, int64_t x, int c) {
         return (float)src.rgb[((size_t)y * sw + (size_t)x) * 3 + c];
@@ -2557,15 +2820,24 @@ void resize_area_cv(const Frame& src, int32_t dw, int32_t dh, std::vector<float>
     if (scale_x >= 1 && scale_y >= 1) {
         if (fast) {
             const float k = 1.f / (float)(iscale_x * iscale_y);
-            for (int32_t y = 0; y < dh; ++y)
-                for (int32_t x = 0; x < dw; ++x)
-                    for (int c = 0; c < 3; ++c) {
-                        float sum = 0;
-                        for (int sy = 0; sy < iscale_y; ++sy)
-                            for (int sx = 0; sx < iscale_x; ++sx)
-                                sum += S((int64_t)y * iscale_y + sy, (int64_t)x * iscale_x + sx, c);
-                        d[((size_t)y * dw + x) * 3 + c] = sum * k;
-                    }
+            run_rows(dh, [&](int32_t y) {
+                for (int32_t x = 0; x < dw; ++x) {
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+                    for (int sy = 0; sy < iscale_y; ++sy)
+                        for (int sx = 0; sx < iscale_x; ++sx) {
+                            const uint8_t* p = src.rgb.data() +
+                                (((size_t)y * (size_t)iscale_y + (size_t)sy) * (size_t)sw +
+                                 (size_t)x * (size_t)iscale_x + (size_t)sx) * 3;
+                            s0 += (float)p[0];
+                            s1 += (float)p[1];
+                            s2 += (float)p[2];
+                        }
+                    float* o = d + ((size_t)y * (size_t)dw + (size_t)x) * 3;
+                    o[0] = s0 * k;
+                    o[1] = s1 * k;
+                    o[2] = s2 * k;
+                }
+            });
             return;
         }
         struct Tab { int di, si; float alpha; };
@@ -2624,18 +2896,35 @@ void resize_area_cv(const Frame& src, int32_t dw, int32_t dh, std::vector<float>
         for (int32_t x = 0; x < dw; ++x) {
             const int sx = xo[(size_t)x];
             const float a1 = xf[(size_t)x], a0 = 1.f - a1;
-            for (int c = 0; c < 3; ++c)
-                r[(size_t)x * 3 + c] = sx + 1 < sw ? S(sy, sx, c) * a0 + S(sy, sx + 1, c) * a1
-                                                   : S(sy, sx, c) * a0;
+            const uint8_t* p0 = src.rgb.data() + ((size_t)sy * (size_t)sw + (size_t)sx) * 3;
+            if (sx + 1 < sw) {
+                for (int c = 0; c < 3; ++c)
+                    r[(size_t)x * 3 + c] = (float)p0[c] * a0 + (float)p0[3 + c] * a1;
+            } else {
+                for (int c = 0; c < 3; ++c)
+                    r[(size_t)x * 3 + c] = (float)p0[c] * a0;
+            }
         }
     };
+    int cur0 = -1, cur1 = -1;
     for (int32_t y = 0; y < dh; ++y) {
-        const int sy = yo[(size_t)y];
+        const int sy0 = std::min(yo[(size_t)y], sh - 1);
+        const int sy1 = std::min(sy0 + 1, sh - 1);
+        if (sy0 != cur0) {
+            if (sy0 == cur1) { std::swap(r0, r1); std::swap(cur0, cur1); }
+            else { hrow(sy0, r0); cur0 = sy0; }
+        }
         const float b1 = yf[(size_t)y], b0 = 1.f - b1;
-        hrow(std::min(sy, sh - 1), r0);
-        hrow(std::min(sy + 1, sh - 1), r1);
-        for (size_t i = 0; i < r0.size(); ++i)
-            d[(size_t)y * dw * 3 + i] = r0[i] * b0 + r1[i] * b1;
+        float* o = d + (size_t)y * (size_t)dw * 3;
+        if (sy1 == cur0) {
+            for (size_t i = 0; i < r0.size(); ++i) o[i] = r0[i] * b0 + r0[i] * b1;
+            continue;
+        }
+        if (sy1 != cur1) {
+            hrow(sy1, r1);
+            cur1 = sy1;
+        }
+        for (size_t i = 0; i < r0.size(); ++i) o[i] = r0[i] * b0 + r1[i] * b1;
     }
 }
 
@@ -2648,47 +2937,37 @@ void resize_area_cv(const Frame& src, int32_t dw, int32_t dh, std::vector<float>
 int Processor::image_pixtral_mistral(const Frame& f, std::shared_ptr<Item>* out,
                                      std::string* why) const {
     const VisionConfig& c = cfg_;
-    int64_t w = f.w, h = f.h;
-    const double ratio = std::max((double)h / c.pixtral_longest_edge,
-                                  (double)w / c.pixtral_longest_edge);
-    if (ratio > 1) {
-        w = std::max<int64_t>((int64_t)std::nearbyint((double)w / ratio), 1);
-        h = std::max<int64_t>((int64_t)std::nearbyint((double)h / ratio), 1);
-    }
-    const int64_t factor = c.factor();
-    w = ((w - 1) / factor + 1) * factor;
-    h = ((h - 1) / factor + 1) * factor;
-    if (h <= 0 || w <= 0 || (h / c.patch) * (w / c.patch) > c.max_patches) {
-        if (why) *why = "Pixtral image is empty after resize or exceeds one encoder pass";
-        return RAD_E_INVAL;
-    }
+    int64_t h = 0, w = 0;
+    RAD_TRY(pixtral_grid(c, &h, &w, why, [&](int64_t edge) {
+        h = f.h;
+        w = f.w;
+        const double ratio = std::max((double)h / edge, (double)w / edge);
+        if (ratio > 1) {
+            h = std::max<int64_t>((int64_t)std::nearbyint((double)h / ratio), 1);
+            w = std::max<int64_t>((int64_t)std::nearbyint((double)w / ratio), 1);
+        }
+    }));
     std::vector<float> px;
     resize_area_cv(f, (int32_t)w, (int32_t)h, &px);
     auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(h / c.patch), (int32_t)(w / c.patch),
                              /*rope_1d=*/true, /*raster=*/true);
     const int32_t P = c.patch;
-    const int64_t raw = 3LL * P * P, tail = it->patch_dim - raw;
-    it->pixels.assign((size_t)it->n_patch * (size_t)it->patch_dim, 0);
-    uint16_t* dst = it->pixels.data();
-    for (int py = 0; py < it->grid_h; ++py)
+    const int64_t dim = it->patch_dim;
+    it->pixels.assign((size_t)it->n_patch * (size_t)dim, 0);
+    run_rows(it->grid_h, [&](int32_t py) {
+        uint16_t* dst = it->pixels.data() + (size_t)py * (size_t)it->grid_w * (size_t)dim;
         for (int pxi = 0; pxi < it->grid_w; ++pxi) {
+            uint16_t* o = dst;
             for (int ch = 0; ch < 3; ++ch)
                 for (int y = 0; y < P; ++y)
                     for (int x = 0; x < P; ++x) {
                         const float v = px[((size_t)(py * P + y) * w + pxi * P + x) * 3 + ch];
-                        *dst++ = rad_f32_to_bf16((v / 255.0f - c.mean[ch]) / c.stdv[ch]);
+                        *o++ = rad_f32_to_bf16((v / 255.0f - c.mean[ch]) / c.stdv[ch]);
                     }
-            dst += tail;
+            dst += dim;
         }
-    it->seg_at.push_back(0);
-    for (int y = 0; y < it->rows_h; ++y) {
-        for (int x = 0; x < it->rows_w; ++x) {
-            it->row_tokens.push_back((int32_t)it->expand.size());
-            it->expand.push_back(c.tok_image);
-        }
-        it->expand.push_back(y + 1 == it->rows_h ? c.tok_end : c.tok_break);
-    }
-    content_key(*it, &it->key_hi, &it->key_lo);
+    });
+    finish_pixtral_tokens(c, it.get());
     *out = std::move(it);
     return RAD_OK;
 }
@@ -2746,8 +3025,6 @@ int Processor::image_deepseek41(const Frame& f, std::shared_ptr<Item>* out, std:
     pad_bicubic(f, (int32_t)bw, (int32_t)bh, 127, &padded);
     auto it = make_grid_item(c, Kind::Image, 1, (int32_t)(bh / c.patch), (int32_t)(bw / c.patch),
                              /*rope_1d=*/true, /*raster=*/true);
-    /* gemm_nt_bias stages 8-wide; 3*14*14 = 588 is not a multiple of 8. */
-    it->patch_dim = (it->patch_dim + 7) & ~7LL;
     it->rows_h = (it->grid_h + c.merge - 1) / c.merge;
     it->rows_w = (it->grid_w + c.merge - 1) / c.merge;
     it->seg_rows = it->rows_h * it->rows_w;
@@ -2807,8 +3084,9 @@ int Processor::video_radio(const Video& v, std::shared_ptr<Item>* out, std::stri
         st != RAD_OK)
         return st;
     std::vector<std::vector<float>> resized((size_t)nf);
+    AaResizePlan plan;
     for (int64_t i = 0; i < nf; ++i)
-        resize_bicubic_aa_f32(v.frames[(size_t)i], wp * c.patch, hp * c.patch, &resized[(size_t)i]);
+        plan.run(v.frames[(size_t)i], wp * c.patch, hp * c.patch, &resized[(size_t)i]);
     std::vector<const std::vector<float>*> frames;
     for (int64_t i = 0; i < (int64_t)it->grid_t * T; ++i)
         frames.push_back(&resized[(size_t)std::min(i, nf - 1)]);
@@ -2869,19 +3147,32 @@ int inkling2_size(int64_t h, int64_t w, int32_t factor, int64_t max_tokens, int6
         if (why) *why = "the token budget is empty";
         return RAD_E_INVAL;
     }
-    auto cells = [&](int64_t a, int64_t b) {
-        return ((a + factor - 1) / factor) * ((b + factor - 1) / factor);
+    auto cells = [&](int64_t a, int64_t b) -> __int128 {
+        const __int128 ca = ((__int128)a + factor - 1) / factor;
+        const __int128 cb = ((__int128)b + factor - 1) / factor;
+        return ca * cb;
     };
     int64_t rh = h, rw = w;
-    if (cells(h, w) > max_tokens) {
-        const double s = std::sqrt((double)max_tokens * factor * factor / ((double)h * (double)w));
+    if (cells(h, w) > (__int128)max_tokens) {
+        const double s = std::min(1.0, std::sqrt((double)max_tokens * factor * factor /
+                                                 ((double)h * (double)w)));
         rh = std::max<int64_t>(1, (int64_t)std::floor((double)h * s));
         rw = std::max<int64_t>(1, (int64_t)std::floor((double)w * s));
-        /* The ceilings can still overshoot by a row or a column: shrink the longer side a
-         * pixel at a time, keeping the aspect as near as whole pixels allow. */
-        while (cells(rh, rw) > max_tokens) {
-            if (rh * w > rw * h) --rh; else --rw;
-            if (rh < 1 || rw < 1) { if (why) *why = "the picture cannot fit its cap"; return RAD_E_INVAL; }
+        /* The ceilings can still overshoot by a row or a column: shrink the longer side keeping
+         * aspect as close as whole pixels allow, never letting a 1-pixel side reach 0. */
+        while (cells(rh, rw) > (__int128)max_tokens) {
+            if (rh == 1) {
+                if (max_tokens <= INT64_MAX / factor) rw = std::min(rw, max_tokens * factor);
+                else --rw;
+                break;
+            }
+            if (rw == 1) {
+                if (max_tokens <= INT64_MAX / factor) rh = std::min(rh, max_tokens * factor);
+                else --rh;
+                break;
+            }
+            if ((__int128)rh * w > (__int128)rw * h) --rh;
+            else --rw;
         }
     }
     *oh = rh;
@@ -2929,12 +3220,13 @@ int Processor::image_inkling2(const Frame& f, std::shared_ptr<Item>* out, std::s
     for (int ch = 0; ch < 3; ++ch)
         pad[ch] = rad_f32_to_bf16((-1.0f - c.mean[ch] * 255.0f) / (c.stdv[ch] * 255.0f));
     it->pixels.assign((size_t)it->n_patch * (size_t)it->patch_dim, 0);
-    uint16_t* dst = it->pixels.data() + it->patch_dim;   /* the class row stays zero */
-    for (int64_t bh = 0; bh < rows; ++bh)
+    uint16_t* base = it->pixels.data() + it->patch_dim;   /* the class row stays zero */
+    run_rows((int32_t)rows, [&](int32_t bh) {
+        uint16_t* dst = base + (size_t)bh * (size_t)cols * (size_t)(M * M) * (size_t)it->patch_dim;
         for (int64_t bw = 0; bw < cols; ++bw)
             for (int mh = 0; mh < M; ++mh)
                 for (int mw = 0; mw < M; ++mw) {
-                    const int64_t py0 = (bh * M + mh) * P, px0 = (bw * M + mw) * P;
+                    const int64_t py0 = ((int64_t)bh * M + mh) * P, px0 = (bw * M + mw) * P;
                     for (int y = 0; y < P; ++y)
                         for (int x = 0; x < P; ++x)
                             for (int ch = 0; ch < 3; ++ch) {
@@ -2944,6 +3236,7 @@ int Processor::image_inkling2(const Frame& f, std::shared_ptr<Item>* out, std::s
                                     : pad[ch];
                             }
                 }
+    });
     content_key(*it, &it->key_hi, &it->key_lo);
     it->expand.reserve((size_t)it->seg_rows + 1);
     it->expand.push_back(c.tok_start);
@@ -2977,8 +3270,9 @@ int Processor::video_muse(const Video& v, std::shared_ptr<Item>* out, std::strin
         st != RAD_OK)
         return st;
     std::vector<Frame> resized(v.frames.size());
+    ResizePlan plan;
     for (size_t i = 0; i < v.frames.size(); ++i)
-        resize_lanczos_torch(v.frames[i], (int32_t)w, (int32_t)h, &resized[i]);
+        plan.run(v.frames[i], (int32_t)w, (int32_t)h, &resized[i], true, lanczos, 3.0);
     std::vector<const Frame*> rframes;
     for (const Frame* f : frames) rframes.push_back(&resized[(size_t)(f - v.frames.data())]);
     patchify_muse(c, rframes, it.get());
@@ -3068,9 +3362,10 @@ int Processor::video_gemma4(const Video& v, std::shared_ptr<Item>* out, std::str
     }
     std::vector<Frame> resized(v.frames.size());
     std::vector<const Frame*> rf;
+    ResizePlan plan;
     for (size_t i = 0; i < v.frames.size(); ++i) {
         if (v.frames[i].h == h && v.frames[i].w == w) { rf.push_back(&v.frames[i]); continue; }
-        resize_bicubic(v.frames[i], (int32_t)w, (int32_t)h, &resized[i]);
+        plan.run(v.frames[i], (int32_t)w, (int32_t)h, &resized[i], false);
         rf.push_back(&resized[i]);
     }
     patchify_gemma4(c, rf, /*video=*/true, it.get());
@@ -3096,10 +3391,7 @@ int Processor::image_hy(const Frame& f, std::shared_ptr<Item>* out, std::string*
     it->grid_h = (int32_t)(h / c.patch);
     it->grid_w = (int32_t)(w / c.patch);
     finish_item_hy(c, it.get());
-    if (it->n_patch > c.max_patches) {
-        if (why) *why = "the image resizes to more patches than one encoder pass holds";
-        return RAD_E_INVAL;
-    }
+    if (const int st = check_image_patches(c, it->n_patch, why); st != RAD_OK) return st;
     Frame r;
     resize_bicubic(f, (int32_t)w, (int32_t)h, &r);
     std::vector<const Frame*> frames(1, &r);
@@ -3122,18 +3414,14 @@ int Processor::video_hy(const Video& v, std::shared_ptr<Item>* out, std::string*
     it->grid_h = (int32_t)(h / c.patch);
     it->grid_w = (int32_t)(w / c.patch);
     finish_item_hy(c, it.get());
-    if ((int64_t)it->grid_h * it->grid_w > c.max_patches) {
-        if (why) *why = "a video frame resizes to more patches than one encoder pass holds";
-        return RAD_E_INVAL;
-    }
-    if (it->n_patch > c.max_video_patches) {
-        if (why) *why = "the video is over the server's patch budget for one video";
-        return RAD_E_INVAL;
-    }
+    if (const int st = check_video_patches(c, (int64_t)it->grid_h * it->grid_w, *it, why);
+        st != RAD_OK)
+        return st;
     std::vector<Frame> resized(v.frames.size());
     std::vector<const Frame*> rframes;
+    ResizePlan plan;
     for (size_t i = 0; i < v.frames.size(); ++i) {
-        resize_bicubic(v.frames[i], (int32_t)w, (int32_t)h, &resized[i]);
+        plan.run(v.frames[i], (int32_t)w, (int32_t)h, &resized[i], false);
         rframes.push_back(&resized[i]);
     }
     VisionConfig vc = c;
@@ -3191,8 +3479,9 @@ int Processor::video_from(const Video& v, std::shared_ptr<Item>* out, std::strin
         st != RAD_OK)
         return st;
     std::vector<Frame> resized(v.frames.size());
+    ResizePlan plan;
     for (size_t i = 0; i < v.frames.size(); ++i)
-        resize_bicubic(v.frames[i], (int32_t)w, (int32_t)h, &resized[i]);
+        plan.run(v.frames[i], (int32_t)w, (int32_t)h, &resized[i], false);
     std::vector<const Frame*> rframes;
     for (const Frame* f : frames) rframes.push_back(&resized[(size_t)(f - v.frames.data())]);
     patchify(c, rframes, it.get());
@@ -3361,22 +3650,25 @@ namespace {
 struct VaeSampleArgs { int32_t max_frames; };
 std::vector<int64_t> vae_sample_cb(const VideoInfo& info, const void* user) {
     const VaeSampleArgs* a = static_cast<const VaeSampleArgs*>(user);
+    if (!a || a->max_frames <= 0) return {};
     const int64_t avail = info.n_frames > 0 ? info.n_frames : 1;
-    const int64_t cap = a->max_frames > 0 ? std::min<int64_t>(a->max_frames, avail) : avail;
+    const int64_t cap = std::min<int64_t>(a->max_frames, avail);
     int64_t want = cap - (((cap - 5) % 17) + 17) % 17;   /* the largest v <= cap, v % 17 == 5 */
     if (want < 5) want = std::min<int64_t>(cap, 5);
     const int64_t take = std::max<int64_t>(1, std::min(want, avail));
     std::vector<int64_t> idx((size_t)take);
     for (int64_t i = 0; i < take; ++i)
-        idx[(size_t)i] = take > 1 ? (i * (avail - 1)) / (take - 1) : 0;
+        idx[(size_t)i] = take > 1
+            ? (int64_t)(((__int128)i * (avail - 1)) / (take - 1))
+            : 0;
     return idx;
 }
 }  /* namespace */
 
 int Processor::encoder_video(const uint8_t* bytes, size_t n, int32_t ratio, int32_t max_side,
                              int32_t max_frames, std::vector<Frame>* out, std::string* why) const {
-    if (ratio < 1 || max_side < ratio) {
-        if (why) *why = "the encoder's side ratio and maximum are not usable";
+    if (ratio < 1 || max_side < ratio || max_frames < 1) {
+        if (why) *why = "the encoder's side ratio, maximum or frame cap is not usable";
         return RAD_E_INVAL;
     }
     /* image()'s decode guard. */
@@ -3420,7 +3712,8 @@ std::vector<int64_t> muse_sample_cb(const VideoInfo& info, const void* user) {
 int Processor::video(const uint8_t* bytes, size_t n, std::shared_ptr<Item>* out,
                      std::string* why, int64_t max_frame_pixels) const {
     if (cfg_.family != Family::QwenVL && cfg_.family != Family::Gemma4 &&
-        cfg_.family != Family::Radio && cfg_.family != Family::MuseGlimmer) {
+        cfg_.family != Family::Radio && cfg_.family != Family::MuseGlimmer &&
+        cfg_.family != Family::HyV4Flash) {
         if (why) *why = "this model's processor takes pictures, not video";
         return RAD_E_UNSUPPORTED;
     }
@@ -3538,7 +3831,12 @@ static int cohere_from_meta(const RadModelMeta& m, AudioConfig* c, std::string* 
     c->min_freq     = 0.0;
     c->max_freq     = 8000.0;
     c->mel_floor    = std::ldexp(1.0, -24);       /* the extractor's LOG_ZERO_GUARD_VALUE */
-    const int64_t clip_s = rad_meta_getf(&m, "processor.feature_extractor.max_audio_clip_s", 35.0);
+    const double clip_s = rad_meta_getf(&m, "processor.feature_extractor.max_audio_clip_s", 35.0);
+    if (!std::isfinite(clip_s) || clip_s <= 0.0 || c->rate <= 0 ||
+        clip_s > (double)(INT64_MAX / 2) / (double)c->rate) {
+        if (why) *why = "the container's Cohere Transcribe max_audio_clip_s is out of range";
+        return RAD_E_INVAL;
+    }
     c->max_samples  = (int64_t)(clip_s * (double)c->rate);
     c->merge        = (int32_t)rad_meta_geti(&m, "processor.subsampling_factor",
                                              rad_meta_geti(&m, "encoder_config.subsampling_factor", 8));
@@ -3567,7 +3865,7 @@ int AudioConfig::from_meta(const RadModelMeta& m, std::string* why) {
     const char* mt = rad_meta_gets(&m, "audio_config.model_type", "");
     if (mt && !std::strcmp(mt, "qwen3_asr_encoder")) return qwen3asr_from_meta(m, this, why);
     if (mt && !std::strcmp(mt, "gemma4_unified_audio")) return unified_from_meta(m, this, why);
-    if (!mt || std::strcmp(mt, "gemma4_audio")) {
+    if (!mt || std::strcmp(mt, "gemma4_audio") != 0) {
         if (why) *why = "the container states no audio tower this processor knows (audio_config."
                         "model_type gemma4_audio, gemma4_unified_audio or qwen3_asr_encoder, or "
                         "encoder_config.model_type cohere_asr_v2_encoder)";
@@ -3580,16 +3878,22 @@ int AudioConfig::from_meta(const RadModelMeta& m, std::string* why) {
         if (rad_meta_gets(&m, pp.c_str(), nullptr)) return pp;
         return std::string("processor.feature_extractor.") + k;
     };
+    constexpr int32_t kMaxAudioFft = 1 << 20;
     rate         = (int32_t)rad_meta_geti(&m, key("sampling_rate").c_str(), 16000);
     frame_length = (int32_t)rad_meta_geti(&m, key("frame_length").c_str(), 320);
     hop          = (int32_t)rad_meta_geti(&m, key("hop_length").c_str(), 160);
     n_mels       = (int32_t)rad_meta_geti(&m, key("feature_size").c_str(), 128);
     fft          = (int32_t)rad_meta_geti(&m, key("fft_length").c_str(), 0);
-    if (fft <= 0) {
-        fft = 1;
-        while (fft < frame_length) fft *= 2;
+    if (frame_length > 1 && frame_length <= kMaxAudioFft) {
+        if (fft <= 0) {
+            fft = 1;
+            while (fft < frame_length) fft *= 2;
+        }
+        if (rad_meta_geti(&m, key("fft_overdrive").c_str(), 0)) {
+            if (fft <= kMaxAudioFft / 2) fft *= 2;
+            else fft = -1;
+        }
     }
-    if (rad_meta_geti(&m, key("fft_overdrive").c_str(), 0)) fft *= 2;
     min_freq    = rad_meta_getf(&m, key("min_frequency").c_str(), 0.0);
     max_freq    = rad_meta_getf(&m, key("max_frequency").c_str(), 8000.0);
     mel_floor   = rad_meta_getf(&m, key("mel_floor").c_str(), 1e-3);
@@ -3609,10 +3913,13 @@ int AudioConfig::from_meta(const RadModelMeta& m, std::string* why) {
                         "deterministic front end reproduces";
         return RAD_E_UNSUPPORTED;
     }
-    if (rate <= 0 || frame_length <= 1 || hop <= 0 || n_mels <= 0 || fft < frame_length ||
-        !(max_freq > min_freq) || !(mel_floor > 0.0) || tok_audio < 0 || tok_start < 0 ||
-        tok_end < 0 || (!bin_mean.empty() && (int64_t)bin_mean.size() != n_mels) ||
-        (!bin_std.empty() && (int64_t)bin_std.size() != n_mels)) {
+    bool bad_bins = (!bin_mean.empty() && (int64_t)bin_mean.size() != n_mels) ||
+                    (!bin_std.empty() && (int64_t)bin_std.size() != n_mels);
+    for (double v : bin_mean) if (!std::isfinite(v)) bad_bins = true;
+    for (double v : bin_std)  if (!std::isfinite(v) || !(v > 0.0)) bad_bins = true;
+    if (rate <= 0 || frame_length <= 1 || frame_length > kMaxAudioFft || hop <= 0 || n_mels <= 0 ||
+        fft < frame_length || fft > kMaxAudioFft || !(max_freq > min_freq) || !(mel_floor > 0.0) ||
+        tok_audio < 0 || tok_start < 0 || tok_end < 0 || bad_bins) {
         if (why) *why = "the container's audio feature configuration is incomplete or "
                         "inconsistent (rate, frame and hop lengths, mel bins, frequencies, "
                         "audio_token_id, boa_token_id, eoa_token_id)";
@@ -3723,6 +4030,16 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
         return refuse(RAD_E_UNSUPPORTED, "the feature extractor's " + std::to_string(cfg.fft) +
                                              "-point FFT is not a power of two, which this "
                                              "extractor's radix-2 transform needs");
+    constexpr int32_t kMaxAudioFft = 1 << 20;
+    const int32_t win = cfg.win_length > 0 ? cfg.win_length : cfg.frame_length;
+    if (cfg.rate <= 0 || cfg.hop <= 0 || cfg.n_mels <= 0 || cfg.fft < 2 ||
+        cfg.fft > kMaxAudioFft || win <= 1 || win > cfg.fft)
+        return refuse(RAD_E_INVAL, "invalid audio feature framing or FFT length");
+    for (double v : cfg.bin_mean)
+        if (!std::isfinite(v)) return refuse(RAD_E_INVAL, "per-bin audio mean must be finite");
+    for (double v : cfg.bin_std)
+        if (!std::isfinite(v) || !(v > 0.0))
+            return refuse(RAD_E_INVAL, "per-bin audio stddev must be finite and positive");
     acfg_ = cfg;
     if (qwen) {
         /* A whole chunk is staged as merge * chunk_rows(chunk) frames, which must hold it; a
@@ -3741,7 +4058,6 @@ int Processor::init_audio(const AudioConfig& cfg, std::string* why) {
      * window (np.hanning(frame_length + 1)[:-1]); Cohere Transcribe 2's is the symmetric one,
      * torch.hann_window(win_length, periodic = false), whose last sample is zero -- the window
      * torch.stft centres in its n_fft. */
-    const int32_t win = cfg.win_length > 0 ? cfg.win_length : cfg.frame_length;
     const bool    symmetric = cfg.family == AudioFamily::CohereAsr;
     hann_.resize((size_t)win);
     for (int32_t i = 0; i < win; ++i)
@@ -3921,11 +4237,7 @@ int Processor::audio_qwen3asr(const std::vector<float>& samples, std::shared_ptr
         for (int64_t b = 0; b < nm; ++b)
             dst[b] = rad_f32_to_bf16((float)((std::max(src[b], floor_v) + 4.0) / 4.0));
     }
-    content_key(*it, &it->key_hi, &it->key_lo);
-    it->expand.push_back(c.tok_start);
-    it->seg_at.push_back(1);
-    it->expand.insert(it->expand.end(), (size_t)rows, c.tok_audio);
-    it->expand.push_back(c.tok_end);
+    one_run(it.get(), c.tok_start, rows, c.tok_audio, c.tok_end);
     *out = std::move(it);
     return RAD_OK;
 }
@@ -3995,8 +4307,9 @@ struct Mt19937 {
         y ^= y >> 18;
         return y;
     }
-    /* uniform_real_distribution<float>: the 32-bit draw over [0, 1). */
-    float uniform() { return (float)next() * (1.0f / 4294967296.0f); }
+    /* ATen's c10::impl::uniform_real<float>: low 24 mantissa bits scaled by 2^-24, strictly in
+     * [0, 1) without float32 rounding to 1.0f. */
+    float uniform() { return (float)(next() & 0xFFFFFFu) * (1.0f / 16777216.0f); }
 };
 
 /* ATen's dither stream: `n` standard normals from a generator seeded by `n`. */
@@ -4042,12 +4355,12 @@ void torch_randn(int64_t n, float* dst) {
  * pre-emphasised waveform, its power spectrum through the Slaney mel bank, log(x + 2^-24), and
  * then a standardisation of every mel bin over the clip's real frames (an unbiased variance).
  *
- * The spectrum is computed in double and two real frames per complex transform, as the other
- * families do; the reference computes in float32 and the difference is far below the bf16 the
- * features are staged in. Its own frame count is one more than its mask keeps -- torch.stft's
- * frames less the last -- and the encoder's three stride-2 convolutions keep ceil(real / merge)
- * rows of it, so the clip is staged as that many whole rows with zeros past the end: exactly the
- * padding the encoder's convolutions and the boundary head's masks read. */
+ * The spectrum is computed in double, two real frames per complex transform; the reference
+ * computes in float32 and the difference is far below the bf16 the features are staged in. Its own
+ * frame count is one more than its mask keeps -- torch.stft's frames less the last -- and the
+ * encoder attends to ceil(real / merge) rows of it, so the clip is staged as that many whole rows
+ * with zeros past the end: exactly the padding the encoder's convolutions and the boundary head's
+ * masks read. */
 int Processor::audio_cohereasr(const std::vector<float>& samples, std::shared_ptr<Item>* out,
                                std::string* why) const {
     const AudioConfig& c = acfg_;
@@ -4058,15 +4371,13 @@ int Processor::audio_cohereasr(const std::vector<float>& samples, std::shared_pt
     }
     const int64_t n = (int64_t)samples.size();
     const int64_t real = n / c.hop;                  /* the extractor's features_lengths */
-    /* The rows come off the SPECTROGRAM's frame count, `real + 1`, not off `real`: torch.stft with
-     * center padding keeps one frame past the mask, and that is the frame count the subsampler
-     * halves three times. Each stage is floor((x + 1) / 2), whose composition is ceil(x / 8), so
-     * the rows are ceil((real + 1) / merge). Taking ceil(real / merge) instead agrees whenever
-     * `real` is not a multiple of the merge -- a 10.02 s clip has real 1002 and both give 126 --
-     * and is ONE ROW SHORT exactly when it is: a 25.68 s clip has real 2568, the reference's
-     * encoder returns 322 rows and this returned 321, whose transcript came back empty. */
-    const int64_t spec = real + 1;
-    const int64_t rows = (spec + c.merge - 1) / c.merge;
+    /* The rows the reference's encoder keeps: `ceil(real / merge)`. torch.stft's centre padding makes
+     * one frame more than the mask, so when `real` is a multiple of the merge the subsampler returns
+     * one row more than this -- but `_get_output_attention_mask` counts rows from the mask's sum, and
+     * that row is out of the self-attention, zeroed ahead of the depthwise convolution and out of the
+     * decoder's cross-attention. Nothing kept reads it, so it is not staged. A clip under one hop
+     * still stages one row. */
+    const int64_t rows = std::max<int64_t>(1, (real + c.merge - 1) / c.merge);
     const int64_t frames = rows * c.merge;
     if (frames > c.max_frames) {
         if (why) *why = "the clip is more frames than one audio encoder pass holds";
@@ -4090,43 +4401,51 @@ int Processor::audio_cohereasr(const std::vector<float>& samples, std::shared_pt
     /* Frame t of torch.stft(center = true, win_length < n_fft) is the clip padded by n_fft / 2 on
      * each side, with the window sitting at the middle of that buffer: so the window's first sample
      * is the clip's t * hop - (n_fft - win) / 2, and the clip's own samples before it are zeros.
-     * Getting this centre wrong shifts every frame by (n_fft - win) / 2 samples, which is well
-     * under a hop here and still moves every value. */
+     * Pack two real frames per complex FFT (real and imaginary parts), skipping the trailing frame
+     * past `real` that is masked out of normalization and staged output. */
     const int64_t N = c.fft, win = c.win_length, nb = N / 2 + 1, nm = c.n_mels;
     const int64_t left = (N - win) / 2;
     const int64_t centre = N / 2 - left;             /* where the window starts, in the clip */
-    const int64_t count = real + 1;                  /* torch.stft keeps one frame past the mask */
-    std::vector<double> re((size_t)N), im((size_t)N);
-    std::vector<float>  fr((size_t)N);
+    std::vector<double> re((size_t)N), im((size_t)N), pw((size_t)nb), pw2((size_t)nb);
     auto sample = [&](int64_t p) -> float {
         return p >= 0 && p < n ? y[(size_t)p] : 0.0f;
     };
-    std::vector<double> logmel((size_t)((count + 1) * nm));
-    for (int64_t t = 0; t < count; ++t) {
-        for (int64_t j = 0; j < N; ++j) {
-            const int64_t w = j - left;
-            fr[(size_t)j] = (w >= 0 && w < win) ? sample(t * c.hop - centre + w) * hann_[(size_t)w]
-                                                : 0.0f;
-        }
-        std::fill(re.begin(), re.end(), 0.0);
-        std::fill(im.begin(), im.end(), 0.0);
-        for (int64_t j = 0; j < N; ++j) re[(size_t)j] = (double)fr[(size_t)j];
-        fft_inplace(re, im, tw_re_, tw_im_, brev_);
-        double* dst = logmel.data() + (size_t)t * nm;
+    auto window = [&](int64_t t, double* dst) {
+        std::fill(dst, dst + left, 0.0);
+        for (int64_t w = 0; w < win; ++w)
+            dst[left + w] = (double)(sample(t * c.hop - centre + w) * hann_[(size_t)w]);
+        std::fill(dst + left + win, dst + N, 0.0);
+    };
+    std::vector<double> logmel((size_t)(real * nm));
+    auto emit = [&](int64_t t, const double* p) {
+        double* dst = logmel.data() + (size_t)t * (size_t)nm;
         for (int64_t b = 0; b < nm; ++b) {
             double s = 0.0;
-            const double* w = mel_.data() + (size_t)b * nb;
-            for (int32_t k = mel_lo_[(size_t)b]; k < mel_hi_[(size_t)b]; ++k) {
-                const double rk = re[(size_t)k], ik = im[(size_t)k];
-                s += (rk * rk + ik * ik) * w[k];     /* the power spectrum, not its root */
-            }
+            const double* w = mel_.data() + (size_t)b * (size_t)nb;
+            for (int32_t k = mel_lo_[(size_t)b]; k < mel_hi_[(size_t)b]; ++k) s += p[k] * w[k];
             dst[b] = std::log(s + c.mel_floor);
         }
+    };
+    for (int64_t t = 0; t < real; t += 2) {
+        const bool pair = t + 1 < real;
+        window(t, re.data());
+        if (pair) window(t + 1, im.data());
+        else std::fill(im.begin(), im.end(), 0.0);
+        fft_inplace(re, im, tw_re_, tw_im_, brev_);
+        for (int64_t k = 0; k < nb; ++k) {
+            const size_t a = (size_t)k, b = k ? (size_t)(N - k) : 0;
+            const double ar = 0.5 * (re[a] + re[b]), ai = 0.5 * (im[a] - im[b]);
+            const double br = 0.5 * (im[a] + im[b]), bi = -0.5 * (re[a] - re[b]);
+            pw[a]  = ar * ar + ai * ai;
+            pw2[a] = br * br + bi * bi;
+        }
+        emit(t, pw.data());
+        if (pair) emit(t + 1, pw2.data());
     }
 
     /* Every mel bin over the clip's real frames: the mean, then the unbiased variance, and the
-     * frame standardised by (x - mean) / (std + 1e-5). The staged frames past the clip stay zero,
-     * as the reference's mask leaves them. */
+     * frame standardised by (x - mean) / (std + 1e-5) in cache-sequential frame-major order. The
+     * staged frames past the clip stay zero, as the reference's mask leaves them. */
     auto it = std::make_shared<Item>();
     it->kind = Kind::Audio;
     it->grid_t = 1;
@@ -4142,20 +4461,28 @@ int Processor::audio_cohereasr(const std::vector<float>& samples, std::shared_pt
     it->pixels.assign((size_t)(frames * nm), 0);
     if (real > 0) {
         const double denom = real > 1 ? (double)(real - 1) : 1.0;
-        for (int64_t b = 0; b < nm; ++b) {
-            double mean = 0.0;
-            for (int64_t t = 0; t < real; ++t) mean += logmel[(size_t)t * nm + (size_t)b];
-            mean /= (double)real;
-            double var = 0.0;
-            for (int64_t t = 0; t < real; ++t) {
-                const double d = logmel[(size_t)t * nm + (size_t)b] - mean;
-                var += d * d;
+        std::vector<double> mean((size_t)nm, 0.0), var((size_t)nm, 0.0);
+        for (int64_t t = 0; t < real; ++t) {
+            const double* row = logmel.data() + (size_t)t * (size_t)nm;
+            for (int64_t b = 0; b < nm; ++b) mean[(size_t)b] += row[b];
+        }
+        for (int64_t b = 0; b < nm; ++b) mean[(size_t)b] /= (double)real;
+        for (int64_t t = 0; t < real; ++t) {
+            const double* row = logmel.data() + (size_t)t * (size_t)nm;
+            for (int64_t b = 0; b < nm; ++b) {
+                const double d = row[b] - mean[(size_t)b];
+                var[(size_t)b] += d * d;
             }
-            var /= denom;
-            const float inv = (float)(1.0 / (std::sqrt(var) + 1e-5));
-            for (int64_t t = 0; t < real; ++t) {
-                const double v = (logmel[(size_t)t * nm + (size_t)b] - mean) * (double)inv;
-                it->pixels[(size_t)(t * nm + b)] = rad_f32_to_bf16((float)v);
+        }
+        std::vector<float> inv((size_t)nm);
+        for (int64_t b = 0; b < nm; ++b)
+            inv[(size_t)b] = (float)(1.0 / (std::sqrt(var[(size_t)b] / denom) + 1e-5));
+        for (int64_t t = 0; t < real; ++t) {
+            const double* row = logmel.data() + (size_t)t * (size_t)nm;
+            uint16_t* dst = it->pixels.data() + (size_t)t * (size_t)nm;
+            for (int64_t b = 0; b < nm; ++b) {
+                const double v = (row[b] - mean[(size_t)b]) * (double)inv[(size_t)b];
+                dst[b] = rad_f32_to_bf16((float)v);
             }
         }
     }

@@ -168,25 +168,16 @@ size_t RAD_SIMD_FN(first_non_ascii)(const char* p, size_t n) {
     }
     return n;
 #elif RAD_SIMD_LEVEL == 3
-    const __m256i hi = _mm256_set1_epi8((char)0x80);
     for (; i + 32 <= n; i += 32) {
         const __m256i v = _mm256_loadu_si256((const __m256i*)(p + i));
-        const unsigned mk = (unsigned)_mm256_movemask_epi8(_mm256_and_si256(v, hi));
+        const unsigned mk = (unsigned)_mm256_movemask_epi8(v);
         if (mk) return i + (size_t)__builtin_ctz(mk);
     }
-#elif RAD_SIMD_LEVEL == 2
-    /* No 256-bit integer ops at this level: 128-bit halves, as in libavx. */
-    const __m128i hi = _mm_set1_epi8((char)0x80);
+#elif RAD_SIMD_LEVEL == 2 || RAD_SIMD_LEVEL == 1
+    /* movemask_epi8 extracts bit 7 of each byte directly. */
     for (; i + 16 <= n; i += 16) {
         const unsigned mk = (unsigned)_mm_movemask_epi8(
-            _mm_and_si128(_mm_loadu_si128((const __m128i*)(p + i)), hi));
-        if (mk) return i + (size_t)__builtin_ctz(mk);
-    }
-#elif RAD_SIMD_LEVEL == 1
-    const __m128i hi = _mm_set1_epi8((char)0x80);
-    for (; i + 16 <= n; i += 16) {
-        const unsigned mk = (unsigned)_mm_movemask_epi8(
-            _mm_and_si128(_mm_loadu_si128((const __m128i*)(p + i)), hi));
+            _mm_loadu_si128((const __m128i*)(p + i)));
         if (mk) return i + (size_t)__builtin_ctz(mk);
     }
 #endif

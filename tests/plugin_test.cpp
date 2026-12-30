@@ -1210,6 +1210,27 @@ TEST(libr4d_keeps_ragged_relative_attention_in_short_bands) {
     }
 }
 
+/* The decode GEMM of an asymmetric int4 linear chains (rad_kernel_chain): its launches are most of
+ * such a trunk's verify pass, and off that list every one of them keeps its barrier. */
+TEST(libr4d_chains_the_asymmetric_int4_decode_gemm) {
+    const std::string so = libr4d();
+    if (so.empty()) return;
+    Registry r;
+    CHECK(r.load_plugin(so, 0) >= 0);
+    Geometry g;
+    g.set_i("N", 4096);
+    g.set_i("K", 6656);
+    g.set_i("group", 128);
+    g.set_s("dtype", "w4a16_asym");
+    const auto bands = r.build_bands("gemm_nt_q", "M", 1, 64, g);
+    CHECK(!bands.empty());
+    for (const Band& b : bands) {   /* one or more: the row's tuned points cut it */
+        const Resolved& dev = b.dom[RAD_DOMAIN_DEVICE];
+        CHECK_EQ(picked(dev.row), "gemm_w4a16_asym_nt_m64");
+        CHECK(dev.row && dev.row->chain);
+    }
+}
+
 TEST(libr4d_declares_relative_attention_live_prefill_splits) {
     const std::string so = libr4d();
     if (so.empty()) return;
@@ -1703,8 +1724,8 @@ TEST(a_library_that_declines_the_machine_registers_nothing_and_takes_no_place) {
     CHECK(r2.load_errors().empty());
 }
 
-/* Regression for 09812fa9: Registry::close() must reset tp_group_, ar_windowed_, options_,
- * plugins, and rows so a reused Registry starts completely clean. */
+/* Registry::close() must reset tp_group_, ar_windowed_, options_, plugins, and rows so a reused
+ * Registry starts clean. */
 TEST(registry_close_resets_state_for_clean_reuse) {
     Registry r;
     r.set_tp_group(42);
@@ -1746,6 +1767,100 @@ TEST(registry_share_preserves_multi_device_code_filter) {
     base.close();
     CHECK_OK(base.load_dir(kernels_dir(), { "radtest_base" }));
     CHECK(base.plugin_runs_on_device(0));
+}
+
+TEST(build_bands_resolves_once_and_does_not_pollute_selection_table) {
+    /* Non-ranged op: one band, both domains resolved once (asked == 1 each, total 2). */
+    {
+        Registry r;
+        REQUIRE_EQ(load(r), RAD_OK);
+        const std::vector<Band> b = r.build_bands("t_attn", "", 0, 0, attn_geom());
+        REQUIRE_EQ(b.size(), (size_t)1);
+        CHECK_EQ(r.n_selections(), (size_t)2);
+        const std::string tab = r.selection_table();
+        CHECK(has(tab, "2 distinct questions, 2 asked"));
+    }
+    /* Ranged op: every converged band is recorded once per domain (no double-counting and no
+     * discarded pass-0 cuts in the selection table). */
+    {
+        Registry r;
+        REQUIRE_EQ(load(r), RAD_OK);
+        Geometry base;
+        base.set_i("K", 256);
+        base.set_s("dtype", "bf16");
+        const std::vector<Band> b = r.build_bands("t_gemm", "M", 1, 8192, base);
+        REQUIRE(!b.empty());
+        const size_t expected = b.size() * (size_t)RAD_N_DOMAINS;
+        CHECK_EQ(r.n_selections(), expected);
+        const std::string tab = r.selection_table();
+        CHECK(has(tab, fmt("%zu distinct questions, %zu asked", expected, expected)));
+    }
+}
+
+TEST(radiance_tune_bad_pin_sets_trace_reason_and_clears_winner) {
+    struct EnvReset {
+        const char* name;
+        std::string prev;
+        bool had = false;
+        explicit EnvReset(const char* n) : name(n) {
+            if (const char* v = std::getenv(n)) { had = true; prev = v; }
+        }
+        ~EnvReset() {
+            if (had) ::setenv(name, prev.c_str(), 1);
+            else     ::unsetenv(name);
+        }
+    } guard("RADIANCE_TUNE");
+
+    ::setenv("RADIANCE_TUNE", "t_tune:bn=999", 1);
+    Registry r;
+    REQUIRE_EQ(load_extra(r), RAD_OK);
+    Geometry g;
+    g.set_i("M", 64);
+    g.set_i("N", 256);
+    g.set_i("K", 64);
+    g.set_s("dtype", "bf16");
+    SelectionTrace trace;
+    Resolved res;
+    (void)stderr_of([&] { res = r.resolve("t_tune", g, RAD_DOMAIN_DEVICE, &trace); });
+    CHECK(res.row == nullptr);
+    CHECK(trace.kernel.empty());
+    CHECK(trace.plugin.empty());
+    CHECK(has(trace.reason, "RADIANCE_TUNE"));
+    CHECK(has(r.selection_table(), "RADIANCE_TUNE"));
+}
+
+/* A layout hook that answers RAD_E_SHAPE for a trellis whose runs do not divide the rows is
+ * reported with the rows, the run and one that fits, not as a bare shape error. */
+TEST(a_refused_trellis_run_is_named) {
+    RadEncoding e{};
+    rad_enc_clear(&e);
+    rad_enc_copy_str(e.scheme, "trellis");
+    rad_enc_add_plane(&e, "codes", RAD_U4, 1, 1);
+    rad_enc_add_plane(&e, "scale", RAD_BF16, 1, 128);
+    const int t = rad_enc_add_table(&e, "trellis", RAD_I8, 1024, 1);
+    e.plane[t].block[0] = 256;
+    e.plane[t].block[1] = 1;
+    RadKernelInfo ki{};
+    ki.domain = RAD_DOMAIN_DEVICE;
+    ki.layout = [](const RadParam*, int, int, const RadEncoding*, const int*, const RadTensor*, int,
+                   RadLayout*) -> int { return RAD_E_SHAPE; };
+    const int sel[2] = { 0, t };
+    auto why = [&](int64_t rows, long long parts) {
+        RadTensor pl[2] = {};
+        pl[0].dtype = RAD_U4;
+        pl[0].rank = 2;
+        pl[0].shape[0] = rows;
+        pl[0].shape[1] = 256;
+        Geometry g;
+        if (parts > 1) g.set_i("parts", parts);
+        return weight_refusal(&ki, g, 1, e, sel, pl, 2, "w");
+    };
+    CHECK(has(why(640, 1), "its 640 rows are not whole trellis runs of 256 (tcq_rows); 128 fits"));
+    CHECK(has(why(768, 2), "each of its 2 parts of 384 rows is not whole trellis runs of 256 "
+                           "(tcq_rows); 128 fits"));
+    CHECK(has(why(264, 1), "none fits"));
+    CHECK(has(why(512, 1), rad_strerror(RAD_E_SHAPE)));   /* the runs divide: another refusal */
+    CHECK(trellis_run_refusal(rad_enc_plain(RAD_BF16), 640, 1).empty());
 }
 
 RAD_TEST_MAIN()

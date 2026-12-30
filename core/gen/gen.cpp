@@ -1,9 +1,8 @@
-/* gen.cpp -- the request side of image generation: the ticket a caller waits on, the sampler's
- * schedule, and the generator's sequence built from a conditioning prompt (gen.h). */
+/* gen.cpp -- the request side of image generation: the sampler's schedule and the generator's
+ * sequence built from a conditioning prompt (gen.h). */
 #include "gen.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -108,10 +107,15 @@ std::vector<float> schedule(const RadGeneratorDecl& d, const std::vector<double>
     }
     if (fixed.empty()) {
         if (d.dyn_shift) {
-            const double m = (d.max_shift - d.base_shift) / (double)(d.max_seq - d.base_seq);
-            const double b = d.base_shift - m * (double)d.base_seq;
-            const double mu = d.shift_empirical_mu ? empirical_mu(tokens, (int32_t)s.size())
-                                                   : (double)tokens * m + b;
+            double mu = 0.0;
+            if (d.shift_empirical_mu) {
+                mu = empirical_mu(tokens, (int32_t)s.size());
+            } else {
+                const double denom = (double)(d.max_seq - d.base_seq);
+                const double m = denom != 0.0 ? (d.max_shift - d.base_shift) / denom : 0.0;
+                const double b = d.base_shift - m * (double)d.base_seq;
+                mu = (double)tokens * m + b;
+            }
             const float  e = d.shift_exp ? (float)std::exp(mu) : (float)mu;
             for (float& t : s) t = e / (e + (1.0f / t - 1.0f));
         } else {
@@ -193,26 +197,39 @@ float flow_percent_to_sigma(double shift, double percent) {
     return (float)(shift == 1.0 ? t : shift * t / (1.0 + (shift - 1.0) * t));
 }
 
+double flow_shift(const RadGeneratorDecl& d, int32_t steps, int64_t tokens) {
+    if (!d.dyn_shift) return d.shift;
+    const double denom = (double)(d.max_seq - d.base_seq);
+    const double m = denom != 0.0 ? (d.max_shift - d.base_shift) / denom : 0.0;
+    const double b = d.base_shift - m * (double)d.base_seq;
+    const double mu = d.shift_empirical_mu ? empirical_mu(tokens, steps) : (double)tokens * m + b;
+    return d.shift_exp ? std::exp(mu) : mu;
+}
+
+std::vector<int64_t> beta_timesteps(int32_t steps, int64_t grid, double alpha, double beta) {
+    std::vector<int64_t> ts;
+    for (int32_t i = 0; i < steps; ++i) {
+        /* numpy.linspace(0, 1, steps, endpoint=False) at i, in f64: i * (1 / steps). */
+        const double u = 1.0 - (double)i * (1.0 / (double)steps);
+        const int64_t t = (int64_t)std::rint(beta_ppf(u, alpha, beta) * (double)(grid - 1));
+        if (ts.empty() || t != ts.back()) ts.push_back(t);
+    }
+    return ts;
+}
+
 /* ComfyUI's beta_scheduler over the decl's table: ts_i = rint(ppf(1 - i / steps, 0.6, 0.6) *
  * (N - 1)), consecutive repeats dropped, the table read at each index. The table is
  * ModelSamplingDiscreteFlow's: entry k at time_snr_shift(shift, (k + 1) / N), every product and
  * quotient f32 -- the (k + 1) / N * N / N round trip ComfyUI's set_parameters goes through is
  * exact for k + 1 <= N, so the entry is the shift of (k + 1) / N in f32, as the `simple`
  * schedule's table is. */
-std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps) {
+std::vector<float> schedule_flow_beta(const RadGeneratorDecl& d, int32_t steps, int64_t tokens) {
     const int32_t n = steps > 0 ? steps : (int32_t)d.default_steps;
     const int64_t N = d.sigma_grid > 0 ? d.sigma_grid : 1000;
-    const double total = (double)(N - 1);
-    const float sh = (float)d.shift;
+    const float sh = (float)flow_shift(d, n, tokens);
     std::vector<float> s;
     s.reserve((size_t)n + 1);
-    int64_t last = -1;
-    for (int32_t i = 0; i < n; ++i) {
-        /* numpy.linspace(0, 1, steps, endpoint=False) at i, in f64: i * (1 / steps). */
-        const double u = 1.0 - (double)i * (1.0 / (double)n);
-        const int64_t t = (int64_t)std::rint(beta_ppf(u, 0.6, 0.6) * total);
-        if (t == last) continue;
-        last = t;
+    for (const int64_t t : beta_timesteps(n, N, 0.6, 0.6)) {
         const float arg = (float)(t + 1) / (float)N;
         s.push_back(sh * arg / (1.0f + (sh - 1.0f) * arg));
     }
@@ -510,7 +527,15 @@ int build_layout(const Branch& b, int64_t slot_rows,
                 if (why) *why = "a picture sits inside the prompt's fixed prefix";
                 return RAD_E_INVAL;
             }
+            if (r.n < 0 || r.tok + r.n > T) {
+                if (why) *why = "a picture sits outside the prompt's tokens";
+                return RAD_E_INVAL;
+            }
             text -= r.n;
+        }
+        if (text < 0) {
+            if (why) *why = "the prompt's picture runs exceed its tokens";
+            return RAD_E_INVAL;
         }
         rows = text;
         for (size_t i = 0; i < runs.size(); ++i) {
@@ -523,6 +548,10 @@ int build_layout(const Branch& b, int64_t slot_rows,
                 return RAD_E_INVAL;
             }
             rows += lat;
+        }
+        if (rows < 0) {
+            if (why) *why = "the generator's sequence length is invalid";
+            return RAD_E_INVAL;
         }
     }
     out->rows = rows;
@@ -580,10 +609,11 @@ StagedMedia stage_media(const mm::PromptMedia& pm, int64_t patch_dim, uint16_t* 
                         int32_t* coords, int32_t* cu, int32_t* rows) {
     StagedMedia st;
     int64_t total = 0;
-    for (const mm::Placed& p : pm.items) total += p.item->n_patch;
+    for (const mm::Placed& p : pm.items) if (p.item) total += p.item->n_patch;
     cu[0] = 0;
     std::vector<int32_t> tmp;
     for (const mm::Placed& p : pm.items) {
+        if (!p.item) continue;
         const mm::Item& it = *p.item;
         std::memcpy(pixels + st.n_patch * patch_dim, it.pixels.data(),
                     (size_t)(it.n_patch * patch_dim) * 2);

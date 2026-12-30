@@ -17,6 +17,7 @@
 
 #include <dlfcn.h>
 
+#include <atomic>
 #include <thread>
 
 using namespace rad;
@@ -32,20 +33,37 @@ RadQuantDevicesFn devices_hook() {
 /* The input's Gram for K columns: per-channel energy over two decades, neighbours mixed. */
 std::vector<float> gram(int64_t K, int64_t T, uint64_t seed) {
     const std::vector<float> z = draw(T * K, seed);
-    std::vector<double> x((size_t)(T * K));
-    for (int64_t t = 0; t < T; ++t)
-        for (int64_t c = 0; c < K; ++c) {
-            const float* zr = &z[(size_t)(t * K)];
-            const double amp = std::pow(10.0, (double)((c * 37) % K) / (double)K * 2.0);
-            x[(size_t)(t * K + c)] = (zr[c] + 0.5 * zr[(c + 1) % K]) * amp;
-        }
-    std::vector<double> h((size_t)(K * K), 0.0);
-    for (int64_t t = 0; t < T; ++t)
-        for (int64_t i = 0; i < K; ++i) {
-            const double xi = x[(size_t)(t * K + i)];
-            for (int64_t j = 0; j < K; ++j) h[(size_t)(i * K + j)] += xi * x[(size_t)(t * K + j)];
-        }
-    return std::vector<float>(h.begin(), h.end());
+    std::vector<double> amp((size_t)K);
+    for (int64_t c = 0; c < K; ++c)
+        amp[(size_t)c] = std::pow(10.0, (double)((c * 37) % K) / (double)K * 2.0);
+    /* Store transposed [K, T] so each h[i][j] = dot(xt[i], xt[j]) is contiguous and symmetric. */
+    std::vector<double> xt((size_t)(K * T));
+    for (int64_t t = 0; t < T; ++t) {
+        const float* zr = &z[(size_t)(t * K)];
+        for (int64_t c = 0; c < K; ++c)
+            xt[(size_t)(c * T + t)] = (zr[c] + 0.5 * zr[(c + 1) % K]) * amp[(size_t)c];
+    }
+    std::vector<float> h((size_t)(K * K), 0.0f);
+    const unsigned hw = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> workers;
+    workers.reserve(hw);
+    for (unsigned tid = 0; tid < hw; ++tid) {
+        workers.emplace_back([&, tid] {
+            for (int64_t i = (int64_t)tid; i < K; i += (int64_t)hw) {
+                const double* xi = &xt[(size_t)(i * T)];
+                for (int64_t j = i; j < K; ++j) {
+                    const double* xj = &xt[(size_t)(j * T)];
+                    double s = 0.0;
+                    for (int64_t t = 0; t < T; ++t) s += xi[t] * xj[t];
+                    const float vf = (float)s;
+                    h[(size_t)(i * K + j)] = vf;
+                    h[(size_t)(j * K + i)] = vf;
+                }
+            }
+        });
+    }
+    for (std::thread& th : workers) th.join();
+    return h;
 }
 
 /* A calibration directory with one Gram per (name, K) the cases use. */
@@ -125,7 +143,9 @@ TEST(the_card_writes_the_hosts_bytes) {
     const bool two = fn(both, 2) == RAD_OK;
     REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
 
-    const Case cases[] = {
+    /* Precompute weights and run all single-card host references in one pass without repeatedly
+     * toggling device mode between host and card. */
+    const Case all_single[] = {
         { "L10 k2, no Hessian, a short last run",     10, 2, 0,  300, 256, false, false },
         { "L12 k4, the V2 form, a short last run",    12, 4, 0,  300, 384, true,  true  },
         { "L14 k4 rb32, the V3 form",                 14, 4, 32, 512, 512, true,  true  },
@@ -149,62 +169,52 @@ TEST(the_card_writes_the_hosts_bytes) {
         { "L16 k4 rb32, the computed code",           16, 4, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L16 k3 rb32, the computed code",           16, 3, 32, 256, 256, true,  true,  1.0f, "mad" },
         { "L15 k2, one cost buffer, computed",        15, 2, 0,  256, 256, true,  true,  1.0f, "mad" },
+        /* Tall weights that fit one card's free VRAM only in row chunks (2048-row with Hessian,
+         * 3584-row without Hessian): chunk boundaries must not move a scale or a run's seam. */
+        { "L12 k4 V2 form, rows in 2048-row chunks",  12, 4, 0, 4096 + 100, 128, true,  true  },
+        { "L12 k4 no Hessian, 3584-row chunks",       12, 4, 0, 4096 + 100, 128, false, false },
     };
-    for (const Case& c : cases) {
-        std::vector<float> w = draw(c.N * c.K, 500 + (uint64_t)c.L * 16 + (uint64_t)c.k, 6.0f);
-        for (float& v : w) v *= c.scale;
-        const std::string name = "blk.0.k" + std::to_string(c.K) + ".weight";
-        Opts o = opts(c);
-        REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-        const Quantised host = quantise(quantizer("gptq"), o, name.c_str(), c.N, c.K, w);
-        REQUIRE_EQ(fn(zero, 1), (int)RAD_OK);
-        const Quantised card = quantise(quantizer("gptq"), o, name.c_str(), c.N, c.K, w);
-        REQUIRE_EQ(host.status, RAD_OK);
-        REQUIRE_EQ(card.status, RAD_OK);
-        std::string where;
-        const bool ok = same(host, card, &where);
-        std::fprintf(stderr, "    %-44s %s%s\n", c.what, ok ? "same bytes" : "DIFFERS at ",
-                     ok ? "" : where.c_str());
-        CHECK(ok);
+    const size_t n_single = sizeof(all_single) / sizeof(all_single[0]);
+    std::vector<std::vector<float>> sw(n_single);
+    std::vector<std::string> sname(n_single);
+    for (size_t i = 0; i < n_single; ++i) {
+        const Case& c = all_single[i];
+        const uint64_t seed = i == n_single - 2 ? 881
+                            : i == n_single - 1 ? 882
+                                                : 500 + (uint64_t)c.L * 16 + (uint64_t)c.k;
+        sw[i] = draw(c.N * c.K, seed, 6.0f);
+        if (c.scale != 1.0f) for (float& v : sw[i]) v *= c.scale;
+        sname[i] = "blk.0.k" + std::to_string(c.K) + ".weight";
     }
-
-    /* A tall weight still fits one card's free VRAM only in row chunks; the chunk boundaries must
-     * not move a scale or a run's seam. */
+    (void)calib_dir();
+    const auto* qz = quantizer("gptq");
+    std::vector<Quantised> shosts(n_single);
+    REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
     {
-        const Case c = { "L12 k4 V2 form, rows in 2048-row chunks", 12, 4, 0, 4096 + 100, 128,
-                         true, true };
-        std::vector<float> w = draw(c.N * c.K, 881, 6.0f);
-        const std::string name = "blk.0.k" + std::to_string(c.K) + ".weight";
-        Opts o = opts(c);
-        REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-        const Quantised host = quantise(quantizer("gptq"), o, name.c_str(), c.N, c.K, w);
-        REQUIRE_EQ(fn(zero, 1), (int)RAD_OK);
-        const Quantised card = quantise(quantizer("gptq"), o, name.c_str(), c.N, c.K, w);
-        REQUIRE_EQ(host.status, RAD_OK);
-        REQUIRE_EQ(card.status, RAD_OK);
-        std::string where;
-        const bool ok = same(host, card, &where);
-        std::fprintf(stderr, "    %-44s %s%s\n", c.what, ok ? "same bytes" : "DIFFERS at ",
-                     ok ? "" : where.c_str());
-        CHECK(ok);
+        std::atomic<size_t> next{ 0 };
+        const unsigned nw = std::max(1u, std::min<unsigned>(16u, std::thread::hardware_concurrency()));
+        std::vector<std::thread> th;
+        th.reserve(nw);
+        for (unsigned t = 0; t < nw; ++t) {
+            th.emplace_back([&] {
+                for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < n_single;) {
+                    Opts o = opts(all_single[i]);
+                    shosts[i] = quantise(qz, o, sname[i].c_str(), all_single[i].N,
+                                         all_single[i].K, sw[i]);
+                }
+            });
+        }
+        for (std::thread& t : th) t.join();
     }
-
-    /* RTN (no Hessian) leaves out du and derr, so its chunks are taller; the same seam and scale
-     * checks must hold at that width. */
-    {
-        const Case c = { "L12 k4 no Hessian, 3584-row chunks", 12, 4, 0, 4096 + 100, 128,
-                         false, false };
-        std::vector<float> w = draw(c.N * c.K, 882, 6.0f);
-        const std::string name = "blk.0.k" + std::to_string(c.K) + ".weight";
+    REQUIRE_EQ(fn(zero, 1), (int)RAD_OK);
+    for (size_t i = 0; i < n_single; ++i) {
+        const Case& c = all_single[i];
         Opts o = opts(c);
-        REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-        const Quantised host = quantise(quantizer("gptq"), o, name.c_str(), c.N, c.K, w);
-        REQUIRE_EQ(fn(zero, 1), (int)RAD_OK);
-        const Quantised card = quantise(quantizer("gptq"), o, name.c_str(), c.N, c.K, w);
-        REQUIRE_EQ(host.status, RAD_OK);
+        const Quantised card = quantise(qz, o, sname[i].c_str(), c.N, c.K, sw[i]);
+        REQUIRE_EQ(shosts[i].status, RAD_OK);
         REQUIRE_EQ(card.status, RAD_OK);
         std::string where;
-        const bool ok = same(host, card, &where);
+        const bool ok = same(shosts[i], card, &where);
         std::fprintf(stderr, "    %-44s %s%s\n", c.what, ok ? "same bytes" : "DIFFERS at ",
                      ok ? "" : where.c_str());
         CHECK(ok);
@@ -216,10 +226,32 @@ TEST(the_card_writes_the_hosts_bytes) {
                          true, true };
         const std::vector<float> w = draw(c.N * c.K, 777, 6.0f);
         Opts o = opts(c);
+        constexpr int kSide = 3, kRounds = 3;
+        std::vector<std::vector<float>> ws(kSide);
+        for (int x = 0; x < kSide; ++x) ws[(size_t)x] = draw(c.N * c.K, 900 + (uint64_t)x, 6.0f);
+
+        /* Compute all four host references in parallel once under host mode. */
+        Quantised host;
+        std::vector<Quantised> hosts(kSide);
         REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-        const Quantised host = quantise(quantizer("gptq"), o, "blk.0.k256.weight", c.N, c.K, w);
+        {
+            std::vector<std::thread> th;
+            th.emplace_back([&] {
+                Opts ox = o;
+                host = quantise(qz, ox, "blk.0.k256.weight", c.N, c.K, w);
+            });
+            for (int x = 0; x < kSide; ++x)
+                th.emplace_back([&, x] {
+                    Opts ox = o;
+                    hosts[(size_t)x] = quantise(qz, ox, "blk.0.k256.weight", c.N, c.K, ws[(size_t)x]);
+                });
+            for (std::thread& t : th) t.join();
+        }
+        REQUIRE_EQ(host.status, RAD_OK);
+        for (int x = 0; x < kSide; ++x) REQUIRE_EQ(hosts[(size_t)x].status, RAD_OK);
+
         REQUIRE_EQ(fn(both, 2), (int)RAD_OK);
-        const Quantised card = quantise(quantizer("gptq"), o, "blk.0.k256.weight", c.N, c.K, w);
+        const Quantised card = quantise(qz, o, "blk.0.k256.weight", c.N, c.K, w);
         REQUIRE_EQ(card.status, RAD_OK);
         std::string where;
         const bool ok = same(host, card, &where);
@@ -229,16 +261,6 @@ TEST(the_card_writes_the_hosts_bytes) {
 
         /* Weights quantised side by side, as rad-convert --gpus runs its large ones, each split
          * over both cards: copies to and from the cards from several threads at once. */
-        constexpr int kSide = 3, kRounds = 3;
-        std::vector<std::vector<float>> ws;
-        std::vector<Quantised> hosts;
-        REQUIRE_EQ(fn(nullptr, 0), (int)RAD_OK);
-        for (int x = 0; x < kSide; ++x) {
-            ws.push_back(draw(c.N * c.K, 900 + (uint64_t)x, 6.0f));
-            hosts.push_back(quantise(quantizer("gptq"), o, "blk.0.k256.weight", c.N, c.K, ws.back()));
-            REQUIRE_EQ(hosts.back().status, RAD_OK);
-        }
-        REQUIRE_EQ(fn(both, 2), (int)RAD_OK);
         int bad = 0;
         for (int round = 0; round < kRounds; ++round) {
             std::vector<Quantised> cards(kSide);
@@ -246,7 +268,7 @@ TEST(the_card_writes_the_hosts_bytes) {
             for (int x = 0; x < kSide; ++x)
                 th.emplace_back([&, x] {
                     Opts ox = o;
-                    cards[(size_t)x] = quantise(quantizer("gptq"), ox, "blk.0.k256.weight", c.N,
+                    cards[(size_t)x] = quantise(qz, ox, "blk.0.k256.weight", c.N,
                                                 c.K, ws[(size_t)x]);
                 });
             for (std::thread& t : th) t.join();

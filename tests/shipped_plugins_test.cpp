@@ -256,13 +256,13 @@ TEST(every_shipped_family_has_at_most_one_plugin_for_an_imported_checkpoint) {
     CHECK_EQ(takers["qwen35"][0], std::string("qwen35_fp8"));
     const Plugin* q35 = r.plugin("qwen35_fp8");
     REQUIRE(q35 != nullptr);
-    bool saw_w8 = false;
+    int saw_int8 = 0;
     for (const Plugin::ArchClaim& c : q35->arch_claims)
-        if (c.arch_id == "qwen35" && c.quant == "w8a8_fwht128") {
-            saw_w8 = true;
+        if (c.arch_id == "qwen35" && (c.quant == "w8a8_fwht128" || c.quant == "w2a8_hadamard")) {
+            ++saw_int8;
             CHECK(!c.serves_imports);
         }
-    CHECK(saw_w8);
+    CHECK_EQ(saw_int8, 2);
 }
 
 /* drama-3's input as fish-speech's server writes it (chunking.py, generate.py): each speaker's turn
@@ -849,4 +849,44 @@ TEST(flux2_plugin_declares_cleanly_at_tp1_and_tp2_against_host_kernels) {
         CHECK(b.errors().empty());
         CHECK_OK(b.finish());
     }
+}
+
+TEST(glm_plugin_reports_host_target_and_parses_kfd_properties_line_by_line) {
+    const std::string path = dir_of("kernels") + "/glm.so";
+    void* h = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!h) SKIP("glm.so not built here");
+
+    auto info_fn  = (const RadPluginInfo* (*)())dlsym(h, "rad_plugin_info");
+    auto cnt_fn   = (int (*)())dlsym(h, "rad_kernel_count");
+    auto check_fn = (int (*)(const char*))dlsym(h, "rad_glm_machine_check");
+    REQUIRE(info_fn && cnt_fn && check_fn);
+
+    const RadPluginInfo* pi = info_fn();
+    REQUIRE(pi != nullptr && pi->build_target != nullptr);
+    /* Host-only build has 1 reference row and must report "host", not a hardcoded GPU target. */
+    if (cnt_fn() == 1)
+        CHECK_EQ(std::string(pi->build_target), std::string("host"));
+
+    /* Non-numeric lines preceding gfx_target_version in a KFD properties file must not stop
+     * parsing early. */
+    const std::string root = radtest::make_tmp_dir("glm_kfd");
+    std::filesystem::create_directories(root + "/0");
+    auto write_props = [&](const char* body) {
+        FILE* f = std::fopen((root + "/0/properties").c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::fputs(body, f);
+        std::fclose(f);
+    };
+    write_props("cpu_cores_count 0\n"
+                "name gfx1100_string_value\n"
+                "single_token_line\n"
+                "gfx_target_version 110000\n");
+    CHECK_EQ(check_fn(root.c_str()), (int)RAD_E_UNSUPPORTED);
+
+    write_props("name gfx1201_string_value\n"
+                "gfx_target_version 120100\n");
+    CHECK_EQ(check_fn(root.c_str()), (int)RAD_OK);
+
+    std::filesystem::remove_all(root);
+    dlclose(h);
 }

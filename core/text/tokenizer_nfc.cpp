@@ -23,13 +23,15 @@ namespace {
 class NfcQuick {
 public:
     NfcQuick() : not_yes_(kWords, 0), marked_(kWords, 0) {
+        std::vector<uint32_t> v;
+        v.reserve(8);
         for (size_t i = 0; i < k_decomp_rows_n; ++i) {
             const DecompRow& r = k_decomp_rows[i];
             if (r.len_c == 0) continue;
-            std::vector<uint32_t> v{ r.cpt };
+            v.assign(1, r.cpt);
             unorm_decompose(v, false);
             unorm_compose(v);
-            if (v != std::vector<uint32_t>{ r.cpt }) set(not_yes_, r.cpt);
+            if (v.size() != 1 || v[0] != r.cpt) set(not_yes_, r.cpt);
         }
         for (size_t i = 0; i < k_compose_n; ++i) set(not_yes_, k_compose[i].b);
         for (uint32_t c = 0x1161; c <= 0x1175; ++c) set(not_yes_, c);   /* Hangul V, composes after L */
@@ -77,14 +79,13 @@ public:
 
 private:
     enum { kBoundary, kKeep, kChange };
-    static constexpr uint32_t kInvalidLen = UINT32_MAX;
     static constexpr size_t kWords = (0x110000 + 63) / 64;
     static void set(std::vector<uint64_t>& b, uint32_t c) { b[c >> 6] |= 1ull << (c & 63); }
     static bool get(const std::vector<uint64_t>& b, uint32_t c) { return (b[c >> 6] >> (c & 63)) & 1; }
 
     /* kBoundary: a well-formed codepoint with class 0 and NFC_QC Yes. kKeep: well-formed, NFC_QC
      * Yes, a nonzero class (in `ccc`) the caller checks for order. kChange: anything else; an
-     * invalid byte reports a length of 1 and kInvalidLen in `ccc`. */
+     * invalid byte reports a length of 1. */
     int classify(const uint8_t* p, size_t n, uint32_t* len, uint32_t* ccc) const {
         const uint32_t b = p[0];
         *ccc = 0;
@@ -97,17 +98,16 @@ private:
         } else if (b >= 0xE0 && b < 0xF0 && cont(1) && cont(2)) {
             c = ((b & 0x0F) << 12) | ((p[1] & 0x3F) << 6) | (p[2] & 0x3F);
             *len = 3;
-            if (c < 0x800 || (c >= 0xD800 && c <= 0xDFFF)) { *len = 1; *ccc = kInvalidLen; return kChange; }
+            if (c < 0x800 || (c >= 0xD800 && c <= 0xDFFF)) { *len = 1; return kChange; }
         } else if (b >= 0xF0 && b < 0xF5 && cont(1) && cont(2) && cont(3)) {
             c = ((b & 0x07) << 18) | ((p[1] & 0x3F) << 12) | ((p[2] & 0x3F) << 6) | (p[3] & 0x3F);
             *len = 4;
-            if (c < 0x10000 || c > 0x10FFFF) { *len = 1; *ccc = kInvalidLen; return kChange; }
+            if (c < 0x10000 || c > 0x10FFFF) { *len = 1; return kChange; }
         } else {
             *len = 1;
-            *ccc = kInvalidLen;
             return kChange;
         }
-        if (get(not_yes_, c)) { *ccc = get(marked_, c) ? unorm_ccc(c) : 0; return kChange; }
+        if (get(not_yes_, c)) return kChange;
         if (!get(marked_, c)) return kBoundary;
         *ccc = unorm_ccc(c);
         return *ccc ? kKeep : kBoundary;

@@ -1,19 +1,14 @@
 /* rad_util.cpp -- logging, string formatting, Geometry and constraint matching. */
+#include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <sstream>
 #include "../rad_internal.h"
 
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
-#include <cinttypes>
-#include <ctime>
 #include <fcntl.h>
-#include <iterator>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -195,16 +190,20 @@ void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
     /* A line longer than the stack buffer is formatted again in full, so a trace row of many
      * values (RADIANCE_DUMP_HEAD) is never cut at 4 KiB. */
     char buf[4096];
+    buf[0] = '\0';
     std::string big;
     va_list ap, ap2;
     va_start(ap, fmt);
     va_copy(ap2, ap);
     const int n = vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    if (n >= (int)sizeof buf) {
+    if (n < 0) {
+        buf[0] = '\0';
+    } else if (n >= (int)sizeof buf) {
         big.resize((size_t)n + 1);
-        vsnprintf(big.data(), big.size(), fmt, ap2);
-        big.resize((size_t)n);
+        const int n2 = vsnprintf(big.data(), big.size(), fmt, ap2);
+        if (n2 > 0) big.resize(std::min((size_t)n2, (size_t)n));
+        else big.clear();
     }
     va_end(ap2);
     /* Strip terminal-escape and control bytes (preserving \t and intentional multi-line \n) so no
@@ -216,7 +215,7 @@ void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
         }
     };
     if (big.empty()) {
-        const size_t len = (n > 0 && n < (int)sizeof buf) ? (size_t)n : std::strlen(buf);
+        const size_t len = (n > 0 && n < (int)sizeof buf) ? (size_t)n : 0;
         scrub(buf, len);
     } else {
         scrub(big.data(), big.size());
@@ -249,9 +248,10 @@ void log_emit(Log l, const char* file, int line, const char* fmt, ...) {
 
 void fatal(const char* fmt, ...) {
     char msg[4096];
+    msg[0] = '\0';
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(msg, sizeof msg, fmt, ap);
+    if (vsnprintf(msg, sizeof msg, fmt, ap) < 0) msg[0] = '\0';
     va_end(ap);
     fprintf(stderr, "%sradiance: fatal: %s%s\n", isatty(2) ? "\033[31m" : "", msg,
             isatty(2) ? "\033[0m" : "");
@@ -318,10 +318,19 @@ size_t Geometry::slot(std::string_view k, int kind) {
     return i;
 }
 
-void Geometry::set_i(std::string_view k, long long v) { ivals_[slot(k, RAD_P_INT)] = v; rebuild(); }
-void Geometry::set_f(std::string_view k, double v)    { dvals_[slot(k, RAD_P_F64)] = v; rebuild(); }
+void Geometry::set_i(std::string_view k, long long v) {
+    const std::string key(k);
+    ivals_[slot(key, RAD_P_INT)] = v;
+    rebuild();
+}
+void Geometry::set_f(std::string_view k, double v) {
+    const std::string key(k);
+    dvals_[slot(key, RAD_P_F64)] = v;
+    rebuild();
+}
 void Geometry::set_s(std::string_view k, std::string_view v) {
-    svals_[slot(k, RAD_P_STR)] = std::string(v);
+    const std::string key(k), val(v);
+    svals_[slot(key, RAD_P_STR)] = val;
     rebuild();
 }
 
@@ -381,6 +390,7 @@ std::string Geometry::str() const {
 /* A constraint on a key the geometry lacks does not hold (libr4d's rule): a row constraining an
  * optional parameter serves only callers that state it, and others get a row without it. */
 bool constraint_holds(const RadConstraint& c, const Geometry& g) {
+    if (!c.key) return false;
     if (c.op == RAD_C_IN) {
         const char* v = g.get_s(c.key);
         if (!v) {
@@ -402,12 +412,13 @@ bool constraint_holds(const RadConstraint& c, const Geometry& g) {
         case RAD_C_EQ:  return v == c.ival;
         case RAD_C_LE:  return v <= c.ival;
         case RAD_C_GE:  return v >= c.ival;
-        case RAD_C_DIV: return c.ival != 0 && (v % c.ival) == 0;
+        case RAD_C_DIV: return c.ival != 0 && (c.ival == -1 || (v % c.ival) == 0);
         default:        return false;
     }
 }
 
 std::string constraint_why(const RadConstraint& c, const Geometry& g) {
+    if (!c.key) return "<null constraint key>";
     static const char* opname[] = { "==", "<=", ">=", "%", "in" };
     const char* on = (c.op >= 0 && c.op < (int)std::size(opname)) ? opname[c.op] : "?";
 

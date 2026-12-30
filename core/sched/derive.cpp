@@ -127,14 +127,9 @@ std::vector<int32_t> cvec_take_cast_route_slots(CvecCastState* st, int32_t step)
 
 static ReasoningCount::State cvec_think_state(const Request* r, int64_t* body_out,
                                               int64_t max_output_tokens = INT64_MAX) {
-    ReasoningCount rc;
-    rc.start(r->sp.reasoning);
     const int64_t n = std::min<int64_t>((int64_t) r->output.size(),
                                         std::max<int64_t>(0, max_output_tokens));
-    for (int64_t i = 0; i < n; ++i) {
-        rc.push(r->sp.reasoning, r->output[(size_t) i]);
-        if (rc.st == ReasoningCount::Done) break;
-    }
+    const ReasoningCount rc = r->reasoning_at((size_t) n);
     if (body_out) *body_out = rc.body;
     return rc.st;
 }
@@ -189,19 +184,15 @@ void cvec_fill_init(const StepEntry& e, const CvecCastState& st, AdvCvecInit* ou
     out->open        = r->sp.reasoning.n_open > 1 ? -1 : r->sp.reasoning.open;
     out->close       = r->sp.reasoning.n_close > 1 ? -1 : r->sp.reasoning.close;
     out->known       = (r->sp.reasoning.known() && r->sp.reasoning.n_close <= 1) ? 1 : 0;
-    ReasoningCount rc;
-    rc.start(r->sp.reasoning);
     const int64_t end_pos = e.is_prefill ? ((int64_t)e.ctx_len + (int64_t)e.n_tokens)
                                          : (int64_t)e.ctx_len;
     int64_t upto = std::max<int64_t>(0, end_pos - (int64_t)r->prompt.size());
     upto = std::min<int64_t>(upto, (int64_t)r->output.size());
-    for (int64_t j = 0; j < upto; ++j) {
-        rc.push(r->sp.reasoning, r->output[(size_t)j]);
-        if (rc.st == ReasoningCount::Done) break;
-    }
+    const ReasoningCount rc = r->reasoning_at((size_t)upto);
     out->rc_st       = (int32_t)rc.st;
     out->rc_body     = (int32_t)rc.body;
     out->skip_answer = (st.skip_answer_on_tools && r->has_tools) ? 1 : 0;
+    out->frame_plus1 = r->sp.reasoning.frame >= 0 ? r->sp.reasoning.frame + 1 : 0;
 }
 
 static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap, int64_t* n_out) {
@@ -219,14 +210,10 @@ static int d_projection_on_rows(const DeriveInput& in, int32_t* out, int64_t cap
             int64_t prompt_len = 0;
             if (host_cast_decode) {
                 prompt_len = (int64_t) e.req->prompt.size();
-                rc.start(e.req->sp.reasoning);
                 const int64_t pre_out = std::min<int64_t>(
                     (int64_t) e.req->output.size(),
                     std::max<int64_t>(0, (int64_t) e.ctx_len - prompt_len));
-                for (int64_t j = 0; j < pre_out; ++j) {
-                    rc.push(e.req->sp.reasoning, e.req->output[(size_t) j]);
-                    if (rc.st == ReasoningCount::Done) break;
-                }
+                rc = e.req->reasoning_at((size_t) pre_out);
             }
             const bool host_cast_tree = host_cast_decode && e.draft_parent != nullptr &&
                                         e.n_spec > 0 && e.n_spec < (end - b) &&
@@ -377,7 +364,8 @@ static int d_prefill_tail(const DeriveInput& in, int32_t* out, int64_t cap, int6
     *produced = 1;
     out[0] = 0;
     if (!in.n_out) return RAD_OK;
-    std::vector<uint8_t> keep((size_t)in.n_tok, 0);
+    thread_local std::vector<uint8_t> keep;
+    keep.assign((size_t)in.n_tok, 0);
     for (int64_t j = 0; j < in.n_out; ++j) {
         const int32_t r = in.out_ids[j];
         if (r < 0 || r >= in.n_tok) return RAD_E_INVAL;

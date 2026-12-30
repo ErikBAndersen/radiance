@@ -1,4 +1,4 @@
-# kv-common.sh -- shared server lifecycle, health-wait, prompt and JSON helpers for scripts/kv-*.sh.
+# kv-common.sh -- shared server lifecycle, health-wait, prompt and JSON helpers for scripts/experiments/kv-*.sh.
 # Sourced after ROOT, BUILD, MODEL, PORT, OUT are set.
 
 BIN="$BUILD/bin/radiance"

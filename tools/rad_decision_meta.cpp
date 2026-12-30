@@ -1,5 +1,5 @@
-/* rad_decision_meta.cpp -- decision-model container metadata loaders (clef, readout, laya)
- * extracted from tools/rad_convert.cpp. */
+/* rad_decision_meta.cpp -- decision-model container metadata loaders (clef, readout, laya,
+ * hsdecide) extracted from tools/rad_convert.cpp. */
 #include "format/checkpoint.h"
 #include "rad_internal.h"
 #include "util/json.h"
@@ -56,13 +56,22 @@ int clef_metadata(const std::string& in, const std::string& config_dir, const Ch
         RAD_ERR("%s: %s", path.c_str(), e.what());
         return -1;
     }
-    for (const char* k :
-         { "hidden_size", "width", "routing_layers", "layers", "heads", "feedforward" }) {
-        if (!c.contains(k) || !c[k].is_number_integer() || c[k].get<long long>() <= 0) {
-            RAD_ERR("%s: `%s` is missing or not a positive integer", path.c_str(), k);
-            return -1;
+    if (!c.is_object()) {
+        RAD_ERR("%s: not a JSON object", path.c_str());
+        return -1;
+    }
+    try {
+        for (const char* k :
+             { "hidden_size", "width", "routing_layers", "layers", "heads", "feedforward" }) {
+            if (!c.contains(k) || !c[k].is_number_integer() || c[k].get<long long>() <= 0) {
+                RAD_ERR("%s: `%s` is missing or not a positive integer", path.c_str(), k);
+                return -1;
+            }
+            meta.set(std::string("decision.clef.") + k, std::to_string(c[k].get<long long>()));
         }
-        meta.set(std::string("decision.clef.") + k, std::to_string(c[k].get<long long>()));
+    } catch (const std::exception& e) {
+        RAD_ERR("%s: %s", path.c_str(), e.what());
+        return -1;
     }
     for (const char* k : { "prior_logit_scale", "joint_logit_scale", "residual_gate" }) {
         const SrcTensor* t = ck.find(k);
@@ -72,15 +81,20 @@ int clef_metadata(const std::string& in, const std::string& config_dir, const Ch
             return -1;
         }
         float v = 0.0f;
-        if (t->rad_dtype == RAD_BF16) {
+        if (t->rad_dtype == RAD_BF16 && t->bytes == 2) {
             uint16_t h = 0;
             std::memcpy(&h, t->data, 2);
             const uint32_t u = (uint32_t)h << 16;
             std::memcpy(&v, &u, 4);
-        } else if (t->rad_dtype == RAD_F32 && t->bytes >= 4) {
+        } else if (t->rad_dtype == RAD_F32 && t->bytes == 4) {
             std::memcpy(&v, t->data, 4);
         } else {
-            RAD_ERR("the head's `%s` is %s; bf16 or f32 is read", k, rad_dtype_name(t->rad_dtype));
+            RAD_ERR("the head's `%s` is %s (%lld bytes); scalar bf16 or f32 is read", k,
+                    rad_dtype_name(t->rad_dtype), (long long)t->bytes);
+            return -1;
+        }
+        if (!std::isfinite(v)) {
+            RAD_ERR("the head's `%s` is not finite", k);
             return -1;
         }
         char s[32];
@@ -123,6 +137,7 @@ int readout_metadata(const std::string& in, const std::string& config_dir, Check
         return -1;
     };
     if (!c.is_object()) return bad("not an object");
+    try {
     const std::string mode = c.value("attention_mode", std::string("causal"));
     if (mode != "noncausal_full_attention") {
         /* block_bidirectional (Adjudex 0.8B v7: the prefix up to the state reads itself both ways,
@@ -161,23 +176,30 @@ int readout_metadata(const std::string& in, const std::string& config_dir, Check
             return bad("`midloop` is not the parameter-free damped-Euler recurrence served");
         std::vector<std::pair<int, int>> blocks;
         if (ml.contains("blocks")) {
-            if (!ml["blocks"].is_array()) return bad("midloop `blocks` is not an array");
+            if (!ml["blocks"].is_array() || ml["blocks"].empty())
+                return bad("midloop `blocks` is not a non-empty array");
             for (const Json& bl : ml["blocks"]) {
                 if (!bl.is_array() || bl.size() != 2 || !bl[0].is_number_integer() ||
                     !bl[1].is_number_integer())
                     return bad("a midloop block is not [a, b]");
-                blocks.push_back({ bl[0].get<int>(), bl[1].get<int>() });
+                const int ba = bl[0].get<int>(), bb = bl[1].get<int>();
+                if (ba < 0 || bb < ba) return bad("a midloop block has invalid layer bounds");
+                blocks.push_back({ ba, bb });
             }
         } else {
-            blocks.push_back({ ml.value("a", -1), ml.value("b", -1) });
+            const int ba = ml.value("a", -1), bb = ml.value("b", -1);
+            if (ba < 0 || bb < ba) return bad("midloop has invalid [a, b] bounds");
+            blocks.push_back({ ba, bb });
         }
+        const int passes = ml.value("passes", 1);
+        if (passes <= 0) return bad("midloop `passes` must be positive");
         std::sort(blocks.begin(), blocks.end(),
                   [](const auto& x, const auto& y) { return x.second < y.second; });
         std::string bs;
         for (const auto& [a, b] : blocks)
             bs += (bs.empty() ? "" : " ") + std::to_string(a) + "-" + std::to_string(b);
         meta.set("decision.readout.midloop.blocks", bs);
-        meta.set("decision.readout.midloop.passes", std::to_string(ml.value("passes", 1)));
+        meta.set("decision.readout.midloop.passes", std::to_string(passes));
     }
     /* GLiDE names its prompt in `prompt_format` and d3 its release in `format_id` (or `prompt`
      * `d3`); another release's template is given with --set. */
@@ -191,6 +213,9 @@ int readout_metadata(const std::string& in, const std::string& config_dir, Check
         else
             return bad("names no prompt this converter knows: --set decision.readout.template=NAME, "
                        "a template the server has (core/server/adapters/readout_NAME.cpp)");
+    }
+    } catch (const std::exception& e) {
+        return bad(e.what());
     }
     /* Meteor, Adjudex and pplx-decider save the bare Qwen3_5Model: `language_model.*` and
      * `visual.*` where the qwen35 trunk reads the full model's `model.` names. */
@@ -292,6 +317,7 @@ int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn&
         std::snprintf(s, sizeof s, "%.9g", v);
         return std::string(s);
     };
+    try {
     std::string temps = "1 1 1";
     if (rl.contains("temperature")) {
         const Json& t = rl["temperature"];
@@ -301,15 +327,27 @@ int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn&
                     "noul)", dir.c_str());
             return -1;
         }
-        temps = num(t[0].get<double>()) + " " + num(t[1].get<double>()) + " " +
-                num(t[2].get<double>());
+        const double t0 = t[0].get<double>(), t1 = t[1].get<double>(), t2 = t[2].get<double>();
+        if (!(t0 > 0.0 && std::isfinite(t0) && t1 > 0.0 && std::isfinite(t1) &&
+              t2 > 0.0 && std::isfinite(t2))) {
+            RAD_ERR("%s/rl_agent_config.json: `temperature` values must be positive and finite",
+                    dir.c_str());
+            return -1;
+        }
+        temps = num(t0) + " " + num(t1) + " " + num(t2);
     }
     meta.set("decision.laya.temperature", temps);
     if (rl.contains("temperature_by_options") && rl["temperature_by_options"].is_object())
-        for (const auto& kv : rl["temperature_by_options"].items())
-            if (kv.value().is_number())
-                meta.set("decision.laya.temperature_by_options." + kv.key(),
-                         num(kv.value().get<double>()));
+        for (const auto& kv : rl["temperature_by_options"].items()) {
+            if (!kv.value().is_number()) continue;
+            const double tv = kv.value().get<double>();
+            if (!(tv > 0.0 && std::isfinite(tv))) {
+                RAD_ERR("%s/rl_agent_config.json: temperature_by_options.%s must be positive and finite",
+                        dir.c_str(), kv.key().c_str());
+                return -1;
+            }
+            meta.set("decision.laya.temperature_by_options." + kv.key(), num(tv));
+        }
 
     /* The special tokens by name (tokenizer_config.json), their ids from tokenizer.json. */
     const std::string tdir = dir + "/tokenizer";
@@ -326,12 +364,14 @@ int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn&
         }
         const std::string tok = v->get<std::string>();
         long long id = -1;
-        if (tj.contains("added_tokens"))
+        if (tj.contains("added_tokens") && tj["added_tokens"].is_array())
             for (const auto& a : tj["added_tokens"])
-                if (a.contains("content") && a["content"] == tok && a.contains("id"))
+                if (a.is_object() && a.contains("content") && a["content"] == tok &&
+                    a.contains("id") && a["id"].is_number_integer())
                     id = a["id"].get<long long>();
-        if (id < 0 && tj.contains("model") && tj["model"].contains("vocab") &&
-            tj["model"]["vocab"].is_object() && tj["model"]["vocab"].contains(tok))
+        if (id < 0 && tj.contains("model") && tj["model"].is_object() &&
+            tj["model"].contains("vocab") && tj["model"]["vocab"].is_object() &&
+            tj["model"]["vocab"].contains(tok) && tj["model"]["vocab"][tok].is_number_integer())
             id = tj["model"]["vocab"][tok].get<long long>();
         if (id < 0) {
             RAD_ERR("%s: the %s '%s' is not in the vocabulary", tokjson->c_str(), which,
@@ -341,6 +381,10 @@ int laya_metadata(const std::string& in, const std::string& config_dir, MetaOwn&
         const std::string base = std::string(which).substr(0, std::strlen(which) - 6);
         meta.set("decision.laya." + base, std::to_string(id));
         if (base == "mask") meta.set("decision.laya.mask_token", tok);
+    }
+    } catch (const std::exception& e) {
+        RAD_ERR("%s: %s", dir.c_str(), e.what());
+        return -1;
     }
     meta.set("decision.type", "laya");
     meta.finish();
@@ -370,20 +414,25 @@ int hsdecide_metadata(const std::string& in, const std::string& config_dir, Meta
         RAD_ERR("%s: %s", path.c_str(), e.what());
         return -1;
     }
-    const Json t = c.is_object() && c.contains("typed") ? c["typed"] : Json();
-    const bool ok = c.is_object() && c.value("prompt_version", 0) == 2 && t.is_object() &&
-                    t.value("codes", std::string()) == "pairs" &&
-                    t.value("question_labels", std::string()) == "positions" &&
-                    t.contains("truncate") && t["truncate"] == false &&
-                    t.contains("plain_text") && t["plain_text"] == true &&
-                    t.contains("max_request_tokens") && t["max_request_tokens"].is_number_integer() &&
-                    t["max_request_tokens"].get<int64_t>() > 0;
-    if (!ok) {
-        RAD_ERR("%s: not hs-decide-1-flash's input format (prompt_version 2; typed: codes pairs, "
-                "question_labels positions, truncate false, plain_text true, max_request_tokens)", path.c_str());
+    try {
+        const Json t = c.is_object() && c.contains("typed") ? c["typed"] : Json();
+        const bool ok = c.is_object() && c.value("prompt_version", 0) == 2 && t.is_object() &&
+                        t.value("codes", std::string()) == "pairs" &&
+                        t.value("question_labels", std::string()) == "positions" &&
+                        t.contains("truncate") && t["truncate"] == false &&
+                        t.contains("plain_text") && t["plain_text"] == true &&
+                        t.contains("max_request_tokens") && t["max_request_tokens"].is_number_integer() &&
+                        t["max_request_tokens"].get<int64_t>() > 0;
+        if (!ok) {
+            RAD_ERR("%s: not hs-decide-1-flash's input format (prompt_version 2; typed: codes pairs, "
+                    "question_labels positions, truncate false, plain_text true, max_request_tokens)", path.c_str());
+            return -1;
+        }
+        meta.set("decision.hsdecide.max_request_tokens", std::to_string(t["max_request_tokens"].get<int64_t>()));
+    } catch (const std::exception& e) {
+        RAD_ERR("%s: %s", path.c_str(), e.what());
         return -1;
     }
-    meta.set("decision.hsdecide.max_request_tokens", std::to_string(t["max_request_tokens"].get<int64_t>()));
     RAD_INFO("hsdecide %s: max_request_tokens %s", path.c_str(), meta.get("decision.hsdecide.max_request_tokens"));
     return 0;
 }

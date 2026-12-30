@@ -154,6 +154,7 @@ TEST(allow_host_repeats_and_refuses_the_empty_name) {
 /* --keep-token repeats, and an empty one is refused: it names no token. */
 TEST(keep_token_repeats_and_refuses_the_empty_token) {
     CHECK_EQ(parse_fresh({ "--keep-token", "" }), RAD_E_INVAL);
+    CHECK_EQ(parse_fresh({ "--grammar-mask-mib", "0" }), RAD_E_INVAL);
     Config c;
     CHECK_EQ(parse({ "--keep-token", "<td>", "--keep-token", "</td>" }, &c), 0);
     REQUIRE(c.keep_tokens.size() == 2);
@@ -691,7 +692,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--radiance-home", { "/h1:/h2" } }, { "--kernels", { "libref" } },
         { "--tp", { "2" } }, { "--tp-wire", { "wht6" } }, { "--tp-wire-min-kb", { "64" } },
         { "--shard-trunk", { "on" } }, { "--shard-attn", { "on" } },
-        { "--tp-attn-split", { "rows" } }, { "--weight-prefetch", { "off" } },
+        { "--tp-attn-split", { "rows" } }, { "--prefill-staging", { "off" } },
+        { "--weight-prefetch", { "off" } },
         { "--p2p", { "off" } }, { "--max-num-batched-tokens", { "512" } },
         { "--busy-prefill-chunk", { "256" } }, { "--prefill-interleave", { "2" } },
         { "--preempt-wait-ms", { "5000" } },
@@ -705,7 +707,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--kv-host-tokens", { "1048576" } },
         { "--host-pool-mib", { "1024" } }, { "--host-headroom-mib", { "2048" } },
         { "--embedding-placement", { "vram" } },
-        { "--vision-tower-placement", { "ram" } }, { "--ngram-placement", { "disk" } },
+        { "--vision-tower-placement", { "disk" } }, { "--ngram-placement", { "disk" } },
         { "--debug-draft-oracle", { "/o.txt", "--spec-ngram", "4" } },
         { "--prefix-cache-mib", { "256" } }, { "--prefix-cache-ttl", { "60" } },
         { "--prefix-cache-ttl-stop", { "true", "--prefix-cache-save", "/c.pcs" } },
@@ -723,9 +725,10 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--checkpoint-slots", { "4" } },
         { "--checkpoint-policy", { "tip-only" } },
         { "--checkpoint-dtype", { "bf16" } },
-        { "--prefix-resume", { "nearest" } },
+        { "--prefix-resume", { "nearest" } }, { "--reply-snapshot", { "on" } },
         { "--num-speculative-tokens", { "2" } }, { "--spec-ngram", { "4" } },
         { "--spec-ngram-min", { "1" } }, { "--spec-ngram-max", { "6" } },
+        { "--spec-ngram-cost", { "10", "--spec-ngram", "4" } },
         { "--draft-window", { "fixed" } }, { "--draft-short-from", { "4" } },
         { "--draft-max-lanes", { "2" } }, { "--draft-min-accept", { "2.1" } },
         { "--draft-depth0", { "on" } }, { "--draft-probe", { "32" } },
@@ -747,7 +750,7 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--host", { "127.0.0.1" } }, { "--port", { "8001" } }, { "--api-key", { "k" } },
         { "--api-key-env", { "RAD_KEY_ENV_INVENTORY" } },
         { "--allow-host", { "box" } },
-        { "--keep-token", { "<td>" } },
+        { "--keep-token", { "<td>" } }, { "--grammar-mask-mib", { "128" } },
         { "--trusted-proxy", { "127.0.0.0/8" } },
         { "--served-model-name", { "m" } }, { "--mm-max-patches", { "1024" } },
         { "--control-vector", { "off" } },
@@ -800,6 +803,8 @@ const std::map<std::string, std::vector<std::string>>& legal_values() {
         { "--calib-layers", { "0:32", "--calib-corpus", "/c.jsonl", "--calib-dir", "/d" } },
         { "--image-gen-max-pixels", { "1048576" } },
         { "--image-gen-max-refs", { "2" } },
+        { "--video-gen-max-frames", { "207" } },
+        { "--video-gen-max-steps", { "24" } },
         { "--lora", { "a=/adapters/a" } },
         { "--lora-dir", { "/" } },
         { "--max-loras", { "2", "--lora-target-modules", "q_proj" } },
@@ -2027,12 +2032,16 @@ TEST(spec_ngram_sets_the_window_and_refuses_another) {
         CHECK_EQ(parse({ "--spec-ngram-min", "5", "--spec-ngram-max", "3" }, &f), RAD_E_INVAL);
         CHECK_EQ(parse({ "--spec-ngram-max", "16" }, &f), RAD_E_INVAL);
         CHECK_EQ(parse({ "--spec-ngram", "65" }, &f), RAD_E_INVAL);
+        CHECK_EQ(parse({ "--spec-ngram-cost", "401" }, &f), RAD_E_INVAL);
     }
     Config g;
     CHECK_EQ(parse({ "--spec-ngram-min", "1", "--spec-ngram-max", "8" }, &g), RAD_OK);
     CHECK_EQ(g.spec_ngram_min, 1);
     CHECK_EQ(g.spec_ngram_max, 8);
     CHECK_EQ(g.n_spec, -1);              /* the range alone changes no window */
+    CHECK_EQ(g.spec_ngram_cost, 0);      /* measured unless given */
+    CHECK_EQ(parse({ "--spec-ngram-cost", "10" }, &g), RAD_OK);
+    CHECK_EQ(g.spec_ngram_cost, 10);
 }
 
 /* --gpu-headroom is an alias for --gpu-headroom-mib; both set the same field. */
@@ -2261,6 +2270,89 @@ TEST(autodiagnose_flag_and_mutual_exclusion) {
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--diagnose", "/tmp/d" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--debug-graph" }), RAD_E_INVAL);
     CHECK_EQ(parse_fresh({ "--autodiagnose", "--kld-record", "/tmp/r" }), RAD_E_INVAL);
+}
+
+TEST(dry_run_is_side_effect_free_and_checks_api_key_env_conflicts) {
+    LogGuard lg;
+    log_set_level(Log::Info);
+
+    const char* saved_home = std::getenv("RADIANCE_HOME");
+    const char* saved_kern = std::getenv("RADIANCE_KERNELS");
+    const std::string sh = saved_home ? saved_home : "";
+    const std::string sk = saved_kern ? saved_kern : "";
+    setenv("RADIANCE_HOME", "/tmp/rad_test_env_home", 1);
+    setenv("RADIANCE_KERNELS", "ref", 1);
+
+    {
+        Config c;
+        Argv a({ "--model", "/m/x.rad", "-vv", "--api-key-env", "RAD_TEST_UNSET_SECRET_KEY" });
+        unsetenv("RAD_TEST_UNSET_SECRET_KEY");
+        CHECK_EQ(config_parse(a.argc(), a.argv.data(), &c, /*dry_run=*/true), RAD_OK);
+        /* Dry-run must not mutate process-wide log level or require secret env lookup, while
+         * keeping read-only RADIANCE_HOME / RADIANCE_KERNELS parity with startup resolution. */
+        CHECK_EQ((int)log_level(), (int)Log::Info);
+        CHECK(c.api_key.empty());
+        CHECK_EQ(c.radiance_home, std::string("/tmp/rad_test_env_home"));
+        REQUIRE_EQ(c.kernel_hierarchy.size(), (size_t)1);
+        CHECK_EQ(c.kernel_hierarchy[0], std::string("ref"));
+    }
+    {
+        /* A failing non-dry-run parse with -vv must not leave global log level at Trace. */
+        Config c;
+        Argv a({ "--model", "/m/x.rad", "-vv", "--not-a-real-flag" });
+        CHECK_EQ(config_parse(a.argc(), a.argv.data(), &c, /*dry_run=*/false), RAD_E_INVAL);
+        CHECK_EQ((int)log_level(), (int)Log::Info);
+    }
+    {
+        /* Dry-run must still reject --keyless-remote-access combined with --api-key-env. */
+        Config c;
+        Argv a({ "--model", "/m/x.rad", "--api-key-env", "MY_KEY",
+                 "--i-understand-the-risks-and-want-keyless-remote-access" });
+        CHECK_EQ(config_parse(a.argc(), a.argv.data(), &c, /*dry_run=*/true), RAD_E_INVAL);
+    }
+
+    if (saved_home) setenv("RADIANCE_HOME", sh.c_str(), 1);
+    else unsetenv("RADIANCE_HOME");
+    if (saved_kern) setenv("RADIANCE_KERNELS", sk.c_str(), 1);
+    else unsetenv("RADIANCE_KERNELS");
+}
+
+TEST(draft_verify_block_does_not_enable_traversal_and_max_seqs_is_bounded) {
+    {
+        Config c;
+        CHECK_EQ(parse({ "--draft-verify", "block" }, &c), RAD_OK);
+        CHECK(c.draft_verify_block);
+        CHECK(!c.draft_verify_traversal);
+        CHECK(c.draft_coupling);
+    }
+    {
+        /* Programmatic draft_verify_block without --draft-verify in given must not set traversal. */
+        Config c;
+        c.draft_verify_block = true;
+        CHECK_EQ(parse({}, &c), RAD_OK);
+        CHECK(c.draft_verify_block);
+        CHECK(!c.draft_verify_traversal);
+    }
+    {
+        /* --max-num-seqs past 1<<20 is refused so max_seqs * 8 cannot overflow int64_t. */
+        Config c;
+        CHECK_EQ(parse({ "--max-num-seqs", "2000000" }, &c), RAD_E_INVAL);
+    }
+    {
+        /* --chat-template-kwargs @FILE larger than 1 MiB is rejected. */
+        const std::string dir = radtest::make_tmp_dir("cfg_kwargs");
+        const std::string big = dir + "/big.json";
+        if (FILE* f = std::fopen(big.c_str(), "wb")) {
+            std::string payload(1024 * 1024 + 64, ' ');
+            payload[0] = '{';
+            payload.back() = '}';
+            std::fwrite(payload.data(), 1, payload.size(), f);
+            std::fclose(f);
+        }
+        const std::string arg = "@" + big;
+        Config c;
+        CHECK_EQ(parse({ "--chat-template-kwargs", arg.c_str() }, &c), RAD_E_INVAL);
+    }
 }
 
 RAD_TEST_MAIN()

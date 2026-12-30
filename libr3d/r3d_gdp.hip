@@ -2,7 +2,7 @@
 // libr4d/r4d_gdp.hip.
 //
 // gfx11 port. The algorithm, blocking, split and numerics are libr4d's; the token kernels
-// (gdp_update, the anchor replay) are plain VALU and carry over unchanged. What changes is the
+// (gdp_update, the anchor replay) are plain VALU, with a TP4 specialization below. What changes is the
 // WMMA result layout (kernelcommon/rad_gpu_gdn_wmma_gfx11.h): gfx11 puts accumulator element r of
 // lane L at row 2 r + L / 16, where gfx12 has 8 (L / 16) + r. Every epilogue that indexed rows
 // as `16 t + 8 hi + r` indexes `16 t + 2 r + hi` here, and the runs it stored as one 16-byte row
@@ -15,14 +15,14 @@
 // multiple of 32 up to 128, `householder` Householder steps a token, f32 state [slot, H, V, K].
 //
 // The math is libref/ref_gdp.cpp's (gdp.md §4-§7); see that file for the recurrence and the
-// chunked WY form. Per token: g = -exp(A_log) softplus(a + dt_bias), S *= e^g once, then for each
+// chunked WY form. Per token: g = max(-exp(A_log) softplus(a + dt_bias), lower_bound), S *= e^g once, then for each
 // step j in order u = beta_j (v_j - S k^_j), S += u k^_j^T, and o = S q^ once, with k^ and q^ L2
 // normalised in f32 (eps inside the root) and q^ scaled.
 //
 // Precision. Both kernels keep the state and every product with it in f32 terms, so they agree
 // with libref (all-f32) to summation order, not to FLA's bf16 chunk precision (gdp.md §7, §9):
 //
-//   gdp_update  plain f32 VALU: four lanes a state row, 32 of its columns in each lane's registers.
+//   gdp_update  plain f32 VALU: four lanes a state row (32 columns per lane), or eight lanes (16 columns per lane) in the 6-head anchor specialization.
 //   gdp_chunk   WMMA where an operand is exact in bf16 and f32 VALU elsewhere. The raw q and k rows
 //               are bf16 inputs, so k_i.k_j and q_i.k_j are exact products on the matrix cores; the
 //               L2 norms are folded in afterwards as f32 scalars (k^_i = r_i k_i), never rounded
@@ -39,8 +39,8 @@
 //               the split form's state error is about twice the fused one's, a fiftieth of the
 //               device test's bound (tests/gdp_device_test.cpp).
 //
-// Rows of the state are independent: row e's update reads only row e and the shared keys. Both
-// kernels split head_v into 32-row slices, a workgroup each, recomputing the per-token keys (the
+// Rows of the state are independent: row e's update reads only row e and the shared keys. Except for
+// the six-head anchor specialization, both kernels split head_v into 32-row slices, a workgroup each, recomputing the per-token keys (the
 // chunk kernel its Gram matrices) per slice. At NemoChonk's head_v 64 that doubles the key work
 // and doubles the workgroups a decode or one-sequence prefill can spread over.
 #include <hip/hip_runtime.h>
@@ -76,7 +76,7 @@ struct GdpArgs {
   unsigned short* o;
   int H, V, n, verify;
   int anchor;                        // state_form anchor: column 0 the anchor, column 3 the records
-  float scale, eps;
+  float scale, eps, lower;
   int N;                             // sequences (gdp_chunk's prep kernel walks cu)
   const int* cidx;                   // fused conv: a sequence whose conv slot is negative is dead
 };
@@ -115,6 +115,160 @@ __device__ __forceinline__ float wave_sum(float x) {
   return x;
 }
 
+// TP4 NemoChonk anchor replay. One block owns the
+// whole [64,128] head so records can be replaced as soon as replay ends.
+// Eight lanes own a state row, each holding four float4s.
+struct GdpRow {
+  float4 v[4];
+
+  __device__ void load(const float* src, int part, bool warm) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      v[i] = warm ? ((const float4*)src)[part + 8 * i] : make_float4(0, 0, 0, 0);
+  }
+  __device__ void store(float* dst, int part) const {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) ((float4*)dst)[part + 8 * i] = v[i];
+  }
+  __device__ void decay(float a) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v[i].x *= a; v[i].y *= a; v[i].z *= a; v[i].w *= a;
+    }
+  }
+  template<bool Update>
+  __device__ float dot(const float4* key, int part, float val = 0, float beta = 0) {
+    float4 k[4];
+    float x = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      k[i] = key[part + 8 * i];
+      x = __builtin_fmaf(v[i].x, k[i].x, x);
+      x = __builtin_fmaf(v[i].y, k[i].y, x);
+      x = __builtin_fmaf(v[i].z, k[i].z, x);
+      x = __builtin_fmaf(v[i].w, k[i].w, x);
+    }
+    // Match the two partial sums and the two shuffles of the 4-lane recurrence.
+    x += __shfl_xor(x, 4, 32);
+    x += __shfl_xor(x, 1, 32);
+    x += __shfl_xor(x, 2, 32);
+    if constexpr (Update) {
+      const float u = beta * (val - x);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        v[i].x = __builtin_fmaf(u, k[i].x, v[i].x);
+        v[i].y = __builtin_fmaf(u, k[i].y, v[i].y);
+        v[i].z = __builtin_fmaf(u, k[i].z, v[i].z);
+        v[i].w = __builtin_fmaf(u, k[i].w, v[i].w);
+      }
+    }
+    return x;
+  }
+};
+
+__global__ __launch_bounds__(512) void r3d_gdp_anchor_kernel(GdpArgs g) {
+  constexpr int V = 64, Steps = 3, Stride = GKD + V + 1, R = 1 + Steps * Stride;
+  // A wave normalizes one vector. Stage up to four candidates
+  // together so only the register recurrence is serialized.
+  constexpr int Window = 4;
+  struct Token {
+    alignas(16) float kn[Steps + 1][GKD];
+    float v[Steps][V], beta[Steps], decay;
+  };
+  __shared__ Token tile[Window];
+  const int h = blockIdx.x, s = blockIdx.y, tid = threadIdx.x;
+  const int e = tid >> 3, part = tid & 7, wave = tid >> 5, lane = tid & 31;
+  const int begin = g.cu[s], end = g.cu[s + 1];
+  if (end <= begin) return;
+  const int accepted = g.acc ? g.acc[s] : 1;
+  const int* idx = g.sidx + (long)s * g.is0;
+  const long slot = idx[0], fac = idx[3 * g.is1];
+  auto* out = g.o + h * V + e;
+  if (slot < 0 || fac < 0 || (g.cidx && g.cidx[s] < 0)) {
+    if (!part) for (int t = begin; t < end; ++t) out[t * g.op] = 0;
+    return;
+  }
+  if (slot >= g.slots || fac >= g.slots) return;
+  const bool warm = !g.init || g.init[s];
+  float* base = g.state + h * g.ss1;
+  float* row = base + e * GKD;
+  float* records = base + fac * g.ss0;
+  GdpRow state;
+  constexpr int MaxRec = V * GKD / R;
+  const int na = max(0, min(accepted, MaxRec));
+  state.load(row + slot * g.ss0, part, warm);
+  if (warm) {
+    for (int b = 0; b < na; b += Window) {
+      const int count = min(Window, na - b);
+      for (int i = 0; i < count; ++i) {
+        const float* rec = records + (b + i) * R;
+        if (tid < Steps * GKD)
+          tile[i].kn[tid / GKD][tid % GKD] = rec[1 + (tid / GKD) * Stride + tid % GKD];
+        if (tid < Steps * V)
+          tile[i].v[tid / V][tid % V] = rec[1 + (tid / V) * Stride + GKD + tid % V];
+        if (tid < Steps) tile[i].beta[tid] = rec[(tid + 1) * Stride];
+        if (!tid) tile[i].decay = rec[0];
+      }
+      __syncthreads();
+      for (int i = 0; i < count; ++i) {
+        const Token& a = tile[i];
+        state.decay(expf(a.decay));
+#pragma unroll
+        for (int j = 0; j < Steps; ++j)
+          state.dot<true>((const float4*)a.kn[j], part, a.v[j][e], a.beta[j]);
+      }
+      __syncthreads();
+    }
+  }
+  state.store(row + slot * g.ss0, part);
+  const float rate = -expf(g.alog[h]), bias = g.dtb[h];
+  const int first = h * Steps;
+  for (int b = begin; b < end; b += Window) {
+    const int count = min(Window, end - b);
+    const int token = wave / (Steps + 1), z = wave % (Steps + 1), t = b + token;
+    if (token < count) {
+      Token& a = tile[token];
+      const auto* src = z == Steps ? g.q + t * g.qp + h * GKD
+                                   : g.k + t * g.kp + (first + z) * GKD;
+      const uint2 q = ((const uint2*)src)[lane];
+      const float x = bfv(q.x), y = bfv(q.x >> 16), u = bfv(q.y), w = bfv(q.y >> 16);
+      const float r = (z == Steps ? g.scale : 1.f) /
+                      sqrtf(wave_sum(x * x + y * y + u * u + w * w) + g.eps);
+      ((float4*)a.kn[z])[lane] = make_float4(x * r, y * r, u * r, w * r);
+      if (z < Steps) {
+        const auto* val = g.v + t * g.vp + (first + z) * V;
+        a.v[z][lane] = bfv(val[lane]);
+        a.v[z][lane + 32] = bfv(val[lane + 32]);
+        if (!lane) a.beta[z] = sigmoidf_(bfv(g.b[t * g.bp + first + z]));
+      } else if (!lane) {
+        a.decay = fmaxf(rate * softplus20(bfv(g.a[t * g.ap + h]) + bias), g.lower);
+      }
+    }
+    __syncthreads();
+    for (int i = 0; i < count; ++i) {
+      const Token& a = tile[i];
+      const int col = b + i - begin;
+      // All reads of the old records finished before this window; skip storing
+      // records past capacity while still verifying every token in the window.
+      if (col < MaxRec) {
+        float* rec = records + col * R;
+        if (!tid) rec[0] = a.decay;
+        if (tid < Steps * GKD)
+          rec[1 + (tid / GKD) * Stride + tid % GKD] = a.kn[tid / GKD][tid % GKD];
+        if (tid < Steps * V)
+          rec[1 + (tid / V) * Stride + GKD + tid % V] = a.v[tid / V][tid % V];
+        if (tid < Steps) rec[(tid + 1) * Stride] = a.beta[tid];
+      }
+      state.decay(expf(a.decay));
+#pragma unroll
+      for (int j = 0; j < Steps; ++j)
+        state.dot<true>((const float4*)a.kn[j], part, a.v[j][e], a.beta[j]);
+      const float o = state.dot<false>((const float4*)a.kn[Steps], part);
+      if (!part) out[(b + i) * g.op] = bf_rne(o);
+    }
+    if (b + Window < end) __syncthreads();
+  }
+}
 
 // =============================================================================== gdp_update
 //
@@ -198,7 +352,7 @@ __global__ __launch_bounds__(UTHR) void r3d_gdp_update_kernel(GdpArgs g) {
     }
     __syncthreads();
     // ---- decay once, then the steps in order
-    const float gdec = -expf(alog) * softplus20(ax + dtb);
+    const float gdec = fmaxf(-expf(alog) * softplus20(ax + dtb), g.lower);
     const float alpha = expf(gdec);
 #pragma unroll
     for (int d = 0; d < 32; ++d) S[d] *= alpha;
@@ -303,7 +457,8 @@ __global__ __launch_bounds__(UTHR) void r3d_gdp_replay_kernel(GdpArgs g) {
   if (g.cidx && g.cidx[s] < 0) return;
   const bool warm = !g.init || g.init[s] != 0;
   const int n = g.n, R = 1 + n * (GKD + g.V + 1);
-  const int na = g.acc ? g.acc[s] : 1;
+  const int max_rec = (int)((long)g.V * GKD / R);
+  const int na = max(0, min(g.acc ? g.acc[s] : 1, max_rec));
   float* arow = g.state + anc * g.ss0 + (long)h * g.ss1 + (long)e * GKD;
   float S[32];
 #pragma unroll
@@ -571,7 +726,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_chunk_kernel(GdpArgs g) {
         const int i = 2 * lane + z;
         const int st = c0 + i;
         gs[z] = (i < Lc && st - divn(st, n) * n == 0)
-                    ? neg_ea * softplus20(bfv((unsigned short)pl[z]) + dtb) : 0.f;
+                    ? fmaxf(neg_ea * softplus20(bfv((unsigned short)pl[z]) + dtb), g.lower) : 0.f;
       }
       const double l0 = (double)gs[0], l1 = l0 + (double)gs[1];
       double inc = l1;
@@ -1025,7 +1180,7 @@ __global__ __launch_bounds__(256) void r3d_gdp_prep_kernel(GdpArgs g, GdpScr sc)
 #pragma unroll
     for (int z = 0; z < 2; ++z) {
       const int i = 2 * lane + z, st = c0 + i;
-      gs[z] = (i < Lc && st - divn(st, n) * n == 0) ? neg_ea * softplus20(bfv((unsigned short)pl[z]) + dtb) : 0.f;
+      gs[z] = (i < Lc && st - divn(st, n) * n == 0) ? fmaxf(neg_ea * softplus20(bfv((unsigned short)pl[z]) + dtb), g.lower) : 0.f;
     }
     const double l0 = (double)gs[0], l1 = l0 + (double)gs[1];
     double inc = l1;
@@ -1758,7 +1913,9 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   }
   g.scale = (float)r3dh_getf(a, "scale", 1.0);
   g.eps = (float)r3dh_getf(a, "l2_eps", 1e-6);
-  if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0) return R3DH_NO(RAD_E_SHAPE);
+  g.lower = (float)r3dh_getf(a, "lower_bound", -INFINITY);
+  if (!std::isfinite(g.scale) || !std::isfinite(g.eps) || g.eps <= 0 ||
+      std::isnan(g.lower) || g.lower > 0.0f) return R3DH_NO(RAD_E_SHAPE);
 
   const RadTensor *q = r3dh_opt(a, GP_Q), *k = r3dh_opt(a, GP_K), *v = r3dh_opt(a, GP_V),
                   *ga = r3dh_opt(a, GP_A), *gb = r3dh_opt(a, GP_B), *al = r3dh_opt(a, GP_ALOG),
@@ -1894,8 +2051,13 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
     if (in_x)
       hipLaunchKernelGGL(r3d_gdp_ab_kernel, dim3((unsigned)((nab + 7) / 8), (unsigned)T), dim3(256),
                          0, (hipStream_t)s, p);
-    if (g.anchor) hipLaunchKernelGGL(r3d_gdp_replay_kernel, grid, dim3(UTHR), 0, (hipStream_t)s, g);
-    hipLaunchKernelGGL(r3d_gdp_update_kernel, grid, dim3(UTHR), 0, (hipStream_t)s, g);
+    if (g.anchor && V == 64 && n == 3 && H == 6) {
+      hipLaunchKernelGGL(r3d_gdp_anchor_kernel, dim3((unsigned)H, (unsigned)N),
+                         dim3(512), 0, (hipStream_t)s, g);
+    } else {
+      if (g.anchor) hipLaunchKernelGGL(r3d_gdp_replay_kernel, grid, dim3(UTHR), 0, (hipStream_t)s, g);
+      hipLaunchKernelGGL(r3d_gdp_update_kernel, grid, dim3(UTHR), 0, (hipStream_t)s, g);
+    }
     if (zg)
       hipLaunchKernelGGL(r3d_gdp_gate_kernel, dim3((unsigned)((t.ng + 3) / 4), (unsigned)T),
                          dim3(128), 0, (hipStream_t)s, t);

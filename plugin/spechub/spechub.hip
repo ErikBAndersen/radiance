@@ -37,8 +37,9 @@ __device__ __forceinline__ int sh_readlane(int v, int l) {
 #endif
 }
 
-inline bool spechub_chain(const RadArgs* a) {
-    return a && rad_param_geti(a->p, a->n_p, "chain", 0) != 0;
+inline bool spechub_chain(const RadArgs* a, int64_t blocks, int waves_per_blk) {
+    return a && rad_param_geti(a->p, a->n_p, "chain", 0) != 0 && blocks > 0 &&
+           blocks * (int64_t)waves_per_blk <= 384;
 }
 
 /* One wave32 a row: lanes 0..7 load the shortlist, validate, run the eight FP64 exps and divides
@@ -156,8 +157,7 @@ __global__ __launch_bounds__(32) void propose(
                             const double qj = propose_shfl_f64(packed_q, j);
                             if (j < cnt) total = total + qj;
                         }
-                        const double u = rad_spechub_uniform(
-                            seed, base, RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)round);
+                        const double u = rad_mtp_couple_draft_uniform(seed, base, round);
                         double rem = u * total;
                         int pick = cnt - 1;
                         bool picked = false;
@@ -735,8 +735,7 @@ __device__ void dflash_couple_body(
             for (int i = 0; i < sn; ++i)
                 if (wq[i] > 0) { s.ids[s.count] = lid[i]; s.q[s.count++] = wq[i]; }
             if (s.count > 0) {
-                const double u = rad_spechub_uniform(d.seed, d.base,
-                                                     RAD_MTP_COUPLE_KEY_DRAFT + (uint64_t)(l + 1));
+                const double u = rad_mtp_couple_draft_uniform(d.seed, d.base, (int)l + 1);
                 s.x = s.ids[rad_mtp_couple_pick(s, u)];
                 s.status = 1;
             } else {
@@ -780,7 +779,7 @@ int rad_mine_dflash_couple_launch(const RadArgs* a, RadStream stream) {
     RadDflashCoupleCall c{};
     const int rc = rad_dflash_couple_args(a, &c);
     if (rc != RAD_OK) return rc;
-    const bool ch = spechub_chain(a);
+    const bool ch = spechub_chain(a, c.M, kDfThreads / 32);
     return R4D_EMIT(stream, (ch ? dflash_couple<r4dchain> : dflash_couple<R4dUnchained>),
                     dim3((unsigned)c.M), dim3(kDfThreads), 0,
                     c.cand, c.unary, c.hp, c.anchor, c.pred, c.succ, c.card, c.draw, c.tokens,
@@ -792,7 +791,7 @@ int rad_mine_mtp_couple_propose_launch(const RadArgs* a, RadStream stream) {
     RadMtpCoupleProposeCall c{};
     const int rc = rad_mtp_couple_propose_args(a, &c);
     if (rc != RAD_OK) return rc;
-    const bool ch = spechub_chain(a);
+    const bool ch = spechub_chain(a, c.M, 1);
     return R4D_EMIT(stream, (ch ? propose<r4dchain> : propose<R4dUnchained>),
                     dim3((unsigned)c.M), dim3(32), 0,
                     c.idx, c.val, c.card, c.draw, c.state, c.M, c.vocab,
@@ -841,7 +840,7 @@ __device__ __forceinline__ uint32_t tv_xor_lane(uint32_t v) {
     if constexpr (N < 16)
         return (uint32_t)__builtin_amdgcn_update_dpp(0, (int)v, 0x160 | N, 0xf, 0xf, true);
     else
-        return (uint32_t)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210u, 0xFEDCBA98u, false, false);
+        return (uint32_t)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210u, 0xFEDCBA98u, true, false);
 #endif
 }
 template <int N>
@@ -1188,7 +1187,7 @@ int rad_mine_mtp_trav_verify_launch(const RadArgs* a, RadStream stream) {
     for (int i = 0; i < 5; ++i)
         if (c.v.ld[i] < 0 || c.v.ld[i] > INT32_MAX) return RAD_E_UNSUPPORTED;
     if (c.ld_topo < 0 || c.ld_topo > INT32_MAX) return RAD_E_UNSUPPORTED;
-    const bool ch = spechub_chain(a);
+    const bool ch = spechub_chain(a, c.v.M, kThreads / 32);
     return R4D_EMIT(stream, (ch ? trav_verify<r4dchain> : trav_verify<R4dUnchained>),
                     dim3((unsigned)c.v.M), dim3(kThreads), 0,
                     c.v.idx, c.v.val, c.v.params, c.v.state, c.v.token, c.topo, c.v.M, c.v.n_cand,
@@ -1199,7 +1198,7 @@ int rad_mine_mtp_couple_verify_launch(const RadArgs* a, RadStream stream) {
     RadMtpCoupleVerifyCall c{};
     const int rc = rad_mtp_couple_verify_args(a, &c);
     if (rc != RAD_OK) return rc;
-    const bool ch = spechub_chain(a);
+    const bool ch = spechub_chain(a, c.M, c.n_cand > kMaxCand ? 1 : (kThreads / 32));
     /* Separate pointer arguments let graph replay rebind each operand address independently: a
      * struct on the host would freeze the addresses it was built with. */
     if (c.n_cand > kMaxCand)

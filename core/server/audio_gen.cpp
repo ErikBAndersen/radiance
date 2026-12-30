@@ -61,18 +61,22 @@
 #include "gen/audio.h"
 #include "mm/media.h"
 #include "rad_internal.h"
+#include "text/tokenizer.h"
 
 #include "util/json.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <map>
 #include <random>
+#include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace rad {
 namespace server {
@@ -92,11 +96,70 @@ bool library_name(const std::string& n) {
            n.find_first_of(std::string("/\\\0", 3)) == std::string::npos;
 }
 
+/* True when `t` contains only ASCII whitespace (or is empty). */
+bool is_blank(const std::string& t) {
+    return t.find_first_not_of(" \t\r\n") == std::string::npos;
+}
+
+/* Verify `candidate` is a non-symlink regular file whose canonical path stays strictly under
+ * canonical `dir`. Returns an empty path on any error or confinement violation. */
+std::filesystem::path confined_regular_path(const std::string& dir,
+                                            const std::filesystem::path& candidate) {
+    if (dir.empty()) return {};
+    std::error_code ec;
+    const auto st = std::filesystem::symlink_status(candidate, ec);
+    if (ec || std::filesystem::is_symlink(st) || !std::filesystem::is_regular_file(st)) return {};
+    const auto root = std::filesystem::canonical(dir, ec);
+    if (ec) return {};
+    const auto resolved = std::filesystem::canonical(candidate, ec);
+    if (ec) return {};
+    const auto rel = resolved.lexically_relative(root);
+    if (rel.empty() || *rel.begin() == "..") return {};
+    return resolved;
+}
+
+/* Open a confined regular file without following symlinks or blocking on FIFOs, verifying S_ISREG
+ * and capping the read size to `max_bytes`. */
+bool read_confined_file(const std::string& dir, const std::filesystem::path& candidate,
+                        size_t max_bytes, std::vector<uint8_t>* out) {
+    out->clear();
+    const auto path = confined_regular_path(dir, candidate);
+    if (path.empty()) return false;
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct FdGuard {
+        int fd;
+        ~FdGuard() { if (fd >= 0) ::close(fd); }
+    } guard{ fd };
+    struct stat sb{};
+    if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 0 ||
+        (uint64_t)sb.st_size > max_bytes)
+        return false;
+    out->reserve((size_t)sb.st_size);
+    uint8_t buf[65536];
+    for (;;) {
+        const ssize_t n = ::read(fd, buf, sizeof(buf));
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if ((size_t)n > max_bytes - out->size()) return false;
+        out->insert(out->end(), buf, buf + n);
+    }
+    return true;
+}
+
 /* The library's transcripts: `prompt_text`'s `<name>|<transcript>` lines, a name's trailing
  * blanks and a line's CR dropped (audio.cpp reads the same file). */
 std::map<std::string, std::string> library_texts(const std::string& dir) {
     std::map<std::string, std::string> out;
-    std::ifstream f(std::filesystem::path(dir) / "prompt_text");
+    constexpr size_t kMaxPromptTextBytes = 4ull << 20;
+    std::vector<uint8_t> raw;
+    if (!read_confined_file(dir, std::filesystem::path(dir) / "prompt_text", kMaxPromptTextBytes,
+                            &raw))
+        return out;
+    std::istringstream f(std::string(raw.begin(), raw.end()));
     std::string line;
     while (std::getline(f, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -107,6 +170,37 @@ std::map<std::string, std::string> library_texts(const std::string& dir) {
         out.emplace(name, line.substr(bar + 1));
     }
     return out;
+}
+
+/* Load and decode a voice library entry (`<name>.wav` plus its `prompt_text` transcript). */
+int load_library_voice(const std::string& voice_dir, const std::string& lib,
+                       const std::string& name, const AudioGenInfo& info, SpeechRef* out,
+                       ApiError* err) {
+    const auto texts = library_texts(voice_dir);
+    const auto said = texts.find(name);
+    if (said == texts.end() || is_blank(said->second)) {
+        *err = err_bad("voice", "the voice library has no transcript for '" + name +
+                                    "': prompt_text needs a line '" + name +
+                                    "|<what the clip says>'");
+        return -1;
+    }
+    constexpr size_t kMaxVoiceFileBytes = 64ull << 20;
+    std::vector<uint8_t> bytes;
+    if (!read_confined_file(voice_dir, lib, kMaxVoiceFileBytes, &bytes)) {
+        *err = err_bad("voice", "the voice library's clip for '" + name +
+                                    "' is unreadable or exceeds 64 MiB");
+        return -1;
+    }
+    std::string dwhy;
+    if (mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate,
+                         info.ref_max_samples + 1, &out->samples, &dwhy) < 0) {
+        *err = err_bad("voice", "the voice library's clip for '" + name +
+                                    "' could not be used: " + dwhy);
+        return -1;
+    }
+    out->text = said->second;
+    out->from_library = true;
+    return 0;
 }
 
 }  /* namespace */
@@ -143,12 +237,84 @@ std::string wav_header(int64_t bytes, int64_t rate, int64_t channels) {
     return h;
 }
 
+int Server::speech_load_refs(const json& body, std::vector<SpeechRef>* out, ApiError* err) const {
+    out->clear();
+    const AudioGenInfo& info = deps_.audio->info();
+    auto fail = [&](ApiError e) {
+        *err = std::move(e);
+        return -1;
+    };
+    const int64_t hop = std::max<int64_t>(1, info.ref_hop);
+    int64_t used_padded = 0;
+    if (body.contains("references") && !body["references"].is_null()) {
+        const json& rs = body["references"];
+        if (!rs.is_array())
+            return fail(err_bad("references", "expected an array of {\"audio\", \"text\"}"));
+        if (!rs.empty() && info.tmpl_ref.empty())
+            return fail(err_unsupported("references", "this model takes no reference audio; its "
+                                                      "voice is described in the input"));
+        if ((int64_t)rs.size() > info.ref_max)
+            return fail(err_bad("references", "at most " + std::to_string(info.ref_max) +
+                                                  " references a request"));
+        for (size_t i = 0; i < rs.size(); ++i) {
+            const std::string at = "references[" + std::to_string(i) + "]";
+            const json& e = rs[i];
+            if (!e.is_object())
+                return fail(err_bad(at, "expected an object {\"audio\", \"text\"}"));
+            for (auto it = e.begin(); it != e.end(); ++it)
+                if (it.key() != "audio" && it.key() != "text")
+                    return fail(err_bad(at + "." + it.key(), "a reference is its audio and its "
+                                                             "text"));
+            if (!e.contains("audio") || !e["audio"].is_string())
+                return fail(err_bad(at + ".audio", "the clip is required, as a data: URL or "
+                                                   "base64 of an audio file"));
+            if (!e.contains("text") || !e["text"].is_string() || is_blank(e["text"].get<std::string>()))
+                return fail(err_bad(at + ".text", "the clip's transcript is required, as a "
+                                                  "non-empty string"));
+            const std::string& a = e["audio"].get_ref<const std::string&>();
+            std::vector<uint8_t> bytes;
+            ApiError ue;
+            if (decode_base64_or_data_url(a, at + ".audio", &bytes, &ue) < 0) return fail(ue);
+            const int64_t left = info.ref_max_samples - used_padded;
+            if (left < hop)
+                return fail(err_bad(at + ".audio", "the references are longer than this model "
+                                                   "takes"));
+            SpeechRef ref;
+            std::string dwhy;
+            if (mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate, left + 1,
+                                 &ref.samples, &dwhy) < 0)
+                return fail(err_bad(at + ".audio", "the clip could not be used: " + dwhy));
+            if (ref.samples.empty()) return fail(err_bad(at + ".audio", "the clip holds no audio"));
+            const int64_t padded = ((int64_t)ref.samples.size() + hop - 1) / hop * hop;
+            if (padded > left)
+                return fail(err_bad(at + ".audio", "the references hold more than " +
+                                                       rad::fmt("%g", (double)info.ref_max_samples /
+                                                                          (double)info.ref_rate) +
+                                                       " seconds together; this model takes no "
+                                                       "more"));
+            used_padded += padded;
+            ref.text = e["text"].get<std::string>();
+            out->push_back(std::move(ref));
+        }
+    }
+    if (out->empty()) {
+        const std::string lib = library_voice(body);
+        if (!lib.empty()) {
+            const std::string name = body["voice"].get<std::string>();
+            SpeechRef loaded;
+            if (load_library_voice(opt_.voice_dir, lib, name, info, &loaded, err) < 0) return -1;
+            out->push_back(std::move(loaded));
+        }
+    }
+    return 0;
+}
+
 /* The request's description of the audio, `text` its input: the instructions, the tempo, the
  * length, the denoiser's steps, the guidance and the seed, and the prompt rendered from the
  * model's templates. */
 int Server::speech_request(const json& body, const std::string& text,
                            std::unique_ptr<gen::AudioRequest>* out, ApiError* err,
-                           const SpeechRef* held) {
+                           const SpeechRef* held, size_t n_held) {
     const AudioGenInfo& info = deps_.audio->info();
     auto fail = [&](ApiError e) {
         *err = std::move(e);
@@ -160,13 +326,10 @@ int Server::speech_request(const json& body, const std::string& text,
         *v = body[k].get<std::string>();
         return 1;
     };
-    auto blank = [](const std::string& t) {
-        return t.find_first_not_of(" \t\r\n") == std::string::npos;
-    };
     std::string inst;
     const int has_inst = str("instructions", &inst);
     if (has_inst < 0) return fail(err_bad("instructions", "expected a string"));
-    if (has_inst > 0 && blank(inst)) inst.clear();
+    if (has_inst > 0 && is_blank(inst)) inst.clear();
     if (inst.empty() && info.tmpl_plain.empty())
         return fail(err_bad("instructions", "this model needs instructions, as a non-empty "
                                             "string: for a song its genre, mood, vocals and "
@@ -243,8 +406,9 @@ int Server::speech_request(const json& body, const std::string& text,
     std::vector<Ref> refs;
     const int64_t hop = std::max<int64_t>(1, info.ref_hop);
     /* A clip, mono at the model's rate, and its transcript: padded to whole frames within what is
-     * left of the budget. */
-    auto add_ref = [&](const std::string& at, std::vector<float> pcm, const std::string& said) {
+     * left of the budget, directly into r->ref_audio without copying `pcm`. */
+    auto add_ref = [&](const std::string& at, const std::vector<float>& pcm,
+                       const std::string& said) {
         const int64_t left = info.ref_max_samples - (int64_t)r->ref_audio.size();
         if (pcm.empty()) return fail(err_bad(at + ".audio", "the clip holds no audio"));
         const int64_t padded = ((int64_t)pcm.size() + hop - 1) / hop * hop;
@@ -255,9 +419,14 @@ int Server::speech_request(const json& body, const std::string& text,
                                                    " seconds together; this model takes no "
                                                    "more"));
         r->ref_len.push_back((int32_t)pcm.size());
-        if (info.ref_pad_left) pcm.insert(pcm.begin(), (size_t)padded - pcm.size(), 0.0f);
-        else pcm.resize((size_t)padded, 0.0f);
-        r->ref_audio.insert(r->ref_audio.end(), pcm.begin(), pcm.end());
+        const size_t pad = (size_t)padded - pcm.size();
+        if (info.ref_pad_left) {
+            r->ref_audio.insert(r->ref_audio.end(), pad, 0.0f);
+            r->ref_audio.insert(r->ref_audio.end(), pcm.begin(), pcm.end());
+        } else {
+            r->ref_audio.insert(r->ref_audio.end(), pcm.begin(), pcm.end());
+            r->ref_audio.insert(r->ref_audio.end(), pad, 0.0f);
+        }
         r->ref_cu.push_back((int32_t)r->ref_audio.size());
         Ref ref;
         std::string why;
@@ -267,90 +436,31 @@ int Server::speech_request(const json& body, const std::string& text,
         refs.push_back(std::move(ref));
         return 0;
     };
-    if (body.contains("references") && !body["references"].is_null()) {
-        const json& rs = body["references"];
-        if (!rs.is_array())
-            return fail(err_bad("references", "expected an array of {\"audio\", \"text\"}"));
-        if (!rs.empty() && info.tmpl_ref.empty())
-            return fail(err_unsupported("references", "this model takes no reference audio; its "
-                                                      "voice is described in the input"));
-        if ((int64_t)rs.size() > info.ref_max)
-            return fail(err_bad("references", "at most " + std::to_string(info.ref_max) +
-                                                  " references a request"));
-        r->ref_cu.assign(1, 0);
-        for (size_t i = 0; i < rs.size(); ++i) {
-            const std::string at = "references[" + std::to_string(i) + "]";
-            const json& e = rs[i];
-            if (!e.is_object())
-                return fail(err_bad(at, "expected an object {\"audio\", \"text\"}"));
-            for (auto it = e.begin(); it != e.end(); ++it)
-                if (it.key() != "audio" && it.key() != "text")
-                    return fail(err_bad(at + "." + it.key(), "a reference is its audio and its "
-                                                             "text"));
-            if (!e.contains("audio") || !e["audio"].is_string())
-                return fail(err_bad(at + ".audio", "the clip is required, as a data: URL or "
-                                                   "base64 of an audio file"));
-            if (!e.contains("text") || !e["text"].is_string() || blank(e["text"].get<std::string>()))
-                return fail(err_bad(at + ".text", "the clip's transcript is required, as a "
-                                                  "non-empty string"));
-            /* The file: a data: URL, or its base64 alone (as fish-speech's server takes it). */
-            const std::string& a = e["audio"].get_ref<const std::string&>();
-            std::vector<uint8_t> bytes;
-            ApiError ue;
-            if (decode_base64_or_data_url(a, at + ".audio", &bytes, &ue) < 0) return fail(ue);
-            /* Mono at the model's rate; one sample past what is left of the budget is decoded,
-             * so a clip too long is refused rather than cut. */
-            const int64_t left = info.ref_max_samples - (int64_t)r->ref_audio.size();
-            std::vector<float> pcm;
-            std::string dwhy;
-            if (left < hop)
-                return fail(err_bad(at + ".audio", "the references are longer than this model "
-                                                   "takes"));
-            if (mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate, left + 1,
-                                 &pcm, &dwhy) < 0)
-                return fail(err_bad(at + ".audio", "the clip could not be used: " + dwhy));
-            if (add_ref(at, std::move(pcm), e["text"].get<std::string>()) < 0) return -1;
-        }
-        if (refs.empty()) r->ref_cu.clear(), r->ref_len.clear();
-    }
-    /* A voice of the library: its clip and its transcript, the request's one reference.
-     * When `held` already carries the decoded library clip (multi-piece speech), reuse it so
-     * every piece clones the exact same audio without re-reading disk. */
-    const std::string lib = library_voice(body);
-    if (!lib.empty() && !held) {
-        const std::string name = body["voice"].get<std::string>();
-        const auto texts = library_texts(opt_.voice_dir);
-        const auto said = texts.find(name);
-        if (said == texts.end() || blank(said->second))
-            return fail(err_bad("voice", "the voice library has no transcript for '" + name +
-                                             "': prompt_text needs a line '" + name +
-                                             "|<what the clip says>'"));
-        constexpr uintmax_t kMaxVoiceFileBytes = 64ull << 20;
-        std::error_code fsec;
-        const uintmax_t fsz = std::filesystem::file_size(lib, fsec);
-        if (fsec || fsz > kMaxVoiceFileBytes)
-            return fail(err_bad("voice", "the voice library's clip for '" + name +
-                                             "' is unreadable or exceeds 64 MiB"));
-        std::ifstream f(lib, std::ios::binary);
-        std::vector<uint8_t> bytes((size_t)fsz);
-        if (fsz > 0 && !f.read((char*)bytes.data(), (std::streamsize)fsz))
-            return fail(err_bad("voice", "the voice library's clip for '" + name +
-                                             "' could not be read"));
-        std::vector<float> pcm;
-        std::string dwhy;
-        if (mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate,
-                             info.ref_max_samples + 1, &pcm, &dwhy) < 0)
-            return fail(err_bad("voice", "the voice library's clip for '" + name +
-                                             "' could not be used: " + dwhy));
-        r->ref_cu.assign(1, 0);
-        if (add_ref("voice", std::move(pcm), said->second) < 0) return -1;
-    }
-    /* A clip handed over whole (a long input's first piece, holding its voice for the rest). */
-    if (held && refs.empty()) {
+    const std::string lib = (held && n_held > 0) ? std::string() : library_voice(body);
+    if (held && n_held > 0) {
         if (info.tmpl_ref.empty())
             return fail(err_unsupported("references", "this model takes no reference audio"));
         r->ref_cu.assign(1, 0);
-        if (add_ref("references[0]", held->samples, held->text) < 0) return -1;
+        for (size_t i = 0; i < n_held; ++i) {
+            const std::string at = held[i].from_library
+                                       ? std::string("voice")
+                                       : "references[" + std::to_string(i) + "]";
+            if (add_ref(at, held[i].samples, held[i].text) < 0) return -1;
+        }
+    } else {
+        std::vector<SpeechRef> loaded;
+        if (speech_load_refs(body, &loaded, err) < 0) return -1;
+        if (!loaded.empty()) {
+            r->ref_cu.assign(1, 0);
+            const bool from_lib = !lib.empty() &&
+                                  (!body.contains("references") || !body["references"].is_array() ||
+                                   body["references"].empty());
+            for (size_t i = 0; i < loaded.size(); ++i) {
+                const std::string at = from_lib ? std::string("voice")
+                                                : "references[" + std::to_string(i) + "]";
+                if (add_ref(at, loaded[i].samples, loaded[i].text) < 0) return -1;
+            }
+        }
     }
     const bool ref_direction = !refs.empty() && !inst.empty();
     if (ref_direction && info.tmpl_ref_instruct.empty())
@@ -387,7 +497,7 @@ int Server::speech_request(const json& body, const std::string& text,
     std::string lang;
     const int has_lang = str("language", &lang);
     if (has_lang < 0) return fail(err_bad("language", "expected a string"));
-    if (has_lang > 0 && !blank(lang)) {
+    if (has_lang > 0 && !is_blank(lang)) {
         if (tmpl.find("{language}") == std::string::npos)
             return fail(err_unsupported("language", "this model takes no language; it speaks "
                                                     "the input's own"));
@@ -408,23 +518,27 @@ int Server::speech_request(const json& body, const std::string& text,
      * its special tokens (the speaker tags prepare() allows), a row a frame of its clip, and what
      * follows the clip as another segment. */
     auto render_ref = [&](size_t i, std::vector<int32_t>* ids_out,
-                          std::vector<int32_t>* frame_map, int64_t& frame0) {
+                          std::vector<int32_t>* frame_map, int64_t& frame0) -> bool {
         static const std::string kAudio = "{audio}";
         const std::string idx = std::to_string(i + 1);
         const size_t a = info.ref_item.find(kAudio);
+        if (a == std::string::npos) return false;
         encode(subst(subst(info.ref_item.substr(0, a), "{index}", idx), "{text}", refs[i].text),
                true, ids_out);
-        frame_map->resize(ids_out->size(), -1);
-        for (int64_t f = 0; f < refs[i].frames; ++f) {
-            ids_out->push_back(0);
-            frame_map->push_back((int32_t)(frame0 + f));
+        if (frame_map) {
+            frame_map->resize(ids_out->size(), -1);
+            for (int64_t f = 0; f < refs[i].frames; ++f) {
+                ids_out->push_back(0);
+                frame_map->push_back((int32_t)(frame0 + f));
+            }
+            frame0 += refs[i].frames;
         }
-        frame0 += refs[i].frames;
         encode(subst(info.ref_item.substr(a + kAudio.size()), "{index}", idx), true, ids_out);
+        return true;
     };
     /* A template a segment at a time: its own text with special tokens, each slot without. */
     auto render = [&](const std::string& t0, std::vector<int32_t>* ids_out,
-                      std::vector<int32_t>* frame_map) {
+                      std::vector<int32_t>* frame_map) -> bool {
         enum { kInst, kInput, kRefs, kVoice, kRefText, kRefAudio, kN };
         static const std::string kSlot[kN] = { "{instructions}", "{input}", "{references}",
                                                "{voice}", "{ref_text}", "{ref_audio}" };
@@ -445,7 +559,8 @@ int Server::speech_request(const json& body, const std::string& text,
             at = p + kSlot[k].size();
             switch (k) {
             case kRefs:
-                for (size_t i = 0; i < refs.size(); ++i) render_ref(i, ids_out, frame_map, frame0);
+                for (size_t i = 0; i < refs.size(); ++i)
+                    if (!render_ref(i, ids_out, frame_map, frame0)) return false;
                 break;
             /* A transcript apart from its clip: its own segment, keeping special tokens only when
              * input_special allows them (matching {input}); the clips' frames sit at {ref_audio}. */
@@ -470,11 +585,17 @@ int Server::speech_request(const json& body, const std::string& text,
             }
         }
         if (frame_map) frame_map->resize(ids_out->size(), -1);
+        return true;
     };
-    render(tmpl, &r->tokens, refs.empty() ? nullptr : &r->ref_frame);
-    if (ref_direction && !info.neg_tmpl_ref.empty())
-        render(info.neg_tmpl_ref, &r->neg_tokens, &r->neg_ref_frame);
-    else if (!info.neg_tmpl.empty()) render(info.neg_tmpl, &r->neg_tokens, nullptr);
+    if (!render(tmpl, &r->tokens, refs.empty() ? nullptr : &r->ref_frame))
+        return fail(err_internal("the model's reference item template has no {audio} slot"));
+    if (ref_direction && !info.neg_tmpl_ref.empty()) {
+        if (!render(info.neg_tmpl_ref, &r->neg_tokens, &r->neg_ref_frame))
+            return fail(err_internal("the model's reference item template has no {audio} slot"));
+    } else if (!info.neg_tmpl.empty()) {
+        if (!render(info.neg_tmpl, &r->neg_tokens, nullptr))
+            return fail(err_internal("the model's reference item template has no {audio} slot"));
+    }
     const size_t n_prompt = std::max(r->tokens.size(), r->neg_tokens.size());
     if ((int64_t)n_prompt > info.max_prompt)
         return fail(err_bad("input", "the prompt is " + std::to_string(n_prompt) +
@@ -489,7 +610,7 @@ int Server::speech_request(const json& body, const std::string& text,
  * samples as it plays and the reference they make for the rest. */
 struct SpeechPlan {
     std::vector<std::string> pieces;
-    std::vector<json> bodies;
+    json body;   /* retained only when `hold` rebuilds pieces 1..N with piece 0's audio */
     std::vector<std::unique_ptr<gen::AudioRequest>> reqs;
     size_t next = 0;
     int64_t n_tok = 0;
@@ -501,6 +622,7 @@ struct SpeechPlan {
     double offset = 0;
     std::vector<float> first;
     std::unique_ptr<SpeechRef> ref;
+    std::function<bool()> closed;
 };
 
 std::string Server::library_voice(const json& body) const {
@@ -513,8 +635,8 @@ std::string Server::library_voice(const json& body) const {
     const std::string& name = body["voice"].get_ref<const std::string&>();
     if (!library_name(name)) return std::string();
     const std::filesystem::path wav = std::filesystem::path(opt_.voice_dir) / (name + ".wav");
-    std::error_code ec;
-    return std::filesystem::is_regular_file(wav, ec) ? wav.string() : std::string();
+    const auto safe = confined_regular_path(opt_.voice_dir, wav);
+    return safe.empty() ? std::string() : safe.string();
 }
 
 /* An audio model's capabilities on /v1/models and /server_info: what it makes, the longest audio a
@@ -556,19 +678,19 @@ HttpResponse Server::handle_voices(const HttpRequest& req) {
         std::error_code ec;
         for (auto it = std::filesystem::directory_iterator(opt_.voice_dir, ec);
              !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
-            std::error_code fe;
             const std::filesystem::path& p = it->path();
-            if (p.extension() != ".wav" || !it->is_regular_file(fe)) continue;
+            if (p.extension() != ".wav" || confined_regular_path(opt_.voice_dir, p).empty()) continue;
             const std::string name = p.stem().string();
             const auto t = texts.find(name);
-            if (library_name(name) && t != texts.end() &&
-                t->second.find_first_not_of(" \t\r\n") != std::string::npos)
+            if (library_name(name) && utf8_valid_prefix(name) == name.size() &&
+                t != texts.end() && !is_blank(t->second))
                 names.push_back(name);
         }
         std::sort(names.begin(), names.end());
     }
     return HttpResponse::json_body(
-        200, json{ { "voices", names }, { "builtin", deps_.audio->info().voices } }.dump());
+        200, json{ { "voices", names }, { "builtin", deps_.audio->info().voices } }.dump(
+                 -1, ' ', false, json::error_handler_t::replace));
 }
 
 HttpResponse Server::handle_speech(const HttpRequest& req) {
@@ -594,7 +716,7 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     std::string text, fmt;
-    if (str("input", &text) <= 0 || text.find_first_not_of(" \t\r\n") == std::string::npos)
+    if (str("input", &text) <= 0 || is_blank(text))
         return error_response(err_bad("input", "the text is required, as a non-empty string"),
                               req.peer);
     /* How the audio comes back: whole, as raw bytes while it is made, or as events. */
@@ -668,62 +790,36 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
     }
     auto plan = std::make_shared<SpeechPlan>();
     plan->words = words;
+    plan->closed = req.closed;
     if (split != TextSplit::None) {
         std::string pending = text;
         plan->pieces = pack_text_units(take_text_units(&pending, split, true), info.split_words);
     }
     if (plan->pieces.size() <= 1) plan->pieces.assign(1, text);
     const bool pieces = plan->pieces.size() > 1;
-    /* Decode a library voice once across all pieces so multi-piece speech cannot re-read
-     * changing disk files mid-request. */
-    SpeechRef lib_held;
-    bool have_lib_held = false;
+    /* Decode references (base64 or library voice) once across all pieces so multi-piece speech
+     * does not re-decode audio or re-read changing disk files per piece. */
+    std::vector<SpeechRef> pre_refs;
     if (pieces) {
-        const std::string lib = library_voice(body);
-        if (!lib.empty()) {
-            const std::string name = body["voice"].get<std::string>();
-            const auto texts = library_texts(opt_.voice_dir);
-            const auto said = texts.find(name);
-            if (said == texts.end() ||
-                said->second.find_first_not_of(" \t\r\n") == std::string::npos)
-                return error_response(err_bad("voice", "the voice library has no transcript for '" +
-                                                           name + "': prompt_text needs a line '" +
-                                                           name + "|<what the clip says>'"),
-                                      req.peer);
-            constexpr uintmax_t kMaxVoiceFileBytes = 64ull << 20;
-            std::error_code fsec;
-            const uintmax_t fsz = std::filesystem::file_size(lib, fsec);
-            if (fsec || fsz > kMaxVoiceFileBytes)
-                return error_response(err_bad("voice", "the voice library's clip for '" + name +
-                                                           "' is unreadable or exceeds 64 MiB"),
-                                      req.peer);
-            std::ifstream f(lib, std::ios::binary);
-            std::vector<uint8_t> bytes((size_t)fsz);
-            if (fsz > 0 && !f.read((char*)bytes.data(), (std::streamsize)fsz))
-                return error_response(err_bad("voice", "the voice library's clip for '" + name +
-                                                           "' could not be read"), req.peer);
-            std::string dwhy;
-            if (mm::decode_audio(bytes.data(), bytes.size(), (int32_t)info.ref_rate,
-                                 info.ref_max_samples + 1, &lib_held.samples, &dwhy) < 0)
-                return error_response(err_bad("voice", "the voice library's clip for '" + name +
-                                                           "' could not be used: " + dwhy),
-                                      req.peer);
-            lib_held.text = said->second;
-            have_lib_held = true;
+        ApiError err;
+        if (speech_load_refs(body, &pre_refs, &err) < 0) return error_response(err, req.peer);
+        if (!pre_refs.empty()) {
+            const bool had_refs = body.contains("references") && body["references"].is_array() &&
+                                  !body["references"].empty();
+            body.erase("references");
+            if (!had_refs) body.erase("voice");
         }
     }
     /* One seed for the response, each piece its own from it (the first's the response's). */
     uint64_t base_seed = 0;
     for (size_t i = 0; i < plan->pieces.size(); ++i) {
-        json bi = body;
         std::unique_ptr<gen::AudioRequest> r;
         ApiError err;
-        if (speech_request(bi, plan->pieces[i], &r, &err, have_lib_held ? &lib_held : nullptr) < 0)
+        if (speech_request(body, plan->pieces[i], &r, &err,
+                           pre_refs.empty() ? nullptr : pre_refs.data(), pre_refs.size()) < 0)
             return error_response(err, req.peer);
         if (i == 0) base_seed = r->seed;
         else r->seed = base_seed + (uint64_t)i;
-        if (pieces) bi["seed"] = (uint64_t)r->seed;
-        plan->bodies.push_back(std::move(bi));
         plan->reqs.push_back(std::move(r));
     }
     /* A voice the instructions describe is drawn afresh by each generation; a model that cuts its
@@ -732,11 +828,9 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
         std::string inst;
         plan->hold = pieces && info.split_words > 0 && !info.tmpl_ref_instruct.empty() &&
                      info.ref_rate == info.sample_rate && info.channels == 1 &&
-                     str("instructions", &inst) > 0 &&
-                     inst.find_first_not_of(" \t\r\n") != std::string::npos &&
-                     (!body.contains("references") || body["references"].is_null() ||
-                      body["references"].empty()) &&
-                     library_voice(body).empty();
+                     str("instructions", &inst) > 0 && !is_blank(inst) &&
+                     pre_refs.empty();
+        if (plan->hold) plan->body = std::move(body);
     }
     const uint64_t seed = plan->reqs[0]->seed;
     const int64_t frames_max = plan->reqs[0]->max_frames;
@@ -763,7 +857,8 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
     if (sse || raw) return stream_speech(plan, ticket, info, seed, sse, fmt == "wav");
 
     /* ---- each piece's windows as they are played, in order, the pieces end to end */
-    std::string pcm;
+    const size_t hdr_len = fmt == "wav" ? 44 : 0;
+    std::string pcm(hdr_len, '\0');
     json word_times = json::array();
     int64_t frames = 0, windows = 0;
     bool model_ended = true;
@@ -810,6 +905,7 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
                 plan->first.insert(plan->first.end(), c.samples.begin(), c.samples.end());
             if (plan->words) plan->cur.insert(plan->cur.end(), c.samples.begin(), c.samples.end());
         }
+        std::vector<gen::AudioChunk>().swap(chunks);
         frames += ticket->frames;
         windows += ticket->windows;
         model_ended = model_ended && ticket->model_ended;
@@ -841,7 +937,8 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
         }
     }
     release(1);
-    const double secs = (double)pcm.size() / 2.0 / (double)(info.channels * info.sample_rate);
+    const size_t pcm_bytes = pcm.size() - hdr_len;
+    const double secs = (double)pcm_bytes / 2.0 / (double)(info.channels * info.sample_rate);
     auto sec = [](int64_t a, int64_t b) { return a > 0 && b >= a ? (double)(b - a) * 1e-9 : 0.0; };
     RAD_INFO("audio: %.1f s from %lld frames in %lld windows%s, %.1f s: first audio %.1f s%s",
              secs, (long long)frames, (long long)windows,
@@ -851,8 +948,10 @@ HttpResponse Server::handle_speech(const HttpRequest& req) {
     HttpResponse res;
     res.status = 200;
     if (fmt == "wav") {
+        const std::string hdr = wav_header((int64_t)pcm_bytes, info.sample_rate, info.channels);
+        std::memcpy(pcm.data(), hdr.data(), hdr.size());
         res.content_type = "audio/wav";
-        res.body = wav_header((int64_t)pcm.size(), info.sample_rate, info.channels) + pcm;
+        res.body = std::move(pcm);
     } else {
         res.content_type = "audio/pcm";
         res.body = std::move(pcm);
@@ -886,7 +985,7 @@ int Server::speech_next(SpeechPlan& p, std::shared_ptr<gen::AudioTicket>* t, std
         if (!p.ref) p.ref = std::make_unique<SpeechRef>(SpeechRef{ p.first, p.pieces[0] });
         std::unique_ptr<gen::AudioRequest> h;
         ApiError e;
-        if (speech_request(p.bodies[i], p.pieces[i], &h, &e, p.ref.get()) == 0) {
+        if (speech_request(p.body, p.pieces[i], &h, &e, p.ref.get(), 1) == 0) {
             h->seed = r->seed;
             r = std::move(h);
         } else {
@@ -941,10 +1040,17 @@ int Server::speech_words(SpeechPlan& p, size_t piece, int64_t rate, int64_t chan
     }
     auto ms = [](double s) { return std::round(s * 1000.0) / 1000.0; };
     for (const json& w : j["words"]) {
-        if (!w.is_object() || !w.contains("start") || !w.contains("end")) continue;
-        out->push_back(json{ { "word", w.value("word", std::string()) },
-                             { "start", ms(at + w["start"].get<double>()) },
-                             { "end", ms(at + w["end"].get<double>()) } });
+        if (!w.is_object() || !w.contains("start") || !w.contains("end") ||
+            !w["start"].is_number() || !w["end"].is_number())
+            continue;
+        const double st = w["start"].get<double>(), en = w["end"].get<double>();
+        if (!std::isfinite(st) || !std::isfinite(en)) continue;
+        const std::string word = (w.contains("word") && w["word"].is_string())
+                                     ? w["word"].get<std::string>()
+                                     : std::string();
+        out->push_back(json{ { "word", word },
+                             { "start", ms(at + st) },
+                             { "end", ms(at + en) } });
     }
     return 0;
 }
@@ -1036,7 +1142,8 @@ HttpResponse Server::stream_speech(std::shared_ptr<SpeechPlan> plan,
             if (s >= 0 && plan->words && sse) {
                 json words = json::array();
                 std::string aw;
-                const int a = speech_words(*plan, st->piece, rate, channels, nullptr, &words, &aw);
+                const int a = speech_words(*plan, st->piece, rate, channels, plan->closed, &words,
+                                           &aw);
                 if (a < 0) {
                     if (s > 0) st->ticket->cancel.store(true);
                     st->finished = true;

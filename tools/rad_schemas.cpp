@@ -35,24 +35,31 @@ const char* orole(int r) { return r == RAD_OPD_IN ? "in" : r == RAD_OPD_OUT ? "o
                                 : r == RAD_OPD_INOUT ? "inout"
                                 : r == RAD_OPD_WTAB ? "wtab" : "weight"; }
 
-std::string params_of(const RadOpSchema* s) {
+std::string params_of(const RadOpSchema* s, bool include_role = false) {
     std::string o;
     for (int i = 0; i < s->n_params; ++i) {
         if (i) o += ' ';
-        o += s->params[i].key;
+        o += s->params[i].key ? s->params[i].key : "";
         o += ':';
         o += ptype(s->params[i].type);
         if (s->params[i].required != RAD_REQUIRED) { o += '/'; o += preq(s->params[i].required); }
+        if (include_role && s->params[i].role != 0) {
+            char rb[24];
+            snprintf(rb, sizeof rb, "@role=%d", s->params[i].role);
+            o += rb;
+        }
     }
     return o;
 }
 
-std::string operands_of(const RadOpSchema* s) {
+std::string operands_of(const RadOpSchema* s, bool include_names = true) {
     std::string o;
     for (int i = 0; i < s->n_operands; ++i) {
         if (i) o += ' ';
-        o += s->operands[i].name;
-        o += ':';
+        if (include_names) {
+            o += s->operands[i].name ? s->operands[i].name : "";
+            o += ':';
+        }
         o += orole(s->operands[i].role);
         if (s->operands[i].optional) o += "?";
     }
@@ -81,7 +88,8 @@ int load(const char* path, Loaded* out) {
                         "rad_plugin_abi_layout\n", path, RAD_ABI_VERSION);
         return -1;
     }
-    out->name = inf && inf()->name ? inf()->name : path;
+    const RadPluginInfo* pi = inf ? inf() : nullptr;
+    out->name = (pi && pi->name) ? pi->name : path;
     for (int i = 0, n = cnt(); i < n; ++i) {
         const RadOpSchema* s = at(i);
         if (s && s->op) out->ops[s->op] = s;
@@ -132,17 +140,23 @@ int main(int argc, char** argv) {
         if (have.size() < 2) continue;
         ++shared;
 
-        std::vector<std::pair<std::string, std::string>> desc;   /* (params, operands) */
-        for (auto* p : have)
-            desc.emplace_back(params_of(p->ops.at(op)), operands_of(p->ops.at(op)));
+        /* Match core/plugin/loader.cpp::schema_same(): parameter key, type, requiredness, and
+         * role; operand positional role and optionality (operand names are diagnostic only). */
+        std::vector<std::pair<std::string, std::string>> cmp_key;
+        std::vector<std::pair<std::string, std::string>> desc;   /* display (params, operands) */
+        for (auto* p : have) {
+            const RadOpSchema* sc = p->ops.at(op);
+            cmp_key.emplace_back(params_of(sc, true), operands_of(sc, false));
+            desc.emplace_back(params_of(sc, true), operands_of(sc, true));
+        }
         bool differs = false;
-        for (const auto& d : desc) differs = differs || d != desc[0];
+        for (const auto& k : cmp_key) differs = differs || k != cmp_key[0];
         if (!differs) continue;
 
         ++conflicts;
         printf("%s\n", op.c_str());
         for (size_t i = 0; i < have.size(); ++i) {
-            const char* mark = desc[i] == desc[0] ? " " : "!";
+            const char* mark = cmp_key[i] == cmp_key[0] ? " " : "!";
             printf("  %-16s %s params   %s\n", have[i]->name.c_str(), mark, desc[i].first.c_str());
             printf("  %-16s %s operands %s\n", "", mark, desc[i].second.c_str());
         }

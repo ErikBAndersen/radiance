@@ -153,8 +153,12 @@ extern "C" int r4d_rad_dfly_sel(const RadArgs* a, RadStream s) {
     p.blocks = (int32_t)blocks;
     p.blocks_in = (int32_t)blocks_in;
     p.ratio = (int32_t)ratio;
-    const uint32_t chunks = (uint32_t)((blocks + kDfThreads - 1) / kDfThreads);
-    return r4d_geti_or(a, "chain", 0) != 0
+    const long long chunks64 = (blocks + kDfThreads - 1) / kDfThreads;
+    if (chunks64 <= 0 || chunks64 > 65535LL) return R4D_NO(RAD_E_SHAPE);
+    const uint32_t chunks = (uint32_t)chunks64;
+    const bool chain = r4d_geti_or(a, "chain", 0) != 0 && M <= 64 &&
+                       (uint64_t)M * chunks * (kDfThreads / 32u) <= 384u;
+    return chain
                ? R4D_EMIT(s, (dfly_sel_kernel<r4dchain>), dim3((uint32_t)M, chunks),
                           dim3(kDfThreads), 0, p)
                : R4D_EMIT(s, (dfly_sel_kernel<R4dUnchained>), dim3((uint32_t)M, chunks),

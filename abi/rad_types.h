@@ -218,10 +218,11 @@ static inline uint32_t rad_dtype_parse(const char* name) {
     return RAD_DT_INVALID;
 }
 
-/* Byte size of n elements, rounding up. 0 if the dtype is plugin-private. */
+/* Byte size of n elements, rounding up. 0 if the dtype is plugin-private, n <= 0, or on overflow. */
 static inline int64_t rad_dtype_bytes(uint32_t dtype, int64_t n) {
     const int bits = rad_dtype_bits(dtype);
-    if (bits == 0) return 0;
+    if (bits == 0 || n <= 0) return 0;
+    if (n > (INT64_MAX - 7) / (int64_t)bits) return 0;
     return ((int64_t)bits * n + 7) / 8;
 }
 
@@ -239,9 +240,12 @@ typedef struct RadTensor {
 } RadTensor;
 
 static inline int64_t rad_tensor_numel(const RadTensor* t) {
-    if (!t || t->rank == 0) return 0;
+    if (!t || t->rank == 0 || t->rank > RAD_MAX_RANK) return 0;
     int64_t n = 1;
-    for (uint32_t i = 0; i < t->rank; ++i) n *= t->shape[i];
+    for (uint32_t i = 0; i < t->rank; ++i) {
+        if (t->shape[i] <= 0 || n > INT64_MAX / t->shape[i]) return 0;
+        n *= t->shape[i];
+    }
     return n;
 }
 
@@ -249,9 +253,12 @@ static inline int64_t rad_tensor_numel(const RadTensor* t) {
  * may carry any stride and still describe the same bytes, so its stride is not checked. */
 static inline int rad_tensor_is_contiguous(const RadTensor* t) {
     if (!t || t->rank == 0) return 1;
+    if (t->rank > RAD_MAX_RANK) return 0;
     int64_t acc = 1;
     for (int i = (int)t->rank - 1; i >= 0; --i) {
+        if (t->shape[i] < 0) return 0;
         if (t->shape[i] != 1 && t->stride[i] != acc) return 0;
+        if (t->shape[i] > 0 && acc > INT64_MAX / t->shape[i]) return 0;
         acc *= t->shape[i];
     }
     return 1;
@@ -259,9 +266,13 @@ static inline int rad_tensor_is_contiguous(const RadTensor* t) {
 
 /* Fill strides for a dense row-major tensor whose shape and rank are already set. */
 static inline void rad_tensor_pack(RadTensor* t) {
-    if (!t || t->rank == 0) return;
+    if (!t || t->rank == 0 || t->rank > RAD_MAX_RANK) return;
     int64_t acc = 1;
-    for (int i = (int)t->rank - 1; i >= 0; --i) { t->stride[i] = acc; acc *= t->shape[i]; }
+    for (int i = (int)t->rank - 1; i >= 0; --i) {
+        t->stride[i] = acc;
+        if (t->shape[i] > 0 && acc <= INT64_MAX / t->shape[i]) acc *= t->shape[i];
+        else acc = 0;
+    }
 }
 
 /* ------------------------------------------------------------------ parameters */

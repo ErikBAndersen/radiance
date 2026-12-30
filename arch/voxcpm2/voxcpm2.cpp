@@ -633,7 +633,8 @@ static void step_local_stack(RadCtx* c, const Model& m, const LocalStack& s, int
 /* ================================================================== declare */
 static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* ctx) {
     if (!b || !meta || !ctx) return RAD_E_INVAL;
-    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS || rad_build_slot(ctx) >= MAX_SLOTS)
+    if (ctx->rank < 0 || ctx->rank >= MAX_RANKS ||
+        rad_build_slot(ctx) < 0 || rad_build_slot(ctx) >= MAX_SLOTS)
         return RAD_E_INVAL;
     if (ctx->world_size != 1) {
         fprintf(stderr, "radiance: voxcpm2 runs on one device (world_size=1; got %d)\n",

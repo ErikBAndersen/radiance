@@ -21,9 +21,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstring>
-#include <fstream>
-#include <sstream>
 #include <sys/stat.h>
 #include <thread>
 
@@ -205,7 +202,10 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
         /* A generator's adapter goes into the library; a slot takes it when a request asks. */
         {
             std::lock_guard<std::mutex> lk2(lora_lib_mu_);
-            if (lora_lib_.count(name)) { *err = "an adapter named '" + name + "' is already loaded"; return RAD_E_INVAL; }
+            if (auto it = lora_lib_.find(name); it != lora_lib_.end() && it->second.file) {
+                *err = "an adapter named '" + name + "' is already loaded";
+                return RAD_E_INVAL;
+            }
         }
         std::shared_ptr<const lora::AdapterFile> f;
         RAD_TRY(snapshot_gen_adapter(dir, &f, err));
@@ -234,6 +234,10 @@ int Engine::lora_load(const std::string& name, const std::string& dir, std::stri
                  rank ? fmt(", rank %d", rank).c_str() : "", first.empty() ? "" : "; not placed: ",
                  first.c_str());
         std::lock_guard<std::mutex> lk2(lora_lib_mu_);
+        if (auto it = lora_lib_.find(name); it != lora_lib_.end() && it->second.file) {
+            *err = "an adapter named '" + name + "' is already loaded";
+            return RAD_E_INVAL;
+        }
         lora_lib_[name] = { dir, {}, f, next_adapter_version_++ };
         unloaded_gen_adapters_.erase(name);
         return RAD_OK;
@@ -296,6 +300,7 @@ static int run_rank_copy_stream(size_t ri, int device, int slot, const char* wha
 int Engine::lora_copy(int slot, const std::vector<std::vector<lora::PackedSite>>& packed,
                       std::string* err, const LoraReplacements* replacements) {
     EngineScope es(owner_, cfg_.served_model_name.c_str());
+    struct DevRestore { int d; ~DevRestore() { if (d >= 0) (void)rad_dev_set(d); } } dev_guard{dev_current()};
     /* Each rank on a stream of its own: the compute stream may be recording a pass. */
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         Rank& r = *ranks_[ri];
@@ -368,6 +373,7 @@ int Engine::lora_copy(int slot, const std::vector<std::vector<lora::PackedSite>>
 
 int Engine::lora_copy_r_scale(int slot, const std::vector<std::vector<std::vector<float>>>& r_scales,
                               std::string* err) {
+    struct DevRestore { int d; ~DevRestore() { if (d >= 0) (void)rad_dev_set(d); } } dev_guard{dev_current()};
     for (size_t ri = 0; ri < ranks_.size(); ++ri) {
         Rank& r = *ranks_[ri];
         const Program& P = r.program;
@@ -455,6 +461,32 @@ int Engine::lora_unload(const std::string& name, std::string* err, int* in_fligh
         }
         st = LoraSlotState{};
     }
+    /* Account for active merged holds and purge cached merge plans / rank classifications
+     * referencing the unloaded adapter. */
+    if (merge_) {
+        auto key_uses = [&](const std::string& k, char tag) {
+            if (k.empty()) return false;
+            size_t at = 0;
+            while (at <= k.size()) {
+                const size_t sep = std::min(k.find('|', at), k.size());
+                const std::string part = k.substr(at, sep - at);
+                const size_t cut = part.rfind(tag);
+                if (cut != std::string::npos && part.substr(0, cut) == name) return true;
+                at = sep + 1;
+            }
+            return false;
+        };
+        std::lock_guard<std::mutex> mlk(merge_->mu);
+        if (key_uses(merge_->key, '*')) *in_flight += merge_->holds;
+        for (auto it = merge_->cache.begin(); it != merge_->cache.end();) {
+            if (key_uses(it->first, '*')) it = merge_->cache.erase(it);
+            else ++it;
+        }
+        for (auto it = merge_->heavy.begin(); it != merge_->heavy.end();) {
+            if (key_uses(it->first, '@')) it = merge_->heavy.erase(it);
+            else ++it;
+        }
+    }
     return RAD_OK;
 }
 
@@ -503,13 +535,12 @@ int Engine::gen_lora_start() {
             RAD_TRY(rad_stream_sync(r.ctx.stream()));
         }
         if (!P.lora_rows || P.lora_rows_n <= 0) continue;
-        RAD_TRY(rad_dev_set(r.device));
         const int S = cfg_.lora.slots();
         std::vector<int32_t> v((size_t)(S * P.lora_rows_n));
         for (int s = 0; s < S; ++s)
             std::fill(v.begin() + (int64_t)s * P.lora_rows_n, v.begin() + (int64_t)(s + 1) * P.lora_rows_n, s);
         void* d = P.buffers[P.lora_rows].ptr;
-        if (!d || rad_dev_set(r.device) < 0) {
+        if (!d) {
             RAD_ERR("lora: rank %d: the slot-row table has no address", r.index);
             return RAD_E_STATE;
         }
@@ -570,11 +601,11 @@ int Engine::gen_lora_prepare_replacements(
                         *err = "adapter shape disagrees with row mixer " + bias.module;
                         return RAD_E_SHAPE;
                     }
-                    for (int64_t i = 0; i < bias.rows; ++i) {
+                    for (int64_t row = 0; row < bias.rows; ++row) {
                         float adjustment = 0;
                         for (int64_t j = 0; j < factors.r; ++j)
-                            adjustment += factors.B[(size_t)j] * factors.A[(size_t)(j * factors.K + i)];
-                        data[(size_t)i] = rad_f32_to_bf16(rad_bf16_to_f32(data[(size_t)i]) + adjustment);
+                            adjustment += factors.B[(size_t)j] * factors.A[(size_t)(j * factors.K + row)];
+                        data[(size_t)row] = rad_f32_to_bf16(rad_bf16_to_f32(data[(size_t)row]) + adjustment);
                     }
                 }
             } else if (delta != deltas.end()) {
@@ -638,8 +669,8 @@ int Engine::snapshot_gen_adapter(const std::string& path,
     const int64_t margin = host_headroom_bytes();
     if (!lockable_room(need, 0, margin, false, err)) {
         if (!broker_) return RAD_E_NOMEM;
-        const bool reclaimed = broker_->reclaim_host_room(need, margin);
-        if (!lockable_room(need, 0, margin, false, err) || !reclaimed) return RAD_E_NOMEM;
+        (void)broker_->reclaim_host_room(need, margin);
+        if (!lockable_room(need, 0, margin, false, err)) return RAD_E_NOMEM;
         if (err) err->clear();
     }
     auto source = std::make_shared<lora::AdapterFile>();

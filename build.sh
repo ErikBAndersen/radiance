@@ -34,7 +34,8 @@ while [ $# -gt 0 ]; do
         --asan)     SAN=asan ;;
         --tsan)     SAN=tsan ;;
         --debug)    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_BUILD_TYPE=Debug" ;;
-        -b)         shift; BUILD="$1" ;;
+        -b)         [ $# -ge 2 ] && [ -n "$2" ] || { echo "build.sh: -b requires a directory" >&2; exit 2; }
+                    shift; BUILD="$1" ;;
         *)          echo "build.sh: unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -51,6 +52,7 @@ case "$SAN" in
 esac
 [ "$CLEAN" = 1 ] && rm -rf "$BUILD"
 
+JOBS=$(nproc 2>/dev/null || echo 4)
 cmake -S . -B "$BUILD" -G Ninja $CMAKE_ARGS
-cmake --build "$BUILD" -j"$(nproc)"
+cmake --build "$BUILD" -j"$JOBS"
 ctest --test-dir "$BUILD" -L '^fast$' -j8 --no-tests=error --output-on-failure

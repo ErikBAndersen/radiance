@@ -204,8 +204,7 @@ inline int MtpHcBlock::declare(RadBuilder* b, Names& nm, const Geom& geom, int l
     rows = g.max_tok; depth = draft_depth;
     /* The pre-fc norm over the wide stream is grouped, one rsqrt per sub-stream, like every gated
      * residual here. A flat norm (ngroup = 1) fits the same [hc*n] gain and passes per-op checks,
-     * but empirically degrades MTP acceptance across prompts (issue #1469: e.g. 63.6% -> 55.2%
-     * overall on qwen3.8-next-flash-iqr-v4, 61.1% -> 38.1% on JSON, -21..27% decode on 2.11.0). */
+     * but degrades MTP acceptance because each sub-stream must be normalised independently. */
     ngroup = hc.hc;
     if (rows <= 0 || !w_tok || !w_lm || hc.hc <= 1) return RAD_E_INVAL;
     if (!w.src || !w.hin || !w.hw || !w.e || !w.hout) return RAD_E_INVAL;

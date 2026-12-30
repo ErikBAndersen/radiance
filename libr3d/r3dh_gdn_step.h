@@ -306,7 +306,8 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   constexpr int CVT = TREE ? RU_TMAX : RU_CVT;
   static_assert(!TREE || (ANC && NORM && VS == 1 && STG == 0),
                 "a tree rebuilds from the anchor's records, one workgroup a head");
-  const int bos = cu[n], T = TREE ? min(cu[n + 1] - bos, RU_TMAX) : cu[n + 1] - bos;
+  const int bos = cu[n], rawT = cu[n + 1] - bos;
+  const int T = CV ? min(rawT, CVT) : ((TREE || STG || ANC) ? min(rawT, RU_TMAX) : rawT);
   // With ANC, T == 0 is valid: it folds the previous step's accepted prefix into the anchor before
   // something else reads the state cache. Without ANC there is nothing to do.
   const bool empty = (T <= 0);
@@ -375,7 +376,7 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
       // A negative slot is padding: every workgroup of the sequence leaves here, so none arrives
       // on the counter.
       if (cslot < 0) return;
-      const int off = naccept ? naccept[n] - 1 : 0;
+      const int off = (naccept && naccept[n] > 0) ? naccept[n] - 1 : 0;
       const int ca = tid < RU_K ? hk * RU_K + tid : (Hg + hk) * RU_K + (tid - RU_K);
       const int cb = (2 * Hg + hv) * RU_V + tid;
       using CWT = std::conditional_t<CV == 2, float, unsigned short>;
@@ -495,7 +496,8 @@ __device__ __forceinline__ void ru_update_body(RU_PARAMS)
   }
 
   if (ANC) {
-    for (int t = 0; t < nacc; ++t) {
+    const int nrep = min(nacc, RU_TMAX);
+    for (int t = 0; t < nrep; ++t) {
       const ST* f = fr + (size_t)t * RU_FSTR;
       float kk[RU_HK];
 #pragma unroll

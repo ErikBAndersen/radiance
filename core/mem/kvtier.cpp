@@ -3,7 +3,6 @@
 #include "rad_internal.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <unordered_set>
 
 namespace rad {
@@ -34,7 +33,6 @@ int IdleTiers::configure(const Config& c) {
         cfg_.host_cap_bytes = 0;
     }
 
-    char buf[512];
     if (!host_on()) {
         if (cfg_.unified_off)
             report_ = "kv tiers: off (unified memory; KV stays resident in shared RAM; "
@@ -43,8 +41,7 @@ int IdleTiers::configure(const Config& c) {
             report_ = "kv tiers: off (no --prefix-cache-mib); a finished conversation's KV stays in "
                       "VRAM until the cache evicts it";
     } else {
-        std::snprintf(buf, sizeof buf,
-                      "kv tiers: a finished conversation's KV is copied to host memory at once "
+        report_ = fmt("kv tiers: a finished conversation's KV is copied to host memory at once "
                       "(%s, %lld entries, %lld tokens of context) and its VRAM is given up when "
                       "the expert loan or a request wants it; a full host tier drops its least "
                       "recently used entries, the end of a conversation before its start. One "
@@ -52,14 +49,11 @@ int IdleTiers::configure(const Config& c) {
                       humanb(arena_.cap_bytes()).c_str(), (long long)arena_.capacity(),
                       (long long)(arena_.capacity() * cfg_.block_tokens),
                       humanb(cfg_.entry_bytes).c_str());
-        report_ = buf;
         if (cfg_.ckpt_bytes > 0) {
-            std::snprintf(buf, sizeof buf,
-                          "\nkv tiers: a session's linear state is saved to host memory -- %lld "
-                          "snapshot slot(s) of %s -- and a full store retires the least recently "
-                          "used",
-                          (long long)cfg_.ckpt_slots, humanb(cfg_.ckpt_bytes).c_str());
-            report_ += buf;
+            report_ += fmt("\nkv tiers: a session's linear state is saved to host memory -- %lld "
+                           "snapshot slot(s) of %s -- and a full store retires the least recently "
+                           "used",
+                           (long long)cfg_.ckpt_slots, humanb(cfg_.ckpt_bytes).c_str());
         }
     }
     return RAD_OK;
@@ -168,10 +162,8 @@ void IdleTiers::release_snapshot(const BlockHash& key) {
 
 /* ------------------------------------------------------------------ the cache's notices */
 
-void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
-                          int64_t depth) {
-    if (!host_on()) return;
-    std::lock_guard lk(mu_);
+void IdleTiers::note_used_locked(const BlockHash& key, const std::vector<int32_t>& blocks,
+                                 uint64_t now_ns, int64_t depth) {
     Rec& r = recs_[key];
     if (r.pending && r.doomed) {
         r.reborn = true;
@@ -187,6 +179,21 @@ void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& bloc
      * path. */
     touch(key, r, now_ns);
     queue_copy(key, r);
+}
+
+void IdleTiers::note_used(const BlockHash& key, const std::vector<int32_t>& blocks, uint64_t now_ns,
+                          int64_t depth) {
+    if (!host_on()) return;
+    std::lock_guard lk(mu_);
+    note_used_locked(key, blocks, now_ns, depth);
+}
+
+void IdleTiers::note_used_batch(const BlockHash* keys, const std::vector<int32_t>* const* blocks,
+                                int64_t n, uint64_t now_ns) {
+    if (!host_on() || !keys || !blocks || n <= 0) return;
+    std::lock_guard lk(mu_);
+    for (int64_t b = 0; b < n; ++b)
+        note_used_locked(keys[b], *blocks[b], now_ns, b);
 }
 
 void IdleTiers::note_hits(const BlockHash* keys, int64_t n, uint64_t now_ns) {
@@ -237,8 +244,7 @@ void IdleTiers::drop_rooted(const BlockHash& key) {
     for (uint64_t id : ids) drop_session(id);
 }
 
-void IdleTiers::forget(const BlockHash& key) {
-    std::lock_guard lk(mu_);
+void IdleTiers::forget_locked(const BlockHash& key) {
     drop_rooted(key);
     auto it = recs_.find(key);
     if (it == recs_.end()) return;
@@ -255,6 +261,17 @@ void IdleTiers::forget(const BlockHash& key) {
     recs_.erase(it);
 }
 
+void IdleTiers::forget(const BlockHash& key) {
+    std::lock_guard lk(mu_);
+    forget_locked(key);
+}
+
+void IdleTiers::forget_batch(const BlockHash* keys, size_t n) {
+    if (!keys || n == 0) return;
+    std::lock_guard lk(mu_);
+    for (size_t i = 0; i < n; ++i) forget_locked(keys[i]);
+}
+
 KVTier IdleTiers::tier_of(const BlockHash& key) const {
     std::lock_guard lk(mu_);
     auto it = recs_.find(key);
@@ -266,6 +283,58 @@ bool IdleTiers::resident_off_device(const BlockHash& key) const {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     return !it->second.pending && it->second.tier != KVTier::Device;
+}
+
+void IdleTiers::filter_off_device(const BlockHash* keys, int64_t n, std::vector<BlockHash>* out,
+                                  std::vector<int64_t>* at) const {
+    if (!keys || n <= 0 || !out) return;
+    std::lock_guard lk(mu_);
+    for (int64_t b = 0; b < n; ++b) {
+        auto it = recs_.find(keys[b]);
+        if (it != recs_.end() && !it->second.pending && it->second.tier != KVTier::Device) {
+            out->push_back(keys[b]);
+            if (at) at->push_back(b);
+        }
+    }
+}
+
+void IdleTiers::filter_droppable(const BlockHash* keys, size_t n,
+                                 std::vector<uint8_t>* mask) const {
+    mask->assign(n, 0);
+    if (!keys || n == 0) return;
+    std::lock_guard lk(mu_);
+    for (size_t i = 0; i < n; ++i)
+        if (droppable_locked(keys[i])) (*mask)[i] = 1;
+}
+
+void IdleTiers::filter_no_copy_coming(const BlockHash* keys, size_t n,
+                                      std::vector<uint8_t>* mask) const {
+    mask->assign(n, 0);
+    if (!keys || n == 0) return;
+    std::lock_guard lk(mu_);
+    for (size_t i = 0; i < n; ++i)
+        if (no_copy_coming_locked(keys[i])) (*mask)[i] = 1;
+}
+
+void IdleTiers::drop_commit_batch(const BlockHash* keys, size_t n) {
+    if (!keys || n == 0) return;
+    std::lock_guard lk(mu_);
+    for (size_t i = 0; i < n; ++i) drop_commit_locked(keys[i]);
+}
+
+void IdleTiers::drop_or_forget_batch(const BlockHash* keys, size_t n,
+                                     std::vector<uint8_t>* dropped) {
+    dropped->assign(n, 0);
+    if (!keys || n == 0) return;
+    std::lock_guard lk(mu_);
+    for (size_t i = 0; i < n; ++i) {
+        if (droppable_locked(keys[i])) {
+            drop_commit_locked(keys[i]);
+            (*dropped)[i] = 1;
+        } else {
+            forget_locked(keys[i]);
+        }
+    }
 }
 
 /* ------------------------------------------------------------------ copy on idle */
@@ -349,13 +418,13 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
               [&less](const auto& a, const auto& b) { return less(b.first, a.first); });
     std::unordered_set<BlockHash, BlockHashHash> keep;
     int64_t held = 0;
-    bool saw_pinned = false;
+    std::vector<LruKey> pinned_skipped;
     auto victim = host_lru_.begin();
     auto next_unpinned = [&]() {
         while (victim != host_lru_.end()) {
             auto ri = recs_.find(victim->second);
             if (ri != recs_.end() && arena_.is_pinned(ri->second.host_slot)) {
-                saw_pinned = true;
+                pinned_skipped.push_back(victim->first);
                 ++victim;
                 continue;
             }
@@ -363,6 +432,8 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
         }
     };
     const bool had_room = !room_.empty();
+    size_t pin_idx = 0;
+    bool deferred_pinned = false;
     next_unpinned();
     for (const auto& kv : by_value) {
         if (victim != host_lru_.end() && less(victim->first, kv.first)) {
@@ -370,11 +441,13 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
             keep.insert(kv.second);
             ++victim;
             next_unpinned();
-        } else if (saw_pinned && victim == host_lru_.end() &&
-                   !host_lru_.empty() && less(host_lru_.begin()->first, kv.first)) {
+        } else if (pin_idx < pinned_skipped.size() && less(pinned_skipped[pin_idx], kv.first)) {
             /* Colder host entries exist, but an off-lock prefix-cache save currently pins them.
-             * Defer rather than discarding fresh VRAM entries as held_back. */
+             * Defer rather than discarding fresh VRAM entries as held_back, even if a warmer
+             * unpinned host entry follows the pinned ones. */
             keep.insert(kv.second);
+            ++pin_idx;
+            deferred_pinned = true;
         } else {
             ++held;
         }
@@ -397,7 +470,8 @@ void IdleTiers::plan_writeback(int64_t max_entries, std::vector<TierJob>* out) {
      * or wb_q_ has been drained. no_copy_coming() checks room_.empty() so pending room_ entries
      * are never prematurely treated as un-copyable. */
     if (want > 0 && slots.empty() &&
-        (!room_.empty() || host_lru_.empty() || wb_q_.empty() || saw_pinned))
+        (!room_.empty() || host_lru_.empty() || wb_q_.empty() || deferred_pinned ||
+         !pinned_skipped.empty()))
         wb_stuck_ = true;
     if (held == 0) return;
     stats_.held_back += held;
@@ -428,8 +502,7 @@ void IdleTiers::take_clean(std::vector<BlockHash>* out) {
     clean_q_.clear();
 }
 
-bool IdleTiers::no_copy_coming(const BlockHash& key) const {
-    std::lock_guard lk(mu_);
+bool IdleTiers::no_copy_coming_locked(const BlockHash& key) const {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     const Rec& r = it->second;
@@ -437,16 +510,24 @@ bool IdleTiers::no_copy_coming(const BlockHash& key) const {
     return !r.queued || (wb_stuck_ && room_.empty() && arena_.full());
 }
 
-bool IdleTiers::droppable(const BlockHash& key) const {
+bool IdleTiers::no_copy_coming(const BlockHash& key) const {
     std::lock_guard lk(mu_);
+    return no_copy_coming_locked(key);
+}
+
+bool IdleTiers::droppable_locked(const BlockHash& key) const {
     auto it = recs_.find(key);
     if (it == recs_.end()) return false;
     const Rec& r = it->second;
     return !r.pending && !r.doomed && r.tier == KVTier::Device && r.host_slot >= 0;
 }
 
-void IdleTiers::drop_commit(const BlockHash& key) {
+bool IdleTiers::droppable(const BlockHash& key) const {
     std::lock_guard lk(mu_);
+    return droppable_locked(key);
+}
+
+void IdleTiers::drop_commit_locked(const BlockHash& key) {
     auto it = recs_.find(key);
     if (it == recs_.end()) return;
     Rec& r = it->second;
@@ -455,6 +536,11 @@ void IdleTiers::drop_commit(const BlockHash& key) {
     ++stats_.dropped;
     wb_stuck_ = false;       /* a host record is what a capacity drop takes */
     relist(key, r);
+}
+
+void IdleTiers::drop_commit(const BlockHash& key) {
+    std::lock_guard lk(mu_);
+    drop_commit_locked(key);
 }
 
 /* ------------------------------------------------------------------ capacity and expiry */
@@ -618,10 +704,12 @@ void IdleTiers::report(const TierJob& job, bool ok, uint64_t now_ns) {
 
 /* ------------------------------------------------------------------ the session view */
 
+namespace {
+
 /* Two chains are the same conversation when one is a prefix of the other: blocks are content
  * addressed, so turn N's chain is turn N-1's plus more. */
-static bool chain_extends(const std::vector<BlockHash>& shorter,
-                          const std::vector<BlockHash>& longer) {
+bool chain_extends(const std::vector<BlockHash>& shorter,
+                   const std::vector<BlockHash>& longer) {
     if (shorter.size() > longer.size()) return false;
     /* Hashes are chained, so the last block decides; it is compared first, and a chain that
      * diverges anywhere rejects in one compare. */
@@ -629,6 +717,8 @@ static bool chain_extends(const std::vector<BlockHash>& shorter,
     for (size_t i = 0; i + 1 < shorter.size(); ++i) if (shorter[i] != longer[i]) return false;
     return true;
 }
+
+}  /* namespace */
 
 void IdleTiers::note_session(uint64_t id, const std::vector<BlockHash>& chain, int64_t n_tokens,
                              uint64_t now_ns, const std::string& label, int32_t lora_slot) {
@@ -747,6 +837,23 @@ void IdleTiers::for_each_session_with_root(
     }
 }
 
+void IdleTiers::session_ids_with_root(const BlockHash& root, std::vector<uint64_t>* out) const {
+    out->clear();
+    std::lock_guard lk(mu_);
+    auto ro = roots_.find(root);
+    if (ro == roots_.end()) return;
+    *out = ro->second;
+}
+
+bool IdleTiers::session_chain(uint64_t id, std::vector<BlockHash>* out) const {
+    out->clear();
+    std::lock_guard lk(mu_);
+    auto it = sessions_.find(id);
+    if (it == sessions_.end()) return false;
+    *out = it->second.chain;
+    return true;
+}
+
 int64_t IdleTiers::shared_prefix_blocks(const std::vector<BlockHash>& chain,
                                         const std::vector<uint64_t>& except) const {
     if (chain.empty()) return 0;
@@ -786,6 +893,26 @@ int64_t IdleTiers::sessions_at_root(const BlockHash& root) const {
     std::lock_guard lk(mu_);
     const auto it = roots_.find(root);
     return it == roots_.end() ? 0 : (int64_t)it->second.size();
+}
+
+bool IdleTiers::newest_session_chain(std::vector<BlockHash>* out) const {
+    out->clear();
+    std::lock_guard lk(mu_);
+    const Session* best = nullptr;
+    uint64_t best_id = 0;
+    for (const auto& kv : sessions_) {
+        if (kv.second.chain.empty()) continue;
+        if (!best || kv.second.last_used_ns > best->last_used_ns ||
+            (kv.second.last_used_ns == best->last_used_ns &&
+             (kv.second.chain.size() > best->chain.size() ||
+              (kv.second.chain.size() == best->chain.size() && kv.first > best_id)))) {
+            best = &kv.second;
+            best_id = kv.first;
+        }
+    }
+    if (!best) return false;
+    *out = best->chain;
+    return true;
 }
 
 std::vector<IdleTiers::SessionInfo> IdleTiers::sessions(Occupancy* occ) const {

@@ -34,7 +34,9 @@
  *   RADIANCE_OP_ORACLE_MAX=32              stop after this many checks (default 32)
  *   RADIANCE_OP_ORACLE_FROM=0              first issue index to consider (default 0)
  *   RADIANCE_OP_ORACLE_TO=100000           last issue index to consider
- *   RADIANCE_OP_ORACLE_TOL=0.02            relative tolerance below which an operand is silent
+ *   RADIANCE_OP_ORACLE_TOL=0.02            an operand's largest difference, relative to its largest
+ *                                          finite device value, above which it is a mismatch. An
+ *                                          Inf or NaN on one side only is one at any tolerance.
  *   RADIANCE_OP_ORACLE_MAXBYTES            the largest operand a check will copy (default 4 GiB)
  *
  * The issue index is Ctx's internal counter, in the order --debug-graph prints, so a failure names
@@ -59,6 +61,10 @@
  *
  * - Ops issued on a lane the snapshot does not synchronise. Lane 1, the only one the ABI has, is
  *   handled; a third lane would need the same line.
+ * - Small elements beside a large one: the tolerance is relative to the operand's maximum, because
+ *   a right kernel's element that cancels to near zero can be far off relative to itself. The
+ *   report counts the elements off by more than the tolerance of their own value, and the summary
+ *   the ops that agree with more than half an operand off.
  * - Ops the reference library does not serve in the band (skipped, logged once).
  * - Operands whose dtype the core cannot size (plugin-private) and that are not a sized weight.
  * - Device rows that re-lay a weight without publishing an inverse (skipped by name, to avoid
@@ -71,6 +77,7 @@
 #include "plugin/registry.h"
 #include "rad_plugin.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -106,6 +113,7 @@ struct Ctx::OracleState {
      * expert table, the largest operand a check needs. */
     int64_t maxopd = 4LL << 30;
     int64_t differed = 0, unchecked = 0;
+    int64_t refused = 0, mostly_off = 0;   /* Ctx::OracleStats */
     int     skip[MAX_OPERANDS] = {0};
 
     std::vector<uint8_t>              scratch;    /* the host kernel's, sized per launch */
@@ -157,6 +165,14 @@ double row_at(const uint8_t* p, uint32_t dt, int64_t base, int64_t k, int64_t n)
     return v;
 }
 
+void parse_want(const char* spec, std::vector<std::string>* out) {
+    for (const char* s = spec; *s; ) {
+        const char* e = s;
+        while (*e && *e != ',') ++e;
+        if (e > s) out->emplace_back(s, (size_t)(e - s));
+        s = *e ? e + 1 : e;
+    }
+}
 
 }  /* namespace */
 
@@ -172,12 +188,7 @@ void Ctx::oracle_open() {
 
     oracle_ = new OracleState();
     oracle_->repeat = rep;
-    for (const char* s = spec; *s; ) {
-        const char* e = s;
-        while (*e && *e != ',') ++e;
-        if (e > s) oracle_->want.emplace_back(s, (size_t)(e - s));
-        s = *e ? e + 1 : e;
-    }
+    parse_want(spec, &oracle_->want);
     auto geti = [](const char* k, int64_t d) {
         const char* v = std::getenv(k);
         return (v && *v) ? (int64_t)std::strtoll(v, nullptr, 10) : d;
@@ -214,10 +225,12 @@ void Ctx::oracle_close() {
                  (long long)oracle_->checked, (long long)oracle_->differed,
                  (long long)oracle_->unchecked);
     else
-        RAD_WARN("op oracle: %lld op(s) checked, %lld mismatched, %lld skipped for want of a "
-                 "reference kernel",
+        RAD_WARN("op oracle: %lld op(s) checked, %lld mismatched, %lld agree with most of an "
+                 "operand off, %lld refused by the reference kernel, %lld not checked, %lld "
+                 "skipped for want of a reference kernel",
                  (long long)oracle_->checked, (long long)oracle_->differed,
-                 (long long)oracle_->skipped_nohost);
+                 (long long)oracle_->mostly_off, (long long)oracle_->refused,
+                 (long long)oracle_->unchecked, (long long)oracle_->skipped_nohost);
     delete oracle_;
     oracle_ = nullptr;
 }
@@ -229,12 +242,7 @@ void Ctx::oracle_configure(const char* spec, bool repeat, int64_t budget, double
     tape_on_ = false;
     oracle_ = new OracleState();
     oracle_->repeat = repeat;
-    for (const char* s = spec; *s; ) {
-        const char* e = s;
-        while (*e && *e != ',') ++e;
-        if (e > s) oracle_->want.emplace_back(s, (size_t)(e - s));
-        s = *e ? e + 1 : e;
-    }
+    parse_want(spec, &oracle_->want);
     oracle_->budget = budget;
     oracle_->tol    = tol;
     oracle_->from   = n_issues_;
@@ -248,6 +256,8 @@ Ctx::OracleStats Ctx::oracle_stop() {
     st.differed       = oracle_->differed;
     st.skipped_nohost = oracle_->skipped_nohost;
     st.unchecked      = oracle_->unchecked;
+    st.refused        = oracle_->refused;
+    st.mostly_off     = oracle_->mostly_off;
     oracle_close();
     tape_on_ = oracle_tape_saved_;
     oracle_tape_saved_ = false;
@@ -345,6 +355,7 @@ void Ctx::oracle_snap(int n_opd, bool post) {
     if (lane1_) rad_stream_sync(lane1_);
     for (int i = 0; i < n_opd; ++i) {
         const RadTensor& t = tbuf_[i];
+        if (!post) o.skip[i] = false;
         if (o.alias[i] != i) continue;
         const int64_t bytes = o.snap_bytes[i];
         /* The maxbytes cap applies to repeat mode only: the oracle's host kernel needs every
@@ -387,7 +398,7 @@ void Ctx::oracle_snap(int n_opd, bool post) {
  * the form the host row reads: one plane converted element-wise (e.g. int4 expert codes as
  * integers), or a whole encoding decoded by the core (e.g. an lm_head of codes and scales).
  *
- * No inverse means no check: returns false, logs a named skip, and the issue is not counted.
+ * No inverse means no check: returns false, logs a named skip, and the issue counts as unchecked.
  *
  * The logical shape comes from the host row's `opd_shape` first, the device row's as fallback:
  * `opd_shape` describes the operand the kernel is handed, which for the device row is the stored
@@ -549,9 +560,12 @@ bool Ctx::oracle_unrelayout(rad_op h, const IssuePlan& hip, const IssuePlan& dip
 }
 
 
-void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
+bool Ctx::oracle_run(rad_op h, const IssuePlan& hip, const IssuePlan& dip, int64_t seq, int n_opd) {
     OracleState& o = *oracle_;
     const OpInfo& oi = *plans_[h].info;
+    const char* dk = (dip.row && dip.row->info && dip.row->info->name)
+                         ? dip.row->info->name
+                         : ip_kernel_name(h);
 
     /* The host kernel writes into the `pre` copy; only the pointers differ from the device call. */
     RadArgs a = hip.args;
@@ -566,12 +580,14 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
          * `gdn_recurrent_update`'s two state layouts); a coverage gap, logged as not checked. Any
          * other code is the reference refusing shapes it claims to serve: a finding about the
          * engine's operands. */
-        if (rc == RAD_E_UNSUPPORTED)
+        if (rc == RAD_E_UNSUPPORTED) {
+            ++o.unchecked;
             RAD_WARN("oracle #%lld op '%s': NOT CHECKED. the host kernel (%s) does not implement "
                      "what these parameters ask for {%s}, so there is no comparison to make.",
                      (long long)seq, oi.op.c_str(),
                      hip.row && hip.row->info ? hip.row->info->name : "?", oi.base.str().c_str());
-        else {
+        } else {
+            ++o.refused;
             /* Log the refused shapes along with the error. */
             std::string sh;
             for (int i = 0; i < n_opd; ++i)
@@ -583,21 +599,20 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
                      hip.row && hip.row->info ? hip.row->info->name : "?", rad_strerror(rc),
                      oi.base.str().c_str(), sh.c_str());
         }
-        return;
+        return false;
     }
 
-    /* Per operand: the largest disagreement relative to the device side's max magnitude. A pure
-     * input must come out at zero, which validates the snapshot itself. */
+    /* Per operand: the largest disagreement relative to the device side's max finite magnitude. A
+     * pure input must come out at zero, which validates the snapshot itself. */
     std::string line;
-    bool bad = false;
+    bool bad = false, mostly_off = false;
     for (int i = 0; i < n_opd; ++i) {
         if (o.span[i] <= 0) continue;
         /* An inverted weight is read-only and the host read a separate logical buffer, so there is
          * nothing to compare. It is still printed, with the shape the host saw. */
         if (o.unlaid[i]) {
             line += fmt("  opd%d~ %-6s %-22s  read through %s's own inverse; not compared\n",
-                        i, rad_dtype_name(o.ht[i].dtype), tensor_shape_str(o.ht[i]).c_str(),
-                        ip_kernel_name(h));
+                        i, rad_dtype_name(o.ht[i].dtype), tensor_shape_str(o.ht[i]).c_str(), dk);
             continue;
         }
         const uint32_t dt = o.ht[i].dtype;
@@ -606,7 +621,7 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
         const int64_t  n  = o.span[i];
 
         double worst = 0, scale = 0, hv = 0, dv = 0, sum = 0, hsum = 0;
-        int64_t at = -1, nbad = 0, hnan = 0, dnan = 0;
+        int64_t at = -1, nbad = 0, hnan = 0, dnan = 0, hinf = 0, dinf = 0;
         int64_t badix[4] = { -1, -1, -1, -1 };
         double x = 0, y = 0;
         if (!elem(hp, dt, 0, &x)) {
@@ -625,31 +640,34 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
         int64_t ulp1 = 0;
         for (int64_t k = 0; k < n; ++k) {
             if (!elem(hp, dt, k, &x) || !elem(dp, dt, k, &y)) break;
-            scale = std::max(scale, std::fabs(y));
-            if (std::isfinite(y)) sum += y;
+            /* An Inf in the scale would divide every difference down to 0, or to NaN. */
+            if (std::isfinite(y)) { sum += y; scale = std::max(scale, std::fabs(y)); }
             if (std::isfinite(x)) hsum += x;
-            /* A NaN pair compares equal and an amax/sum skips it, so an operand riddled with NaN
-             * is otherwise invisible here. Count both sides. */
+            /* A pair of NaN or of equal Inf compares equal and an amax/sum skips it, so an operand
+             * riddled with them is otherwise invisible here. Count both sides. */
             if (std::isnan(x)) ++hnan;
             if (std::isnan(y)) ++dnan;
-            if (fp8 && hp[k] != dp[k]) {
+            if (std::isinf(x)) ++hinf;
+            if (std::isinf(y)) ++dinf;
+            const bool both_finite = std::isfinite(x) && std::isfinite(y);
+            if (fp8 && both_finite && hp[k] != dp[k]) {
                 const int da = (int)(hp[k] & 0x7Fu) - (int)(dp[k] & 0x7Fu);
                 if (((hp[k] ^ dp[k]) & 0x80u) == 0 && (da == 1 || da == -1)) { ++ulp1; continue; }
             }
-            const double d = std::fabs(x - y);
-            if (std::isnan(x) != std::isnan(y) || d > worst) {
-                worst = std::isnan(x) != std::isnan(y) ? INFINITY : d;
-                at = k; hv = x; dv = y;
-            }
+            /* An Inf or NaN opposite anything but its like is a difference no scale can excuse. */
+            const double d = both_finite ? std::fabs(x - y)
+                           : x == y || (std::isnan(x) && std::isnan(y)) ? 0.0 : INFINITY;
+            if (d > worst) { worst = d; at = k; hv = x; dv = y; }
             /* Record the first few bad indices too: their positions tell a wrong operand from a
              * wrong lane. */
-            if (d > 1e-30 && (std::isnan(x) != std::isnan(y) || d > o.tol * std::fabs(x))) {
+            if (std::isinf(d) || (d > 1e-30 && d > o.tol * std::fabs(x))) {
                 if (nbad < 4) badix[nbad] = k;
                 ++nbad;
             }
         }
         const double rel = worst / (scale > 0 ? scale : 1.0);
         if (rel > o.tol) bad = true;
+        else if (nbad > n / 2) mostly_off = true;
         double f[4] = {0, 0, 0, 0};
         for (int64_t k = 0; k < 4 && k < n; ++k) elem(dp, dt, k, &f[k]);
         /* Per-row sums for up to three rows (dim 0, the token for activations), to localise errors
@@ -693,19 +711,28 @@ void Ctx::oracle_run(rad_op h, const IssuePlan& hip, int64_t seq, int n_opd) {
         const std::string ns = (hnan || dnan) ? fmt("  nan h=%lld d=%lld", (long long)hnan,
                                                     (long long)dnan)
                                               : std::string();
+        const std::string is = (hinf || dinf) ? fmt("  inf h=%lld d=%lld", (long long)hinf,
+                                                    (long long)dinf)
+                                              : std::string();
+        /* What the operand's maximum hides; a mismatch prints the count with its worst element. */
+        const std::string off = nbad && !(rel > o.tol)
+            ? fmt("  %lld off by more than %.3g of their own value", (long long)nbad, o.tol)
+            : std::string();
         line += fmt("  opd%d %-6s %-22s n=%-9lld amax %.4g sum %.6g [%.5g %.5g %.5g %.5g]%s"
-                    "  rel %.4g%s%s%s%s\n",
+                    "  rel %.4g%s%s%s%s%s%s\n",
                     i, rad_dtype_name(dt), tensor_shape_str(o.ht[i]).c_str(), (long long)n, scale,
                     sum, f[0], f[1], f[2], f[3], rows.c_str(), rel, u1.c_str(), ns.c_str(),
+                    is.c_str(), off.c_str(),
                     rel > o.tol ? "  <-- MISMATCH" : "", at_s.c_str());
     }
 
     if (bad) ++o.differed;
-    const char* dk = ip_kernel_name(h);
+    else if (mostly_off) ++o.mostly_off;
     RAD_WARN("oracle #%lld op '%s' %s [device %s vs host %s] {%s}\n%s",
              (long long)seq, oi.op.c_str(), bad ? "MISMATCH" : "agrees",
              dk, hip.row && hip.row->info ? hip.row->info->name : "?",
              oi.base.str().c_str(), line.c_str());
+    return true;
 }
 
 /* The device kernel's name for the report, looked up the same way abort_step does. */
@@ -724,7 +751,7 @@ const char* Ctx::ip_kernel_name(rad_op h) const {
  * header). Blind spots: under tensor parallelism both ranks re-launch together, so a collective
  * does not deadlock but the pair is measured, not either rank alone; and outputs that depend on an
  * operand over the restore cap. */
-void Ctx::oracle_repeat(rad_op h, const IssuePlan& dip, int64_t seq, int n_opd) {
+bool Ctx::oracle_repeat(rad_op h, const IssuePlan& dip, int64_t seq, int n_opd) {
     OracleState& o = *oracle_;
 
     /* Any uncopied operand makes the issue unjudgeable: it is counted, not guessed at. The cap is
@@ -732,7 +759,7 @@ void Ctx::oracle_repeat(rad_op h, const IssuePlan& dip, int64_t seq, int n_opd) 
      * unrestored, the second launch would see an advanced state. Raise
      * RADIANCE_OP_REPEAT_MAXBYTES to cover such ops. */
     for (int i = 0; i < n_opd; ++i)
-        if (o.skip[i]) { ++o.unchecked; return; }
+        if (o.skip[i]) { ++o.unchecked; return false; }
 
     /* First result; moved aside because oracle_snap writes `post` again for the second launch. */
     oracle_snap(n_opd, true);
@@ -766,7 +793,7 @@ void Ctx::oracle_repeat(rad_op h, const IssuePlan& dip, int64_t seq, int n_opd) 
         RAD_WARN("repeat #%lld op '%s': the second launch was refused with %s, so this issue says "
                  "nothing about determinism", (long long)seq, plans_[h].info->op.c_str(),
                  rad_strerror(rc));
-        return;
+        return false;
     }
     oracle_snap(n_opd, true);
 
@@ -784,18 +811,22 @@ void Ctx::oracle_repeat(rad_op h, const IssuePlan& dip, int64_t seq, int n_opd) 
         const uint32_t dt = o.ht[i].dtype;
         const int64_t  n  = o.span[i];
         int64_t nbad = 0, at = -1;
-        double  worst = 0, av = 0, bv = 0, scale = 0;
+        double  worst = -1.0, av = 0, bv = 0, scale = 0;
         for (int64_t k = 0; k < n; ++k) {
             double x = 0, y = 0;
             if (!elem(A.data(), dt, k, &x) || !elem(B.data(), dt, k, &y)) { nbad = -1; break; }
-            if (x == y) continue;
+            if (x == y && std::signbit(x) == std::signbit(y)) continue;
             ++nbad;
-            const double d = std::fabs(x - y);
-            if (d > worst) { worst = d; at = k; av = x; bv = y; }
-            scale = std::max(scale, std::fabs(y));
+            const bool nan_mismatch = std::isnan(x) || std::isnan(y);
+            const double d = nan_mismatch ? INFINITY : std::fabs(x - y);
+            if (at < 0 || d > worst) { worst = d; at = k; av = x; bv = y; }
+            if (std::isfinite(y)) scale = std::max(scale, std::fabs(y));
         }
         if (nbad < 0)
             line += fmt("  opd%d %-6s %s bytes differ (dtype not scalar)\n", i,
+                        rad_dtype_name(dt), tensor_shape_str(o.ht[i]).c_str());
+        else if (at < 0)
+            line += fmt("  opd%d %-6s %s bytes differ (identical decoded values)\n", i,
                         rad_dtype_name(dt), tensor_shape_str(o.ht[i]).c_str());
         else
             line += fmt("  opd%d %-6s %s  %lld of %lld element(s) differ; worst at [%lld] "
@@ -804,11 +835,15 @@ void Ctx::oracle_repeat(rad_op h, const IssuePlan& dip, int64_t seq, int n_opd) 
                         (long long)nbad, (long long)n, (long long)at, av, bv, worst,
                         worst / (scale > 0 ? scale : 1.0));
     }
-    if (line.empty()) return;
+    if (line.empty()) return true;
     ++o.differed;
+    const char* dk = (dip.row && dip.row->info && dip.row->info->name)
+                         ? dip.row->info->name
+                         : ip_kernel_name(h);
     RAD_ERR("repeat #%lld op '%s' (kernel %s) is not a function of its inputs: two launches on the "
             "same bytes disagreed.\n%s", (long long)seq, plans_[h].info->op.c_str(),
-            ip_kernel_name(h), line.c_str());
+            dk, line.c_str());
+    return true;
 }
 
 const IssuePlan* Ctx::oracle_reference(rad_op h, int band) {
@@ -865,6 +900,7 @@ const IssuePlan* Ctx::oracle_before(rad_op h, int band, int n_opd) {
      * host kernel would read outside it. Repeat mode runs the device kernel on the device
      * operands and is unaffected. */
     if (!oracle_->repeat && program_ && program_->cvec_slots && plans_[h].info->op == "hc_project") {
+        ++oracle_->unchecked;
         if (!oracle_->said_cvec) {
             oracle_->said_cvec = true;
             RAD_WARN("oracle: op 'hc_project' is NOT CHECKED with --control-vector-slots: a row "
@@ -897,9 +933,10 @@ const IssuePlan* Ctx::oracle_before(rad_op h, int band, int n_opd) {
     }
     const IssuePlan& hip = *ref;
     /* An operand with no byte count (plugin-private dtype, not a sized weight; spec 19.6) is a
-     * logged skip, so a gap is not mistaken for nothing to check. */
+     * logged and counted skip, so a gap is not mistaken for nothing to check. */
     for (int i = 0; i < n_opd; ++i) {
         if (!tbuf_[i].data || oracle_opd_bytes(i) > 0) continue;
+        ++oracle_->unchecked;
         RAD_WARN("oracle #%lld op '%s': NOT CHECKED. operand %d is %s and the core cannot size "
                  "it -- a plugin-private dtype is the plugin's to measure, and nothing bound "
                  "this operand to a weight whose stored size the container records.",
@@ -913,6 +950,7 @@ const IssuePlan* Ctx::oracle_before(rad_op h, int band, int n_opd) {
         if (!tbuf_[i].data || oracle_->alias[i] != i) continue;
         const int64_t b = oracle_->snap_bytes[i];
         if (b <= oracle_->maxopd) continue;
+        ++oracle_->unchecked;
         const OpInfo& oi = *plans_[h].info;
         const char* wn = nullptr;
         if (program_)
@@ -933,16 +971,16 @@ const IssuePlan* Ctx::oracle_before(rad_op h, int band, int n_opd) {
 
 void Ctx::oracle_after(rad_op h, const IssuePlan& hip, const IssuePlan& dip, int n_opd) {
     if (oracle_->repeat) {
-        oracle_repeat(h, dip, n_issues_, n_opd);
+        if (!oracle_repeat(h, dip, n_issues_, n_opd)) return;
         --oracle_->budget;
         ++oracle_->checked;
         return;
     }
     oracle_snap(n_opd, true);
     /* `ht` still points into `pre`, except re-laid weights, which oracle_unrelayout repoints at
-     * their inverse. An issue that cannot be inverted is neither checked nor counted. */
-    if (!oracle_unrelayout(h, hip, dip, n_issues_, n_opd)) return;
-    oracle_run(h, hip, n_issues_, n_opd);
+     * their inverse. Only an issue that was compared counts as checked and spends the budget. */
+    if (!oracle_unrelayout(h, hip, dip, n_issues_, n_opd)) { ++oracle_->unchecked; return; }
+    if (!oracle_run(h, hip, dip, n_issues_, n_opd)) return;
     --oracle_->budget;
     ++oracle_->checked;
 }

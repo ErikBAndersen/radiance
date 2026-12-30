@@ -49,7 +49,6 @@ int ref_dfly_sel(const RadArgs* a, RadStream) {
     const int64_t o_rs = out->stride[0], o_cs = out->stride[1];
     const int64_t s_rs = sel->stride[0], s_cs = sel->stride[1];
     const int64_t b_rs = bt->stride[0], b_cs = bt->stride[1];
-    bool overflow = false;
     /* Rows no sequence holds stay empty. */
     for (int64_t r = 0; r < M; ++r) {
         for (int64_t c = 0; c < blocks; ++c) si(out, r * o_rs + c * o_cs, -1);
@@ -66,18 +65,13 @@ int ref_dfly_sel(const RadArgs* a, RadStream) {
         bool ok = k >= 0 && k < R && anc >= 0;
         if (ok) n = li(nsel, offlin(nsel, k));
         const int64_t nrec = n > 0 ? n - 1 : g0;
-        if (ok && n > 0 && nrec > blocks_in) {
-            ok = false;
-            overflow = true;
-        }
+        if (ok && n > 0 && nrec > blocks_in) ok = false;
         for (int64_t r = r0; r < r1; ++r) {
             const int64_t p = li(pos, offlin(pos, r));
             const int64_t e = p / ratio - g0;
             bool row = ok && p >= anc && e >= 0;
-            if (row && (nrec + e + 1 > blocks || g0 + e >= pitch || (n <= 0 && nrec > pitch))) {
+            if (row && (nrec + e + 1 > blocks || g0 + e >= pitch || (n <= 0 && nrec > pitch)))
                 row = false;
-                overflow = true;
-            }
             if (!row) continue;   /* already empty */
             int64_t c = 0;
             if (n > 0)
@@ -93,6 +87,5 @@ int ref_dfly_sel(const RadArgs* a, RadStream) {
     }
     /* A table the caller sized too narrow fails its rows (len 0, the attention then gives 0 and the
      * proposal is verified anyway), matching the GPU kernel across Debug and Release. */
-    (void)overflow;
     return RAD_OK;
 }

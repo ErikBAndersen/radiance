@@ -90,6 +90,24 @@ void round_through(uint32_t dt, float* v, int64_t n, uint16_t* tmp) {
     for (int64_t i = 0; i < n; ++i) v[i] = narrow1(dt, v[i]);
 }
 
+/* Advance the rolling Engram token history window in place (ple_conv's rule). */
+void advance_engram_state(const RadTensor& st, const RadTensor& tok, const RadTensor* nacc,
+                          int64_t sb, int64_t bos, int64_t T, int64_t ctx, const int64_t* prev) {
+    const int64_t sts = laststride(&st);
+    if (nacc) {
+        for (int64_t i = 0; i + 1 < ctx; ++i)
+            st_int_dt(st.dtype, st.data, sb + i * sts, prev[i + 1]);
+        for (int64_t t = 0; t < T; ++t)
+            st_int_dt(st.dtype, st.data, sb + (ctx - 1 + t) * sts, ldi(&tok, offlin(&tok, bos + t)));
+    } else {
+        for (int64_t i = 0; i < ctx; ++i) {
+            const int64_t src = T - ctx + i;
+            st_int_dt(st.dtype, st.data, sb + i * sts,
+                      src >= 0 ? ldi(&tok, offlin(&tok, bos + src)) : prev[src + ctx]);
+        }
+    }
+}
+
 }  // namespace
 
 /* ================================================================== ihc_pre / ihc_post */
@@ -129,7 +147,9 @@ AVX_KERNEL(ihc_pre) {
         float* tmp = scratch_f32((size_t)(2 * width + n + 16));
         float *fbuf = tmp, *wbuf = tmp + width, *xbuf = tmp + 2 * width;
         const float* f = in_row(&h, rowoff(&h, r, width), width, fbuf);
-        const float ms = dotf(f, f, width) / (float)width;
+        double sq = 0;
+        for (int64_t i = 0; i < width; ++i) sq += (double)f[i] * (double)f[i];
+        const float ms = (float)(sq / (double)width);
         const float inv = 1.0f / std::sqrt(ms + eps);
         float c[32], pre[16];
         for (int64_t j = 0; j < rows; ++j) {
@@ -216,11 +236,15 @@ AVX_KERNEL(rmsnorm_ihc_junction) {
     if (tail && rows != hc && rows != 2 * hc) return RAD_E_SHAPE;
     const RadParam* eps = p_find(a, "eps");
     if (!eps) return RAD_E_INVAL;
-    const size_t es = A->dtype == RAD_F32 ? 4 : 2;
+    const int64_t eb = rad_dtype_bytes(A->dtype, 1);
+    if (eb <= 0) return RAD_E_DTYPE;
+    int64_t mn = 0;
+    if (!mul2_ok(M, n, &mn)) return RAD_E_SHAPE;
+    const size_t es = (size_t)eb;
     std::vector<unsigned char> ty, tx;
     RadTensor yt{}, xt{};
     auto tmp = [&](std::vector<unsigned char>& buf, RadTensor& t) {
-        buf.assign((size_t)(M * n) * es, 0);
+        buf.assign((size_t)mn * es, 0);
         t = RadTensor{};
         t.data = buf.data();
         t.dtype = A->dtype;
@@ -364,10 +388,24 @@ struct MlaSink {
 inline void row_i8_read(const RadTensor& kv, int64_t b, int64_t L, int64_t R, float* lat,
                         float* rot) {
     const uint8_t* const d = (const uint8_t*)kv.data + b;
-    const float* const sc = (const float*)(d + L);
-    for (int64_t i = 0; i < L; ++i) lat[i] = sc[i >> 7] * (float)((const int8_t*)d)[i];
+    for (int64_t g = 0; g < L / 128; ++g) {
+        float sc = 0.0f;
+        std::memcpy(&sc, d + L + 4 * g, sizeof(sc));
+        cvt_i8_to_f32((const int8_t*)d + g * 128, lat + g * 128, 128);
+        const vf vs = vf_set1(sc);
+        for (int64_t i = 0; i < 128; i += VF_N)
+            vf_storeu(lat + g * 128 + i, vf_mul(vf_loadu(lat + g * 128 + i), vs));
+    }
     const uint8_t* const rp = d + L + 4 * (L / 128);
-    for (int64_t i = 0; i < R; ++i) rot[i] = rad_bf16_to_f32(*(const uint16_t*)(rp + 2 * i));
+    if (((uintptr_t)rp & 1u) == 0) {
+        cvt_bf16_to_f32((const uint16_t*)rp, rot, R);
+    } else {
+        for (int64_t i = 0; i < R; ++i) {
+            uint16_t u = 0;
+            std::memcpy(&u, rp + 2 * i, sizeof(u));
+            rot[i] = rad_bf16_to_f32(u);
+        }
+    }
 }
 
 /* The un-rotation of a rotated cache's block, as the kernel's out site takes it: the same
@@ -412,7 +450,7 @@ void mla_sink_one(const MlaSink& c, int64_t r, int64_t head, int64_t bt_row, int
         const float s = (dotf(q, key, L) + dotf(qr, rot, R)) * c.scale;
         float w;
         if (s > mx) {
-            const float old = std::exp(mx - s);
+            const float old = mx == -INFINITY ? 0.0f : sc_exp(mx - s);
             const vf ov = vf_set1(old);
             int64_t i = 0;
             for (; i + VF_N <= L; i += VF_N) vf_storeu(value + i, vf_mul(vf_loadu(value + i), ov));
@@ -421,7 +459,7 @@ void mla_sink_one(const MlaSink& c, int64_t r, int64_t head, int64_t bt_row, int
             mx = s;
             w = 1.0f;
         } else {
-            w = std::exp(s - mx);
+            w = s == -INFINITY ? 0.0f : sc_exp(s - mx);
         }
         den += w;
         const vf wv = vf_set1(w);
@@ -437,11 +475,15 @@ void mla_sink_one(const MlaSink& c, int64_t r, int64_t head, int64_t bt_row, int
         /* kv_rot wht128: the sum is a sum of rotated rows, so the block's rotation is undone
          * before the inverse scales it -- the kernel's out sites' order. */
         if (c.rot) sink_unrot(value, L);
-        den += std::exp(sink - mx);
-        const vf dv = vf_set1(den);
-        int64_t i = 0;
-        for (; i + VF_N <= L; i += VF_N) vf_storeu(value + i, vf_div(vf_loadu(value + i), dv));
-        for (; i < L; ++i) value[i] /= den;
+        den += (sink == -INFINITY ? 0.0f : sc_exp(sink - mx));
+        if (den > 0.0f) {
+            const vf dv = vf_set1(den);
+            int64_t i = 0;
+            for (; i + VF_N <= L; i += VF_N) vf_storeu(value + i, vf_div(vf_loadu(value + i), dv));
+            for (; i < L; ++i) value[i] /= den;
+        } else {
+            for (int64_t i = 0; i < L; ++i) value[i] = 0;
+        }
     }
     out_row(c.o, r * c.o->stride[0] + head * c.o->stride[1], L, value);
 }
@@ -456,9 +498,10 @@ bool sinks_ok(const RadTensor& s, int64_t H) { return s.rank == 1 && numel(&s) >
  * pairing that reaches half a head away is refused rather than half applied.
  * The rotary is this level's own `rope` (avx_attn.cpp), declared below. */
 int sink_rope(const RadArgs* a, int nt, const RadTensor& src, int64_t rows, int64_t H, int64_t R,
-              std::vector<uint16_t>* buf, RadTensor* dst) {
+              std::vector<uint8_t>* buf, RadTensor* dst) {
     const RadTensor* p = rad_arg_in(a, nt);
     if (!p || !p->data) return RAD_OK; /* q_rope arrives rotated */
+    if (R & 1) return RAD_E_SHAPE;
     if (p->dtype != RAD_I32) return RAD_E_DTYPE;
     const char* mode = p_str(a, "rope_mode", "gptj");
     if (std::strcmp(mode, "gptj") != 0 && std::strcmp(mode, "imrope_gptj") != 0)
@@ -471,10 +514,14 @@ int sink_rope(const RadArgs* a, int nt, const RadTensor& src, int64_t rows, int6
         if (numel(p) < rows) return RAD_E_SHAPE;
         pv.shape[0] = rows;
     }
-    buf->assign((size_t)(rows * H * R), 0);
+    const int64_t eb = rad_dtype_bytes(src.dtype, 1);
+    if (eb <= 0) return RAD_E_DTYPE;
+    int64_t nel = 0;
+    if (!mul3_ok(rows, H, R, &nel)) return RAD_E_SHAPE;
+    buf->assign((size_t)nel * (size_t)eb, 0);
     RadTensor q{};
     q.data = buf->data();
-    q.dtype = RAD_BF16;
+    q.dtype = src.dtype;
     q.rank = 3;
     q.shape[0] = rows;
     q.shape[1] = H;
@@ -538,8 +585,10 @@ AVX_KERNEL(mla_attn_paged_sink) {
     const bool rot = krt && !std::strcmp(krt, "wht128");
     if ((kdt && !i8 && std::strcmp(kdt, "bf16")) || (krt && !rot && std::strcmp(krt, "none")))
         return RAD_E_UNSUPPORTED;
-    if (i8 && (L % 128 || kv.dtype != RAD_I8)) return RAD_E_SHAPE;
+    if ((i8 || rot) && L % 128) return RAD_E_UNSUPPORTED;
+    if (i8 != (kv.dtype == RAD_I8)) return RAD_E_DTYPE;
     const int64_t kvw = i8 ? row_i8_bytes(L, R) : L + R;
+    if (i8 && (kv.stride[3] != 1 || kv.stride[2] < kvw)) return RAD_E_STRIDE;
     heads_view(q, H, L);
     heads_view(qr, H, R);
     heads_view(o, H, L);
@@ -552,7 +601,11 @@ AVX_KERNEL(mla_attn_paged_sink) {
         return RAD_E_SHAPE;
     const int64_t n_seq = numel(&su), rows = q.shape[0];
     if (cuv(&cu, 0) != 0 || cuv(&cu, n_seq) != rows || bt.shape[0] < n_seq) return RAD_E_SHAPE;
-    std::vector<uint16_t> qrbuf;
+    for (int64_t s = 0; s < n_seq; ++s) {
+        const int64_t b0 = cuv(&cu, s), b1 = cuv(&cu, s + 1);
+        if (b0 < 0 || b1 < b0 || b1 > rows) return RAD_E_SHAPE;
+    }
+    std::vector<uint8_t> qrbuf;
     RadTensor qrf = qr;
     const int rst = sink_rope(a, 8, qr, rows, H, R, &qrbuf, &qrf);
     if (rst != RAD_OK) return rst;
@@ -590,8 +643,10 @@ AVX_KERNEL(mla_attn_sel_sink) {
     const bool rot = krt && !std::strcmp(krt, "wht128");
     if ((kdt && !i8 && std::strcmp(kdt, "bf16")) || (krt && !rot && std::strcmp(krt, "none")))
         return RAD_E_UNSUPPORTED;
-    if (i8 && (L % 128 || kv.dtype != RAD_I8)) return RAD_E_SHAPE;
+    if ((i8 || rot) && L % 128) return RAD_E_UNSUPPORTED;
+    if (i8 != (kv.dtype == RAD_I8)) return RAD_E_DTYPE;
     const int64_t kvw = i8 ? row_i8_bytes(L, R) : L + R;
+    if (i8 && (kv.stride[3] != 1 || kv.stride[2] < kvw)) return RAD_E_STRIDE;
     if (H < 1 || L < 1 || R < 1 || bs < 1 || !std::isfinite(scale) || scale <= 0 || q.rank != 3 ||
         q.shape[0] < 1 || q.shape[1] != H || q.shape[2] != L || qr.rank != 3 ||
         qr.shape[0] != q.shape[0] || qr.shape[1] != H || qr.shape[2] != R || kv.rank != 4 ||
@@ -600,7 +655,7 @@ AVX_KERNEL(mla_attn_sel_sink) {
         o.shape[0] != q.shape[0] || o.shape[1] != H || o.shape[2] != L || !sinks_ok(sinks, H))
         return RAD_E_SHAPE;
     const int64_t rows = q.shape[0];
-    std::vector<uint16_t> qrbuf;
+    std::vector<uint8_t> qrbuf;
     RadTensor qrf = qr;
     const int rst = sink_rope(a, 7, qr, rows, H, R, &qrbuf, &qrf);
     if (rst != RAD_OK) return rst;
@@ -718,7 +773,7 @@ AVX_KERNEL(attn_kv_sink) {
             const float sc = dotf(qv, key, D) * scale;
             float w;
             if (sc > mx) {
-                const float old = std::exp(mx - sc);
+                const float old = mx == -INFINITY ? 0.0f : sc_exp(mx - sc);
                 const vf ov = vf_set1(old);
                 int64_t i = 0;
                 for (; i + VF_N <= V; i += VF_N) vf_storeu(value + i, vf_mul(vf_loadu(value + i), ov));
@@ -727,7 +782,7 @@ AVX_KERNEL(attn_kv_sink) {
                 mx = sc;
                 w = 1.0f;
             } else {
-                w = std::exp(sc - mx);
+                w = sc == -INFINITY ? 0.0f : sc_exp(sc - mx);
             }
             den += w;
             const vf wv = vf_set1(w);
@@ -736,8 +791,8 @@ AVX_KERNEL(attn_kv_sink) {
                 vf_storeu(value + i, vf_fma(vf_loadu(val + i), wv, vf_loadu(value + i)));
             for (; i < V; ++i) value[i] += w * val[i];
         }
-        den += std::exp(sink - mx);
-        if (p >= lo) {
+        den += (sink == -INFINITY ? 0.0f : sc_exp(sink - mx));
+        if (p >= lo && den > 0.0f) {
             const vf dv = vf_set1(den);
             int64_t i = 0;
             for (; i + VF_N <= V; i += VF_N) vf_storeu(value + i, vf_div(vf_loadu(value + i), dv));
@@ -788,10 +843,12 @@ AVX_KERNEL(mla_expand_gate) {
     if (!rad_args_have(a, 4)) return RAD_E_INVAL;
     const int64_t H = p_int(a, "heads", 0), vd = p_int(a, "v_dim", 0);
     if (H < 1 || vd < 1) return RAD_E_SHAPE;
-    std::vector<RadParam> pe(a->p, a->p + a->n_p);
+    std::vector<RadParam> pe;
+    pe.reserve((size_t)a->n_p + 1);
     RadParam mode{};
     mode.key = "mode"; mode.kind = RAD_P_STR; mode.sval = "expand";
     pe.push_back(mode);
+    pe.insert(pe.end(), a->p, a->p + a->n_p);
     RadTensor te[3] = { a->t[0], a->t[1], a->t[3] };
     RadArgs e = *a;
     e.t = te; e.n_t = 3; e.p = pe.data(); e.n_p = (int)pe.size();
@@ -820,14 +877,17 @@ AVX_KERNEL(mla_expand_gate) {
 AVX_KERNEL(swiglu_clamped_had_quant_i8g) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const int64_t n = p_int(a, "n", 0);
-    if (n < 1 || a->t[0].rank != 2 || a->t[0].shape[1] != 2 * n) return RAD_E_SHAPE;
+    if (n < 1 || a->t[0].rank != 2 || a->t[0].shape[0] < 1 || a->t[0].shape[1] != 2 * n)
+        return RAD_E_SHAPE;
     const int64_t M = a->t[0].shape[0];
+    int64_t mn = 0;
+    if (!mul2_ok(M, n, &mn)) return RAD_E_SHAPE;
     std::vector<uint16_t> tmp;
     RadTensor y{};
     if (a->n_t > 3 && a->t[3].data) {
         y = a->t[3];
     } else {
-        tmp.resize((size_t)(M * n));
+        tmp.resize((size_t)mn);
         y.data = tmp.data(); y.dtype = RAD_BF16; y.rank = 2;
         y.shape[0] = M; y.shape[1] = n; y.stride[0] = n; y.stride[1] = 1;
     }
@@ -849,19 +909,29 @@ AVX_KERNEL(swiglu_clamped_had_quant_i8g) {
 AVX_KERNEL(mla_expand_gate_had_quant_i8g) {
     if (!rad_args_have(a, 5)) return RAD_E_INVAL;
     const int64_t H = p_int(a, "heads", 0), vd = p_int(a, "v_dim", 0);
-    if (H < 1 || vd < 1) return RAD_E_SHAPE;
-    const int64_t M = a->t[0].shape[0], n = H * vd;
+    if (H < 1 || vd < 1 || a->t[0].rank < 2 || a->t[0].shape[0] < 1) return RAD_E_SHAPE;
+    const int64_t M = a->t[0].shape[0];
+    int64_t n = 0, mn = 0;
+    if (!mul2_ok(H, vd, &n) || !mul2_ok(M, n, &mn)) return RAD_E_SHAPE;
     std::vector<uint16_t> tmp;
     int64_t pitch = n;
     uint16_t* yd = nullptr;
     if (a->n_t > 5 && a->t[5].data) {
         const RadTensor& o = a->t[5];
-        if (o.shape[o.rank - 1] != vd && (o.rank != 2 || o.shape[1] != n)) return RAD_E_SHAPE;
-        if (o.stride[o.rank - 1] != 1) return RAD_E_STRIDE;
+        if (o.dtype != RAD_BF16) return RAD_E_DTYPE;
+        if (o.rank == 2) {
+            if (o.shape[0] != M || o.shape[1] != n) return RAD_E_SHAPE;
+        } else if (o.rank == 3) {
+            if (o.shape[0] != M || o.shape[1] != H || o.shape[2] != vd) return RAD_E_SHAPE;
+            if (o.stride[1] != vd) return RAD_E_STRIDE;
+        } else {
+            return RAD_E_SHAPE;
+        }
+        if (o.stride[o.rank - 1] != 1 || o.stride[0] < n) return RAD_E_STRIDE;
         yd = (uint16_t*)o.data;
-        pitch = o.rank == 3 ? o.stride[0] : o.stride[0];
+        pitch = o.stride[0];
     } else {
-        tmp.resize((size_t)(M * n));
+        tmp.resize((size_t)mn);
         yd = tmp.data();
     }
     RadTensor y3{};
@@ -921,7 +991,7 @@ int pool_gated(const RadArgs* a, bool fp8, bool i8 = false) {
     const char* mode = p_str(a, "mode", "");
     const bool gptj = !std::strcmp(mode, "gptj"), imrope = !std::strcmp(mode, "imrope_gptj");
     if (n < 1 || ratio < 1 || ratio > 16 || rd < 2 || rd > n || (rd & 1) || !(eps > 0) ||
-        !std::isfinite(eps) || !(theta > 1.0) || (!gptj && !imrope))
+        !std::isfinite(eps) || !std::isfinite(theta) || !(theta > 1.0) || (!gptj && !imrope))
         return RAD_E_SHAPE;
     int64_t sec_h = 0, sec_w = 0;
     if (imrope) {
@@ -1031,13 +1101,7 @@ int pool_gated(const RadArgs* a, bool fp8, bool i8 = false) {
             z[o0 + 1] = rnd(x1 * cs + x0 * sn);
         }
         if (fp8) {
-            for (int64_t h = 1; h < n; h *= 2)
-                for (int64_t i = 0; i < n; i += 2 * h)
-                    for (int64_t j = 0; j < h; ++j) {
-                        const float lo = z[i + j], hi = z[i + j + h];
-                        z[i + j] = lo + hi;
-                        z[i + j + h] = lo - hi;
-                    }
+            fwht(z, n);
             const float norm = 1.0f / std::sqrt((float)n);
             float am = 1e-4f;
             for (int64_t d = 0; d < n; ++d) {
@@ -1049,16 +1113,29 @@ int pool_gated(const RadArgs* a, bool fp8, bool i8 = false) {
             if (i8) {
                 /* idx_pool_gated_i8: symmetric int8 at an f32 scale amax / 127 (libref). */
                 scale = am * (1.0f / 127.0f);
-                const float inv = 1.0f / scale;
-                for (int64_t d = 0; d < n; ++d)
-                    codes[d] = (uint8_t)(int8_t)std::nearbyint(
-                        std::clamp(z[d] * inv, -127.0f, 127.0f));
+                const float inv = (std::isfinite(scale) && scale > 0.0f) ? (1.0f / scale) : 0.0f;
+                for (int64_t d = 0; d < n; ++d) {
+                    const float qv = z[d] * inv;
+                    codes[d] = std::isnan(qv)
+                                   ? (uint8_t)0
+                                   : (uint8_t)(int8_t)std::nearbyint(
+                                         std::clamp(qv, -127.0f, 127.0f));
+                }
             } else {
-                int exponent = 0;
-                const float fraction = std::frexp(am * (1.0f / 448.0f), &exponent);
-                scale = std::ldexp(1.0f, exponent - (fraction == 0.5f));
-                for (int64_t d = 0; d < n; ++d)
-                    codes[d] = rad_f32_to_fp8e4m3(std::clamp(z[d] / scale, -448.0f, 448.0f));
+                const float sc_in = am * (1.0f / 448.0f);
+                if (std::isfinite(sc_in)) {
+                    int exponent = 0;
+                    const float fraction = std::frexp(sc_in, &exponent);
+                    scale = std::ldexp(1.0f, exponent - (fraction == 0.5f));
+                } else {
+                    scale = sc_in;
+                }
+                for (int64_t d = 0; d < n; ++d) {
+                    const float qv =
+                        (std::isfinite(scale) && scale > 0.0f) ? (z[d] / scale) : 0.0f;
+                    codes[d] =
+                        rad_f32_to_fp8e4m3(std::isnan(qv) ? qv : std::clamp(qv, -448.0f, 448.0f));
+                }
             }
             if (q) {
                 for (int64_t d = 0; d < n; ++d)
@@ -1114,6 +1191,10 @@ AVX_KERNEL(idx_score) {
     const int64_t M = q.shape[0], n_seq = cu.shape[0] - 1, pages = key.shape[0];
     if (bt.shape[0] < n_seq || numel(&nc) < n_seq || cuv(&cu, 0) != 0 || cuv(&cu, n_seq) != M)
         return RAD_E_SHAPE;
+    for (int64_t s = 0; s < n_seq; ++s) {
+        const int64_t b0 = cuv(&cu, s), b1 = cuv(&cu, s + 1);
+        if (b0 < 0 || b1 < b0 || b1 > M) return RAD_E_SHAPE;
+    }
     const float wscale = (float)(std::pow((double)H, -0.5) * std::pow((double)n, -0.5));
     const int64_t cols = std::min(score.shape[1], bt.shape[1]);
     const int64_t width = score.shape[1], half = H / 2;
@@ -1190,7 +1271,8 @@ AVX_KERNEL(engram_ids) {
     int64_t pos_nel = 0, mask_nel = 0;
     if (M < 1 || !numel_ok(&pos, &pos_nel) || pos_nel < M || ids.rank != 2 || ids.shape[0] < M ||
         ids.shape[1] != heads || !numel_ok(&mask, &mask_nel) || mask_nel < M || st.rank < 2 ||
-        st.shape[st.rank - 1] < ctx ||
+        st.shape[st.rank - 1] < ctx || (nacc && numel(nacc) < n_seq) ||
+        (sidx && numel(sidx) < n_seq) ||
         (ahead && (ahead->rank != 2 || ahead->shape[1] != heads || cuv(&cu, n_seq) != M)))
         return RAD_E_SHAPE;
     std::vector<int64_t> vtab((size_t)heads), otab((size_t)heads), mtab((size_t)ngram);
@@ -1218,9 +1300,10 @@ AVX_KERNEL(engram_ids) {
         const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
         if (slot < 0) continue;
         const int64_t o = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
-        const int64_t sb = rowoff(&st, slot, W);
+        const int64_t sb = rowoff(&st, slot, W), sts = laststride(&st);
         int64_t prev[8];
-        for (int64_t i = 0; i < ctx; ++i) prev[i] = ld_int_dt(st.dtype, st.data, sb + o + i);
+        for (int64_t i = 0; i < ctx; ++i)
+            prev[i] = ld_int_dt(st.dtype, st.data, sb + (o + i) * sts);
         auto at = [&](int64_t t, int64_t k) -> int64_t {
             const int64_t p = ctx + t - k;
             return p < ctx ? prev[p] : ldi(&tok, offlin(&tok, bos + p - ctx));
@@ -1262,17 +1345,7 @@ AVX_KERNEL(engram_ids) {
          * shifts the old ids down by one and appends every id it ran; otherwise every id commits
          * and the last ctx land at offset zero. Only an `advance` issue moves it on. */
         if (!advance) continue;
-        if (nacc) {
-            for (int64_t i = 0; i + 1 < ctx; ++i) st_int_dt(st.dtype, st.data, sb + i, prev[i + 1]);
-            for (int64_t t = 0; t < T; ++t)
-                st_int_dt(st.dtype, st.data, sb + ctx - 1 + t, ldi(&tok, offlin(&tok, bos + t)));
-        } else {
-            for (int64_t i = 0; i < ctx; ++i) {
-                const int64_t src = T - ctx + i;
-                st_int_dt(st.dtype, st.data, sb + i,
-                          src >= 0 ? ldi(&tok, offlin(&tok, bos + src)) : prev[src + ctx]);
-            }
-        }
+        advance_engram_state(st, tok, nacc, sb, bos, T, ctx, prev);
     }
     return RAD_OK;
 }
@@ -1304,8 +1377,9 @@ AVX_KERNEL(engram_norm) {
         float *xb = tmp, *yb = tmp + W;
         const float* x = in_row(&e, m * e.stride[0], W, xb);
         for (int64_t h = 0; h < H; ++h) {
-            const float ms = dotf(x + h * n, x + h * n, n) / (float)n;
-            const float inv = 1.0f / std::sqrt(ms + eps);
+            double sq = 0;
+            for (int64_t i = 0; i < n; ++i) sq += (double)x[h * n + i] * (double)x[h * n + i];
+            const float inv = 1.0f / std::sqrt((float)(sq / (double)n) + eps);
             const vf iv = vf_set1(inv);
             int64_t i = 0;
             for (; i + VF_N <= n; i += VF_N)
@@ -1347,8 +1421,12 @@ AVX_KERNEL(engram_gate) {
     {
         float* tmp = scratch_f32((size_t)W + 16);
         auto widen = [&](const RadTensor& t, int64_t cnt, float* dst) {
-            const float* s = in_row(&t, 0, cnt, tmp);
-            std::memcpy(dst, s, (size_t)cnt * sizeof(float));
+            if (t.rank == 1 && t.stride[0] == 1) {
+                const float* s = in_row(&t, 0, cnt, tmp);
+                std::memcpy(dst, s, (size_t)cnt * sizeof(float));
+            } else {
+                for (int64_t i = 0; i < cnt; ++i) dst[i] = ldt(&t, offlin(&t, i));
+            }
         };
         widen(wk, W, gk);
         widen(wq, W, gq);
@@ -1405,29 +1483,6 @@ AVX_KERNEL(engram_gate) {
     return RAD_OK;
 }
 
-namespace {
-
-RadTensor wtab_entry_avx(const RadTensor* w, int64_t l) {
-    RadTensor t{};
-    if (!w || !w->data || w->rank != 2 || l < 0 || l >= w->shape[0]) return t;
-    t.dtype = w->dtype;
-    t.rank = 1;
-    t.shape[0] = w->shape[1];
-    t.stride[0] = w->stride[1];
-    if (w->stride[0] == 0) {
-        void* const* tab = (void* const*)w->data;
-        t.data = tab[l];
-    } else {
-        const int64_t bits = rad_dtype_bits(w->dtype);
-        const int64_t nbits = bits * w->stride[0] * l;
-        if (bits <= 0 || (nbits & 7)) return t;
-        t.data = (void*)((const char*)w->data + (nbits >> 3));
-    }
-    return t;
-}
-
-}  // namespace
-
 AVX_KERNEL(engram_ids_multi) {
     if (a->n_t < 12 || !rad_arg_in(a, 0) || !rad_arg_in(a, 1) || !rad_arg_in(a, 2) ||
         !rad_arg_in(a, 3) || !rad_arg_in(a, 4) || !rad_arg_in(a, 5) || !rad_arg_in(a, 6) ||
@@ -1465,18 +1520,20 @@ AVX_KERNEL(engram_ids_multi) {
         return RAD_E_SHAPE;
     const int64_t A = ahead ? ahead->shape[0] / n_layers : 0;
     const int64_t M = numel(&tok) - A, n_seq = cu.shape[0] - 1;
-    if (M < 1 || numel(&pos) < M || ids.rank != 2 || ids.shape[0] < n_layers * M ||
-        ids.shape[1] != heads || numel(&mask) < M || st.rank < 2 ||
-        st.shape[st.rank - 1] < ctx || (ahead && cuv(&cu, n_seq) != M))
+    int64_t lm = 0, lh = 0, ln = 0;
+    if (M < 1 || !mul2_ok(n_layers, M, &lm) || !mul2_ok(n_layers, heads, &lh) ||
+        !mul2_ok(n_layers, ngram, &ln) || numel(&pos) < M || ids.rank != 2 ||
+        ids.shape[0] < lm || ids.shape[1] != heads || numel(&mask) < M || st.rank < 2 ||
+        st.shape[st.rank - 1] < ctx || (nacc && numel(nacc) < n_seq) ||
+        (sidx && numel(sidx) < n_seq) || (ahead && cuv(&cu, n_seq) != M))
         return RAD_E_SHAPE;
-    std::vector<int64_t> vtab((size_t)(n_layers * heads)), otab((size_t)(n_layers * heads)),
-        mtab((size_t)(n_layers * ngram));
+    std::vector<int64_t> vtab((size_t)lh), otab((size_t)lh), mtab((size_t)ln);
     std::vector<RadTensor> maps((size_t)n_layers);
     for (int64_t l = 0; l < n_layers; ++l) {
-        maps[(size_t)l] = wtab_entry_avx(&map_tab, l);
-        const RadTensor mult = wtab_entry_avx(&mult_tab, l);
-        const RadTensor vsz = wtab_entry_avx(&vsz_tab, l);
-        const RadTensor off = wtab_entry_avx(&off_tab, l);
+        maps[(size_t)l] = expert_entry(&map_tab, l);
+        const RadTensor mult = expert_entry(&mult_tab, l);
+        const RadTensor vsz = expert_entry(&vsz_tab, l);
+        const RadTensor off = expert_entry(&off_tab, l);
         if (!maps[(size_t)l].data || !mult.data || !vsz.data || !off.data) return RAD_E_INVAL;
         for (int64_t h = 0; h < heads; ++h) {
             const int64_t v = ldi(&vsz, offlin(&vsz, h)), o = ldi(&off, offlin(&off, h));
@@ -1509,9 +1566,10 @@ AVX_KERNEL(engram_ids_multi) {
             const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
             if (slot < 0) continue;
             const int64_t o = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
-            const int64_t sb = rowoff(&st, slot, W);
+            const int64_t sb = rowoff(&st, slot, W), sts = laststride(&st);
             int64_t prev[8];
-            for (int64_t i = 0; i < ctx; ++i) prev[i] = ld_int_dt(st.dtype, st.data, sb + o + i);
+            for (int64_t i = 0; i < ctx; ++i)
+                prev[i] = ld_int_dt(st.dtype, st.data, sb + (o + i) * sts);
             auto at = [&](int64_t t, int64_t k) -> int64_t {
                 const int64_t p = ctx + t - k;
                 return p < ctx ? prev[p] : ldi(&tok, offlin(&tok, bos + p - ctx));
@@ -1557,20 +1615,11 @@ AVX_KERNEL(engram_ids_multi) {
         const int64_t slot = sidx ? ldi(sidx, offlin(sidx, s)) : s;
         if (slot < 0) continue;
         const int64_t o = nacc ? ldi(nacc, offlin(nacc, s)) - 1 : 0;
-        const int64_t sb = rowoff(&st, slot, W);
+        const int64_t sb = rowoff(&st, slot, W), sts = laststride(&st);
         int64_t prev[8];
-        for (int64_t i = 0; i < ctx; ++i) prev[i] = ld_int_dt(st.dtype, st.data, sb + o + i);
-        if (nacc) {
-            for (int64_t i = 0; i + 1 < ctx; ++i) st_int_dt(st.dtype, st.data, sb + i, prev[i + 1]);
-            for (int64_t t = 0; t < T; ++t)
-                st_int_dt(st.dtype, st.data, sb + ctx - 1 + t, ldi(&tok, offlin(&tok, bos + t)));
-        } else {
-            for (int64_t i = 0; i < ctx; ++i) {
-                const int64_t src = T - ctx + i;
-                st_int_dt(st.dtype, st.data, sb + i,
-                          src >= 0 ? ldi(&tok, offlin(&tok, bos + src)) : prev[src + ctx]);
-            }
-        }
+        for (int64_t i = 0; i < ctx; ++i)
+            prev[i] = ld_int_dt(st.dtype, st.data, sb + (o + i) * sts);
+        advance_engram_state(st, tok, nacc, sb, bos, T, ctx, prev);
     }
     return RAD_OK;
 }
@@ -1604,11 +1653,15 @@ AVX_KERNEL(engram_gate_ihc_attn) {
     const double eps = fval(eps_p, "eps");
     const double ihc_eps = ieps_p ? fval(ieps_p, "ihc_eps") : eps;
     const double hc_eps = fval(hc_eps_p, "hc_eps");
-    const size_t es = h->dtype == RAD_F32 ? 4 : 2;
+    const int64_t eb = rad_dtype_bytes(h->dtype, 1);
+    if (eb <= 0) return RAD_E_DTYPE;
+    int64_t mn = 0;
+    if (!mul2_ok(M, n, &mn)) return RAD_E_SHAPE;
+    const size_t es = (size_t)eb;
     std::vector<unsigned char> tx;
     RadTensor xt{};
     if (!X) {
-        tx.assign((size_t)(M * n) * es, 0);
+        tx.assign((size_t)mn * es, 0);
         xt.data = tx.data();
         xt.dtype = h->dtype;
         xt.rank = 2;

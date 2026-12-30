@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace rad {
@@ -26,16 +27,34 @@ struct ReadoutOptions {
     json legend = json::array();
 };
 
+/* One rendered prompt piece, with byte ranges holding untrusted request text (state,
+ * instructions, criteria) whose special-token spellings must be tokenised as literal text
+ * rather than control tokens. */
+struct ReadoutChunk {
+    std::string text;
+    std::vector<std::pair<size_t, size_t>> input_spans;
+
+    void append(const std::string& s) { text += s; }
+    void append(const char* s) { text += s; }
+    void append_user(const std::string& s) {
+        if (s.empty()) return;
+        const size_t lo = text.size();
+        text += s;
+        input_spans.emplace_back(lo, text.size());
+    }
+};
+
 struct ReadoutTemplate {
     const char* name;
     /* The release's checks of one question and its options; 400 for what it refuses. */
     int (*options)(const std::string& path, const std::string& type, const json& question,
                    ReadoutOptions* o, ApiError* err);
     /* The question's whole prompt as text, in the chunks the release tokenizes one by one (most
-     * have one); RAD_MEDIA_MARKER, once a picture, where the release places `n_images` pictures. */
-    std::vector<std::string> (*prompt)(const json& state, const json& question,
-                                       const ReadoutOptions& o, const std::vector<std::string>& codes,
-                                       size_t n_images);
+     * have one), with untrusted user text marked in `input_spans`; RAD_MEDIA_MARKER, once a
+     * picture, where the release places `n_images` pictures. */
+    std::vector<ReadoutChunk> (*prompt)(const json& state, const json& question,
+                                        const ReadoutOptions& o,
+                                        const std::vector<std::string>& codes, size_t n_images);
     /* Where a request's pictures are: none (a release that reads text only), the state's image
      * parts (GLiDE's split_state), or a top-level `images` array of data: URLs; and how many. */
     enum Images { kNoImages, kImagesInState, kImagesArray } images;

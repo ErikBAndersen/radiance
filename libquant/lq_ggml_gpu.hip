@@ -251,8 +251,8 @@ __device__ __forceinline__ float iq2_group(const float * xb, const float * qw, f
     int8_t L[32], Laux[32];
     uint8_t signs[4];
 
-    for (int i = 0; i < 32; ++i) weight[i] = qw[i] * __fsqrt_rn(sigma2 + xb[i] * xb[i]);
-    for (int i = 0; i < 32; ++i) waux[i] = __fsqrt_rn(weight[i]);
+    for (int i = 0; i < 32; ++i) weight[i] = qw[i] * sqrtf(sigma2 + xb[i] * xb[i]);
+    for (int i = 0; i < 32; ++i) waux[i] = sqrtf(weight[i]);
 
     const float max = iq_flip_signs(xb, weight, xval, signs);
     if (max < 1e-15f) {
@@ -340,10 +340,10 @@ __device__ __forceinline__ float iq3_group(const float * xb, const float * qw, f
 
     for (int k = 0; k < 8; ++k) on_grid[k] = true;
     float best = 0;
-    float scale = max / 15.0f;
+    float scale = FDIV(max, 15.0f);
     for (int is = -15; is <= 15; ++is) {
-        const float id = (15.0f + (float)is * 0.2f) / max;
-        const float this_scale = 1.0f / id;
+        const float id = FDIV((15.0f + (float)is * 0.2f), max);
+        const float this_scale = FDIV(1.0f, id);
         for (int k = 0; k < 8; ++k)
             (void)iq_quant_sub<4, 3, 7>(xval + 4 * k, waux + 4 * k, grid, map, neighbours, id,
                                         this_scale, Laux + 4 * k, &on_aux[k]);
@@ -461,6 +461,10 @@ __global__ void __launch_bounds__(kWgThreads) ggml_iq_xxs_kernel(GgmlArgs a) {
         int l = nearest_int_d(0.5f * (id * group_scale[bg][lane] - 1));
         l = dmax_i(0, dmin_i(15, l));
         *dst_byte |= (uint8_t)(l << 4);
+    } else if (valid) {
+        for (int i = 0; i < 8; ++i) qsblock[lane * 8 + i] = 0;
+        if constexpr (IsIQ3)
+            for (int i = 0; i < 4; ++i) qsblock[64 + lane * 4 + i] = 0;
     }
 }
 
@@ -527,6 +531,7 @@ bool gpu_available() { return gpu_enabled() && gpu_device_count() > 0; }
 int quantize_gpu(enum ggml_type type, const float * src, void * dst, int64_t nrow,
                  int64_t n_per_row, const float * imp, std::string * why) {
     if (!gpu_available()) return RAD_E_UNSUPPORTED;
+    if (!src || !dst) return RAD_E_INVAL;
     if (type != GGML_TYPE_IQ2_XXS && type != GGML_TYPE_IQ3_XXS) return RAD_E_UNSUPPORTED;
     if (type == GGML_TYPE_IQ2_XXS && !imp) return RAD_E_UNSUPPORTED;
     if (nrow <= 0 || n_per_row <= 0 || n_per_row % kBlock) return RAD_E_UNSUPPORTED;
@@ -540,78 +545,96 @@ int quantize_gpu(enum ggml_type type, const float * src, void * dst, int64_t nro
     hipError_t e = hipSetDevice(card);
     if (e != hipSuccess) { fail(why, "selecting card", e); return RAD_E_DEVICE; }
 
-    const int64_t blocks = nrow * (n_per_row / kBlock);
+    const int64_t blocks_per_row = n_per_row / kBlock;
+    if (nrow > INT64_MAX / n_per_row || nrow > INT64_MAX / blocks_per_row) return RAD_E_UNSUPPORTED;
+    const int64_t blocks = nrow * blocks_per_row;
+    const int64_t wg = (blocks + kBlocksPerWg - 1) / kBlocksPerWg;
+    if (wg <= 0 || wg > INT32_MAX) return RAD_E_UNSUPPORTED;
     const int64_t row_bytes = (int64_t)ggml_row_size(type, n_per_row);
+    if (row_bytes <= 0 || nrow > INT64_MAX / row_bytes ||
+        (uint64_t)(nrow * n_per_row) > SIZE_MAX / sizeof(float))
+        return RAD_E_UNSUPPORTED;
     const size_t in_bytes = (size_t)(nrow * n_per_row) * sizeof(float);
     const size_t out_bytes = (size_t)(nrow * row_bytes);
     const size_t imp_bytes = (size_t)n_per_row * sizeof(float);
     const size_t grid_bytes = (size_t)tb.grid_size * (type == GGML_TYPE_IQ2_XXS ? 8 : 4);
     const size_t map_bytes = (size_t)tb.map_size * sizeof(int);
     const size_t neigh_bytes = (size_t)tb.neighbours_size * sizeof(uint16_t);
+    const size_t aux_bytes = grid_bytes + map_bytes + neigh_bytes + (imp ? imp_bytes : 0);
 
-    PinnedBuf pin_in, pin_out;
+    PinnedBuf pin_in, pin_out, pin_aux;
     DevBuf<uint8_t> d_in, d_out, d_grid, d_map, d_neigh, d_imp;
-    if (pin_in.alloc(in_bytes) || pin_out.alloc(out_bytes) ||
+    if (pin_in.alloc(in_bytes) || pin_out.alloc(out_bytes) || pin_aux.alloc(aux_bytes) ||
         d_in.alloc(in_bytes) || d_out.alloc(out_bytes) || d_grid.alloc(grid_bytes) ||
         d_map.alloc(map_bytes) || d_neigh.alloc(neigh_bytes) ||
         (imp && d_imp.alloc(imp_bytes))) {
+        (void)hipGetLastError();
         fail(why, "allocating card buffers");
         return RAD_E_UNSUPPORTED;   /* host fallback */
     }
 
     std::memcpy(pin_in.p, src, in_bytes);
+    uint8_t* aux_p = (uint8_t*)pin_aux.p;
+    uint8_t* pin_grid = aux_p; aux_p += grid_bytes;
+    uint8_t* pin_map = aux_p; aux_p += map_bytes;
+    uint8_t* pin_neigh = aux_p; aux_p += neigh_bytes;
+    uint8_t* pin_imp = imp ? aux_p : nullptr;
+    std::memcpy(pin_grid, tb.grid, grid_bytes);
+    std::memcpy(pin_map, tb.map, map_bytes);
+    std::memcpy(pin_neigh, tb.neighbours, neigh_bytes);
+    if (imp) std::memcpy(pin_imp, imp, imp_bytes);
+
     hipStream_t stream = nullptr;
+    const char* err_msg = nullptr;
     {
         std::lock_guard<std::mutex> lk(hip_submit_mu());
         e = hipSetDevice(card);
         if (e != hipSuccess) { fail(why, "selecting card", e); return RAD_E_DEVICE; }
-        e = hipStreamCreate(&stream);
+        e = hipStreamCreateWithFlags(&stream, hipStreamNonBlocking);
         if (e != hipSuccess) { fail(why, "creating stream", e); return RAD_E_DEVICE; }
 
-        auto fail_stream = [&](const char * msg) {
-            fail(why, msg, e);
-            (void)hipStreamSynchronize(stream);
-            (void)hipStreamDestroy(stream);
-            return RAD_E_DEVICE;
-        };
+        if ((e = hipMemcpyAsync(d_in.p, pin_in.p, in_bytes, hipMemcpyHostToDevice, stream)) != hipSuccess)
+            err_msg = "copying rows to card";
+        else if (imp && (e = hipMemcpyAsync(d_imp.p, pin_imp, imp_bytes, hipMemcpyHostToDevice, stream)) != hipSuccess)
+            err_msg = "copying imatrix";
+        else if ((e = hipMemcpyAsync(d_grid.p, pin_grid, grid_bytes, hipMemcpyHostToDevice, stream)) != hipSuccess)
+            err_msg = "copying grid";
+        else if ((e = hipMemcpyAsync(d_map.p, pin_map, map_bytes, hipMemcpyHostToDevice, stream)) != hipSuccess)
+            err_msg = "copying grid map";
+        else if ((e = hipMemcpyAsync(d_neigh.p, pin_neigh, neigh_bytes, hipMemcpyHostToDevice, stream)) != hipSuccess)
+            err_msg = "copying neighbours";
+        else {
+            GgmlArgs a{};
+            a.src = (const float *)d_in.p;
+            a.dst = d_out.p;
+            a.imp = imp ? (const float *)d_imp.p : nullptr;
+            a.grid = d_grid.p;
+            a.map = (const int *)d_map.p;
+            a.neighbours = (const uint16_t *)d_neigh.p;
+            a.nrow = nrow;
+            a.n_per_row = n_per_row;
+            a.nblocks_per_row = blocks_per_row;
+            a.total_blocks = blocks;
 
-        e = hipMemcpyAsync(d_in.p, pin_in.p, in_bytes, hipMemcpyHostToDevice, stream);
-        if (e != hipSuccess) return fail_stream("copying rows to card");
-        if (imp) {
-            e = hipMemcpyAsync(d_imp.p, imp, imp_bytes, hipMemcpyHostToDevice, stream);
-            if (e != hipSuccess) return fail_stream("copying imatrix");
+            (void)hipGetLastError();
+            if (type == GGML_TYPE_IQ2_XXS)
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_iq_xxs_kernel<false>), dim3((unsigned)wg),
+                                   dim3(kWgThreads), 0, stream, a);
+            else
+                hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_iq_xxs_kernel<true>), dim3((unsigned)wg),
+                                   dim3(kWgThreads), 0, stream, a);
+            e = hipGetLastError();
+            if (e != hipSuccess)
+                err_msg = "launching kernel";
+            else if ((e = hipMemcpyAsync(pin_out.p, d_out.p, out_bytes, hipMemcpyDeviceToHost, stream)) != hipSuccess)
+                err_msg = "copying blocks back";
         }
-        e = hipMemcpyAsync(d_grid.p, tb.grid, grid_bytes, hipMemcpyHostToDevice, stream);
-        if (e != hipSuccess) return fail_stream("copying grid");
-        e = hipMemcpyAsync(d_map.p, tb.map, map_bytes, hipMemcpyHostToDevice, stream);
-        if (e != hipSuccess) return fail_stream("copying grid map");
-        e = hipMemcpyAsync(d_neigh.p, tb.neighbours, neigh_bytes, hipMemcpyHostToDevice, stream);
-        if (e != hipSuccess) return fail_stream("copying neighbours");
-
-        GgmlArgs a{};
-        a.src = (const float *)d_in.p;
-        a.dst = d_out.p;
-        a.imp = imp ? (const float *)d_imp.p : nullptr;
-        a.grid = d_grid.p;
-        a.map = (const int *)d_map.p;
-        a.neighbours = (const uint16_t *)d_neigh.p;
-        a.nrow = nrow;
-        a.n_per_row = n_per_row;
-        a.nblocks_per_row = n_per_row / kBlock;
-        a.total_blocks = blocks;
-
-        const int64_t wg = (blocks + kBlocksPerWg - 1) / kBlocksPerWg;
-        if (type == GGML_TYPE_IQ2_XXS)
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_iq_xxs_kernel<false>), dim3((unsigned)wg),
-                               dim3(kWgThreads), 0, stream, a);
-        else
-            hipLaunchKernelGGL(HIP_KERNEL_NAME(ggml_iq_xxs_kernel<true>), dim3((unsigned)wg),
-                               dim3(kWgThreads), 0, stream, a);
-        e = hipGetLastError();
-        if (e != hipSuccess) return fail_stream("launching kernel");
-
-        e = hipMemcpyAsync(pin_out.p, d_out.p, out_bytes, hipMemcpyDeviceToHost, stream);
-        if (e != hipSuccess) return fail_stream("copying blocks back");
+    }
+    if (err_msg) {
+        fail(why, err_msg, e);
+        (void)hipStreamSynchronize(stream);
+        (void)hipStreamDestroy(stream);
+        return RAD_E_DEVICE;
     }
     e = hipStreamSynchronize(stream);
     if (e != hipSuccess) {

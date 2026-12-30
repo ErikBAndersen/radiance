@@ -1230,6 +1230,10 @@ static void step(RadCtx* c, const RadBatch* batch) {
 static int probe(const RadModelMeta* meta, RadArchProbe* out) {
     if (!meta || !out) return RAD_E_INVAL;
     out->chain_pays = RAD_CHAIN_ALWAYS;
+    if (Siglip2::present(meta)) {
+        const int64_t k = rad_meta_geti(meta, "downsample_factor", 0);
+        if (k > 0 && k <= INT64_MAX / k) out->enc_merge = k * k;
+    }
     return RAD_OK;
 }
 #endif

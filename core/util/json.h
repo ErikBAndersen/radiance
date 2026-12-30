@@ -19,8 +19,10 @@
  */
 #pragma once
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <initializer_list>
@@ -679,8 +681,11 @@ private:
             const size_t next = p.find('/', i + 1);
             std::string tok = p.substr(i + 1, next == std::string::npos ? next : next - i - 1);
             for (size_t k = 0; k < tok.size(); ++k) {
-                if (tok[k] == '~' && k + 1 < tok.size()) {
-                    tok.replace(k, 2, tok[k + 1] == '0' ? "~" : tok[k + 1] == '1' ? "/" : "~");
+                if (tok[k] == '~') {
+                    if (k + 1 >= tok.size()) return nullptr;
+                    if (tok[k + 1] == '0')      tok.replace(k, 2, "~");
+                    else if (tok[k + 1] == '1') tok.replace(k, 2, "/");
+                    else return nullptr;
                 }
             }
             if (cur->is_object()) {
@@ -692,8 +697,9 @@ private:
                     (tok.size() > 1 && tok[0] == '0'))
                     return nullptr;
                 char* endp = nullptr;
+                errno = 0;
                 const unsigned long long idx = std::strtoull(tok.c_str(), &endp, 10);
-                if (!endp || *endp != '\0' || idx >= cur->size()) return nullptr;
+                if (!endp || *endp != '\0' || errno == ERANGE || idx >= cur->size()) return nullptr;
                 cur = &cur->at((size_t)idx);
             } else {
                 return nullptr;

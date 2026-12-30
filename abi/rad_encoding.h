@@ -262,8 +262,11 @@ static inline void rad_enc_view(uint32_t rank, const int64_t* shape, int64_t* ro
                                 int64_t* cols) {
     uint32_t i;
     int64_t r = 1;
-    if (rank == 0) { *rows = 1; *cols = 1; return; }
-    for (i = 0; i + 1 < rank; ++i) r *= shape[i];
+    if (rank == 0 || !shape) { *rows = 1; *cols = 1; return; }
+    for (i = 0; i + 1 < rank; ++i) {
+        if (shape[i] <= 0 || r > INT64_MAX / shape[i]) { *rows = 0; *cols = 0; return; }
+        r *= shape[i];
+    }
     *rows = r;
     *cols = shape[rank - 1];
 }
@@ -276,8 +279,8 @@ static inline void rad_enc_plane_dims(const RadEncPlane* p, int64_t rows, int64_
         *pcols = p->extent[1];
         return;
     }
-    *prows = p->block[0] > 0 ? (rows + p->block[0] - 1) / p->block[0] : 1;
-    *pcols = p->block[1] > 0 ? (cols + p->block[1] - 1) / p->block[1] : 1;
+    *prows = p->block[0] > 0 ? (rows > 0 ? (rows - 1) / p->block[0] + 1 : 0) : 1;
+    *pcols = p->block[1] > 0 ? (cols > 0 ? (cols - 1) / p->block[1] + 1 : 0) : 1;
 }
 
 /* Bytes of one row of `n` elements: every row starts on a byte. 0 for a dtype the core does not
@@ -287,9 +290,11 @@ static inline int64_t rad_enc_row_bytes(uint32_t dtype, int64_t n) {
 }
 
 static inline int64_t rad_enc_plane_bytes(const RadEncPlane* p, int64_t rows, int64_t cols) {
-    int64_t pr, pc;
+    int64_t pr, pc, rb;
     rad_enc_plane_dims(p, rows, cols, &pr, &pc);
-    return pr * rad_enc_row_bytes(p->dtype, pc);
+    rb = rad_enc_row_bytes(p->dtype, pc);
+    if (pr <= 0 || rb <= 0 || pr > INT64_MAX / rb) return 0;
+    return pr * rb;
 }
 
 /* How many values one code stands for: 1, or V for a vector code into a grid. */
@@ -308,9 +313,12 @@ static inline int rad_enc_valid(const RadEncoding* e) {
     int64_t v;
     const char* t;
     if (!e || e->n_planes < 1 || e->n_planes > RAD_ENC_MAX_PLANES || !e->scheme[0]) return 0;
+    if (!memchr(e->scheme, '\0', RAD_ENC_STR) || !memchr(e->transform, '\0', RAD_ENC_STR))
+        return 0;
     for (i = 0; i < e->n_planes; ++i) {
         const RadEncPlane* p = &e->plane[i];
-        if (!p->role[0] || rad_dtype_bits(p->dtype) == 0) return 0;
+        if (!p->role[0] || !memchr(p->role, '\0', RAD_ENC_STR) || rad_dtype_bits(p->dtype) == 0)
+            return 0;
         if (p->kind == RAD_PLANE_TILED && (p->block[0] < 0 || p->block[1] < 0)) return 0;
         if (p->kind == RAD_PLANE_TABLE && (p->extent[0] < 1 || p->extent[1] < 1)) return 0;
         if (p->kind != RAD_PLANE_TILED && p->kind != RAD_PLANE_TABLE) return 0;
@@ -423,6 +431,7 @@ static inline int rad_enc_is_simple_affine(const RadEncoding* e) {
     if (!rad_enc_is(e, "affine") || e->plane[0].block[1] != 1) return 0;
     for (i = 1; i < e->n_planes; ++i) {
         const char* r = e->plane[i].role;
+        if (!memchr(r, '\0', RAD_ENC_STR)) return 0;
         if (!rad_enc_role_in_chain(r, "scale") && strncmp(r, "zero", RAD_ENC_STR) != 0 &&
             strncmp(r, "t.", 2) != 0) return 0;
     }
@@ -445,7 +454,7 @@ static inline int rad_enc_format(const RadEncoding* e, char* buf, size_t n) {
     } while (0)
     if (!buf || n == 0) return 0;
     buf[0] = 0;
-    if (!e || e->n_planes < 1) {
+    if (!e || e->n_planes < 1 || e->n_planes > RAD_ENC_MAX_PLANES) {
         RAD_ENC_PUT("(none)");
     } else if (rad_enc_is(e, "plain") && e->n_planes == 1) {
         RAD_ENC_PUT("%s", rad_dtype_name(e->plane[0].dtype));
@@ -462,14 +471,14 @@ static inline int rad_enc_format(const RadEncoding* e, char* buf, size_t n) {
             RAD_ENC_PUT("-%s%s", rad_dtype_name(e->plane[i].dtype), shp);
         }
     } else {
-        RAD_ENC_PUT("%s:", e->scheme);
+        RAD_ENC_PUT("%.*s:", (int)RAD_ENC_STR, e->scheme);
         for (i = 0; i < e->n_planes; ++i) {
             rad_enc_shape_str(&e->plane[i], shp, sizeof shp);
-            RAD_ENC_PUT("%s%s=%s%s", i ? "," : "", e->plane[i].role,
+            RAD_ENC_PUT("%s%.*s=%s%s", i ? "," : "", (int)RAD_ENC_STR, e->plane[i].role,
                         rad_dtype_name(e->plane[i].dtype), shp);
         }
     }
-    if (e && e->transform[0]) RAD_ENC_PUT("/%s", e->transform);
+    if (e && e->transform[0]) RAD_ENC_PUT("/%.*s", (int)RAD_ENC_STR, e->transform);
 #undef RAD_ENC_PUT
     return (int)at;
 }

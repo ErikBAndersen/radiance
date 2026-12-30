@@ -479,6 +479,10 @@ struct DeviceBackend {
     bool    (*trim_idle)(int device);
     /* Like vram_used, but only this process's allocations. Null without a process counter. */
     int     (*process_vram)(int device, int64_t* out);
+    /* Hardware compute queue slots (HQDs) on card `device` (`num_cp_queues`), or 0 when unknown. */
+    int     (*cp_queues)(int device);
+    /* ---- see dev_vmem_trim_bytes. Null on a backend that keeps no spares. */
+    int64_t (*vmem_trim_bytes)(int device, int64_t want);
 };
 
 
@@ -681,6 +685,7 @@ public:
     int     device() const { return device_; }
     /* Host bytes held for the parked extents (zero once they live only on disk). */
     int64_t host_bytes() const { return parked_.empty() ? 0 : copy_.ram(); }
+    bool    on_disk() const { return !parked_.empty() && copy_.on_disk; }
     /* The disk tier (dev_page_spill): write the parked copy out, or let its host memory go. */
     int     spill(const std::string& dir, const std::function<int()>& gate = {}) {
         return parked_.empty() ? RAD_OK : copy_.spill(dir, gate);
@@ -829,9 +834,14 @@ private:
  * bytes; its pages come free as the driver wipes them (~95 GB/s). For a caller about to allocate
  * outside the elastic calls, or done with the swap that would have reused it. */
 int64_t dev_vmem_trim(int device);
+/* Like dev_vmem_trim, but gives back only enough smallest spares to reach `want` bytes on card
+ * `device` (-1: every card). */
+int64_t dev_vmem_trim_bytes(int device, int64_t want);
 /* The hardware queues card `device` has open, and how many of them are kept for its next streams
  * (0 and 0 on a backend that keeps none). */
 void    dev_stream_counts(int device, int* open, int* idle);
+/* Hardware compute queue slots (HQDs) on card `device`, or 0 when the backend does not report it. */
+int     dev_cp_queues(int device);
 /* Card `device`'s kept queues destroyed until `keep` are left: the number destroyed, about 41 MiB
  * of the card each. Nothing is destroyed while any queue of the card holds a packet, and the
  * caller sees to it that nothing is launched on the card during the call: destroying a queue

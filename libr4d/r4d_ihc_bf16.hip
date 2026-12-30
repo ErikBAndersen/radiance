@@ -292,7 +292,7 @@ extern "C" int r4d_rad_ihc_pre(const RadArgs* a, RadStream s) {
     const bool vec = n % 8 == 0 && ihc_vec(h->data, hp) && ihc_vec(x->data, xp) &&
                      ((uintptr_t)fn->data & 15) == 0 && fn->stride[0] % 4 == 0;
     /* The chained form at the vector form only (the real geometry); the scalar one stays plain. */
-    const bool ch = vec && r4d_geti_or(a, "chain", 0) != 0;
+    const bool ch = vec && r4d_geti_or(a, "chain", 0) != 0 && M <= 64;
     const uint32_t grid = r4d_cliff_rows((uint32_t)M, 1, kWaves);
 #define R4D_IHC_K(HC_, POST_, VEC_, CH_)                                                           \
     R4D_EMIT(s, (ihc_pre_kernel<HC_, POST_, VEC_, CH_>), dim3(grid), dim3(kThreads), 0,            \
@@ -485,7 +485,7 @@ extern "C" int r4d_rad_rmsnorm_ihc_junction(const RadArgs* a, RadStream s) {
     const int rc = r4d_ihc_junction_args(a, &j);
     if (rc != RAD_OK) return R4D_NO(rc);
     const bool add = j.b != nullptr;
-    const bool ch = r4d_geti_or(a, "chain", 0) != 0;
+    const bool ch = r4d_geti_or(a, "chain", 0) != 0 && j.M <= 64;
     const uint32_t lds = j.r.n * 2u;
     const uint32_t grid = r4d_cliff_rows((uint32_t)j.M, 1, kWaves);   /* see ihc_pre_kernel */
 #define R4D_IJ_K(HC_, PO_, TA_, AD_, CH_)                                                          \

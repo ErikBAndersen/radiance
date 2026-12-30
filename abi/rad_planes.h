@@ -59,6 +59,7 @@ typedef struct RadPlanesHeader {
 } RadPlanesHeader;
 
 static inline int64_t rad_planes_round(int64_t n) {
+    if (n < 0 || n > INT64_MAX - (RAD_PLANES_ALIGN - 1)) return -1;
     return (n + RAD_PLANES_ALIGN - 1) / RAD_PLANES_ALIGN * RAD_PLANES_ALIGN;
 }
 
@@ -72,8 +73,10 @@ static inline int64_t rad_planes_plan(const RadEncoding* enc, const int* sel,
     if (!enc || !sel || !planes || n_planes < 1 || n_planes > RAD_ENC_MAX_PLANES) return -1;
     off = rad_planes_round((int64_t)sizeof(RadPlanesHeader) +
                            (int64_t)n_planes * (int64_t)sizeof(RadPlanesEntry));
+    if (off < 0) return -1;
     for (i = 0; i < n_planes; ++i) {
         const RadEncPlane* p;
+        int64_t pbytes;
         if (sel[i] < 0 || sel[i] >= enc->n_planes) return -1;
         p = &enc->plane[sel[i]];
         memset(&e[i], 0, sizeof e[i]);
@@ -87,8 +90,12 @@ static inline int64_t rad_planes_plan(const RadEncoding* enc, const int* sel,
                                         : (planes[i].rank == 1 ? planes[i].shape[0] : 0);
         e[i].row_bytes = rad_dtype_bytes(e[i].dtype, e[i].cols);
         if (e[i].rows < 0 || e[i].row_bytes <= 0) return -1;
+        if (e[i].rows > 0 && e[i].row_bytes > INT64_MAX / e[i].rows) return -1;
+        pbytes = e[i].rows * e[i].row_bytes;
+        if (off > INT64_MAX - pbytes) return -1;
         e[i].offset = off;
-        off = rad_planes_round(off + e[i].rows * e[i].row_bytes);
+        off = rad_planes_round(off + pbytes);
+        if (off < 0) return -1;
     }
     return off;
 }
@@ -140,24 +147,6 @@ static inline int rad_planes_relayout(const RadEncoding* enc, const int* sel,
     return RAD_OK;
 }
 
-/* RadUnrelayoutFn: the planes back out of the joined form, into the buffers `planes` carry. */
-static inline int rad_planes_unrelayout(const RadEncoding* enc, const int* sel, const void* src,
-                                        int64_t src_bytes, const RadTensor* planes, int n_planes) {
-    RadPlanesEntry e[RAD_ENC_MAX_PLANES];
-    const uint8_t* s = (const uint8_t*)src;
-    int i;
-    const int64_t bytes = rad_planes_plan(enc, sel, planes, n_planes, e);
-    if (bytes < 0 || !src || src_bytes < bytes) return RAD_E_SHAPE;
-    for (i = 0; i < n_planes; ++i) {
-        if (!planes[i].data && e[i].rows * e[i].row_bytes > 0) return RAD_E_INVAL;
-        if (e[i].rows * e[i].row_bytes > 0)
-            memcpy(planes[i].data, s + e[i].offset, (size_t)(e[i].rows * e[i].row_bytes));
-    }
-    return RAD_OK;
-}
-
-/* ================================================================== reading one at launch */
-
 /* The joined form's header, or null when `base` does not hold one. */
 static inline const RadPlanesHeader* rad_planes_header(const void* base) {
     const RadPlanesHeader* h;
@@ -168,6 +157,27 @@ static inline const RadPlanesHeader* rad_planes_header(const void* base) {
         return 0;
     return h;
 }
+
+/* RadUnrelayoutFn: the planes back out of the joined form, into the buffers `planes` carry. */
+static inline int rad_planes_unrelayout(const RadEncoding* enc, const int* sel, const void* src,
+                                        int64_t src_bytes, const RadTensor* planes, int n_planes) {
+    RadPlanesEntry e[RAD_ENC_MAX_PLANES];
+    const uint8_t* s = (const uint8_t*)src;
+    const RadPlanesHeader* h;
+    int i;
+    const int64_t bytes = rad_planes_plan(enc, sel, planes, n_planes, e);
+    if (bytes < 0 || !src || src_bytes < bytes) return RAD_E_SHAPE;
+    h = rad_planes_header(src);
+    if (!h || h->n_planes != n_planes || h->bytes != bytes) return RAD_E_FORMAT;
+    for (i = 0; i < n_planes; ++i) {
+        if (!planes[i].data && e[i].rows * e[i].row_bytes > 0) return RAD_E_INVAL;
+        if (e[i].rows * e[i].row_bytes > 0)
+            memcpy(planes[i].data, s + e[i].offset, (size_t)(e[i].rows * e[i].row_bytes));
+    }
+    return RAD_OK;
+}
+
+/* ================================================================== reading one at launch */
 
 /* Entry `i`, or null. */
 static inline const RadPlanesEntry* rad_planes_entry(const void* base, int i) {

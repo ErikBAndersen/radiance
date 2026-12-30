@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <map>
 #include <set>
@@ -603,6 +604,16 @@ static int64_t qwen4exp_table_divisor(const GgufFile& g, int64_t rows) {
     return 0;
 }
 
+/* A llama or gemma3 GGUF in llama.cpp's tensor names (it has its embedding or first norm under
+ * them), which Checkpoint::llama_cpp_layouts reads under the release's names for the stock
+ * arch/llama_fp8 or arch/gemma3. A file in other names is read as it is. `find` looks a name up
+ * across a split's parts. */
+template <class Find>
+static bool gguf_llama_cpp_named(const std::string& arch, Find&& find) {
+    return (arch == "llama" || arch == "gemma3") &&
+           (find("token_embd.weight") || find("blk.0.attn_norm.weight"));
+}
+
 int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>& parts) {
     if (!g.get_str("general.architecture", &out->arch)) {
         RAD_ERR("the GGUF has no general.architecture, so no architecture plugin can be chosen");
@@ -615,6 +626,8 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
     const std::string a = out->arch;
     if (a == "hy_v3") out->arch = "hyv3";
     if (a == "bailingmoe3") out->arch = "bailinghybrid";
+    if (a == "muse-glimmer") out->arch = "museglimmer";
+    if (a == "nemotron_h_moe") out->arch = "nemotronh";
     auto gi = [&](const char* suffix, int64_t dflt) -> int64_t {
         int64_t v = 0;
         return g.get_i64(a + "." + suffix, &v) ? v : dflt;
@@ -726,7 +739,8 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         /* llama.cpp's converter counts the MTP block in block_count: `nextn_predict_layers` blocks
          * after the trunk (blk.40 of Qwen4-35B-A3B's 41). No mtp_num_hidden_layers is spelled
          * here, so the trunk is the blocks before it; counted in, the MTP block would be read as
-         * one more trunk layer. Its tensors are named as unread. */
+         * one more trunk layer. One block with the head's projection is the draft head the plugin
+         * reads, stated as mtp_num_hidden_layers; anything else is named as unread. */
         if (const int64_t nextn = gi("nextn_predict_layers", 0); nextn != 0) {
             if (nextn < 0 || nextn >= m.n_layers) {
                 RAD_ERR("qwen4exp: nextn_predict_layers %lld leaves no trunk of block_count %lld",
@@ -734,6 +748,9 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
                 return RAD_E_FORMAT;
             }
             m.n_layers -= nextn;
+            if (nextn == 1 &&
+                tensor(fmt("blk.%lld.nextn.eh_proj.weight", (long long)m.n_layers).c_str()))
+                out->kv("qwen4exp.mtp_num_hidden_layers", "1");
         }
 
         /* The plugin reads the checkpoint's Hugging Face config names; llama.cpp spells the same
@@ -872,6 +889,67 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
             out->kv("ple_layer_ids", s);
         }
     }
+    if (a == "qwen35") {
+        /* Dense Qwen3.5 / 3.6 / 3.8 as llama.cpp converts it (conversion/qwen.py,
+         * Qwen3_5TextModel), read for arch/qwen35_fp8 under the release's tensor names
+         * (Checkpoint::qwen35_layouts). The plugin reads the geometry from the qwen35.* keys as they
+         * are, except what follows. */
+        /* llama.cpp undoes a Hadamard folding of the weights in its matrix products
+         * (load_hparams_hadamard); the folded weights alone are another model. The version names
+         * the form, which qwen35_hadamard checks; keys without one say only that there is a fold. */
+        for (const GgufKV& kv : g.kv())
+            if (kv.key.starts_with("prism.hadamard.") && !g.find("prism.hadamard.version")) {
+                RAD_ERR("qwen35: the GGUF's weights are folded with a Walsh-Hadamard transform "
+                        "(%s) and it states no prism.hadamard.version", kv.key.c_str());
+                return RAD_E_UNSUPPORTED;
+            }
+        if (int64_t causal = 1; g.get_i64("qwen35.attention.causal", &causal) && !causal) {
+            RAD_ERR("qwen35: attention.causal is false; arch/qwen35_fp8 serves causal attention");
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The token table's rows, which pad the tokenizer's strings. */
+        if (const GgufTensor* emb = tensor("token_embd.weight"); emb && emb->n_dims >= 2)
+            m.n_vocab = emb->ne[1];
+        /* block_count counts the MTP block after the trunk. */
+        const int64_t nextn = gi("nextn_predict_layers", 0);
+        if (nextn < 0 || nextn > 1 || nextn >= m.n_layers) {
+            RAD_ERR("qwen35: nextn_predict_layers %lld of block_count %lld; one MTP block after a "
+                    "trunk is read", (long long)nextn, (long long)m.n_layers);
+            return RAD_E_FORMAT;
+        }
+        m.n_layers -= nextn;
+        const int64_t hk = gi("ssm.group_count", 0), hv = gi("ssm.time_step_rank", 0);
+        const int64_t dk = gi("ssm.state_size", 0), inner = gi("ssm.inner_size", 0);
+        if (hk <= 0 || hv <= 0 || hv > 4096 || hv % hk || dk <= 0 || dk > 65536 ||
+            inner != hv * dk) {
+            RAD_ERR("qwen35: ssm.group_count %lld, time_step_rank %lld, state_size %lld and "
+                    "inner_size %lld do not describe whole value heads over whole key groups",
+                    (long long)hk, (long long)hv, (long long)dk, (long long)inner);
+            return RAD_E_FORMAT;
+        }
+        /* The rotary is always interleaved M-RoPE; the sections' fourth entry is padding. */
+        if (std::vector<int64_t> sec; g.get_i64s("qwen35.rope.dimension_sections", &sec)) {
+            std::erase_if(sec, [](int64_t v) { return v <= 0; });
+            if (sec.size() != 3) {
+                RAD_ERR("qwen35: rope.dimension_sections names %zu sections, not 3", sec.size());
+                return RAD_E_FORMAT;
+            }
+            out->kv("rope_parameters.mrope_section",
+                    fmt("%lld %lld %lld", (long long)sec[0], (long long)sec[1], (long long)sec[2]));
+            out->kv("rope_parameters.mrope_interleaved", "1");
+        }
+        /* prism-ml's Ternary Bonsai 2 and 2.5 store every linear, the token table and the head as
+         * W diag(s) H, H the normalised Hadamard matrix on blocks of block_size columns and s a
+         * +-1 a column. The weights stay as stored and the container says so: this descriptor and
+         * the hadamard.signs.<width> tensors (Checkpoint::qwen35_hadamard, which checks both). */
+        if (g.find("prism.hadamard.version")) {
+            out->kv("quantization_config.quant_method", "w2a8");
+            out->kv("quantization_config.fmt", "hadamard");
+            int64_t block = 0;
+            g.get_i64("prism.hadamard.block_size", &block);
+            out->kv("quantization_config.hadamard_block", fmt("%lld", (long long)block));
+        }
+    }
     if (a == "bailingmoe3") {
         /* Ling 3.0 (the arch alias above): the release GGUF spells the family's keys
          * bailingmoe3.*, and the plugin (arch/bailing_hybrid) reads them as the checkpoint's
@@ -930,6 +1008,453 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
         out->kv("score_function", gating);
     }
 
+    if (a == "muse-glimmer") {
+        /* Muse Glimmer (llama.cpp's conversion/muse_glimmer.py). The plugin (arch/museglimmer)
+         * reads the release's config.json names, so the facts the GGUF spells under
+         * muse-glimmer.* are re-spelled here; what the converter folded into tensors (the q/k
+         * rows' rope order, the norms' +1, qk_scale_factor as a synthesized q norm) is undone in
+         * museglimmer_layouts. Each key changes the mathematics, so an absent one is refused
+         * rather than given a default: llama.cpp's own defaults (a softcap of 30, for one) are
+         * not the family's. */
+        double logit_scale = 0.0, softcap = 0.0, eps = 0.0;
+        int64_t window = 0;
+        auto positive = [&](const char* key, double* v) {
+            return g.get_f64(key, v) && *v > 0.0 && std::isfinite(*v);
+        };
+        if (!positive("muse-glimmer.logit_scale", &logit_scale) ||
+            !positive("muse-glimmer.final_logit_softcapping", &softcap) ||
+            !positive("muse-glimmer.attention.layer_norm_rms_epsilon", &eps) ||
+            !g.get_i64("muse-glimmer.attention.sliding_window", &window) || window <= 0) {
+            RAD_ERR("muse-glimmer: logit_scale (%g), final_logit_softcapping (%g), "
+                    "attention.layer_norm_rms_epsilon (%g) and attention.sliding_window (%lld) "
+                    "must all be stated, positive and finite", logit_scale, softcap, eps,
+                    (long long)window);
+            return RAD_E_FORMAT;
+        }
+        if (m.n_layers < 1 || m.n_layers > 4096) {
+            RAD_ERR("muse-glimmer: block_count %lld is out of range (1..4096)",
+                    (long long)m.n_layers);
+            return RAD_E_FORMAT;
+        }
+        /* Rotary on the whole head, and only on the sliding layers: llama.cpp ropes a layer
+         * where it slides (rope_pattern = is_swa) at rope.freq_base_swa, else rope.freq_base;
+         * the full layers are NoPE, as layer_rope_theta's zeros say in the release. */
+        const int64_t rope_dims = gi("rope.dimension_count", m.head_dim);
+        if (rope_dims != m.head_dim) {
+            RAD_ERR("muse-glimmer: rope.dimension_count %lld; the family rotates the whole "
+                    "%lld-wide head", (long long)rope_dims, (long long)m.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The plugin's one head_dim sizes q, k and v alike. */
+        const int64_t v_dim = gi("attention.value_length", m.head_dim);
+        if (v_dim != m.head_dim) {
+            RAD_ERR("muse-glimmer: attention.value_length %lld differs from key_length %lld; "
+                    "the family's v heads are as wide as its k heads", (long long)v_dim,
+                    (long long)m.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
+        const double theta = gf("rope.freq_base_swa", gf("rope.freq_base", 0.0));
+        if (!(theta > 0.0)) {
+            RAD_ERR("muse-glimmer: no positive rope.freq_base_swa or rope.freq_base");
+            return RAD_E_FORMAT;
+        }
+        /* attention.sliding_window_pattern: one bool a layer (true slides), or, as llama.cpp
+         * reads it, a period n whose last layer is full; absent, the period is 4. */
+        std::vector<bool> slides((size_t)m.n_layers);
+        const GgufKV* pat = g.find("muse-glimmer.attention.sliding_window_pattern");
+        if (pat && pat->is_array) {
+            if (pat->type != GGUF_BOOL || (int64_t)pat->i.size() != m.n_layers) {
+                RAD_ERR("muse-glimmer.attention.sliding_window_pattern holds %zu entries of type "
+                        "%u; %lld bools were expected", pat->i.size(), pat->type,
+                        (long long)m.n_layers);
+                return RAD_E_FORMAT;
+            }
+            for (int64_t l = 0; l < m.n_layers; ++l) slides[(size_t)l] = pat->i[(size_t)l] != 0;
+        } else {
+            if (pat && pat->i.size() != 1) {
+                RAD_ERR("muse-glimmer.attention.sliding_window_pattern (type %u) is neither one "
+                        "bool a layer nor one period", pat->type);
+                return RAD_E_FORMAT;
+            }
+            const int64_t n = pat ? pat->i[0] : 4;
+            if (n < 0) {
+                RAD_ERR("muse-glimmer.attention.sliding_window_pattern is %lld", (long long)n);
+                return RAD_E_FORMAT;
+            }
+            for (int64_t l = 0; l < m.n_layers; ++l)
+                slides[(size_t)l] = n == 0 || l % n < n - 1;
+        }
+        std::string kinds;
+        for (int64_t l = 0; l < m.n_layers; ++l)
+            kinds += fmt("%s%s", l ? " " : "",
+                         slides[(size_t)l] ? "sliding_attention" : "full_attention");
+        out->kv("layer_types", kinds);
+        m.rope_theta = (float)theta;   /* the header field says what the key says */
+        out->kv("rope_theta", fmt("%.17g", theta));
+        out->kv("output_multiplier", fmt("%.17g", logit_scale));
+        out->kv("final_logit_softcapping", fmt("%.17g", softcap));
+        out->kv("sliding_window", fmt("%lld", (long long)window));
+        /* Not in the GGUF: llama.cpp's graph states the post norms' epsilon as a constant
+         * (src/models/muse-glimmer.cpp), the release's config.json value. */
+        out->kv("post_norm_eps", "1e-08");
+        /* qk_scale_factor is museglimmer_layouts' to state: it reads it from the q norms. */
+    }
+
+    if (a == "nemotron_h_moe") {
+        /* Nemotron-H MoE (Nemotron 3 Nano, Cascade-3), as llama.cpp's converter writes it
+         * (convert_hf_to_gguf.py, NemotronHModel). arch/nemotronh reads the release's config.json
+         * names, so they are spelled here from the GGUF's keys; nemotronh_layouts spells the
+         * tensors. The block of each layer is not stated: llama.cpp gives every attention layer
+         * its KV heads and every MLP or MoE layer its width, a zero for the others, and an MoE
+         * layer a router. The values llama.cpp fixes for the architecture rather than reading
+         * them (the SiLU Mamba activation, relu^2 experts, sigmoid routing) are stated as
+         * constants, as its graph applies them. */
+        const int64_t n_layer = m.n_layers;
+        if (n_layer < 1 || n_layer > 4096) {
+            RAD_ERR("nemotron_h_moe: block_count %lld is not a layer count", (long long)n_layer);
+            return RAD_E_FORMAT;
+        }
+        if (m.n_expert < 0 || m.n_expert > 4096) {
+            RAD_ERR("nemotron_h_moe: expert_count %lld is out of range (0..4096)",
+                    (long long)m.n_expert);
+            return RAD_E_FORMAT;
+        }
+        /* nemotronh_layouts sizes and moves the q and k rows by these. */
+        if (m.head_dim < 1 || m.head_dim > 4096 || m.n_head < 0 || m.n_head > 4096) {
+            RAD_ERR("nemotron_h_moe: attention.head_count %lld of key_length %lld are not attention "
+                    "heads (up to 4096 of 1..4096)", (long long)m.n_head, (long long)m.head_dim);
+            return RAD_E_FORMAT;
+        }
+        int64_t mtp = 0;
+        if (g.get_i64(a + ".nextn_predict_layers", &mtp) && mtp != 0) {
+            RAD_ERR("nemotron_h_moe: the GGUF carries %lld MTP layer(s) (nextn_predict_layers); "
+                    "arch/nemotronh serves none", (long long)mtp);
+            return RAD_E_UNSUPPORTED;
+        }
+        std::vector<int64_t> kv_heads, ff;
+        if (!g.get_i64s(a + ".attention.head_count_kv", &kv_heads) ||
+            !g.get_i64s(a + ".feed_forward_length", &ff) ||
+            (int64_t)kv_heads.size() != n_layer || (int64_t)ff.size() != n_layer) {
+            RAD_ERR("nemotron_h_moe: attention.head_count_kv and feed_forward_length must be "
+                    "per-layer arrays of block_count (%lld) entries", (long long)n_layer);
+            return RAD_E_FORMAT;
+        }
+        std::string pattern;
+        int64_t kv = 0;
+        for (int64_t l = 0; l < n_layer; ++l) {
+            const bool router = tensor(fmt("blk.%lld.ffn_gate_inp.weight", (long long)l));
+            if (kv_heads[(size_t)l] > 0 && ff[(size_t)l] > 0) {
+                RAD_ERR("nemotron_h_moe: layer %lld states both KV heads and a feed-forward "
+                        "width; a Nemotron-H block is one or the other", (long long)l);
+                return RAD_E_FORMAT;
+            }
+            if (kv_heads[(size_t)l] > 0) {
+                if (kv && kv != kv_heads[(size_t)l]) {
+                    RAD_ERR("nemotron_h_moe: attention layers with %lld and %lld KV heads; "
+                            "arch/nemotronh serves one count", (long long)kv,
+                            (long long)kv_heads[(size_t)l]);
+                    return RAD_E_UNSUPPORTED;
+                }
+                kv = kv_heads[(size_t)l];
+                pattern += '*';
+            } else if (ff[(size_t)l] > 0) {
+                /* A dense MLP block ('-') is passed on; the plugin refuses it by name. */
+                pattern += router ? 'E' : '-';
+            } else {
+                pattern += 'M';
+            }
+        }
+        const int64_t expert_ff = gi("expert_feed_forward_length", 0);
+        for (int64_t l = 0; l < n_layer; ++l)
+            if (pattern[(size_t)l] == 'E' && ff[(size_t)l] != expert_ff) {
+                RAD_ERR("nemotron_h_moe: MoE layer %lld is %lld wide and expert_feed_forward_length "
+                        "is %lld; per-layer expert widths (Puzzle) are not read from a GGUF",
+                        (long long)l, (long long)ff[(size_t)l], (long long)expert_ff);
+                return RAD_E_UNSUPPORTED;
+            }
+        /* llama.cpp reads expert_used_count as one number or as one a layer; the plugin serves one,
+         * so a list has to give every MoE layer the same. */
+        std::vector<int64_t> used;
+        if (g.get_i64s(a + ".expert_used_count", &used) && used.size() > 1) {
+            int64_t one = 0;
+            for (int64_t l = 0; l < n_layer; ++l) {
+                if (pattern[(size_t)l] != 'E') continue;
+                const int64_t u = (int64_t)used.size() == n_layer ? used[(size_t)l] : 0;
+                if (u < 1 || (one && u != one)) {
+                    RAD_ERR("nemotron_h_moe: expert_used_count is a list of %zu that does not give "
+                            "every MoE layer one same count; arch/nemotronh serves one",
+                            used.size());
+                    return RAD_E_UNSUPPORTED;
+                }
+                one = u;
+            }
+            if (one) m.n_expert_used = one;
+        }
+        m.n_head_kv = kv;
+        m.n_ff = expert_ff;
+        const int64_t d_inner = gi("ssm.inner_size", 0), ssm_heads = gi("ssm.time_step_rank", 0);
+        if (ssm_heads <= 0 || d_inner <= 0 || d_inner % ssm_heads) {
+            RAD_ERR("nemotron_h_moe: ssm.inner_size %lld is not whole heads of ssm.time_step_rank "
+                    "%lld", (long long)d_inner, (long long)ssm_heads);
+            return RAD_E_FORMAT;
+        }
+        const int64_t value_len = gi("attention.value_length", m.head_dim);
+        if (value_len != m.head_dim) {
+            RAD_ERR("nemotron_h_moe: attention.value_length %lld differs from key_length %lld",
+                    (long long)value_len, (long long)m.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
+        /* The attention is unrotated (NoPE) and llama.cpp scales it by attention.scale when the
+         * key is there, else by 1/sqrt(head_dim) as the release and the plugin do. */
+        const double scale = gf("attention.scale", 0.0);
+        if (scale != 0.0 && m.head_dim > 0 &&
+            std::fabs(scale * std::sqrt((double)m.head_dim) - 1.0) > 1e-6) {
+            RAD_ERR("nemotron_h_moe: attention.scale %g is not 1/sqrt(head_dim %lld)", scale,
+                    (long long)m.head_dim);
+            return RAD_E_UNSUPPORTED;
+        }
+        out->kv("model_type", "nemotron_h");
+        out->kv("hybrid_override_pattern", pattern);
+        out->kv("num_key_value_heads", fmt("%lld", (long long)kv));
+        out->kv("head_dim", fmt("%lld", (long long)m.head_dim));
+        out->kv("mamba_num_heads", fmt("%lld", (long long)ssm_heads));
+        out->kv("mamba_head_dim", fmt("%lld", (long long)(d_inner / ssm_heads)));
+        out->kv("ssm_state_size", fmt("%lld", (long long)gi("ssm.state_size", 0)));
+        out->kv("n_groups", fmt("%lld", (long long)gi("ssm.group_count", 0)));
+        out->kv("conv_kernel", fmt("%lld", (long long)gi("ssm.conv_kernel", 0)));
+        out->kv("mamba_hidden_act", "silu");
+        out->kv("mlp_hidden_act", "relu2");
+        out->kv("scoring_func", "sigmoid");
+        /* Biases llama.cpp would load are tensors; nemotronh_layouts refuses each by name. */
+        const GgufTensor* conv0 = nullptr;
+        for (int64_t l = 0; l < n_layer && !conv0; ++l)
+            if (pattern[(size_t)l] == 'M')
+                conv0 = tensor(fmt("blk.%lld.ssm_conv1d.bias", (long long)l));
+        out->kv("use_conv_bias", conv0 ? "1" : "0");
+        out->kv("n_routed_experts", fmt("%lld", (long long)m.n_expert));
+        out->kv("num_experts_per_tok", fmt("%lld", (long long)m.n_expert_used));
+        out->kv("moe_intermediate_size", fmt("%lld", (long long)expert_ff));
+        out->kv("moe_shared_expert_intermediate_size",
+                fmt("%lld", (long long)gi("expert_shared_feed_forward_length", 0)));
+        out->kv("n_shared_experts", fmt("%lld", (long long)m.n_expert_shared));
+        out->kv("moe_latent_size", fmt("%lld", (long long)gi("moe_latent_size", 0)));
+        out->kv("routed_scaling_factor", fmt("%.17g", gf("expert_weights_scale", 1.0)));
+        out->kv("norm_topk_prob", fmt("%lld", (long long)gi("expert_weights_norm", 0)));
+        out->kv("n_group", fmt("%lld", (long long)gi("expert_group_count", 1)));
+        out->kv("topk_group", fmt("%lld", (long long)gi("expert_group_used_count", 1)));
+        out->kv("tie_word_embeddings", tensor("output.weight") ? "0" : "1");
+    }
+
+    /* LlamaForCausalLM and its kin as llama.cpp converts them (conversion/llama.py, and Mistral's
+     * own format through conversion/mistral.py), read for the stock arch/llama_fp8 under the
+     * release's tensor names (Checkpoint::llama_cpp_layouts). llama.cpp's graph
+     * (src/models/llama.cpp) is the plugin's: RMS norms, SwiGLU, keys, values and the rotary at one
+     * head width, an untied head or the embedding as the head. What the plugin would run
+     * differently is refused here or, by tensor name, in llama_cpp_layouts. */
+    const bool llama_cpp = gguf_llama_cpp_named(a, tensor);
+    if (llama_cpp) {
+        /* llama.cpp undoes a Hadamard folding of the weights in its matrix products
+         * (load_hparams_hadamard); the folded weights alone are another model. */
+        for (const GgufKV& kv : g.kv())
+            if (kv.key.starts_with("prism.hadamard.")) {
+                RAD_ERR("%s: the GGUF's weights are folded with a Walsh-Hadamard transform (%s), "
+                        "which llama.cpp undoes at run time and this reader does not", a.c_str(),
+                        kv.key.c_str());
+                return RAD_E_UNSUPPORTED;
+            }
+        if (int64_t causal = 1; g.get_i64(a + ".attention.causal", &causal) && !causal) {
+            RAD_ERR("%s: attention.causal is false; the plugin serves causal attention", a.c_str());
+            return RAD_E_UNSUPPORTED;
+        }
+        if (m.n_layers < 1 || m.n_layers > 4096) {
+            RAD_ERR("%s: block_count %lld is out of range (1..4096)", a.c_str(),
+                    (long long)m.n_layers);
+            return RAD_E_FORMAT;
+        }
+    }
+    if (llama_cpp && a == "llama") {
+        const int64_t vl  = gi("attention.value_length", m.head_dim);
+        const int64_t rot = gi("rope.dimension_count", m.head_dim);
+        if (m.head_dim <= 0 || (m.head_dim & 1) || vl != m.head_dim || rot != m.head_dim) {
+            RAD_ERR("llama: attention.key_length %lld, attention.value_length %lld and "
+                    "rope.dimension_count %lld are not one even width; arch/llama_fp8 reads keys "
+                    "and values of one width and rotates the whole head", (long long)m.head_dim,
+                    (long long)vl, (long long)rot);
+            return RAD_E_UNSUPPORTED;
+        }
+        if (m.n_expert > 0) {
+            RAD_ERR("llama: the GGUF states %lld routed experts; arch/llama_fp8 serves the dense "
+                    "graph", (long long)m.n_expert);
+            return RAD_E_UNSUPPORTED;
+        }
+        const int64_t sw = gi("attention.sliding_window", 0);
+        if (sw > 0 && sw < m.n_ctx_train) {
+            out->arch = "mistral";
+            out->kv("sliding_window", std::to_string(sw));
+        }
+        /* conversion/llama.py writes a rope_scaling of rope_type llama3 as rope_freqs.weight, each
+         * rotary frequency's divisor, computed from factor, low_freq_factor, high_freq_factor and
+         * original_max_position_embeddings, and no keys. The four are recovered from it and stated
+         * as rope_scaling, which arch/llama_fp8 reads as a release's config.json; the tensor is then
+         * recomputed from them as the converter computes it, entry for entry, and one that does not
+         * come back is refused rather than served unscaled. Only the factor and the two ratios
+         * original / low and original / high are in the tensor, so the original context is the
+         * file's rope.scaling.original_context_length or llama.cpp's default 8192, and low and high
+         * are what that context needs: any such triple scales every frequency alike. */
+        const GgufTensor* rf = nullptr;
+        const GgufFile* rf_file = &g;
+        if (!(rf = g.tensor("rope_freqs.weight")))
+            for (const GgufFile* p : parts)
+                if ((rf = p->tensor("rope_freqs.weight"))) { rf_file = p; break; }
+        if (rf) {
+            const int64_t half = m.head_dim / 2;
+            const float* f = rf->ggml_type == 0 && rf->n_dims == 1 && (int64_t)rf->ne[0] == half
+                                 ? (const float*)rf_file->tensor_data(*rf) : nullptr;
+            if (!f) {
+                RAD_ERR("llama: rope_freqs.weight is not %lld f32 values (head_dim / 2)",
+                        (long long)half);
+                return RAD_E_FORMAT;
+            }
+            if (out->has("rope_scaling.type")) {
+                RAD_ERR("llama: the GGUF states a rotary scaling (%s) and rope_freqs.weight both",
+                        out->get("rope_scaling.type"));
+                return RAD_E_UNSUPPORTED;
+            }
+            double factor = 0.0, least = 0.0;
+            for (int64_t i = 0; i < half; ++i) {
+                factor = i ? std::max(factor, (double)f[i]) : (double)f[i];
+                least  = i ? std::min(least, (double)f[i]) : (double)f[i];
+            }
+            const double theta = m.rope_theta;
+            const double orig = (double)gi("rope.scaling.original_context_length", 8192);
+            /* torch's f32 1 / base ** (arange(0, dim, 2) / dim), as the converter computes it */
+            auto inv = [&](int64_t i) {
+                const float e = (float)(2 * i) / (float)m.head_dim;
+                return (double)(1.0f / (float)std::pow(theta, (double)e));
+            };
+            auto scaled = [&](double lo, double hi, int64_t i) {
+                const double wl = 2.0 * M_PI / inv(i);
+                if (wl < orig / hi) return 1.0;
+                if (wl > orig / lo) return factor;
+                const double sm = (orig / wl - lo) / (hi - lo);
+                return 1.0 / ((1.0 - sm) / factor + sm);
+            };
+            auto matches = [&](double lo, double hi) {
+                if (!(lo > 0.0) || !(hi > lo)) return false;
+                for (int64_t i = 0; i < half; ++i)
+                    if (!(std::fabs(scaled(lo, hi, i) - f[i]) <= 1e-5 * f[i])) return false;
+                return true;
+            };
+            if (least == 1.0 && factor == 1.0) {
+                RAD_INFO("llama: rope_freqs.weight divides no frequency (every entry 1); the "
+                         "rotary is unscaled");
+            } else {
+                /* Meta's low 1 and high 4 first (Llama 3.1 to 3.3); else the two the blended
+                 * entries fix: their smooth s = (1/f - 1/factor) / (1 - 1/factor) is
+                 * orig / (2 pi (high - low)) * inv - low / (high - low), linear in inv. */
+                double lo = 1.0, hi = 4.0;
+                bool ok = least >= 1.0 && factor > 1.0 && matches(lo, hi);
+                if (!ok && least >= 1.0 && factor > 1.0) {
+                    std::vector<std::pair<double, double>> pts;   /* (inv, s) */
+                    for (int64_t i = 0; i < half; ++i)
+                        if (f[i] > 1.0f && (double)f[i] < factor)
+                            pts.push_back({ inv(i), (1.0 / f[i] - 1.0 / factor) /
+                                                    (1.0 - 1.0 / factor) });
+                    if (pts.size() >= 2 && pts.front().first != pts.back().first) {
+                        const auto& a0 = pts.front();
+                        const auto& a1 = pts.back();
+                        const double A = (a1.second - a0.second) / (a1.first - a0.first);
+                        const double B = a0.second - A * a0.first;
+                        const double width = orig / (2.0 * M_PI * A);
+                        lo = -B * width;
+                        hi = lo + width;
+                        ok = std::isfinite(lo) && std::isfinite(hi) && matches(lo, hi);
+                    }
+                }
+                if (!ok) {
+                    RAD_ERR("llama: rope_freqs.weight (factors %g to %g) is not the converter's "
+                            "llama3 rotary scaling at rope.freq_base %g and original context %g, "
+                            "so it is refused rather than served unscaled", least, factor, theta,
+                            orig);
+                    return RAD_E_UNSUPPORTED;
+                }
+                out->kv("rope_scaling.rope_type", "llama3");
+                out->kv("rope_scaling.factor", fmt("%.9g", factor));
+                out->kv("rope_scaling.low_freq_factor", fmt("%.9g", lo));
+                out->kv("rope_scaling.high_freq_factor", fmt("%.9g", hi));
+                out->kv("rope_scaling.original_max_position_embeddings", fmt("%.9g", orig));
+                RAD_INFO("llama: rope_freqs.weight is llama3 rotary scaling: factor %g, "
+                         "low_freq_factor %.9g, high_freq_factor %.9g, original context %g (each "
+                         "of its %lld entries recomputed within 1e-5)", factor, lo, hi, orig,
+                         (long long)half);
+            }
+        }
+        /* llama.cpp's graph takes the embedding as the head where the file has no output.weight;
+         * the plugin maps it the same way, and its drafter reads the config key. */
+        out->kv("tie_word_embeddings", tensor("output.weight") ? "0" : "1");
+    }
+
+    /* Gemma 3's text model as llama.cpp converts it (conversion/gemma.py, Gemma3Model), read for
+     * the stock arch/gemma3 under Gemma3ForConditionalGeneration's tensor names
+     * (Checkpoint::llama_cpp_layouts). What llama.cpp's graph (src/models/gemma3.cpp) takes as a
+     * constant or a default is written as the config key the plugin reads: sliding attention
+     * where attention.sliding_window is set, every layer of the pattern but the last
+     * (attention.sliding_window_pattern, an array or a period, 6 when absent) at
+     * rope.freq_base_swa (10000 when absent) and unscaled, the global layers at rope.freq_base
+     * with the file's rotary scaling; queries scaled by 1/sqrt(key_length), or by
+     * 1/sqrt(n_embd / n_head) at 62 layers (the 27B), as query_pre_attn_scalar; the final soft
+     * cap where the file states one, which the plugin refuses. */
+    if (llama_cpp && a == "gemma3") {
+        const int64_t vl = gi("attention.value_length", m.head_dim);
+        if (m.head_dim <= 0 || (m.head_dim & 1) || vl != m.head_dim) {
+            RAD_ERR("gemma3: attention.key_length %lld and attention.value_length %lld are not one "
+                    "even width", (long long)m.head_dim, (long long)vl);
+            return RAD_E_UNSUPPORTED;
+        }
+        const int64_t win = gi("attention.sliding_window", 0);
+        if (win <= 0) {
+            RAD_ERR("gemma3: the GGUF states no attention.sliding_window, so llama.cpp runs every "
+                    "layer global; arch/gemma3 serves Gemma 3's sliding and global layers");
+            return RAD_E_UNSUPPORTED;
+        }
+        out->kv("sliding_window", fmt("%lld", (long long)win));
+        std::vector<int64_t> pat;
+        const GgufKV* const pk = g.find(a + ".attention.sliding_window_pattern");
+        const bool listed = g.get_i64s(a + ".attention.sliding_window_pattern", &pat) &&
+                            pk->is_array;
+        if (pk && pat.empty()) {
+            RAD_ERR("gemma3: attention.sliding_window_pattern (type %u) is neither one flag a "
+                    "layer nor a period", pk->type);
+            return RAD_E_FORMAT;
+        }
+        const int64_t period = listed ? 0 : gi("attention.sliding_window_pattern", 6);
+        if (listed && (int64_t)pat.size() != m.n_layers) {
+            RAD_ERR("gemma3: attention.sliding_window_pattern names %zu layers and the GGUF has "
+                    "%lld", pat.size(), (long long)m.n_layers);
+            return RAD_E_FORMAT;
+        }
+        if (!listed && period < 0) {
+            RAD_ERR("gemma3: attention.sliding_window_pattern %lld is no period",
+                    (long long)period);
+            return RAD_E_FORMAT;
+        }
+        /* llama.cpp's set_swa_pattern: layer l slides unless l % period == period - 1; a period
+         * of 0 slides every layer. An array names each layer (true: sliding). */
+        std::string kinds;
+        for (int64_t l = 0; l < m.n_layers; ++l) {
+            const bool slides = listed ? pat[(size_t)l] != 0
+                                       : period == 0 || l % period < period - 1;
+            kinds += std::string(l ? "," : "") + (slides ? "sliding_attention" : "full_attention");
+        }
+        out->kv("layer_types", kinds);
+        out->kv("rope_theta", fmt("%.9g", (double)m.rope_theta));
+        out->kv("rope_local_base_freq", fmt("%.9g", gf("rope.freq_base_swa", 10000.0)));
+        const int64_t qpas = m.n_layers == 62 && m.n_head > 0 ? m.n_embd / m.n_head : m.head_dim;
+        out->kv("query_pre_attn_scalar", fmt("%lld", (long long)qpas));
+        if (const double cap = gf("final_logit_softcapping", 0.0); cap != 0.0)
+            out->kv("final_logit_softcapping", fmt("%.9g", cap));
+    }
+
     /* Everything else, stringified, for the plugin. Arrays are summarised (small integer arrays
      * spelled out); tokenizer keys are skipped, since the vocab has its own section. */
     for (const GgufKV& kv : g.kv()) {
@@ -954,10 +1479,13 @@ int meta_from_gguf(GgufFile& g, MetaOwn* out, const std::vector<const GgufFile*>
 
     /* The descriptor a safetensors release would carry. A float file type (0 all F32, 1 mostly
      * F16, 32 mostly BF16) is unquantised and selects the bf16 plugin; any other names its
-     * quantisation, which no plugin serves directly. */
+     * quantisation, which no plugin serves directly. A llama or gemma3 file in llama.cpp's names
+     * takes the unquantised one whatever its blocks: it is read for the stock plugin's dense
+     * claim, and the recipe casts or re-quantises what that plugin does not read as stored. */
     int64_t ftype = 0;
     const bool typed = g.get_i64("general.file_type", &ftype);
-    out->quant = !typed || ftype == 0 || ftype == 1 || ftype == 32
+    out->quant = out->has("quantization_config.quant_method") ? quant_descriptor(*out)
+                 : llama_cpp || !typed || ftype == 0 || ftype == 1 || ftype == 32
                      ? std::string() : fmt("gguf_ftype_%lld", (long long)ftype);
     out->finish();
     return RAD_OK;
@@ -1085,6 +1613,11 @@ int Checkpoint::open_gguf(const std::string& path) {
     RAD_TRY(meta_from_gguf(gguf_, &meta_, parts));
     if (meta_.arch == "bailinghybrid") RAD_TRY(bailingmoe3_layouts());
     if (meta_.arch == "qwen4exp") RAD_TRY(qwen4exp_layouts());
+    if (meta_.arch == "qwen35") RAD_TRY(qwen35_layouts());
+    if (meta_.arch == "museglimmer") RAD_TRY(museglimmer_layouts());
+    if (meta_.arch == "nemotronh") RAD_TRY(nemotronh_layouts());
+    if (gguf_llama_cpp_named(meta_.arch, [&](const char* n) { return find(n) != nullptr; }))
+        RAD_TRY(llama_cpp_layouts());
     return RAD_OK;
 }
 
@@ -1159,8 +1692,10 @@ int shard_list(const std::string& dir, const std::string& index, bool index_give
                std::vector<std::string>* out, std::unordered_map<std::string, std::string>* map) {
     const int s = st_load_index(index, map);
     if (s == RAD_OK) {
+        std::unordered_set<std::string> seen;
+        seen.reserve(map->size());
         for (auto& [t, f] : *map)
-            if (std::find(out->begin(), out->end(), f) == out->end()) out->push_back(f);
+            if (seen.insert(f).second) out->push_back(f);
         for (const std::string& f : *out)
             if (!shard_name_ok(f)) {
                 RAD_ERR("%s: the index names the shard '%s'; shards must live under the model "
@@ -1438,10 +1973,10 @@ int Checkpoint::finish_ideogram46() {
     }
     const int64_t D = w_in->shape[0], C = w_in->shape[1], zc = C / 4, R = w_ref->shape[1];
     const int64_t E = emb->shape[1], F = w_cp->shape[1], nt = E > 0 ? F / E : 0;
-    if (C % 4 || R != 4 * C || w_out->shape[0] != C || w_out->shape[1] != D ||
-        b_out->numel() != C || bn_m->numel() != C || bn_v->numel() != C || w_ref->shape[0] != D ||
-        w_cp->shape[0] != D || w_cn->numel() != F || nt <= 0 || nt * E != F ||
-        w_ti->shape[0] != D || w_ti->shape[1] != D || D % 2 ||
+    if (D <= 0 || C <= 0 || E <= 0 || F <= 0 || C % 4 || R != 4 * C || w_out->shape[0] != C ||
+        w_out->shape[1] != D || b_out->numel() != C || bn_m->numel() != C || bn_v->numel() != C ||
+        w_ref->shape[0] != D || w_cp->shape[0] != D || w_cn->numel() != F || nt <= 0 ||
+        nt * E != F || w_ti->shape[0] != D || w_ti->shape[1] != D || D % 2 ||
         bn_m->rad_dtype != bn_v->rad_dtype || (bn_m->rad_dtype != RAD_F32 && bn_m->rad_dtype != RAD_BF16)) {
         RAD_ERR("%s: Ideogram 4.6's tensors do not agree on their widths (hidden %lld, latent %lld, "
                 "reference %lld, text features %lld of a %lld-wide language model)", dir_.c_str(),
@@ -1468,8 +2003,13 @@ int Checkpoint::finish_ideogram46() {
     /* [rows, cols] of `es`-byte values: the columns (cols_axis) or the rows moved by `p`, and with
      * `neg` every bf16 value's sign flipped. */
     auto permute = [&](SrcTensor* t, int64_t rows, int64_t cols, bool cols_axis,
-                       const std::vector<int64_t>& p, bool neg) {
-        const int64_t es = t->bytes / (rows * cols);
+                       const std::vector<int64_t>& p, bool neg) -> int {
+        if (rows <= 0 || cols <= 0 || rows > std::numeric_limits<int64_t>::max() / cols)
+            return RAD_E_FORMAT;
+        const int64_t ne = rows * cols;
+        if (t->bytes <= 0 || t->bytes % ne != 0) return RAD_E_FORMAT;
+        const int64_t es = t->bytes / ne;
+        if (neg && es != 2) return RAD_E_FORMAT;
         const uint8_t* src = (const uint8_t*)t->data;
         std::vector<uint8_t> raw((size_t)t->bytes);
         for (int64_t r = 0; r < rows; ++r)
@@ -1479,19 +2019,20 @@ int Checkpoint::finish_ideogram46() {
                             (size_t)es);
             }
         if (neg)
-            for (int64_t i = 0; i < rows * cols; ++i) raw[(size_t)(i * 2 + 1)] ^= 0x80;
+            for (int64_t i = 0; i < ne; ++i) raw[(size_t)(i * 2 + 1)] ^= 0x80;
         t->owned_raw = std::move(raw);
         t->data = t->owned_raw.data();
+        return RAD_OK;
     };
-    permute(w_in, D, C, true, p_lat, false);
-    permute(w_out, C, D, false, p_lat, true);
-    permute(b_out, 1, C, true, p_lat, true);
-    permute(bn_m, 1, C, true, p_lat, false);
-    permute(bn_v, 1, C, true, p_lat, false);
-    permute(w_ref, D, R, true, p_ref, false);
-    permute(w_cn, 1, F, true, p_txt, false);
-    permute(w_cp, D, F, true, p_txt, false);
-    permute(w_ti, D, D, true, p_t, false);
+    RAD_TRY(permute(w_in, D, C, true, p_lat, false));
+    RAD_TRY(permute(w_out, C, D, false, p_lat, true));
+    RAD_TRY(permute(b_out, 1, C, true, p_lat, true));
+    RAD_TRY(permute(bn_m, 1, C, true, p_lat, false));
+    RAD_TRY(permute(bn_v, 1, C, true, p_lat, false));
+    RAD_TRY(permute(w_ref, D, R, true, p_ref, false));
+    RAD_TRY(permute(w_cn, 1, F, true, p_txt, false));
+    RAD_TRY(permute(w_cp, D, F, true, p_txt, false));
+    RAD_TRY(permute(w_ti, D, D, true, p_t, false));
     meta_.set("transformer.radiance_layout", "1");
     meta_.set("transformer.text_taps", std::to_string(nt).c_str());
     RAD_INFO("%s: Ideogram 4.6, latent tokens to channel-first order, %lld text taps of %lld "
@@ -1539,10 +2080,14 @@ int Checkpoint::finish_kandinsky_sr() {
     const int64_t lat = geti("transformer.baked_latent_size", 128);
     const char* ps = meta_.get("transformer.patch_size");
     const double scaling = getf("vae.scaling_factor", 0.3611);
-    if (!in || !te || !mw || !mb || D <= 0 || D % 128 != 0 || C <= 0 || lat <= 0 || lat % 2 != 0 ||
-        in->shape.size() != 2 || in->shape[0] != D || in->shape[1] != 4 * C ||
-        te->shape.size() != 2 || mw->shape.size() != 2 || mw->shape[1] != te->shape[1] ||
-        mw->shape[0] != 2 * D || mb->numel() != 2 * D || !ps ||
+    if (!in || !te || !mw || !mb || D <= 0 || D > (1LL << 18) || D % 128 != 0 || C <= 0 ||
+        C > (1LL << 14) || lat <= 0 || lat > 4096 || lat % 2 != 0 || in->shape.size() != 2 ||
+        in->shape[0] != D || in->shape[1] != 4 * C || in->numel() != D * 4 * C ||
+        te->shape.size() != 2 || te->shape[0] <= 0 || te->shape[0] > (1LL << 16) ||
+        te->shape[1] <= 0 || te->shape[1] > (1LL << 18) ||
+        mw->shape.size() != 2 || mw->shape[1] != te->shape[1] ||
+        mw->shape[0] != 2 * D || mb->numel() != 2 * D ||
+        te->shape[0] > (1LL << 28) / (2 * D) || !ps ||
         std::string(ps).find("1 2 2") == std::string::npos ||
         geti("transformer.visual_cond", 0) != 0 || geti("transformer.baked_visual_modulation", 0) != 1) {
         RAD_ERR("%s: not the Kandinsky ImageSR 2.0 bundle served here (a baked-modulation "
@@ -1692,10 +2237,13 @@ int Checkpoint::finish_kandinsky6_sr() {
     SrcTensor* omb = find_t("transformer.out_layer.modulation.out_layer.bias");
     SrcTensor* ow = find_t("transformer.out_layer.out_layer.weight");
     SrcTensor* ob = find_t("transformer.out_layer.out_layer.bias");
-    if (D <= 0 || D % 2 || td <= 0 || C <= 0 || blocks <= 0 || n_grid < 2 || nfe < 1 || substeps < 1 ||
+    if (D <= 0 || D > (1LL << 16) || D % 2 || td <= 0 || td > (1LL << 16) || C <= 0 ||
+        C > (1LL << 14) || blocks <= 0 || blocks > 1024 || n_grid < 2 || n_grid > 1024 ||
+        nfe < 1 || nfe > 1024 || substeps < 1 || substeps > 4096 ||
         !(shift > 0) || !(eps > 0) || !(final_scale > 0 && final_scale <= 1) || !l1w || !l1b ||
         !l2w || !l2b || !pooled || !omw || !omb || !ow || !ob || l1w->numel() != td * D ||
-        l2w->numel() != td * td || pooled->numel() != td || omw->numel() != 2 * D * td ||
+        l1b->numel() != td || l2w->numel() != td * td || l2b->numel() != td ||
+        pooled->numel() != td || omw->numel() != 2 * D * td || omb->numel() != 2 * D ||
         ow->numel() != n_grid * C * D || ob->numel() != n_grid * C ||
         geti("transformer.out_visual_dim") != n_grid * C) {
         RAD_ERR("%s: not a distilled Kandinsky 6 Video SR bundle (a PiFlow transformer with "
@@ -2945,13 +3493,195 @@ int Checkpoint::open_u2net(bool torch) {
     return RAD_OK;
 }
 
+/* BEN2 Base (PramaLLC/BEN2's model.safetensors), the module names kept under ben2. but for what the
+ * plugin reads in another form:
+ *
+ *   ....attn.rpb                  Swin's relative_position_bias_table
+ *   ....patch_embed.proj.weight   the 4 x 4 patch convolution flattened, [embed, 48]
+ *   ....downsample.*              patch merging's norm and reduction in pixel_unshuffle's channel
+ *                                 order, the reduction with a zero bias
+ *   ....attention.N.{q,k,v}.*     MultiheadAttention's in_proj, split
+ *   in.weight, in.bias            ones and zeros, InstanceNorm's absent gain and bias
+ *   pos.<side>.{q,k}              multifieldcrossatt's sine positions over the whole view and over
+ *                                 its three pools, one row each, for either side served
+ *
+ * The sideout heads (training-only) and the relative position indices are dropped. ben2.side, the
+ * side the picture is resized to, is the 1024 the model was trained at (--set ben2.side=512). */
+static bool ben2_names(const std::vector<std::string>& names) {
+    bool a = false, b = false;
+    for (const std::string& n : names) {
+        a = a || n == "multifieldcrossatt.attention.0.in_proj_weight";
+        b = b || n == "insmask_head.0.weight";
+    }
+    return a && b;
+}
+
+int Checkpoint::open_ben2() {
+    RAD_TRY(load_single_file(false));
+    std::unordered_map<std::string, const SrcTensor*> src;
+    for (const SrcTensor& t : tensors_) src[t.name] = &t;
+    auto get = [&](const std::string& n, size_t rank) -> const SrcTensor* {
+        const auto it = src.find(n);
+        if (it != src.end() && it->second->shape.size() == rank && it->second->numel() > 0)
+            return it->second;
+        RAD_ERR("%s: %s is missing or not of rank %zu", path_.c_str(), n.c_str(), rank);
+        return nullptr;
+    };
+    const SrcTensor* patch = get("backbone.patch_embed.proj.weight", 4);
+    const SrcTensor* head = get("insmask_head.0.weight", 4);
+    if (!patch || !head) return RAD_E_FORMAT;
+    const int64_t embed = patch->shape[0], head_ch = head->shape[0], dim = head->shape[1];
+    int64_t depth[4] = {}, heads[4] = {}, table = 0;
+    for (int i = 0; i < 4; ++i) {
+        const std::string L = "backbone.layers." + std::to_string(i) + ".blocks.";
+        while (src.count(L + std::to_string(depth[i]) + ".norm1.weight")) ++depth[i];
+        const SrcTensor* t = get(L + "0.attn.relative_position_bias_table", 2);
+        if (!t) return RAD_E_FORMAT;
+        heads[i] = t->shape[1];
+        table = t->shape[0];
+    }
+    int64_t window = 1;
+    while ((2 * window - 1) * (2 * window - 1) < table) ++window;
+    if (patch->shape[1] != 3 || patch->shape[2] != 4 || patch->shape[3] != 4 || dim % 4 ||
+        (2 * window - 1) * (2 * window - 1) != table) {
+        RAD_ERR("%s: not a BEN2 over 4 x 4 RGB patches and square windows", path_.c_str());
+        return RAD_E_UNSUPPORTED;
+    }
+
+    std::vector<SrcTensor> out;
+    auto put = [&](const std::string& name, std::vector<int64_t> shape, std::vector<float> d) {
+        SrcTensor v;
+        v.name = "ben2." + name;
+        v.rad_dtype = RAD_F32;
+        v.shape = std::move(shape);
+        v.owned = std::move(d);
+        v.bytes = (int64_t)v.owned.size() * 4;
+        out.push_back(std::move(v));
+    };
+    for (const SrcTensor& t : tensors_) {
+        const std::string& n = t.name;
+        if (n.starts_with("sideout") || n.ends_with(".relative_position_index")) continue;
+        const size_t down = n.find(".downsample."), in = n.find(".in_proj_");
+        if (down == std::string::npos && in == std::string::npos) {
+            SrcTensor v = t;
+            const std::string rpb = "relative_position_bias_table";
+            v.name = "ben2." + (n.ends_with(rpb) ? n.substr(0, n.size() - rpb.size()) + "rpb" : n);
+            if (&t == patch) v.shape = { embed, 48 };
+            out.push_back(std::move(v));
+            continue;
+        }
+        std::vector<float> d((size_t)t.numel());
+        for (size_t i = 0; i < d.size(); ++i)
+            d[i] = rad_load_f32((const uint8_t*)t.data, t.rad_dtype, (int64_t)i);
+        if (in != std::string::npos) {
+            /* [3 dim, dim] and [3 dim], q then k then v. */
+            const std::string kind = n.substr(in + 9);
+            const size_t third = d.size() / 3;
+            std::vector<int64_t> shape = t.shape;
+            if (shape[0] != 3 * dim) {
+                RAD_ERR("%s: %s is not three projections of %lld", path_.c_str(), n.c_str(),
+                        (long long)dim);
+                return RAD_E_FORMAT;
+            }
+            shape[0] = dim;
+            for (size_t p = 0; p < 3; ++p)
+                put(n.substr(0, in + 1) + "qkv"[p] + "." + kind, shape,
+                    std::vector<float>(d.begin() + (ptrdiff_t)(p * third),
+                                       d.begin() + (ptrdiff_t)((p + 1) * third)));
+            continue;
+        }
+        /* Swin concatenates the 2 x 2 patches (0, 0), (1, 0), (0, 1), (1, 1) (row, column), a whole
+         * patch's channels each; pixel_unshuffle runs c, then row, then column. */
+        const int64_t K = t.shape.back(), c4 = K / 4, rows = t.numel() / K;
+        std::vector<float> o(d.size());
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t c = 0; c < c4; ++c)
+                for (int64_t i = 0; i < 2; ++i)
+                    for (int64_t j = 0; j < 2; ++j)
+                        o[(size_t)(r * K + (c * 2 + i) * 2 + j)] =
+                            d[(size_t)(r * K + (j * 2 + i) * c4 + c)];
+        put(n, t.shape, std::move(o));
+        if (n.ends_with(".reduction.weight"))
+            put(n.substr(0, n.size() - 6) + "bias", { rows }, std::vector<float>((size_t)rows, 0.0f));
+    }
+    put("in.weight", { dim }, std::vector<float>((size_t)dim, 1.0f));
+    put("in.bias", { dim }, std::vector<float>((size_t)dim, 0.0f));
+    /* PositionEmbeddingSine(dim / 2, normalize=True) over h x h, appended a row a position: the
+     * row's (sin, cos) pairs, then the column's. */
+    auto sine = [&](int64_t h, std::vector<float>* to) {
+        const int64_t half = dim / 2;
+        for (int64_t y = 0; y < h; ++y)
+            for (int64_t x = 0; x < h; ++x)
+                for (const int64_t at : { y, x })
+                    for (int64_t i = 0; i < half; ++i) {
+                        const double a = ((double)at + 0.5) / ((double)h + 1e-6) * 2.0 *
+                                         3.14159265358979323846 /
+                                         std::pow(10000.0, 2.0 * (double)(i / 2) / (double)half);
+                        to->push_back((float)(i % 2 ? std::cos(a) : std::sin(a)));
+                    }
+    };
+    for (const int64_t side : { 512, 1024 }) {
+        const std::string name = "pos." + std::to_string(side);
+        const int64_t h = side / 64;
+        std::vector<float> q, k;
+        sine(h, &q);
+        for (const int64_t p : { h, h / 4, h / 8 }) sine(p, &k);
+        const int64_t nq = (int64_t)q.size(), nk = (int64_t)k.size();
+        put(name + ".q", { 1, nq }, std::move(q));
+        put(name + ".k", { 1, nk }, std::move(k));
+    }
+    tensors_.clear();
+    index_.clear();
+    for (SrcTensor& v : out) {
+        index_.emplace(v.name, tensors_.size());
+        tensors_.push_back(std::move(v));
+    }
+    /* Owned payloads are placed: point at them. */
+    for (SrcTensor& v : tensors_)
+        if (!v.owned.empty()) v.data = v.owned.data();
+
+    meta_.arch = "ben2";
+    meta_.set("radiance.text", "none");
+    const size_t slash = path_.find_last_of('/');
+    meta_.name = slash == std::string::npos ? path_ : path_.substr(slash + 1);
+    meta_.kv("ben2.side", "1024");
+    meta_.kv("ben2.embed", std::to_string(embed));
+    meta_.kv("ben2.window", std::to_string(window));
+    meta_.kv("ben2.dim", std::to_string(dim));
+    meta_.kv("ben2.head", std::to_string(head_ch));
+    int64_t blocks = 0;
+    for (int i = 0; i < 4; ++i) {
+        meta_.kv("ben2.depth." + std::to_string(i), std::to_string(depth[i]));
+        meta_.kv("ben2.heads." + std::to_string(i), std::to_string(heads[i]));
+        blocks += depth[i];
+    }
+    {
+        RadModelMeta& m = meta_.m;
+        m.n_layers = blocks;
+        m.n_embd = embed;
+        m.n_head = m.n_head_kv = heads[0];
+        m.head_dim = embed / heads[0];
+        m.n_ff = 4 * embed;
+        m.n_vocab = 1;
+        m.n_ctx_train = 1024 * 1024;
+        m.rms_eps = 1e-5f;
+        m.rope_theta = 10000.0f;
+        m.rope_scale = 1.0f;
+    }
+    meta_.finish();
+    RAD_INFO("%s: BEN2, %lld Swin blocks from %lld channels at %lldx%lld windows, a decoder of "
+             "%lld", path_.c_str(), (long long)blocks, (long long)embed, (long long)window,
+             (long long)window, (long long)dim);
+    return RAD_OK;
+}
+
 /* SeedVR2 (ByteDance-Seed's one-step restorer) as ComfyUI-SeedVR2 ships its DiT: one safetensors of
- * E4M3 values without scales (seedvr2_ema_3b_fp8_e4m3fn.safetensors), the VAE
- * (ema_vae_fp16.safetensors) and the fixed positive prompt (pos_emb.pt) added beside it with
+ * E4M3 values without scales (seedvr2_ema_3b_fp8_e4m3fn.safetensors, seedvr2_ema_7b_fp8_e4m3fn) or
+ * of F16 (seedvr2_ema_7b_fp16), the VAE (ema_vae_fp16.safetensors) and the fixed positive prompt (pos_emb.pt) added beside it with
  * --add. The runner's constants become weights here, so the plugin issues no gather or schedule to
  * undo them:
  *
- *   blocks.N.ada.S.{attn,mlp}_{shift,scale,gate} and vid_out_ada.out_{shift,scale}: plus the
+ *   blocks.N.ada.S.{attn,mlp}_{shift,scale,gate} and 3B's vid_out_ada.out_{shift,scale}: plus the
  *       timestep embedding at the one step served, t = 1000 (emb_in over [sin | cos] of the
  *       sinusoid), as AdaSingle adds them, each step rounded to bf16 as the runner's bf16 model
  *       computes it; f32 holding bf16 values.
@@ -2960,13 +3690,19 @@ int Checkpoint::open_u2net(bool torch) {
  *       at the model's dtype, pairs interleaved as wan_rope reads them, then (1, 0): the pair a
  *       head's unrotated tail reads. Every block holds the same frequencies, so one table serves
  *       them.
+ *       7B rotates by a row's place along its window instead: linspace(-1, 1, L)[i] on an axis of
+ *       L rows, times pi linspace(1, 128, F). Row L (L - 1) / 2 + i holds it for L up to 128, and
+ *       a last row of (1, 0) pairs is the text's, which 7B leaves unrotated; [8257, 128 - 4 F].
+ *       The angles reach 402, where the release's rounded frequencies and a bf16 angle are off by
+ *       up to a radian, so they are computed here from the definition.
  *   vid_in.proj.weight: the patch's (dy, dx, c) columns moved to s2d3d's (c, dy, dx), and the
  *       last channel, the restoration condition's mask (always 1), folded into vid_in.proj.bias:
  *       K = 4 (2 C + 1) becomes 4 2 C.
  *   vid_out.proj.weight and bias: rows moved from (dy, dx, c) to d2s3d's (c, dy, dx) and negated,
  *       so the plugin adds the head's output to x_t (x0 = x_t - v).
  *
- * Each is an f32 tensor the recipe stores (data/recipes/seedvr2-3b-*.recipe).
+ * Each is an f32 tensor the recipe stores (data/recipes/seedvr2-*.recipe). 7B is a different network
+ * from 3B, told by its head, which has no vid_out_norm or vid_out_ada: seedvr2.dit_7b is set to 1.
  */
 static bool seedvr2_names(const std::vector<std::string>& names) {
     bool a = false, b = false, c = false;
@@ -3001,12 +3737,12 @@ int Checkpoint::open_seedvr2() {
     int64_t blocks = 0;
     while (find_t("blocks." + std::to_string(blocks) + ".attn.rope.rope.freqs")) ++blocks;
     const bool have = w_in && b_in && w_out && b_out && t_in && freqs && txt_in &&
-                      find_t("emb_in.proj_hid.weight") && find_t("emb_in.proj_out.weight") &&
-                      find_t("vid_out_ada.out_shift") && find_t("vid_out_ada.out_scale");
+                      find_t("emb_in.proj_hid.weight") && find_t("emb_in.proj_out.weight");
+    const bool dit_7b = !find_t("vid_out_ada.out_shift") && !find_t("vid_out_ada.out_scale");
     if (!have || w_in->shape.size() != 2 || w_out->shape.size() != 2 ||
         t_in->shape.size() != 2 || txt_in->shape.size() != 2) {
-        RAD_ERR("%s: not the SeedVR2 DiT served here (vid_in, txt_in, vid_out, emb_in, vid_out_ada "
-                "and the blocks' rotary frequencies)", path_.c_str());
+        RAD_ERR("%s: not the SeedVR2 DiT served here (vid_in, txt_in, vid_out, emb_in and the "
+                "blocks' rotary frequencies)", path_.c_str());
         return RAD_E_UNSUPPORTED;
     }
     const int64_t D = w_in->shape[0], P = w_in->shape[1] / 4, C = P / 2, td = t_in->shape[1];
@@ -3105,11 +3841,32 @@ int Checkpoint::open_seedvr2() {
                     }
                 }
     }
-    if (!modulate("vid_out_ada.out_shift", 0, 0) || !modulate("vid_out_ada.out_scale", 0, 1)) {
+    if (!dit_7b && (!modulate("vid_out_ada.out_shift", 0, 0) ||
+                    !modulate("vid_out_ada.out_scale", 0, 1))) {
         RAD_ERR("%s: vid_out_ada is not %lld wide", path_.c_str(), (long long)D);
         return RAD_E_FORMAT;
     }
-    {
+    if (dit_7b) {
+        if (F < 2 || F > 21) {
+            RAD_ERR("%s: vid_in.pos_emb.freqs has %lld entries (expected 2..21 for 7B)",
+                    path_.c_str(), (long long)F);
+            return RAD_E_FORMAT;
+        }
+        const int64_t W = 128 - 4 * F, rows = 128 * 129 / 2 + 1;
+        std::vector<float> table((size_t)(rows * W));
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t j = 0; j < W; j += 2) table[(size_t)(r * W + j)] = 1.0f;
+        for (int64_t L = 1; L <= 128; ++L)
+            for (int64_t i = 0; i < L; ++i)
+                for (int64_t j = 0; j < F; ++j) {
+                    const double at = L == 1 ? -1.0 : -1.0 + 2.0 * (double)i / (double)(L - 1);
+                    const double a = at * M_PI * (1.0 + 127.0 * (double)j / (double)(F - 1));
+                    const int64_t k = (L * (L - 1) / 2 + i) * W + 2 * j;
+                    table[(size_t)k] = (float)std::cos(a);
+                    table[(size_t)(k + 1)] = (float)std::sin(a);
+                }
+        owned("rope.table", { rows, W }, std::move(table));
+    } else {
         const std::vector<float> f = f32(freqs);
         const int64_t W = 2 * F + 2;
         std::vector<float> table((size_t)(128 * W));
@@ -3169,6 +3926,7 @@ int Checkpoint::open_seedvr2() {
     meta_.set("radiance.text", "none");
     meta_.set("seedvr2.mm_layers", std::to_string(mm_layers));
     meta_.set("seedvr2.text_width", std::to_string(text_width));
+    if (dit_7b) meta_.set("seedvr2.dit_7b", "1");
     const size_t slash = path_.find_last_of('/');
     meta_.name = slash == std::string::npos ? path_ : path_.substr(slash + 1);
     {
@@ -3329,6 +4087,7 @@ int Checkpoint::open_safetensors(const std::string& path) {
             for (const auto& t : probe.tensors()) names.push_back(t.name);
             if (dat_names(names)) return open_dat(false);
             if (u2net_names(names)) return open_u2net(false);
+            if (ben2_names(names)) return open_ben2();
             if (seedvr2_names(names)) return open_seedvr2();
             if (esrgan_names(names)) return open_esrgan(false);
             if (realplksr_names(names)) return open_realplksr(false);
@@ -3383,8 +4142,8 @@ int Checkpoint::open_safetensors(const std::string& path) {
             }
             if (!j.is_object()) return RAD_E_FORMAT;
             flatten_json(j, entry.second, &meta_);
-            const char* role = !std::strcmp(entry.second, "pooling") ? "embedding" : "rerank";
-            if (meta_.has("retrieval.type") && std::strcmp(meta_.get("retrieval.type"), role)) {
+            const char* role = std::strcmp(entry.second, "pooling") == 0 ? "embedding" : "rerank";
+            if (meta_.has("retrieval.type") && std::strcmp(meta_.get("retrieval.type"), role) != 0) {
                 RAD_ERR("%s: conflicting retrieval modules", md.c_str());
                 return RAD_E_FORMAT;
             }
@@ -3392,10 +4151,10 @@ int Checkpoint::open_safetensors(const std::string& path) {
         }
     }
     if (!meta_dir_.empty() && !path_exists(dir_ + "/tokenizer.json")) tok_dir_ = meta_dir_;
-    /* Qwen4-35B-A3B ships its tokenizer as tiktoken plus a Python encoder; the tokenizer.json,
-     * special tokens and Jinja template the engine reads are in tokenizer-compat/ (from zihaomu's
-     * import in Radiance PR #802). A tokenizer.json beside the weights still wins. */
-    if (const char* type = meta_.get("model_type"); type && std::strcmp(type, "qwen4_moe") == 0) {
+    /* Some releases ship a tiktoken tokenizer plus Python encoder alongside a tokenizer-compat/
+     * directory carrying tokenizer.json, special tokens and Jinja template. Any model laid out
+     * that way is read the same; a tokenizer.json beside the weights still wins. */
+    if (meta_.get("model_type")) {
         const std::string compat = tok_dir() + "/tokenizer-compat";
         if (!path_exists(tok_dir() + "/tokenizer.json") && path_exists(compat + "/tokenizer.json"))
             tok_dir_ = compat;
@@ -3692,9 +4451,14 @@ int Checkpoint::regroup_inkling_static_w() {
                             src + (size_t)(((k - 1 - j) * C + c) * el), (size_t)el);
         const std::string old = t.name;
         const std::string neu = old.substr(0, old.size() - sfx.size()) + ".weight";
+        if (index_.count(neu)) return RAD_E_FORMAT;
         index_.erase(old);
         index_.emplace(neu, (size_t)(&t - tensors_.data()));
-        index_shard_.emplace(neu, index_shard_[old]);
+        if (auto sit = index_shard_.find(old); sit != index_shard_.end()) {
+            const size_t sh = sit->second;
+            index_shard_.erase(sit);
+            index_shard_.emplace(neu, sh);
+        }
         t.name = neu;
         t.shape = { C, 1, k };
         t.data = out.get();
@@ -3853,9 +4617,16 @@ void Checkpoint::detect_import() {
                 const std::string gs = qc(w + "group_size");
                 const long long gn = gs.empty() ? 0 : std::atoll(gs.c_str());
                 const std::string ao = qc(w + "actorder");
-                if (qc("format") != "pack-quantized")
+                /* A mixed-precision release (Hy4.1-flash-INT4) states 8-bit float activations beside
+                 * its int4 weights: the runtime's own quantiser writes those, and they do not
+                 * change what a stored code means. */
+                const std::string ia = "config_groups." + g + ".input_activations.";
+                const bool act_fp8 = qc("format") == "mixed-precision" &&
+                                     qc(ia + "num_bits") == "8" && qc(ia + "type") == "float" &&
+                                     qc(ia + "dynamic") == "1";
+                if (qc("format") != "pack-quantized" && qc("format") != "mixed-precision")
                     why = "its format is '" + qc("format") + "', and an int4 group is read only "
-                          "in a pack-quantized config";
+                          "in a pack-quantized or mixed-precision config";
                 else if (ao == "group" || ao == "dynamic")
                     why = "config group '" + g + "' has act-order '" + ao + "', which reorders "
                           "the columns' groups through weight_g_idx; the int4 GEMMs read groups "
@@ -3865,9 +4636,10 @@ void Checkpoint::detect_import() {
                          (qc(w + "symmetric") != "1" && qc(w + "symmetric") != "0") ||
                          qc(w + "strategy") != "group" || qc(w + "dynamic") != "0" || gn <= 0 ||
                          (!ao.empty() && ao != "static" && ao != "weight") ||
-                         any_under("config_groups." + g + ".input_activations."))
+                         (any_under(ia) && !act_fp8))
                     why = "config group '" + g + "' is not 4-bit int weights in groups, packed, "
-                          "with unquantised activations, which is the one this reads";
+                          "with unquantised activations (or dynamic 8-bit float ones in a "
+                          "mixed-precision config), which is the one this reads";
                 else if (group && gn != group)
                     why = "its config groups state different group sizes";
                 else
@@ -3878,7 +4650,9 @@ void Checkpoint::detect_import() {
                 why = "config group '" + g + "' is in the format '" + f + "'";
             }
         }
-        if (why.empty() && n_int4 && (n_nvfp4 || n_fp8))
+        /* Symmetric int4 beside float-quantized FP8 is one release's two forms: a weight with
+         * `_packed` codes is int4 (import_piece), any other reads by the FP8 path. */
+        if (why.empty() && n_int4 && (n_nvfp4 || (n_fp8 && (n_asym || qc("format") != "mixed-precision"))))
             why = "it mixes pack-quantized int4 groups with float ones";
         if (why.empty() && n_asym && n_asym != n_int4)
             why = "it mixes symmetric and asymmetric int4 groups";
@@ -4236,9 +5010,12 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
             return refuse(RAD_E_FORMAT, "'" + qw->name + "' lacks an int32 " +
                                         (i5 ? "qweight_hi, qzeros_hi, " : "") +
                                         "qzeros and an f16 scales beside it");
-        const int64_t K = qw->shape[0], N = qw->shape[1] * 8, G = sc->shape[0];
-        if (N % 32 || K % 128 || G * 128 != K || sc->shape[1] != N || qz->shape[0] != G ||
-            qz->shape[1] != N / 8 ||
+        int64_t N = 0;
+        const int64_t K = qw->shape[0], G = sc->shape[0];
+        if (K <= 0 || qw->shape[1] <= 0 || G <= 0 ||
+            __builtin_mul_overflow(qw->shape[1], (int64_t)8, &N) || N <= 0 ||
+            N % 32 || K % 128 || G > INT64_MAX / 128 || G * 128 != K || sc->shape[1] != N ||
+            qz->shape[0] != G || qz->shape[1] != N / 8 ||
             (i5 && (hi->shape[0] != K || hi->shape[1] != N / 32 || qzh->shape[0] != G ||
                     qzh->shape[1] != N / 32)))
             return refuse(RAD_E_SHAPE, "'" + qw->name + "' planes do not fit a [" +
@@ -4350,10 +5127,35 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
 
     if (im == Import::CtInt4) {
         std::string base;
-        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
         const SrcTensor* pk = find(name + "_packed");
         if (!pk) return RAD_E_NOTFOUND;
         const SrcTensor* sc = find(name + "_scale");
+        /* Stacked experts, `X.experts.<proj>_packed` int32 [E, N, K/8] beside `_scale` float
+         * [E, N, K/group]: every expert is a symmetric matrix of the 2-D form below. The stack is
+         * registered whole and read one expert at a time (import_expert). */
+        if (pk->shape.size() == 3) {
+            const std::string what = "'" + pk->name + "'";
+            const int64_t X = pk->shape[0], N = pk->shape[1], K = pk->shape[2] * 8;
+            if (pk->rad_dtype != RAD_I32 || ct_asym_ || find(name + "_zero_point"))
+                return refuse(RAD_E_FORMAT, what + " is not a stack of symmetric int32 [E, N, K/8] "
+                                                   "codes");
+            if (X <= 0 || N <= 0 || K <= 0 || K % ct_group_)
+                return refuse(RAD_E_SHAPE, what + " has " + std::to_string(K) + " columns, not "
+                                           "whole groups of " + std::to_string(ct_group_));
+            if (!sc || sc->shape.size() != 3 || sc->shape[0] != X || sc->shape[1] != N ||
+                sc->shape[2] != K / ct_group_ || !is_float_dt(sc->rad_dtype))
+                return refuse(RAD_E_FORMAT, what + " has no float [" + std::to_string(X) + ", " +
+                                            std::to_string(N) + ", " +
+                                            std::to_string(K / ct_group_) + "] '" + name +
+                                            "_scale' beside it");
+            SrcTensor c = *pk;
+            c.rad_dtype = RAD_I4;
+            c.shape = { X, N, K };
+            c.ct_group = ct_group_;
+            c.ct_zero = nullptr;
+            return commit(push_view(std::move(c)), sc);
+        }
+        if (!weight_base(name, &base)) return RAD_E_NOTFOUND;
         const SrcTensor* zp = find(name + "_zero_point");
         const std::string what = "'" + pk->name + "'";
         if (pk->rad_dtype != RAD_I32 || pk->shape.size() != 2)
@@ -4364,8 +5166,10 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
         if (!zp && ct_asym_)
             return refuse(RAD_E_FORMAT, what + " has no '" + name + "_zero_point' beside it, "
                                        "which its asymmetric config states");
-        const int64_t N = pk->shape[0], K = pk->shape[1] * 8;
-        if (K % ct_group_)
+        int64_t K = 0;
+        const int64_t N = pk->shape[0];
+        if (N <= 0 || pk->shape[1] <= 0 || ct_group_ <= 0 ||
+            __builtin_mul_overflow(pk->shape[1], (int64_t)8, &K) || K <= 0 || K % ct_group_)
             return refuse(RAD_E_SHAPE, what + " has " + std::to_string(K) + " columns, not whole "
                                        "groups of " + std::to_string(ct_group_));
         if (!sc || sc->shape.size() != 2 || sc->shape[0] != N || sc->shape[1] != K / ct_group_ ||
@@ -4470,17 +5274,24 @@ int Checkpoint::import_piece(const std::string& name, const SrcTensor** codes,
     if (!qz || qz->rad_dtype != RAD_I32 || qz->shape.size() != 2)
         return refuse(RAD_E_FORMAT, what + " has no int32 '" + base + ".qzeros' beside it");
     const int64_t N = qw->shape[1];
-    const int64_t bits = N > 0 && (qz->shape[1] * 32) % N == 0 ? qz->shape[1] * 32 / N : 0;
+    int64_t qz_bits = 0;
+    const int64_t bits = N > 0 && qz->shape[1] > 0 &&
+                         !__builtin_mul_overflow(qz->shape[1], (int64_t)32, &qz_bits) &&
+                         qz_bits % N == 0 ? qz_bits / N : 0;
     if (bits != 4 && bits != 8)
         return refuse(RAD_E_UNSUPPORTED, what + " packs " + std::to_string(bits) + "-bit codes "
                                          "(from its qzeros' width); 4 and 8 are read");
-    const int64_t K = qw->shape[0] * 32 / bits;
+    int64_t K = 0;
+    if (qw->shape[0] <= 0 || __builtin_mul_overflow(qw->shape[0], (int64_t)(32 / bits), &K) ||
+        K <= 0)
+        return refuse(RAD_E_SHAPE, what + " has invalid row extent " +
+                                   std::to_string(qw->shape[0]));
     const int64_t G = sc->shape[0];
     if (sc->shape[1] != N || G <= 0 || K % G)
         return refuse(RAD_E_SHAPE, "'" + sc->name + "' is not a [groups, " + std::to_string(N) +
                                    "] scale tensor for " + std::to_string(K) + " columns");
     const int64_t group = K / G;
-    if (K % 128 || group % 128)
+    if (group <= 0 || K % 128 || group % 128)
         return refuse(RAD_E_UNSUPPORTED, what + " has groups of " + std::to_string(group) +
                                          " columns; the imported form scales a 128 of K, so the "
                                          "group must be a multiple of 128");
@@ -4516,6 +5327,21 @@ int Checkpoint::import_expert(const std::string& name, int index, const SrcTenso
         return rc;
     };
     if (level) *level = nullptr;
+    if (imports_at(name) == Import::CtInt4) {
+        const SrcTensor *C = nullptr, *S = nullptr;
+        std::string w;
+        const int rc = import_piece(name, &C, &S, &w);
+        if (rc != RAD_OK) return refuse(rc, w);
+        if (C->shape.size() != 3) return RAD_E_NOTFOUND;
+        const SrcTensor* ce = slice(*C, index, name.c_str());
+        const SrcTensor* se = slice(*S, index, name.c_str());
+        if (!ce || !se)
+            return refuse(RAD_E_SHAPE, "expert " + std::to_string(index) + " of '" + name +
+                                       "' cannot be sliced");
+        *codes = ce;
+        *scale = se;
+        return RAD_OK;
+    }
     if (imports_at(name) != Import::PerTensor) return RAD_E_NOTFOUND;
     const auto form = per_tensor_form_.find(name);
     if (form == per_tensor_form_.end()) return RAD_E_NOTFOUND;
@@ -4618,11 +5444,10 @@ int Checkpoint::add_draft(const std::string& dir, const std::string& prefix) {
         kind_ = SafeT;
         path_ = dir;
     }
-    if (kind_ != SafeT) {
-        RAD_ERR("a drafter is merged into a safetensors target's namespace; %s is not one",
-                path_.c_str());
-        return RAD_E_UNSUPPORTED;
-    }
+    /* A GGUF target takes the drafter as a safetensors one does: the drafter's shards join the
+     * namespace under `prefix` beside the GGUF's tensors, each read by its own dtype (ckpt_resolve
+     * looks at the tensor, not at the checkpoint's format), and its config.json keys join the
+     * GGUF's metadata under `prefix`. The target's tensors and keys are left as they are. */
     const std::string mprefix = prefix.empty() || prefix.back() != '.'
                                 ? prefix : prefix.substr(0, prefix.size() - 1);
     /* Inkling 2 ships its own DSpark drafter inside the release: `mtp.safetensors` beside the
@@ -4997,6 +5822,11 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                     *scale *= rad_load_f32(p.al->data, p.al->dtype, 0) / (float)r;
                 else if (has_file_alpha)
                     *scale *= (float)(file_alpha / (double)r);
+                if (!std::isfinite(*scale)) {
+                    RAD_ERR("lora: module %s: non-finite f32 scale at rank %lld (strength %g)",
+                            p.module.c_str(), (long long)r, strength);
+                    return RAD_E_FORMAT;
+                }
                 return RAD_OK;
             }
             /* The module as the runtime loader names it: the first base_model.model. removed. */
@@ -5145,9 +5975,11 @@ int Checkpoint::add_lora(const std::string& path, double strength,
                         B.shape[1] != A.shape[0] || A.shape[0] / E > 64) {
                         RAD_ERR("lora: '%s' [a %lld x %lld, b %lld x %lld] is not an expert-stacked "
                                 "pair for '%s' [%lld x %lld x %lld] (a [E r, K], b [N, E r])",
-                                p.module.c_str(), (long long)A.shape[0],
+                                p.module.c_str(),
+                                A.shape.empty() ? 0LL : (long long)A.shape[0],
                                 A.shape.size() > 1 ? (long long)A.shape[1] : 0LL,
-                                (long long)B.shape[0], B.shape.size() > 1 ? (long long)B.shape[1] : 0LL,
+                                B.shape.empty() ? 0LL : (long long)B.shape[0],
+                                B.shape.size() > 1 ? (long long)B.shape[1] : 0LL,
                                 X->name.c_str(), (long long)E, (long long)N, (long long)K);
                         return RAD_E_FORMAT;
                     }
@@ -5341,6 +6173,7 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
     v.bytes     = st.bytes / n;
     v.data      = (const uint8_t*)st.data + (size_t)index * (size_t)v.bytes;
     v.convrot_group = st.convrot_group;
+    v.ct_group  = st.ct_group;   /* one expert of a stacked CT-INT4 tensor is a CT-INT4 matrix */
     if (!st.loras.empty()) {
         v.loras = st.loras;
         const int64_t stride =
@@ -5363,16 +6196,22 @@ const SrcTensor* Checkpoint::slice(const SrcTensor& st, int index, const char* d
 }
 
 const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, const char* declared) {
-    if (st.shape.empty() || st.rad_dtype == RAD_DT_INVALID || st.gptq_bits || st.ct_group ||
-        st.pbits) {
+    /* A GGUF block tensor's row is whole blocks along its last dimension (llama.cpp quantises a
+     * row at a time), so its rows are byte ranges like a plain tensor's. */
+    const bool blocks = st.rad_dtype == RAD_DT_INVALID && st.ggml && gguf_dtype(st.ggml) &&
+                        gguf_dtype(st.ggml)->blck > 0 && st.shape.size() >= 2 &&
+                        st.shape.back() % gguf_dtype(st.ggml)->blck == 0;
+    if (st.shape.empty() || (st.rad_dtype == RAD_DT_INVALID && !blocks) || st.gptq_bits ||
+        st.ct_group || st.pbits) {
         RAD_ERR("'%s' asks for rows of '%s', which is not a plainly stored tensor of rows",
                 declared, st.name.c_str());
         return nullptr;
     }
     const int64_t total = st.shape[0];
-    if (r0 < 0 || n <= 0 || r0 + n > total || !st.data || st.bytes % total != 0) {
-        RAD_ERR("'%s' asks for rows [%lld, %lld) of '%s', which holds %lld", declared,
-                (long long)r0, (long long)(r0 + n), st.name.c_str(), (long long)total);
+    if (total <= 0 || r0 < 0 || n <= 0 || r0 > total || n > total - r0 || !st.data ||
+        st.bytes % total != 0) {
+        RAD_ERR("'%s' asks for %lld row(s) from %lld of '%s', which holds %lld", declared,
+                (long long)n, (long long)r0, st.name.c_str(), (long long)total);
         return nullptr;
     }
     const int64_t rb = st.bytes / total;
@@ -5387,7 +6226,10 @@ const SrcTensor* Checkpoint::rows(const SrcTensor& st, int64_t r0, int64_t n, co
     v.convrot_group = st.convrot_group;
     if (!st.loras.empty()) {
         v.loras = st.loras;
-        for (LoraPatch& lp : v.loras) lp.b_row_off += r0;
+        for (LoraPatch& lp : v.loras) {
+            if (lp.n_expert > 0 && lp.expert_rows > 0) lp.expert += r0;
+            else lp.b_row_off += r0;
+        }
     }
     sliced_.push_back(std::move(v));
     return &sliced_.back();
@@ -5401,10 +6243,6 @@ const SrcTensor* Checkpoint::with_convrot(const SrcTensor& st, int32_t group) {
 }
 
 /* ================================================================== logical weights */
-
-namespace {
-
-}  /* namespace */
 
 std::string ckpt_tensor_of(const SrcTensor& t) {
     const size_t br = t.name.size() && t.name.back() == ']' ? t.name.rfind('[') : std::string::npos;
@@ -5648,14 +6486,13 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
     const bool ema = m.mode == RAD_MAP_EMA;
     const bool mul = m.mode == RAD_MAP_MUL;
     const SrcTensor* a = ck.find(m.src[0]);
-    const SrcTensor* u = ema ? ck.find(m.src[1]) : mul ? ck.find(m.src[1]) : nullptr;
+    const SrcTensor* u = (ema || mul) ? ck.find(m.src[1]) : nullptr;
     if (!a || ((ema || mul) && !u)) {
         if (optional && !a && !u) return refuse(RAD_E_NOTFOUND, "none of its tensors is there");
         return refuse(RAD_E_NOTFOUND, std::string("it needs checkpoint tensor") +
-                                      (ema ? "s '" + std::string(m.src[0]) + "' and '" +
-                                                 m.src[1] + "'" : mul ? "s '" + std::string(m.src[0]) +
-                                                 "' and '" + m.src[1] + "'" : " '" + std::string(m.src[0]) +
-                                                                  "'") +
+                                      ((ema || mul) ? "s '" + std::string(m.src[0]) + "' and '" +
+                                                          m.src[1] + "'"
+                                                    : " '" + std::string(m.src[0]) + "'") +
                                       ", not all in " + ck.path());
     }
     /* A transposed expert table is one sub-tensor of a stack, transposed. A stack kept as a
@@ -5690,10 +6527,8 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
         if (a->shape.size() != u->shape.size() || a->shape != u->shape)
             return refuse(RAD_E_SHAPE, "'" + a->name + "' and '" + u->name +
                                        "' are not the same shape to multiply");
-        int64_t n = 1;
-        for (int64_t x : a->shape) n *= x;
         std::vector<float> b((size_t)n);
-        if (piece_f32(*a, 0, n, src.data()) < 0 || piece_f32(*u, 0, n, b.data()) < 0)
+        if (piece_f32(*u, 0, n, b.data()) < 0)
             return refuse(RAD_E_FORMAT, "a gain factor of '" + out->name + "' cannot be read as f32");
         for (int64_t i = 0; i < n; ++i) src[(size_t)i] *= b[(size_t)i];
         out->rank = 1;
@@ -5824,8 +6659,8 @@ static int resolve_derived(Checkpoint& ck, const std::vector<const RadNameMap*>&
 
 static bool ggml_plane_encoding(uint32_t ggml_type, RadEncoding* e) {
     if (ggml_type != lq::ggml::GGML_TYPE_Q8_0 && ggml_type != lq::ggml::GGML_TYPE_Q4_K &&
-        ggml_type != lq::ggml::GGML_TYPE_Q6_K && ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS &&
-        ggml_type != lq::ggml::GGML_TYPE_Q5_1)
+        ggml_type != lq::ggml::GGML_TYPE_Q5_K && ggml_type != lq::ggml::GGML_TYPE_Q6_K &&
+        ggml_type != lq::ggml::GGML_TYPE_IQ2_XXS && ggml_type != lq::ggml::GGML_TYPE_Q5_1)
         return false;
     const lq::ggml::PlaneKind* pk = lq::ggml::plane_kind(ggml_type);
     if (!pk) return false;
@@ -5842,7 +6677,10 @@ static void ggml_plane_row(uint32_t ggml_type, const RadEncoding& enc,
     lq::ggml::write_shared(pk->type, enc, shared);
 }
 
-/* RAD_MAP_PAD: zero-pads plain unscaled src[0] at the tail of concat_dim up to src_rows[0]. */
+/* RAD_MAP_PAD: zero-pads plain unscaled src[0] at the tail of concat_dim up to src_rows[0]. A GGUF
+ * block tensor of a type rad-convert imports as its planes is padded with zero blocks (every byte
+ * 0: d, and any min, 0, so each value is exactly 0), along its rows or, in whole blocks, along its
+ * last dimension; its blocks are never decoded or re-quantised. */
 static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptWeight* out,
                        std::string* why) {
     auto refuse = [&](int rc, std::string msg) {
@@ -5867,13 +6705,18 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
     const SrcTensor* ic = nullptr;
     const SrcTensor* is = nullptr;
     std::string iwhy;
-    if (a->rad_dtype == RAD_DT_INVALID || a->gptq_bits || a->ct_group || a->pbits ||
+    RadEncoding genc{};
+    const bool gblocks = a->rad_dtype == RAD_DT_INVALID && a->ggml &&
+                         (ggml_plane_encoding(a->ggml, &genc) || gguf_dtype(a->ggml) != nullptr) &&
+                         a->loras.empty();
+    if ((a->rad_dtype == RAD_DT_INVALID && !gblocks) || a->gptq_bits || a->ct_group || a->pbits ||
         ck.import_piece(a->name, &ic, &is, &iwhy) != RAD_E_NOTFOUND ||
         ck.find(a->name + "_scale_inv") || ck.find(a->name + "_scale") ||
         a->rad_dtype == RAD_F8E4M3 || a->rad_dtype == RAD_F8E5M2 ||
-        rad_dtype_bits(a->rad_dtype) < 8) {
+        (!gblocks && rad_dtype_bits(a->rad_dtype) < 8)) {
         return refuse(RAD_E_UNSUPPORTED, "'" + a->name + "' is not a plain unscaled tensor; "
-                                         "RAD_MAP_PAD pads plain >= 8-bit tensors only");
+                                         "RAD_MAP_PAD pads plain >= 8-bit tensors and the GGUF "
+                                         "block types rad-convert imports");
     }
     const size_t rank = a->shape.size();
     if (rank < 1 || rank > RAD_MAX_RANK)
@@ -5888,6 +6731,18 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
         return refuse(RAD_E_SHAPE, "pad target " + std::to_string(target) + " along dim " +
                                    std::to_string(d) + " is smaller than '" + a->name + "' (" +
                                    std::to_string(a->shape[(size_t)d]) + ")");
+    if (gblocks) {
+        /* Blocks run along the last dimension: padding it adds whole blocks a row, padding any
+         * other adds whole rows of them. */
+        const int64_t blk = gguf_dtype(a->ggml)->blck;
+        if (rank < 2 || a->shape.back() % blk ||
+            ((size_t)d == rank - 1 && (target - a->shape[(size_t)d]) % blk))
+            return refuse(RAD_E_SHAPE, "'" + a->name + "' is GGUF " + gguf_dtype(a->ggml)->name +
+                                       ", whose blocks cover " + std::to_string(blk) +
+                                       " values; padding its last dimension from " +
+                                       std::to_string(a->shape.back()) + " to " +
+                                       std::to_string(target) + " would cut a block");
+    }
     out->rank = (uint32_t)rank;
     for (size_t i = 0; i < rank; ++i) out->shape[i] = a->shape[i];
     out->shape[(size_t)d] = target;
@@ -5895,9 +6750,17 @@ static int resolve_pad(Checkpoint& ck, const RadNameMap& m, bool optional, CkptW
     out->pieces.assign(1, a);
     out->scales.assign(1, nullptr);
     out->concat_dim = d;
+    out->padded = true;
+    if (gblocks) {
+        out->enc = genc;
+        out->imported = true;
+        out->ggml_blocks = true;
+        out->why = "it is GGUF " + std::string(gguf_dtype(a->ggml)->name) + " zero-padded, which "
+                   "rad-convert imports as its planes -- serve the container it writes";
+        return RAD_OK;
+    }
     out->enc = rad_enc_plain(a->rad_dtype);
     out->trivial = true;
-    out->padded = true;
     return RAD_OK;
 }
 
@@ -6035,7 +6898,9 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
             const SrcTensor *ic = nullptr, *is = nullptr;
             std::string iw;
             const int ir = ck.import_piece(s1.name, &ic, &is, &iw);
-            if (ir == RAD_OK && ck.imports_at(s1.name) == Checkpoint::Import::PerTensor) {
+            const bool ct_stack = ir == RAD_OK && ic->ct_group && ic->shape.size() == 3;
+            if (ir == RAD_OK &&
+                (ct_stack || ck.imports_at(s1.name) == Checkpoint::Import::PerTensor)) {
                 /* A stack of experts is read one expert at a time: the map names the index. */
                 if (s1.index < 0)
                     return refuse(RAD_E_SHAPE, "it is the stacked experts '" + std::string(s1.name) +
@@ -6190,14 +7055,24 @@ int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, b
     if (dt == RAD_DT_INVALID) {
         out->why = std::string("'") + p0.name + "' is a GGUF " +
                    (gguf_dtype(p0.ggml) ? gguf_dtype(p0.ggml)->name : "block") + " tensor";
-        /* Q8_0, Q4_K and Q6_K become their planes when every piece is of that type and they join
-         * along rows, so each row of the weight is one source row of blocks. rad-convert imports
-         * them; the loader refuses them, since the blocks interleave what the planes hold apart. */
+        /* Q8_0, Q5_1, Q4_K, Q5_K, Q6_K and IQ2_XXS become their planes when every piece is of
+         * that type and they join along rows, so each row of the weight is one source row of
+         * blocks. rad-convert imports them; the loader refuses them, since the blocks interleave
+         * what the planes hold apart. */
         bool one_type = true;
         for (const SrcTensor* pk : out->pieces) one_type = one_type && pk->ggml == p0.ggml;
         RadEncoding enc;
         if (!one_type) {
             out->why = "its GGUF pieces are of different block types";
+        } else if (p0.ggml == lq::ggml::TYPE_Q2_0 && out->cols > 0 && out->cols % 128 == 0 &&
+                   (out->pieces.size() == 1 || (d == 0 && out->rank == 2))) {
+            /* prism-ml's ternary weights. Rows of whole blocks, so gate|up and qkv|z join. */
+            set_enc("affine", RAD_U2, RAD_BF16, 1, 128);
+            rad_enc_add_table(&out->enc, "table", RAD_I8, 1, 4);
+            out->imported = true;
+            out->ggml_blocks = true;
+            out->why = "it is a GGUF q2_0 tensor, which rad-convert imports as two-bit codes, their "
+                       "table and a bf16 scale per 128 -- serve the container it writes";
         } else if (ggml_plane_encoding(p0.ggml, &enc)) {
             if (out->pieces.size() > 1 && (d != 0 || out->rank < 2)) {
                 out->why = "its GGUF pieces are joined along a column, across their blocks";
@@ -6626,14 +7501,16 @@ int piece_f32(const SrcTensor& t, int64_t e, int64_t n, float* out) {
     switch (t.rad_dtype) {
         case RAD_F32:
             if (n <= 0) return RAD_OK;
-            std::memcpy(out, (const float*)t.data + e, (size_t)n * 4);
+            std::memcpy(out, p + e * 4, (size_t)n * 4);
             break;
         case RAD_BF16: {
-            /* bf16 is the top half of an f32: a shift in a loop the compiler vectorises (the
-             * per-element switch below does not). Most checkpoints are mostly bf16. */
-            const uint16_t* q = (const uint16_t*)t.data + e;
+            /* bf16 is the top half of an f32; read via byte pointer + memcpy so unaligned
+             * safetensors data sections stay free of alignment UB while still vectorising. */
+            const uint8_t* q = p + e * 2;
             for (int64_t i = 0; i < n; ++i) {
-                const uint32_t u = (uint32_t)q[i] << 16;
+                uint16_t h = 0;
+                std::memcpy(&h, q + i * 2, 2);
+                const uint32_t u = (uint32_t)h << 16;
                 std::memcpy(out + i, &u, 4);
             }
             break;
@@ -6754,6 +7631,42 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
         return rc;
     };
     if (r0 < 0 || nr < 0 || r0 > w.rows || nr > w.rows - r0) return refuse(RAD_E_SHAPE, "rows out of range");
+    if (w.full) {
+        const CkptWeight& f = *w.full;
+        const int64_t kept = w.keep_dim == 0 ? w.rows : w.cols, whole = w.keep_dim == 0 ? f.rows : f.cols;
+        if (!w.keep || (int64_t)w.keep->size() != kept)
+            return refuse(RAD_E_STATE, "'" + w.name + "' is narrowed and nothing says to which units");
+        const int32_t* k = w.keep->data();
+        for (int64_t i = 0; i < kept; ++i)
+            if (k[i] < -1 || k[i] >= whole)
+                return refuse(RAD_E_SHAPE, "'" + w.name + "' does not hold the units it is narrowed to");
+        if (w.keep_dim == 0) {
+            for (int64_t i = r0; i < r0 + nr;) {      /* one read a run of neighbours */
+                int64_t n = 1;
+                if (k[i] < 0) {
+                    std::memset(out + (i - r0) * w.cols, 0, (size_t)w.cols * sizeof(float));
+                    ++i;
+                    continue;
+                }
+                while (i + n < r0 + nr && k[i + n] == k[i] + n) ++n;
+                const int rc = ckpt_rows_f32(f, k[i], n, out + (i - r0) * w.cols, why);
+                if (rc != RAD_OK) return rc;
+                i += n;
+            }
+            return RAD_OK;
+        }
+        constexpr int64_t kStep = 256;
+        std::vector<float> buf((size_t)(std::min(nr, kStep) * f.cols));
+        for (int64_t r = 0; r < nr; r += kStep) {
+            const int64_t n = std::min(kStep, nr - r);
+            const int rc = ckpt_rows_f32(f, r0 + r, n, buf.data(), why);
+            if (rc != RAD_OK) return rc;
+            for (int64_t i = 0; i < n; ++i)
+                for (int64_t c = 0; c < kept; ++c)
+                    out[(r + i) * kept + c] = k[c] < 0 ? 0.0f : buf[(size_t)(i * f.cols + k[c])];
+        }
+        return RAD_OK;
+    }
     /* A rotated weight's codes are in the rotated basis; its f32 value needs the container's tables
      * to decode, and nothing re-quantises it. */
     if (w.paro)
@@ -6896,6 +7809,23 @@ int ckpt_rows_f32(const CkptWeight& w, int64_t r0, int64_t nr, float* out, std::
     return RAD_OK;
 }
 
+int ckpt_narrow(CkptWeight* w, int dim, int64_t n, std::string* why) {
+    if (!w || w->full || w->rank != 2 || dim < 0 || dim > 1 || n <= 0 || n > w->shape[dim]) {
+        if (why) *why = "'" + (w ? w->name : std::string()) + "' cannot be narrowed to " +
+                        std::to_string(n) + (dim ? " columns" : " rows");
+        return RAD_E_SHAPE;
+    }
+    auto whole = std::make_shared<const CkptWeight>(*w);
+    w->full = std::move(whole);
+    w->keep_dim = dim;
+    w->shape[dim] = n;
+    (dim ? w->cols : w->rows) = n;
+    w->trivial = w->imported = false;
+    w->enc = RadEncoding{};
+    w->why = "it is narrowed to its live units, which only a quantiser rule writes";
+    return RAD_OK;
+}
+
 int ckpt_import_form_parse(const std::vector<std::pair<std::string, std::string>>& options,
                            ImportForm* f, std::string* why) {
     auto refuse = [&](std::string m) {
@@ -6973,8 +7903,11 @@ int ckpt_import_form(CkptWeight* w, const ImportForm& f, std::string* why) {
             return refuse(RAD_E_INVAL, "'" + w->name + "' is an integer grid (" + en + "); the "
                                        "import rule's block= re-grids an FP8 scale, not a group");
         int sgn = 0;
-        const bool unsign = asym || f.codes != RAD_DT_INVALID;
-        if (f.codes != RAD_DT_INVALID &&
+        /* codes=i8 over a symmetric int4 grid: each code sign-extended to a byte under the scale
+         * it has, so every value is the one shipped, in the form an int8 GEMM reads. */
+        const bool widen = bits == 4 && !asym && f.codes == RAD_I8;
+        const bool unsign = !widen && (asym || f.codes != RAD_DT_INVALID);
+        if (f.codes != RAD_DT_INVALID && !widen &&
             (rad_dtype_packed_int(f.codes, &sgn) != bits || sgn) && !(bits == 8 && f.codes == RAD_U8))
             return refuse(RAD_E_INVAL, std::string("the import rule's codes=") +
                                        rad_dtype_name(f.codes) + " is not the unsigned " +
@@ -6995,7 +7928,8 @@ int ckpt_import_form(CkptWeight* w, const ImportForm& f, std::string* why) {
                                        " does not hold the " + std::to_string(bits) +
                                        "-bit zero points of '" + w->name + "'");
         const int64_t gs = sp->block[1];
-        const uint32_t cdt = unsign ? (uint32_t)(bits == 4 ? RAD_U4 : RAD_U8) : w->enc.plane[0].dtype;
+        const uint32_t cdt = widen ? (uint32_t)RAD_I8
+                           : unsign ? (uint32_t)(bits == 4 ? RAD_U4 : RAD_U8) : w->enc.plane[0].dtype;
         rad_enc_add_plane(&e, "codes", cdt, 1, 1);
         rad_enc_add_plane(&e, "scale", sdt, 1, gs);
         if (unsign) rad_enc_add_plane(&e, "zero", zdt, 1, gs);
@@ -7014,7 +7948,9 @@ int ckpt_import_form(CkptWeight* w, const ImportForm& f, std::string* why) {
         int64_t base = 0;
         for (size_t p = 0; p < w->pieces.size(); ++p) {
             const SrcTensor& s = *w->scales[p];
-            const int64_t pr = w->pieces[p]->shape[0];
+            int64_t pr = 0, pc_unused = 0;
+            rad_enc_view((uint32_t)w->pieces[p]->shape.size(), w->pieces[p]->shape.data(), &pr,
+                         &pc_unused);
             const bool one = per_tensor_scale(s, pr);
             if (br > 1 && (base % br || (p + 1 < w->pieces.size() && (base + pr) % br)))
                 return refuse(RAD_E_SHAPE, "'" + w->pieces[p]->name + "' starts or ends inside a " +
@@ -7210,7 +8146,193 @@ int Checkpoint::bailingmoe3_layouts() {
     return RAD_OK;
 }
 
-int Checkpoint::qwen4exp_layouts() {
+int Checkpoint::nemotronh_layouts() {
+    /* meta_from_gguf derived the block of each layer (hybrid_override_pattern) from the GGUF's
+     * per-layer KV heads, widths and routers; each tensor is placed by the block it is in. */
+    const char* pat = meta_.get("hybrid_override_pattern");
+    const std::string pattern = pat ? pat : "";
+    const int64_t n_layer = meta_.m.n_layers, hd = meta_.m.head_dim;
+    const int64_t n_expert = meta_.m.n_expert;
+    if ((int64_t)pattern.size() != n_layer || hd <= 0 || hd % 2) return RAD_E_FORMAT;
+
+    std::vector<SrcTensor> out;
+    std::vector<std::string> refused;
+    out.reserve(tensors_.size());
+    /* `t` under `name`, the same bytes; `shape` re-reads them in the release's shape (a vector
+     * llama.cpp stores [n, 1], the norm's groups it stores [groups, width]). */
+    /* A GGUF may state unit dimensions above a tensor's own (llama-quantize writes the expert
+     * stacks at four); they are dropped down to the tensor's rank. */
+    auto squeezed = [](std::vector<int64_t> shape, size_t rank) {
+        while (shape.size() > rank && shape.front() == 1) shape.erase(shape.begin());
+        return shape;
+    };
+    auto put = [&](const SrcTensor& t, std::string name, std::vector<int64_t> shape = {}) {
+        SrcTensor s;
+        s.name = std::move(name);
+        s.ggml = t.ggml;
+        s.rad_dtype = t.rad_dtype;
+        s.shape = shape.empty() ? squeezed(t.shape, 2) : std::move(shape);
+        s.data = t.data;
+        s.bytes = t.bytes;
+        out.push_back(std::move(s));
+    };
+    /* A vector under `name`, [n] as in the release: a rank takes its share of it by element. */
+    auto put_vec = [&](const SrcTensor& t, std::string name) {
+        put(t, std::move(name), squeezed(t.shape, 1));
+    };
+    for (const SrcTensor& t : tensors_) {
+        const std::string& n = t.name;
+        if (n == "token_embd.weight") { put(t, "backbone.embeddings.weight"); continue; }
+        if (n == "output_norm.weight") { put_vec(t, "backbone.norm_f.weight"); continue; }
+        if (n == "output.weight") { put(t, "lm_head.weight"); continue; }
+        long long l = -1;
+        int used = 0;
+        if (std::sscanf(n.c_str(), "blk.%lld.%n", &l, &used) != 1 || used <= 0 || l < 0 ||
+            l >= n_layer) {
+            refused.push_back(n);
+            continue;
+        }
+        const std::string rest = n.substr((size_t)used);
+        const char kind = pattern[(size_t)l];
+        const std::string pre = fmt("backbone.layers.%lld.", l), mx = pre + "mixer.";
+        if (rest == "attn_norm.weight") { put_vec(t, pre + "norm.weight"); continue; }
+        if (kind == 'M') {
+            if (rest == "ssm_in.weight") { put(t, mx + "in_proj.weight"); continue; }
+            if (rest == "ssm_conv1d.weight") { put(t, mx + "conv1d.weight"); continue; }
+            if (rest == "ssm_conv1d.bias") { put_vec(t, mx + "conv1d.bias"); continue; }
+            if (rest == "ssm_dt.bias") { put_vec(t, mx + "dt_bias"); continue; }
+            if (rest == "ssm_d") { put(t, mx + "D", { t.numel() }); continue; }
+            if (rest == "ssm_norm.weight") { put(t, mx + "norm.weight", { t.numel() }); continue; }
+            if (rest == "ssm_out.weight") { put(t, mx + "out_proj.weight"); continue; }
+            if (rest == "ssm_a") {
+                /* llama.cpp writes -exp(A_log) (NemotronHModel.modify_tensors); the release and
+                 * the plugin hold A_log. */
+                const int64_t h = t.numel();
+                std::vector<float> a((size_t)h);
+                if (h <= 0 || piece_f32(t, 0, h, a.data()) != RAD_OK) {
+                    RAD_ERR("nemotron_h_moe: '%s' cannot be read as f32", n.c_str());
+                    return RAD_E_FORMAT;
+                }
+                for (int64_t i = 0; i < h; ++i) {
+                    if (!(a[(size_t)i] < 0.0f) || !std::isfinite(a[(size_t)i])) {
+                        RAD_ERR("nemotron_h_moe: '%s' holds %g at %lld, and llama.cpp writes "
+                                "-exp(A_log), which is negative", n.c_str(), (double)a[(size_t)i],
+                                (long long)i);
+                        return RAD_E_FORMAT;
+                    }
+                    a[(size_t)i] = std::log(-a[(size_t)i]);
+                }
+                SrcTensor s;
+                s.name = mx + "A_log";
+                s.rad_dtype = RAD_F32;
+                s.shape = { h };
+                s.owned = std::move(a);
+                s.data = s.owned.data();
+                s.bytes = h * (int64_t)sizeof(float);
+                out.push_back(std::move(s));
+                continue;
+            }
+        } else if (kind == 'E') {
+            if (rest == "ffn_gate_inp.weight") { put(t, mx + "gate.weight"); continue; }
+            if (rest == "exp_probs_b.bias") {
+                put_vec(t, mx + "gate.e_score_correction_bias");
+                continue;
+            }
+            if (rest == "ffn_up_shexp.weight") { put(t, mx + "shared_experts.up_proj.weight"); continue; }
+            if (rest == "ffn_down_shexp.weight") { put(t, mx + "shared_experts.down_proj.weight"); continue; }
+            if (rest == "ffn_latent_down.weight") { put(t, mx + "fc1_latent_proj.weight"); continue; }
+            if (rest == "ffn_latent_up.weight") { put(t, mx + "fc2_latent_proj.weight"); continue; }
+            if (rest == "ffn_up_exps.weight" || rest == "ffn_down_exps.weight") {
+                /* The release stores the experts one by one, which the plugin reads (ungated
+                 * experts are padded one by one): one view of the stack an expert. */
+                const std::vector<int64_t> st = squeezed(t.shape, 3);
+                if (st.size() != 3 || st[0] != n_expert || n_expert <= 0 || t.bytes % n_expert) {
+                    std::string dims;
+                    for (int64_t d : t.shape) dims += (dims.empty() ? "" : ", ") + std::to_string(d);
+                    RAD_ERR("nemotron_h_moe: '%s' is [%s], %lld bytes, which is not a stack of "
+                            "expert_count (%lld) experts", n.c_str(), dims.c_str(),
+                            (long long)t.bytes, (long long)n_expert);
+                    return RAD_E_SHAPE;
+                }
+                const char* which = rest == "ffn_up_exps.weight" ? "up_proj" : "down_proj";
+                const int64_t eb = t.bytes / n_expert;
+                for (int64_t e = 0; e < n_expert; ++e) {
+                    SrcTensor s;
+                    s.name = fmt("%sexperts.%lld.%s.weight", mx.c_str(), (long long)e, which);
+                    s.ggml = t.ggml;
+                    s.rad_dtype = t.rad_dtype;
+                    s.shape.assign(st.begin() + 1, st.end());
+                    s.data = (const uint8_t*)t.data + e * eb;
+                    s.bytes = eb;
+                    out.push_back(std::move(s));
+                }
+                continue;
+            }
+        } else if (kind == '-') {
+            if (rest == "ffn_up.weight") { put(t, mx + "up_proj.weight"); continue; }
+            if (rest == "ffn_down.weight") { put(t, mx + "down_proj.weight"); continue; }
+        } else if (kind == '*') {
+            if (rest == "attn_v.weight") { put(t, mx + "v_proj.weight"); continue; }
+            if (rest == "attn_output.weight") { put(t, mx + "o_proj.weight"); continue; }
+            if (rest == "attn_q.weight" || rest == "attn_k.weight") {
+                /* llama.cpp permutes q and k rows for its rotary (LlamaModel.permute: within a
+                 * head, row 2j + i holds the release's row i * hd/2 + j). Nemotron-H attention is
+                 * unrotated, so either order gives the same scores; the release's is restored, a
+                 * row (whole blocks) at a time, so the container holds the release's rows. */
+                const bool q = rest == "attn_q.weight";
+                const int64_t heads = q ? meta_.m.n_head : meta_.m.n_head_kv;
+                const std::vector<int64_t> st = squeezed(t.shape, 2);
+                const int64_t rows = st.empty() ? 0 : st[0];
+                if (st.size() != 2 || heads <= 0 || rows != heads * hd || t.bytes % rows) {
+                    RAD_ERR("nemotron_h_moe: '%s' is not %lld heads of %lld rows", n.c_str(),
+                            (long long)heads, (long long)hd);
+                    return RAD_E_SHAPE;
+                }
+                const int64_t rb = t.bytes / rows;
+                SrcTensor s;
+                s.name = mx + (q ? "q_proj.weight" : "k_proj.weight");
+                s.ggml = t.ggml;
+                s.rad_dtype = t.rad_dtype;
+                s.shape = st;
+                s.owned_raw.resize((size_t)t.bytes);
+                const uint8_t* from = (const uint8_t*)t.data;
+                for (int64_t h = 0; h < heads; ++h)
+                    for (int64_t i = 0; i < 2; ++i)
+                        for (int64_t j = 0; j < hd / 2; ++j)
+                            std::memcpy(s.owned_raw.data() + (h * hd + i * (hd / 2) + j) * rb,
+                                        from + (h * hd + 2 * j + i) * rb, (size_t)rb);
+                s.data = s.owned_raw.data();
+                s.bytes = t.bytes;
+                out.push_back(std::move(s));
+                continue;
+            }
+        }
+        refused.push_back(n + " (in a '" + std::string(1, kind) + "' block)");
+    }
+    if (!refused.empty()) {
+        std::string list;
+        for (size_t i = 0; i < refused.size() && i < 8; ++i) list += (i ? ", " : "") + refused[i];
+        RAD_ERR("nemotron_h_moe: %zu GGUF tensor(s) have no place in arch/nemotronh's model "
+                "(a fused QKV, a projection bias, MTP layers or a tensor this reader does not "
+                "know), and none is dropped: %s%s", refused.size(), list.c_str(),
+                refused.size() > 8 ? ", ..." : "");
+        return RAD_E_UNSUPPORTED;
+    }
+    tensors_ = std::move(out);
+    index_.clear();
+    for (size_t i = 0; i < tensors_.size(); ++i) {
+        if (!index_.emplace(tensors_[i].name, i).second) {
+            RAD_ERR("nemotron_h_moe: two GGUF tensors are spelled '%s'", tensors_[i].name.c_str());
+            return RAD_E_FORMAT;
+        }
+    }
+    return RAD_OK;
+}
+
+int Checkpoint::qwen4exp_layouts() { return delta_net_layouts("qwen4exp"); }
+
+int Checkpoint::delta_net_layouts(const std::string& arch) {
+    const char* an = arch.c_str();
     /* The delta net's value heads. llama.cpp's converter stores them in ggml's tiled order, so that
      * ggml_repeat pairs value head p with key head p % Hk: GGUF head r*Hk + k is the release's
      * head k*R + r (R = Hv / Hk). The kernels pair value head hv with key head hv / R, the
@@ -7223,17 +8345,18 @@ int Checkpoint::qwen4exp_layouts() {
      * rather than re-quantised. */
     {
         if (meta_.m.n_layers < 1 || meta_.m.n_layers > 4096) {
-            RAD_ERR("qwen4exp: block_count %lld is out of range (1..4096)",
+            RAD_ERR("%s: block_count %lld is out of range (1..4096)", an,
                     (long long)meta_.m.n_layers);
             return RAD_E_FORMAT;
         }
         int64_t hk = 0, hv = 0, inner = 0;
-        const bool have = gguf_.get_i64("qwen4exp.ssm.group_count", &hk) &&
-                          gguf_.get_i64("qwen4exp.ssm.time_step_rank", &hv) &&
-                          gguf_.get_i64("qwen4exp.ssm.inner_size", &inner);
-        if (have && (hk <= 0 || hv <= 0 || hv > 4096 || hv % hk || inner <= 0 || inner % hv)) {
-            RAD_ERR("qwen4exp: ssm.group_count %lld, time_step_rank %lld and inner_size %lld do "
-                    "not describe whole value heads over whole key groups", (long long)hk,
+        const bool have = gguf_.get_i64(arch + ".ssm.group_count", &hk) &&
+                          gguf_.get_i64(arch + ".ssm.time_step_rank", &hv) &&
+                          gguf_.get_i64(arch + ".ssm.inner_size", &inner);
+        if (have && (hk <= 0 || hv <= 0 || hv > 4096 || hv % hk || inner <= 0 ||
+                     inner > (1LL << 20) || inner % hv)) {
+            RAD_ERR("%s: ssm.group_count %lld, time_step_rank %lld and inner_size %lld do "
+                    "not describe whole value heads over whole key groups", an, (long long)hk,
                     (long long)hv, (long long)inner);
             return RAD_E_FORMAT;
         }
@@ -7246,7 +8369,10 @@ int Checkpoint::qwen4exp_layouts() {
              * `pitch` bytes apart. */
             auto regroup = [&](SrcTensor& t, int64_t outer, int64_t pitch, int64_t base,
                                int64_t unit) -> int {
-                if (unit <= 0 || outer <= 0 || (outer - 1) * pitch + base + hv * unit > t.bytes) {
+                if (unit <= 0 || outer <= 0 || pitch < 0 || base < 0 || t.bytes <= 0 ||
+                    hv > std::numeric_limits<int64_t>::max() / unit ||
+                    base > t.bytes || hv * unit > t.bytes - base ||
+                    (outer > 1 && pitch > (t.bytes - base - hv * unit) / (outer - 1))) {
                     RAD_ERR("%s: %lld bytes do not hold %lld value heads of %lld bytes", t.name.c_str(),
                             (long long)t.bytes, (long long)hv, (long long)unit);
                     return RAD_E_FORMAT;
@@ -7270,16 +8396,19 @@ int Checkpoint::qwen4exp_layouts() {
              * of one value each). */
             auto rows_at = [&](SrcTensor& t, int64_t first, int64_t vrows) -> int {
                 const int64_t n = t.shape.empty() ? 0 : t.shape[0];
-                if (first < 0 || n < first + vrows || n <= 0 || t.bytes % n) {
+                if (vrows <= 0 || vrows % hv != 0 || first < 0 || n <= 0 || first > n ||
+                    vrows > n - first || t.bytes <= 0 || t.bytes % n) {
                     RAD_ERR("%s: %lld rows, but %lld value rows were expected from row %lld",
                             t.name.c_str(), (long long)n, (long long)vrows, (long long)first);
                     return RAD_E_FORMAT;
                 }
                 const int64_t rb = t.bytes / n;
-                return regroup(t, 1, t.bytes, first * rb, vrows / hv * rb);
+                return regroup(t, 1, t.bytes, first * rb, (vrows / hv) * rb);
             };
             auto rows = [&](SrcTensor& t, int64_t vrows) -> int {
-                return rows_at(t, (t.shape.empty() ? 0 : t.shape[0]) - vrows, vrows);
+                const int64_t n = t.shape.empty() ? 0 : t.shape[0];
+                if (vrows <= 0 || n < vrows) return RAD_E_FORMAT;
+                return rows_at(t, n - vrows, vrows);
             };
             for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
                 const std::string p = fmt("blk.%lld.", (long long)l);
@@ -7298,6 +8427,11 @@ int Checkpoint::qwen4exp_layouts() {
                 SrcTensor* ba   = tensor(p + "ssm_beta_alpha.weight");
                 if (qkvz) {
                     const int64_t n = qkvz->shape.empty() ? 0 : qkvz->shape[0];
+                    if (n < 2 * inner) {
+                        RAD_ERR("%s: %lld rows cannot hold 2 * inner (%lld)", qkvz->name.c_str(),
+                                (long long)n, (long long)(2 * inner));
+                        return RAD_E_FORMAT;
+                    }
                     RAD_TRY(rows_at(*qkvz, n - 2 * inner, inner));
                     RAD_TRY(rows_at(*qkvz, n - inner, inner));
                 }
@@ -7310,6 +8444,18 @@ int Checkpoint::qwen4exp_layouts() {
                     }
                     RAD_TRY(rows_at(*ba, 0, hv));
                     RAD_TRY(rows_at(*ba, hv, hv));
+                }
+                /* A Hadamard-folded ssm_out mixes its columns within each block, so none can move.
+                 * The converter leaves it in the grouped order (prism.hadamard.gdn_v_grouped),
+                 * which is the one wanted here. */
+                if (meta_.has("quantization_config.hadamard_block")) {
+                    int64_t grouped = 0;
+                    gguf_.get_i64("prism.hadamard.gdn_v_grouped", &grouped);
+                    if (grouped) continue;
+                    RAD_ERR("%s: %s is Hadamard-folded and prism.hadamard.gdn_v_grouped does not say "
+                            "its value heads are grouped; a folded weight's columns cannot be "
+                            "regrouped", an, out->name.c_str());
+                    return RAD_E_UNSUPPORTED;
                 }
                 /* ssm_out [n_embd, inner]: each row's head h is its columns [h*dv, (h+1)*dv). */
                 const GgufDtype* gd = out->rad_dtype != RAD_DT_INVALID ? nullptr
@@ -7372,15 +8518,15 @@ int Checkpoint::qwen4exp_layouts() {
         gguf_.get_i64("qwen4exp.hyper_connection.low_rank", &lowrank);
         gguf_.get_i64("qwen4exp.hyper_connection.count", &hc);
         int64_t hv = 0, inner = 0;
-        gguf_.get_i64("qwen4exp.ssm.time_step_rank", &hv);
-        gguf_.get_i64("qwen4exp.ssm.inner_size", &inner);
+        gguf_.get_i64(arch + ".ssm.time_step_rank", &hv);
+        gguf_.get_i64(arch + ".ssm.inner_size", &inner);
         /* `fused` into `first`, its first `first_rows` rows, and `second`, the rest. */
         auto split = [&](const std::string& fused, int64_t first_rows, const std::string& first,
                          const std::string& second) -> int {
             auto it = index_.find(fused);
             if (it == index_.end()) return RAD_OK;
             if (index_.count(first) || index_.count(second)) {
-                RAD_ERR("qwen4exp: %s is spelled beside %s or %s", fused.c_str(), first.c_str(),
+                RAD_ERR("%s: %s is spelled beside %s or %s", an, fused.c_str(), first.c_str(),
                         second.c_str());
                 return RAD_E_FORMAT;
             }
@@ -7413,12 +8559,21 @@ int Checkpoint::qwen4exp_layouts() {
             tensors_.push_back(std::move(s));
             return RAD_OK;
         };
-        for (int64_t l = 0; l < meta_.m.n_layers; ++l) {
+        /* For qwen4exp, the MTP block follows the trunk (meta.m.n_layers counts the trunk) and its
+         * two connections are fused the same way. */
+        int64_t nextn = 0;
+        if (arch == "qwen4exp") gguf_.get_i64("qwen4exp.nextn_predict_layers", &nextn);
+        for (int64_t l = 0; l < meta_.m.n_layers + (nextn == 1 ? 1 : 0); ++l) {
             const std::string p = fmt("blk.%lld.", (long long)l);
             const std::string qkvz = p + "attn_qkv_gate.weight";
-            if (const auto it = index_.find(qkvz); it != index_.end() && inner > 0)
+            if (const auto it = index_.find(qkvz); it != index_.end() && inner > 0) {
+                if (tensors_[it->second].shape.empty()) {
+                    RAD_ERR("%s has empty shape", qkvz.c_str());
+                    return RAD_E_FORMAT;
+                }
                 RAD_TRY(split(qkvz, tensors_[it->second].shape[0] - inner, p + "attn_qkv.weight",
                               p + "attn_gate.weight"));
+            }
             if (hv > 0)
                 RAD_TRY(split(p + "ssm_beta_alpha.weight", hv, p + "ssm_beta.weight",
                               p + "ssm_alpha.weight"));
@@ -7435,6 +8590,60 @@ int Checkpoint::qwen4exp_layouts() {
                 RAD_TRY(split(f, lowrank, p + "hc_" + c + "_down.weight",
                               p + "hc_" + c + "_inject.weight"));
             }
+        }
+
+        /* The head's entry is one projection over [embedding ; hidden], the two matrices the
+         * release ships joined along columns (llama.cpp's conversion/qwen4exp.py). Cut back into
+         * the two, at a block boundary, so the type is unchanged. */
+        const std::string eh = fmt("blk.%lld.nextn.eh_proj.weight", (long long)meta_.m.n_layers);
+        if (const auto it = index_.find(eh);
+            arch == "qwen4exp" && nextn == 1 && it != index_.end()) {
+            const std::string p = fmt("blk.%lld.nextn.", (long long)meta_.m.n_layers);
+            const size_t at = it->second;
+            SrcTensor& t = tensors_[at];
+            const GgufDtype* gd = t.rad_dtype != RAD_DT_INVALID ? nullptr : gguf_dtype(t.ggml);
+            const int64_t blck = gd ? gd->blck : 1;
+            const int64_t size = gd ? (int64_t)gd->block_bytes
+                               : t.rad_dtype != RAD_DT_INVALID
+                                   ? (int64_t)rad_dtype_bits(t.rad_dtype) / 8 : 0;
+            const int64_t n    = t.shape.size() == 2 ? t.shape[0] : 0;
+            const int64_t half = t.shape.size() == 2 ? t.shape[1] / 2 : 0;
+            const int64_t hb   = blck > 0 ? half / blck * size : 0;
+            if (n <= 0 || hb <= 0 || t.shape[1] != 2 * n || half % blck || t.bytes != n * 2 * hb) {
+                RAD_ERR("%s is not [n, 2n] in whole blocks, so it does not cut into fc_embedding "
+                        "and fc_hidden", eh.c_str());
+                return RAD_E_FORMAT;
+            }
+            const std::string fe = p + "fc_embedding.weight";
+            const std::string fh = p + "fc_hidden.weight";
+            if (index_.count(fe) || index_.count(fh)) {
+                RAD_ERR("%s cannot split: %s or %s already exists in the checkpoint",
+                        eh.c_str(), fe.c_str(), fh.c_str());
+                return RAD_E_FORMAT;
+            }
+            std::vector<uint8_t> embedding((size_t)(n * hb)), hidden((size_t)(n * hb));
+            const uint8_t* from = (const uint8_t*)t.data;
+            for (int64_t r = 0; r < n; ++r) {
+                std::memcpy(embedding.data() + r * hb, from + r * 2 * hb, (size_t)hb);
+                std::memcpy(hidden.data() + r * hb, from + r * 2 * hb + hb, (size_t)hb);
+            }
+            SrcTensor h;
+            h.name      = fh;
+            h.ggml      = t.ggml;
+            h.rad_dtype = t.rad_dtype;
+            h.shape     = { n, half };
+            h.bytes     = n * hb;
+            h.owned_raw = std::move(hidden);
+            h.data      = h.owned_raw.data();
+            t.name      = fe;
+            t.shape     = { n, half };
+            t.bytes     = n * hb;
+            t.owned_raw = std::move(embedding);
+            t.data      = t.owned_raw.data();
+            index_.erase(eh);
+            index_.emplace(t.name, at);
+            index_.emplace(h.name, tensors_.size());
+            tensors_.push_back(std::move(h));
         }
     }
 
@@ -7505,6 +8714,556 @@ int Checkpoint::qwen4exp_layouts() {
         }
         add_f32(fmt("blk.%lld.ssm_a_log", (long long)l), sa->shape, std::move(a));
     }
+    return RAD_OK;
+}
+
+/* prism.hadamard.* (llama.cpp a9d27ac69, load_hparams_hadamard), held to the one form
+ * arch/qwen35_fp8 serves: every trunk linear, the head and the token table folded on one block size,
+ * with one +-1 vector a width. The vectors become the tensors hadamard.signs.<width>. */
+int Checkpoint::qwen35_hadamard() {
+    auto refuse = [&](const std::string& m) {
+        RAD_ERR("qwen35: prism.hadamard: %s", m.c_str());
+        return (int)RAD_E_UNSUPPORTED;
+    };
+    const std::string P = "prism.hadamard.";
+    int64_t version = 0, tied = 0, block = 0;
+    gguf_.get_i64(P + "version", &version);
+    gguf_.get_i64(P + "tied_output", &tied);
+    gguf_.get_i64(P + "block_size", &block);
+    if (version != 1 && version != 2) return refuse("version " + std::to_string(version));
+    if ((version == 2) != (tied != 0) || (tied != 0) != !find("output.weight"))
+        return refuse("version " + std::to_string(version) + ", tied_output and output.weight "
+                      "contradict one another (2 ties the head, 1 stores it)");
+    if (block < 128 || block > 1024 || (block & (block - 1)))
+        return refuse("block_size " + std::to_string(block) + " is not 128, 256, 512 or 1024");
+    std::string transform, axis, mode;
+    gguf_.get_str(P + "transform", &transform);
+    gguf_.get_str(P + "axis", &axis);
+    gguf_.get_str(P + "sign_mode", &mode);
+    if (transform != "normalized-sylvester-walsh-hadamard" || axis != "input-last-dimension" ||
+        (mode != "identity" && mode != "explicit"))
+        return refuse("transform '" + transform + "', axis '" + axis + "', sign_mode '" + mode + "'");
+
+    std::vector<std::string> names, inverse;
+    gguf_.get_strs(P + "weight_names", &names);
+    gguf_.get_strs(P + "inverse_weight_names", &inverse);
+    if (inverse != std::vector<std::string>{ "token_embd.weight" })
+        return refuse("inverse_weight_names is not token_embd.weight alone");
+    std::set<std::string> want;
+    if (!tied) want.insert("output.weight");
+    for (int64_t l = 0; l < meta_.m.n_layers; ++l)
+        for (const char* n : { "attn_qkv", "attn_gate", "ssm_out", "attn_q", "attn_k", "attn_v",
+                               "attn_output", "ffn_gate", "ffn_up", "ffn_down" })
+            if (const std::string t = fmt("blk.%lld.%s.weight", (long long)l, n); find(t))
+                want.insert(t);
+    const std::set<std::string> got(names.begin(), names.end());
+    std::vector<std::string> odd;
+    std::set_symmetric_difference(got.begin(), got.end(), want.begin(), want.end(),
+                                  std::back_inserter(odd));
+    if (!odd.empty())
+        return refuse("weight_names is not the trunk's linears" +
+                      std::string(tied ? "" : " and the head") + ": '" + odd[0] + "' differs");
+
+    std::map<int64_t, std::vector<int8_t>> signs;
+    std::vector<int64_t> widths, values;
+    gguf_.get_i64s(P + "sign_widths", &widths);
+    gguf_.get_i64s(P + "sign_values", &values);
+    size_t off = 0;
+    for (const int64_t w : widths) {
+        if (w <= 0 || off + (size_t)w > values.size() || signs.count(w))
+            return refuse("sign width " + std::to_string(w) + " repeats or overruns sign_values");
+        std::vector<int8_t>& v = signs[w];
+        for (size_t i = off; i < off + (size_t)w; ++i) {
+            if (values[i] != 1 && values[i] != -1) return refuse("a sign is not 1 or -1");
+            v.push_back((int8_t)values[i]);
+        }
+        off += (size_t)w;
+    }
+    if (off != values.size()) return refuse("sign_values is longer than sign_widths");
+    want.insert("token_embd.weight");
+    for (const std::string& n : want) {
+        const SrcTensor* t = find(n);
+        if (!t) return refuse("the file has no " + n);
+        const int64_t w = t->shape.empty() ? 1 : t->shape.back();
+        if (w % block) return refuse(n + " is " + std::to_string(w) + " wide, not whole blocks");
+        if (signs.count(w)) continue;
+        if (mode == "explicit") return refuse("no signs for " + n + ", " + std::to_string(w) + " wide");
+        signs[w].assign((size_t)w, 1);
+    }
+    for (auto& [w, v] : signs) {
+        SrcTensor s;
+        s.name      = fmt("hadamard.signs.%lld", (long long)w);
+        s.rad_dtype = RAD_I8;
+        s.shape     = { 1, w };
+        s.owned_raw.assign((const uint8_t*)v.data(), (const uint8_t*)v.data() + v.size());
+        s.data      = s.owned_raw.data();
+        s.bytes     = w;
+        index_.emplace(s.name, tensors_.size());
+        tensors_.push_back(std::move(s));
+    }
+    return RAD_OK;
+}
+
+int Checkpoint::qwen35_layouts() {
+    /* The plugin builds the layers by full_attention_interval; a schedule that differs would run
+     * attention layers as delta nets. */
+    if (const GgufKV* rl = gguf_.find("qwen35.attention.recurrent_layers"); rl && rl->is_array) {
+        int64_t interval = 4;
+        gguf_.get_i64("qwen35.full_attention_interval", &interval);
+        bool fits = interval > 0 && (int64_t)rl->i.size() >= meta_.m.n_layers;
+        for (int64_t l = 0; fits && l < meta_.m.n_layers; ++l)
+            fits = (rl->i[(size_t)l] != 0) == ((l + 1) % interval != 0);
+        if (!fits) {
+            RAD_ERR("qwen35: attention.recurrent_layers is not every layer but each %lldth",
+                    (long long)interval);
+            return RAD_E_UNSUPPORTED;
+        }
+    }
+    RAD_TRY(delta_net_layouts("qwen35"));
+    if (meta_.has("quantization_config.hadamard_block")) RAD_TRY(qwen35_hadamard());
+
+    /* llama.cpp's names to the release's. Its converter adds 1 to every norm but the delta net's
+     * own (Qwen3NextModel.modify_tensors), and the plugin's norms add it themselves, so it is taken
+     * off again. ssm_a has become ssm_a_log. A tensor of no name here is refused. */
+    static const struct { const char* gguf; const char* rel; bool norm; } kTop[] = {
+        { "token_embd.weight",  "model.language_model.embed_tokens.weight", false },
+        { "output_norm.weight", "model.language_model.norm.weight",         true },
+        { "output.weight",      "lm_head.weight",                           false } },
+      kLayer[] = {
+        { "attn_norm.weight",           "input_layernorm.weight",          true },
+        { "attn_q.weight",              "self_attn.q_proj.weight",         false },
+        { "attn_k.weight",              "self_attn.k_proj.weight",         false },
+        { "attn_v.weight",              "self_attn.v_proj.weight",         false },
+        { "attn_output.weight",         "self_attn.o_proj.weight",         false },
+        { "attn_q_norm.weight",         "self_attn.q_norm.weight",         true },
+        { "attn_k_norm.weight",         "self_attn.k_norm.weight",         true },
+        { "attn_qkv.weight",            "linear_attn.in_proj_qkv.weight",  false },
+        { "attn_gate.weight",           "linear_attn.in_proj_z.weight",    false },
+        { "ssm_alpha.weight",           "linear_attn.in_proj_a.weight",    false },
+        { "ssm_beta.weight",            "linear_attn.in_proj_b.weight",    false },
+        { "ssm_conv1d.weight",          "linear_attn.conv1d.weight",       false },
+        { "ssm_a_log",                  "linear_attn.A_log",               false },
+        { "ssm_dt.bias",                "linear_attn.dt_bias",             false },
+        { "ssm_norm.weight",            "linear_attn.norm.weight",         false },
+        { "ssm_out.weight",             "linear_attn.out_proj.weight",     false },
+        { "post_attention_norm.weight", "post_attention_layernorm.weight", true },
+        { "ffn_gate.weight",            "mlp.gate_proj.weight",            false },
+        { "ffn_up.weight",              "mlp.up_proj.weight",              false },
+        { "ffn_down.weight",            "mlp.down_proj.weight",            false } },
+      kNextn[] = {
+        { "nextn.eh_proj.weight",          "mtp.fc.weight",                    false },
+        { "nextn.enorm.weight",            "mtp.pre_fc_norm_embedding.weight", true },
+        { "nextn.hnorm.weight",            "mtp.pre_fc_norm_hidden.weight",    true },
+        { "nextn.shared_head_norm.weight", "mtp.norm.weight",                  true } };
+    int64_t nextn = 0;
+    gguf_.get_i64("qwen35.nextn_predict_layers", &nextn);
+    std::erase_if(tensors_, [](const SrcTensor& t) { return t.name.ends_with(".ssm_a"); });
+    index_.clear();
+    for (size_t at = 0; at < tensors_.size(); ++at) {
+        SrcTensor& t = tensors_[at];
+        std::string to = t.name.starts_with("hadamard.signs.") ? t.name : std::string();
+        bool norm = false;
+        for (const auto& e : kTop)
+            if (t.name == e.gguf) { to = e.rel; norm = e.norm; }
+        long long l = -1;
+        int used = 0;
+        if (std::sscanf(t.name.c_str(), "blk.%lld.%n", &l, &used) == 1 && used > 0 && l >= 0 &&
+            l < meta_.m.n_layers + nextn) {
+            const bool mtp = l >= meta_.m.n_layers;
+            const std::string suffix = t.name.substr((size_t)used);
+            for (const auto& e : kLayer)
+                if (suffix == e.gguf) {
+                    to = (mtp ? std::string("mtp.layers.0.")
+                              : fmt("model.language_model.layers.%lld.", l)) + e.rel;
+                    norm = e.norm;
+                }
+            for (const auto& e : kNextn)
+                if (mtp && suffix == e.gguf) { to = e.rel; norm = e.norm; }
+        }
+        if (to.empty() || index_.count(to)) {
+            RAD_ERR("qwen35: '%s' is %s", t.name.c_str(), to.empty()
+                        ? "no tensor of llama.cpp's qwen35 layout this reader knows"
+                        : "a second spelling of one tensor");
+            return RAD_E_FORMAT;
+        }
+        if (norm) {
+            std::vector<float> v((size_t)t.numel());
+            RAD_TRY(piece_f32(t, 0, t.numel(), v.data()));
+            for (float& x : v) x -= 1.0f;
+            t.owned     = std::move(v);
+            t.data      = t.owned.data();
+            t.bytes     = (int64_t)(t.owned.size() * sizeof(float));
+            t.ggml      = 0;
+            t.rad_dtype = RAD_F32;
+            t.owned_raw.clear();
+        }
+        t.name = to;
+        index_.emplace(to, at);
+    }
+    return RAD_OK;
+}
+
+int Checkpoint::museglimmer_layouts() {
+    const int64_t n_layer = meta_.m.n_layers, hd = meta_.m.head_dim;
+    const int64_t heads[2] = { meta_.m.n_head, meta_.m.n_head_kv };
+    if (hd <= 0 || hd > 65536 || hd % 2 || heads[0] <= 0 || heads[1] <= 0 || heads[0] > 4096 ||
+        heads[1] > heads[0]) {
+        RAD_ERR("muse-glimmer: head_count %lld, head_count_kv %lld and key_length %lld do not "
+                "describe whole rotary heads", (long long)heads[0], (long long)heads[1],
+                (long long)hd);
+        return RAD_E_FORMAT;
+    }
+    auto tensor = [&](const std::string& name) -> SrcTensor* {
+        auto it = index_.find(name);
+        return it == index_.end() ? nullptr : &tensors_[it->second];
+    };
+    auto whole = [&](const SrcTensor& t, std::vector<float>& v) -> int {
+        v.resize((size_t)t.numel());
+        return piece_f32(t, 0, t.numel(), v.data());
+    };
+
+    /* q and k: head row 2i + h of the GGUF is the release's row h * hd/2 + i. */
+    auto rows_to_half_split = [&](SrcTensor& t, int64_t n_heads) -> int {
+        const int64_t rows = t.shape.empty() ? 0 : t.shape[0];
+        if (rows != n_heads * hd || t.bytes % rows) {
+            RAD_ERR("%s: %lld rows, but %lld heads of %lld were expected", t.name.c_str(),
+                    (long long)rows, (long long)n_heads, (long long)hd);
+            return RAD_E_FORMAT;
+        }
+        const int64_t rb = t.bytes / rows, half = hd / 2;
+        const uint8_t* src = (const uint8_t*)t.data;
+        std::vector<uint8_t> raw((size_t)t.bytes);
+        for (int64_t h = 0; h < n_heads; ++h)
+            for (int64_t i = 0; i < half; ++i)
+                for (int64_t p = 0; p < 2; ++p)
+                    std::memcpy(raw.data() + (h * hd + p * half + i) * rb,
+                                src + (h * hd + 2 * i + p) * rb, (size_t)rb);
+        t.owned_raw = std::move(raw);
+        t.data      = t.owned_raw.data();
+        return RAD_OK;
+    };
+
+    /* The q norms carry qk_scale_factor, one value broadcast; the k norms are ones. */
+    std::unordered_set<std::string> folded;
+    float qk = 0.0f;
+    int64_t round_trip = 0, norm_values = 0, norms = 0, rows_moved = 0;
+    std::vector<float> v;
+    for (int64_t l = 0; l < n_layer; ++l) {
+        const std::string p = fmt("blk.%lld.", (long long)l);
+        for (int k = 0; k < 2; ++k)
+            if (SrcTensor* t = tensor(p + (k ? "attn_k.weight" : "attn_q.weight"))) {
+                RAD_TRY(rows_to_half_split(*t, heads[k]));
+                ++rows_moved;
+            }
+
+        for (const bool is_q : { true, false }) {
+            const char* const n = is_q ? "attn_q_norm.weight" : "attn_k_norm.weight";
+            const SrcTensor* t = tensor(p + n);
+            if (!t) {
+                RAD_ERR("muse-glimmer: %s%s is missing; llama.cpp's converter writes the q norm "
+                        "as qk_scale_factor and the k norm as ones in every layer, and the scale "
+                        "is read from them", p.c_str(), n);
+                return RAD_E_FORMAT;
+            }
+            if (t->numel() != hd) {
+                RAD_ERR("%s holds %lld values; the head is %lld", t->name.c_str(),
+                        (long long)t->numel(), (long long)hd);
+                return RAD_E_FORMAT;
+            }
+            RAD_TRY(whole(*t, v));
+            if (is_q && l == 0) qk = v[0];
+            const float want = is_q ? qk : 1.0f;
+            for (const float x : v)
+                if (x != want || !(want > 0.0f) || !std::isfinite(want)) {
+                    RAD_ERR("%s holds %.9g where %.9g was expected: llama.cpp's converter "
+                            "synthesizes the q norm as qk_scale_factor broadcast and the k norm as "
+                            "ones, and another norm here is a model this reader does not know",
+                            t->name.c_str(), (double)x, (double)want);
+                    return RAD_E_UNSUPPORTED;
+                }
+            folded.insert(t->name);
+        }
+
+        /* The four layer norms are w + 1; the plugin adds the 1 in the kernel (wadd 1). */
+        for (const char* n : { "attn_norm.weight", "post_attention_norm.weight",
+                               "ffn_norm.weight", "post_ffw_norm.weight" }) {
+            SrcTensor* t = tensor(p + n);
+            if (!t) continue;
+            RAD_TRY(whole(*t, v));
+            for (float& x : v) {
+                const float w = x - 1.0f;
+                round_trip += (w + 1.0f) != x;
+                x = w;
+            }
+            norm_values += (int64_t)v.size();
+            ++norms;
+            t->owned     = std::move(v);
+            t->data      = t->owned.data();
+            t->bytes     = (int64_t)(t->owned.size() * sizeof(float));
+            t->ggml      = 0;
+            t->rad_dtype = RAD_F32;
+            t->owned_raw.clear();
+            v = {};
+        }
+    }
+    if (round_trip)
+        RAD_WARN("muse-glimmer: %lld of %lld layer-norm values do not come back exactly when the "
+                 "kernel adds the 1 to (stored - 1) in f32", (long long)round_trip,
+                 (long long)norm_values);
+
+    meta_.kv("qk_scale_factor", fmt("%.9g", (double)qk));
+    /* The file is read for the stock plugin's dense claim whatever its blocks; a recipe casts or
+     * re-quantises what that plugin does not read as stored. */
+    meta_.quant.clear();
+    meta_.finish();
+    /* The folded norms are not weights of the model the plugin declares. The others take the
+     * release's names, which arch/museglimmer reads; a tensor of no name this reader knows is
+     * refused by name rather than left unread. */
+    static const struct { const char* gguf; const char* rel; } kLayer[] = {
+        { "attn_norm.weight",           "input_layernorm.weight" },
+        { "post_attention_norm.weight", "post_attention_layernorm.weight" },
+        { "ffn_norm.weight",            "pre_feedforward_layernorm.weight" },
+        { "post_ffw_norm.weight",       "post_feedforward_layernorm.weight" },
+        { "attn_q.weight",              "self_attn.q_proj.weight" },
+        { "attn_gate.weight",           "self_attn.gate_proj.weight" },
+        { "attn_k.weight",              "self_attn.k_proj.weight" },
+        { "attn_v.weight",              "self_attn.v_proj.weight" },
+        { "attn_output.weight",         "self_attn.o_proj.weight" },
+        { "ffn_gate.weight",            "mlp.gate_proj.weight" },
+        { "ffn_up.weight",              "mlp.up_proj.weight" },
+        { "ffn_down.weight",            "mlp.down_proj.weight" } };
+    std::vector<SrcTensor> kept;
+    kept.reserve(tensors_.size() - folded.size());
+    std::unordered_set<std::string> named;
+    for (SrcTensor& t : tensors_) {
+        if (folded.count(t.name)) continue;
+        std::string to;
+        if (t.name == "token_embd.weight") to = "model.language_model.embed_tokens.weight";
+        else if (t.name == "output_norm.weight") to = "model.language_model.norm.weight";
+        else if (t.name == "output.weight") to = "lm_head.weight";
+        long long l = -1;
+        int used = 0;
+        if (to.empty() && std::sscanf(t.name.c_str(), "blk.%lld.%n", &l, &used) == 1 && used > 0 &&
+            l >= 0 && l < n_layer)
+            for (const auto& e : kLayer)
+                if (t.name.compare((size_t)used, std::string::npos, e.gguf) == 0)
+                    to = fmt("model.language_model.layers.%lld.%s", l, e.rel);
+        if (to.empty()) {
+            RAD_ERR("muse-glimmer: '%s' is no tensor of llama.cpp's muse-glimmer layout this "
+                    "reader knows (blocks 0..%lld), so it is refused rather than left unread",
+                    t.name.c_str(), (long long)(n_layer - 1));
+            return RAD_E_FORMAT;
+        }
+        if (!named.insert(to).second) {
+            RAD_ERR("muse-glimmer: %s would be read as %s, which the checkpoint already holds",
+                    t.name.c_str(), to.c_str());
+            return RAD_E_FORMAT;
+        }
+        t.name = to;
+        kept.push_back(std::move(t));
+    }
+    tensors_ = std::move(kept);
+    index_.clear();
+    for (size_t i = 0; i < tensors_.size(); ++i) index_.emplace(tensors_[i].name, i);
+    RAD_INFO("muse-glimmer: %zu GGUF tensors read under the release's names, %lld q and k weights "
+             "put back in its rotate_half row order, %lld layer norms read as w (the GGUF stores "
+             "w + 1), and the %zu synthesized q and k norms read as qk_scale_factor %.9g and not "
+             "kept", tensors_.size(), (long long)rows_moved, (long long)norms, folded.size(),
+             (double)qk);
+    return RAD_OK;
+}
+
+int Checkpoint::llama_cpp_layouts() {
+    if (meta_.arch == "gemma3") return llama_cpp_gemma3_layouts();
+    /* llama.cpp's llama tensors under the names arch/llama_fp8 reads (LlamaForCausalLM's), with the
+     * converter's one change of layout undone. LlamaModel.permute interleaves each q and k head's
+     * two rotary halves, so that llama.cpp's rotary (LLAMA_ROPE_TYPE_NORM) pairs dimensions 2j and
+     * 2j+1; the plugin rotates the halves j and j + hd/2, as transformers does, so each head's
+     * rows are put back: row h*hd + i*hd/2 + j from row h*hd + 2j + i. Whole rows move, so a block
+     * type keeps its blocks byte for byte. A file from Mistral's own format (conversion/mistral.py,
+     * which does not permute) holds the same interleaved order, which llama.cpp's graph assumes of
+     * every llama file. rope_freqs.weight, which meta_from_gguf states as rope_scaling, is left
+     * out. A bias, a fused attn_qkv and a tensor of no name this knows are refused by name: the
+     * plugin reads none. */
+    static const struct { const char* gguf; const char* rel; } kLayer[] = {
+        { "attn_norm.weight",   "input_layernorm.weight" },
+        { "attn_q.weight",      "self_attn.q_proj.weight" },
+        { "attn_k.weight",      "self_attn.k_proj.weight" },
+        { "attn_v.weight",      "self_attn.v_proj.weight" },
+        { "attn_output.weight", "self_attn.o_proj.weight" },
+        { "ffn_norm.weight",    "post_attention_layernorm.weight" },
+        { "ffn_gate.weight",    "mlp.gate_proj.weight" },
+        { "ffn_up.weight",      "mlp.up_proj.weight" },
+        { "ffn_down.weight",    "mlp.down_proj.weight" } };
+    const int64_t hd = meta_.m.head_dim, n_layers = meta_.m.n_layers;
+    auto unpermute = [&](SrcTensor& t, int64_t heads) -> int {
+        const int64_t rows = t.shape.size() == 2 ? t.shape[0] : 0;
+        if (heads <= 0 || hd <= 0 || (hd & 1) || rows <= 0 || rows % hd || rows / hd != heads ||
+            t.bytes % rows) {
+            RAD_ERR("llama: %s is not %lld heads of %lld rows", t.name.c_str(), (long long)heads,
+                    (long long)hd);
+            return RAD_E_SHAPE;
+        }
+        const int64_t rb = t.bytes / rows, half = hd / 2;
+        const uint8_t* src = (const uint8_t*)t.data;
+        std::vector<uint8_t> raw((size_t)t.bytes);
+        for (int64_t h = 0; h < heads; ++h)
+            for (int64_t i = 0; i < 2; ++i)
+                for (int64_t j = 0; j < half; ++j)
+                    std::memcpy(raw.data() + (h * hd + i * half + j) * rb,
+                                src + (h * hd + 2 * j + i) * rb, (size_t)rb);
+        t.owned_raw = std::move(raw);
+        t.data = t.owned_raw.data();
+        return RAD_OK;
+    };
+    int64_t n_named = 0, n_permuted = 0;
+    auto dropped = tensors_.end();
+    for (size_t at = 0; at < tensors_.size(); ++at) {
+        SrcTensor& t = tensors_[at];
+        const std::string n = t.name;
+        if (n == "rope_freqs.weight") {
+            dropped = tensors_.begin() + (std::ptrdiff_t)at;
+            continue;
+        }
+        std::string to, suffix;
+        if (n == "token_embd.weight") to = "model.embed_tokens.weight";
+        else if (n == "output_norm.weight") to = "model.norm.weight";
+        else if (n == "output.weight") to = "lm_head.weight";
+        long long l = -1;
+        int used = 0;
+        if (to.empty() && std::sscanf(n.c_str(), "blk.%lld.%n", &l, &used) == 1 && used > 0 &&
+            l >= 0 && l < n_layers) {
+            suffix = n.substr((size_t)used);
+            for (const auto& e : kLayer)
+                if (suffix == e.gguf) to = fmt("model.layers.%lld.%s", l, e.rel);
+        }
+        if (to.empty()) {
+            if (n.ends_with(".bias"))
+                RAD_ERR("llama: %s is a bias, which arch/llama_fp8 does not add", n.c_str());
+            else if (suffix == "attn_qkv.weight")
+                RAD_ERR("llama: %s is q|k|v as one tensor (the converter's --fuse-qkv), which "
+                        "LlamaForCausalLM's names do not spell; convert the model without it",
+                        n.c_str());
+            else
+                RAD_ERR("llama: '%s' is no tensor of llama.cpp's llama layout this reader knows "
+                        "(blocks 0..%lld), so it is refused rather than left unread", n.c_str(),
+                        (long long)(n_layers - 1));
+            return RAD_E_FORMAT;
+        }
+        if (index_.count(to)) {
+            RAD_ERR("llama: %s would be read as %s, which the checkpoint already holds", n.c_str(),
+                    to.c_str());
+            return RAD_E_FORMAT;
+        }
+        if (suffix == "attn_q.weight" || suffix == "attn_k.weight") {
+            RAD_TRY(unpermute(t, suffix == "attn_q.weight" ? meta_.m.n_head : meta_.m.n_head_kv));
+            ++n_permuted;
+        }
+        index_.erase(n);
+        t.name = to;
+        index_.emplace(to, at);
+        ++n_named;
+    }
+    /* rope_freqs.weight is stated as rope_scaling (meta_from_gguf), which the plugin reads. */
+    if (dropped != tensors_.end()) {
+        tensors_.erase(dropped);
+        index_.clear();
+        for (size_t i = 0; i < tensors_.size(); ++i) index_.emplace(tensors_[i].name, i);
+    }
+    RAD_INFO("llama: %lld GGUF tensors read under LlamaForCausalLM's names, the rows of %lld q and "
+             "k projections back in its rotary order", (long long)n_named, (long long)n_permuted);
+    return RAD_OK;
+}
+
+int Checkpoint::llama_cpp_gemma3_layouts() {
+    /* llama.cpp's gemma3 tensors under the names arch/gemma3 reads (Gemma3ForConditionalGeneration's
+     * language_model.model.*), with the converter's one change of values undone: Gemma3Model adds 1
+     * to every norm (norm_shift, in f32 after widening the release's bf16), and the plugin's norms
+     * add it themselves (x_hat * (1 + w)), so it is taken off again, in f32. q's and k's rows are
+     * as the release has them: llama.cpp rotates gemma3 by halves (LLAMA_ROPE_TYPE_NEOX). A bias, a
+     * fused attn_qkv and a tensor of no name this knows are refused by name. */
+    const std::string top = "language_model.model.";
+    static const struct { const char* gguf; const char* rel; } kLayer[] = {
+        { "attn_norm.weight",           "input_layernorm.weight" },
+        { "attn_q.weight",              "self_attn.q_proj.weight" },
+        { "attn_k.weight",              "self_attn.k_proj.weight" },
+        { "attn_v.weight",              "self_attn.v_proj.weight" },
+        { "attn_output.weight",         "self_attn.o_proj.weight" },
+        { "attn_q_norm.weight",         "self_attn.q_norm.weight" },
+        { "attn_k_norm.weight",         "self_attn.k_norm.weight" },
+        { "post_attention_norm.weight", "post_attention_layernorm.weight" },
+        { "ffn_norm.weight",            "pre_feedforward_layernorm.weight" },
+        { "post_ffw_norm.weight",       "post_feedforward_layernorm.weight" },
+        { "ffn_gate.weight",            "mlp.gate_proj.weight" },
+        { "ffn_up.weight",              "mlp.up_proj.weight" },
+        { "ffn_down.weight",            "mlp.down_proj.weight" } };
+    const int64_t n_layers = meta_.m.n_layers;
+    auto unshift = [&](SrcTensor& t) -> int {
+        const int64_t n = t.numel();
+        std::vector<float> v((size_t)n);
+        if (piece_f32(t, 0, n, v.data()) < 0) {
+            RAD_ERR("gemma3: %s cannot be read as f32", t.name.c_str());
+            return RAD_E_FORMAT;
+        }
+        for (float& x : v) x -= 1.0f;
+        t.owned = std::move(v);
+        t.owned_raw.clear();
+        t.data = t.owned.data();
+        t.rad_dtype = RAD_F32;
+        t.ggml = 0;
+        t.bytes = n * (int64_t)sizeof(float);
+        return RAD_OK;
+    };
+    int64_t n_named = 0, n_shifted = 0;
+    for (size_t at = 0; at < tensors_.size(); ++at) {
+        SrcTensor& t = tensors_[at];
+        const std::string n = t.name;
+        std::string to, suffix;
+        if (n == "token_embd.weight") to = top + "embed_tokens.weight";
+        else if (n == "output_norm.weight") to = top + "norm.weight";
+        else if (n == "output.weight") to = "lm_head.weight";
+        long long l = -1;
+        int used = 0;
+        if (to.empty() && std::sscanf(n.c_str(), "blk.%lld.%n", &l, &used) == 1 && used > 0 &&
+            l >= 0 && l < n_layers) {
+            suffix = n.substr((size_t)used);
+            for (const auto& e : kLayer)
+                if (suffix == e.gguf) to = fmt("%slayers.%lld.%s", top.c_str(), l, e.rel);
+        }
+        if (to.empty()) {
+            if (n.ends_with(".bias"))
+                RAD_ERR("gemma3: %s is a bias, which arch/gemma3 does not add", n.c_str());
+            else if (suffix == "attn_qkv.weight")
+                RAD_ERR("gemma3: %s is q|k|v as one tensor (the converter's --fuse-qkv), which "
+                        "Gemma3ForConditionalGeneration's names do not spell; convert the model "
+                        "without it", n.c_str());
+            else
+                RAD_ERR("gemma3: '%s' is no tensor of llama.cpp's gemma3 layout this reader knows "
+                        "(blocks 0..%lld), so it is refused rather than left unread", n.c_str(),
+                        (long long)(n_layers - 1));
+            return RAD_E_FORMAT;
+        }
+        if (index_.count(to)) {
+            RAD_ERR("gemma3: %s would be read as %s, which the checkpoint already holds", n.c_str(),
+                    to.c_str());
+            return RAD_E_FORMAT;
+        }
+        if (n.ends_with("norm.weight")) {
+            if (t.shape.size() != 1) {
+                RAD_ERR("gemma3: %s is not one vector", n.c_str());
+                return RAD_E_SHAPE;
+            }
+            RAD_TRY(unshift(t));
+            ++n_shifted;
+        }
+        index_.erase(n);
+        t.name = to;
+        index_.emplace(to, at);
+        ++n_named;
+    }
+    RAD_INFO("gemma3: %lld GGUF tensors read under Gemma3ForConditionalGeneration's names, %lld "
+             "norms less the 1 llama.cpp's converter adds", (long long)n_named,
+             (long long)n_shifted);
     return RAD_OK;
 }
 
@@ -8059,6 +9818,10 @@ int Checkpoint::raon_mhc_fuse() {
 
 int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* dst,
                     std::string* why) {
+    if (w.full) {      /* narrowed: its planes are the whole weight's */
+        if (why) *why = "'" + w.name + "' " + w.why;
+        return RAD_E_UNSUPPORTED;
+    }
     auto refuse = [&](int rc, std::string m) {
         if (why) *why = std::move(m);
         return rc;
@@ -8239,7 +10002,14 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
                 const int64_t n = r - base;
                 if (role == "codes" && c.ct_group) {
                     const uint8_t* q = (const uint8_t*)c.data + n * (K / 2);
-                    for (int64_t i = 0; i < K / 2; ++i) *o++ = q[i] ^ flip;
+                    if (w.enc.plane[0].dtype == RAD_I8) {   /* import codes=i8 */
+                        for (int64_t i = 0; i < K / 2; ++i) {
+                            *o++ = (uint8_t)(int8_t)((int)(q[i] & 0xFu) - 8);
+                            *o++ = (uint8_t)(int8_t)((int)(q[i] >> 4) - 8);
+                        }
+                    } else {
+                        for (int64_t i = 0; i < K / 2; ++i) *o++ = q[i] ^ flip;
+                    }
                 } else if (role == "codes") {
                     const uint8_t* q = (const uint8_t*)c.data;
                     for (int64_t wi = 0; wi < K * c.gptq_bits / 32; ++wi) {
@@ -8267,6 +10037,44 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         }
         return RAD_OK;
     }
+    if (w.ggml_blocks && w.pieces[0]->ggml == lq::ggml::TYPE_Q2_0) {
+        /* A Q2_0 block is a half and 16 bytes of codes, value j in bits 2j..2j+1, which is where
+         * the u2 plane keeps element j: the codes are the blocks without their scales. */
+        if (w.enc.plane[k].kind == RAD_PLANE_TABLE) {
+            static const int8_t kLevel[4] = { -1, 0, 1, 2 };
+            std::memcpy(o, kLevel, (size_t)(nr * 4));
+            return RAD_OK;
+        }
+        const bool codes = !std::strcmp(w.enc.plane[k].role, "codes");
+        const int64_t rb = w.cols / 64 * 18;
+        int64_t base = 0;
+        for (const SrcTensor* piece : w.pieces) {
+            const int64_t prows = piece->numel() / w.cols;
+            for (int64_t r = std::max(r0, base); r < std::min(r0 + nr, base + prows); ++r) {
+                const uint8_t* b = (const uint8_t*)piece->data + (r - base) * rb;
+                for (int64_t g = 0; g < w.cols / 128; ++g, b += 36) {
+                    if (codes) {
+                        std::memcpy(o, b + 2, 16);
+                        std::memcpy(o + 16, b + 20, 16);
+                        o += 32;
+                        continue;
+                    }
+                    if (std::memcmp(b, b + 18, 2))
+                        return refuse(RAD_E_UNSUPPORTED,
+                                      "'" + piece->name + "' row " + std::to_string(r - base) +
+                                          " has two scales in columns " + std::to_string(g * 128) +
+                                          ".." + std::to_string(g * 128 + 127) + ", and the two-bit "
+                                          "form keeps one per 128; give the weight a recipe rule");
+                    uint16_t h;
+                    std::memcpy(&h, b, 2);
+                    rad_store_f32(o, RAD_BF16, 0, lq::ggml::f16_to_f32(h));
+                    o += 2;
+                }
+            }
+            base += prows;
+        }
+        return RAD_OK;
+    }
     if (w.ggml_blocks) {
         /* GGUF blocks, split one row at a time into every plane's row: a call pays the whole row
          * for the one plane it keeps, and rad-convert asks plane by plane. A TABLE plane's row
@@ -8285,9 +10093,20 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         uint8_t* row[RAD_ENC_MAX_PLANES] = { nullptr };
         for (int i = 0; i < w.enc.n_planes; ++i) row[i] = split.data() + at[i];
         const RadEncPlane& pk = w.enc.plane[k];
+        /* A zero-padded weight (resolve_pad): each row's blocks assembled from the source's and
+         * zero blocks, then split like any row. */
+        std::vector<uint8_t> padrow;
+        const GgufDtype* pgd = w.padded ? gguf_dtype(w.pieces[0]->ggml) : nullptr;
+        if (w.padded) {
+            if (!pgd || pgd->blck <= 0 || w.cols <= 0 || w.cols % pgd->blck)
+                return refuse(RAD_E_SHAPE, "'" + w.name + "' is padded to " +
+                                           std::to_string(w.cols) + " columns, no whole blocks");
+            padrow.assign((size_t)(w.cols / pgd->blck * (int64_t)pgd->block_bytes), 0);
+        }
         if (pk.kind == RAD_PLANE_TABLE) {
             const SrcTensor& p0 = *w.pieces[0];
-            ggml_plane_row(p0.ggml, w.enc, (const uint8_t*)p0.data, w.cols, row);
+            ggml_plane_row(p0.ggml, w.enc, w.padded ? padrow.data() : (const uint8_t*)p0.data,
+                           w.cols, row);
             const int64_t trow = rad_enc_row_bytes(pk.dtype, pk.extent[1]);
             for (int64_t r = 0; r < nr; ++r)
                 std::memcpy(o + r * trow, row[k] + (r0 + r) * trow, (size_t)trow);
@@ -8295,6 +10114,40 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
         }
         if (w.cols <= 0)
             return refuse(RAD_E_SHAPE, "'" + w.name + "' has no columns");
+        if (w.padded) {
+            const SrcTensor& a = *w.pieces[0];
+            const int64_t acols = a.shape.empty() ? 0 : a.shape.back();
+            const int64_t bb = (int64_t)pgd->block_bytes;
+            if (acols <= 0 || acols % pgd->blck || a.bytes != a.numel() / pgd->blck * bb)
+                return refuse(RAD_E_SHAPE, "'" + a.name + "' is not whole rows of " +
+                                           pgd->name + " blocks");
+            const int64_t arb = acols / pgd->blck * bb;
+            for (int64_t r = r0; r < r0 + nr; ++r) {
+                uint8_t* dst = padrow.data();
+                const int rc = walk_padded(
+                    w, r * w.cols, (r + 1) * w.cols,
+                    [&](const SrcTensor& src, int64_t e, int64_t run) {
+                        if ((e % acols) % pgd->blck || run % pgd->blck) return (int)RAD_E_SHAPE;
+                        const int64_t n = run / pgd->blck * bb;
+                        std::memcpy(dst, (const uint8_t*)src.data + (e / acols) * arb +
+                                             (e % acols) / pgd->blck * bb, (size_t)n);
+                        dst += n;
+                        return (int)RAD_OK;
+                    },
+                    [&](int64_t run) {
+                        const int64_t n = run / pgd->blck * bb;
+                        std::memset(dst, 0, (size_t)n);
+                        dst += n;
+                    });
+                if (rc != RAD_OK)
+                    return refuse(RAD_E_SHAPE, "'" + w.name + "': row " + std::to_string(r) +
+                                               " does not fall on whole blocks");
+                ggml_plane_row(a.ggml, w.enc, padrow.data(), w.cols, row);
+                std::memcpy(o, row[k], (size_t)(at[k + 1] - at[k]));
+                o += at[k + 1] - at[k];
+            }
+            return RAD_OK;
+        }
         int64_t base = 0;
         for (const SrcTensor* piece : w.pieces) {
             const int64_t prows = piece->numel() / w.cols;
@@ -8347,9 +10200,14 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
     /* An FP8 scale shipped once per row or per tensor and written per row (a per-tensor piece's
      * scale repeated), or over the block grid an `import` rule asks for, rounded to the plane's
      * dtype. ckpt_import_form checked that every block's rows share their scale. */
+    auto piece_rows = [](const SrcTensor& t) -> int64_t {
+        int64_t pr = 0, pc_unused = 0;
+        rad_enc_view((uint32_t)t.shape.size(), t.shape.data(), &pr, &pc_unused);
+        return pr;
+    };
     bool any_one = false;
     for (size_t p = 0; p < src.size() && k > 0; ++p)
-        any_one = any_one || per_tensor_scale(*src[p], w.pieces[p]->shape[0]);
+        any_one = any_one || per_tensor_scale(*src[p], piece_rows(*w.pieces[p]));
     if (w.imported && k > 0 &&
         (dt != src[0]->rad_dtype || w.enc.plane[k].block[0] != 1 || w.form.block[1] != 0 || any_one)) {
         const int64_t br = w.enc.plane[k].block[0] > 0 ? w.enc.plane[k].block[0] : w.rows;
@@ -8357,10 +10215,10 @@ int ckpt_plane_rows(const CkptWeight& w, int k, int64_t r0, int64_t nr, void* ds
             /* Logical row i * br's piece, and its scale. */
             int64_t r = i * br, base = 0;
             size_t p = 0;
-            while (p + 1 < w.pieces.size() && r >= base + w.pieces[p]->shape[0])
-                base += w.pieces[p++]->shape[0];
+            while (p + 1 < w.pieces.size() && r >= base + piece_rows(*w.pieces[p]))
+                base += piece_rows(*w.pieces[p++]);
             const SrcTensor& s = *src[p];
-            const bool one = per_tensor_scale(s, w.pieces[p]->shape[0]);
+            const bool one = per_tensor_scale(s, piece_rows(*w.pieces[p]));
             const float v = rad_load_f32(s.data, s.rad_dtype, one ? 0 : r - base);
             for (int64_t j = 0; j < pc; ++j) rad_store_f32(o, dt, j, v);
             o += pc * eb;

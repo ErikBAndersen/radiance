@@ -318,12 +318,13 @@ bool pre_params(const RadArgs* a, int64_t* n, int64_t* hc, int64_t* iters, float
 }
 bool pre_outputs(const RadTensor& h, const RadTensor& scale, const RadTensor& base,
                  const RadTensor& x, const RadTensor& post, const RadTensor& comb, int64_t rows,
-                 int64_t n, int64_t hc) {
+                 int64_t n, int64_t hc, bool collapse = true) {
     const int64_t mix = hc * (hc + 2);
     return matrix(h, rows, hc * n) && scale.rank == 1 && scale.dtype == RAD_F32 &&
            numel(&scale) == 3 && base.rank == 1 && base.dtype == RAD_F32 && numel(&base) == mix &&
-           matrix(x, rows, n) && matrix(post, rows, hc) && matrix(comb, rows, hc * hc) &&
-           post.dtype == RAD_F32 && comb.dtype == RAD_F32;
+           (collapse ? matrix(x, rows, n) : (matrix(x, rows, hc) && x.dtype == RAD_F32)) &&
+           matrix(post, rows, hc) && matrix(comb, rows, hc * hc) && post.dtype == RAD_F32 &&
+           comb.dtype == RAD_F32;
 }
 /* Row r from its RMS-scaled coefficients and the widened residual row hv: the gates, the Sinkhorn
  * mixing, and the collapse of hv into `x` (mhc_pre) or the pre gates into `pre_out` (mhc_mix). */
@@ -379,11 +380,8 @@ int mhc_pre_or_mix(const RadArgs* a, bool collapse) {
     const auto &t4 = a->t[4], &post = a->t[5], &comb = a->t[6];
     if (h.rank != 2) return RAD_E_SHAPE;
     const int64_t rows = h.shape[0], width = hc * n, mix = hc * (hc + 2);
-    if (rows < 1 || !matrix(fn, mix, width) || fn.dtype != RAD_F32 || !matrix(h, rows, width) ||
-        scale.rank != 1 || scale.dtype != RAD_F32 || numel(&scale) != 3 || base.rank != 1 ||
-        base.dtype != RAD_F32 || numel(&base) != mix || !matrix(post, rows, hc) ||
-        !matrix(comb, rows, hc * hc) || post.dtype != RAD_F32 || comb.dtype != RAD_F32 ||
-        (collapse ? !matrix(t4, rows, n) : (!matrix(t4, rows, hc) || t4.dtype != RAD_F32)))
+    if (rows < 1 || !matrix(fn, mix, width) || fn.dtype != RAD_F32 ||
+        !pre_outputs(h, scale, base, t4, post, comb, rows, n, hc, collapse))
         return RAD_E_SHAPE;
     AVX_PARALLEL_FOR_IF(rows * width * mix >= AVX_PAR_MIN)
     for (int64_t r = 0; r < rows; ++r) {
@@ -410,7 +408,7 @@ AVX_KERNEL(mhc_pre_partial) {
     const int64_t n = p_int(a, "n", 0), hc = p_int(a, "hc", 0), chunk = p_int(a, "chunk", 0);
     const int64_t first = p_int(a, "first", -1), count = p_int(a, "chunks", 0);
     if (n < 1 || hc < 2 || hc > 8 || chunk < 1 || (hc * n) % chunk || first < 0 || count < 1 ||
-        first + count > hc * n / chunk)
+        count > hc * n / chunk - first)
         return RAD_E_SHAPE;
     const auto &h = a->t[0], &fn = a->t[1], &part = a->t[2];
     if (h.rank != 2) return RAD_E_SHAPE;
@@ -623,6 +621,7 @@ AVX_KERNEL(kda_update) {
         const int64_t seq = sh / H, head = sh % H;
         const int64_t begin = ldi(&cu, seq * cu.stride[0]);
         const int64_t end = ldi(&cu, (seq + 1) * cu.stride[0]);
+        if (begin == end) continue;
         const int64_t na = accepted ? ldi(accepted, offlin(accepted, seq)) : 1;
         const int64_t read =
             ldi(&idx, seq * idx.stride[0] + (verify && !anchor ? na - 1 : 0) * idx.stride[1]);
