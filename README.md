@@ -1,6 +1,63 @@
-# Radiance and llama.cpp GGUF files (R9700 / RDNA4)
+# Radiance at home: what this work is about, and why
 
-This repository began as a fork of [Radiance](https://codeberg.org/StillDeadcode/radiance), an inference server for AMD GPUs, that served llama.cpp GGUF files. **This branch is upstream Radiance 2.14.0 with no code change**, only this section and [docs/GGUF.md](docs/GGUF.md). The converter half of the fork went upstream, and the serving half became plugins, so a fork of the engine is no longer needed.
+This is my copy of [Radiance](https://codeberg.org/StillDeadcode/radiance), an open-source server that runs AI models on AMD graphics cards. The code on this branch is Radiance 2.14.0, unchanged, because most of what I wrote for it is now part of Radiance itself. This page tells how that came about. [What to use for what](#what-to-use-for-what) is further down, and [every pull request](docs/CONTRIBUTIONS.md) has a page of its own.
+
+## Why
+
+I want an AI coding assistant that is good enough for real work and runs at home, on my own hardware, without a cloud. For that I have two AMD Radeon AI PRO R9700 cards in a workstation with processors from 2016.
+
+Of the engines I tried, I chose Radiance. It is open source, it has code written for exactly these cards, and it was already fast.
+
+There is a second reason. For many years I maintained BusyBox and Buildroot. Other people do that now, and I still get to use them. I would like the same here. The better Radiance becomes, the more people will use it and improve it, and all of us get a better engine, including those who want to run models at home but have no time to work on one.
+
+## How it went
+
+I did this work by directing AI coding agents. I chose what to work on, and what they wrote was tested on my own machine, and timed where it was about speed, before it was sent.
+
+**It began with a file format.** New open models appear as GGUF, the file format of llama.cpp, often on the day they are released, in many sizes and fine-tuned variants. Radiance has a format of its own, laid out for the card. I wanted Radiance to read a GGUF for two reasons: to try a model the day it comes out, and to run the very same file in two engines. If the weights and the card are the same, any difference in speed or in the answer belongs to the engine.
+
+**The first answer was no.** From 10 to 14 December I sent 19 pull requests that taught Radiance to serve GGUF files as they are. All 19 were declined. The maintainer prefers Radiance's own formats, and on these cards they are indeed faster.
+
+**So I asked what would help.** I wrote down nine smaller things ([#1420](https://codeberg.org/StillDeadcode/radiance/issues/1420)). All of them were about *converting* a GGUF into Radiance's own format, not about serving it. Two days later the answer was that small, well-tested pull requests for the converter are welcome.
+
+**The reworked version went in.** All nine are in Radiance today, and more followed. Its converter now reads GGUF files of Llama 3, Mistral 7B, Gemma 3, Qwen 3.5 to 3.8, Qwen4 and Muse Glimmer. Of the 19 ideas that were declined, 14 came back whole or in part, as converter work or along with a new model. The result is better than what I first offered: you start from the file you can get, and end with the format that runs fastest.
+
+**The rest became a plugin.** Some people still want a GGUF served exactly as it is, and so do I when I compare engines. Radiance supports plugins for exactly such cases, so this part now lives in [radiance-gguf-pack](https://codeberg.org/ErikBAndersen/radiance-gguf-pack), which works with the unmodified release. The fork needed no engine code of its own any more.
+
+**Then it became mostly about speed.** I ran the Cascade-3 model in both engines, each with its own file, and compared them step by step. Radiance read prompts nearly twice as fast, but it wrote a little slower: 121 tokens a second against llama.cpp's 127 (HIP). The comparison showed why. Radiance's output layer read twice as much data as it had to, and some numbers were converted twice. With both fixed it writes 137 ([#1609](https://codeberg.org/StillDeadcode/radiance/pulls/1609)). I have worked that way since: measure each step, find where the card waits or does something twice, and fix that.
+
+## Some of the work, in plain words
+
+**A model too big for the card.** NemoChonk-Nano has 95 billion parameters. On one 32 GB card, most of it has to stay in the computer's main memory, and fetching the parts for every word is slow. Radiance could already let the processor compute some of them where they lie, on newer processors and in one number format. I brought that to older processors (Qwen4 35B: 25 to 107 tokens a second, [#1551](https://codeberg.org/StillDeadcode/radiance/pulls/1551)) and to the format NemoChonk comes in (67 to 98 tokens a second, [#1552](https://codeberg.org/StillDeadcode/radiance/pulls/1552)). The gain is largest on an older machine like mine. Another user with a newer one measured 6 to 9 %.
+
+**Small jobs that kept the card waiting.** After each small job a graphics card pauses briefly before the next. Muse Glimmer's 4-bit layers used two jobs where one is enough. Joining them made it write 8 % faster for one user and 15 % for four, with every word the same ([#1760](https://codeberg.org/StillDeadcode/radiance/pulls/1760)).
+
+**The right tool for the size.** With two users at once, the same model fell between two of the card's programs: too much work for the small one, too little for the big one. A version for that size cut each step from 65 to 52 milliseconds ([#1801](https://codeberg.org/StillDeadcode/radiance/pulls/1801)).
+
+**An assistant that stopped after 400 tool calls.** For every tool result, Muse Glimmer's chat template searched the whole conversation again. Long sessions became slow, and then every request was refused. Preparing a request with 350 tool calls now takes 0.4 seconds instead of 8.4, and one with 3,200 still works ([#1804](https://codeberg.org/StillDeadcode/radiance/pulls/1804)).
+
+**Answers that went wrong at random.** With some models the card could start computing before the last weights had arrived. The program did wait for them, but at a step that was planned and then never run. Answers changed from one run to the next, or repeated without end. Now it waits at the first step that really runs ([#1351](https://codeberg.org/StillDeadcode/radiance/pulls/1351)).
+
+**A 27-billion-parameter model in 7.4 GiB.** Ternary Bonsai 2.5 stores each weight as -1, 0 or +1 times a scale. Radiance now serves those weights exactly as the GGUF holds them, at 52 tokens a second, against 44 for llama.cpp (HIP) with the same file ([#1747](https://codeberg.org/StillDeadcode/radiance/pulls/1747)).
+
+**Problems that say so.** Twelve of the accepted changes make a silent problem visible: a full disk during a conversion, a damaged weight, a setting that has no effect, a card that was reset.
+
+## Where it stands
+
+| pull requests to Radiance, 10 to 29 December 2026 | |
+|---|---|
+| accepted, and in releases 2.11 to 2.14 | 61 |
+| open, waiting for review | 28 |
+| declined (19 of them the first GGUF series) | 22 |
+| replaced by a newer copy of my own | 3 |
+
+Most of the open ones are about speed. The largest makes Muse Glimmer write 62 to 76 % faster when four or eight requests come in together ([#1871](https://codeberg.org/StillDeadcode/radiance/pulls/1871)). [The full list](docs/CONTRIBUTIONS.md) has every one, with what became of the declined ones.
+
+Radiance is StillDeadcode's project, and many people work on it. The engine, its formats and most of its kernels are theirs. llama.cpp made the comparison possible, and other users tested some of these changes on machines I do not have.
+
+*All speeds were measured on one R9700 in a PCIe 3.0 slot of a machine with two Xeon E5-2698 v4. Each is one change's own before and after, on the release it was written for, so they cannot be added up.*
+
+## What to use for what
 
 | you want to | use |
 |---|---|
@@ -10,41 +67,11 @@ This repository began as a fork of [Radiance](https://codeberg.org/StillDeadcode
 | the same for Prism's Ternary Bonsai 2 and 2.5 | stock Radiance 2.14.0, one card |
 | the same for other Qwen3.5 files | the old full fork, branch [`gguf-2.12.1`](https://codeberg.org/ErikBAndersen/radiance/src/branch/gguf-2.12.1) |
 
-Serving the file's own blocks gives the weights llama.cpp serves, so a fine-tune can run the day its GGUF appears and two engines can be compared on one file. Measured on 29 December 2026 on the official 2.14.0 image, one R9700, one request at a time, against the faster of llama.cpp's HIP and Vulkan backends: Qwen4-35B-A3B UD-Q4_K_XL writes 121 tok/s against 77, Mistral-7B Q4_K_M 115 against 111, Llama-3.2-1B Q4_K_M 444 against 350. A 16K prompt is read 1.45 to 2.3 times as fast. One case is slower: after a 16K prompt Llama-3.2-1B writes 82 tok/s against 261, because Radiance has no writing kernel for attention heads 64 wide.
+The plugin pack's release for Radiance 2.14.0 is [2.14.0-r0.1.0](https://codeberg.org/ErikBAndersen/radiance-gguf-pack/releases/tag/2.14.0-r0.1.0). Measured on 29 December 2026 on the official image, one request at a time, against the faster of llama.cpp's HIP and Vulkan backends with the same file: Qwen4-35B-A3B UD-Q4_K_XL writes 121 tokens a second against 77, Mistral-7B Q4_K_M 115 against 111, Llama-3.2-1B Q4_K_M 444 against 350. A 16K prompt is read 1.45 to 2.3 times as fast. One case is slower: after a 16K prompt Llama-3.2-1B writes 82 against 261, because Radiance has no writing kernel for attention heads 64 wide.
 
-The release for Radiance 2.14.0 is [2.14.0-r0.1.0](https://codeberg.org/ErikBAndersen/radiance-gguf-pack/releases/tag/2.14.0-r0.1.0), with the method and the raw logs.
+One limit today: Radiance 2.14.0 refuses GGUF files written by llama.cpp's tools since 15 December 2026. The fix is offered upstream ([#1854](https://codeberg.org/StillDeadcode/radiance/pulls/1854)).
 
-## What this work has added to Radiance
-
-In plain words: models answer faster on the same card, a model too big for one card still runs well because the processor shares the work, many files made for llama.cpp can be converted to Radiance's own format, and faults that used to pass silently now give a clear message.
-
-61 pull requests from this repository are in upstream Radiance, 38 of them new in 2.14.0 (28 December 2026). 22 more are open. The GGUF work came first. Running the same file in two engines made it easy to see where the time goes, and much of what followed is speed.
-
-**In Radiance now**
-
-| model | change | result |
-|---|---|---|
-| NemoChonk-Nano 95B-A7B | the CPU computes experts that are not on the card ([#1552](https://codeberg.org/StillDeadcode/radiance/pulls/1552), opt-in), and starts on them earlier ([#1785](https://codeberg.org/StillDeadcode/radiance/pulls/1785)) | writes 46 to 56 % faster; then steps 7 to 10 % shorter |
-| Qwen4-35B-A3B, 8 bits | the same on a processor with AVX2 only ([#1551](https://codeberg.org/StillDeadcode/radiance/pulls/1551)) | 25 to 107 tok/s |
-| Muse Glimmer 1.5 30B | window attention for writing ([#1657](https://codeberg.org/StillDeadcode/radiance/pulls/1657)), chained 4-bit products ([#1760](https://codeberg.org/StillDeadcode/radiance/pulls/1760)), a 4-bit kernel for 17 to 32 rows ([#1801](https://codeberg.org/StillDeadcode/radiance/pulls/1801)) | about 10 % less GPU time a drafting cycle; 8 % faster at one request, 15 % at four; steps 20 % shorter at two |
-| Nemotron-Labs-Cascade-3 30B-A3B | new model ([#1609](https://codeberg.org/StillDeadcode/radiance/pulls/1609)) | 136 tok/s; reads prompts 1.9 times as fast as llama.cpp with its Q5_K_M file |
-| Ternary Bonsai 2.5 27B | new model ([#1747](https://codeberg.org/StillDeadcode/radiance/pulls/1747)) | 7.4 GiB; 52 tok/s, 80 to 114 with its MTP drafter |
-| `rad-convert` | AVX2 trellis search ([#1542](https://codeberg.org/StillDeadcode/radiance/pulls/1542)) | that step runs 12 times as fast |
-
-**Offered upstream, still open**
-
-| model | result |
-|---|---|
-| Muse Glimmer 1.5 30B, 4 bits | writes 62 to 76 % faster with four or eight requests ([#1871](https://codeberg.org/StillDeadcode/radiance/pulls/1871), which builds on [#1848](https://codeberg.org/StillDeadcode/radiance/pulls/1848)); reads prompts 5.5 % faster ([#1844](https://codeberg.org/StillDeadcode/radiance/pulls/1844)) |
-| Muse Glimmer 1.5 30B | reads long prompts up to 8 % faster ([#1847](https://codeberg.org/StillDeadcode/radiance/pulls/1847)); steps 4.5 % ([#1865](https://codeberg.org/StillDeadcode/radiance/pulls/1865)), 3.5 % ([#1892](https://codeberg.org/StillDeadcode/radiance/pulls/1892)) and, in conversations of 126,000 tokens, 7 % ([#1910](https://codeberg.org/StillDeadcode/radiance/pulls/1910)) shorter |
-| Muse Glimmer 1.5 30B, 4 bits | steps 3.5 % ([#1911](https://codeberg.org/StillDeadcode/radiance/pulls/1911)) and 1.8 % ([#1912](https://codeberg.org/StillDeadcode/radiance/pulls/1912)) shorter |
-| Cascade-3 30B-A3B | 142 to 172 tok/s ([#1853](https://codeberg.org/StillDeadcode/radiance/pulls/1853)) |
-| Qwen4-35B-A3B | steps 4.7 % shorter ([#1892](https://codeberg.org/StillDeadcode/radiance/pulls/1892)); writes 3 % faster with a drafter ([#1866](https://codeberg.org/StillDeadcode/radiance/pulls/1866)); steps 3 % shorter with eight requests ([#1875](https://codeberg.org/StillDeadcode/radiance/pulls/1875)) |
-| NemoChonk-Nano 95B-A7B | steps 3.9 % shorter ([#1852](https://codeberg.org/StillDeadcode/radiance/pulls/1852)) |
-
-Each figure is that pull request's own before and after, on the release it was written for, so they cannot simply be added up. All were measured on one R9700 in a PCIe 3.0 x16 slot of a machine with two Xeon E5-2698 v4. The CPU's share depends on the machine: on PCIe 5.0 another user measured 6 to 9 % from [#1552](https://codeberg.org/StillDeadcode/radiance/pulls/1552).
-
-[docs/GGUF.md](docs/GGUF.md) has the GGUF details: what upstream accepted, what only the full fork does, and the branches.
+[docs/GGUF.md](docs/GGUF.md) has the details of the GGUF part: what upstream took, what only the old fork does, and the branches.
 
 ---
 
