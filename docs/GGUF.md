@@ -16,8 +16,8 @@ One limit of 2.14.0: files that `llama-quantize` or `gguf-split` wrote since 15 
 
 | GGUF | the pack |
 |---|---|
-| llama (Llama 3.x, Mistral), Qwen3 dense | release 2.10.1-r0.1.0, for Radiance 2.10.1 |
-| the same, and Qwen4-35B-A3B and its fine-tunes | the next release, for Radiance 2.14.0, not out yet |
+| llama (Llama 3.x, Mistral), Qwen3 dense, Qwen4-35B-A3B and its fine-tunes | release [2.14.0-r0.1.0](https://codeberg.org/ErikBAndersen/radiance-gguf-pack/releases/tag/2.14.0-r0.1.0), for Radiance 2.14.0 |
+| llama, Qwen3 dense | release [2.10.1-r0.1.0](https://codeberg.org/ErikBAndersen/radiance-gguf-pack/releases/tag/2.10.1-r0.1.0), for Radiance 2.10.1 |
 | Muse Glimmer, Gemma 3 | not in the pack. Stock 2.14.0 converts these files |
 | Prism's Ternary Bonsai 2 and 2.5 | not in the pack. Stock 2.14.0 serves their two-bit blocks as stored |
 | other Qwen3.5 files, GLM-5.3-Flash | not in the pack; the full fork has them |

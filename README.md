@@ -10,9 +10,9 @@ This repository began as a fork of [Radiance](https://codeberg.org/StillDeadcode
 | the same for Prism's Ternary Bonsai 2 and 2.5 | stock Radiance 2.14.0, one card |
 | the same for other Qwen3.5 files | the old full fork, branch [`gguf-2.12.1`](https://codeberg.org/ErikBAndersen/radiance/src/branch/gguf-2.12.1) |
 
-Serving the file's own blocks gives the weights llama.cpp serves, so a fine-tune can run the day its GGUF appears and two engines can be compared on one file. On Qwen4-35B-A3B UD-Q4_K_XL, one R9700, Radiance 2.13.0 built from source decoded 112 tok/s with the pack's 2.13.0 draft, and its output was the full fork's bit for bit (2026-12-23). Nothing has been measured on a card with the pack for 2.14.0 yet.
+Serving the file's own blocks gives the weights llama.cpp serves, so a fine-tune can run the day its GGUF appears and two engines can be compared on one file. Measured on 29 December 2026 on the official 2.14.0 image, one R9700, one request at a time, against the faster of llama.cpp's HIP and Vulkan backends: Qwen4-35B-A3B UD-Q4_K_XL writes 121 tok/s against 77, Mistral-7B Q4_K_M 115 against 111, Llama-3.2-1B Q4_K_M 444 against 350. A 16K prompt is read 1.45 to 2.3 times as fast. One case is slower: after a 16K prompt Llama-3.2-1B writes 82 tok/s against 261, because Radiance has no writing kernel for attention heads 64 wide.
 
-The pack's published release is 2.10.1-r0.1.0, for Radiance 2.10.1 and for llama and Qwen3 files. The release for 2.14.0, which adds Qwen4, is not out yet.
+The release for Radiance 2.14.0 is [2.14.0-r0.1.0](https://codeberg.org/ErikBAndersen/radiance-gguf-pack/releases/tag/2.14.0-r0.1.0), with the method and the raw logs.
 
 ## What this work has added to Radiance
 
