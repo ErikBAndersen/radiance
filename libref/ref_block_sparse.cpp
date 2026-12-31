@@ -48,10 +48,9 @@ int ref_attn_block_select(const RadArgs* a, RadStream) {
     if (geom) {
         if (geom->dtype != RAD_I32) return RAD_E_DTYPE;
         if (rad_tensor_numel(geom) < 3) return RAD_E_SHAPE;
-        const int32_t* gp = (const int32_t*)geom->data;
-        gh = gp[0];
-        gw = gp[1];
-        topk = gp[2];
+        gh = ld_int(geom->dtype, geom->data, offlin(geom, 0));
+        gw = ld_int(geom->dtype, geom->data, offlin(geom, 1));
+        topk = ld_int(geom->dtype, geom->data, offlin(geom, 2));
     }
     if (heads <= 0 || hd <= 0 || gh <= 0 || gw <= 0 || radius < 0 || topk < 0)
         return RAD_E_SHAPE;
@@ -70,47 +69,58 @@ int ref_attn_block_select(const RadArgs* a, RadStream) {
     uint8_t* const m = (uint8_t*)mask->data;
     const float root = std::sqrt((float)hd);
 
-    REF_PAR_FOR(heads * nq * nk * hd)
-    for (int64_t hi = 0; hi < heads * nq; ++hi) {
-        const int64_t h = hi / nq, i = hi % nq;
-        std::vector<float> s((size_t)nk, -INFINITY);
-        float peak = -INFINITY;
-        for (int64_t j = 0; j < nk; ++j) {
-            if (!near(i, j)) continue;
-            float dot = 0.0f;
-            for (int64_t d = 0; d < hd; ++d) dot += Q.at(i, h * hd + d) * K.at(j, h * hd + d);
-            s[(size_t)j] = dot / root;
-            peak = std::max(peak, s[(size_t)j]);
+    REF_PAR_REGION(heads * nq * nk * hd) {
+        float* s = ws_get((size_t)nk);
+        REF_FOR_STATIC
+        for (int64_t hi = 0; hi < heads * nq; ++hi) {
+            const int64_t h = hi / nq, i = hi % nq;
+            float peak = -INFINITY;
+            for (int64_t j = 0; j < nk; ++j) {
+                if (!near(i, j)) { s[j] = -INFINITY; continue; }
+                float dot = 0.0f;
+                for (int64_t d = 0; d < hd; ++d) dot += Q.at(i, h * hd + d) * K.at(j, h * hd + d);
+                s[j] = dot / root;
+                peak = std::max(peak, s[j]);
+            }
+            float sum = 0.0f;
+            for (int64_t j = 0; j < nk; ++j)
+                if (near(i, j)) sum += peak > -INFINITY ? ref_exp(s[j] - peak) : 0.0f;
+            const float norm = peak + ref_log(sum);
+            for (int64_t j = 0; j < nk; ++j)
+                stt(p, P.off(hi, j),
+                    near(i, j) ? (peak > -INFINITY ? ref_exp(s[j] - norm) : 0.0f) : -1.0f);
         }
-        float sum = 0.0f;
-        for (int64_t j = 0; j < nk; ++j)
-            if (near(i, j)) sum += ref_exp(s[(size_t)j] - peak);
-        const float norm = peak + std::log(sum);
-        for (int64_t j = 0; j < nk; ++j)
-            stt(p, P.off(hi, j), near(i, j) ? ref_exp(s[(size_t)j] - norm) : -1.0f);
     }
 
-    REF_PAR_FOR(heads * nq * nk)
-    for (int64_t h = 0; h < heads; ++h) {
-        std::vector<float> all;
-        for (int64_t i = 0; i < nq; ++i)
-            for (int64_t j = 0; j < nk; ++j)
-                if (near(i, j)) all.push_back(P.at(h * nq + i, j));
-        float threshold = -INFINITY;
-        if (topk < (int64_t)all.size()) {
-            std::nth_element(all.begin(), all.begin() + topk, all.end(), std::greater<float>());
-            threshold = all[(size_t)topk];
-        }
-        for (int64_t i = 0; i < nq; ++i) {
-            const int64_t r = h * nq + i;
-            int64_t first = -1, kept = 0;
-            for (int64_t j = 0; j < nk; ++j) {
-                const bool cand = near(i, j), on = cand && P.at(r, j) > threshold;
-                if (cand && first < 0) first = j;
-                kept += on;
-                m[Mk.off(r, j)] = on;
+    auto gt_f = [](float x, float y) {
+        const bool nx = std::isnan(x), ny = std::isnan(y);
+        if (nx != ny) return !nx;
+        return x > y;
+    };
+    REF_PAR_REGION(heads * nq * nk) {
+        float* all = ws_get((size_t)(nq * nk));
+        REF_FOR_STATIC
+        for (int64_t h = 0; h < heads; ++h) {
+            int64_t nall = 0;
+            for (int64_t i = 0; i < nq; ++i)
+                for (int64_t j = 0; j < nk; ++j)
+                    if (near(i, j)) all[nall++] = P.at(h * nq + i, j);
+            float threshold = -INFINITY;
+            if (topk < nall) {
+                std::nth_element(all, all + topk, all + nall, gt_f);
+                threshold = all[topk];
             }
-            if (!kept && first >= 0) m[Mk.off(r, first)] = 1;
+            for (int64_t i = 0; i < nq; ++i) {
+                const int64_t r = h * nq + i;
+                int64_t first = -1, kept = 0;
+                for (int64_t j = 0; j < nk; ++j) {
+                    const bool cand = near(i, j), on = cand && P.at(r, j) > threshold;
+                    if (cand && first < 0) first = j;
+                    kept += on;
+                    m[Mk.off(r, j)] = on;
+                }
+                if (!kept && first >= 0) m[Mk.off(r, first)] = 1;
+            }
         }
     }
     return RAD_OK;
@@ -139,27 +149,36 @@ int ref_attn_block_sparse(const RadArgs* a, RadStream) {
     };
     const float root = std::sqrt((float)hd);
 
-    REF_PAR_FOR(M * heads * N * hd)
-    for (int64_t rh = 0; rh < M * heads; ++rh) {
-        const int64_t r = rh / heads, h = rh % heads;
-        std::vector<float> e((size_t)N, 0.0f), acc((size_t)hd, 0.0f);
-        float peak = -INFINITY;
-        for (int64_t j = 0; j < N; ++j) {
-            if (!kept(h, r, j)) continue;
-            float dot = 0.0f;
-            for (int64_t d = 0; d < hd; ++d) dot += Q.at(r, h * hd + d) * K.at(j, h * hd + d);
-            e[(size_t)j] = dot / root;
-            peak = std::max(peak, e[(size_t)j]);
+    REF_PAR_REGION(M * heads * N * hd) {
+        float* buf = ws_get((size_t)(N + hd));
+        float* e = buf;
+        float* acc = buf + N;
+        REF_FOR_STATIC
+        for (int64_t rh = 0; rh < M * heads; ++rh) {
+            const int64_t r = rh / heads, h = rh % heads;
+            float peak = -INFINITY;
+            for (int64_t j = 0; j < N; ++j) {
+                if (!kept(h, r, j)) { e[j] = 0.0f; continue; }
+                float dot = 0.0f;
+                for (int64_t d = 0; d < hd; ++d) dot += Q.at(r, h * hd + d) * K.at(j, h * hd + d);
+                e[j] = dot / root;
+                peak = std::max(peak, e[j]);
+            }
+            float sum = 0.0f;
+            for (int64_t j = 0; j < N; ++j)
+                if (kept(h, r, j)) {
+                    e[j] = peak > -INFINITY ? ref_exp(e[j] - peak) : 0.0f;
+                    sum += e[j];
+                }
+            for (int64_t d = 0; d < hd; ++d) acc[d] = 0.0f;
+            const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+            for (int64_t j = 0; j < N; ++j) {
+                if (!kept(h, r, j)) continue;
+                const float w = e[j] * inv;
+                for (int64_t d = 0; d < hd; ++d) acc[d] += w * V.at(j, h * hd + d);
+            }
+            for (int64_t d = 0; d < hd; ++d) stt(o, O.off(r, h * hd + d), acc[d]);
         }
-        float sum = 0.0f;
-        for (int64_t j = 0; j < N; ++j)
-            if (kept(h, r, j)) sum += e[(size_t)j] = ref_exp(e[(size_t)j] - peak);
-        for (int64_t j = 0; j < N; ++j) {
-            if (!kept(h, r, j)) continue;
-            const float w = e[(size_t)j] / sum;
-            for (int64_t d = 0; d < hd; ++d) acc[(size_t)d] += w * V.at(j, h * hd + d);
-        }
-        for (int64_t d = 0; d < hd; ++d) stt(o, O.off(r, h * hd + d), acc[(size_t)d]);
     }
     return RAD_OK;
 }

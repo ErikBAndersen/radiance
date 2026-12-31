@@ -53,7 +53,6 @@ struct AudioJob {
     std::unique_ptr<AudioRequest> req;
     int32_t  lane = -1;
     uint64_t seq[2] = { 0, 0 };
-    bool     have_kv = false;
     bool     admitted = false;
     bool     failed = false;
     int64_t  T = 0;               /* prompt tokens */
@@ -183,6 +182,9 @@ private:
     /* Host arrays a pass's plugin reads on the host (the _h fields), for the life of the pass. */
     std::vector<int32_t>          h_lane_, h_last_, h_frame_, h_wlane_, h_flags_, h_widx_,
                                   h_wf0_, h_wnf_, h_lcu_, h_rcu_, h_rfrm_, h_rlen_;
+    std::vector<uint64_t>         scratch_seqs_;
+    std::vector<int32_t>          scratch_ctx_;
+    uint64_t                      ref_audio_job_ = 0;
     uint64_t                      next_seq_ = 1;
 };
 

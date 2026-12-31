@@ -19,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -64,7 +65,9 @@ int run_hfget(const std::string& script, const std::string& repo, const std::str
         const char* argv[] = { "sh", script.c_str(), repo.c_str(), dest.c_str(),
                                rev.empty() ? nullptr : rev.c_str(), nullptr };
         execv("/bin/sh", const_cast<char* const*>(argv));
-        std::fprintf(stderr, "hfget: /bin/sh: %s\n", std::strerror(errno));
+        static constexpr char kMsg[] = "hfget: execv /bin/sh failed\n";
+        const ssize_t ignored = ::write(STDERR_FILENO, kMsg, sizeof(kMsg) - 1);
+        (void)ignored;
         _exit(127);
     }
     int status = 0;
@@ -95,6 +98,25 @@ std::string join_subpath(const char* base, const char* sub) {
     return b + sub;
 }
 
+bool safe_private_dir_or_creatable(const std::string& root, const std::string& leaf) {
+    auto check_existing = [](const std::string& p) -> int {
+        struct stat st{};
+        if (::lstat(p.c_str(), &st) != 0) return errno == ENOENT ? 0 : -1;
+        if (!S_ISDIR(st.st_mode)) return -1;
+        if (st.st_uid != ::geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return -1;
+        return ::access(p.c_str(), W_OK | X_OK) == 0 ? 1 : -1;
+    };
+    const int r = check_existing(root);
+    if (r < 0) return false;
+    if (r == 0) {
+        if (::mkdir(root.c_str(), 0700) != 0 && errno != EEXIST) return false;
+        if (check_existing(root) <= 0) return false;
+    }
+    const int l = check_existing(leaf);
+    if (l < 0) return false;
+    return true;
+}
+
 }  /* namespace */
 
 bool hf_repo_id(const std::string& s) {
@@ -117,8 +139,10 @@ std::string hf_default_download_dir() {
         if (path_creatable_or_writable(dir)) return dir;
         const char* tmp = std::getenv("TMPDIR");
         const char* base = (tmp && *tmp) ? tmp : "/tmp";
-        const std::string fallback = join_subpath(base, "/radiance/hf");
-        if (path_creatable_or_writable(fallback)) return fallback;
+        const std::string uid_root =
+            join_subpath(base, ("/radiance-" + std::to_string((unsigned long)::geteuid())).c_str());
+        const std::string fallback = uid_root + "/hf";
+        if (safe_private_dir_or_creatable(uid_root, fallback)) return fallback;
         return dir;
     }
     return std::string();
@@ -138,22 +162,24 @@ std::string hf_served_path(const std::string& dir, std::string* why) {
         else if (name.ends_with(".safetensors") || name.ends_with(".gguf")) ++other_fmt;
     }
     if (ec) {
-        *why = dir + ": " + ec.message();
+        if (why) *why = dir + ": " + ec.message();
         return std::string();
     }
     if (rad.empty()) return dir;
     if (rad.size() == 1) {
         if (other_fmt > 0) {
-            *why = dir + " holds the container " + rad[0] + " beside safetensors or gguf weights; " +
-                   "pass the one to serve as --model " + dir + "/<file>";
+            if (why)
+                *why = dir + " holds the container " + rad[0] + " beside safetensors or gguf weights; " +
+                       "pass the one to serve as --model " + dir + "/<file>";
             return std::string();
         }
         return dir + "/" + rad[0];
     }
     std::string names;
     for (size_t i = 0; i < rad.size(); ++i) names += (i ? ", " : "") + rad[i];
-    *why = dir + " holds " + std::to_string(rad.size()) + " containers (" + names +
-           "); pass the one to serve as --model " + dir + "/<file>";
+    if (why)
+        *why = dir + " holds " + std::to_string(rad.size()) + " containers (" + names +
+               "); pass the one to serve as --model " + dir + "/<file>";
     return std::string();
 }
 
@@ -172,21 +198,26 @@ bool resolve_hf_model(Config& c) {
 
     const std::string script = hfget_path();
     if (script.empty()) {
-        RAD_ERR("--model %s: not a path here, and hfget.sh, which fetches a Hugging Face repo, is "
-                "not installed beside this binary (libexec/radiance/)", repo.c_str());
-        return false;
-    }
-    RAD_INFO("model: %s is not a path here; fetching it as a Hugging Face repo into %s",
-             repo.c_str(), dest.c_str());
-    const int rc = run_hfget(script, repo, dest, c.model_revision);
-    if (rc != 0) {
-        if (rc == 3 && cached) {
-            RAD_WARN("model: %s could not be checked for changes (hfget.sh, above); serving the "
-                     "copy fetched before", repo.c_str());
-        } else {
-            RAD_ERR("--model %s: not a path here, and fetching it as a Hugging Face repo failed "
-                    "(hfget.sh exit %d, above)", repo.c_str(), rc);
+        if (!cached) {
+            RAD_ERR("--model %s: not a path here, and hfget.sh, which fetches a Hugging Face repo, is "
+                    "not installed beside this binary (libexec/radiance/)", repo.c_str());
             return false;
+        }
+        RAD_WARN("model: hfget.sh is not installed beside this binary; serving cached copy of %s",
+                 repo.c_str());
+    } else {
+        RAD_INFO("model: %s is not a path here; fetching it as a Hugging Face repo into %s",
+                 repo.c_str(), dest.c_str());
+        const int rc = run_hfget(script, repo, dest, c.model_revision);
+        if (rc != 0) {
+            if (rc == 3 && cached) {
+                RAD_WARN("model: %s could not be checked for changes (hfget.sh, above); serving the "
+                         "copy fetched before", repo.c_str());
+            } else {
+                RAD_ERR("--model %s: not a path here, and fetching it as a Hugging Face repo failed "
+                        "(hfget.sh exit %d, above)", repo.c_str(), rc);
+                return false;
+            }
         }
     }
     std::string why;

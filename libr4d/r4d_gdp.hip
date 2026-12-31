@@ -233,7 +233,7 @@ __device__ __forceinline__ void r4d_gdp_update_body(GdpArgs g) {
       for (int t = b0; t < e0; ++t) o_head[(long)t * g.op + e] = 0;
     return;
   }
-  if (read >= g.slots || fac >= g.slots) return;
+  if (read >= g.slots || fac >= g.slots || (g.anchor && read == fac)) return;
   const bool warm = !g.init || g.init[s] != 0;
   const int n = g.n;
   /* A record a token: [g | per step: k^ (GKD), v (V), beta] over the head's V * GKD floats. */
@@ -368,7 +368,7 @@ __device__ __forceinline__ void r4d_gdp_replay_body(GdpArgs g) {
   const int b0 = g.cu[s], e0 = g.cu[s + 1];
   if (e0 <= b0) return;
   const int anc = g.sidx[(long)s * g.is0], fac = g.sidx[(long)s * g.is0 + 3L * g.is1];
-  if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots) return;
+  if (anc < 0 || anc >= g.slots || fac < 0 || fac >= g.slots || anc == fac) return;
   const bool warm = !g.init || g.init[s] != 0;
   const int n = g.n, R = 1 + n * (GKD + g.V + 1);
   const int max_rec = (int)((long)g.V * GKD / R);
@@ -586,7 +586,8 @@ __device__ __forceinline__ void r4d_gdp_anchor_v64_body(GdpArgs g) {
   const bool dead = anc < 0 || (g.anchor && fac < 0) || (FUSE_CONV && cslot < 0);
   [[maybe_unused]] int coff = 0;
   if (!dead) {
-    bool bad = anc >= g.slots || (g.anchor && fac >= g.slots) || (FUSE_CONV && cslot >= g.cslots);
+    bool bad = anc >= g.slots || (g.anchor && (fac >= g.slots || anc == fac)) ||
+               (FUSE_CONV && cslot >= g.cslots);
     if constexpr (FUSE_CONV) {
       coff = g.acc ? g.acc[s] - 1 : 0;
       bad = bad || coff < 0 || coff > g.cslen - 3;
@@ -4354,8 +4355,8 @@ int gdp_launch(const RadArgs* a, RadStream s, bool chunk) {
   if (idx->rank != 2 || idx->shape[0] < N || idx->shape[1] < 1 || !fits_i32(idx->shape[1]))
     return R4D_NO(RAD_E_SHAPE);
   if (!fits_i32(idx->stride[0]) || !fits_i32(idx->stride[1])) return R4D_NO(RAD_E_STRIDE);
-  if ((acc && (r4d_numel(acc) < N || acc->stride[acc->rank - 1] != 1)) ||
-      (init && (r4d_numel(init) < N || init->stride[init->rank - 1] != 1)))
+  if ((acc && (r4d_numel(acc) < N || !r4d_contig(acc))) ||
+      (init && (r4d_numel(init) < N || !r4d_contig(init))))
     return R4D_NO(RAD_E_SHAPE);
 
   g.q = (const unsigned short*)q->data;  g.k = (const unsigned short*)k->data;

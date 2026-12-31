@@ -273,9 +273,12 @@ __device__ __forceinline__ void gen_q8_row_i8g(const uint16_t* row, signed char*
             m = fmaxf(m, fabsf(v[j]));
         }
         m = gen_wave_max32(m);
-        const float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+        float sc = m > 0.0f ? m * (1.0f / 127.0f) : 1.0f;
+        float inv = 0.0f;
+        if (!(sc > 0.0f) || !isfinite(sc)) { sc = 1.0f; inv = 0.0f; }
+        else { inv = 1.0f / sc; }
         if (lane == 0) s[kb] = sc;
-        *(uint32_t*)(q + c0) = gen_q8_pack4_i8(v[0], v[1], v[2], v[3], 1.0f / sc);
+        *(uint32_t*)(q + c0) = gen_q8_pack4_i8(v[0], v[1], v[2], v[3], inv);
     }
 }
 

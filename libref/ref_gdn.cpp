@@ -192,7 +192,7 @@ static void conv_channel(const ConvIO& io, int64_t c, int64_t bos, int64_t slen,
  * The l2 norm is rsqrt(sum(x^2) + l2_eps) with no division by head width (a norm, not an RMS);
  * l2_eps defaults to 1e-6, FLA's and libr4d's L2NORM_EPS. */
 int ref_gdn_conv_prep(const RadArgs* a, RadStream) {
-    if (a->n_t < 16) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 16) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *cs = &a->t[5], *cu = &a->t[6];
     const RadTensor *q = &a->t[11], *k = &a->t[12], *v = &a->t[13];
     const RadTensor *g = &a->t[14], *beta = &a->t[15];
@@ -344,7 +344,7 @@ int ref_gdn_conv_prep(const RadArgs* a, RadStream) {
  *
  * No l2 norm: on the decode path the recurrent update does it, as in libr4d. */
 static int conv_update_impl(const RadArgs* a, const RadTensor* par) {
-    if (a->n_t < 10) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 10) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *w = &a->t[1], *cs = &a->t[3], *cu = &a->t[6];
     const RadTensor *q = &a->t[7], *k = &a->t[8], *v = &a->t[9];
     const RadTensor* bias = t_in(a, 2);
@@ -419,7 +419,7 @@ int ref_gdn_conv_update(const RadArgs* a, RadStream) { return conv_update_impl(a
  * committed history above the block's first row. The window is rewritten by row, as the chain's
  * is: the core moves the accepted path's entries to the front afterwards (ADV_COMPACT). */
 int ref_gdn_conv_update_tree(const RadArgs* a, RadStream) {
-    const RadTensor* par = a->n_t > 10 ? t_in(a, 10) : nullptr;
+    const RadTensor* par = a && a->t && a->n_t > 10 ? t_in(a, 10) : nullptr;
     if (!par || !par->data) return RAD_E_INVAL;
     return conv_update_impl(a, par);
 }
@@ -509,7 +509,7 @@ int ref_gdn_kkt_solve(const RadArgs* a, RadStream) {
 
 /* ------------------------------------------------------------------ gdn_chunk_scan */
 int ref_gdn_chunk_scan(const RadArgs* a, RadStream) {
-    if (a->n_t < 10) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 10) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *A = &a->t[3];
     const RadTensor *g = &a->t[4], *beta = &a->t[5], *cu = &a->t[7];
     const RadTensor *o = &a->t[8], *ht = &a->t[9];
@@ -695,6 +695,7 @@ int ref_gdn_chunk_scan(const RadArgs* a, RadStream) {
  * 16 * fstr. Square heads from 64 up hold 16 too, so the layout is libr4d's wherever both serve
  * it. A smaller head's block holds fewer tokens' factors (a 16 x 16 head: 7), so `tmax` is as many
  * as fit before the stamp; a step, or an accepted prefix, longer than that is refused. */
+namespace {
 struct AnchorLayout {
     int64_t groups, fstr, vb, gb, tmax, mark;
     AnchorLayout(int64_t K, int64_t V)
@@ -707,6 +708,7 @@ struct AnchorLayout {
         return 3 - ((m >= 0 && m <= 2) ? m : 1);
     }
 };
+}  /* namespace */
 
 /* ------------------------------------------------------------------ gdn_recurrent_update */
 /* Decode's counterpart of the chunked scan, against the paged state cache: the initial state comes
@@ -714,7 +716,7 @@ struct AnchorLayout {
  * survivors are unknown until verification (ref_ops.h). The gated RMS norm is folded into the
  * epilogue, as in libr4d, whose workgroup owns the whole row. */
 static int recurrent_update_impl(const RadArgs* a, const RadTensor* par) {
-    if (a->n_t < 14) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 14) return RAD_E_INVAL;
     const RadTensor *q = &a->t[0], *k = &a->t[1], *v = &a->t[2], *av = &a->t[3], *bvt = &a->t[4];
     const RadTensor *state = &a->t[7], *o = &a->t[13];
     const RadTensor* A_log = t_in(a, 5);
@@ -991,7 +993,7 @@ int ref_gdn_recurrent_update(const RadArgs* a, RadStream) {
  * row; the core moves the accepted path's to the front afterwards (ADV_COMPACT), so the next
  * step's `num_accepted` names a prefix as it does after a chain. */
 int ref_gdn_recurrent_update_tree(const RadArgs* a, RadStream) {
-    const RadTensor* par = a->n_t > 16 ? t_in(a, 16) : nullptr;
+    const RadTensor* par = a && a->t && a->n_t > 16 ? t_in(a, 16) : nullptr;
     if (!par || !par->data) return RAD_E_INVAL;
     return recurrent_update_impl(a, par);
 }
@@ -1045,7 +1047,7 @@ int ref_gdn_gated_rmsnorm(const RadArgs* a, RadStream) {
  * defined as the pair. Head geometry comes from `o` ([T, Hv, head_v]) and `x`
  * (2 Hg head_k + Hv head_v columns). */
 static int conv_recurrent_impl(const RadArgs* a, const RadTensor* par) {
-    if (a->n_t < 16) return RAD_E_INVAL;
+    if (!a || !a->t || a->n_t < 16) return RAD_E_INVAL;
     const RadTensor *x = &a->t[0], *o = &a->t[15];
     if (!x->data || !o->data || o->rank != 3 || x->rank < 2) return RAD_E_SHAPE;
     const int64_t K = p_int(a, "head_k", 0), V = p_int(a, "head_v", 0);
@@ -1100,7 +1102,7 @@ int ref_gdn_conv_recurrent_update(const RadArgs* a, RadStream) {
 
 /* gdn_conv_update_tree then gdn_recurrent_update_tree: operand 18 is `spec_parent`. */
 int ref_gdn_conv_recurrent_update_tree(const RadArgs* a, RadStream) {
-    const RadTensor* par = a->n_t > 18 ? t_in(a, 18) : nullptr;
+    const RadTensor* par = a && a->t && a->n_t > 18 ? t_in(a, 18) : nullptr;
     if (!par || !par->data) return RAD_E_INVAL;
     return conv_recurrent_impl(a, par);
 }

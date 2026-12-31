@@ -24,6 +24,7 @@
 #include "lora/declare.h"
 #include "lora/library.h"
 #include "lora/lora.h"
+#include "lora/scaling.h"
 #include "lora/slots.h"
 #include "plugin/registry.h"
 #include "rad_plugin.h"
@@ -2076,6 +2077,122 @@ TEST(the_listing_states_each_adapters_sha256_once_hashed) {
     CHECK_EQ(hashed(1), std::string("b5a2c96250612366ea272ffac6d9744aaf4b45aacd96aa7cfcb931ee3b558259"));
     { std::ofstream(dir + "/small.safetensors") << "abc"; }
     CHECK_EQ(hashed(1), std::string("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
+}
+
+TEST(pack_modules_guards_rank_overflow_negative_col0_slots_null_err_and_scaling_redos) {
+    /* 1. pack_modules rejects an AdModule whose rank exceeds max_rank / pool capacity. */
+    {
+        const int kMaxRank = 8, kBadRank = 12, kK = 16, kN = 16;
+        const std::string mod = "model.layers.0.self_attn.q_proj";
+        lora::Site s = make_pack_site(0, mod, kMaxRank, kK, kN);
+        std::vector<float> a_buf((size_t)(kBadRank * kK), 0.1f);
+        std::vector<float> b_buf((size_t)(kN * kBadRank), 0.1f);
+        StTensor tA = make_f32_st(mod + ".lora_A.weight", { kBadRank, kK }, a_buf);
+        StTensor tB = make_f32_st(mod + ".lora_B.weight", { kN, kBadRank }, b_buf);
+        std::map<std::string, lora::AdModule> mods;
+        mods[mod] = { mod, &tA, &tB, kBadRank, 8.0, 1.0f };
+        lora::AdapterInfo info;
+        std::vector<lora::PackedSite> packed;
+        std::string err;
+        CHECK_EQ(lora::pack_modules({ s }, kMaxRank, mods, &info, &packed, &err), (int)RAD_E_FULL);
+    }
+
+    /* 2. make_site via build_sites rejects RAD_MAP_COLS with negative src_index. */
+    {
+        Program prog;
+        prog.ctx.world_size = 1;
+        WeightInfo w{};
+        w.name = "blk.0.proj.weight";
+        w.source = w.name;
+        w.decl.rank = 2;
+        w.decl.shape[0] = 16;
+        w.decl.shape[1] = 16;
+        prog.weights.push_back(WeightInfo{});
+        prog.weights.push_back(w);
+        RadNameMap nm{};
+        nm.declared = w.name.c_str();
+        nm.mode = RAD_MAP_COLS;
+        nm.n_src = 1;
+        nm.src[0] = "model.layers.0.self_attn.q_proj.weight";
+        nm.src_index[0] = -4;
+        prog.name_map.push_back(nm);
+        OpInfo op{};
+        op.op = "gemm_nt";
+        op.weights = { (rad_weight)1 };
+        op.weight_opd = { 1 };
+        op.base.set_i("N", 16);
+        op.base.set_i("K", 16);
+        prog.ops.push_back(OpInfo{});
+        prog.ops.push_back(op);
+        std::vector<lora::Site> sites;
+        std::string err;
+        CHECK_EQ(lora::build_sites(prog, { "q_proj" }, 8, &sites, &err), (int)RAD_E_SHAPE);
+    }
+
+    /* 3. SlotTable::reserve() and unload() accept err == nullptr cleanly. */
+    {
+        std::atomic<uint64_t> epoch{ 1 };
+        lora::SlotTable st;
+        st.reset(1, &epoch);
+        int slot = -1;
+        bool cooling = false;
+        REQUIRE_EQ(st.reserve("a", &slot, &cooling, nullptr), (int)RAD_OK);
+        st.publish(slot, "a", "/tmp/a");
+        CHECK_EQ(st.reserve("b", &slot, &cooling, nullptr), (int)RAD_E_FULL);
+        int inflight = 99;
+        CHECK_EQ(st.unload("missing", &inflight, nullptr), (int)RAD_E_NOTFOUND);
+        CHECK_EQ(inflight, 0);
+    }
+
+    /* 4. match_slot_adapters rejects duplicate request adapters instead of reporting exact. */
+    {
+        const std::vector<std::pair<std::string, uint64_t>> slot_ads = { { "a", 1 }, { "b", 2 } };
+        const std::vector<std::pair<std::string, uint64_t>> dup_req  = { { "a", 1 }, { "a", 1 } };
+        std::vector<double> mapped;
+        bool exact = true;
+        CHECK(!lora::match_slot_adapters(slot_ads, dup_req, { 0.5, 0.5 }, &mapped, &exact));
+    }
+
+    /* 5. read_adapter_scaling rejects oversized top-level r, chained wildcard ReDoS, and huge
+     * bounded quantifiers while accepting legitimate PEFT regexes. */
+    {
+        lora::AdapterScaling sc;
+        std::string err;
+        ojson big_r = { { "r", (int64_t)1 << 40 }, { "lora_alpha", 8 } };
+        CHECK_EQ(lora::read_adapter_scaling(big_r, "cfg", &sc, &err), (int)RAD_E_FORMAT);
+
+        ojson redos = { { "r", 8 }, { "lora_alpha", 16 } };
+        redos["alpha_pattern"] = { { ".*.*.*.*.*.*.*.*.*.*.*.*.*.*.*.*a", 4 } };
+        CHECK_EQ(lora::read_adapter_scaling(redos, "cfg", &sc, &err), (int)RAD_E_FORMAT);
+
+        ojson huge_q = { { "r", 8 }, { "lora_alpha", 16 } };
+        huge_q["alpha_pattern"] = { { "a{1,10000}", 4 } };
+        CHECK_EQ(lora::read_adapter_scaling(huge_q, "cfg", &sc, &err), (int)RAD_E_FORMAT);
+
+        ojson good_re = { { "r", 8 }, { "lora_alpha", 16 } };
+        good_re["alpha_pattern"] = { { "layers\\.[0-9]+\\.self_attn\\.(q|k|v)_proj", 32 } };
+        CHECK_EQ(lora::read_adapter_scaling(good_re, "cfg", &sc, &err), (int)RAD_OK);
+        CHECK_EQ(sc.alpha_of("model.layers.12.self_attn.q_proj"), 32.0);
+
+        /* Valid PEFT lazy quantifiers and multi-segment wildcards are accepted. */
+        ojson peft_lazy = { { "r", 8 }, { "lora_alpha", 16 } };
+        peft_lazy["alpha_pattern"] = {
+            { "^.*layers\\.[0-9]+\\..*q_proj$", 48 },
+            { "layers\\.[0-9]+?\\.self_attn\\..*?v_proj", 24 },
+        };
+        CHECK_EQ(lora::read_adapter_scaling(peft_lazy, "cfg", &sc, &err), (int)RAD_OK);
+        CHECK_EQ(sc.alpha_of("model.layers.7.self_attn.q_proj"), 48.0);
+        CHECK_EQ(sc.alpha_of("model.layers.7.self_attn.v_proj"), 24.0);
+
+        /* Stacked lazy modifiers and nested quantifiers remain rejected. */
+        ojson bad_lazy = { { "r", 8 }, { "lora_alpha", 16 } };
+        bad_lazy["alpha_pattern"] = { { ".*??q_proj", 32 } };
+        CHECK_EQ(lora::read_adapter_scaling(bad_lazy, "cfg", &sc, &err), (int)RAD_E_FORMAT);
+
+        ojson bad_nest = { { "r", 8 }, { "lora_alpha", 16 } };
+        bad_nest["alpha_pattern"] = { { "(a+)+q_proj", 32 } };
+        CHECK_EQ(lora::read_adapter_scaling(bad_nest, "cfg", &sc, &err), (int)RAD_E_FORMAT);
+    }
 }
 
 RAD_TEST_MAIN()

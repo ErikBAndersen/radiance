@@ -60,6 +60,8 @@ extern "C" int r4d_shape_index_score(const RadParam* p, int n_p, int operand, Ra
         opd_idx(Mq, 0, Mq),                                 /* positions */
         opd_idx(2, 0, Mq, -1, (uint32_t)RAD_OPD_F_IDX_CU),  /* cu_seqlens */
         opd((uint32_t)RAD_F32, M, C),                       /* score */
+        /* keep, optional: with `block`, index_candidates' bits */
+        pi(p, n_p, "block") > 0 ? opd_idx(M, keep_words(C, pi(p, n_p, "block")), 0x7fffffff) : opd_none(),
     };
     R4D_PICK(l);
 }

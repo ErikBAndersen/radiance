@@ -46,7 +46,8 @@ TEST(bf16_conversion_preserves_qkv_rows_gate_up_and_tied_head) {
     const int st = tiny::run({RAD_E2E_CONVERT, ckpt, "-o", d / "model.rad", "--max-ctx", "64",
                               "--max-tok", "16"},
                              {std::string("RADIANCE_HOME=") + RAD_E2E_HOME,
-                              "ROCR_VISIBLE_DEVICES=99", "OMP_NUM_THREADS=2", "OMP_WAIT_POLICY=passive"},
+                              "ROCR_VISIBLE_DEVICES=99", radtest::capped_omp_env(2),
+                              "OMP_WAIT_POLICY=passive"},
                              &log);
     if (st) fprintf(stderr, "%s\n", log.c_str());
     REQUIRE_EQ(st, 0);

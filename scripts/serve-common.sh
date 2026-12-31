@@ -4,9 +4,9 @@
 # Stop any running radiance server and wait for it to exit, with an optional settle sleep.
 rad_stop_server() {
     _settle="${1:-2}"
-    pkill -f "bin/radianc[e]"
+    pkill -f "bin/radianc[e]" || true
     while pgrep -f "bin/radianc[e]" >/dev/null; do sleep 1; done
-    [ "$_settle" -gt 0 ] && sleep "$_settle"
+    if [ "$_settle" -gt 0 ]; then sleep "$_settle"; fi
 }
 
 # Wait until http://<host>:<port>/health returns 200, or abort if the server dies or times out.

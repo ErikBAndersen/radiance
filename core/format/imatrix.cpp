@@ -7,6 +7,7 @@
 #include "text/gguf.h"
 
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -134,7 +135,7 @@ int ImatrixFile::read_legacy(const uint8_t* p, uint64_t n) {
 
         ImatrixEntry e;
         e.name     = std::move(name);
-        e.sum2     = owned_.back().data();
+        e.sum2     = reinterpret_cast<const uint8_t*>(owned_.back().data());
         e.counts   = nullptr;
         e.cols     = nval;
         e.n_expert = 1;
@@ -195,7 +196,7 @@ int ImatrixFile::read_gguf(const uint8_t* p, uint64_t n) {
 
         /* Point into our own mmap (`p`), which outlives `g`. GgufFile::open_memory already
          * validated that [g.data_off() + t.offset, +t.bytes) lies inside [0, n). */
-        const float* fp = reinterpret_cast<const float*>(p + g.data_off() + t.offset);
+        const uint8_t* fp = p + g.data_off() + t.offset;
         const uint64_t numel = t.bytes / sizeof(float);
 
         std::string base = t.name.substr(0, t.name.size() - (is_sum2 ? 8 : 7));
@@ -263,7 +264,7 @@ bool ImatrixFile::importance(const std::string& name, int64_t expert,
     if (!e || !e->sum2 || e->cols <= 0 || expert < 0 || expert >= e->n_expert) return false;
     if (!out) return true;
 
-    const float* src = e->sum2 + expert * e->cols;
+    const uint8_t* src = e->sum2 + (size_t)expert * (size_t)e->cols * sizeof(float);
 
     /* Normalise to mean 1 only. Dividing by the expert's count first would be undone by the
      * normalisation and could only flush small columns to zero. Popularity across experts is
@@ -271,11 +272,24 @@ bool ImatrixFile::importance(const std::string& name, int64_t expert,
     out->resize((size_t)e->cols);
     std::memcpy(out->data(), src, (size_t)e->cols * sizeof(float));
     double sum = 0.0;
-    for (float v : *out) sum += (double)v;
+    for (float v : *out) {
+        if (!std::isfinite(v) || v < 0.0f) {
+            std::fill(out->begin(), out->end(), 1.0f);
+            return true;
+        }
+        sum += (double)v;
+    }
 
     const double mean = sum / (double)e->cols;
-    if (!(mean > 0.0)) { std::fill(out->begin(), out->end(), 1.0f); return true; }
+    if (!(mean > 0.0) || !std::isfinite(mean)) {
+        std::fill(out->begin(), out->end(), 1.0f);
+        return true;
+    }
     const float inv = (float)(1.0 / mean);
+    if (!(inv > 0.0f) || !std::isfinite(inv)) {
+        std::fill(out->begin(), out->end(), 1.0f);
+        return true;
+    }
     for (float& v : *out) v *= inv;
     return true;
 }
@@ -312,7 +326,7 @@ double ImatrixFile::count(const std::string& name, int64_t expert) const {
     const ImatrixEntry* e = find(name);
     if (!e || !e->counts || expert < 0 || expert >= e->n_expert) return 0.0;
     float v = 0.0f;
-    std::memcpy(&v, e->counts + expert, sizeof v);
+    std::memcpy(&v, e->counts + (size_t)expert * sizeof(float), sizeof v);
     return (double)v;
 }
 

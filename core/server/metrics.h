@@ -183,7 +183,7 @@ private:
     Gauge   g_mixed_step_target_cap_;
     /* Seconds inside a step, all shapes and decode-only. Wall clock over a step count is not a
      * step time (see SchedMetrics::step_ns). */
-    Counter c_step_secs_, c_step_secs_decode_;
+    Counter c_step_secs_, c_step_secs_decode_, c_step_secs_mixed_;
     /* Exact totals behind the rate gauges; see render(). */
     Counter c_prefill_tokens_, c_decode_tokens_, c_draft_tokens_, c_draft_accepted_;
     Counter c_draft_refills_, c_draft_refill_tokens_, c_window_seed_failures_;

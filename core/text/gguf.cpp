@@ -13,8 +13,8 @@ namespace rad {
 
 /* ------------------------------------------------------------------ dtype geometry */
 /* Produced by running ggml_blck_size() and ggml_type_size() over the whole enum at llama.cpp
- * 06938ac12, so these are the values the producer used, not the documented ones. Rows 42..44 are
- * local to that checkout and kept so files it wrote stay readable; upstream stops at 41. */
+ * 06938ac12, so these are the values the producer used, not the documented ones; rows 42 and 43
+ * from ggml.c at 1f48d0c2d, upstream's numbering since (Q2_0 is Prism's Ternary Bonsai). */
 static const GgufDtype k_dtypes[] = {
     {   1,   4, "f32"     }, /*  0 */
     {   1,   2, "f16"     }, /*  1 */
@@ -58,13 +58,26 @@ static const GgufDtype k_dtypes[] = {
     {  32,  17, "mxfp4"   }, /* 39 */
     {  64,  36, "nvfp4"   }, /* 40 */
     { 128,  18, "q1_0"    }, /* 41 */
+    {  64,  18, "q2_0"    }, /* 42 */
+    {   1,   1, "f8_e4m3" }, /* 43 */
+};
+static const size_t k_n_dtypes = sizeof(k_dtypes) / sizeof(k_dtypes[0]);
+
+/* Ids 42..44 as the 06938ac12 checkout numbered them: three types local to it, which upstream's
+ * 42 (Q2_0) and 43 (F8_E4M3) later took over. Files it wrote stay readable: a file's numbering is
+ * picked by the sizes its tensors take (pick_numbering), and a tensor of a file read the old way
+ * carries kLocalTypes + its id, which nothing else uses, so no consumer takes a rad4_q8 tensor for
+ * a Q2_0 one. */
+constexpr uint32_t kLocalTypes = 0x10000u, kContestedLo = 42, kContestedHi = 44;
+static const GgufDtype k_local_dtypes[] = {
     {  32,  34, "rad4_q8" }, /* 42 */
     {  32,  20, "rad4_q4" }, /* 43 */
     { 256, 144, "rad4_q4k"}, /* 44 */
 };
-static const size_t k_n_dtypes = sizeof(k_dtypes) / sizeof(k_dtypes[0]);
 
 const GgufDtype* gguf_dtype(uint32_t t) {
+    if (t >= kLocalTypes + kContestedLo && t <= kLocalTypes + kContestedHi)
+        return &k_local_dtypes[t - kLocalTypes - kContestedLo];
     if (t >= k_n_dtypes || k_dtypes[t].blck == 0) return nullptr;
     return &k_dtypes[t];
 }
@@ -108,11 +121,6 @@ struct Cursor {
         off += n;
         return true;
     }
-    bool skip(uint64_t n) {
-        if (n > end - off) return false;
-        off += n;
-        return true;
-    }
 };
 
 size_t gguf_scalar_bytes(uint32_t t) {
@@ -152,6 +160,95 @@ bool read_scalar(Cursor& c, uint32_t t, GgufKV& kv) {
         default: return false;
     }
 }
+
+/* A tensor's size as blocks of `dt`: Fit::Rows when its row is not whole blocks, Fit::Wraps when
+ * the product of its four file-supplied dimensions or its byte size wraps (either can wrap to a
+ * small value that passes the bounds check) or the element count leaves int64, the type consumers
+ * of `ne` compute it in. */
+enum class Fit { Ok, Rows, Wraps };
+Fit tensor_bytes(const GgufTensor& ti, const GgufDtype& dt, uint64_t* bytes) {
+    if (ti.ne[0] % dt.blck != 0) return Fit::Rows;
+    uint64_t nelem = 1;
+    bool     wraps = false;
+    for (int d = 0; d < 4; ++d)
+        wraps |= __builtin_mul_overflow(nelem, (uint64_t)ti.ne[d], &nelem);
+    wraps |= nelem > (uint64_t)INT64_MAX;
+    wraps |= __builtin_mul_overflow(nelem / (uint64_t)dt.blck, (uint64_t)dt.block_bytes, bytes);
+    return wraps ? Fit::Wraps : Fit::Ok;
+}
+
+bool contested(uint32_t t) { return t >= kContestedLo && t <= kContestedHi; }
+
+/* Which numbering a file's ids 42..44 are in: upstream ggml's (42 Q2_0, 43 F8_E4M3, no 44) or the
+ * 06938ac12 checkout's (rad4_q8, rad4_q4, rad4_q4k). Each tensor's extent tells: its bytes run to
+ * the next tensor's offset (the end of the data after the last), less padding shorter than the
+ * alignment, and the two readings size a tensor far apart -- Q2_0 is 18 bytes a 64 values where
+ * rad4_q8 is 34 a 32, F8_E4M3 a byte a value where rad4_q4 is 20 a 32. A file is read one way: the
+ * numbering every such tensor fits, which then sizes them (and, the old way, renumbers them to
+ * kLocalTypes + id). A file both fit, which only tensors too small to tell apart can make, or
+ * neither, is refused, not guessed. */
+bool pick_numbering(std::vector<GgufTensor>& ts, uint64_t data_bytes, uint64_t alignment,
+                    const std::string& path) {
+    std::vector<uint64_t> offs;
+    bool any = false;
+    for (const GgufTensor& t : ts) {
+        offs.push_back(t.offset);
+        any |= contested(t.ggml_type);
+    }
+    if (!any) return true;
+    std::sort(offs.begin(), offs.end());
+    auto fits = [&](const GgufTensor& t, const GgufDtype* dt, uint64_t* bytes) {
+        const auto next = std::upper_bound(offs.begin(), offs.end(), t.offset);
+        const uint64_t end = next == offs.end() ? data_bytes : *next;
+        const uint64_t span = end > t.offset ? end - t.offset : 0;
+        return dt && tensor_bytes(t, *dt, bytes) == Fit::Ok && *bytes <= span &&
+               span - *bytes < alignment;
+    };
+    const GgufTensor *only_up = nullptr, *only_local = nullptr, *neither = nullptr, *both = nullptr;
+    for (const GgufTensor& t : ts) {
+        if (!contested(t.ggml_type)) continue;
+        uint64_t b = 0;
+        const bool up = fits(t, gguf_dtype(t.ggml_type), &b);   /* null for 44 */
+        const bool old = fits(t, &k_local_dtypes[t.ggml_type - kContestedLo], &b);
+        const GgufTensor** slot = up ? (old ? &both : &only_up) : (old ? &only_local : &neither);
+        if (!*slot) *slot = &t;
+    }
+    const bool upstream = !neither && !only_local && only_up;
+    const bool local = !neither && !only_up && only_local;
+    if (!upstream && !local) {
+        if (neither) {
+            const GgufDtype& lo = k_local_dtypes[neither->ggml_type - kContestedLo];
+            const GgufDtype* u = gguf_dtype(neither->ggml_type);
+            RAD_ERR("gguf: %s: tensor '%s' of type %u (%lld x %lld) fits neither upstream ggml's "
+                    "%s nor the 06938ac12 checkout's %s in the bytes before the next tensor",
+                    path.c_str(), neither->name.c_str(), neither->ggml_type,
+                    (long long)neither->ne[1], (long long)neither->ne[0], u ? u->name : "(none)",
+                    lo.name);
+        } else if (only_up && only_local) {
+            RAD_ERR("gguf: %s: tensor '%s' fits only upstream ggml's numbering of types 42-44 and "
+                    "'%s' only the 06938ac12 checkout's; a file uses one", path.c_str(),
+                    only_up->name.c_str(), only_local->name.c_str());
+        } else {
+            RAD_ERR("gguf: %s: its tensors of types 42-44 ('%s' first) fit both upstream ggml's "
+                    "numbering (42 q2_0, 43 f8_e4m3) and the 06938ac12 checkout's (42 rad4_q8, "
+                    "43 rad4_q4, 44 rad4_q4k); refusing to guess which", path.c_str(),
+                    both->name.c_str());
+        }
+        return false;
+    }
+    for (GgufTensor& t : ts) {
+        if (!contested(t.ggml_type)) continue;
+        if (local) t.ggml_type += kLocalTypes;
+        tensor_bytes(t, *gguf_dtype(t.ggml_type), &t.bytes);
+    }
+    if (upstream)
+        RAD_INFO("gguf: %s: types 42-44 read in upstream ggml's numbering (42 q2_0, 43 f8_e4m3)",
+                 path.c_str());
+    else
+        RAD_INFO("gguf: %s: types 42-44 read as the 06938ac12 checkout's rad4_q8, rad4_q4 and "
+                 "rad4_q4k, whose sizes its tensors take", path.c_str());
+    return true;
+}
 }  /* namespace */
 
 /* ------------------------------------------------------------------ open */
@@ -186,9 +283,15 @@ int GgufFile::open(const char* path) {
         return RAD_E_IO;
     }
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (::fstat(fd, &st) != 0) {
+        const int err = errno;
         ::close(fd);
-        RAD_ERR("gguf: stat %s: %s", path_.c_str(), std::strerror(errno));
+        RAD_ERR("gguf: stat %s: %s", path_.c_str(), std::strerror(err));
+        return RAD_E_IO;
+    }
+    if (st.st_size <= 0) {
+        ::close(fd);
+        RAD_ERR("gguf: %s is empty", path_.c_str());
         return RAD_E_IO;
     }
     void* m = ::mmap(nullptr, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -344,29 +447,21 @@ int GgufFile::parse(bool require_tensor_alignment) {
             RAD_ERR("gguf: %s: truncated type/offset for '%s'", path_.c_str(), ti.name.c_str());
             return fail();
         }
-        const GgufDtype* dt = gguf_dtype(ti.ggml_type);
-        if (!dt) {
+        /* Ids 42..44 are sized once the whole directory is read (pick_numbering). */
+        const GgufDtype* dt = contested(ti.ggml_type) ? nullptr : gguf_dtype(ti.ggml_type);
+        if (!dt && !contested(ti.ggml_type)) {
             RAD_ERR("gguf: %s: tensor '%s' has dtype %u, which this build does not know",
                     path_.c_str(), ti.name.c_str(), ti.ggml_type);
             return fail();
         }
-        if (ti.ne[0] % dt->blck != 0) {
+        const Fit fit = dt ? tensor_bytes(ti, *dt, &ti.bytes) : Fit::Ok;
+        if (fit == Fit::Rows) {
             RAD_ERR("gguf: %s: tensor '%s' row is %lld elements, not a multiple of the %s block "
                     "of %d", path_.c_str(), ti.name.c_str(), (long long)ti.ne[0], dt->name,
                     dt->blck);
             return fail();
         }
-        /* The product of four file-supplied dimensions and its byte size can each wrap to a
-         * small value that passes the bounds check below. Check both, and that the element
-         * count fits int64, the type consumers of `ne` compute it in. */
-        uint64_t nelem = 1;
-        bool     wraps = false;
-        for (int d = 0; d < 4; ++d)
-            wraps |= __builtin_mul_overflow(nelem, (uint64_t)ti.ne[d], &nelem);
-        wraps |= nelem > (uint64_t)INT64_MAX;
-        wraps |= __builtin_mul_overflow(nelem / (uint64_t)dt->blck, (uint64_t)dt->block_bytes,
-                                        &ti.bytes);
-        if (wraps) {
+        if (fit == Fit::Wraps) {
             RAD_ERR("gguf: %s: tensor '%s' has dimensions %lld x %lld x %lld x %lld, whose size "
                     "does not fit in 64 bits", path_.c_str(), ti.name.c_str(),
                     (long long)ti.ne[0], (long long)ti.ne[1], (long long)ti.ne[2],
@@ -391,6 +486,7 @@ int GgufFile::parse(bool require_tensor_alignment) {
                 path_.c_str(), (unsigned long long)data_off_, (unsigned long long)file_bytes_);
         return fail();
     }
+    if (!pick_numbering(tensors_, file_bytes_ - data_off_, alignment_, path_)) return fail();
     /* Every tensor must lie inside the file, so tensor_data() can hand out raw pointers, and
      * start on the file's alignment, as ggml's reader requires, so those pointers are aligned
      * for the vector loads of whatever reads them. */
@@ -418,7 +514,7 @@ int GgufFile::parse(bool require_tensor_alignment) {
 
 /* ------------------------------------------------------------------ lookup */
 const GgufKV* GgufFile::find(std::string_view key) const {
-    auto it = kv_index_.find(std::string(key));
+    auto it = kv_index_.find(key);
     if (it == kv_index_.end()) return nullptr;
     if (it->second < read_.size()) read_[it->second].store(true, std::memory_order_relaxed);
     return &kv_[it->second];
@@ -429,6 +525,8 @@ std::string GgufFile::unread_summary(const std::set<std::string>& also, size_t* 
     size_t count = 0;
     for (size_t i = 0; i < kv_.size(); ++i) {
         const std::string& k = kv_[i].key;
+        const auto it = kv_index_.find(k);
+        if (it != kv_index_.end() && it->second != i) continue;
         if ((i < read_.size() && read_[i].load(std::memory_order_relaxed)) || also.count(k))
             continue;
         ++count;
@@ -448,7 +546,7 @@ std::string GgufFile::unread_summary(const std::set<std::string>& also, size_t* 
 }
 
 const GgufTensor* GgufFile::tensor(std::string_view name) const {
-    auto it = tensor_index_.find(std::string(name));
+    auto it = tensor_index_.find(name);
     return it == tensor_index_.end() ? nullptr : &tensors_[it->second];
 }
 
@@ -480,16 +578,20 @@ bool GgufFile::get_strs(std::string_view key, std::vector<std::string>* out) con
     return true;
 }
 
+static bool is_int_type(uint32_t t) {
+    return t <= GGUF_I32 || t == GGUF_BOOL || t == GGUF_U64 || t == GGUF_I64;
+}
+
 bool GgufFile::get_i64s(std::string_view key, std::vector<int64_t>* out) const {
     const GgufKV* e = find(key);
-    if (!e || e->i.empty()) return false;
+    if (!e || !is_int_type(e->type)) return false;
     *out = e->i;
     return true;
 }
 
 bool GgufFile::get_f32s(std::string_view key, std::vector<float>* out) const {
     const GgufKV* e = find(key);
-    if (!e || e->f.empty()) return false;
+    if (!e || (e->type != GGUF_F32 && e->type != GGUF_F64)) return false;
     out->assign(e->f.begin(), e->f.end());
     return true;
 }

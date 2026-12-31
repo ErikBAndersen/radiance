@@ -5,7 +5,7 @@ Reads the file `radiance --expert-stats FILE` writes (format radiance-expert-sta
   the share of selections taken by the top 5 / 10 / 20 % of experts, the Gini coefficient, the experts never selected,
   and decode vs prefill: each one's top-20 % share, the share of decode selections landing on prefill's top-20 %
   experts, the Jaccard overlap of the two top-20 % sets, and the total-variation distance between the two.
-Then a combined skew verdict (what PLAN-experts.md E3/E4/E5 need to decide on).
+Then a combined skew verdict to guide per-layer reallocation, per-expert precision, and pruning.
 
 The counts are model-wide expert ids (the engine merges the ranks' slices). `--kinds` picks what "all" sums (default
 prefill,decode,mixed; the draft head is reported apart). The self-check line compares each layer's selections with
@@ -73,7 +73,21 @@ def summed(counts, kinds, layer, n):
 
 
 def fmt_pct(x):
-    return "   -  " if x != x else f"{100 * x:5.1f}%"
+    return "   -  " if not math.isfinite(x) else f"{100 * x:5.1f}%"
+
+
+def fmt_num(x, width, prec):
+    return f"{'-':>{width}}" if not math.isfinite(x) else f"{x:{width}.{prec}f}"
+
+
+def sanitize_json(obj):
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [sanitize_json(v) for v in obj]
+    return obj
 
 
 def main():
@@ -85,7 +99,8 @@ def main():
     ap.add_argument("--top", type=int, default=0, help="also list each layer's N hottest experts (all kinds)")
     a = ap.parse_args()
 
-    d = json.load(open(a.file))
+    with open(a.file) as f:
+        d = json.load(f)
     if d.get("format") != "radiance-expert-stats/1":
         sys.exit(f"{a.file}: not a radiance-expert-stats/1 file (format {d.get('format')!r})")
     kinds = [k for k in a.kinds.split(",") if k]
@@ -155,7 +170,7 @@ def main():
         print(f"{('H' if head else 'L') + str(l):>5} {n:>4} {topk[l]:>3} {r['selections']:>11} {fmt_pct(r['top5'])} "
               f"{fmt_pct(r['top10'])} {fmt_pct(r['top20'])} {r['gini']:5.3f} {r['never']:>5} | "
               f"{fmt_pct(r['dec_top20']):>9} {fmt_pct(r['pf_top20']):>8} {fmt_pct(r['dec_on_pf_top20']):>7} "
-              f"{r['jaccard_top20']:5.2f} {r['tvd']:5.3f} {('-' if r['dec_never'] is None else r['dec_never']):>9}")
+              f"{fmt_num(r['jaccard_top20'], 5, 2)} {fmt_num(r['tvd'], 5, 3)} {('-' if r['dec_never'] is None else r['dec_never']):>9}")
         if a.top:
             hot = sorted(range(n), key=lambda e: -x[e])[:a.top]
             print("        hottest: " + " ".join(f"e{e}:{x[e] / max(1, sum(x)) * 100:.1f}%" for e in hot))
@@ -180,8 +195,8 @@ def main():
         shr = [(r["dec_on_pf_top20"] - 0.2) / (r["dec_top20"] - 0.2) for r in trunk
                if r["dec_on_pf_top20"] == r["dec_on_pf_top20"] and r["dec_top20"] - 0.2 > 0.05]
         shared = sum(shr) / len(shr) if shr else float("nan")
-        # Uniform routing puts 20 % of selections on the top 20 % (plus sampling noise); thresholds are judgement
-        # calls for the E3/E4/E5 decision, stated so they can be argued with.
+        # Uniform routing puts 20 % of selections on the top 20 % (plus sampling noise); thresholds are
+        # heuristic cutoffs for the routing-skew categories below.
         if m20 >= 0.50 or mg >= 0.45:
             skew = "SKEWED"
             act = ("worth per-expert types (E4: hot/cold tables) and REAP-style pruning of the cold tail (E5); "
@@ -213,13 +228,13 @@ def main():
               f"{fmt_pct(m10).strip()}, top 20 % take {fmt_pct(m20).strip()} (uniform: 20 %), mean Gini {mg:.3f}; "
               f"{never} of {experts} experts never selected")
         print(f"         {dp}: top 20 % take {fmt_pct(mdt).strip()} of decode, {fmt_pct(mpt).strip()} of prefill; "
-              f"decode puts {fmt_pct(mdec).strip()} of its selections on prefill's top 20 %; mean TVD {mtvd:.3f}")
+              f"decode puts {fmt_pct(mdec).strip()} of its selections on prefill's top 20 %; mean TVD {fmt_num(mtvd, 5, 3).strip()}")
         print(f"         -> {act}")
         if sel < 100 * experts:
             print(f"         caution: {sel / experts:.0f} selections an expert on average; rank tails are noisy below ~100")
     if a.json:
         with open(a.json, "w") as f:
-            json.dump({"layers": rows, "verdict": verdict}, f, indent=1, default=lambda o: None)
+            json.dump(sanitize_json({"layers": rows, "verdict": verdict}), f, indent=1, allow_nan=False)
 
 
 if __name__ == "__main__":

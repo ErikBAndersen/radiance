@@ -13,7 +13,6 @@
 #include <list>
 #include <mutex>
 #include <new>
-#include <set>
 #include <unordered_map>
 #include <stdexcept>
 
@@ -39,10 +38,15 @@ void throw_set_limit() {
                     " stack elements at one position");
 }
 
+std::string mask_limit_hint(size_t plan_bytes) {
+    return " (--grammar-mask-mib, currently " + std::to_string(plan_bytes >> 20) +
+           " MiB; raise it to serve this grammar)";
+}
+
 void OpWork::over() const {
     if (compile)
         throw GbnfLimit("compiling the grammar's token mask plan needs more than " +
-                        std::to_string(limit) + " units of work");
+                        std::to_string(limit) + " units of work" + mask_limit_hint(plan_bytes));
     throw GbnfLimit("the grammar needs more than " + std::to_string(limit) +
                     " units of stack work at one position");
 }
@@ -131,39 +135,35 @@ PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
     cps.clear();
     cps.reserve(src.size() + 1);
 
+    auto fail = [&]() -> PartialUtf8 {
+        cps.clear();
+        cps.push_back(0);
+        return PartialUtf8{ 0, -1 };
+    };
+
     uint32_t value    = partial_start.value;
     int      n_remain = partial_start.n_remain;
 
-    if (n_remain < 0) {
-        cps.push_back(0);
-        return PartialUtf8{ 0, -1 };
-    }
+    auto consume_cont = [&]() -> bool {
+        while (pos < end && n_remain > 0) {
+            const uint8_t next_byte = (uint8_t)*pos;
+            if ((next_byte >> 6) != 2) return false;
+            value = (value << 6) + (next_byte & 0x3F);
+            ++pos;
+            --n_remain;
+            if (!utf8_step_ok(value, n_remain)) return false;
+        }
+        return true;
+    };
 
-    while (pos < end && n_remain > 0) {
-        const uint8_t next_byte = (uint8_t)*pos;
-        if ((next_byte >> 6) != 2) {
-            cps.push_back(0);
-            return PartialUtf8{ 0, -1 };
-        }
-        value = (value << 6) + (next_byte & 0x3F);
-        ++pos;
-        --n_remain;
-        if (!utf8_step_ok(value, n_remain)) {
-            cps.push_back(0);
-            return PartialUtf8{ 0, -1 };
-        }
-    }
+    if (n_remain < 0 || !consume_cont()) return fail();
     if (partial_start.n_remain > 0 && n_remain == 0) cps.push_back(value);
 
     while (pos < end) {
         const uint8_t first_byte = (uint8_t)*pos;
         /* NUL cannot be represented in the 0-terminated codepoint buffer or matched by GBNF;
          * reject any embedded or leading NUL rather than silently truncating the piece. */
-        if (first_byte == 0) {
-            cps.clear();
-            cps.push_back(0);
-            return PartialUtf8{ 0, -1 };
-        }
+        if (first_byte == 0) return fail();
         if (first_byte < 0x80) {
             n_remain = 0;
             value    = first_byte;
@@ -177,27 +177,10 @@ PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
             n_remain = 3;
             value    = first_byte & 0x07u;
         } else {
-            cps.clear();
-            cps.push_back(0);
-            return PartialUtf8{ 0, -1 };
+            return fail();
         }
         ++pos;
-        while (pos < end && n_remain > 0) {
-            const uint8_t next_byte = (uint8_t)*pos;
-            if ((next_byte >> 6) != 2) {
-                cps.clear();
-                cps.push_back(0);
-                return PartialUtf8{ 0, -1 };
-            }
-            value = (value << 6) + (next_byte & 0x3F);
-            ++pos;
-            --n_remain;
-            if (!utf8_step_ok(value, n_remain)) {
-                cps.clear();
-                cps.push_back(0);
-                return PartialUtf8{ 0, -1 };
-            }
-        }
+        if (!consume_cont()) return fail();
         if (n_remain == 0) cps.push_back(value);
     }
     cps.push_back(0);
@@ -213,9 +196,15 @@ PartialUtf8 decode_utf8(const std::string& src, PartialUtf8 partial_start,
  * on the view's pointer would serve a stale index or program to a new view allocated at the same
  * address, silently admitting the wrong token set. It also makes the program cap per vocabulary.
  */
-struct GbnfProgram;
-
 namespace {
+
+constexpr const char* kLazyNoTrigger =
+    "a lazy grammar needs at least one word or token trigger; without one it never constrains";
+
+const std::string& effective_root(const std::string& root) {
+    static const std::string kDefaultRoot = "root";
+    return root.empty() ? kDefaultRoot : root;
+}
 
 inline uint64_t mix64(uint64_t x) { return rad::splitmix64(x); }
 
@@ -280,8 +269,6 @@ struct ProgramKeyHash {
     size_t operator()(const ProgramKey& k) const noexcept { return (size_t)k.hash; }
 };
 
-}  /* namespace */
-
 struct VocabGbnf {
     static constexpr size_t kDefaultMaxPrograms = 256;
 
@@ -312,11 +299,18 @@ struct VocabGbnf {
     LruList    lru;
     size_t     max_entries  = kDefaultMaxPrograms;
     size_t     max_bytes    = gbnf::kMaxPinnedBytes;
+    gbnf::PlanLimits plan_limits;
     size_t     pinned_bytes = 0;
     uint64_t   hits         = 0;
     uint64_t   misses       = 0;
     uint64_t   evictions    = 0;
+    /* Incremented whenever any compiled program for this vocabulary updates its mask memo, so
+     * cache_refresh_bytes skips O(N) LRU scans on hits when no memo has changed. */
+    std::shared_ptr<std::atomic<uint64_t>> memo_gen = std::make_shared<std::atomic<uint64_t>>(0);
+    uint64_t                               last_memo_gen = 0;
 };
+
+}  /* namespace */
 
 /* Created on first use under a process-wide lock; contents are guarded by the cache's own lock,
  * which is held for a whole vocabulary index build (slow on a quarter-million-piece vocabulary). */
@@ -479,7 +473,21 @@ static std::pair<uint32_t, const char*> parse_token(const VocabView* vocab, cons
     if (*pos == '[') {
         pos++;
         const char* int_end = parse_int(pos);
-        const uint32_t id = (uint32_t)std::stoul(std::string(pos, (size_t)(int_end - pos)));
+        uint64_t raw = 0;
+        for (const char* p = pos; p < int_end; ++p) {
+            if (__builtin_mul_overflow(raw, 10u, &raw) ||
+                __builtin_add_overflow(raw, (uint64_t)(*p - '0'), &raw) ||
+                raw > UINT32_MAX) {
+                throw std::runtime_error("token id " + std::string(pos, (size_t)(int_end - pos)) +
+                                         " is out of range");
+            }
+        }
+        if (vocab && raw >= (uint64_t)std::max<int32_t>(0, vocab->n_tokens())) {
+            throw std::runtime_error("token id " + std::string(pos, (size_t)(int_end - pos)) +
+                                     " is outside the vocabulary of " +
+                                     std::to_string(vocab->n_tokens()) + " tokens");
+        }
+        const uint32_t id = (uint32_t)raw;
         pos = int_end;
         if (*pos != ']') throw std::runtime_error(std::string("expecting ']' at ") + where(pos));
         pos++;
@@ -496,7 +504,8 @@ static std::pair<uint32_t, const char*> parse_token(const VocabView* vocab, cons
 
     std::vector<int32_t> toks;
     const std::string text(src, (size_t)(pos - src));
-    if (vocab->tokenize(text, &toks) < 0 || toks.size() != 1)
+    if (vocab->tokenize_special(text, &toks) < 0 || toks.size() != 1 ||
+        toks[0] < 0 || toks[0] >= vocab->n_tokens())
         throw std::runtime_error("invalid token '" + text + "' (must be exactly one token)");
     return { (uint32_t)toks[0], pos };
 }
@@ -777,6 +786,8 @@ const char* GbnfParser::parse_rule(const char* src) {
 
 int GbnfParser::parse(const char* src, std::string* err) {
     if (!src) return RAD_E_INVAL;
+    symbol_ids_.clear();
+    rules_.clear();
     budget_used_ = 0;
     rep_links_.clear();
     depth_       = 0;
@@ -800,6 +811,7 @@ int GbnfParser::parse(const char* src, std::string* err) {
         /* The parser throws internally, as upstream's does; a failure leaves as a status and
          * message. */
         if (err) *err = ex.what();
+        symbol_ids_.clear();
         rules_.clear();
         return RAD_E_FORMAT;
     }
@@ -1085,6 +1097,36 @@ static GbnfState state_of(const GbnfStateView& v) {
     return k;
 }
 
+/* O(1) lookup key for states named by the mask plan's automaton (`At{gen, id}` with id >= 0):
+ * uniquely identifies a sorted stack set with no empty stack (so allow_eog is false) and lets
+ * fill_mask skip sorting, hashing and comparing every stack element on hits. */
+struct DfaMaskKey {
+    uint64_t gen         = 0;
+    int32_t  state_id    = -1;
+    uint32_t partial_val = 0;
+    int32_t  partial_rem = 0;
+    int64_t  words       = 0;
+
+    bool operator==(const DfaMaskKey& o) const {
+        return gen == o.gen && state_id == o.state_id &&
+               partial_val == o.partial_val && partial_rem == o.partial_rem &&
+               words == o.words;
+    }
+};
+
+struct DfaMaskKeyHash {
+    size_t operator()(const DfaMaskKey& k) const noexcept {
+        uint64_t h = kFnv1a64Basis;
+        auto mix = [&h](uint64_t v) { h ^= v; h *= kFnv1a64Prime; };
+        mix(k.gen);
+        mix((uint64_t)(uint32_t)k.state_id);
+        mix(k.partial_val);
+        mix((uint64_t)(uint32_t)(k.partial_rem + 1));
+        mix((uint64_t)k.words);
+        return (size_t)h;
+    }
+};
+
 struct GbnfProgram {
     GbnfRuleSet        rules;
     GbnfStacks         start;                /* the root's alternates, advanced once */
@@ -1100,52 +1142,116 @@ struct GbnfProgram {
     /* Masks computed rather than served from the memo below (the sampler's instrument), and total
      * byte footprint of the mask memo (so the LRU cache byte bound covers runtime mask growth).
      * Atomic because both are read outside `mu`. */
-    mutable std::atomic<uint64_t>   computed{0};
-    mutable std::atomic<size_t>     memo_bytes{0};
+    mutable std::atomic<uint64_t>          computed{0};
+    mutable std::atomic<size_t>            memo_bytes{0};
+    std::shared_ptr<std::atomic<uint64_t>> memo_gen;
 
     /* The mask cache is shared by every rank's thread. Masks are a few KiB, copied out under the
      * lock and computed outside it; two threads racing on one state both compute the same mask,
-     * which only wastes work. */
+     * which only wastes work. O(1) LRU via list splice, with a secondary index keyed by
+     * DfaMaskKey for O(1) lookups when the automaton state id is known. */
     mutable std::mutex mu;
-    struct Entry { std::vector<uint32_t> mask; uint64_t used = 0; };
-    mutable std::unordered_map<GbnfState, Entry, GbnfStateHash, GbnfStateEq> masks;
-    mutable uint64_t clock = 0;
+    using MaskLru = std::list<const GbnfState*>;
+    struct Entry {
+        std::vector<uint32_t>   mask;
+        size_t                  bytes = 0;
+        MaskLru::iterator       lru_it;
+        std::vector<DfaMaskKey> dfa_keys;
+    };
+    using MaskMap = std::unordered_map<GbnfState, Entry, GbnfStateHash, GbnfStateEq>;
+    using DfaMap  = std::unordered_map<DfaMaskKey, Entry*, DfaMaskKeyHash>;
+
+    mutable MaskMap masks;
+    mutable MaskLru lru;
+    mutable DfaMap  dfa_masks;
 
     /* A tool-calling schema's working set is about a hundred states; 512 leaves room for one
-     * several times larger, at a few MB of host memory for a large vocabulary. Past it, the least
-     * recently used entry is evicted by a linear scan, which runs only after a computed mask. */
-    static constexpr size_t kMaxMasks = 512;
+     * several times larger, at a few MB of host memory for a large vocabulary. */
+    static constexpr size_t kMaxMasks             = 512;
+    static constexpr size_t kMaxDfaAliasesPerEntry = 4;
 
-    bool lookup(const GbnfStateView& k, uint32_t* dst, int64_t n_words) const {
+    static size_t state_bytes(const GbnfState& k) {
+        size_t b = sizeof(GbnfState) + k.stacks.size() * sizeof(GbnfStack);
+        for (const GbnfStack& s : k.stacks) b += s.size() * sizeof(const GbnfElement*);
+        return b;
+    }
+
+    void bind_dfa_locked(Entry& e, const DfaMaskKey* dk) const {
+        if (!dk || dk->state_id < 0 || e.dfa_keys.size() >= kMaxDfaAliasesPerEntry) return;
+        for (const DfaMaskKey& have : e.dfa_keys)
+            if (have == *dk) return;
+        if (dfa_masks.find(*dk) != dfa_masks.end()) return;
+        e.dfa_keys.reserve(e.dfa_keys.size() + 1);
+        dfa_masks.emplace(*dk, &e);
+        e.dfa_keys.push_back(*dk);
+    }
+
+    bool lookup_dfa(const DfaMaskKey& dk, uint32_t* dst, int64_t n_words) const {
         std::lock_guard<std::mutex> lk(mu);
-        auto it = masks.find(k);
-        if (it == masks.end()) return false;
-        it->second.used = ++clock;
-        std::memcpy(dst, it->second.mask.data(), (size_t)n_words * sizeof(uint32_t));
+        auto it = dfa_masks.find(dk);
+        if (it == dfa_masks.end()) return false;
+        Entry* e = it->second;
+        lru.splice(lru.begin(), lru, e->lru_it);
+        std::memcpy(dst, e->mask.data(), (size_t)n_words * sizeof(uint32_t));
         return true;
     }
 
-    void store(const GbnfState& k, const uint32_t* src, int64_t n_words) const {
+    bool lookup(const GbnfStateView& k, uint32_t* dst, int64_t n_words,
+                const DfaMaskKey* dk = nullptr) const {
+        std::lock_guard<std::mutex> lk(mu);
+        auto it = masks.find(k);
+        if (it == masks.end()) return false;
+        Entry& e = it->second;
+        lru.splice(lru.begin(), lru, e.lru_it);
+        std::memcpy(dst, e.mask.data(), (size_t)n_words * sizeof(uint32_t));
+        if (dk) {
+            try { bind_dfa_locked(e, dk); } catch (const std::bad_alloc&) {}
+        }
+        return true;
+    }
+
+    void store(GbnfState k, const uint32_t* src, int64_t n_words,
+               const DfaMaskKey* dk = nullptr) const {
         std::vector<uint32_t> copy(src, src + n_words);  /* allocate before mutating cache */
+        const size_t next_bytes = state_bytes(k) + copy.size() * sizeof(uint32_t);
         std::lock_guard<std::mutex> lk(mu);
         size_t cur = memo_bytes.load(std::memory_order_relaxed);
         auto it = masks.find(k);
-        if (it == masks.end() && masks.size() >= kMaxMasks) {
-            auto victim = masks.begin();
-            for (auto vit = masks.begin(); vit != masks.end(); ++vit)
-                if (vit->second.used < victim->second.used) victim = vit;
-            const size_t vbytes = victim->second.mask.size() * sizeof(uint32_t);
-            cur = (cur >= vbytes) ? (cur - vbytes) : 0;
-            masks.erase(victim);
+        if (it != masks.end()) {
+            Entry& e = it->second;
+            const size_t prev_bytes = e.bytes;
+            e.mask  = std::move(copy);
+            e.bytes = next_bytes;
+            lru.splice(lru.begin(), lru, e.lru_it);
+            cur = (cur >= prev_bytes ? cur - prev_bytes : 0) + next_bytes;
             memo_bytes.store(cur, std::memory_order_relaxed);
+            if (memo_gen) memo_gen->fetch_add(1, std::memory_order_release);
+            try { bind_dfa_locked(e, dk); } catch (const std::bad_alloc&) {}
+            return;
         }
-        Entry& e = (it != masks.end()) ? it->second : masks[k];
-        const size_t prev_bytes = e.mask.size() * sizeof(uint32_t);
-        const size_t next_bytes = copy.size() * sizeof(uint32_t);
-        e.mask = std::move(copy);
-        e.used = ++clock;
-        cur = (cur >= prev_bytes ? cur - prev_bytes : 0) + next_bytes;
+        /* Pre-allocate LRU node before mutating maps for strong exception safety. */
+        MaskLru node(1, nullptr);
+        auto ins = masks.emplace(std::move(k), Entry{});
+        Entry& e = ins.first->second;
+        e.mask  = std::move(copy);
+        e.bytes = next_bytes;
+        *node.begin() = &ins.first->first;
+        lru.splice(lru.begin(), node);
+        e.lru_it = lru.begin();
+        cur += next_bytes;
+        while (lru.size() > kMaxMasks) {
+            const GbnfState* vkey = lru.back();
+            lru.pop_back();
+            auto vit = masks.find(*vkey);
+            if (vit == masks.end()) continue;
+            for (const DfaMaskKey& old_dk : vit->second.dfa_keys) dfa_masks.erase(old_dk);
+            const size_t vbytes = vit->second.bytes;
+            cur = cur >= vbytes ? cur - vbytes : 0;
+            masks.erase(vit);
+        }
         memo_bytes.store(cur, std::memory_order_relaxed);
+        if (memo_gen) memo_gen->fetch_add(1, std::memory_order_release);
+        try { bind_dfa_locked(e, dk); } catch (const std::bad_alloc&) {}
     }
 };
 
@@ -1160,8 +1266,7 @@ bool gbnf_program_matches(const GbnfProgram& p, const VocabView* vocab,
     if (p.vocab_n_tokens != vocab->n_tokens()) return false;
     const uint64_t fp = gbnf_vocab_fingerprint(vocab);
     if (p.vocab_fingerprint != fp) return false;
-    static const std::string kDefaultRoot = "root";
-    const std::string& eff_root = root.empty() ? kDefaultRoot : root;
+    const std::string& eff_root = effective_root(root);
     if (p.source_root != eff_root || p.source_len != text.size()) return false;
     uint64_t h1 = 0, h2 = 0;
     compute_program_hashes(fp, eff_root, text, &h1, &h2);
@@ -1176,8 +1281,11 @@ size_t cache_entry_bytes(const ProgramKey& k, const GbnfProgram& p) {
 }
 
 /* Recompute `C.pinned_bytes` directly via node pointers (zero hash lookups or string compares)
- * so mask-memo growth after pinning is accounted for against `C.max_bytes`. Caller holds C.mu. */
+ * so mask-memo growth after pinning is accounted for against `C.max_bytes`. Skipped in O(1) when
+ * no program has updated its mask memo since the last refresh. Caller holds C.mu. */
 void cache_refresh_bytes(VocabGbnf& C) {
+    const uint64_t g = C.memo_gen->load(std::memory_order_acquire);
+    if (g == C.last_memo_gen) return;
     size_t total = 0;
     for (const auto& node : C.lru) {
         VocabGbnf::Cached* e = node.second;
@@ -1187,7 +1295,10 @@ void cache_refresh_bytes(VocabGbnf& C) {
         total += b;
     }
     C.pinned_bytes = total;
+    C.last_memo_gen = g;
 }
+
+void sub_sat(size_t& acc, size_t n) { acc = acc >= n ? acc - n : 0; }
 
 /* Pin `it` as most recently used in O(1) with strong exception safety. Caller holds C.mu. */
 void cache_pin(VocabGbnf& C, VocabGbnf::ProgramMap::iterator it,
@@ -1195,8 +1306,7 @@ void cache_pin(VocabGbnf& C, VocabGbnf::ProgramMap::iterator it,
     VocabGbnf::Cached& e = it->second;
     const size_t bytes = cache_entry_bytes(it->first, *p);
     if (e.in_lru) {
-        if (C.pinned_bytes >= e.bytes) C.pinned_bytes -= e.bytes;
-        else C.pinned_bytes = 0;
+        sub_sat(C.pinned_bytes, e.bytes);
         e.bytes = bytes;
         C.pinned_bytes += bytes;
         C.lru.splice(C.lru.begin(), C.lru, e.lru_it);
@@ -1223,8 +1333,7 @@ void cache_trim(VocabGbnf& C) {
         C.lru.pop_back();
         VocabGbnf::Cached& e = *victim.second;
         e.in_lru = false;
-        if (C.pinned_bytes >= e.bytes) C.pinned_bytes -= e.bytes;
-        else C.pinned_bytes = 0;
+        sub_sat(C.pinned_bytes, e.bytes);
         e.pinned.reset();
         ++C.evictions;
         if (e.alive.expired()) {
@@ -1249,8 +1358,7 @@ std::shared_ptr<const GbnfProgram> cache_find(VocabGbnf& C, const ProgramKey& ke
     if (!p) {
         if (e.in_lru) {
             C.lru.erase(e.lru_it);
-            if (C.pinned_bytes >= e.bytes) C.pinned_bytes -= e.bytes;
-            else C.pinned_bytes = 0;
+            sub_sat(C.pinned_bytes, e.bytes);
             e.in_lru = false;
         }
         C.programs.erase(it);
@@ -1292,12 +1400,22 @@ void gbnf_cache_configure(const VocabView* vocab, size_t max_entries, size_t max
     cache_trim(C);
 }
 
+void gbnf_limits_configure(const VocabView* vocab, size_t max_plan_bytes) {
+    if (!vocab) return;
+    VocabGbnf& C = gbnf_cache_for(vocab);
+    std::lock_guard<std::mutex> lk(C.mu);
+    C.plan_limits = gbnf::PlanLimits::for_bytes(max_plan_bytes);
+    C.max_bytes   = std::max(gbnf::kMaxPinnedBytes, 4 * max_plan_bytes);
+    cache_trim(C);
+}
+
 void gbnf_cache_clear(const VocabView* vocab) {
     if (!vocab) return;
     VocabGbnf& C = gbnf_cache_for(vocab);
     std::lock_guard<std::mutex> lk(C.mu);
     C.lru.clear();
     C.pinned_bytes = 0;
+    C.last_memo_gen = C.memo_gen->load(std::memory_order_acquire);
     C.hits = 0;
     C.misses = 0;
     C.evictions = 0;
@@ -1314,8 +1432,7 @@ static int program_for_impl(const std::string& text, const std::string& root,
                             std::string* err) {
     /* Keyed on (vocab_fingerprint, eff_root, text) inside the vocabulary's own bounded LRU cache.
      * Compute the key outside `C.mu` so large grammar texts do not contend on the cache lock. */
-    static const std::string kDefaultRoot = "root";
-    const std::string& eff_root = root.empty() ? kDefaultRoot : root;
+    const std::string& eff_root = effective_root(root);
     VocabGbnf& C = gbnf_cache_for(vocab);
     uint64_t fp = C.vocab_fp.load(std::memory_order_acquire);
     if (fp == 0) {
@@ -1373,6 +1490,7 @@ static int program_for_impl(const std::string& text, const std::string& root,
     /* `rules` is final from here: stacks point into it, so a later reallocation would dangle
      * them. */
     auto p = std::make_shared<GbnfProgram>();
+    p->memo_gen          = C.memo_gen;
     p->vocab_n_tokens    = vocab->n_tokens();
     p->vocab_fingerprint = fp;
     p->source_root       = eff_root;
@@ -1397,8 +1515,13 @@ static int program_for_impl(const std::string& text, const std::string& root,
     }
 
     gbnf::PlanStats ps;
+    gbnf::PlanLimits limits;
+    {
+        std::lock_guard<std::mutex> lk(C.mu);
+        limits = C.plan_limits;
+    }
     const int bs = gbnf::plan_build(p->rules, sym->second, vocab_index_for(vocab), &names,
-                                    &p->plan, &ps, err);
+                                    limits, &p->plan, &ps, err);
     if (bs < 0) return bs;
 
     GbnfProgramInfo& info = p->info;
@@ -1467,8 +1590,7 @@ int GbnfGrammar::create_from_program(const std::shared_ptr<const GbnfProgram>& p
     if (!out || !prog || !vocab) return RAD_E_INVAL;
     try {
         if (lazy && trigger_words.empty() && trigger_tokens.empty()) {
-            if (err) *err = "a lazy grammar needs at least one word or token trigger; without one it "
-                            "never constrains";
+            if (err) *err = kLazyNoTrigger;
             return RAD_E_INVAL;
         }
         if (prog->vocab_n_tokens != vocab->n_tokens() ||
@@ -1507,8 +1629,7 @@ int GbnfGrammar::create(const std::string& text, const std::string& root, const 
     if (!out || !vocab) return RAD_E_INVAL;
     /* A lazy grammar constrains nothing until a trigger fires, so without one it never would. */
     if (lazy && trigger_words.empty() && trigger_tokens.empty()) {
-        if (err) *err = "a lazy grammar needs at least one word or token trigger; without one it "
-                        "never constrains";
+        if (err) *err = kLazyNoTrigger;
         return RAD_E_INVAL;
     }
 
@@ -1526,6 +1647,7 @@ uint64_t GbnfGrammar::masks_walked() const {
 }
 
 bool GbnfGrammar::complete() const {
+    if (partial_utf8_.n_remain > 0) return false;
     for (const auto& s : stacks_) if (s.empty()) return true;
     return false;
 }
@@ -1655,40 +1777,46 @@ int GbnfGrammar::accept_token(int32_t token) {
         }
         if (!scanner_) return RAD_OK;
 
-        recent_.push_back(Recent{ token, scan_.off });
-        const uint64_t start = scanner_->feed(scan_, piece.data(), piece.size());
-        if (start == WordScanner::npos) {
-            /* Keep only tokens a later word could begin in: one ending at or before
-             * (fed - longest + 1) cannot hold the first byte of a word still to come. */
-            const uint64_t reach = scanner_->max_len() - 1;
-            const uint64_t keep  = scan_.off > reach ? scan_.off - reach : 0;
-            size_t drop = 0;
-            while (drop < recent_.size()) {
-                const uint64_t end = drop + 1 < recent_.size() ? recent_[drop + 1].start : scan_.off;
-                if (end > keep) break;
-                ++drop;
+        try {
+            recent_.push_back(Recent{ token, scan_.off });
+            const uint64_t start = scanner_->feed(scan_, piece.data(), piece.size());
+            if (start == WordScanner::npos) {
+                /* Keep only tokens a later word could begin in: one ending at or before
+                 * (fed - longest + 1) cannot hold the first byte of a word still to come. */
+                const uint64_t reach = scanner_->max_len() - 1;
+                const uint64_t keep  = scan_.off > reach ? scan_.off - reach : 0;
+                while (!recent_.empty()) {
+                    const uint64_t end = recent_.size() > 1 ? recent_[1].start : scan_.off;
+                    if (end > keep) break;
+                    recent_.pop_front();
+                }
+                return RAD_OK;
             }
-            if (drop) recent_.erase(recent_.begin(), recent_.begin() + (ptrdiff_t)drop);
-            return RAD_OK;
-        }
 
-        /* Replay from the word's first byte, splitting the token it begins in; the bytes before it
-         * are free-form output outside the grammar. */
-        awaiting_trigger_ = false;
-        std::vector<Recent> replay;
-        replay.swap(recent_);
-        for (size_t i = 0; i < replay.size(); ++i) {
-            const uint64_t ts = replay[i].start;
-            const uint64_t te = i + 1 < replay.size() ? replay[i + 1].start : scan_.off;
-            if (te <= start) continue;
-            const std::string& pc = vocab_->token_piece(replay[i].token);
-            if (ts >= start) {
-                RAD_TRY(accept_token_piece(replay[i].token, pc));
-            } else {
-                RAD_TRY(accept_token_piece(replay[i].token, pc.substr((size_t)(start - ts))));
+            /* Replay from the word's first byte, splitting the token it begins in; the bytes before
+             * it are free-form output outside the grammar. */
+            awaiting_trigger_ = false;
+            std::deque<Recent> replay;
+            replay.swap(recent_);
+            for (size_t i = 0; i < replay.size(); ++i) {
+                const uint64_t ts = replay[i].start;
+                const uint64_t te = i + 1 < replay.size() ? replay[i + 1].start : scan_.off;
+                if (te <= start) continue;
+                const std::string& pc = vocab_->token_piece(replay[i].token);
+                if (ts >= start) {
+                    RAD_TRY(accept_token_piece(replay[i].token, pc));
+                } else {
+                    RAD_TRY(accept_token_piece(replay[i].token, pc.substr((size_t)(start - ts))));
+                }
             }
+            return RAD_OK;
+        } catch (const std::bad_alloc&) {
+            RAD_ERR("gbnf: out of memory handling trigger for token %d", token);
+            awaiting_trigger_ = false;
+            stacks_.clear();
+            at_ = At{};
+            return RAD_E_NOMEM;
         }
-        return RAD_OK;
     }
 
     if (vocab_->is_eog(token)) {
@@ -1705,15 +1833,16 @@ int GbnfGrammar::accept_token(int32_t token) {
 }
 
 int GbnfGrammar::accept_str(const std::string& piece) {
-    const auto decoded = decode_utf8(piece, partial_utf8_);
-    if (decoded.second.n_remain < 0) {
-        stacks_.clear();
-        return RAD_E_STATE;
-    }
-    const auto& cps = decoded.first;
-    at_ = At{};
-
     try {
+        const auto decoded = decode_utf8(piece, partial_utf8_);
+        if (decoded.second.n_remain < 0) {
+            stacks_.clear();
+            at_ = At{};
+            return RAD_E_STATE;
+        }
+        const auto& cps = decoded.first;
+        at_ = At{};
+
         OpWork work;
         for (auto it = cps.begin(), end = cps.end() - 1; it != end; ++it) {
             GbnfStacks next;
@@ -1725,21 +1854,29 @@ int GbnfGrammar::accept_str(const std::string& piece) {
                 return RAD_E_STATE;
             }
         }
+        partial_utf8_ = decoded.second;
+        return RAD_OK;
     } catch (const GbnfLimit& e) {
         RAD_ERR("gbnf: the string \"%s\" cannot be accepted: %s", piece.c_str(), e.what());
         stacks_.clear();
+        at_ = At{};
         return RAD_E_FULL;
     } catch (const std::bad_alloc&) {
         RAD_ERR("gbnf: out of memory accepting the string \"%s\"", piece.c_str());
         stacks_.clear();
+        at_ = At{};
         return RAD_E_NOMEM;
     }
-    partial_utf8_ = decoded.second;
-    return RAD_OK;
 }
 
-void GbnfGrammar::push_state() {
-    saved_.push_back(Snapshot{ stacks_, partial_utf8_, awaiting_trigger_, scan_, recent_, at_ });
+int GbnfGrammar::push_state() {
+    try {
+        saved_.push_back(Snapshot{ stacks_, partial_utf8_, awaiting_trigger_, scan_, recent_, at_ });
+        return RAD_OK;
+    } catch (const std::bad_alloc&) {
+        RAD_ERR("gbnf: out of memory snapshotting grammar state");
+        return RAD_E_NOMEM;
+    }
 }
 
 int GbnfGrammar::rollback() {
@@ -1794,30 +1931,48 @@ int GbnfGrammar::fill_mask(uint32_t* bitmask, int64_t n_words) const {
         return RAD_OK;
     }
 
+    /* Fast path: when `at_` names a state in the mask plan's automaton, it uniquely identifies
+     * the stack set and guarantees no empty stack (so allow_eog is false), skipping sorting,
+     * hashing and comparing every stack element. */
+    const bool has_dfa_key = at_.id >= 0 && at_.gen != 0;
+    const DfaMaskKey dfa_key{ at_.gen, at_.id, partial_utf8_.value, partial_utf8_.n_remain,
+                              n_words };
+    if (has_dfa_key && prog_->lookup_dfa(dfa_key, bitmask, n_words)) return RAD_OK;
+
     /* The state cache, ahead of the plan. Keyed on everything fill_mask reads that can change
      * (stack set, carried partial, allow_eog) and compared exactly after hashing, since a hash
      * collision would return the wrong mask. Stacks are sorted so equal sets give equal keys. The
      * probe sorts pointers in thread-local storage and copies stacks only to store. */
     thread_local std::vector<const GbnfStack*> sorted;
-    sorted.clear();
-    bool is_sorted = true;
-    for (const GbnfStack& s : stacks_) {
-        if (is_sorted && !sorted.empty() && s < *sorted.back()) is_sorted = false;
-        sorted.push_back(&s);
+    const bool allow_eog = has_dfa_key ? false : complete();
+    const DfaMaskKey* dk_ptr = has_dfa_key ? &dfa_key : nullptr;
+    try {
+        sorted.clear();
+        bool is_sorted = true;
+        for (const GbnfStack& s : stacks_) {
+            if (is_sorted && !sorted.empty() && s < *sorted.back()) is_sorted = false;
+            sorted.push_back(&s);
+        }
+        if (!is_sorted) {
+            std::sort(sorted.begin(), sorted.end(),
+                      [](const GbnfStack* a, const GbnfStack* b) { return *a < *b; });
+        }
+    } catch (const std::bad_alloc&) {
+        RAD_ERR("gbnf: out of memory preparing mask lookup; the request cannot be continued");
+        return RAD_E_NOMEM;
     }
-    if (!is_sorted) {
-        std::sort(sorted.begin(), sorted.end(),
-                  [](const GbnfStack* a, const GbnfStack* b) { return *a < *b; });
-    }
-    const GbnfStateView key{ &sorted, partial_utf8_, complete(), n_words };
-    if (prog_->lookup(key, bitmask, n_words)) return RAD_OK;
+    const GbnfStateView key{ &sorted, partial_utf8_, allow_eog, n_words };
+    if (prog_->lookup(key, bitmask, n_words, dk_ptr)) return RAD_OK;
 
     prog_->computed.fetch_add(1, std::memory_order_relaxed);
     const int st = mask_compute(bitmask, n_words);
     if (st < 0) return st;
 
-    /* A failed state returned above and is not cached. */
-    prog_->store(state_of(key), bitmask, n_words);
+    /* A failed state returned above and is not cached. If caching fails on OOM, bitmask is
+     * already filled and valid, so return RAD_OK without failing the request. */
+    try {
+        prog_->store(state_of(key), bitmask, n_words, dk_ptr);
+    } catch (const std::bad_alloc&) {}
     return RAD_OK;
 }
 

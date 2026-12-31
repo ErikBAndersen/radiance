@@ -1,4 +1,5 @@
 #include "server.h"
+#include "oai_priv.h"
 #include "request_scope.h"
 #include "loras.h"
 #include "server_priv.h"
@@ -160,31 +161,26 @@ void Server::register_routes() {
     router_.post("/v1/audio/transcriptions",
                  [this](const HttpRequest& q) { return handle_transcription(q); });
     router_.post("/v1/audio/align", [this](const HttpRequest& q) { return handle_align(q); });
+    auto ws_only = [this](const char* path) {
+        router_.get(path, [this, path](const HttpRequest& q) {
+            ApiError e;
+            e.status = 426;
+            e.type = "invalid_request_error";
+            e.message = std::string(path) + " is a WebSocket: connect with an Upgrade: websocket "
+                        "request";
+            HttpResponse r = error_response(e, q.peer);
+            r.set_header("Upgrade", "websocket");
+            return r;
+        });
+    };
     /* The same, live over a WebSocket (OpenAI's realtime transcription session). A plain GET
      * there is told what the path wants. */
     router_.socket("/v1/realtime", [this](const HttpRequest& q, WsConn& c) { handle_realtime(q, c); });
-    router_.get ("/v1/realtime", [this](const HttpRequest& q) {
-        ApiError e;
-        e.status = 426;
-        e.type = "invalid_request_error";
-        e.message = "/v1/realtime is a WebSocket: connect with an Upgrade: websocket request";
-        HttpResponse r = error_response(e, q.peer);
-        r.set_header("Upgrade", "websocket");
-        return r;
-    });
+    ws_only("/v1/realtime");
     /* Speech made while its text is still being written (vLLM-Omni's realtime speech session). */
     router_.socket("/v1/audio/speech/stream",
                    [this](const HttpRequest& q, WsConn& c) { handle_speech_stream(q, c); });
-    router_.get ("/v1/audio/speech/stream", [this](const HttpRequest& q) {
-        ApiError e;
-        e.status = 426;
-        e.type = "invalid_request_error";
-        e.message = "/v1/audio/speech/stream is a WebSocket: connect with an Upgrade: websocket "
-                    "request";
-        HttpResponse r = error_response(e, q.peer);
-        r.set_header("Upgrade", "websocket");
-        return r;
-    });
+    ws_only("/v1/audio/speech/stream");
     router_.get ("/v1/models",           [this](const HttpRequest& q) { return handle_models(q); });
     router_.post_guarded("/v1/loras/validate", [this](const HttpRequest& q) { return handle_validate_loras(q); });
     router_.get ("/v1/loras",            [this](const HttpRequest& q) { return handle_loras(q); });
@@ -219,9 +215,9 @@ void Server::register_routes() {
     router_.post("/v1/messages",         [this](const HttpRequest& q) { return handle_messages(q); });
     router_.post("/v1/messages/count_tokens", [this](const HttpRequest& q) {
         return count_tokens(q,
-                            [](const std::string& b, const OaiLimits& l, std::string* c,
+                            [](const json& b, const OaiLimits& l, json* c,
                                std::string* lb, ApiError* e) {
-                                return anthropic_to_chat(b, l, c, lb, e);
+                                return anthropic_to_chat_json(b, l, c, lb, e);
                             },
                             ApiShape::Anthropic, nullptr);
     });
@@ -230,9 +226,9 @@ void Server::register_routes() {
     router_.post("/responses",           [this](const HttpRequest& q) { return handle_responses(q); });
     auto responses_tokens = [this](const HttpRequest& q) {
         return count_tokens(q,
-                            [](const std::string& b, const OaiLimits& l, std::string* c,
+                            [](const json& b, const OaiLimits& l, json* c,
                                std::string* ec, ApiError* e) {
-                                return responses_to_chat(b, l, c, ec, e);
+                                return responses_to_chat_json(b, l, c, ec, e);
                             },
                             ApiShape::OpenAI, "response.input_tokens");
     };
@@ -355,11 +351,13 @@ void Server::check_template_defaults(std::string* kwargs_why, std::string* effor
 std::vector<std::string> Server::probe_reasoning_efforts() {
     lim_.reasoning_efforts.clear();
     lim_.template_off_efforts.clear();
+    lim_.off_switch = OffSwitch();
     if (!deps_.chat) return {};
     /* Before the levels, and whatever they turn out to be: a template that takes any word can
      * still be one that reads "none" as a level and never reads enable_thinking. The renders
      * below send neither word, so they do not depend on this. */
     lim_.template_off_efforts = probe_off_efforts(*deps_.chat);
+    lim_.off_switch = probe_off_switch(*deps_.chat);
     OaiLimits l = lim_;
     l.default_template_kwargs.clear();
     l.default_reasoning_effort.clear();
@@ -432,8 +430,8 @@ std::string Server::check_thinking_budget() const {
     l.reasoning_effort_map.clear();
     l.reasoning_effort_budgets.clear();
     for (const auto& [effort, range] : lim_.reasoning_effort_budgets) {
-        /* Enough for a possible frame, opener, closer and answer around the body. */
-        const int64_t output = (int64_t)range.min_tokens + 4;
+        /* Enough for a possible frame, multi-token opener/closer, and answer around the body. */
+        const int64_t output = (int64_t)range.min_tokens + 2 * ReasoningSpan::kMaxSeq + 2;
         const std::string body =
             R"({"messages":[{"role":"user","content":"Hello"}],"max_tokens":)" +
             std::to_string(output) + R"(,"reasoning_effort":)" + json(effort).dump() +
@@ -512,18 +510,24 @@ static std::string from_peer(const std::string& peer) {
     return peer.empty() ? std::string() : " from " + peer;
 }
 
+/* " trace=<32hex>" for the request log, or "" when the request carried no valid traceparent. */
+static std::string from_trace(const std::string& trace) {
+    return trace.empty() ? std::string() : " trace=" + trace;
+}
+
 HttpResponse Server::error_response(const ApiError& e, const std::string& peer, ApiShape shape) {
     metrics_.observe_http(e.status);
     /* Log every refusal with status, type, message and peer: 4xx at info (the client's doing),
      * 5xx as a warning (ours). The message can echo request text (a URL-decoded label, a field
      * name), so the log copy is control-byte-clean; the wire copy keeps the bytes. */
     const std::string msg = log_sanitize(e.message), typ = log_sanitize(e.type);
+    const std::string trace = from_trace(current_trace());
     if (e.status >= 500)
-        RAD_WARN("req refused%s -> %d %s: %s", from_peer(peer).c_str(), e.status, typ.c_str(),
-                 msg.c_str());
+        RAD_WARN("req refused%s%s -> %d %s: %s", from_peer(peer).c_str(), trace.c_str(), e.status,
+                 typ.c_str(), msg.c_str());
     else
-        RAD_INFO("req refused%s -> %d %s: %s", from_peer(peer).c_str(), e.status, typ.c_str(),
-                 msg.c_str());
+        RAD_INFO("req refused%s%s -> %d %s: %s", from_peer(peer).c_str(), trace.c_str(), e.status,
+                 typ.c_str(), msg.c_str());
     HttpResponse r = HttpResponse::json_body(
         e.status, shape == ApiShape::Anthropic ? anthropic_error_body(e) : e.dump());
     if (e.status == 429) r.set_header("Retry-After", std::to_string(opt_.retry_after_s));
@@ -540,15 +544,15 @@ void Server::log_admitted(const OaiRequest& r) const {
                        : r.endpoint == Endpoint::Classify ? "classify"
                                                           : "completion";
     if (r.endpoint == Endpoint::Chat)
-        RAD_INFO("req %s %s%s%s model=%s msgs=%d tools=%d prompt=%lld tok n=%d max_tokens=%lld",
+        RAD_INFO("req %s %s%s%s%s model=%s msgs=%d tools=%d prompt=%lld tok n=%d max_tokens=%lld",
                  r.id.c_str(), kind, r.stream ? " stream" : "", from_peer(r.peer).c_str(),
-                 log_sanitize(r.model).c_str(), r.n_messages, r.n_tools, (long long)n_prompt, r.n,
-                 (long long)r.max_tokens);
+                 from_trace(r.trace).c_str(), log_sanitize(r.model).c_str(), r.n_messages, r.n_tools,
+                 (long long)n_prompt, r.n, (long long)r.max_tokens);
     else
-        RAD_INFO("req %s %s%s%s model=%s prompts=%zu prompt=%lld tok n=%d max_tokens=%lld",
+        RAD_INFO("req %s %s%s%s%s model=%s prompts=%zu prompt=%lld tok n=%d max_tokens=%lld",
                  r.id.c_str(), kind, r.stream ? " stream" : "", from_peer(r.peer).c_str(),
-                 log_sanitize(r.model).c_str(), r.prompts.size(), (long long)n_prompt, r.n,
-                 (long long)r.max_tokens);
+                 from_trace(r.trace).c_str(), log_sanitize(r.model).c_str(), r.prompts.size(),
+                 (long long)n_prompt, r.n, (long long)r.max_tokens);
     if (!r.last_user.empty())
         RAD_DEBUG("req %s last user: %s", r.id.c_str(), log_sanitize(r.last_user).c_str());
 }
@@ -556,13 +560,22 @@ void Server::log_admitted(const OaiRequest& r) const {
 /* ------------------------------------------------------------------ submission */
 
 int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                       const HttpRequest* http) {
+                       const HttpRequest* http, const json* parsed_body) {
     const auto* gone = http ? &http->closed : nullptr;
     const int64_t n_choices = r.n_choices();
     if (n_choices <= 0 || n_choices > queue_depth_) {
         *err = err_bad("prompt", "invalid choice count");
         return RAD_E_INVAL;
     }
+    const int64_t n_vocab = deps_.sched ? deps_.sched->n_vocab() : 0;
+    for (const PromptInput& pi : r.prompts)
+        for (int32_t t : pi.tokens)
+            if (t < 0 || (n_vocab > 0 && (int64_t)t >= n_vocab)) {
+                *err = err_bad("prompt", "prompt token id " + std::to_string(t) +
+                               " is outside the vocabulary [0, " +
+                               std::to_string(n_vocab) + ")");
+                return RAD_E_INVAL;
+            }
     gens->reserve((size_t)n_choices);
 
     /* The sampler vets the parameters before anything is queued (IScheduler::admit), so an
@@ -712,7 +725,7 @@ int Server::submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiEr
             rq.stream = r.stream;
             rq.media = r.prompts[p].media;
             if (http && k == 0 && rq.media && lora_slot < 0 && !projection_on && !rq.cvec_on2)
-                ds41vision::mark(*rq.media, *http);
+                ds41vision::mark(*rq.media, *http, parsed_body);
             rq.history_end = r.prompts[p].history_end;
             rq.session_label = r.session_label;
             rq.lora_slot = lora_slot;
@@ -794,6 +807,16 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     } inflight;
 
     std::vector<int32_t> prefix(in.tokens.begin(), in.tokens.begin() + at);
+    std::vector<int64_t> hits;
+    if (cands.size() > 1) {
+        /* Probe prefix-cache hits outside handoff_pick_mu_ so O(prompt) hashing across DP
+         * prefill replicas does not serialize concurrent admissions. */
+        hits.resize(cands.size(), 0);
+        for (size_t i = 0; i < cands.size(); ++i) {
+            if (cands[i].server->deps_.handoff.probe_prefix)
+                hits[i] = cands[i].server->deps_.handoff.probe_prefix(prefix);
+        }
+    }
     {
         /* Serialize candidate ranking + inflight reservation so simultaneous requests arriving on
          * different HTTP threads see each other's chosen replica immediately (no thundering herd). */
@@ -813,10 +836,7 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
             for (size_t i = 0; i < n; ++i) {
                 const int64_t b = cands[i].busy + cands[i].server->handoff_inflight();
                 if (b < min_busy) min_busy = b;
-                int64_t hit = 0;
-                if (cands[i].server->deps_.handoff.probe_prefix)
-                    hit = cands[i].server->deps_.handoff.probe_prefix(prefix);
-                order.push_back({ i, hit, b, (i + n - (size_t)(rr % n)) % n });
+                order.push_back({ i, hits[i], b, (i + n - (size_t)(rr % n)) % n });
             }
             std::sort(order.begin(), order.end(), [min_busy](const Ranked& a, const Ranked& b) {
                 /* Prefer a replica with a cached prefix hit unless it is more than 1 request busier
@@ -877,7 +897,6 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
     rq.session_label = r.session_label;
     rq.parcel_out = parcel;
     rq.sink = &sink;
-    const int64_t t0 = sink.t_start_ns();
     const uint64_t id = pre->deps_.sched->submit(std::move(rq));
     if (!id) return nullptr;
     sink.id = id;
@@ -903,7 +922,6 @@ std::shared_ptr<KVParcel> Server::handoff_prefill(const OaiRequest& r, size_t p,
               "copy out: tokens %lld on, %s)", r.id.c_str(), (long long)at, in.tokens.size(),
               chosen_name.c_str(), (double)sink.age_ns() * 1e-6,
               (double)parcel->export_ns * 1e-6, (long long)from, humanb(parcel->bytes()).c_str());
-    (void)t0;
     return parcel;
 }
 
@@ -1005,12 +1023,10 @@ static std::vector<LogprobEntry> kept_logprobs(const std::vector<LogprobEntry>& 
 constexpr size_t kStopTailBudget = size_t(1) << 14;
 
 static size_t stop_prefix_tail(std::string_view text, size_t emitted,
-                               const std::vector<std::string>& stops, size_t maxstop) {
+                               const std::vector<std::string>& stops, size_t maxstop,
+                               const std::array<bool, 256>& starts) {
     const size_t unsent = text.size() > emitted ? text.size() - emitted : 0;
     const size_t limit = std::min(unsent, maxstop > 0 ? maxstop - 1 : 0);
-    bool starts[256] = {};
-    for (const std::string& s : stops)
-        if (s.size() > 1) starts[(unsigned char)s[0]] = true;
     size_t budget = kStopTailBudget;
     for (size_t n = limit; n > 0; --n) {
         const char* tail = text.data() + text.size() - n;
@@ -1039,70 +1055,17 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
     size_t maxstop = 0;
     for (const auto& s : r.stop) maxstop = std::max(maxstop, s.size());
 
-    for (auto& g : gens) {
-        if (g.closed) continue;
-
-        /* Read before the drain: the producer pushes its last tokens and then finishes, so once
-         * the finish is seen every token is in the sink and the drain below takes them all. Read
-         * after it, a finish landing between the last read and the check would close the choice
-         * with those tokens unread, and the reply would lose its end. */
-        const bool finished = g.sink->done();
-
-        size_t n;
-        while ((n = g.sink->read(buf, 128, r.want_logprobs ? alts.data() : nullptr)) > 0) {
-            progress = true;
-            for (size_t i = 0; i < n; ++i) {
-                g.think.push(r.sp.reasoning, buf[i].token);
-                if (r.shape == ApiShape::LlamaNative || r.return_tokens)
-                    g.tokens.push_back(buf[i].token);
-                std::string piece = g.detok->push(buf[i].token);
-                if (!piece.empty()) g.text += piece;
-                if (!r.want_logprobs) continue;
-                LogprobEntry e;
-                e.token = buf[i].token;
-                e.logprob = buf[i].logprob;
-                e.end = g.text.size();
-                lp_text(*deps_.tok, e.token, &e.text, &e.bytes);
-                const SinkAlt* a = alts.data() + i * (size_t)g.sink->alt_width();
-                for (int32_t j = 0; j < buf[i].n_alt; ++j) {
-                    LogprobAlt t;
-                    t.token = a[j].id;
-                    t.logprob = a[j].logprob;
-                    lp_text(*deps_.tok, t.token, &t.text, &t.bytes);
-                    e.top.push_back(std::move(t));
-                }
-                g.logprobs.push_back(std::move(e));
-            }
-        }
-
-        /* The decoder may have swallowed the stop string itself; the scan below cannot find it
-         * in text it was already removed from. */
-        if (maxstop && !g.closed && g.stop_cut == std::string::npos && g.detok->stopped()) {
-            g.stop_cut = g.text.size();
-            g.stop_word = g.detok->stop_hit();
-            g.finish = Finish::StopString;
-            g.closed = true;
-            progress = true;
-            g.sink->request_cancel();
-            deps_.sched->cancel(g.id);
-            continue;
-        }
-
-        /* Stop strings. The scheduler gets Request::stop and may stop first, but a stop string
-         * can straddle tokens, so the authoritative cut is made here on the detokenised text.
-         * Scanning restarts (maxstop - 1) bytes behind the previous end so a match spanning two
-         * drains is found.
-         *
-         * Stop strings deferred past the reasoning block match only after its closer, which is
+    auto scan_stops = [&](Generation& g) -> bool {
+        /* Stop strings deferred past the reasoning block match only after its closer, which is
          * searched incrementally from (closer length - 1) bytes behind the previous end. */
         size_t floor = 0;
         if (!r.stops_after.empty()) {
             if (g.stops_floor == std::string::npos) {
-                const size_t n = r.stops_after.size();
-                const size_t from = g.closer_scanned >= n ? g.closer_scanned - n + 1 : 0;
+                const size_t cn = r.stops_after.size();
+                const size_t from = g.closer_scanned >= cn ? g.closer_scanned - cn + 1 : 0;
                 const size_t m = g.text.find(r.stops_after, from);
                 g.closer_scanned = g.text.size();
-                if (m != std::string::npos) g.stops_floor = m + n;
+                if (m != std::string::npos) g.stops_floor = m + cn;
             }
             floor = g.stops_floor;
         }
@@ -1124,16 +1087,94 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                 g.finish = Finish::StopString;
                 g.closed = true;
                 progress = true;
-                /* No further token reaches the client, so free its blocks now (spec §14). */
-                g.sink->request_cancel();
-                deps_.sched->cancel(g.id);
-                continue;
+                return true;
             }
+        }
+        return false;
+    };
+
+    for (auto& g : gens) {
+        if (g.closed) continue;
+
+        /* Read before the drain: the producer pushes its last tokens and then finishes, so once
+         * the finish is seen every token is in the sink and the drain below takes them all. Read
+         * after it, a finish landing between the last read and the check would close the choice
+         * with those tokens unread, and the reply would lose its end. */
+        const bool finished = g.sink->done();
+
+        size_t n;
+        while (!g.detok->stopped() &&
+               (n = g.sink->read(buf, 128, r.want_logprobs ? alts.data() : nullptr)) > 0) {
+            progress = true;
+            for (size_t i = 0; i < n; ++i) {
+                g.think.push(r.sp.reasoning, buf[i].token);
+                if (r.shape == ApiShape::LlamaNative || r.return_tokens)
+                    g.tokens.push_back(buf[i].token);
+                std::string piece = g.detok->push(buf[i].token);
+                if (!piece.empty()) g.text += piece;
+                if (r.want_logprobs) {
+                    LogprobEntry e;
+                    e.token = buf[i].token;
+                    e.logprob = buf[i].logprob;
+                    e.end = g.text.size();
+                    lp_text(*deps_.tok, e.token, &e.text, &e.bytes);
+                    const SinkAlt* a = alts.data() + i * (size_t)g.sink->alt_width();
+                    for (int32_t j = 0; j < buf[i].n_alt; ++j) {
+                        LogprobAlt t;
+                        t.token = a[j].id;
+                        t.logprob = a[j].logprob;
+                        lp_text(*deps_.tok, t.token, &t.text, &t.bytes);
+                        e.top.push_back(std::move(t));
+                    }
+                    g.logprobs.push_back(std::move(e));
+                }
+                if (g.detok->stopped()) break;
+            }
+        }
+
+        /* The decoder may have swallowed the stop string itself; the scan below cannot find it
+         * in text it was already removed from. */
+        if (maxstop && !g.closed && g.stop_cut == std::string::npos && g.detok->stopped()) {
+            g.stop_cut = g.text.size();
+            g.stop_word = g.detok->stop_hit();
+            const Finish sf = finished ? g.sink->finish_reason() : Finish::StopString;
+            g.finish = (sf == Finish::Error || sf == Finish::Cancelled) ? sf : Finish::StopString;
+            if (finished && g.sink->overflowed()) metrics_.observe_overflow();
+            g.closed = true;
+            progress = true;
+            g.sink->request_cancel();
+            deps_.sched->cancel(g.id);
+            continue;
+        }
+
+        /* Stop strings. The scheduler gets Request::stop and may stop first, but a stop string
+         * can straddle tokens, so the authoritative cut is made here on the detokenised text.
+         * Scanning restarts (maxstop - 1) bytes behind the previous end so a match spanning two
+         * drains is found. */
+        if (scan_stops(g)) {
+            if (finished) {
+                const Finish sf = g.sink->finish_reason();
+                if (sf == Finish::Error || sf == Finish::Cancelled) g.finish = sf;
+                if (g.sink->overflowed()) metrics_.observe_overflow();
+            }
+            /* No further token reaches the client, so free its blocks now (spec §14). */
+            g.sink->request_cancel();
+            deps_.sched->cancel(g.id);
+            continue;
         }
 
         if (finished) {
             std::string tail = g.detok->flush();
-            if (!tail.empty()) { g.text += tail; progress = true; }
+            if (!tail.empty()) {
+                g.text += tail;
+                progress = true;
+                if (scan_stops(g)) {
+                    const Finish sf = g.sink->finish_reason();
+                    if (sf == Finish::Error || sf == Finish::Cancelled) g.finish = sf;
+                    if (g.sink->overflowed()) metrics_.observe_overflow();
+                    continue;
+                }
+            }
             g.finish = g.sink->finish_reason();
             if (g.sink->overflowed()) metrics_.observe_overflow();
             g.closed = true;
@@ -1279,19 +1320,20 @@ void Server::record(const OaiRequest& r, const std::vector<Generation>& gens, Fi
     char rate_s[32] = "";
     if (rate > 0) std::snprintf(rate_s, sizeof rate_s, " %.1f tok/s", rate);
     RAD_LOG_AT(quiet ? Log::Debug : Log::Info,
-               "req %s done%s finish=%s prompt=%lld (cache %lld) gen=%lld%s %s%s %.2fs",
-               r.id.c_str(), from_peer(r.peer).c_str(), finish_reason_oai(overall),
-               (long long)n_prompt, (long long)(t.valid ? t.cache_n : 0), (long long)n_gen,
-               reason, ttft_s, rate_s, e2e);
+               "req %s done%s%s finish=%s prompt=%lld (cache %lld) gen=%lld%s %s%s %.2fs",
+               r.id.c_str(), from_peer(r.peer).c_str(), from_trace(r.trace).c_str(),
+               finish_reason_oai(overall), (long long)n_prompt,
+               (long long)(t.valid ? t.cache_n : 0), (long long)n_gen, reason, ttft_s, rate_s, e2e);
 }
 
 /* ------------------------------------------------------------------ non-streaming */
 
-HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r) {
+HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
+                                         const json* parsed_body) {
     r.t_received_ns = req.t_received_ns;
     std::vector<Generation> gens;
     ApiError err;
-    const int sub = submit_all(r, &gens, &err, &req);
+    const int sub = submit_all(r, &gens, &err, &req, parsed_body);
     if (sub < 0) {
         if (sub == RAD_E_CANCELLED)
             if (auto no = abandoned(req, gens, r.n_choices(), r.shape, &r)) return *no;
@@ -1467,8 +1509,7 @@ json Server::native_result(const OaiRequest& r, const Generation& g, const std::
      * chunk instead. */
     if (r.want_logprobs && !r.stream) {
         const std::vector<LogprobEntry> kept = kept_logprobs(g.logprobs, g.stop_cut);
-        o["completion_probabilities"] =
-            json::parse("[" + logprobs_content(kept.data(), kept.size()) + "]");
+        o["completion_probabilities"] = logprobs_content_json(kept.data(), kept.size());
     }
     return o;
 }
@@ -1477,12 +1518,12 @@ json Server::native_result(const OaiRequest& r, const Generation& g, const std::
 
 static std::string text_chunk(const OaiRequest& r, int index, const std::string& delta,
                               const char* finish_reason, const TimingsOut* t = nullptr,
-                              const std::string& logprobs = std::string(),
+                              const json* logprobs = nullptr,
                               const std::vector<int32_t>* token_ids = nullptr) {
     json ch;
     ch["text"] = delta;
     ch["index"] = index;
-    if (!logprobs.empty()) ch["logprobs"] = json::parse(logprobs);
+    if (logprobs) ch["logprobs"] = *logprobs;
     else ch["logprobs"] = nullptr;
     if (token_ids) ch["token_ids"] = *token_ids;
     if (finish_reason) ch["finish_reason"] = finish_reason; else ch["finish_reason"] = nullptr;
@@ -1538,14 +1579,19 @@ static std::string progress_chunk(const OaiRequest& r, int index, const Sink& s)
     return sse_event(o.dump());
 }
 
-HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r) {
+HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
+                                          const json* parsed_body) {
     r.t_received_ns = req.t_received_ns;
     auto st = std::make_shared<StreamState>();
     st->r = r;
     st->peer_closed = req.closed;
+    for (const auto& s : st->r.stop) {
+        st->maxstop = std::max(st->maxstop, s.size());
+        if (s.size() > 1) st->stop_starts[(unsigned char)s[0]] = true;
+    }
 
     ApiError err;
-    const int sub = submit_all(st->r, &st->gens, &err, &req);
+    const int sub = submit_all(st->r, &st->gens, &err, &req, parsed_body);
     if (sub < 0) {
         if (sub == RAD_E_CANCELLED)
             if (auto no = abandoned(req, st->gens, r.n_choices(), r.shape, &st->r)) return *no;
@@ -1618,8 +1664,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
         }
 
         const bool progress = self->pump(st->gens, st->r);
-        size_t maxstop = 0;
-        for (const auto& s : st->r.stop) maxstop = std::max(maxstop, s.size());
+        const size_t maxstop = st->maxstop;
 
         for (auto& g : st->gens) {
             /* Prompt progress first, before the first token: one chunk per reported advance, as
@@ -1641,7 +1686,8 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
              * otherwise hold back. */
             size_t safe = g.text.size();
             if (!g.closed) {
-                if (maxstop > 1) safe -= stop_prefix_tail(g.text, g.emitted, st->r.stop, maxstop);
+                if (maxstop > 1)
+                    safe -= stop_prefix_tail(g.text, g.emitted, st->r.stop, maxstop, st->stop_starts);
                 safe = json_stable_prefix(std::string_view(g.text.data(), safe));
                 if (safe <= g.emitted) continue;
             }
@@ -1699,17 +1745,18 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                         (int64_t)st->r.prompts[(size_t)g.prompt_index].tokens.size();
                     if (st->r.timings_per_token && now.valid) o["timings"] = timings_json(now);
                     if (lp_n)
-                        o["completion_probabilities"] = json::parse(
-                            "[" + logprobs_content(lp_at, lp_n) + "]");
+                        o["completion_probabilities"] = logprobs_content_json(lp_at, lp_n);
                     out += sse_event(o.dump());
                     g.tokens_sent = g.tokens.size();
                 }
             } else if (safe > g.emitted || lp_n) {
                 /* Ids whose text is still held back (a possible stop string) wait for the chunk
                  * that carries it, or the final one. */
+                json lp_val;
+                if (lp_n) lp_val = logprobs_legacy_json(lp_at, lp_n, lp_off);
                 out += text_chunk(st->r, g.index, g.text.substr(g.emitted, safe - g.emitted),
                                   nullptr, st->r.timings_per_token ? &now : nullptr,
-                                  lp_n ? logprobs_legacy(lp_at, lp_n, lp_off) : std::string(),
+                                  lp_n ? &lp_val : nullptr,
                                   st->r.return_tokens ? &ids : nullptr);
                 if (!ids.empty()) g.tokens_sent = g.tokens.size();
             }
@@ -1728,7 +1775,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
             bool any_failed = false;
             bool any_sent = false;
             for (auto& g : st->gens) {
-                any_sent |= g.tokens_sent > 0;
+                any_sent |= g.emitted > 0 || g.tokens_sent > 0 || g.sink->n_produced() > 0;
                 /* Each choice's own timings on its final chunk, as llama.cpp sends them, so they
                  * arrive even without a usage chunk. */
                 const Sink* one = g.sink.get();
@@ -1764,7 +1811,7 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r)
                         rest.assign(g.tokens.begin() + (long)g.tokens_sent, g.tokens.end());
                     out += text_chunk(st->r, g.index, "",
                                       failed ? "error" : finish_reason_oai(g.finish), &gt,
-                                      std::string(), st->r.return_tokens ? &rest : nullptr);
+                                      nullptr, st->r.return_tokens ? &rest : nullptr);
                     if (failed) out += sse_error(e);
                     overall = outcome(overall, failed ? Finish::Error : g.finish);
                 }
@@ -1841,11 +1888,13 @@ std::optional<HttpResponse> Server::refuse_text(const std::string& peer, ApiShap
 
 HttpResponse Server::handle_chat(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
+    json body;
     OaiRequest r;
     ApiError err;
-    if (parse_chat_request(req.body, odeps_, lim_, &r, &err) < 0)
+    if (parse_request_object(req.body, lim_, &body, &err) < 0 ||
+        parse_chat_request_json(body, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
-    return serve(req, r);
+    return serve(req, r, &body);
 }
 
 /* llama-server's /apply-template and its token count. Both parse exactly as /v1/chat/completions
@@ -1874,11 +1923,12 @@ HttpResponse Server::count_tokens(const HttpRequest& req, ToChat to_chat, ApiSha
         return error_response(err_not_implemented("rendering a chat requires a chat template; "
                                                   "this model was loaded without one"),
                               req.peer, shape);
-    std::string chat;
+    json raw, chat;
     ApiError err;
     OaiRequest r;
-    if ((to_chat && to_chat(req.body, lim_, &chat, nullptr, &err) < 0) ||
-        parse_chat_request(to_chat ? chat : req.body, odeps_, lim_, &r, &err) < 0)
+    if (parse_request_object(req.body, lim_, &raw, &err) < 0 ||
+        (to_chat && to_chat(raw, lim_, &chat, nullptr, &err) < 0) ||
+        parse_chat_request_json(to_chat ? chat : raw, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer, shape);
     json o;
     if (object) o["object"] = object;
@@ -1892,26 +1942,30 @@ HttpResponse Server::count_tokens(const HttpRequest& req, ToChat to_chat, ApiSha
  * go out in Anthropic's shapes. */
 HttpResponse Server::handle_messages(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer, ApiShape::Anthropic)) return *no;
-    std::string chat, label;
+    json raw, chat;
+    std::string label;
     bool cm = false;
     ApiError err;
     OaiRequest r;
-    if (anthropic_to_chat(req.body, lim_, &chat, &label, &err, &cm) < 0 ||
-        parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
+    if (parse_request_object(req.body, lim_, &raw, &err) < 0 ||
+        anthropic_to_chat_json(raw, lim_, &chat, &label, &err, &cm) < 0 ||
+        parse_chat_request_json(chat, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer, ApiShape::Anthropic);
     r.shape = ApiShape::Anthropic;
     r.context_management = cm;
     r.id = random_id("msg_");
     if (r.session_label.empty()) r.session_label = label;
-    return serve(req, r);
+    return serve(req, r, &raw);
 }
 
-HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r) {
+HttpResponse Server::serve(const HttpRequest& req, OaiRequest& r, const json* parsed_body) {
     r.peer = req.peer;
+    r.trace = request_trace(req);
     if (auto no = admit(r.n_choices(), req.peer, r.shape, r.prompts.size() > 1 ? "prompt" : "n"))
         return *no;
     log_admitted(r);
-    return r.stream ? streaming_completion(req, r) : blocking_completion(req, r);
+    return r.stream ? streaming_completion(req, r, parsed_body)
+                    : blocking_completion(req, r, parsed_body);
 }
 
 /* llama-server's native /completion: the completions parser with llama-server's prompt forms,
@@ -2075,7 +2129,7 @@ HttpResponse Server::handle_infill(const HttpRequest& req) {
     for (const char* k : { "input_prefix", "input_suffix", "input_extra", "prompt" }) b.erase(k);
     b["prompt"] = ids;
     OaiRequest r;
-    if (parse_completion_request(b.dump(), odeps_, lim_, &r, &err, /*native=*/true) < 0)
+    if (parse_completion_request_json(b, odeps_, lim_, &r, &err, /*native=*/true) < 0)
         return error_response(err, req.peer);
     r.shape = ApiShape::LlamaNative;
     return serve(req, r);
@@ -2085,18 +2139,20 @@ HttpResponse Server::handle_infill(const HttpRequest& req) {
  * served by the chat path, answered as a response object or its event stream. */
 HttpResponse Server::handle_responses(const HttpRequest& req) {
     if (auto no = refuse_text(req.peer)) return *no;
-    std::string chat, echo;
+    json raw, chat;
+    std::string echo;
     ApiError err;
     OaiRequest r;
     std::map<std::string, std::pair<std::string, std::string>> ns;
-    if (responses_to_chat(req.body, lim_, &chat, &echo, &err, &ns) < 0 ||
-        parse_chat_request(chat, odeps_, lim_, &r, &err) < 0)
+    if (parse_request_object(req.body, lim_, &raw, &err) < 0 ||
+        responses_to_chat_json(raw, lim_, &chat, &echo, &err, &ns) < 0 ||
+        parse_chat_request_json(chat, odeps_, lim_, &r, &err) < 0)
         return error_response(err, req.peer);
     r.shape = ApiShape::Responses;
     r.tool_namespace = std::move(ns);
     r.id = random_id("resp_");
     r.echo_json = std::move(echo);
-    return serve(req, r);
+    return serve(req, r, &raw);
 }
 
 HttpResponse Server::handle_completion(const HttpRequest& req) {
@@ -2161,6 +2217,7 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
     if (parsed < 0)
         return error_response(err, req.peer);
     r.peer = req.peer;
+    r.trace = request_trace(req);
 
     const int64_t dim = deps_.embed->dim();
     if (r.dimensions > dim)
@@ -2168,7 +2225,16 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
                                                         std::to_string(dim) + " wide"), req.peer);
     /* An input is never split (Request::embed), so one longer than a step is refused here, with
      * the limit in the message. */
+    int64_t n_vocab = (deps_.embed && deps_.embed->metadata()) ? deps_.embed->metadata()->n_vocab : 0;
+    if (n_vocab <= 0 && deps_.sched) n_vocab = deps_.sched->n_vocab();
     for (size_t i = 0; i < r.prompts.size(); ++i) {
+        for (int32_t t : r.prompts[i].tokens)
+            if (t < 0 || (n_vocab > 0 && (int64_t)t >= n_vocab))
+                return error_response(
+                    err_bad("input", "input token id " + std::to_string(t) +
+                            " is outside the vocabulary [0, " +
+                            std::to_string(n_vocab) + ")"),
+                    req.peer);
         const int64_t n = (int64_t)r.prompts[i].tokens.size();
         if (n > deps_.embed->max_input()) {
             ApiError e = err_bad("input", "input " + std::to_string(i) + " is " +
@@ -2293,13 +2359,22 @@ HttpResponse Server::serve_pooled(const HttpRequest& req, Pooled kind) {
  * checkpoint, Request::checkpoint_at); the rest are then submitted together and compute only their
  * own tails. d1's runner shares the head the same way, as one batched tree. */
 HttpResponse Server::handle_systemone(const HttpRequest& req) {
+    /* Hindsight's self-hosted System One client requires this identity header before it
+     * accepts a response. Apply it on every hsdecide return path, including refusals. */
+    auto with_hsdecide_identity = [this](HttpResponse response) {
+        if (opt_.decision_type == "hsdecide")
+            response.set_header("x-hindsight-decision-model", opt_.model_id);
+        return response;
+    };
     if (!deps_.sched || !deps_.tok)
-        return error_response(err_not_implemented("the server has no engine attached"), req.peer);
+        return with_hsdecide_identity(
+            error_response(err_not_implemented("the server has no engine attached"), req.peer));
     if (opt_.decision_type == "clef") return handle_clef(req);
     if (opt_.decision_type == "laya") return handle_laya(req);
     if (opt_.decision_type == "readout") return handle_readout(req);
     if (opt_.decision_type == "mica") return handle_mica(req);
-    if (opt_.decision_type == "hsdecide") return handle_hsdecide(req);
+    if (opt_.decision_type == "hsdecide")
+        return with_hsdecide_identity(handle_hsdecide(req));
     if (opt_.decision_type == "decider") return handle_decider(req);
     if (opt_.decision_type == "d1set") return handle_d1set(req);
     if (opt_.decision_type != "d1")
@@ -2445,8 +2520,9 @@ std::optional<HttpResponse> Server::score_prompts(
     std::vector<std::vector<float>>* logits) {
     const int n = (int)prompts.size();
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone%s admitted%s questions=%d prompt=%lld tok", label, from_peer(req.peer).c_str(),
-             n, (long long)input_tokens);
+    RAD_INFO("systemone%s admitted%s%s questions=%d prompt=%lld tok", label,
+             from_peer(req.peer).c_str(), from_trace(request_trace(req)).c_str(), n,
+             (long long)input_tokens);
 
     std::vector<Request> rqs;
     std::vector<std::shared_ptr<TokenScores>> scores;
@@ -2628,8 +2704,9 @@ HttpResponse Server::handle_clef(const HttpRequest& req) {
                                            "this one needs"), req.peer);
     const int64_t n_opt = clef_option_count(r);
     if (auto no = admit(1, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone (clef) admitted%s questions=%zu options=%lld prompt=%zu tok",
-             from_peer(req.peer).c_str(), r.questions.size(), (long long)n_opt, r.tokens.size());
+    RAD_INFO("systemone (clef) admitted%s%s questions=%zu options=%lld prompt=%zu tok",
+             from_peer(req.peer).c_str(), from_trace(request_trace(req)).c_str(),
+             r.questions.size(), (long long)n_opt, r.tokens.size());
 
     auto ts = std::make_shared<TokenScores>();
     ts->tokens = clef_score_ids(n_opt);
@@ -2644,6 +2721,8 @@ HttpResponse Server::handle_clef(const HttpRequest& req) {
     sc.joint_logit_scale = opt_.clef_joint_logit_scale;
     sc.residual_gate     = opt_.clef_residual_gate;
     const std::vector<float> logits = clef_logits(ts->logits, n_opt, sc);
+    if ((int64_t)logits.size() != n_opt)
+        return error_response(err_internal("the head returned incomplete option scores"), req.peer);
     json answers = json::object();
     size_t at = 0;
     for (const ClefQuestion& q : r.questions) {
@@ -2683,8 +2762,9 @@ HttpResponse Server::handle_laya(const HttpRequest& req) {
                                           std::to_string(deps_.embed->max_input()) +
                                           " a step (--max-num-batched-tokens)"), req.peer);
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone (laya) admitted%s questions=%d state=%lld tok",
-             from_peer(req.peer).c_str(), n, (long long)r.state_tokens);
+    RAD_INFO("systemone (laya) admitted%s%s questions=%d state=%lld tok",
+             from_peer(req.peer).c_str(), from_trace(request_trace(req)).c_str(), n,
+             (long long)r.state_tokens);
 
     std::vector<Request> rqs((size_t)n);
     std::vector<std::string> names((size_t)n);
@@ -2733,8 +2813,9 @@ HttpResponse Server::handle_readout(const HttpRequest& req) {
         return error_response(err, req.peer);
     const int n = (int)r.questions.size();
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone (readout) admitted%s questions=%d prompt=%lld tok",
-             from_peer(req.peer).c_str(), n, (long long)r.input_tokens);
+    RAD_INFO("systemone (readout) admitted%s%s questions=%d prompt=%lld tok",
+             from_peer(req.peer).c_str(), from_trace(request_trace(req)).c_str(), n,
+             (long long)r.input_tokens);
     /* Which prompt each question read, comparable with the release's own tokenisation: FNV-1a
      * over the ids' little-endian int32 bytes. */
     if (log_level() >= Log::Debug)
@@ -2792,8 +2873,9 @@ HttpResponse Server::handle_decider(const HttpRequest& req) {
         return error_response(err, req.peer);
     const int n = (int)r.questions.size();
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone (decider) admitted%s questions=%d expanded=%lld tok",
-             from_peer(req.peer).c_str(), n, (long long)r.expanded_tokens);
+    RAD_INFO("systemone (decider) admitted%s%s questions=%d expanded=%lld tok",
+             from_peer(req.peer).c_str(), from_trace(request_trace(req)).c_str(), n,
+             (long long)r.expanded_tokens);
     if (log_level() >= Log::Debug)
         for (const DeciderQuestion& q : r.questions) {
             const uint64_t h = fnv1a64(q.ids.data(), q.ids.size() * sizeof(int32_t));
@@ -2849,8 +2931,9 @@ HttpResponse Server::handle_d1set(const HttpRequest& req) {
         return error_response(err, req.peer);
     const int n = (int)r.sequences.size();
     if (auto no = admit(n, req.peer, ApiShape::OpenAI, "questions")) return *no;
-    RAD_INFO("systemone (d1set) admitted%s questions=%zu sequences=%d prompt=%lld tok",
-             from_peer(req.peer).c_str(), r.questions.size(), n, (long long)r.input_tokens);
+    RAD_INFO("systemone (d1set) admitted%s%s questions=%zu sequences=%d prompt=%lld tok",
+             from_peer(req.peer).c_str(), from_trace(request_trace(req)).c_str(), r.questions.size(),
+             n, (long long)r.input_tokens);
     if (log_level() >= Log::Debug)
         for (int i = 0; i < n; ++i) {
             const auto& ids = r.sequences[(size_t)i].ids;

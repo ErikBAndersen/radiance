@@ -328,7 +328,13 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         mc.router_fuse = 1;
         mc.rows = std::min<int64_t>(T, 1024);
         if (m.n_ff_shared > 0) {
-            block_slice_128(m.n_ff_shared, g.world, g.rank, &mc.shared_lo, &mc.shared_hi);
+            if (g.w_bf16) {
+                const Span sp = split_span(m.n_ff_shared, g.world, g.rank);
+                mc.shared_lo = sp.first;
+                mc.shared_hi = sp.first + sp.count;
+            } else {
+                block_slice_128(m.n_ff_shared, g.world, g.rank, &mc.shared_lo, &mc.shared_hi);
+            }
             mc.n_ff_shared = mc.shared_hi - mc.shared_lo;
         }
         MoeQ::Src probe_src{};
@@ -362,6 +368,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
         }
     }
 
+    const bool i8 = !g.w_bf16;
     const bool rot = m.trunk_rot;
     const int64_t g8 = m.trunk_g8;
     const bool h_fed = rot && rad_op_declared(b, "rmsnorm_had_quant_i8g") &&
@@ -369,7 +376,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     m.x = decl_b(b, nm.f("x"), RAD_BF16, {T, g.n_embd});
     m.h.x = decl_b(b, nm.f("h"), RAD_BF16, {T, g.n_embd});
-    RAD_ARCH_TRY(m.h.declare_qs(b, nm, g, "h", g.n_embd, 0, true, !h_fed,
+    RAD_ARCH_TRY(m.h.declare_qs(b, nm, g, "h", g.n_embd, 0, i8, !h_fed,
                                 rot ? g8 : (int64_t)RAD_SCALE_GROUP));
     if (rot) m.h.q8_fed = m.h.q8_rot = h_fed;
     if (rot && !h_fed) {
@@ -390,7 +397,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                               { nm.ckpt("model.layers.0.self_attn.o_proj.weight") }));
         if (ao.probed_i8) attn_g8 = ao.probed_g8;
     }
-    RAD_ARCH_TRY(m.attn.declare_qs(b, nm, g, "attn_out", qd, 0, true, !rot,
+    RAD_ARCH_TRY(m.attn.declare_qs(b, nm, g, "attn_out", qd, 0, i8, !rot,
                                    rot ? attn_g8 : (int64_t)RAD_SCALE_GROUP));
     if (rot) m.attn.q8_fed = m.attn.q8_rot = true;
     if (g.w_bf16) m.gate = decl_b(b, nm.f("attn_gate"), RAD_BF16, {T, qd});
@@ -402,7 +409,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             RAD_ARCH_TRY(m.dense_ffn.declare_pair(b, nm, g, "dense_ffn", g.n_ff, 0, true, g8,
                                                   "gated_had_quant_i8g"));
         else
-            RAD_ARCH_TRY(m.dense_ffn.declare_qs(b, nm, g, "dense_ffn", g.n_ff, 0, true));
+            RAD_ARCH_TRY(m.dense_ffn.declare_qs(b, nm, g, "dense_ffn", g.n_ff, 0, i8));
     }
 
     if (has_moe) {
@@ -424,7 +431,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                              RAD_SCALE_GROUP));
             m.mw.eff.q8_fed = m.mw.eff.q8_rot = true;
         } else {
-            RAD_ARCH_TRY(m.mw.eff.declare_qs(b, nm, g, "moe_ffn", mc.n_ff_exp, S, true));
+            RAD_ARCH_TRY(m.mw.eff.declare_qs(b, nm, g, "moe_ffn", mc.n_ff_exp, S, i8));
         }
         m.mw.edn = decl_b(b, nm.f("moe_down"), RAD_BF16, {S, g.n_embd});
         if (m.n_ff_shared > 0) {
@@ -442,7 +449,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                        true, sg, "gated_had_quant_i8g"));
                 } else {
                     RAD_ARCH_TRY(m.mw.sff.declare_qs(b, nm, g, "shared_ffn", mc.n_ff_shared, 0,
-                                                     true));
+                                                     i8));
                 }
                 m.mw.sout = decl_b(b, nm.f("shared_out"), RAD_BF16, {T, g.n_embd});
                 m.mw.sgate = decl_b(b, nm.f("shared_one"), RAD_BF16, {T, 1});

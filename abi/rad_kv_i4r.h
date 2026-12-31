@@ -270,7 +270,8 @@ static inline float rad_kvr_scale(const uint8_t* row, int n, int bits, int half)
 }
 /* Element d's code of K (half 0) or V (half 1) in a row. */
 static inline int rad_kvr_code(const uint8_t* row, int n, int bits, int half, int d) {
-    return rad_kvr_code_at(row + rad_kvr_lo_off(n, half), row + rad_kvr_hi_off(n, half), bits, d);
+    return rad_kvr_code_at(row + rad_kvr_lo_off(n, half),
+                           bits == 6 ? row + rad_kvr_hi_off(n, half) : (const uint8_t*)0, bits, d);
 }
 /* A row's K or V in the rotated basis: y[d] = (c + 0.5) * scale. */
 static inline void rad_kvr_get_rot(const uint8_t* row, int n, int bits, int half, float* y) {

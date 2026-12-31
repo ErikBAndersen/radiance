@@ -8,6 +8,8 @@
 #include "lq_common.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -81,9 +83,8 @@ const std::vector<NamedTable>& named_tables() {
                     -0.8125f, -2.5f, -4.0f, -5.5f, -7.5f, -9.0f, -11.0f, -12.0f,
                     -14.0f, -16.0f, -18.0f, -20.0f, -22.0f, -24.0f, -26.0f, -30.0f } },
         /* The 64-level form for libr4d's w6nl64a8h: 32 positive E4M3-exact magnitudes followed
-         * by their negatives. Fitted to group-64 absmax-normalised FWHT-128 BF16 Flash-Next
-         * down-weight samples for least weight error, not against activations
-         * (scripts/experiments/fit_w6nl.py). The high code bit is the sign, and libr4d's layout verifies this
+         * by their negatives, fitted to group-64 absmax-normalised FWHT-128 weight samples for
+         * least weight error. The high code bit is the sign, and libr4d's layout verifies this
          * complete table before serving it. */
         { "w6nl", { 0.875f, 2.75f, 4.5f, 6.0f, 6.5f, 7.0f, 7.5f, 8.0f,
                     9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f, 16.0f,
@@ -164,8 +165,9 @@ double unit_of(const Grid& g, int c) {
     return (double)c;
 }
 
-/* The codebook entry nearest `u`, ties to the lower value. */
+/* The codebook entry nearest `u`, ties to the lower value. NaN maps to the entry nearest 0. */
 int nearest_entry(const Grid& g, float u) {
+    if (std::isnan(u)) u = 0.0f;
     const std::vector<int>& o = g.table_order;
     size_t a = 0, b = o.size();
     while (a < b) {                                   /* first entry not below u */
@@ -189,9 +191,15 @@ int code_at(const Grid& g, double x, double s, int z) {
         return (int)f32_to_small_float(u, g.codes);
     }
     const double q = x / s;
+    if (!std::isfinite(q)) {
+        if (std::isnan(q)) return clampi(g.asym ? z : 0, g.qmin, g.qmax);
+        return q < 0.0 ? g.qmin : g.qmax;
+    }
     const double r = q < 0.0 ? std::ceil(q - 0.5) : std::floor(q + 0.5);   /* half away */
-    const double c = r + (g.asym ? z : 0);
-    return (int)std::min<double>(std::max<double>(c, g.qmin), g.qmax);
+    const double c = r + (g.asym ? (double)z : 0.0);
+    if (c <= (double)g.qmin) return g.qmin;
+    if (c >= (double)g.qmax) return g.qmax;
+    return (int)c;
 }
 
 /* ------------------------------------------------------------------ rule=search */
@@ -225,15 +233,30 @@ Fit block_fit(const Grid& g, const float* w, int64_t cols, int64_t r0, int64_t r
  *
  * `t2` is the second level once known: candidates are then judged as stored, the first level
  * rounded relative to t2 and clamped to its dtype's range, so only decodable scales are chosen. */
+/* Round a first-level scale directly in its stored domain (`s * resid`), avoiding premature
+ * clamping of `s` before dividing by `fwht` and keeping `stored / resid` finite. */
+float round_first_level_eff(const Grid& g, float resid, float s) {
+    if (resid == 1.0f) return round_nz(g.scale_dt, s);
+    float stored = round_nz(g.scale_dt, s * resid);
+    float eff = stored / resid;
+    if (!std::isfinite(eff)) {
+        const float lim = max_finite_of(g.scale_dt == RAD_BF16 ? RAD_BF16 : RAD_F32) * resid;
+        stored = round_nz(g.scale_dt, std::copysign(lim, stored));
+        eff = stored / resid;
+    }
+    return eff;
+}
+
 double search_sym(const Grid& g, const float* w, int64_t cols, int64_t r0, int64_t r1, int64_t c0,
                   int64_t c1, const float* imp, double s0, double t2 = 0.0) {
     if (s0 == 0.0) return s0;
+    const float resid = g.fwht ? 1.0f / (float)g.fwht : 1.0f;
     auto rd = [&](double s) {
         if (t2 > 0.0) {
             const double q = std::min(std::max(s / t2, -(double)g.l1max), (double)g.l1max);
             return (double)round_nz(g.scale_dt, (float)q) * t2;
         }
-        return g.lv2 ? s : (double)round_nz(g.scale_dt, (float)s);
+        return g.lv2 ? s : (double)round_first_level_eff(g, resid, (float)s);
     };
     double best = rd(s0), best_err = block_fit(g, w, cols, r0, r1, c0, c1, imp, best, 0).err;
     for (int k = -15; k <= 5; ++k) {
@@ -249,23 +272,39 @@ double search_sym(const Grid& g, const float* w, int64_t cols, int64_t r0, int64
     return best;
 }
 
-/* Asymmetric search: both range ends shrunk to six fractions from 1.00 to 0.80; the pair with
- * least error is kept. The zero is chosen against each candidate's rounded scale, as under the
- * absmax rule. */
+/* Asymmetric search: both range ends shrunk to six fractions from 1.00 to 0.80, and the finest grid
+ * that covers the range at each of the two zeros around its own, which widens one end; the range
+ * with least error is kept. The zero is chosen against each candidate's rounded scale, as under the
+ * absmax rule. The wider grids are for a weight that already is one: {-s, 0, s} is s times a
+ * two-bit code less 1, and no shrunk [-s, s] holds it. */
 void search_asym(const Grid& g, const float* w, int64_t cols, int64_t r0, int64_t r1, int64_t c0,
                  int64_t c1, const float* imp, float* lo, float* hi) {
     const float lo0 = *lo, hi0 = *hi;
+    const float resid = g.fwht ? 1.0f / (float)g.fwht : 1.0f;
     double best_err = -1.0;
     for (int a = 0; a < 6; ++a)
         for (int b = 0; b < 6; ++b) {
             const float l = lo0 * (1.0f - 0.04f * (float)a), h = hi0 * (1.0f - 0.04f * (float)b);
             float s = (h - l) / (float)g.qmax;
             if (!(s > 0.0f)) continue;
-            const float sr = g.lv2 ? s : round_nz(g.scale_dt, s);
-            const int z = clampi((int)(-l / sr + 0.5f), 0, g.qmax);
+            const float sr = g.lv2 ? s : round_first_level_eff(g, resid, s);
+            const int z = clampi(round_away(-l / sr), 0, g.qmax);
             const double e = block_fit(g, w, cols, r0, r1, c0, c1, imp, sr, z).err;
             if (best_err < 0.0 || e < best_err) { best_err = e; *lo = l; *hi = h; }
         }
+    const int z0 = (int)(-lo0 * (float)g.qmax / (hi0 - lo0));
+    for (int z = z0; z <= std::min(z0 + 1, g.qmax); ++z) {
+        if ((z == 0 && lo0 < 0.0f) || (z == g.qmax && hi0 > 0.0f)) continue;
+        const float s = std::max(z > 0 ? -lo0 / (float)z : 0.0f,
+                                 z < g.qmax ? hi0 / (float)(g.qmax - z) : 0.0f);
+        const float sr = g.lv2 ? s : round_first_level_eff(g, resid, s);
+        const double e = block_fit(g, w, cols, r0, r1, c0, c1, imp, sr, z).err;
+        if (best_err < 0.0 || e < best_err) {
+            best_err = e;
+            *lo = -(float)z * sr;
+            *hi = (float)(g.qmax - z) * sr;
+        }
+    }
 }
 
 /* x with Phi(x) = p, the standard normal's quantile, by bisection. */
@@ -313,7 +352,7 @@ void store_first_level(const Grid& g, float resid, BlockScale* b) {
     b->s = b->stored / resid;
     b->inv = 1.0f / b->s;
     b->inv_d = 1.0 / (double)b->s;
-    if (g.asym) b->zero = clampi((int)(-b->lo / b->s + 0.5f), 0, g.qmax);
+    if (g.asym) b->zero = clampi(round_away(-b->lo / b->s), 0, g.qmax);
 }
 
 }  /* namespace */
@@ -467,13 +506,29 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
                     char rest[256] = {};
                     if (!std::fgets(rest, sizeof rest, f)) break;
                     double u = 0.0;
+                    /* Like vq=: only a finite positive names a unit; non-finite/non-positive
+                     * values fall back to the entries' rms. */
                     if (std::sscanf(rest, " unit %lf", &u) == 1)
-                        lut_unit = (std::isfinite(u) && u > 0.0) ? u : 0.0;  // like vq=: only a
-                        // finite positive names a unit; "inf"/"nan" fall back to the entries' rms
+                        lut_unit = (std::isfinite(u) && u > 0.0) ? u : 0.0;
                     continue;
                 }
-                v = std::strtol(tok, nullptr, 10);
-                g->tcq_lut.push_back((float)(v < -127 ? -127 : v > 127 ? 127 : v));
+                char* end = nullptr;
+                errno = 0;
+                v = std::strtol(tok, &end, 10);
+                if (errno != 0 || end == tok || *end != '\0' || v < -127 || v > 127) {
+                    std::fclose(f);
+                    if (why)
+                        *why = std::string("tcq_lut=") + lf + ": '" + tok +
+                               "' is not an integer in -127..127";
+                    return RAD_E_INVAL;
+                }
+                if ((int64_t)g->tcq_lut.size() >= S) {
+                    std::fclose(f);
+                    if (why) *why = fmt("tcq_lut=%s holds more than %lld values; tcq= wants one a "
+                                        "state", lf, (long long)S);
+                    return RAD_E_INVAL;
+                }
+                g->tcq_lut.push_back((float)v);
             }
             std::fclose(f);
             if ((int64_t)g->tcq_lut.size() != S) {
@@ -622,9 +677,14 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
                                 s2);
             return RAD_E_INVAL;
         }
+        const RadParam* g2p = rad_param_find(o, n_o, "group2");
         const long long g2 = rad_param_geti(o, n_o, "group2", 0);
         const char* b2 = rad_param_gets(o, n_o, "block2", nullptr);
-        if (g2 > 0 && b2) {
+        if (g2p && (g2p->kind != RAD_P_INT || g2 <= 0)) {
+            if (why) *why = "group2= must be a positive column count";
+            return RAD_E_INVAL;
+        }
+        if (g2p && b2) {
             if (why) *why = "group2= and block2= both say where the second level sits; give one";
             return RAD_E_INVAL;
         }
@@ -633,9 +693,10 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
             if (why) *why = fmt("block2=%s is not RxC, with * for a whole extent", b2);
             return RAD_E_INVAL;
         }
+        const RadParam* f2p = rad_param_find(o, n_o, "scale2_value");
         g->fixed2 = rad_param_getf(o, n_o, "scale2_value", 0.0);
-        if (g->fixed2 != 0.0 &&
-            (!(g->fixed2 > 0.0) || g->scale2_dt == RAD_E8M0 ||
+        if (f2p &&
+            (!(g->fixed2 > 0.0) || !std::isfinite(g->fixed2) || g->scale2_dt == RAD_E8M0 ||
              (double)round_to(g->scale2_dt, (float)g->fixed2) != g->fixed2)) {
             if (why) {
                 char v[48];
@@ -646,8 +707,8 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
             }
             return RAD_E_INVAL;
         }
-    } else if (rad_param_gets(o, n_o, "block2", nullptr) || rad_param_geti(o, n_o, "group2", 0) ||
-               rad_param_getf(o, n_o, "scale2_value", 0.0) != 0.0) {
+    } else if (rad_param_gets(o, n_o, "block2", nullptr) || rad_param_find(o, n_o, "group2") ||
+               rad_param_find(o, n_o, "scale2_value")) {
         if (why) *why = "block2=, group2= and scale2_value= describe a second scale level, and "
                         "scale2= names none";
         return RAD_E_INVAL;
@@ -682,9 +743,14 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
         return RAD_E_INVAL;
     }
 
+    const RadParam* gp = rad_param_find(o, n_o, "group");
     const long long group = rad_param_geti(o, n_o, "group", 0);
     const char* blk = rad_param_gets(o, n_o, "block", nullptr);
-    if (group > 0 && blk) {
+    if (gp && (gp->kind != RAD_P_INT || group <= 0)) {
+        if (why) *why = "group= must be a positive column count";
+        return RAD_E_INVAL;
+    }
+    if (gp && blk) {
         if (why) *why = "group= and block= both say where the scales sit; give one";
         return RAD_E_INVAL;
     }
@@ -693,6 +759,10 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
         g->bc = group;
     } else if (blk && !parse_block(blk, &g->br, &g->bc)) {
         if (why) *why = fmt("block=%s is not RxC, with * for a whole extent", blk);
+        return RAD_E_INVAL;
+    }
+    if (!g->vq.empty() && g->bc != 0 && g->bc % g->vdim != 0) {
+        if (why) *why = "block/group column count must be a multiple of vq vector width";
         return RAD_E_INVAL;
     }
     if (g->lv2) {
@@ -709,7 +779,7 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
 
     if (const char* t = rad_param_gets(o, n_o, "transform", nullptr)) {
         long long n = 0;
-        if (std::strncmp(t, "fwht", 4) != 0 || std::sscanf(t + 4, "%lld", &n) != 1 || n < 2 ||
+        if (std::strncmp(t, "fwht", 4) != 0 || !rad_enc_parse_pos_ll(t + 4, &n) || n < 2 ||
             (n & (n - 1))) {
             if (why) *why = fmt("transform=%s: the grid applies fwhtN, N a power of two", t);
             return RAD_E_INVAL;
@@ -736,8 +806,8 @@ int grid_parse(const RadParam* o, int n_o, Grid* g, std::string* why) {
     }
     if (g->rule == Grid::FIXED) {
         g->fixed = rad_param_getf(o, n_o, "scale_value", 0.0);
-        if (!(g->fixed > 0.0)) {
-            if (why) *why = "rule=fixed needs scale_value= greater than zero";
+        if (!(g->fixed > 0.0) || !std::isfinite(g->fixed)) {
+            if (why) *why = "rule=fixed needs finite scale_value= greater than zero";
             return RAD_E_INVAL;
         }
         if (g->asym) {
@@ -813,7 +883,7 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
             b.inv_d = 1.0 / (double)b.s;
             return b;
         }
-        b.s = round_nz(g.scale_dt, (float)s0);
+        b.s = round_first_level_eff(g, resid, (float)s0);
         b.inv = 1.0f / b.s;
         b.inv_d = 1.0 / (double)b.s;
         store_first_level(g, resid, &b);
@@ -828,6 +898,12 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
         b.inv_d = 1.0 / g.fixed;
         b.inv = (float)b.inv_d;
         b.stored = round_to(g.scale_dt, b.s * resid);
+        if (g.fwht && b.stored == 0.0f && b.s != 0.0f) {
+            b.stored = round_nz(g.scale_dt, b.s * resid);
+            b.s = b.stored / resid;
+            b.inv = 1.0f / b.s;
+            b.inv_d = 1.0 / (double)b.s;
+        }
         return b;
     }
 
@@ -849,10 +925,10 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
             float s = (hi - lo) / (float)g.qmax;
             if (!(s > 0.0f)) s = 1e-12f;
             b.lo = lo;
-            b.s = g.lv2 ? s : round_nz(g.scale_dt, s);
+            b.s = g.lv2 ? s : round_first_level_eff(g, resid, s);
             b.inv = 1.0f / b.s;
             b.inv_d = 1.0 / (double)b.s;
-            b.zero = clampi((int)(-lo / b.s + 0.5f), 0, g.qmax);
+            b.zero = clampi(round_away(-lo / b.s), 0, g.qmax);
             if (g.lv2) b.stored = b.s;
             else store_first_level(g, resid, &b);
             return b;
@@ -870,7 +946,7 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
         else s0 = (double)amax / (double)g.qmax;
         if (g.rule == Grid::SEARCH) s0 = search_sym(g, w, cols, r0, r1, c0, c1, imp, s0);
         if (s0 == 0.0) s0 = g.lv2 ? 0.0 : 1e-12;
-        b.s = g.lv2 ? (float)s0 : round_nz(g.scale_dt, (float)s0);
+        b.s = g.lv2 ? (float)s0 : round_first_level_eff(g, resid, (float)s0);
         b.inv = b.s != 0.0f ? 1.0f / b.s : 0.0f;
         b.inv_d = b.s != 0.0f ? 1.0 / (double)b.s : 0.0;
         if (g.lv2) b.stored = b.s;
@@ -899,11 +975,11 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
         if (s > 0.0f) {
             b.s = round_nz(g.scale_dt, s);
             b.inv = 1.0f / b.s;
-            b.zero = clampi((int)(-lo / b.s + 0.5f), 0, g.qmax);
+            b.zero = clampi(round_away(-lo / b.s), 0, g.qmax);
         } else {
             b.s = round_to(g.scale_dt, 1e-12f);
             b.inv = b.s != 0.0f ? 1.0f / b.s : 0.0f;
-            b.zero = b.s != 0.0f ? clampi((int)(-lo / b.s + 0.5f), 0, g.qmax) : 0;
+            b.zero = b.s != 0.0f ? clampi(round_away(-lo / b.s), 0, g.qmax) : 0;
         }
         store_first_level(g, resid, &b);
         return b;
@@ -955,13 +1031,13 @@ BlockScale grid_block_scale(const Grid& g, const float* w, int64_t cols, int64_t
          * differ in the last f32 place and can round a narrow scale differently. */
         float s = 1.0f;
         if (amax > 0.0f) s = g.scale_dt == RAD_F32 ? amax / g.fmax : amax * (1.0f / g.fmax);
-        b.s = round_nz(g.scale_dt, s);
+        b.s = round_first_level_eff(g, resid, s);
         b.inv = 1.0f / b.s;
     } else {
         /* An all-zero block gets 1e-12 rounded to the scale dtype (0 for narrow dtypes, keeping
          * inv = 0 so codes stay 0 without Inf/NaN); any non-zero block floors at tiny_of. */
         float s = amax / (float)g.qmax;
-        b.s = s > 0.0f ? round_nz(g.scale_dt, s) : round_to(g.scale_dt, 1e-12f);
+        b.s = s > 0.0f ? round_first_level_eff(g, resid, s) : round_to(g.scale_dt, 1e-12f);
         b.inv = b.s != 0.0f ? 1.0f / b.s : 0.0f;
     }
     b.inv_d = b.inv;
@@ -1145,7 +1221,7 @@ void tcq_step_avx2(const float* cost, float* next, float* best, uint8_t* from, c
             a = _mm256_blendv_epi8(a, _mm256_set1_epi32(t), _mm256_castps_si256(lt));
         }
         _mm256_storeu_ps(best + q, m);
-        /* eight 32-bit indices (0..B-1, B <= 128) to eight bytes */
+        /* eight 32-bit indices (0..B-1, B <= 256) to eight bytes */
         const __m128i lo = _mm256_castsi256_si128(a), hi = _mm256_extracti128_si256(a, 1);
         const __m128i w16 = _mm_packs_epi32(lo, hi);
         _mm_storel_epi64((__m128i*)(from + q), _mm_packus_epi16(w16, w16));
@@ -1177,24 +1253,22 @@ void tcq_step_avx2(const float* cost, float* next, float* best, uint8_t* from, c
 #endif
 
 /* RADIANCE_LQ_TCQ_ISA = auto (default) | avx512 | avx2 | scalar: the highest level the host has that
- * does not exceed it. Read at each run, so a test can switch it; anything else is logged and means
- * auto. */
+ * does not exceed it. Read per quantisation call, so a test can switch it; anything else is logged
+ * once and means auto. */
 int tcq_isa_cap() {
     const char* e = std::getenv("RADIANCE_LQ_TCQ_ISA");
-    if (!e || !*e || !std::strcmp(e, "auto")) return 3;
-    if (!std::strcmp(e, "avx512")) return 2;
-    if (!std::strcmp(e, "avx2")) return 1;
+    if (!e || !*e || !std::strcmp(e, "auto") || !std::strcmp(e, "avx512")) return 3;
+    if (!std::strcmp(e, "avx2")) return 2;
     if (!std::strcmp(e, "scalar")) return 0;
-    static bool warned = false;
-    if (!warned) {
-        warned = true;
+    static std::atomic<bool> warned{ false };
+    if (!warned.exchange(true, std::memory_order_relaxed)) {
         std::fprintf(stderr, "W libquant: RADIANCE_LQ_TCQ_ISA=%s is not auto, avx512, avx2 or scalar; "
                              "using auto\n", e);
     }
     return 3;
 }
 
-/* level: 0 baseline reference, 1 generic clones, 2 AVX2, 3 AVX-512 (tcq_level gives the host's) */
+/* level: 0 baseline reference, 1 generic clones, 2 AVX2, 3 AVX-512 (grid_tcq_level gives the host's) */
 void tcq_step(const float* cost, float* next, float* best, uint8_t* from, const float* lut,
               int64_t Q, int B, float x, float s, float rt, bool fused, int level) {
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
@@ -1204,8 +1278,9 @@ void tcq_step(const float* cost, float* next, float* best, uint8_t* from, const 
     if (level == 0) return tcq_step_ref(cost, next, best, from, lut, Q, B, x, s, rt, fused);
     tcq_step_generic(cost, next, best, from, lut, Q, B, x, s, rt, fused);
 }
+}  /* namespace */
 
-int tcq_level() {
+int grid_tcq_level() {
     int lv = 1;
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__))
     static const bool avx512 = __builtin_cpu_supports("avx512f") &&
@@ -1215,11 +1290,8 @@ int tcq_level() {
     if (avx512) lv = 3; else if (avx2) lv = 2;
 #endif
     const int cap = tcq_isa_cap();
-    if (cap == 0) return 0;
-    if (cap == 1 && lv > 2) lv = 2;
-    return lv;
+    return lv < cap ? lv : cap;
 }
-}  /* namespace */
 
 namespace {
 /* Viterbi over n rows: from predecessor state `start`, or from any state when start < 0; the path
@@ -1256,9 +1328,10 @@ void tcq_viterbi(const Grid& g, const float* x, const float* s, const float* rt,
 }  /* namespace */
 
 void grid_tcq_run(const Grid& g, const float* x, const float* s, int64_t n, int32_t* codes,
-                  float* dq, TcqWork& w, const float* ratio) {
+                  float* dq, TcqWork& w, const float* ratio, int level) {
+    if (n <= 0) return;
     const int k = g.tcq_k;
-    const int level = tcq_level();
+    if (level < 0) level = grid_tcq_level();
     const int64_t S = (int64_t)1 << g.tcq_L;
     w.cost.resize((size_t)S);
     w.next.resize((size_t)S);
@@ -1272,19 +1345,24 @@ void grid_tcq_run(const Grid& g, const float* x, const float* s, int64_t n, int3
      * go to a start. The boundary state is taken from the best free path over a window across
      * the seam -- the run's last h rows, then its first h -- at the seam; survivor paths merge
      * within a few state lengths, so a window of 8 of them finds the state the whole rotated run
-     * would. The run is then searched from and to that state. */
+     * would. The run is then searched from and to that state. Runs shorter than c cannot hold a
+     * seam state and fall back to a free Viterbi pass so direct callers cannot index past path. */
     const int64_t c = (g.tcq_L + k - 1) / k;
-    const int64_t h = 8 * c < n / 2 ? 8 * c : n / 2;
-    for (int64_t i = 0; i < 2 * h; ++i) {
-        const int64_t r = i < h ? n - h + i : i - h;
-        w.rx[(size_t)i] = x[r];
-        w.rs[(size_t)i] = s[r];
-        if (ratio) w.rr[(size_t)i] = ratio[r];
+    if (n < 2 || n < c) {
+        tcq_viterbi(g, x, s, ratio, n, -1, -1, w.path.data(), w, level);
+    } else {
+        const int64_t h = 8 * c < n / 2 ? 8 * c : n / 2;
+        for (int64_t i = 0; i < 2 * h; ++i) {
+            const int64_t r = i < h ? n - h + i : i - h;
+            w.rx[(size_t)i] = x[r];
+            w.rs[(size_t)i] = s[r];
+            if (ratio) w.rr[(size_t)i] = ratio[r];
+        }
+        tcq_viterbi(g, w.rx.data(), w.rs.data(), ratio ? w.rr.data() : nullptr, 2 * h, -1, -1,
+                    w.path.data(), w, level);
+        const int64_t seam = w.path[(size_t)(h - 1)];
+        tcq_viterbi(g, x, s, ratio, n, seam, seam, w.path.data(), w, level);
     }
-    tcq_viterbi(g, w.rx.data(), w.rs.data(), ratio ? w.rr.data() : nullptr, 2 * h, -1, -1,
-                w.path.data(), w, level);
-    const int64_t seam = w.path[(size_t)(h - 1)];
-    tcq_viterbi(g, x, s, ratio, n, seam, seam, w.path.data(), w, level);
     const float* lut = g.tcq_lut.data();
     for (int64_t r = 0; r < n; ++r) {
         const int64_t st = w.path[(size_t)r];
@@ -1332,7 +1410,7 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
     const int64_t S = tp->extent[0], T = tp->block[0], bc = sp->block[1] ? sp->block[1] : cols,
                   rb = tp->block[1];
     const float* cf = cfp ? (const float*)planes[cfp - e->plane] : nullptr;
-    if (S < 2 || (S & (S - 1)) || cols % bc || rb < 1 || T % rb) return RAD_E_FORMAT;
+    if (S < 2 || S > (1LL << 16) || (S & (S - 1)) || rb < 1 || T % rb) return RAD_E_FORMAT;
     if (row0 % T || (rows % T && row0 + rows != rows_all)) return RAD_E_SHAPE;
     int L = 0;
     while (((int64_t)1 << L) < S) ++L;
@@ -1342,8 +1420,9 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
     const uint8_t* codes = (const uint8_t*)planes[0];
     const uint8_t* scale = (const uint8_t*)planes[sp - e->plane];
     const int8_t* lut = (const int8_t*)planes[tp - e->plane];
+    const int64_t nbc = (cols + bc - 1) / bc;
     const int64_t crow = rad_enc_row_bytes(cp->dtype, cols);
-    const int64_t srow = rad_enc_row_bytes(sp->dtype, cols / bc);
+    const int64_t srow = rad_enc_row_bytes(sp->dtype, nbc);
     /* A block's scale as the int8 GEMMs read it: the first level, or the bf16 of the first level
      * times the second (grid_tcq_settle). */
     const uint8_t* s2 = s2p ? (const uint8_t*)planes[s2p - e->plane] : nullptr;
@@ -1373,7 +1452,7 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
     for (int64_t ri = 0; ri < runs; ++ri) {
         const int64_t r0 = row0 + ri * T;
         const int64_t r1 = std::min(r0 + T, rows_all);
-        std::vector<float> bmax(rb > 1 ? (size_t)(cols / bc) : 0);
+        std::vector<float> bmax(rb > 1 ? (size_t)nbc : 0);
         std::vector<uint32_t> st((size_t)cols, 0u);
         for (int64_t t = r1 - c; t < r1; ++t)
             for (int64_t j = 0; j < cols; ++j)
@@ -1382,7 +1461,7 @@ int grid_tcq_decode(const RadEncoding* e, int64_t rows_all, int64_t cols, const 
         for (int64_t r = r0; r < r1; ++r) {
             float* o = out + (r - row0) * cols;
             if (rb > 1 && r % rb == 0)
-                for (int64_t jb = 0; jb < cols / bc; ++jb) {
+                for (int64_t jb = 0; jb < nbc; ++jb) {
                     float m = 0.0f;
                     for (int64_t q = r; q < std::min(r + rb, rows_all); ++q)
                         m = std::max(m, block_scale(q, jb * bc));
@@ -1471,9 +1550,15 @@ void grid_transform_rows(const Grid& g, float* w, int64_t rows, int64_t cols) {
 void grid_tcq_settle(const Grid& g, float s2, BlockScale* b) {
     const float resid = g.fwht ? 1.0f / (float)g.fwht : 1.0f;
     const float eff = round_to(RAD_BF16, b->stored * s2);
-    b->s = eff != 0.0f ? eff / resid : s2 / resid;
-    b->inv = 1.0f / b->s;
-    b->inv_d = 1.0 / (double)b->s;
+    if (eff != 0.0f && std::isfinite(eff)) {
+        b->s = eff / resid;
+        b->inv = 1.0f / b->s;
+        b->inv_d = 1.0 / (double)b->s;
+    } else {
+        b->s = 0.0f;
+        b->inv = 0.0f;
+        b->inv_d = 0.0;
+    }
 }
 
 BlockScale grid_tcq_block_lv2(const Grid& g, double ideal, float s2) {
@@ -1541,13 +1626,25 @@ Scales grid_scales(const Grid& g, const float* w, int64_t rows, int64_t cols, co
             s2r[k] = v;
             s.s2[k] = std::min(std::max(v * resid, 0x1p-127f), 0x1p127f);
         } else {
-            s2r[k] = round_nz(g.scale2_dt, v);
-            s.s2[k] = round_nz(g.scale2_dt, s2r[k] * resid);
+            s.s2[k] = round_nz(g.scale2_dt, v * resid);
+            if (!std::isfinite(s.s2[k] / resid)) {
+                const float lim =
+                    max_finite_of(g.scale2_dt == RAD_BF16 ? RAD_BF16 : RAD_F32) * resid;
+                s.s2[k] = round_nz(g.scale2_dt, std::copysign(lim, s.s2[k]));
+            }
             /* An integer first level cannot pass its top, so a second level that rounded down
-             * takes the next value up: the largest scale under it then still fits. */
-            if (g.l1_int)
-                for (float up = 0x1p-12f; up < 0.5f && s.s2[k] / resid * g.l1max < peak[k]; up *= 2.0f)
-                    s.s2[k] = round_nz(g.scale2_dt, s2r[k] * resid * (1.0f + up));
+             * takes the next value up: the largest scale under it then still fits. Up to 1.0f
+             * covers subnormal f16/e4m3 spacing where adjacent values differ by up to 100%. */
+            if (g.l1_int) {
+                const float base = s.s2[k];
+                const float up0 = g.scale2_dt == RAD_F32 ? 0x1p-23f : 0x1p-12f;
+                for (float up = up0; up <= 1.0f && s.s2[k] / resid * g.l1max < peak[k];
+                     up *= 2.0f) {
+                    const float cand = round_nz(g.scale2_dt, base * (1.0f + up));
+                    if (!std::isfinite(cand / resid)) break;
+                    s.s2[k] = cand;
+                }
+            }
         }
         /* As for a first level alone (store_first_level): the first level is taken relative to
          * what the reader multiplies by, which is N times the stored second level. */
@@ -1590,7 +1687,7 @@ Scales grid_scales(const Grid& g, const float* w, int64_t rows, int64_t cols, co
             if (b.s == 0.0f) b.s = t;                    /* a block of zeros: any finite scale */
             b.inv = 1.0f / b.s;
             b.inv_d = 1.0 / (double)b.s;
-            if (g.asym) b.zero = clampi((int)(-b.lo / b.s + 0.5f), 0, g.qmax);
+            if (g.asym) b.zero = clampi(round_away(-b.lo / b.s), 0, g.qmax);
         }
     if (g.tcq_L)
         for (int64_t i = 0; i < s.nr; ++i)
@@ -1629,10 +1726,10 @@ void grid_store_scales(const Grid& g, const Scales& s, const Planes& p) {
                     rad_store_f32(row, g.scale2_dt, j, v);
                 }
             }
-    if (p.grid)
+    if (p.grid) {
         for (size_t k = 0; k < g.vq.size(); ++k) ((int8_t*)p.grid)[k] = (int8_t)g.vq[k];
-    if (p.grid)
         for (size_t k = 0; k < g.tcq_lut.size(); ++k) ((int8_t*)p.grid)[k] = (int8_t)g.tcq_lut[k];
+    }
     if (p.mad) {
         ((uint32_t*)p.mad)[0] = g.tcq_a;
         ((uint32_t*)p.mad)[1] = g.tcq_b;
@@ -1667,7 +1764,7 @@ BlockScale grid_finish(const Grid& g, double s, float lo) {
     b.s = round_nz(g.scale_dt, (float)(s != 0.0 ? s : 1e-12));
     b.inv = 1.0f / b.s;
     b.inv_d = 1.0 / (double)b.s;
-    if (g.asym) b.zero = clampi((int)(-lo / b.s + 0.5f), 0, g.qmax);
+    if (g.asym) b.zero = clampi(round_away(-lo / b.s), 0, g.qmax);
     store_first_level(g, resid, &b);
     return b;
 }

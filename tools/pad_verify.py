@@ -11,7 +11,7 @@ padded index checks, streaming one tensor at a time:
 Exit 0 only if all of it holds. This is the correctness gate for checkpoints no reference forward
 exists for (Qwen3.8-Flash-Next).
 """
-import json, os, re, struct, sys
+import json, os, re, sys
 import numpy as np
 import importlib.util
 spec = importlib.util.spec_from_file_location("padtp", os.path.join(os.path.dirname(os.path.abspath(__file__)), "pad_tp.py"))

@@ -108,9 +108,10 @@ struct SrcTensor {
     std::vector<LoraPatch> loras;    /* deferred PEFT/ComfyUI LoRA patches applied on read */
 
     int64_t numel() const {
+        if (shape.empty()) return data != nullptr ? 1 : 0;
         int64_t n = 1;
         for (int64_t d : shape) n *= d;
-        return shape.empty() ? 0 : n;
+        return n;
     }
 };
 
@@ -169,7 +170,8 @@ public:
     int open(const std::string& path);
     /* Merge a second checkpoint under `prefix`: a drafter shipped as its own repository (DFlash2)
      * borrows the target's embedding and head, so it goes into the target's container with its
-     * tensors and config.json keys under `draft.`. */
+     * tensors and config.json keys under `draft.`. The target is a safetensors checkpoint or a
+     * GGUF; the drafter is safetensors either way. */
     int add_draft(const std::string& dir, const std::string& prefix);
     /* Merge one more safetensors or torch.save file (.pt, .pth), its tensor names kept: a release
      * that ships its networks as separate single files (ComfyUI's split_files: a diffusion model,
@@ -342,6 +344,7 @@ private:
     int open_realplksr(bool torch);
     int open_dat(bool torch);
     int open_u2net(bool torch);
+    int open_ben2();
     int open_seedvr2();
     int add_companions();
     int add_torch_files();
@@ -368,6 +371,34 @@ private:
      * multipliers, the per-head vocabulary sizes and their prefix-sum offsets. The plugin reads
      * them as int64 weights, so this adds the three small tensors under the names it declares. */
     int qwen4exp_layouts();
+    /* The Nemotron-H MoE GGUF (llama.cpp's nemotron_h_moe) spelled as the release's checkpoint,
+     * which arch/nemotronh reads: each tensor under its config.json-era name, the routed stacks
+     * as one view an expert, ssm_a (llama.cpp's -exp(A_log)) logged back to A_log, the Mamba
+     * vectors and the norm's groups in the release's shapes, and the q and k rows llama.cpp
+     * permutes for its rotary put back. Every GGUF tensor is spelled or refused by name. */
+    int nemotronh_layouts();
+    /* What a Gated DeltaNet GGUF of llama.cpp's stores otherwise than the release, for `arch`'s
+     * keys: the value heads regrouped, weights fused by input cut apart, A_log recovered. */
+    int delta_net_layouts(const std::string& arch);
+    /* A dense Qwen3.5 GGUF under the release's names and with its norms, for arch/qwen35_fp8. */
+    int qwen35_layouts();
+    /* prism-ml's Hadamard-folded qwen35 files: the metadata checked, the signs made tensors. */
+    int qwen35_hadamard();
+    /* Muse Glimmer's GGUF as the plugin reads the release: llama.cpp's converter un-permutes the
+     * q and k rows to ggml's interleaved rope, stores the four layer norms as w + 1 and writes
+     * qk_scale_factor as a synthesized q norm (the k norm ones). The rows go back to the
+     * release's rotate_half order (whole rows, so byte moves in any ggml type), the norms to w,
+     * and the q norm's value to the qk_scale_factor key; both synthesized norms are checked and
+     * left out of the checkpoint. */
+    int museglimmer_layouts();
+    /* A llama GGUF in llama.cpp's names under LlamaForCausalLM's, which the stock arch/llama_fp8
+     * reads: q's and k's rows put back in the release's rotary order (the converter's
+     * LlamaModel.permute undone, whole rows moved), every other tensor re-spelled as it is. A
+     * gemma3 GGUF goes to llama_cpp_gemma3_layouts. */
+    int llama_cpp_layouts();
+    /* The same for a gemma3 GGUF under Gemma3ForConditionalGeneration's names, which the stock
+     * arch/gemma3 reads: the 1 llama.cpp's converter adds to every norm taken off again. */
+    int llama_cpp_gemma3_layouts();
     /* The Raon-1 MXFP8 release ships the mHC selectors unfused (phi_pre, phi_post, res.phi_z,
      * the alphas, the b's, eta -- ten tensors a site), while the plugin and the GGUF export
      * agree on the fused triple fn/scale/base. Row-stack the phis, pack the scalars and the
@@ -475,7 +506,10 @@ struct CkptWeight {
     bool        paro = false;
     std::vector<const SrcTensor*> pq_pairs, pq_theta, pq_scale, pq_meta;
     /* GGUF Q8_0, Q4_K or Q6_K blocks (also `imported`): ckpt_plane_rows splits each row's blocks
-     * into the planes of `enc` (lq_ggml_planes.h), and ckpt_rows_f32 dequantises them. */
+     * into the planes of `enc` (lq_ggml_planes.h), and ckpt_rows_f32 dequantises them. Q2_0 blocks
+     * become the two-bit table form the int8 GEMMs read: u2 codes over i8{1x4} {-1, 0, 1, 2} with a
+     * bf16 scale per 128 of K. The file's scales are halves per 64, so ckpt_plane_rows rounds
+     * them, and refuses a pair that differs. */
     bool        ggml_blocks = false;
     /* A weight-normalised tensor (RAD_MAP_WNORM): `pieces` is its direction v alone, and every
      * element of v with first index i reads times wnorm_scale[i] = g_i / ||v_i||. Not trivial
@@ -490,6 +524,12 @@ struct CkptWeight {
     /* An `import` rule's form, applied by ckpt_plane_rows (the weight is then `imported`).
      * `rounded` counts the shipped scales `form.scale` does not hold exactly and `max_rel` is their
      * largest relative change, both found by ckpt_import_form. */
+    /* A weight narrowed to some of its rows (`keep_dim` 0) or columns (1) by ckpt_narrow: `full` is
+     * the whole weight and `keep` the index each takes there, -1 for one of zeros, set before the
+     * first read. Read by ckpt_rows_f32 alone, so a recipe rule stores it. */
+    std::shared_ptr<const CkptWeight> full;
+    std::shared_ptr<const std::vector<int32_t>> keep;
+    int         keep_dim = 0;
     ImportForm  form{};
     int64_t     rounded = 0;
     double      max_rel = 0;
@@ -502,6 +542,11 @@ struct CkptWeight {
  * there; anything else with the reason in `why`. */
 int ckpt_resolve(Checkpoint& ck, const Program& prog, const std::string& name, bool optional,
                  CkptWeight* out, std::string* why);
+
+/* Narrow a resolved matrix `w` to `n` of its rows (`dim` 0) or columns (1). Which ones is
+ * CkptWeight::keep, which the caller sets before reading. RAD_E_SHAPE, with `why`, when `w` is not
+ * a matrix, holds fewer, or is narrowed already. */
+int ckpt_narrow(CkptWeight* w, int dim, int64_t n, std::string* why);
 
 /* The quantiser name of a recipe rule rad-convert handles itself through ckpt_import_form. */
 constexpr const char* kImportRule = "import";

@@ -1,6 +1,6 @@
 /* seedvr2_parity_test.cpp -- arch/seedvr2's NaDiT against ComfyUI-SeedVR2's on the host:
- * tests/gen/mkseedvr2golden.py's tiny random release (E4M3 blocks and pos_emb.pt, as shipped),
- * folded by rad-convert's checkpoint reader, served at bf16 as data/recipes/seedvr2-3b-bf16.recipe
+ * tests/gen/mkseedvr2golden.py's tiny random releases of 3B and 7B (E4M3 blocks and pos_emb.pt, as
+ * shipped), folded by rad-convert's checkpoint reader, served at bf16 as data/recipes/seedvr2-*-bf16.recipe
  * stores it, declared through the real builder and run by libref. One step from the reference's
  * noise and encoded latent on a still and a clip grid, each held to the reference's bf16 error
  * against its float64 run. */
@@ -18,14 +18,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 using namespace rad;
 using rad::arch::decl_b;
 
 namespace {
-
-const std::string kDir = std::string(RAD_GOLDEN_FIXTURES) + "/seedvr2_tiny";
 
 /* mkseedvr2golden.py's GRIDS, in latent voxels, and the patch rows the DiT is declared for. */
 constexpr int32_t kGrids[2][3] = { { 1, 48, 48 }, { 5, 4, 4 } };
@@ -98,23 +97,25 @@ void check_spread(const char* what, const std::vector<float>& native, const floa
     CHECK(native_max <= 1.5 * upstream_max);
 }
 
-}  // namespace
-
-TEST(seedvr2_nadit_parity) {
-    NEED_ARTIFACT(kDir + "/seedvr2_tiny.safetensors");
-    const std::string golden = read_file(std::string(RAD_GOLDEN_FIXTURES) + "/seedvr2_golden.bin");
+/* `name`_tiny and `name`_golden.bin, of three blocks with `mm_layers` split. */
+void parity(const std::string& name, int64_t mm_layers, bool dit_7b) {
+    const std::string dir = std::string(RAD_GOLDEN_FIXTURES) + "/" + name + "_tiny";
+    const std::string model = dir + "/" + name + "_tiny.safetensors";
+    NEED_ARTIFACT(model);
+    const std::string golden = read_file(std::string(RAD_GOLDEN_FIXTURES) + "/" + name + "_golden.bin");
     size_t expect = 0;
     for (const auto& g : kGrids) expect += size_t(g[0]) * g[1] * g[2] * seedvr2::kLatent * (2 + 2 + 6);
     REQUIRE_EQ(golden.size(), expect);
 
     Checkpoint ck;
-    REQUIRE_OK(ck.open(kDir + "/seedvr2_tiny.safetensors"));
-    REQUIRE_OK(ck.add_file(kDir + "/pos_emb.pt"));
+    REQUIRE_OK(ck.open(model));
+    REQUIRE_OK(ck.add_file(dir + "/pos_emb.pt"));
     REQUIRE_EQ(ck.meta().arch, std::string("seedvr2"));
     seedvr2::Dims dims;
     REQUIRE_OK(seedvr2::read_dims(&ck.meta().m, &dims));
     CHECK_EQ(dims.blocks, int64_t(3));
-    CHECK_EQ(dims.mm_layers, int64_t(1));
+    CHECK_EQ(dims.mm_layers, mm_layers);
+    CHECK_EQ(dims.dit_7b, dit_7b);
     CHECK_EQ(dims.text_width, int64_t(64));
 
     Registry reg;
@@ -184,5 +185,10 @@ TEST(seedvr2_nadit_parity) {
     for (void* p : owned) rad_dev_free(p, RAD_MEM_DEVICE);
     rad_stream_destroy(stream);
 }
+
+}  // namespace
+
+TEST(seedvr2_nadit_parity) { parity("seedvr2", 1, false); }
+TEST(seedvr2_7b_nadit_parity) { parity("seedvr2_7b", 3, true); }
 
 RAD_TEST_MAIN()

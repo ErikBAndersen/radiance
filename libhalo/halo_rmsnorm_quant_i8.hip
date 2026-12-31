@@ -312,7 +312,7 @@ __global__ __launch_bounds__(THR) void ar_rmsnorm_quant_i8_kernel(
     }
     halo_archk_put(hck, peer_flags, nbw, s_slot, (unsigned)b, sq);
     if (drain == 1) __threadfence_system();
-    else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+    else if (drain == 3) asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");  // gfx10/11 store wait
     __syncthreads();
     if (tid == 0) {
         if (drain == 2) __threadfence_system();

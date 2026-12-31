@@ -116,8 +116,14 @@ int table_file_open(const RadFile& file, const uint8_t* src, int64_t n, int64_t 
             return RAD_E_IO;
         }
         void* m = MAP_FAILED;
-        if (::ftruncate(fd, (off_t)n) == 0)
+        /* Reserve backing blocks before MAP_SHARED writes so low disk space fails with ENOSPC
+         * rather than raising SIGBUS asynchronously during table_copy_fill(). */
+        const int ferr = ::posix_fallocate(fd, 0, (off_t)n);
+        if (ferr != 0) {
+            errno = ferr;
+        } else {
             m = ::mmap(nullptr, (size_t)n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        }
         if (m == MAP_FAILED) {
             *why = fmt("sizing %s to %s: %s", tmp.c_str(), humanb(n).c_str(), std::strerror(errno));
             ::close(fd);

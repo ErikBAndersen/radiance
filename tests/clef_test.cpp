@@ -250,6 +250,72 @@ TEST(the_scalars_combine_the_heads_three_values) {
     CHECK(std::fabs(clef_logits(v, 2, s)[0] - (100.0 + 0.5 * 5.0)) < 1e-3);
 }
 
+TEST(clef_logits_rejects_short_oversized_and_nonpositive_inputs) {
+    ClefScalars s;
+    const std::vector<float> short_v = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f };
+    const std::vector<float> long_v  = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f };
+    CHECK(clef_logits(short_v, 2, s).empty());
+    CHECK(clef_logits(long_v, 2, s).empty());
+    CHECK(clef_logits({}, 0, s).empty());
+    CHECK(clef_logits(short_v, -1, s).empty());
+}
+
+TEST(clef_context_cap_leaves_one_slot_for_sampled_token) {
+    ByteTokenizer tok;
+    ClefRequest full;
+    ApiError e;
+    REQUIRE_EQ(parse(tok, kBody, &full, &e, 0), RAD_OK);
+    const int64_t n = (int64_t)full.tokens.size();
+
+    ClefRequest r;
+    CHECK(parse(tok, kBody, &r, &e, n) < 0);
+    CHECK_EQ(e.code, std::string("context_length_exceeded"));
+    CHECK_EQ(e.n_prompt_tokens, n);
+    CHECK_EQ(e.n_ctx, n - 1);
+
+    CHECK_OK(parse(tok, kBody, &r, &e, n + 1));
+    CHECK_EQ((int64_t)r.tokens.size(), n);
+}
+
+TEST(clef_answer_preserves_nonstring_legend_and_choice_order) {
+    ByteTokenizer tok;
+    const std::string body = R"({
+        "state": "s",
+        "questions": {
+            "score_q": {
+                "type": "score",
+                "instructions": "Rate it",
+                "criteria": [{"label": "lo"}, 1, ["hi"]]
+            },
+            "choice_q": {
+                "type": "choice",
+                "instructions": "Pick one",
+                "criteria": {"zeta": "Z", "alpha": "A", "mu": "M"}
+            }
+        }
+    })";
+    ClefRequest r;
+    ApiError e;
+    REQUIRE_EQ(parse(tok, body, &r, &e), RAD_OK);
+    REQUIRE_EQ(r.questions.size(), (size_t)2);
+
+    json sa;
+    CHECK_OK(clef_answer(r.questions[0], { 0.0f, 1.0f, 2.0f }, &sa, &e));
+    CHECK(sa["legend"]["0"] == json::parse(R"({"label":"lo"})"));
+    CHECK(sa["legend"]["1"] == json(1));
+    CHECK(sa["legend"]["2"] == json::array({ "hi" }));
+
+    /* Options in head order are sorted: alpha, mu, zeta; response preserves request order. */
+    json ca;
+    CHECK_OK(clef_answer(r.questions[1], { 0.0f, 2.0f, 1.0f }, &ca, &e));
+    CHECK_EQ(ca["choice"].get<std::string>(), std::string("mu"));
+    std::vector<std::string> keys;
+    for (const auto& kv : ca["probabilities"].items()) keys.push_back(kv.key());
+    CHECK(keys == std::vector<std::string>({ "zeta", "alpha", "mu" }));
+    CHECK(ca["probabilities"]["mu"].get<double>() > ca["probabilities"]["zeta"].get<double>());
+    CHECK(ca["probabilities"]["zeta"].get<double>() > ca["probabilities"]["alpha"].get<double>());
+}
+
 TEST(ids_and_spans_match_the_releases_encode_record) {
     const char* dir = std::getenv("RAD_CLEF_DIR");
     if (!dir) SKIP("RAD_CLEF_DIR names no clef release with a tokenizer.json");

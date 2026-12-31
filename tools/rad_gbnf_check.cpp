@@ -716,19 +716,29 @@ int main(int argc, char** argv) {
         }
         run_grammar(base, tot, label, gbnf, docs, passes, n_walks, n_steps, seed);
     };
+    int io_errors = 0;
     for (const SchemaCase& sc : schema_cases())
         run_schema(std::string("json schema ") + sc.name, sc.schema, sc.docs);
     for (const std::string& f : schema_files) {
         std::string s;
-        if (read_file_bytes(f, &s)) run_schema("json schema " + f, s, {});
+        if (!read_file_bytes(f, &s)) {
+            std::fprintf(stderr, "rad-gbnf-check: cannot read --schema %s\n", f.c_str());
+            ++io_errors;
+            continue;
+        }
+        run_schema("json schema " + f, s, {});
     }
 
     for (const GbnfCase& gc : gbnf_cases())
         run_grammar(base, tot, "gbnf " + gc.name, gc.text, gc.docs, passes, n_walks, n_steps, seed);
     for (const std::string& f : gbnf_files) {
         std::string s;
-        if (read_file_bytes(f, &s))
-            run_grammar(base, tot, "gbnf " + f, s, {}, passes, n_walks, n_steps, seed);
+        if (!read_file_bytes(f, &s)) {
+            std::fprintf(stderr, "rad-gbnf-check: cannot read --gbnf %s\n", f.c_str());
+            ++io_errors;
+            continue;
+        }
+        run_grammar(base, tot, "gbnf " + f, s, {}, passes, n_walks, n_steps, seed);
     }
 
     std::printf("\n== all grammars\n");
@@ -742,5 +752,5 @@ int main(int argc, char** argv) {
         std::printf("  oracle: %lld states compared, %lld mismatches\n", (long long)tot.compared,
                     (long long)tot.mismatches);
     std::printf("  resident set %.1f MiB\n", rss_mib());
-    return tot.mismatches ? 1 : 0;
+    return (tot.mismatches || io_errors) ? 1 : 0;
 }

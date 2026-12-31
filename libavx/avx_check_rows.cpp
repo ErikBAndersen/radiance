@@ -24,7 +24,6 @@
 
 #include <barrier>
 #include <cerrno>
-#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <thread>
@@ -146,13 +145,38 @@ bool ngram_init_case(const Lib& lib) {
     return ok && right;
 }
 
+static uint64_t xorshift64(uint64_t& x) {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    return x;
+}
+
+static void build_e4m3_bf16_lut(uint16_t lut[256], float scale) {
+    for (int b = 0; b < 256; ++b) lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * scale);
+}
+
+static RadTensor make_row_tensor(void* p, uint32_t dt, std::initializer_list<int64_t> shape) {
+    RadTensor t{};
+    t.data = p;
+    t.dtype = dt;
+    t.rank = (uint32_t)shape.size();
+    int i = 0;
+    for (int64_t s : shape) t.shape[i++] = s;
+    int64_t st = 1;
+    for (int k = (int)t.rank - 1; k >= 0; --k) { t.stride[k] = st; st *= t.shape[k]; }
+    return t;
+}
+
 /* A table file, written and mapped once per process. */
+namespace {
 struct RowTable {
     enum { OK, SKIP, FAIL } state = FAIL;
     std::string path, note;       /* note: the skip or failure reason, or the read granule */
     const uint8_t* tab = nullptr;
     bool unlinked = false;
 };
+}  /* namespace */
 
 static RowTable* row_table(const std::string& dir, bool bf16, int64_t V, int64_t rb) {
     static std::map<std::pair<std::string, bool>, RowTable> tables;
@@ -163,14 +187,13 @@ static RowTable* row_table(const std::string& dir, bool bf16, int64_t V, int64_t
     /* A name of its own, so a concurrent run cannot truncate the file under this one's mapping. */
     std::string path = dir + "/rad-avx-check-rows.XXXXXX";
     uint64_t x = 0x9e3779b97f4a7c15ull;
-    auto rnd = [&x]() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x; };
     {
         const int fd = ::mkostemp(path.data(), O_CLOEXEC);
         if (fd < 0) { t.note = "cannot create " + path; return &t; }
         std::vector<uint64_t> chunk(1 << 16);
         bool wrote = true;
         for (int64_t done = 0; done < V * rb && wrote; done += (int64_t)(chunk.size() * 8)) {
-            for (auto& w : chunk) w = rnd();
+            for (auto& w : chunk) w = xorshift64(x);
             const size_t want = (size_t)std::min<int64_t>(V * rb - done, (int64_t)chunk.size() * 8);
             wrote = ::write(fd, chunk.data(), want) == (ssize_t)want;
         }
@@ -248,14 +271,13 @@ bool row_gather_case(const Lib& lib, const std::string& dir, int64_t calls, uint
     const char* granule = rt->note.c_str();
     const uint8_t* tab = rt->tab;
     uint64_t x = seed ? seed : 1;
-    auto rnd = [&x]() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x; };
 
     std::vector<int32_t> hotset((size_t)hot);
-    for (auto& h : hotset) h = (int32_t)(rnd() % (uint64_t)V);
+    for (auto& h : hotset) h = (int32_t)(xorshift64(x) % (uint64_t)V);
     std::vector<int32_t> ids((size_t)(calls * M));
     for (int64_t c = 0; c < calls; ++c)
         for (int64_t m = 0; m < M; ++m) {
-            const uint64_t v = rnd();
+            const uint64_t v = xorshift64(x);
             int32_t& id = ids[(size_t)(c * M + m)];
             if (m > 0 && v % 29 == 0)  id = ids[(size_t)(c * M + m - 1)];   /* repeated in a call */
             else if (v % 16 == 0)      id = -1;                             /* padding */
@@ -263,19 +285,7 @@ bool row_gather_case(const Lib& lib, const std::string& dir, int64_t calls, uint
             else                       id = (int32_t)((v >> 8) % (uint64_t)V);
         }
     uint16_t lut[256];
-    for (int b = 0; b < 256; ++b) lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * scale);
-
-    auto tensor = [](void* p, uint32_t dt, std::initializer_list<int64_t> shape) {
-        RadTensor t{};
-        t.data = p;
-        t.dtype = dt;
-        t.rank = (uint32_t)shape.size();
-        int i = 0;
-        for (int64_t s : shape) t.shape[i++] = s;
-        int64_t st = 1;
-        for (int k = (int)t.rank - 1; k >= 0; --k) { t.stride[k] = st; st *= t.shape[k]; }
-        return t;
-    };
+    build_e4m3_bf16_lut(lut, scale);
 
     std::barrier<> go(2);
     int64_t bad[2] = {0, 0}, refused[2] = {0, 0}, failed[2] = {0, 0};
@@ -284,10 +294,11 @@ bool row_gather_case(const Lib& lib, const std::string& dir, int64_t calls, uint
         uint16_t sc = rad_f32_to_bf16(scale);
         std::vector<uint16_t> out((size_t)(M * n));
         std::vector<RadTensor> ts = {
-            tensor(nullptr, RAD_I32, {M}),
-            tensor(const_cast<uint8_t*>(tab), bf16 ? RAD_BF16 : RAD_F8E4M3, {V, n}),
-            tensor(bf16 ? nullptr : &sc, RAD_BF16, {1}), tensor(out.data(), RAD_BF16, {M, n}),
-            tensor(nullptr, RAD_I32, {M}) };
+            make_row_tensor(nullptr, RAD_I32, {M}),
+            make_row_tensor(const_cast<uint8_t*>(tab), bf16 ? RAD_BF16 : RAD_F8E4M3, {V, n}),
+            make_row_tensor(bf16 ? nullptr : &sc, RAD_BF16, {1}),
+            make_row_tensor(out.data(), RAD_BF16, {M, n}),
+            make_row_tensor(nullptr, RAD_I32, {M}) };
         RadParam ps[3] = {};
         ps[0].key = "M";       ps[0].kind = RAD_P_INT; ps[0].ival = M;
         ps[1].key = "n_embd";  ps[1].kind = RAD_P_INT; ps[1].ival = n;
@@ -358,7 +369,7 @@ bool row_gather_case(const Lib& lib, const std::string& dir, int64_t calls, uint
     return pass;
 }
 
-/* A prefill's read-ahead, as the engine drives it (#355): each call gathers one chunk of 65,536
+/* A prefill's read-ahead, as the engine drives it: each call gathers one chunk of 65,536
  * rows (4096 tokens of 16 heads) and passes the following eight chunks as `ahead`, the window
  * moving on by one chunk a call, with both ranks passing the same lists. Each row the calls gather
  * must be read from the file about once: each window adds one chunk to what the reader was handed,
@@ -395,26 +406,13 @@ bool row_ahead_case(const Lib& lib, const std::string& dir, bool verbose) {
     const uint8_t* tab = rt->tab;
     const float scale = 0.375f;
     uint64_t x = 0x2545f4914f6cdd1dull;
-    auto rnd = [&x]() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; return x; };
     std::vector<int32_t> ids((size_t)(chunks * M));
-    for (auto& id : ids) id = (int32_t)(rnd() % (uint64_t)V);
+    for (auto& id : ids) id = (int32_t)(xorshift64(x) % (uint64_t)V);
     std::vector<int32_t> distinct(ids);
     std::sort(distinct.begin(), distinct.end());
     const int64_t U = std::unique(distinct.begin(), distinct.end()) - distinct.begin();
     uint16_t lut[256];
-    for (int b = 0; b < 256; ++b) lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * scale);
-
-    auto tensor = [](void* p, uint32_t dt, std::initializer_list<int64_t> shape) {
-        RadTensor t{};
-        t.data = p;
-        t.dtype = dt;
-        t.rank = (uint32_t)shape.size();
-        int i = 0;
-        for (int64_t s : shape) t.shape[i++] = s;
-        int64_t st = 1;
-        for (int k = (int)t.rank - 1; k >= 0; --k) { t.stride[k] = st; st *= t.shape[k]; }
-        return t;
-    };
+    build_e4m3_bf16_lut(lut, scale);
     const uint64_t before = reads();
     std::barrier<> go(2);
     int64_t bad[2] = {0, 0}, refused[2] = {0, 0};
@@ -428,10 +426,11 @@ bool row_ahead_case(const Lib& lib, const std::string& dir, bool verbose) {
         for (int64_t c = 0; c < chunks; ++c) {
             const int64_t na = std::min(window, chunks - 1 - c) * M;
             std::vector<RadTensor> ts = {
-                tensor(&ids[(size_t)(c * M)], RAD_I32, {M}),
-                tensor(const_cast<uint8_t*>(tab), RAD_F8E4M3, {V, n}),
-                tensor(&sc, RAD_BF16, {1}), tensor(out.data(), RAD_BF16, {M, n}),
-                tensor(na ? &ids[(size_t)((c + 1) * M)] : nullptr, RAD_I32, {na}) };
+                make_row_tensor(&ids[(size_t)(c * M)], RAD_I32, {M}),
+                make_row_tensor(const_cast<uint8_t*>(tab), RAD_F8E4M3, {V, n}),
+                make_row_tensor(&sc, RAD_BF16, {1}),
+                make_row_tensor(out.data(), RAD_BF16, {M, n}),
+                make_row_tensor(na ? &ids[(size_t)((c + 1) * M)] : nullptr, RAD_I32, {na}) };
             RadArgs a{};
             a.t = ts.data(); a.n_t = (int)ts.size();
             a.p = ps; a.n_p = 3;
@@ -493,7 +492,7 @@ bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose) {
     const size_t bytes = (size_t)(V * n);
     const float scale = 0.5f;
     uint16_t lut[256];
-    for (int b = 0; b < 256; ++b) lut[b] = rad_f32_to_bf16(rad_fp8e4m3_to_f32((uint8_t)b) * scale);
+    build_e4m3_bf16_lut(lut, scale);
 
     std::string paths[2];
     std::vector<uint8_t> data[2];
@@ -508,9 +507,8 @@ bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose) {
         data[f].resize(bytes);
         uint64_t x = f == 0 ? 0x1111222233334444ull : 0xaaaabbbbccccddddull;
         for (size_t i = 0; i < bytes; ++i) {
-            x ^= x << 13; x ^= x >> 7; x ^= x << 17;
             /* Keep finite E4M3 codes (avoid 0x7f / 0xff NaN). */
-            uint8_t v = (uint8_t)(x & 0x7eu);
+            uint8_t v = (uint8_t)(xorshift64(x) & 0x7eu);
             data[f][i] = f == 0 ? v : (uint8_t)(v | 0x80u);
         }
         size_t off = 0;
@@ -542,18 +540,6 @@ bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose) {
     const int fds_before = count_open_fds();
     int64_t bad = 0, failed = 0;
 
-    auto tensor = [](void* p, uint32_t dt, std::initializer_list<int64_t> shape) {
-        RadTensor t{};
-        t.data = p;
-        t.dtype = dt;
-        t.rank = (uint32_t)shape.size();
-        int i = 0;
-        for (int64_t s : shape) t.shape[i++] = s;
-        int64_t st = 1;
-        for (int k = (int)t.rank - 1; k >= 0; --k) { t.stride[k] = st; st *= t.shape[k]; }
-        return t;
-    };
-
     RadParam init_p[2]{};
     init_p[0].key = "n_embd"; init_p[0].kind = RAD_P_INT; init_p[0].ival = n;
     init_p[1].key = "dtype";  init_p[1].kind = RAD_P_STR; init_p[1].sval = "bf16";
@@ -582,11 +568,11 @@ bool row_lifecycle_case(const Lib& lib, const std::string& dir, bool verbose) {
             uint16_t sc = rad_f32_to_bf16(scale);
             std::vector<uint16_t> out((size_t)(M * n), 0xdead);
             std::vector<RadTensor> ts = {
-                tensor(ids.data(), RAD_I32, {M}),
-                tensor(map, RAD_F8E4M3, {V, n}),
-                tensor(&sc, RAD_BF16, {1}),
-                tensor(out.data(), RAD_BF16, {M, n}),
-                tensor(ahead.data(), RAD_I32, {M})
+                make_row_tensor(ids.data(), RAD_I32, {M}),
+                make_row_tensor(map, RAD_F8E4M3, {V, n}),
+                make_row_tensor(&sc, RAD_BF16, {1}),
+                make_row_tensor(out.data(), RAD_BF16, {M, n}),
+                make_row_tensor(ahead.data(), RAD_I32, {M})
             };
             RadParam ps[3]{};
             ps[0].key = "M";       ps[0].kind = RAD_P_INT; ps[0].ival = M;

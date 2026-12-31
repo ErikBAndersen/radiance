@@ -254,7 +254,8 @@ rad_weight Builder::decl_weight(const char* name, const RadWeightDecl* d) {
          * [O, C*T*H*W]. Row-major bytes are unchanged. */
         const bool reshape = w.n_sel == 1 && whole && pk.kind == RAD_PLANE_TILED &&
                              pk.block[0] == 1 && pk.block[1] == 1 &&
-                             rad_dtype_bits(pk.dtype) >= 8 && fr * fc == vr * vc;
+                             rad_dtype_bits(pk.dtype) >= 8 && (rad_dtype_bits(pk.dtype) % 8) == 0 &&
+                             fr * fc == vr * vc;
         /* A view of another weight (`source` set) declared with fewer whole rows: a row
          * selection, which rad_weight_row_order names (finish refuses the view if it does not).
          * One plane of byte-or-wider elements, or several whose blocks are each one row (codes
@@ -2656,6 +2657,41 @@ int Builder::video_long(int64_t max_long_chunks, int32_t long_overlap_chunks,
     return RAD_OK;
 }
 
+int Builder::video_enc_image_side(int64_t max_enc_image_side) {
+    if (finished_) {
+        err(RAD_E_STATE, "video_enc_image_side after declare finished");
+        return RAD_E_STATE;
+    }
+    if (!prog_.is_video_generator()) {
+        err(RAD_E_STATE, "video_enc_image_side before a video generator is declared");
+        return RAD_E_STATE;
+    }
+    if (max_enc_image_side < 0 ||
+        (max_enc_image_side > 0 && prog_.video_gen.max_enc_side <= 0)) {
+        err(RAD_E_INVAL, "video_enc_image_side: %lld requires a video encoder (max_enc_side %lld)",
+            (long long)max_enc_image_side, (long long)prog_.video_gen.max_enc_side);
+        return RAD_E_INVAL;
+    }
+    prog_.video_enc_image_side = max_enc_image_side;
+    return RAD_OK;
+}
+
+int Builder::video_samplers(uint32_t samplers) {
+    if (finished_) { err(RAD_E_STATE, "video_samplers after declare finished"); return RAD_E_STATE; }
+    if (!prog_.is_video_generator()) {
+        err(RAD_E_STATE, "video_samplers before a video generator is declared");
+        return RAD_E_STATE;
+    }
+    if (prog_.video_gen.sched_kind != 0 || samplers >> RAD_SAMPLER_COUNT ||
+        (samplers & (1u << RAD_SAMPLER_UNIPC)) || !(samplers & (1u << RAD_SAMPLER_EULER))) {
+        err(RAD_E_INVAL, "video_samplers: 0x%x must hold euler and no unipc, on a model whose "
+                         "schedule is form 0", (unsigned)samplers);
+        return RAD_E_INVAL;
+    }
+    prog_.video_samplers = samplers;
+    return RAD_OK;
+}
+
 int Builder::gen_recommend(int64_t min_steps, int64_t max_steps, double min_cfg, double max_cfg) {
     if (finished_) { err(RAD_E_STATE, "gen_recommend after declare finished"); return RAD_E_STATE; }
     if (!prog_.is_generator() && !prog_.is_video_generator()) {
@@ -3582,6 +3618,16 @@ int rad_video_long(RadBuilder* b, int64_t max_long_chunks, int32_t long_overlap_
                    int32_t keyframes_with_refs) {
     if (!b) return RAD_E_INVAL;
     return B(b)->video_long(max_long_chunks, long_overlap_chunks, keyframes_with_refs);
+}
+
+int rad_video_enc_image_side(RadBuilder* b, int64_t max_enc_image_side) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->video_enc_image_side(max_enc_image_side);
+}
+
+int rad_video_samplers(RadBuilder* b, uint32_t samplers) {
+    if (!b) return RAD_E_INVAL;
+    return B(b)->video_samplers(samplers);
 }
 
 int rad_gen_recommend(RadBuilder* b, int64_t min_steps, int64_t max_steps, double min_cfg,

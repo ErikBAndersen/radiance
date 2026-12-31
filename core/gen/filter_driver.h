@@ -63,15 +63,14 @@ private:
         int32_t  scale = 1, level = 0;   /* resolved from the request */
         int64_t  next_tile = 0;          /* tiles done */
         bool     started = false;
-        bool     failed = false;
         bool     finished = false;
         std::vector<uint8_t> out;        /* CROP: [h * scale, w * scale, 3] */
         std::vector<float>   acc, wsum;  /* HANN: [ph * scale, pw * scale, 3] and [.., ..] */
         std::vector<float>   whole;      /* RESIZE: the pass's result, [tile, tile, channels] */
     };
 
-    void fail_locked(Job& j, int status, const std::string& why);
     void finish_locked(Job& j);
+    void fail_oom_locked(Job& j, const char* why);
     const RadBatch* build(Job& j, int step);
 
     RadImageFilterDecl  decl_{};
@@ -80,6 +79,8 @@ private:
     int64_t             in_bytes_ = 0, out_n_ = 0;
     float*              in_host_ = nullptr;   /* pinned, a tile's input */
     std::vector<float>  lq_;                  /* PRESCALED: the tile before its resize */
+    int32_t             hann_cache_n_ = 0;    /* cached 1D periodic Hann cosine table size */
+    std::vector<float>  hann_cache_, hann_wy_, hann_wx_;
     float*              out_host_ = nullptr;  /* pinned, a tile's result */
     std::vector<void*>  dev_;                 /* each rank's copy of the input */
     std::vector<RadBatch>       out_;

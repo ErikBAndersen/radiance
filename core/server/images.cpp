@@ -53,8 +53,15 @@ namespace server {
 
 namespace {
 
-/* The largest picture a request may upload, before any resize. */
 /* Reference image pixel cap is shared in media_req.h (kMaxSourcePixels). */
+/* Post-scaling ceiling for reference images (16 Mi pixels = 4096x4096, 64 MiB RGBA). */
+constexpr int32_t kMaxScaledRefSide   = 16384;
+constexpr int64_t kMaxScaledRefPixels = 16LL << 20;
+
+bool ref_dims_ok(int64_t w, int64_t h) {
+    return w >= 1 && h >= 1 && w <= kMaxScaledRefSide && h <= kMaxScaledRefSide &&
+           w * h <= kMaxScaledRefPixels;
+}
 
 /* Below this alpha a pixel counts as transparent, both in a mask and when deciding whether a
  * picture has transparency. A threshold, not 255, because a decoder's alpha on an opaque picture is
@@ -95,6 +102,7 @@ struct ImgReq {
     double      cfg = 1.0;
     int32_t     w = 0, h = 0, n = 1, steps = 0, previews = 0;
     int32_t     sampler = 0, scheduler = 0;
+    double      shift_terminal = -1.0;   /* gen::Request::shift_terminal */
     bool        seed_given = false;
     uint64_t    seed = 0;
     int32_t     priority = 0;
@@ -121,7 +129,7 @@ json form_value(const std::string& key, const std::string& v) {
                                   "mask_feather", "mask_crop_padding" };
     for (const char* k : ints) if (key == k) return form_to_int(v);
     if (key == "true_cfg_scale" || key == "guidance_scale" || key == "ref_boost" ||
-        key == "strength")
+        key == "strength" || key == "shift_terminal")
         return form_to_double(v);
     if (key == "stream" || key == "rebalance" || key == "mask_crop") return form_to_bool(v);
     if ((key == "loras" || key == "lora" || key == "outfill") && !v.empty() &&
@@ -136,10 +144,12 @@ json form_value(const std::string& key, const std::string& v) {
 void dims_for(double area, double ratio, int32_t mult, int32_t* w, int32_t* h) {
     const double wd = std::sqrt(area * ratio);
     const double hd = wd / ratio;
-    *w = (int32_t)std::lround(wd / mult) * mult;
-    *h = (int32_t)std::lround(hd / mult) * mult;
-    if (*w < mult) *w = mult;
-    if (*h < mult) *h = mult;
+    const double rw = std::round(wd / mult) * mult;
+    const double rh = std::round(hd / mult) * mult;
+    const int64_t iw = std::isfinite(rw) ? (int64_t)std::clamp(rw, (double)mult, (double)INT32_MAX) : mult;
+    const int64_t ih = std::isfinite(rh) ? (int64_t)std::clamp(rh, (double)mult, (double)INT32_MAX) : mult;
+    *w = (int32_t)iw;
+    *h = (int32_t)ih;
 }
 
 /* A request under `min_area` pixels on a canvas scaled up at its aspect, each side rounded to the
@@ -154,16 +164,27 @@ void canvas_for_area(int32_t w, int32_t h, int64_t min_area, int32_t mult, int32
 
 /* A picture whose short edge is outside [lo, hi] resized at its aspect so the short edge lands on
  * the nearer bound, each side rounded as canvas_for_area rounds; the picture's own size when it
- * is inside (MiniMax-H3-Image's resize_reference_image). */
-void short_edge_dims(int32_t w, int32_t h, int64_t lo, int64_t hi, int32_t mult, int32_t* ow,
+ * is inside (MiniMax-H3-Image's resize_reference_image). False when the scaled size exceeds the
+ * reference pixel or side ceiling. */
+bool short_edge_dims(int32_t w, int32_t h, int64_t lo, int64_t hi, int32_t mult, int32_t* ow,
                      int32_t* oh) {
     const int32_t s = std::min(w, h);
-    *ow = w;
-    *oh = h;
-    if (s >= lo && s <= hi) return;
-    const double k = (double)(s < lo ? lo : hi) / s;
-    *ow = std::max(mult, (int32_t)std::nearbyint(w * k / mult) * mult);
-    *oh = std::max(mult, (int32_t)std::nearbyint(h * k / mult) * mult);
+    if (s <= 0) return false;
+    int64_t nw = w, nh = h;
+    if (s < lo || s > hi) {
+        const double k = (double)(s < lo ? lo : hi) / (double)s;
+        const double wd = std::nearbyint((double)w * k / mult) * mult;
+        const double hd = std::nearbyint((double)h * k / mult) * mult;
+        if (!std::isfinite(wd) || !std::isfinite(hd) || wd > (double)kMaxScaledRefSide ||
+            hd > (double)kMaxScaledRefSide)
+            return false;
+        nw = std::max<int64_t>(mult, (int64_t)wd);
+        nh = std::max<int64_t>(mult, (int64_t)hd);
+    }
+    if (!ref_dims_ok(nw, nh)) return false;
+    *ow = (int32_t)nw;
+    *oh = (int32_t)nh;
+    return true;
 }
 
 /* An image made on a canvas, resized back to the request's w x h (PIL's LANCZOS). */
@@ -218,11 +239,11 @@ mm::FrameRGBA crop_centre(const mm::FrameRGBA& f, int32_t w, int32_t h, bool top
 }
 
 /* The decoded RGBA flattened on white (no alpha), for a jpeg or an opaque background. */
-std::vector<uint8_t> on_white(const std::vector<uint8_t>& rgba, int32_t w, int32_t h) {
+std::vector<uint8_t> on_white(std::vector<uint8_t>&& rgba, int32_t w, int32_t h) {
     mm::FrameRGBA f;
     f.w = w;
     f.h = h;
-    f.rgba = rgba;
+    f.rgba = std::move(rgba);
     mm::Frame o;
     mm::composite_white(f, &o);
     return std::move(o.rgb);
@@ -333,8 +354,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             "output_compression", "response_format", "stream", "partial_images", "moderation",
             "style", "user", "input_fidelity", "seed", "negative_prompt", "true_cfg_scale",
             "guidance_scale", "num_inference_steps", "width", "height", "loras", "lora",
-            "sampler", "scheduler", "rebalance", "ref_boost", "outfill", "priority",
-            "strength", "mask_feather", "mask_crop", "mask_crop_padding" }, ep, &verr))
+            "sampler", "scheduler", "shift_terminal", "rebalance", "ref_boost", "outfill",
+            "priority", "strength", "mask_feather", "mask_crop", "mask_crop_padding" }, ep, &verr))
         return error_response(verr, req.peer);
     auto str = [&](const char* k, std::string* out) -> int { return opt_media_str(body, k, out); };
     auto num = [&](const char* k, int64_t lo, int64_t hi, int64_t* out) -> int {
@@ -382,10 +403,10 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         return error_response(e, req.peer);
     }
     int64_t v = 0;
-    if (num("n", 1, info.max_lanes, &v) < 0)
+    if (const int c = num("n", 1, info.max_lanes, &v); c < 0)
         return error_response(
             err_bad("n", "expected an integer in 1.." + std::to_string(info.max_lanes)), req.peer);
-    r.n = body.contains("n") && !body["n"].is_null() ? (int32_t)v : 1;
+    else if (c > 0) r.n = (int32_t)v;
     if (str("background", &r.background) < 0 ||
         (r.background != "auto" && r.background != "transparent" && r.background != "opaque")) {
         ApiError e = err_bad("background", "expected auto, transparent or opaque");
@@ -468,9 +489,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             }
         }
         /* Membership in the global table only. Which schedulers a model serves is the driver's
-         * policy (a flow-matching model that declares samplers takes `simple` or `beta` alone, and
-         * a discrete model never `beta`; core/gen/driver.cpp), so a name in the table but not
-         * served by this model passes here and is refused at submit, without this list. */
+         * policy (a flow-matching model that declares samplers takes `simple`, `beta` or its
+         * default, and a discrete model never `beta`; core/gen/driver.cpp), so a name in the table
+         * but not served by this model passes here and is refused at submit, without this list. */
         if (!kname.empty()) {
             r.scheduler = gen::scheduler_id(kname);
             if (r.scheduler < 0) {
@@ -481,6 +502,16 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                 return error_response(e, req.peer);
             }
         }
+    }
+    /* A flow-matching schedule's terminal (diffusers' shift_terminal), 0 for none: for an adapter
+     * distilled on the base's shift without its terminal stretch. The driver refuses it where the
+     * schedule is not shifted. */
+    if (body.contains("shift_terminal") && !body["shift_terminal"].is_null()) {
+        const json& t = body["shift_terminal"];
+        if (!t.is_number() || !(t.get<double>() >= 0.0 && t.get<double>() < 1.0))
+            return error_response(err_bad("shift_terminal", "expected a number in [0, 1)"),
+                                  req.peer);
+        r.shift_terminal = t.get<double>();
     }
     /* -1 asks for a random seed, as llama-server and the chat endpoints read it. */
     if (body.contains("seed") && !body["seed"].is_null()) {
@@ -578,8 +609,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                 return error_response(err_bad("image", "picture " + std::to_string(i + 1) +
                                                            ": " + why), req.peer);
             if (f.w <= 0 || f.h <= 0 ||
-                (!info.refs_encoder_only &&
-                 (double)std::max(f.w, f.h) / (double)std::min(f.w, f.h) > 200.0))
+                (double)std::max(f.w, f.h) / (double)std::min(f.w, f.h) > 200.0)
                 return error_response(err_bad("image", "picture " + std::to_string(i + 1) +
                                                            ": aspect ratio exceeds 200:1"),
                                       req.peer);
@@ -676,9 +706,8 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         r.w = (int32_t)bw;
         r.h = (int32_t)bh;
     } else if (size != "auto") {
-        long long a = 0, b = 0;
-        char x = 0, extra = 0;
-        if (std::sscanf(size.c_str(), "%lld%c%lld%c", &a, &x, &b, &extra) != 3 || x != 'x' ||
+        int64_t a = 0, b = 0;
+        if (size.find('X') != std::string::npos || !parse_size(size, &a, &b) ||
             a < 1 || a > 16384 || b < 1 || b > 16384)
             return error_response(err_bad("size", "expected \"WxH\" (each side 1..16384) or \"auto\""),
                                   req.peer);
@@ -739,6 +768,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     g->steps = r.steps;
     g->sampler = r.sampler;
     g->scheduler = r.scheduler;
+    g->shift_terminal = r.shift_terminal;
     g->seed = r.seed;
     g->priority = r.priority;
     g->previews = r.previews;
@@ -838,7 +868,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             rw = f.w;
             rh = f.h;
             if (info.ref_short_max > 0) {
-                short_edge_dims(f.w, f.h, info.ref_short_min, info.ref_short_max, rm, &rw, &rh);
+                if (!short_edge_dims(f.w, f.h, info.ref_short_min, info.ref_short_max, rm, &rw, &rh))
+                    return error_response(err_bad("image", "scaled reference picture exceeds the "
+                                                           "server's size limit"), req.peer);
             } else if (area > (double)info.ref_area) {
                 const double k = std::sqrt((double)info.ref_area / area);
                 rw = std::max<int32_t>(1, (int32_t)(f.w * k));
@@ -854,6 +886,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             if (cw != rs.w || ch != rs.h) rs = crop_centre(rs, cw, ch, info.ref_crop_top_left);
         } else {
             dims_for((double)info.ref_area, (double)f.w / (double)f.h, mult, &rw, &rh);
+            if (!ref_dims_ok(rw, rh))
+                return error_response(err_bad("image", "scaled reference picture exceeds the "
+                                                       "server's size limit"), req.peer);
             mm::resize_lanczos_rgba(f, rw, rh, &rs);
         }
         g->refs.push_back(to_pixels(rs, pch));
@@ -867,7 +902,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
             mm::composite_white(ground, &rgb);
         } else if (info.vit_short_max > 0) {
             int32_t vw = 0, vh = 0;
-            short_edge_dims(f.w, f.h, info.vit_short_min, info.vit_short_max, mult, &vw, &vh);
+            if (!short_edge_dims(f.w, f.h, info.vit_short_min, info.vit_short_max, mult, &vw, &vh))
+                return error_response(err_bad("image", "scaled reference picture exceeds the "
+                                                       "server's size limit"), req.peer);
             mm::FrameRGBA vrs;
             if (vw != f.w || vh != f.h) mm::resize_lanczos_rgba(f, vw, vh, &vrs);
             else vrs = f;
@@ -875,6 +912,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         } else if (info.vit_ref_area > 0) {
             int32_t vw = 0, vh = 0;
             dims_for((double)info.vit_ref_area, (double)f.w / (double)f.h, mult, &vw, &vh);
+            if (!ref_dims_ok(vw, vh))
+                return error_response(err_bad("image", "scaled reference picture exceeds the "
+                                                       "server's size limit"), req.peer);
             mm::FrameRGBA vrs;
             mm::resize_lanczos_rgba(f, vw, vh, &vrs);
             mm::composite_white(vrs, &rgb);
@@ -888,37 +928,47 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
                                   req.peer);
         items.push_back(std::move(it));
     }
-    /* Repainting: the first picture at the output size, and per latent token the mean of its
-     * ls x ls pixels' repaint weights (repaint_weights). Those are repainted, the rest kept. */
+    /* Repainting: the first picture at the generation canvas size (gw x gh), and per latent token
+     * the mean of its ls x ls pixels' repaint weights (repaint_weights). Paste-back uses the
+     * output size (r.w x r.h, or the full uncut picture under mask_crop). */
     std::vector<uint8_t> paint_px, src_px;
     if (r.has_mask) {
-        mm::FrameRGBA src, msk;
-        mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src);
-        mm::resize_lanczos_rgba(r.mask, r.w, r.h, &msk);
+        mm::FrameRGBA g_src, g_msk;
+        mm::resize_lanczos_rgba(r.images[0], gw, gh, &g_src);
+        mm::resize_lanczos_rgba(r.mask, gw, gh, &g_msk);
         g->inpaint = true;
-        g->inp_src = to_pixels(src, pch);
-        const int32_t lw = r.w / (int32_t)ls, lh = r.h / (int32_t)ls;
+        g->inp_src = to_pixels(g_src, pch);
+        const int32_t lw = gw / (int32_t)ls, lh = gh / (int32_t)ls;
         g->inp_mask.assign((size_t)lw * lh, 0.0f);
-        paint_px = repaint_weights(msk, (int32_t)std::lround((double)r.mask_feather * r.w /
-                                                              r.mask.w));
-        for (int32_t y = 0; y < r.h; ++y)
-            for (int32_t x = 0; x < r.w; ++x)
+        std::vector<uint8_t> g_paint =
+            repaint_weights(g_msk, (int32_t)std::lround((double)r.mask_feather * gw / r.mask.w));
+        for (int32_t y = 0; y < gh; ++y)
+            for (int32_t x = 0; x < gw; ++x)
                 g->inp_mask[(size_t)(y / ls) * lw + x / ls] +=
-                    paint_px[(size_t)y * r.w + x] / 255.0f;
+                    g_paint[(size_t)y * gw + x] / 255.0f;
         for (float& m : g->inp_mask) m /= (float)(ls * ls);
-        src_px = std::move(src.rgba);
-        /* Cropped, the paste-back is into the whole picture, at its own size. */
         if (r.mask_crop) {
+            /* Cropped, the paste-back is into the whole picture, at its own size. */
             paint_px = repaint_weights(r.full_mask, (int32_t)r.mask_feather);
-            src_px = r.full.rgba;
+            src_px = std::move(r.full.rgba);
+        } else if (gw == r.w && gh == r.h) {
+            paint_px = std::move(g_paint);
+            src_px = std::move(g_src.rgba);
+        } else {
+            mm::FrameRGBA o_src, o_msk;
+            mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &o_src);
+            mm::resize_lanczos_rgba(r.mask, r.w, r.h, &o_msk);
+            paint_px = repaint_weights(o_msk, (int32_t)std::lround((double)r.mask_feather * r.w /
+                                                                   r.mask.w));
+            src_px = std::move(o_src.rgba);
         }
     } else if (r.strength < 1.0) {
         /* No mask: the whole picture is the start, nothing pasted back. */
         mm::FrameRGBA src;
-        mm::resize_lanczos_rgba(r.images[0], r.w, r.h, &src);
+        mm::resize_lanczos_rgba(r.images[0], gw, gh, &src);
         g->inpaint = true;
         g->inp_src = to_pixels(src, pch);
-        g->inp_mask.assign((size_t)(r.w / ls) * (r.h / ls), 1.0f);
+        g->inp_mask.assign((size_t)(gw / ls) * (gh / ls), 1.0f);
     }
 
     /* `cut`: the tokens the model's max_text_tokens drops from the end of the prompt. */
@@ -1022,8 +1072,18 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
          * generator cuts again at submit, for a request that does not come through here). */
         if (info.max_text_tokens > 0 &&
             (int64_t)out->tokens.size() - out->n_drop > info.max_text_tokens) {
-            *cut = (int64_t)out->tokens.size() - out->n_drop - info.max_text_tokens;
-            out->tokens.resize((size_t)out->n_drop + (size_t)info.max_text_tokens);
+            const size_t keep = (size_t)out->n_drop + (size_t)info.max_text_tokens;
+            if (out->media) {
+                for (const mm::Placed& pl : out->media->items) {
+                    if ((size_t)pl.tok + pl.item->expand.size() > keep) {
+                        *err = err_bad(field, "the prompt with its pictures exceeds this model's "
+                                              "text token limit");
+                        return RAD_E_INVAL;
+                    }
+                }
+            }
+            *cut = (int64_t)out->tokens.size() - (int64_t)keep;
+            out->tokens.resize(keep);
         }
         if (info.aux_tokens) {
             if (deps_.images->encode_aux(prompt, &out->aux) < 0) {
@@ -1042,6 +1102,11 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         /* A prompt read in windows: runs of at most chunk_tokens after the prefix, each between
          * its markers and padded to the window. */
         if (info.chunk_tokens > 0) {
+            if (out->media && !out->media->items.empty()) {
+                *err = err_internal("chunked text conditioning cannot be combined with inline "
+                                    "media tokens");
+                return RAD_E_STATE;
+            }
             const size_t W = (size_t)info.chunk_tokens;
             std::vector<int32_t> win(out->tokens.begin(), out->tokens.begin() + out->n_drop);
             const size_t n_body = out->tokens.size() - (size_t)out->n_drop;
@@ -1160,9 +1225,17 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     const bool flatten = r.format == "jpeg" || r.background == "opaque";
     const std::string fmt = r.format;
     const int32_t comp = r.compression;
-    auto encode = [fmt, comp, paint_px, src_px, flatten, outfill, crop = r.crop, out_w, out_h,
-                   outfill_source = std::move(outfill_source)](gen::Image& im, std::string* b64,
-                                                        std::string* why) -> int {
+    struct PostPx {
+        std::vector<uint8_t> paint_px, src_px;
+        mm::Frame outfill_source;
+    };
+    auto post = std::make_shared<PostPx>(PostPx{ std::move(paint_px), std::move(src_px),
+                                                 std::move(outfill_source) });
+    auto encode = [fmt, comp, post = std::move(post), flatten, outfill, crop = r.crop, out_w,
+                   out_h](gen::Image& im, std::string* b64, std::string* why) -> int {
+        const std::vector<uint8_t>& paint_px = post->paint_px;
+        const std::vector<uint8_t>& src_px = post->src_px;
+        const mm::Frame& outfill_source = post->outfill_source;
         const size_t ch = (size_t)im.ch;
         if (crop.w) {
             /* The window at its own size, into the picture's pixels. */
@@ -1212,7 +1285,7 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
         if (ch == 3) {
             s = mm::encode_image(px.data(), im.w, im.h, 3, fmt, comp, &file, why);
         } else if (flatten) {
-            const std::vector<uint8_t> rgb = on_white(px, im.w, im.h);
+            const std::vector<uint8_t> rgb = on_white(std::move(px), im.w, im.h);
             s = mm::encode_image(rgb.data(), im.w, im.h, 3, fmt, comp, &file, why);
         } else {
             s = mm::encode_image(px.data(), im.w, im.h, 4, fmt, comp, &file, why);
@@ -1333,8 +1406,9 @@ HttpResponse Server::handle_images(const HttpRequest& req, bool edit) {
     auto released = std::make_shared<bool>(false);
     const std::string quality = r.quality;
     auto closed = req.closed;
-    res.next = [this, ticket, kind, encode, created, size_s, bg_out, fmt, quality, usage, truncated,
-                log_stages, finished, released, pending, loras, closed](std::string& chunk) mutable -> bool {
+    res.next = [this, ticket, kind, encode = std::move(encode), created, size_s, bg_out, fmt,
+                quality, usage, truncated, log_stages, finished, released, pending, loras,
+                closed](std::string& chunk) mutable -> bool {
         if (*finished) return false;
         if (pending->g) {
             chunk.clear();

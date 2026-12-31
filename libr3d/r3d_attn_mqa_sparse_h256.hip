@@ -78,7 +78,11 @@ constexpr int kPart      = kD + 4;          /* floats a partial: O[256], m, l, p
 static_assert(kItems % kThreads == 0, "whole load items a thread");
 
 typedef short  v16s_t __attribute__((ext_vector_type(16)));
+#if defined(RAD_HIP_STRICT_BUILTINS)
+typedef short  v16bf_t __attribute__((ext_vector_type(16)));
+#else
 typedef __bf16 v16bf_t __attribute__((ext_vector_type(16)));
+#endif
 typedef float  v8f_t  __attribute__((ext_vector_type(8)));
 
 struct Meta {

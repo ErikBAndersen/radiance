@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -1741,6 +1742,441 @@ TEST(unigram_and_wordpiece_do_not_emit_control_or_byte_tokens_when_parse_special
         CHECK_EQ(std::count(ids.begin(), ids.end(), 3), 0);
         CHECK(ids == (std::vector<int32_t>{ 1, 2 }));
     }
+}
+
+TEST(detokenizer_defer_stops_until_preserves_stop_floor_across_tokens) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.tokens = { "EN", "D", "</think>", "END</think>EN", "x</think>", "STOP", "a", "END" };
+    vb.types.assign(vb.tokens.size(), (uint8_t)RAD_TT_NORMAL);
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+
+    /* 1. Inside reasoning (!armed_), stop prefixes are not withheld and stop strings do not fire. */
+    {
+        Detokenizer d(v, { "END" });
+        d.defer_stops_until("</think>");
+        CHECK_EQ(d.push(0), std::string("EN"));
+        CHECK_EQ(d.push(1), std::string("D"));
+        CHECK(!d.stopped());
+        CHECK_EQ(d.push(2), std::string("</think>"));
+        CHECK(!d.stopped());
+        /* After arming, "EN" is held as a prefix of "END", and "D" triggers the stop. */
+        CHECK_EQ(d.push(0), std::string());
+        CHECK_EQ(d.push(1), std::string());
+        CHECK(d.stopped());
+        CHECK_EQ(d.stop_hit(), std::string("END"));
+    }
+
+    /* 2. A single token carrying "END" before </think> and "EN" after </think> does not fire on
+     * the pre-marker "END", holds the post-marker "EN", and fires cleanly on the next "D". */
+    {
+        Detokenizer d(v, { "END" });
+        d.defer_stops_until("</think>");
+        CHECK_EQ(d.push(3), std::string("END</think>"));
+        CHECK(!d.stopped());
+        CHECK_EQ(d.push(1), std::string());
+        CHECK(d.stopped());
+        CHECK_EQ(d.stop_hit(), std::string("END"));
+    }
+
+    /* 3. A stop string starting inside </think> does not match across the marker boundary. */
+    {
+        Detokenizer d(v, { "</think>STOP" });
+        d.defer_stops_until("</think>");
+        CHECK_EQ(d.push(4), std::string("x</think>"));
+        CHECK(!d.stopped());
+        CHECK_EQ(d.push(5), std::string("STOP"));
+        CHECK(!d.stopped());
+        CHECK_EQ(d.flush(), std::string());
+    }
+}
+
+TEST(digit_groups3_distinguishes_nd_from_pn) {
+    /* \d variant must set flags=1 and group only Unicode Nd (not No like U+00B2 '²'). */
+    const std::string js_d = R"JSON({
+      "pre_tokenizer": {
+        "type": "Split",
+        "pattern": { "Regex": "\\d{1,3}(?=(?:\\d{3})*(?!\\d))|[^\\d\\s]+" },
+        "behavior": "Isolated",
+        "invert": false
+      },
+      "model": { "type": "BPE", "vocab": {
+        "1":0,"2":1,"3":2,"4":3,"234":4,"\u00b2":5,"\u00b2\u00b2":6,"\u00b2\u00b2\u00b2":7,
+        "\u00b2\u00b2\u00b2\u00b2":8,"a":9,"23":10
+      }, "merges": [
+        "2 3", "23 4", "\u00b2 \u00b2", "\u00b2\u00b2 \u00b2", "\u00b2\u00b2 \u00b2\u00b2"
+      ] }
+    })JSON";
+    VocabBuild vb_d;
+    REQUIRE_EQ(parse_tokenizer_json_buf(js_d, "d3_nd.json", vb_d), RAD_OK);
+    REQUIRE_EQ(vb_d.steps.size(), (size_t)1);
+    CHECK_EQ(vb_d.steps[0].kind, (uint32_t)RAD_PRE_DIGIT_GROUPS3);
+    CHECK_EQ(vb_d.steps[0].flags, (uint32_t)1);
+    auto vd = load(std::move(vb_d));
+    REQUIRE(vd != nullptr);
+    Tokenizer td;
+    CHECK_OK(td.init(vd));
+    std::vector<int32_t> ids;
+    CHECK_OK(td.encode("1234", ids, false, false));
+    CHECK(ids == (std::vector<int32_t>{ 0, 4 }));
+    ids.clear();
+    CHECK_OK(td.encode("\xc2\xb2\xc2\xb2\xc2\xb2\xc2\xb2", ids, false, false));
+    CHECK(ids == (std::vector<int32_t>{ 8 }));   /* whole 4x U+00B2, NOT split 1+3 */
+
+    /* \p{N} variant sets flags=0 and DOES split U+00B2 runs into 1+3. */
+    const std::string js_pn = R"JSON({
+      "pre_tokenizer": {
+        "type": "Split",
+        "pattern": { "Regex": "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|[^\\p{N}\\s]+" },
+        "behavior": "Isolated",
+        "invert": false
+      },
+      "model": { "type": "BPE", "vocab": {
+        "1":0,"2":1,"3":2,"4":3,"234":4,"\u00b2":5,"\u00b2\u00b2":6,"\u00b2\u00b2\u00b2":7,
+        "\u00b2\u00b2\u00b2\u00b2":8,"a":9,"23":10
+      }, "merges": [
+        "2 3", "23 4", "\u00b2 \u00b2", "\u00b2\u00b2 \u00b2", "\u00b2\u00b2 \u00b2\u00b2"
+      ] }
+    })JSON";
+    VocabBuild vb_pn;
+    REQUIRE_EQ(parse_tokenizer_json_buf(js_pn, "d3_pn.json", vb_pn), RAD_OK);
+    REQUIRE_EQ(vb_pn.steps.size(), (size_t)1);
+    CHECK_EQ(vb_pn.steps[0].kind, (uint32_t)RAD_PRE_DIGIT_GROUPS3);
+    CHECK_EQ(vb_pn.steps[0].flags, (uint32_t)0);
+    auto vpn = load(std::move(vb_pn));
+    REQUIRE(vpn != nullptr);
+    Tokenizer tpn;
+    CHECK_OK(tpn.init(vpn));
+    ids.clear();
+    CHECK_OK(tpn.encode("\xc2\xb2\xc2\xb2\xc2\xb2\xc2\xb2", ids, false, false));
+    CHECK(ids == (std::vector<int32_t>{ 5, 7 }));
+
+    /* Unknown flags on RAD_PRE_DIGIT_GROUPS3 are refused at load. */
+    VocabBuild bad;
+    bad.kind = RAD_TOK_BPE;
+    bad.tokens = { "a" };
+    VocabStep st;
+    st.kind = RAD_PRE_DIGIT_GROUPS3;
+    st.arg0 = "a";
+    st.flags = 2;
+    bad.steps.push_back(st);
+    Vocab vbad;
+    CHECK_EQ(vbad.load(std::move(bad)), RAD_E_UNSUPPORTED);
+}
+
+TEST(unigram_rejects_non_finite_scores) {
+    for (float bad_score : { NAN, INFINITY, -INFINITY }) {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_UNIGRAM;
+        vb.tokens = { "<unk>", "a" };
+        vb.scores = { 0.0f, bad_score };
+        vb.unk = 0;
+        Vocab v;
+        CHECK_EQ(v.load(std::move(vb)), RAD_E_FORMAT);
+    }
+}
+
+TEST(encode_no_special_spans_preserves_normalized_control_tokens_outside_spans) {
+    /* Lowercase normalizer + normalized control token "<|s|>": a user span inside the same
+     * segment blocks "<|S|>" inside the span while keeping "<|S|>" outside it as control. */
+    const std::string js = R"JSON({
+      "normalizer": { "type": "Lowercase" },
+      "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": false },
+      "model": { "type": "BPE", "vocab": {
+        "u":0,"s":1,"e":2,"r":3,"<":4,"|":5,">":6,"Ġ":7,"o":8,"k":9,"<|s|>":10
+      }, "merges": [] },
+      "added_tokens": [
+        { "id": 10, "content": "<|s|>", "special": true, "normalized": true }
+      ]
+    })JSON";
+    auto v = from_json(js.c_str());
+    REQUIRE(v != nullptr);
+    Tokenizer t;
+    CHECK_OK(t.init(v));
+
+    const std::string text = "user <|S|> ok <|S|>";
+    std::vector<int32_t> ids;
+    CHECK_OK(t.encode_no_special_spans(text, ids, false, { { 0, 10 } }));
+    CHECK_EQ(std::count(ids.begin(), ids.end(), 10), 1);
+    REQUIRE(!ids.empty());
+    CHECK_EQ(ids.back(), 10);
+
+    /* Deletion normalizer: user text "X" deleted strictly inside "<|s|>" suppresses the forged
+     * control token, while deleted "X" adjacent to a real "<|s|>" preserves the real one. */
+    const std::string js_del = R"JSON({
+      "normalizer": { "type": "Replace", "pattern": { "String": "X" }, "content": "" },
+      "pre_tokenizer": { "type": "ByteLevel", "add_prefix_space": false, "use_regex": false },
+      "model": { "type": "BPE", "vocab": {
+        "<":0,"|":1,"s":2,">":3,"a":4,"<|s|>":5
+      }, "merges": [] },
+      "added_tokens": [
+        { "id": 5, "content": "<|s|>", "special": true, "normalized": true }
+      ]
+    })JSON";
+    auto vd = from_json(js_del.c_str());
+    REQUIRE(vd != nullptr);
+    Tokenizer td;
+    CHECK_OK(td.init(vd));
+
+    ids.clear();
+    CHECK_OK(td.encode_no_special_spans("<|Xs|>", ids, false, { { 2, 3 } }));
+    CHECK_EQ(std::count(ids.begin(), ids.end(), 5), 0);
+
+    ids.clear();
+    CHECK_OK(td.encode_no_special_spans("X<|s|>", ids, false, { { 0, 1 } }));
+    CHECK(ids == (std::vector<int32_t>{ 5 }));
+}
+
+TEST(tok_table_rejects_negative_id_and_handles_empty_key) {
+    TokTable tt;
+    CHECK(!tt.insert("a", -1));
+    CHECK_EQ(tt.find("a"), -1);
+    CHECK(tt.insert(std::string_view{}, 0));
+    CHECK_EQ(tt.find(std::string_view{}), 0);
+    CHECK(!tt.insert("", 5));
+    CHECK_EQ(tt.find(""), 0);
+}
+
+TEST(drop_named_eog_drops_known_control_and_keeps_header_eos) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.tokens = { "a", "<eos>", "<|end|>", "<|extra|>" };
+    vb.types = { RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_CONTROL, RAD_TT_CONTROL };
+    vb.eos = 1;
+    vb.eos_ids = { 3 };
+    auto v = std::make_shared<Vocab>();
+    CHECK_OK(v->load(std::move(vb)));
+    CHECK(v->is_eog(1));
+    CHECK(v->is_eog(2));
+    CHECK(v->is_eog(3));
+    const std::vector<int32_t> dropped = v->drop_named_eog({ 1, 2, 3 });
+    CHECK(dropped == (std::vector<int32_t>{ 2, 3 }));
+    CHECK(v->is_eog(1));
+    CHECK(!v->is_eog(2));
+    CHECK(!v->is_eog(3));
+}
+
+TEST(vocab_find_merge_rank_special_matcher_and_unigram_trie_equivalence) {
+    /* 1. Vocab::find / merge_rank backed by TokTable / MergeTable (including defer_bytelevel). */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.tokens = { "a", "b", "ab", "a", "" };
+        vb.types.assign(vb.tokens.size(), (uint8_t)RAD_TT_NORMAL);
+        vb.merges = { { 0, 1 }, { 0, 1 } };
+        vb.steps = { simple_step(RAD_PRE_BYTELEVEL) };
+        Vocab v;
+        CHECK_EQ(v.find("a"), -1);
+        CHECK_EQ(v.merge_rank("a", "b"), -1);
+        CHECK_OK(v.load(std::move(vb)));
+        CHECK_EQ(v.find("a"), 0);       /* lowest id wins duplicate */
+        CHECK_EQ(v.find("ab"), 2);
+        CHECK_EQ(v.find(""), 4);
+        CHECK_EQ(v.find("nope"), -1);
+        CHECK_EQ(v.merge_rank("a", "b"), 0);   /* lowest rank wins duplicate */
+        CHECK_EQ(v.merge_rank("b", "a"), -1);
+    }
+
+    /* 2. SpecialMatcher Aho-Corasick + bitset interval resolver vs brute-force priority oracle
+     * on overlapping multi-lead-byte control and user-defined tokens. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_BPE;
+        vb.tokens = {
+            "a", "b", "c", "d", " ", "<", "|", "i", "m", "_", "s", "t", "r", ">",
+            "    ", "   ", "  ", "<|im_start|>", "<|im", "im_start", "abc", "bcd", "cd",
+        };
+        vb.types.assign(vb.tokens.size(), (uint8_t)RAD_TT_NORMAL);
+        for (size_t i = 14; i < 17; ++i) vb.types[i] = RAD_TT_USER_DEFINED;
+        for (size_t i = 17; i < vb.tokens.size(); ++i) vb.types[i] = RAD_TT_CONTROL;
+        auto v = load(std::move(vb));
+        REQUIRE(v != nullptr);
+        Tokenizer t;
+        CHECK_OK(t.init(v));
+        t.set_segment_cache(false);
+
+        const std::vector<std::string> inputs = {
+            "     <|im_start|>  <|im_start  abcd  bcd  abc<|im|>",
+            "          ",
+            "abcdabcd<|im_start|><|im_start|>",
+            "a b  c   d    <|im",
+        };
+        auto brute_special_split = [&](std::string_view s, bool parse_special,
+                                       const std::vector<std::pair<size_t, size_t>>* no_sp) {
+            struct Pick { size_t b, e; int32_t id; };
+            std::vector<int32_t> prio = v->special_ids();
+            std::vector<bool> taken(s.size(), false);
+            std::vector<Pick> picks;
+            for (int32_t id : prio) {
+                const bool ctrl = v->type(id) == RAD_TT_CONTROL || v->type(id) == RAD_TT_UNKNOWN;
+                if (!parse_special && ctrl) continue;
+                const std::string& tok = v->text(id);
+                for (size_t pos = s.find(tok); pos != std::string_view::npos;
+                     pos = s.find(tok, pos + 1)) {
+                    if (no_sp && ctrl) {
+                        bool ov = false;
+                        for (const auto& sp : *no_sp)
+                            if (sp.first < pos + tok.size() && pos < sp.second) ov = true;
+                        if (ov) continue;
+                    }
+                    bool free = true;
+                    for (size_t k = pos; k < pos + tok.size(); ++k)
+                        if (taken[k]) { free = false; break; }
+                    if (!free) continue;
+                    for (size_t k = pos; k < pos + tok.size(); ++k) taken[k] = true;
+                    picks.push_back({ pos, pos + tok.size(), id });
+                }
+            }
+            std::sort(picks.begin(), picks.end(),
+                      [](const Pick& x, const Pick& y) { return x.b < y.b; });
+            std::vector<int32_t> expected;
+            size_t cur = 0;
+            auto emit_plain = [&](std::string_view plain) {
+                for (char ch : plain) expected.push_back(v->find(std::string_view(&ch, 1)));
+            };
+            for (const Pick& pk : picks) {
+                if (pk.b > cur) emit_plain(s.substr(cur, pk.b - cur));
+                expected.push_back(pk.id);
+                cur = pk.e;
+            }
+            if (cur < s.size()) emit_plain(s.substr(cur));
+            return expected;
+        };
+
+        for (const std::string& s : inputs) {
+            for (bool ps : { true, false }) {
+                std::vector<int32_t> got;
+                CHECK_OK(t.encode(s, got, false, ps));
+                CHECK(got == brute_special_split(s, ps, nullptr));
+            }
+            const std::vector<std::pair<size_t, size_t>> ns = { { 4, 18 } };
+            std::vector<int32_t> got;
+            CHECK_OK(t.encode_no_special_spans(s, got, false, ns));
+            CHECK(got == brute_special_split(s, true, &ns));
+        }
+    }
+
+    /* 3. Unigram prefix trie equivalence against tokref::encode on UTF-8, user-defined pieces,
+     * and unknown spans, plus control-shadowed duplicate spelling check. */
+    {
+        VocabBuild vb;
+        vb.kind = RAD_TOK_UNIGRAM;
+        vb.tokens = {
+            "<unk>", "a", "b", "c", "ab", "bc", "abc", "\xe2\x98\x83", "<|u|>",
+            " ", "ab c", "a b",
+        };
+        vb.types = {
+            RAD_TT_UNKNOWN, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL,
+            RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_USER_DEFINED,
+            RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_NORMAL,
+        };
+        vb.scores = {
+            0.0f, -2.0f, -2.0f, -2.0f, -0.5f, -1.5f, -0.8f, -1.0f, 0.0f,
+            -2.5f, -0.5f, -0.4f,
+        };
+        vb.unk = 0;
+        auto v = load(std::move(vb));
+        REQUIRE(v != nullptr);
+        Tokenizer t;
+        CHECK_OK(t.init(v));
+        t.set_segment_cache(false);
+
+        for (const std::string& s : {
+                 std::string("abc ab bc a b ab c \xe2\x98\x83 <|u|> xyz"),
+                 std::string("abababc"),
+                 std::string("ab"),
+             }) {
+            std::vector<int32_t> got, ref;
+            CHECK_OK(t.encode(s, got, false, false));
+            CHECK_OK(tokref::encode(*v, s, ref, false, false));
+            CHECK(got == ref);
+        }
+
+        /* Duplicate spelling where a lower-id CONTROL token shadows a higher-id NORMAL token
+         * must stay excluded from the trie, matching lowest-id lookup semantics. */
+        VocabBuild dup;
+        dup.kind = RAD_TOK_UNIGRAM;
+        dup.tokens = { "<unk>", "a", "b", "ab", "ab" };
+        dup.types  = { RAD_TT_UNKNOWN, RAD_TT_NORMAL, RAD_TT_NORMAL, RAD_TT_CONTROL, RAD_TT_NORMAL };
+        dup.scores = { 0.0f, -2.0f, -2.0f, 0.0f, -0.1f };
+        dup.unk = 0;
+        auto vd = load(std::move(dup));
+        REQUIRE(vd != nullptr);
+        Tokenizer td;
+        CHECK_OK(td.init(vd));
+        std::vector<int32_t> got;
+        CHECK_OK(td.encode("ab", got, false, false));
+        CHECK(got == (std::vector<int32_t>{ 1, 2 }));
+    }
+}
+
+TEST(detokenizer_long_stop_prefix_scan_is_linear_and_bounds_deferred_buffer) {
+    VocabBuild vb;
+    vb.kind = RAD_TOK_BPE;
+    vb.tokens = { "a", "b", "c", "X", "<", ">" };
+    vb.types.assign(vb.tokens.size(), (uint8_t)RAD_TT_NORMAL);
+    auto v = load(std::move(vb));
+    REQUIRE(v != nullptr);
+
+    /* 32 near-identical 2048-byte stop strings differing only at the last byte. */
+    std::vector<std::string> stops;
+    for (int i = 0; i < 32; ++i) {
+        std::string s(2047, 'a');
+        s.push_back((char)('0' + (i % 10)));
+        stops.push_back(std::move(s));
+    }
+    Detokenizer d(v, stops);
+    std::string out;
+    const uint64_t t0 = rad_mono_ns();
+    for (int i = 0; i < 2047; ++i) out += d.push(0);   /* 'a' */
+    out += d.push(2);                                  /* 'c' breaks all prefixes */
+    out += d.flush();
+    const uint64_t dt_ms = (rad_mono_ns() - t0) / 1000000ull;
+    CHECK(!d.stopped());
+    CHECK_EQ(out.size(), 2048u);
+    CHECK_EQ(out.back(), 'c');
+    CHECK(dt_ms < 2000ull);
+
+    /* Deferred stop matching arms after "<>", stops on "X", and clears rolling buffer. */
+    Detokenizer d2(v, { "X" });
+    d2.defer_stops_until("<>");
+    std::string out2;
+    out2 += d2.push(3);   /* 'X' before closer: emitted */
+    out2 += d2.push(4);   /* '<' */
+    out2 += d2.push(5);   /* '>' arms stops */
+    CHECK(d2.text().empty());
+    out2 += d2.push(0);   /* 'a' */
+    out2 += d2.push(3);   /* 'X' after closer: stops */
+    out2 += d2.flush();
+    CHECK(d2.stopped());
+    CHECK_EQ(out2, "X<>a");
+}
+
+TEST(tokenizer_json_rejects_sparse_ids_and_deep_sequences) {
+    VocabBuild vb;
+    /* Sparse high id far exceeding vocab entry count is refused. */
+    const std::string sparse = R"({"model":{"type":"BPE","vocab":{"a":500000},"merges":[]}})";
+    CHECK_EQ(parse_tokenizer_json_buf(sparse, "sparse.json", vb), RAD_E_FORMAT);
+
+    /* Deeply nested normalizer Sequence (> 32 levels) is refused. */
+    std::string deep = R"({"type":"NFC"})";
+    for (int i = 0; i < 40; ++i)
+        deep = R"({"type":"Sequence","normalizers":[)" + deep + "]}";
+    const std::string deep_doc =
+        R"({"normalizer":)" + deep + R"(,"model":{"type":"BPE","vocab":{"a":0},"merges":[]}})";
+    CHECK_EQ(parse_tokenizer_json_buf(deep_doc, "deep.json", vb), RAD_E_FORMAT);
+
+    /* Normalizer Sequence with > 64 steps is refused. */
+    std::string wide = R"({"type":"Sequence","normalizers":[)";
+    for (int i = 0; i < 70; ++i) {
+        if (i) wide += ",";
+        wide += R"({"type":"NFC"})";
+    }
+    wide += "]}";
+    const std::string wide_doc =
+        R"({"normalizer":)" + wide + R"(,"model":{"type":"BPE","vocab":{"a":0},"merges":[]}})";
+    CHECK_EQ(parse_tokenizer_json_buf(wide_doc, "wide.json", vb), RAD_E_FORMAT);
 }
 
 RAD_TEST_MAIN()

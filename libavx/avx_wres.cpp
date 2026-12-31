@@ -13,8 +13,6 @@
 #include "avx_vec.h"
 #include "avx_common.h"
 
-#include <cmath>
-
 using namespace avx;
 
 namespace {

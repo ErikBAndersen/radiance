@@ -22,6 +22,8 @@
  * false with *given true, and the caller stops the start, naming the list. A rank at or past
  * `world` (a shape probe) takes rank 0's run. */
 #pragma once
+#include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
@@ -29,7 +31,7 @@
 
 inline bool rad_expert_split(int64_t n_expert, int world, int rank, int step, const char* list,
                              int64_t* n, int64_t* base, bool* given) {
-    *given = false;
+    if (given) *given = false;
     if (step < 1) step = 1;
     if (rank < 0 || rank >= world) rank = 0;
     if (!list || !*list || world <= 1) {
@@ -37,19 +39,22 @@ inline bool rad_expert_split(int64_t n_expert, int world, int rank, int step, co
         *base = rank * *n;
         return world <= 1 || (n_expert % world == 0 && *n % step == 0);
     }
-    *given = true;
+    if (given) *given = true;
     std::vector<int64_t> v;
-    for (const char* p = list; *p;) {
+    for (const char* p = list;;) {
+        if (*p < '0' || *p > '9') return false;
         char* end = nullptr;
+        errno = 0;
         const long long x = std::strtoll(p, &end, 10);
-        if (end == p) return false;
-        v.push_back(x);
-        if (*end && *end != ',') return false;
-        p = *end == ',' ? end + 1 : end;
+        if (end == p || errno == ERANGE) return false;
+        v.push_back((int64_t)x);
+        if (!*end) break;
+        if (*end != ',') return false;
+        p = end + 1;
     }
     int64_t sum = 0;
     for (int64_t x : v) {
-        if (x < step || x % step) return false;
+        if (x < step || x % step || x > INT64_MAX - sum) return false;
         sum += x;
     }
     if ((int)v.size() != world || sum != n_expert) return false;

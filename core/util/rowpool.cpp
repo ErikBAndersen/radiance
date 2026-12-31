@@ -45,13 +45,16 @@ public:
         struct JoinGuard {
             Pool* self;
             Loop* L;
-            ~JoinGuard() {
-                if (L->max_help == 0) return;
+            bool  joined = false;
+            void join() {
+                if (joined || L->max_help == 0) return;
+                joined = true;
                 std::unique_lock<std::mutex> lk(self->mu_);
                 auto it = std::find(self->q_.begin(), self->q_.end(), L);
                 if (it != self->q_.end()) self->q_.erase(it);
                 self->done_cv_.wait(lk, [&] { return L->help == 0; });
             }
+            ~JoinGuard() { join(); }
         } guard{ this, &L };
         for (int k = 0; k < L.max_help; ++k) work_cv_.notify_one();
         try {
@@ -61,12 +64,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             if (!L.err) L.err = std::current_exception();
         }
-        if (L.max_help > 0) {
-            std::unique_lock<std::mutex> lk(mu_);
-            auto it = std::find(q_.begin(), q_.end(), &L);
-            if (it != q_.end()) q_.erase(it);
-            done_cv_.wait(lk, [&] { return L.help == 0; });
-        }
+        guard.join();
         if (L.err) std::rethrow_exception(L.err);
     }
 

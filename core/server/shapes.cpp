@@ -40,7 +40,6 @@ namespace server {
 
 namespace {
 
-/* The largest picture decoded, as the image endpoints bound theirs. */
 /* Source image pixel cap is shared in media_req.h (kMaxSourcePixels). */
 
 /* A request as the routes read it, and its file's format. */
@@ -77,10 +76,14 @@ int read_ask(const HttpRequest& q, const OaiLimits& lim, const gen::ShapeGenInfo
                                           "inputs) is not served");
             return RAD_E_INVAL;
         }
-    if (b.contains("texture") && b["texture"].is_boolean() && b["texture"].get<bool>()) {
-        *err = err_unsupported("texture", "texturing (Hunyuan3D-Paint) is not served: this "
-                                          "server makes the untextured shape");
-        return RAD_E_INVAL;
+    if (b.contains("texture") && !b["texture"].is_null()) {
+        if (!b["texture"].is_boolean())
+            return bad("texture", "'texture' must be a boolean");
+        if (b["texture"].get<bool>()) {
+            *err = err_unsupported("texture", "texturing (Hunyuan3D-Paint) is not served: this "
+                                              "server makes the untextured shape");
+            return RAD_E_INVAL;
+        }
     }
     if (!b.contains("image") || !b["image"].is_string() || b["image"].get<std::string>().empty())
         return bad("image", "'image' must be the picture as base64");
@@ -162,6 +165,21 @@ int finish_file(gen::ShapeTicket& t, const gen::ShapeGenInfo& info, const std::s
     return gen::shape_export(mesh, type, file, mime, why);
 }
 
+struct ThreadJoiner {
+    std::vector<std::thread> threads;
+    ThreadJoiner() = default;
+    ThreadJoiner(const ThreadJoiner&) = delete;
+    ThreadJoiner& operator=(const ThreadJoiner&) = delete;
+    ThreadJoiner(ThreadJoiner&&) = default;
+    ThreadJoiner& operator=(ThreadJoiner&&) = default;
+    ~ThreadJoiner() { join(); }
+    void join() {
+        for (auto& th : threads)
+            if (th.joinable()) th.join();
+        threads.clear();
+    }
+};
+
 }  /* namespace */
 
 struct Server::ShapeJob {
@@ -169,9 +187,11 @@ struct Server::ShapeJob {
     int64_t     created_at = 0, done_at = 0;
     std::shared_ptr<gen::ShapeTicket> ticket;
     std::thread worker;
-    /* Under Server::shapes_m_ from here on. */
+    /* Under Server::shapes_m_ from here on. Immutable once `finished` is set. */
     bool        finished = false, failed = false;
-    std::string file, message;
+    std::shared_ptr<const std::string> model_b64;
+    std::shared_ptr<const std::string> completed_json;
+    std::string message;
 };
 
 void Server::shape_caps(json& caps, const IShapeGen* gen) {
@@ -228,6 +248,16 @@ void Server::shape_work(std::shared_ptr<ShapeJob> j) {
     std::string file, mime, why;
     const int st = t.finished() ? finish_file(t, info, j->type, &file, &mime, &why)
                                 : RAD_E_CANCELLED;
+    std::shared_ptr<const std::string> completed_json;
+    if (st >= 0) {
+        std::string b64 = base64_encode(file.data(), file.size());
+        std::string().swap(file);
+        json o;
+        o["status"] = "completed";
+        o["type"] = j->type;
+        o["model_base64"] = std::move(b64);
+        completed_json = std::make_shared<const std::string>(json_dump(o));
+    }
     release(1);
     std::lock_guard<std::mutex> lk(shapes_m_);
     j->finished = true;
@@ -236,13 +266,14 @@ void Server::shape_work(std::shared_ptr<ShapeJob> j) {
         j->failed = true;
         j->message = why.empty() ? std::string(rad_strerror(st)) : why;
     } else {
-        j->file = std::move(file);
+        j->completed_json = std::move(completed_json);
     }
     /* A finished shape can be read without this server, which may be gone when its client asks. */
     if (deps_.front)
         deps_.front->keep_job(j->uid, j->done_at + opt_.video_ttl_s, opt_.max_videos,
                               [j](const HttpRequest&) -> HttpResponse {
-            return HttpResponse::json_body(200, json_dump(shape_status(*j)));
+            return HttpResponse::json_body(200, j->completed_json ? *j->completed_json
+                                                                  : json_dump(shape_status(*j)));
         }, "/status/");
 }
 
@@ -260,17 +291,18 @@ json Server::shape_status(const ShapeJob& j) {
     } else {
         o["status"] = "completed";
         o["type"] = j.type;
-        o["model_base64"] = base64_encode(j.file.data(), j.file.size());
+        o["model_base64"] = j.model_b64 ? *j.model_b64 : std::string();
     }
     return o;
 }
 
-void Server::sweep_shapes_locked(int64_t now) {
+std::vector<std::thread> Server::sweep_shapes_locked(int64_t now) {
+    std::vector<std::thread> to_join;
     for (size_t i = 0; i < shapes_.size();) {
         ShapeJob& j = *shapes_[i];
         const bool expired = j.finished && now - j.done_at > opt_.video_ttl_s;
         if (!expired) { ++i; continue; }
-        if (j.worker.joinable()) j.worker.join();
+        if (j.worker.joinable()) to_join.push_back(std::move(j.worker));
         shapes_.erase(shapes_.begin() + (std::ptrdiff_t)i);
     }
     /* Past the cap the oldest finished shapes go first. */
@@ -279,25 +311,25 @@ void Server::sweep_shapes_locked(int64_t now) {
     const size_t cap = (size_t)std::max<int64_t>(opt_.max_videos, 1);
     for (size_t i = 0; done > cap && i < shapes_.size();) {
         if (!shapes_[i]->finished) { ++i; continue; }
-        if (shapes_[i]->worker.joinable()) shapes_[i]->worker.join();
+        if (shapes_[i]->worker.joinable()) to_join.push_back(std::move(shapes_[i]->worker));
         shapes_.erase(shapes_.begin() + (std::ptrdiff_t)i);
         --done;
     }
+    return to_join;
 }
 
 void Server::stop_shapes() {
     std::vector<std::shared_ptr<ShapeJob>> all;
-    std::vector<std::thread> to_join;
+    ThreadJoiner to_join;
     {
         std::lock_guard<std::mutex> lk(shapes_m_);
         all = shapes_;
         for (auto& j : all) {
             j->ticket->cancel.store(true);
-            if (j->worker.joinable()) to_join.push_back(std::move(j->worker));
+            if (j->worker.joinable()) to_join.threads.push_back(std::move(j->worker));
         }
     }
-    for (auto& th : to_join)
-        if (th.joinable()) th.join();
+    to_join.join();
 }
 
 HttpResponse Server::handle_shape_send(const HttpRequest& req) {
@@ -320,9 +352,10 @@ HttpResponse Server::handle_shape_send(const HttpRequest& req) {
         return error_response(st == RAD_E_INVAL ? err_bad("image", why) : err_overloaded(why),
                               req.peer);
     auto model_lease = deps_.front ? deps_.front->hold_active_job(this) : nullptr;
+    ThreadJoiner to_join;
     {
-        std::lock_guard<std::mutex> lk(shapes_m_);
-        sweep_shapes_locked(unix_now());
+        std::unique_lock<std::mutex> lk(shapes_m_);
+        to_join.threads = sweep_shapes_locked(unix_now());
         shapes_.push_back(j);
         if (deps_.background) deps_.background->fetch_add(1);
         try {
@@ -336,10 +369,13 @@ HttpResponse Server::handle_shape_send(const HttpRequest& req) {
             j->ticket->cancel.store(true);
             shapes_.pop_back();
             if (deps_.background) deps_.background->fetch_sub(1);
+            lk.unlock();
+            to_join.join();
             return error_response(err_overloaded(std::string("the job's thread could not be "
                                                              "started: ") + e.what()), req.peer);
         }
     }
+    to_join.join();
     admission.release();   /* the worker owns the admission place now */
     json o;
     o["uid"] = j->uid;
@@ -347,9 +383,10 @@ HttpResponse Server::handle_shape_send(const HttpRequest& req) {
 }
 
 bool Server::holds_shape(const std::string& uid) {
+    const int64_t now = unix_now();
     std::lock_guard<std::mutex> lk(shapes_m_);
     for (const auto& j : shapes_)
-        if (j->uid == uid) return true;
+        if (j->uid == uid && !(j->finished && now - j->done_at > opt_.video_ttl_s)) return true;
     return false;
 }
 
@@ -358,14 +395,44 @@ HttpResponse Server::handle_shape_status(const HttpRequest& req) {
         return error_response(err_not_implemented(
             "/status requires a 3-D shape model; this one does not make shapes"), req.peer);
     const std::string uid = req.param("uid");
-    std::lock_guard<std::mutex> lk(shapes_m_);
-    sweep_shapes_locked(unix_now());
-    for (const auto& j : shapes_) {
-        if (j->uid != uid) continue;
-        return HttpResponse::json_body(200, json_dump(shape_status(*j)));
+    ThreadJoiner to_join;
+    bool found = false;
+    bool finished = false;
+    bool failed = false;
+    std::shared_ptr<gen::ShapeTicket> ticket;
+    std::shared_ptr<const std::string> completed_json;
+    std::string message;
+    {
+        std::lock_guard<std::mutex> lk(shapes_m_);
+        to_join.threads = sweep_shapes_locked(unix_now());
+        for (const auto& j : shapes_) {
+            if (j->uid != uid) continue;
+            found = true;
+            finished = j->finished;
+            failed = j->failed;
+            if (!finished) ticket = j->ticket;
+            else if (failed) message = j->message;
+            else completed_json = j->completed_json;
+            break;
+        }
     }
-    return error_response(err_not_found("uid", "no shape '" + uid + "'; it may have expired"),
-                          req.peer);
+    to_join.join();
+    if (!found)
+        return error_response(err_not_found("uid", "no shape '" + uid + "'; it may have expired"),
+                              req.peer);
+    if (completed_json) return HttpResponse::json_body(200, *completed_json);
+    json o;
+    if (!finished) {
+        o["status"] = "processing";
+        int32_t steps = 0, points = 0;
+        ticket->progress_of(&steps, &points);
+        o["steps_done"] = steps;
+        o["steps"] = ticket->steps;
+    } else {
+        o["status"] = "error";
+        o["message"] = message;
+    }
+    return HttpResponse::json_body(200, json_dump(o));
 }
 
 }  /* namespace server */

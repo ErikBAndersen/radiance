@@ -122,7 +122,7 @@ static __device__ __forceinline__ void mxd_epilogue(
     const int m = tid < M ? tid : M - 1;
     sR[tid] = ABLK ? r4d_mxfp4_carried(As + (size_t)m * as_rs, kb_end) : As[(size_t)m * as_rs];
   }
-  __syncthreads();
+  lds_barrier();
   float sc[DTM];
 #pragma unroll
   for (int i = 0; i < DTM; ++i) sc[i] = sR[i * 16 + col];
@@ -289,7 +289,7 @@ void r4d_gemm_mxfp4a8_decode_kernel(
     load(s_lo);
     store_a(0);                  // the first slab never rescales (s > s_lo below)
   }
-  __syncthreads();
+  lds_barrier();
   for (int s = s_lo; s < s_hi; ++s) {
     const int buf = (s - s_lo) & 1;
     const int k0 = s * DBK;
@@ -331,7 +331,7 @@ void r4d_gemm_mxfp4a8_decode_kernel(
         if ((k1 & 127) == 0 && tid < ROWS) sR[buf ^ 1][tid] = mxd_ratio(ns, np, asrow, k1 >> 7);
       }
     }
-    __syncthreads();
+    lds_barrier();
   }
   const int kb_end = s_hi > s_lo ? (k_hi - 1) >> 7 : 0;
   mxd_epilogue<DTM, DKS, ABLK>(acc, As, as_rs, Wref, P, cnt, C, M, N, ldc, n0, wave, col, kb8, ks,
@@ -455,7 +455,7 @@ void r4d_gemm_mxfp4a8_decode1_kernel(
       if (bnd && tid < ROWS) sR[tid] = mxd_ratio(ns, np, asrow, k0 >> 7);
     }
     store();
-    __syncthreads();
+    lds_barrier();
     if (s + 1 < s_hi) load(s + 1);           // the next slab's loads fly across this slab's WMMAs
     if constexpr (ABLK) {
       if (bnd) mxd_rescale(acc, sR, col);
@@ -479,7 +479,7 @@ void r4d_gemm_mxfp4a8_decode1_kernel(
       for (int i = 0; i < DTM; ++i)
         acc[i] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(wf, af[i], acc[i]);
     }
-    __syncthreads();
+    lds_barrier();
   }
   const int kb_end = s_hi > s_lo ? (k_hi - 1) >> 7 : 0;
   mxd_epilogue<DTM, DKS, ABLK>(acc, As, as_rs, Wref, P, cnt, C, M, N, ldc, n0, wave, col, kb8, ks,

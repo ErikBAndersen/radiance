@@ -305,8 +305,13 @@ int parse_mica_request(const std::string& body, const OaiLimits& lim, const std:
             row.multi = q["multi"].get<bool>();
         }
         if (q.contains("abstain_threshold")) {
+            if (row.multi) {
+                fail(err, path + ".abstain_threshold",
+                     "not supported on a multi-answer choice question");
+                return RAD_E_INVAL;
+            }
             const json& t = q["abstain_threshold"];
-            if (!t.is_number() || t.get<double>() < 0.0 || t.get<double>() > 1.0) {
+            if (!t.is_number() || !(t.get<double>() >= 0.0 && t.get<double>() <= 1.0)) {
                 fail(err, path + ".abstain_threshold", "must be a number in [0, 1]");
                 return RAD_E_INVAL;
             }
@@ -374,13 +379,21 @@ std::vector<std::string> mica_labels(const MicaRow& row) {
 
 std::vector<double> mica_distribution(const MicaRow& row, const std::vector<float>& logits,
                                       const MicaSettings& s) {
-    std::vector<double> v(logits.begin(), logits.end());
-    for (double& x : v) x /= s.temperature;
+    if (logits.empty() || !(s.temperature > 0.0) || !std::isfinite(s.temperature) ||
+        !std::isfinite(s.noul_logit_bias))
+        return {};
+    std::vector<double> v;
+    v.reserve(logits.size());
+    for (float l : logits) {
+        if (!std::isfinite(l)) return {};
+        v.push_back((double)l / s.temperature);
+    }
     if (row.kind == "noul" && s.noul_logit_bias != 0.0 && v.size() == 2) v[1] += s.noul_logit_bias;
     double peak = -INFINITY;
     for (double x : v) peak = std::max(peak, x);
     for (double& x : v) x = std::exp(x - peak);
     const double total = py_sum(v);
+    if (!(total > 0.0) || !std::isfinite(total)) return {};
     for (double& x : v) x /= total;
     return v;
 }

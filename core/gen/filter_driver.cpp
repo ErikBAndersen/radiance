@@ -5,9 +5,9 @@
 
 #include <algorithm>
 #include <chrono>
-#include <climits>
 #include <cmath>
 #include <cstring>
+#include <new>
 
 namespace rad {
 namespace gen {
@@ -208,19 +208,33 @@ int FilterDriver::init(const Program& prog, const std::vector<RankIO>& ranks) {
     if (!in_host_ || !out_host_) {
         RAD_ERR("image filter: no pinned host memory for a tile and its result (%lld + %lld bytes)",
                 (long long)in_bytes_, (long long)(out_n_ * 4));
+        fini();
         return RAD_E_NOMEM;
     }
     dev_.assign(ranks_.size(), nullptr);
     for (size_t r = 0; r < ranks_.size(); ++r) {
-        RAD_TRY(rad_dev_set(ranks_[r].device));
+        const int st = rad_dev_set(ranks_[r].device);
+        if (st < 0) {
+            fini();
+            return st;
+        }
         dev_[r] = rad_dev_alloc(in_bytes_, RAD_MEM_DEVICE);
         if (!dev_[r]) {
             RAD_ERR("image filter: rank %zu has no room for a tile (%lld bytes)", r,
                     (long long)in_bytes_);
+            fini();
             return RAD_E_NOMEM;
         }
     }
-    if (!ranks_.empty()) RAD_TRY(rad_dev_set(ranks_[0].device));
+    if (!ranks_.empty()) {
+        const int st = rad_dev_set(ranks_[0].device);
+        if (st < 0) {
+            fini();
+            return st;
+        }
+    }
+    hann_cache_n_ = 0;
+    hann_cache_.clear();
     out_.assign(ranks_.size(), RadBatch{});
     fout_.assign(ranks_.size(), RadFilterBatch{});
     return RAD_OK;
@@ -262,7 +276,7 @@ int FilterDriver::submit(std::unique_ptr<FilterRequest> r, std::string* why) {
         return no("scale " + std::to_string(r->scale) + " is not one this model serves (" + list +
                   ")");
     }
-    if (r->level >= 0 && r->level >= std::max(info_.levels, 1))
+    if (r->level >= 0 && (info_.levels <= 0 || r->level >= info_.levels))
         return no(info_.levels ? "level must be 0.." + std::to_string(info_.levels - 1)
                                : std::string("this model has no strength levels"));
     if (r->width < 0 || r->height < 0 || (r->width == 0) != (r->height == 0))
@@ -299,6 +313,8 @@ int FilterDriver::submit(std::unique_ptr<FilterRequest> r, std::string* why) {
                       ? filter_grid_hann(p.w, p.h, info_.in_tile(sc), info_.overlap)
                       : filter_grid(p.w, p.h, info_.in_tile(sc), info_.halo);
     }
+    if (j->grid.tiles() <= 0 || j->grid.nx() <= 0 || j->grid.ny() <= 0)
+        return no("invalid filter tile geometry");
     if (j->grid.hann) {
         const int64_t pw_s = (int64_t)j->grid.pw * sc;
         const int64_t ph_s = (int64_t)j->grid.ph * sc;
@@ -326,6 +342,18 @@ void FilterDriver::shutdown(const char* why, int status) {
     closed_why_ = why ? why : "the engine stopped";
     closed_status_ = status;
     for (auto& j : jobs_) j->req->ticket->finish(status, closed_why_);
+    jobs_.clear();
+    pass_ = Pass{};
+    rb_.clear();
+}
+
+void FilterDriver::fail_oom_locked(Job& j, const char* why) {
+    std::vector<uint8_t>().swap(j.out);
+    std::vector<float>().swap(j.acc);
+    std::vector<float>().swap(j.wsum);
+    std::vector<float>().swap(j.whole);
+    j.finished = true;
+    j.req->ticket->finish(RAD_E_NOMEM, why);
 }
 
 int64_t FilterDriver::queued() const {
@@ -340,11 +368,6 @@ int64_t FilterDriver::running() const {
     int64_t n = 0;
     for (const auto& j : jobs_) if (j->started) ++n;
     return n;
-}
-
-void FilterDriver::fail_locked(Job& j, int status, const std::string& why) {
-    j.failed = true;
-    j.req->ticket->finish(status, why);
 }
 
 const RadBatch* FilterDriver::batch_for(int rank) const {
@@ -422,29 +445,34 @@ const RadBatch* FilterDriver::next(int step) {
     for (auto it = jobs_.begin(); it != jobs_.end();) {
         Job& j = **it;
         const bool cancelled = j.req->ticket->cancel.load(std::memory_order_acquire);
-        if (!(j.failed || cancelled || j.finished)) { ++it; continue; }
-        if (cancelled && !j.failed && !j.finished)
+        if (!(cancelled || j.finished)) { ++it; continue; }
+        if (cancelled && !j.finished)
             j.req->ticket->finish(RAD_E_CANCELLED, "the request was cancelled");
         it = jobs_.erase(it);
     }
     if (jobs_.empty()) return nullptr;
     Job& j = *jobs_.front();
-    if (!j.started) {
-        j.started = true;
-        j.req->ticket->t_start_ns = (int64_t)rad_mono_ns();
-        const int64_t sc = j.scale;
-        if (info_.input == RAD_FILTER_INPUT_RESIZE) {
-            /* done() keeps the pass's result whole. */
-        } else if (j.grid.hann) {
-            const size_t n_px = (size_t)((int64_t)j.grid.pw * sc) * (size_t)((int64_t)j.grid.ph * sc);
-            j.acc.assign(n_px * 3, 0.0f);
-            j.wsum.assign(n_px, 0.0f);
-        } else {
-            const size_t n_px = (size_t)((int64_t)j.grid.w * sc) * (size_t)((int64_t)j.grid.h * sc);
-            j.out.assign(n_px * 3, 0);
+    try {
+        if (!j.started) {
+            j.started = true;
+            j.req->ticket->t_start_ns = (int64_t)rad_mono_ns();
+            const int64_t sc = j.scale;
+            if (info_.input == RAD_FILTER_INPUT_RESIZE) {
+                /* done() keeps the pass's result whole. */
+            } else if (j.grid.hann) {
+                const size_t n_px = (size_t)((int64_t)j.grid.pw * sc) * (size_t)((int64_t)j.grid.ph * sc);
+                j.acc.assign(n_px * 3, 0.0f);
+                j.wsum.assign(n_px, 0.0f);
+            } else {
+                const size_t n_px = (size_t)((int64_t)j.grid.w * sc) * (size_t)((int64_t)j.grid.h * sc);
+                j.out.assign(n_px * 3, 0);
+            }
         }
+        return build(j, step);
+    } catch (const std::bad_alloc&) {
+        fail_oom_locked(j, "image filter workspace allocation failed");
+        return nullptr;
     }
-    return build(j, step);
 }
 
 /* A RESIZE filter's result: the pass's tile as 8-bit RGB, or a mask (its range stretched to 0..1
@@ -489,13 +517,13 @@ void FilterDriver::finish_locked(Job& j) {
         return;
     }
     mm::FrameRGBA up;
-    up.w = in.w * s;
-    up.h = in.h * s;
-    up.rgba.resize((size_t)up.w * up.h * 4);
     if (info_.input == RAD_FILTER_INPUT_RESIZE) {
         up = whole_picture(info_, j.whole, in.w, in.h);
         std::vector<float>().swap(j.whole);
     } else if (j.grid.hann) {
+        up.w = in.w * s;
+        up.h = in.h * s;
+        up.rgba.resize((size_t)up.w * up.h * 4);
         /* The weighted mean, cropped to the picture (the padding dropped). */
         const int64_t PW = (int64_t)j.grid.pw * s;
         for (int32_t y = 0; y < up.h; ++y)
@@ -511,6 +539,9 @@ void FilterDriver::finish_locked(Job& j) {
         std::vector<float>().swap(j.acc);
         std::vector<float>().swap(j.wsum);
     } else {
+        up.w = in.w * s;
+        up.h = in.h * s;
+        up.rgba.resize((size_t)up.w * up.h * 4);
         for (size_t i = 0, n = (size_t)up.w * up.h; i < n; ++i) {
             up.rgba[4 * i]     = j.out[3 * i];
             up.rgba[4 * i + 1] = j.out[3 * i + 1];
@@ -550,57 +581,70 @@ int FilterDriver::done() {
     std::lock_guard<std::mutex> lk(mu_);
     Job* jp = nullptr;
     for (auto& j : jobs_) if (j->id == pass_.job) jp = j.get();
-    if (jp && pass_.tile >= 0 && !jp->failed) {
+    if (jp && pass_.tile >= 0) {
         Job& j = *jp;
         const FilterGrid& g = j.grid;
         const int32_t s = j.scale, T = info_.out_tile(s);
         const int32_t tx = (int32_t)(pass_.tile % g.nx()), ty = (int32_t)(pass_.tile / g.nx());
-        if (info_.input == RAD_FILTER_INPUT_RESIZE) {
-            j.whole.assign(out_host_, out_host_ + (size_t)T * T * (info_.mask() ? 1 : 3));
-        } else if (g.hann) {
-            auto window = [&](int32_t n, bool lo, bool hi) {
-                std::vector<float> w((size_t)n);
-                const double pi = 3.14159265358979323846;
-                for (int32_t i = 0; i < n; ++i)
-                    w[(size_t)i] = (float)(0.5 - 0.5 * std::cos(2.0 * pi * i / n));
-                if (lo) for (int32_t i = 0; i < n / 2; ++i) w[(size_t)i] = 1.0f;
-                if (hi) for (int32_t i = n / 2; i < n; ++i) w[(size_t)i] = 1.0f;
-                return w;
-            };
-            const std::vector<float> wy = window(T, ty == 0, ty == g.ny() - 1);
-            const std::vector<float> wx = window(T, tx == 0, tx == g.nx() - 1);
-            const int64_t PW = (int64_t)g.pw * s;
-            const int64_t ox = (int64_t)g.xs[(size_t)tx] * s, oy = (int64_t)g.ys[(size_t)ty] * s;
-            for (int32_t y = 0; y < T; ++y) {
-                const float* src = out_host_ + (size_t)y * T * 3;
-                const size_t row = (size_t)(oy + y) * (size_t)PW + (size_t)ox;
-                for (int32_t x = 0; x < T; ++x) {
-                    const float w = wy[(size_t)y] * wx[(size_t)x];
-                    float* a = j.acc.data() + (row + x) * 3;
-                    /* Each tile clamped before it blends, as the pipeline clamps its decode. */
-                    a[0] += std::clamp(src[3 * x], 0.0f, 1.0f) * w;
-                    a[1] += std::clamp(src[3 * x + 1], 0.0f, 1.0f) * w;
-                    a[2] += std::clamp(src[3 * x + 2], 0.0f, 1.0f) * w;
-                    j.wsum[row + x] += w;
+        try {
+            if (info_.input == RAD_FILTER_INPUT_RESIZE) {
+                j.whole.assign(out_host_, out_host_ + (size_t)T * T * (info_.mask() ? 1 : 3));
+            } else if (g.hann) {
+                auto fill_window = [&](std::vector<float>& w, int32_t n, bool lo, bool hi) {
+                    w.resize((size_t)n);
+                    if (info_.overlap <= 0 || n <= 1) {
+                        std::fill(w.begin(), w.end(), 1.0f);
+                        return;
+                    }
+                    if (hann_cache_n_ != n) {
+                        hann_cache_.resize((size_t)n);
+                        const double pi = 3.14159265358979323846;
+                        for (int32_t i = 0; i < n; ++i)
+                            hann_cache_[(size_t)i] = (float)(0.5 - 0.5 * std::cos(2.0 * pi * i / n));
+                        hann_cache_n_ = n;
+                    }
+                    std::copy(hann_cache_.begin(), hann_cache_.end(), w.begin());
+                    if (lo) for (int32_t i = 0; i < n / 2; ++i) w[(size_t)i] = 1.0f;
+                    if (hi) for (int32_t i = n / 2; i < n; ++i) w[(size_t)i] = 1.0f;
+                };
+                fill_window(hann_wy_, T, ty == 0, ty == g.ny() - 1);
+                fill_window(hann_wx_, T, tx == 0, tx == g.nx() - 1);
+                const int64_t PW = (int64_t)g.pw * s;
+                const int64_t ox = (int64_t)g.xs[(size_t)tx] * s, oy = (int64_t)g.ys[(size_t)ty] * s;
+                for (int32_t y = 0; y < T; ++y) {
+                    const float* src = out_host_ + (size_t)y * T * 3;
+                    const size_t row = (size_t)(oy + y) * (size_t)PW + (size_t)ox;
+                    const float wy = hann_wy_[(size_t)y];
+                    for (int32_t x = 0; x < T; ++x) {
+                        const float w = wy * hann_wx_[(size_t)x];
+                        float* a = j.acc.data() + (row + x) * 3;
+                        /* Each tile clamped before it blends, as the pipeline clamps its decode. */
+                        a[0] += std::clamp(src[3 * x], 0.0f, 1.0f) * w;
+                        a[1] += std::clamp(src[3 * x + 1], 0.0f, 1.0f) * w;
+                        a[2] += std::clamp(src[3 * x + 2], 0.0f, 1.0f) * w;
+                        j.wsum[row + x] += w;
+                    }
+                }
+            } else {
+                const int64_t H = (int64_t)g.halo * s;
+                const int64_t W = (int64_t)g.w * s, Hh = (int64_t)g.h * s, C = (int64_t)g.core * s;
+                const int64_t ox = (int64_t)tx * C, oy = (int64_t)ty * C;
+                const int64_t cw = std::min(C, W - ox), ch = std::min(C, Hh - oy);
+                for (int64_t y = 0; y < ch; ++y) {
+                    const float* src = out_host_ + ((size_t)(H + y) * T + (size_t)H) * 3;
+                    uint8_t* dst = j.out.data() + ((size_t)(oy + y) * (size_t)W + (size_t)ox) * 3;
+                    for (int64_t i = 0; i < cw * 3; ++i) {
+                        const float v = std::clamp(src[i], 0.0f, 1.0f);
+                        dst[i] = (uint8_t)std::lround(v * 255.0f);
+                    }
                 }
             }
-        } else {
-            const int64_t H = (int64_t)g.halo * s;
-            const int64_t W = (int64_t)g.w * s, Hh = (int64_t)g.h * s, C = (int64_t)g.core * s;
-            const int64_t ox = (int64_t)tx * C, oy = (int64_t)ty * C;
-            const int64_t cw = std::min(C, W - ox), ch = std::min(C, Hh - oy);
-            for (int64_t y = 0; y < ch; ++y) {
-                const float* src = out_host_ + ((size_t)(H + y) * T + (size_t)H) * 3;
-                uint8_t* dst = j.out.data() + ((size_t)(oy + y) * (size_t)W + (size_t)ox) * 3;
-                for (int64_t i = 0; i < cw * 3; ++i) {
-                    const float v = std::clamp(src[i], 0.0f, 1.0f);
-                    dst[i] = (uint8_t)std::lround(v * 255.0f);
-                }
-            }
+            ++j.next_tile;
+            j.req->ticket->progress(j.next_tile, g.tiles());
+            if (j.next_tile >= g.tiles()) finish_locked(j);
+        } catch (const std::bad_alloc&) {
+            fail_oom_locked(j, "image filter output allocation failed");
         }
-        ++j.next_tile;
-        j.req->ticket->progress(j.next_tile, g.tiles());
-        if (j.next_tile >= g.tiles()) finish_locked(j);
     }
     pass_ = Pass{};
     rb_.clear();
