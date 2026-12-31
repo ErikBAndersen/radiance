@@ -358,7 +358,7 @@ static __device__ __forceinline__ const T* wpt_at(const unsigned char* base, uns
   return (const T*)(base + (size_t)off);
 }
 
-template <int BITS>
+template <int BITS, bool CUT>
 __global__ __launch_bounds__(256) void r4d_gemm_wpa8i8_prompt_kernel(
     const unsigned char* __restrict__ AT, const unsigned char* __restrict__ AsT, const unsigned char* __restrict__ Wq,
     const unsigned char* __restrict__ Whi, const unsigned char* __restrict__ WsT, __hip_bfloat16* __restrict__ C, int M,
@@ -434,8 +434,9 @@ __global__ __launch_bounds__(256) void r4d_gemm_wpa8i8_prompt_kernel(
   // The last row block is seldom full: a prompt ends anywhere, and a step of several sequences brings
   // 65 to 255 rows. A wave whose rows all lie past M has nothing to store, so it does not multiply. It
   // still stages its share of the weight slab for the others and takes every barrier they take. The
-  // test is the same for the whole wave (wm comes from the wave's number).
-  if (m0 + wm * TM * 16 >= M) {
+  // test is the same for the whole wave (wm comes from the wave's number). A batch without such a wave
+  // takes the kernel without this path, whose K loop the compiler schedules 1 to 2 % faster.
+  if (CUT && m0 + wm * TM * 16 >= M) {
     for (int g = 0; g < nsz; ++g) {
       stage();
       lds_barrier();
@@ -531,9 +532,17 @@ static void wpa8i8_prompt_launch(long a, long ascale, long at, long wq, long whi
   hipLaunchKernelGGL((r4d_wpa8i8_retile_kernel<BITS>), dim3(ab + sb), dim3(256), 0, st, (const unsigned char*)a,
                      (const float*)ascale, (const unsigned char*)wsz, (unsigned char*)at, (float*)ast,
                      (unsigned char*)wst, M, K, N, lda, as_rs, ab);
-  hipLaunchKernelGGL((r4d_gemm_wpa8i8_prompt_kernel<BITS>), dim3((N + 63) / 64, (M + 255) / 256), dim3(256), 0,
-                     st, (const unsigned char*)at, (const unsigned char*)ast, (const unsigned char*)wq,
-                     (const unsigned char*)whi, (const unsigned char*)wst, (__hip_bfloat16*)c, M, K, N, ldc);
+  // A wave holds 64 rows: a last block of 1 to 192 rows leaves whole waves without a row.
+  const int last = M % 256;
+  const auto run = [&](auto kernel) {
+    hipLaunchKernelGGL(kernel, dim3((N + 63) / 64, (M + 255) / 256), dim3(256), 0, st, (const unsigned char*)at,
+                       (const unsigned char*)ast, (const unsigned char*)wq, (const unsigned char*)whi,
+                       (const unsigned char*)wst, (__hip_bfloat16*)c, M, K, N, ldc);
+  };
+  if (last >= 1 && last <= 192)
+    run(r4d_gemm_wpa8i8_prompt_kernel<BITS, true>);
+  else
+    run(r4d_gemm_wpa8i8_prompt_kernel<BITS, false>);
 }
 
 static long long wpa8i8_prompt_bytes(long long M, long long N, long long K) {
