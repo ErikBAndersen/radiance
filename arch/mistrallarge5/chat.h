@@ -12,6 +12,8 @@
  *   * Parallel calls are back to back, each opened by its own [TOOL_CALLS] (parser:285-289); a
  *     call has no close of its own, so the object's closing brace ends it.
  *   * Arguments are one JSON object (ChatArgs::Object, no dialect).
+ *   * [TOOL_CALLS] inside an open ``` fence of the answer is a quoted call and stays content
+ *     (core/text/chatparse.cpp, track_fences).
  *   * No [CALL_ID] in v15 output (mistral_common InstructTokenizerV13 dropped it); the server
  *     makes the ids.
  *

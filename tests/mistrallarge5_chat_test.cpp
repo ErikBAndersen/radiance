@@ -111,6 +111,38 @@ TEST(mistrallarge5_content_before_a_call_and_unclosed_reasoning) {
     CHECK(c.calls.empty());
 }
 
+/* A model asked to show a call writes its native syntax inside a ``` fence. That is content, and no
+ * call; a call after the closed fence is still one. */
+TEST(mistrallarge5_quoted_call_inside_a_code_fence_stays_content) {
+    auto p = parser();
+    REQUIRE(p != nullptr);
+    const std::string call = "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Oslo\"}";
+    const std::string fenced = "A call looks like this:\n```\n" + call + "\n```\nIt asks for the weather.";
+    const ReplyMessage a = reply_parse(*p, fenced);
+    CHECK(a.calls.empty());
+    CHECK_EQ(a.content, fenced);
+    rad_chattest::check_one_byte_stream(*p, fenced, a);
+    /* The same after a reasoning block, with a language name on the fence and two quoted calls. */
+    const std::string two = "```text\n" + call + call + "\n```";
+    const ReplyMessage b = reply_parse(*p, "[THINK]Only show it.[/THINK]" + two);
+    CHECK(b.calls.empty());
+    CHECK_EQ(b.reasoning, std::string("Only show it."));
+    CHECK_EQ(b.content, two);
+    rad_chattest::check_one_byte_stream(*p, "[THINK]Only show it.[/THINK]" + two, b);
+    /* A real call after the closed fence. */
+    const std::string then_real = fenced + "\n[TOOL_CALLS]ping[ARGS]{}";
+    const ReplyMessage c = reply_parse(*p, then_real);
+    REQUIRE_EQ(c.calls.size(), (size_t)1);
+    CHECK_EQ(c.calls[0].name, std::string("ping"));
+    CHECK_EQ(c.content, fenced);
+    rad_chattest::check_one_byte_stream(*p, then_real, c);
+    /* Fences in the reasoning do not count: the call after them is real. */
+    const std::string thought = "[THINK]Try ```\nls[/THINK][TOOL_CALLS]ping[ARGS]{}";
+    const ReplyMessage d = reply_parse(*p, thought);
+    REQUIRE_EQ(d.calls.size(), (size_t)1);
+    rad_chattest::check_one_byte_stream(*p, thought, d);
+}
+
 TEST(mistrallarge5_grammar_starts_on_tool_calls) {
     const ChatFormat f = format();
     ChatGrammarRequest req;

@@ -777,6 +777,7 @@ struct ReplyFormat::Impl {
     std::string open_core, open_trail, close_core, close_trail, ns_core, ns_trail, end_core,
                 end_trail, co_core, co_trail, call_close_core, section_open_core,
                 section_close_core;
+    /* A call written inside an open ``` fence of the answer is quoted text (St::Text). */
     bool        track_fences = false;
     /* What begins a call in content. First the format's own opener: call_open's core, or
      * name_prefix when calls are not wrapped. A wrapped format also takes name_prefix alone,
@@ -875,7 +876,7 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
         std::string cc_trail;
         split_ws(f.call_close, &m.call_close_core, &cc_trail);
     }
-    m.track_fences = (f.name == "plugin:museglimmer");
+    m.track_fences = f.name == "plugin:museglimmer" || f.name == "plugin:mistrallarge5";
     if (f.call_open.empty()) m.openers = { f.name_prefix };
     else m.openers = { m.co_core, f.name_prefix };
     m.text_markers = m.openers;
@@ -1705,8 +1706,9 @@ struct ReplyStream::Impl {
 
     /* Markdown code fences in the answer: a call opener or section opener that arrives while a
      * ``` fence is open is quoted text, not a call (a model asked to show a call writes its native
-     * call syntax inside a fence; Muse Glimmer 1.5 does this with <atem:function_calls>). The
-     * fence state is the parity of ``` runs in the content emitted so far. */
+     * call syntax inside a fence; Muse Glimmer 1.5 does this with <atem:function_calls>, NemoChonk
+     * Nano with [TOOL_CALLS]). The fence state is the parity of ``` runs in the content emitted so
+     * far. */
     bool in_fence = false;
     int fence_ticks = 0;
     void track_fence(const char* p, size_t n) {
@@ -2816,9 +2818,10 @@ struct ReplyStream::Impl {
                 else close_with_no_block();
                 return p;
             }
-            /* Muse Glimmer only: real calls open their own `to=NAME` turn, so an ATEM block inside
-             * a ``` fence in plain/user content is always a quotation. Other formats keep their
-             * grammar's reading. */
+            /* Muse Glimmer and NemoChonk only. Muse's real calls open their own `to=NAME` turn, so
+             * an ATEM block inside a ``` fence in plain/user content is always a quotation.
+             * NemoChonk's real calls follow the reasoning or closed text, so a [TOOL_CALLS] inside a
+             * fence is one too. Other formats keep their grammar's reading. */
             if (in_fence && F.track_fences &&
                 ((size_t)hit < n_open || (size_t)hit == F.section_open_hit)) {
                 const std::string& marker = F.text_markers[(size_t)hit];

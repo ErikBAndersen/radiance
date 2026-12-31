@@ -5405,7 +5405,8 @@ TEST(leading_newline_json_values_stream_byte_by_byte) {
 }
 
 /* Non-Muse formats with reasoning_breaks must not strip Muse-like `<|eom|>to=` text or withhold
- * trailing `auto=1`/`proto=tcp` inside reasoning; fence suppression applies only to Muse. */
+ * trailing `auto=1`/`proto=tcp` inside reasoning; fence suppression applies only to Muse and
+ * NemoChonk (tests/mistrallarge5_chat_test.cpp). */
 TEST(non_muse_reasoning_preserves_eom_to_and_fenced_calls_parse) {
     RadChatFormat c = qwen_abi();
     const ChatFormat f = abi_format(&c);
