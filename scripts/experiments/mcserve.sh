@@ -1,5 +1,5 @@
 #!/bin/sh
-# Start MiniCPM5-2B (IQ8R) as a long-lived server, like scripts/fnserve.sh: wait for /health, print
+# Start MiniCPM5-2B (IQ8R) as a long-lived server, like scripts/experiments/fnserve.sh: wait for /health, print
 # the endpoints and exit with the server still up. Stop it with scripts/experiments/fnstop.sh.
 #
 # Context is 131072, this checkpoint's n_ctx_train (the 200K of fnserve.sh is Flash-Next's).

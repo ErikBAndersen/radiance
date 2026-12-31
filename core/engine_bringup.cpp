@@ -27,10 +27,8 @@
 #include "build/rad_build.h"
 #include "device/device.h"
 #include "device/aql.h"
-#include "device/directio.h"
 #include "format/radfile.h"
 #include "format/rope_override.h"
-#include "format/share.h"
 #include "format/table_copy.h"
 #include "format/table_share.h"
 #include "rad_plugin.h"
@@ -46,7 +44,6 @@
 #include "text/token_view.h"
 #include "text/tokenizer.h"
 
-#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -64,8 +61,6 @@
 #include <vector>
 #include <thread>
 #include <atomic>
-#include <condition_variable>
-#include <deque>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -90,6 +85,8 @@ namespace rad {
  *     all of them.
  *
  * Printed alike, host misses would bury a real device hole in thousands of lines. */
+namespace {
+
 struct MissReport {
     std::vector<std::string> device;   /* one line each; the engine does not start */
     std::string              host;     /* one line, or empty */
@@ -106,7 +103,7 @@ struct MissReport {
     }
 };
 
-static MissReport miss_report(const Program& p, bool host_backend) {
+MissReport miss_report(const Program& p, bool host_backend) {
     MissReport r;
     std::vector<std::string>              host_ops;    /* in first-seen order */
     std::map<std::string, std::string>    host_spans;  /* op -> "M <= 64, M in (64, 512]" */
@@ -174,6 +171,8 @@ static MissReport miss_report(const Program& p, bool host_backend) {
                  host_ops.size(), p.ops.size() - 1, names.c_str());
     return r;
 }
+
+}  /* namespace */
 
 /* ================================================================== 1. devices */
 /* The GPU family a gfx target name belongs to (gpu_family.h, shared with the fleet): chips of one
@@ -330,25 +329,24 @@ static void report_pool_refusal(int rank, int device, const Pools& pools, const 
         bool lifted = false;
         const int64_t cap = amdgpu_pin_cap(&lifted);
         /* With room under both limits the refusal is not about size; do not advise shrinking. */
-        const int64_t pool = cfg.host_pool_total_mib_for_rank(rank) * 1024 * 1024;
         std::string tables, advice = "Lower --host-pool-mib";
         if (cfg.embedding_host_mib) {
             tables += fmt(" and the token embedding's %lld MiB", (long long)cfg.embedding_host_mib);
             advice += ", keep the embedding on the card with --embedding-placement vram";
         }
         if (cfg.tower_host_mib) {
-            tables += fmt(" and the encoder towers' %lld MiB (shared)", (long long)cfg.tower_host_mib);
+            tables += fmt(" and the encoder towers' %lld MiB", (long long)cfg.tower_host_mib_all());
             advice += ", keep the encoder towers on the card with --vision-tower-placement vram";
         }
         const int64_t want = (int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
-                             cfg.tower_host_mib * 1024 * 1024 + pinned + mapped;
+                             cfg.tower_host_mib_all() * 1024 * 1024 + pinned + mapped;
         const bool fits = avail >= 0 && want <= avail && (lifted || (cap > 0 && want <= cap));
         RAD_ERR("host: --host-pool-mib %lld%s is %d rank(s)' pools together, %s pinned; this "
                 "process had taken %s of pinned host memory before rank %d's pool. The amdgpu "
                 "driver caps what every process together pins at %s, and %s of RAM is available. %s",
                 (long long)(cfg.host_pool_mib * cfg.tp), tables.c_str(), cfg.tp,
                 humanb((int64_t)cfg.tp * (cfg.host_pool_mib + cfg.embedding_host_mib) * 1024 * 1024 +
-                       cfg.tower_host_mib * 1024 * 1024).c_str(),
+                       cfg.tower_host_mib_all() * 1024 * 1024).c_str(),
                 humanb(pinned + mapped).c_str(), rank,
                 lifted    ? "no limit (amdgpu.no_system_mem_limit)"
                 : cap > 0 ? fmt("%s (RAM less 1/64 and 1.5 GiB)", humanb(cap).c_str()).c_str()
@@ -574,7 +572,12 @@ bool Engine::ngram_gather_to_host() {
     for (auto& r : ranks_)
         for (size_t i = 1; i < r->program.weights.size(); ++i) {
             if (!is_ngram_table(r->program, (rad_weight)i)) continue;
-            r->program.weights[i].site = Site::Host;
+            WeightInfo& w = r->program.weights[i];
+            w.site = Site::Host;
+            if (w.host_ptr) {
+                w.ptr = w.host_ptr;
+                r->mover.publish_mapped((rad_weight)i, w.ptr);
+            }
             if (i < r->plan.weight.size()) r->plan.weight[i].site = Site::Host;
         }
     return true;
@@ -653,8 +656,9 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     cfg_.embedding_resolved = emb;
     cfg_.embedding_host_mib = emb == TablePlacement::Ram ? align_up(emb_max, MiB) / MiB : 0;
 
-    /* Encoder towers: on the card unless ram was named; then pinned or the server stops. Every rank
-     * pins a whole tower (encoders are not sharded). Decided before the n-gram table, whose tests
+    /* Encoder towers: on the card unless ram was named; then pinned or the server stops. Rank 0
+     * pins the replicated units once for every rank, and each rank pins its own shard of a sharded
+     * unit (an image decoder's blocks). Decided before the n-gram table, whose tests
      * need the final statics and the pools still to be allocated. A rank's tower bytes leave out
      * the lookup tables the embedding pins (tower_pin_bytes); the pin, the card test below and
      * the split in Engine::plan all read that figure. */
@@ -662,36 +666,63 @@ int Engine::resolve_table_placement(const std::vector<VramFacts>& facts,
     for (const WeightFootprint& wf : wfs) tower_bytes.push_back(tower_pin_bytes(wf, emb));
     int64_t tower_max = 0;
     for (int64_t b : tower_bytes) tower_max = std::max(tower_max, b);
+    int64_t tower_shared = wfs.empty() ? 0 : wfs[0].tower_shared;
+    for (const WeightFootprint& wf : wfs) tower_shared = std::min(tower_shared, wf.tower_shared);
     const TablePlacement tw = cfg_.tower_placement;
+    const bool tw_off_card = tw == TablePlacement::Ram || tw == TablePlacement::Disk;
+    if (tw_off_card && tower_max == 0) {
+        if (cfg_.mm_max_patches == 0)
+            RAD_ERR("--vision-tower-placement %s: --mm-max-patches 0 asked for no media, so "
+                    "this server declares no encoder tower to place", table_placement_name(tw));
+        else
+            RAD_ERR("--vision-tower-placement %s: this model has no encoder tower (no weight "
+                    "its architecture reads once per request)", table_placement_name(tw));
+        return RAD_E_INVAL;
+    }
+    cfg_.tower_host_mib = tw == TablePlacement::Ram ? align_up(tower_max, MiB) / MiB : 0;
+    cfg_.tower_disk_mib = tw == TablePlacement::Disk ? align_up(tower_max, MiB) / MiB : 0;
+    /* Rounded down, so the ranks that share it keep room for the rest of their towers. */
+    cfg_.tower_shared_mib = std::min(tower_shared / MiB, cfg_.tower_host_mib);
     if (tw == TablePlacement::Ram) {
-        if (tower_max == 0) {
-            if (cfg_.mm_max_patches == 0)
-                RAD_ERR("--vision-tower-placement ram: --mm-max-patches 0 asked for no media, so "
-                        "this server declares no encoder tower to place");
-            else
-                RAD_ERR("--vision-tower-placement ram: this model has no encoder tower (no weight "
-                        "its architecture reads once per request)");
-            return RAD_E_INVAL;
-        }
         std::string why;
-        const int64_t pin = align_up(tower_max, (int64_t)MiB);
+        const int64_t pin = cfg_.tower_host_mib_all() * MiB;
         if (!lockable_room(pin, pools_still + (int64_t)cfg_.tp * cfg_.embedding_host_mib * MiB,
                            host_margin_bytes(), false, &why)) {
-            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s, shared across %d "
-                    "rank(s)) cannot be held in host memory: %s. Use vram.",
-                    humanb(tower_max).c_str(), cfg_.tp, why.c_str());
+            RAD_ERR("--vision-tower-placement ram: the encoder towers (%s across %d rank(s)) "
+                    "cannot be held in host memory: %s. Use vram.", humanb(pin).c_str(), cfg_.tp,
+                    why.c_str());
             return RAD_E_NOMEM;
         }
     }
+    if (tw == TablePlacement::Disk && !ranks_.empty() && tower_max > 0) {
+        /* The buffer a disk tower is read into exists only around Engine::run_encodes. A generator
+         * has no encoder pass: its text encoder, VAE and the rest of its per-request weights are
+         * read by its own conditioning and decode passes, which would find them unloaded. */
+        const Program& prog = ranks_[0]->program;
+        if (prog.is_generator() || prog.audio_gen.max_lanes > 0) {
+            RAD_ERR("--vision-tower-placement disk: this model is a generator, and its per-request "
+                    "weights (a text encoder, a VAE) are read by its own passes, which do not load "
+                    "a disk tower. Use ram or vram.");
+            return RAD_E_UNSUPPORTED;
+        }
+    }
     cfg_.tower_resolved = tw;
-    cfg_.tower_host_mib = tw == TablePlacement::Ram ? align_up(tower_max, MiB) / MiB : 0;
+    if (tw == TablePlacement::Disk) {
+        /* Advisory only: the read happens when an image arrives, and a request that finds the
+         * room missing fails by name while text serving goes on. */
+        std::string why;
+        if (!lockable_room(align_up(tower_max, (int64_t)MiB), 0, host_margin_bytes(), false, &why))
+            RAD_WARN("--vision-tower-placement disk: the encoder towers (%s) will not fit in host "
+                     "memory for an encode on this host today: %s. A picture will be refused with "
+                     "RAD_E_NOMEM until room is back.", humanb(tower_max).c_str(), why.c_str());
+    }
 
     TablePlacement ng = cfg_.ngram_placement;
     std::string ng_why;
     /* The fastest tier with room: the card (every rank holds the whole table), then a RAM copy,
      * then the container. */
     const int64_t still = (int64_t)cfg_.tp * (cfg_.host_pool_mib + cfg_.embedding_host_mib) * MiB +
-                          cfg_.tower_host_mib * MiB + cfg_.prefix_cache_mib * MiB + host_late;
+                          cfg_.tower_host_mib_all() * MiB + cfg_.prefix_cache_mib * MiB + host_late;
     int64_t need = align_up(ngram_bytes, (int64_t)2 << 20);
     const char* copy = ngram_device ? "a pinned copy the card reads" : "a locked copy";
     /* ram=DIR: the copy is a file other engines map too. One already complete costs this engine
@@ -1097,6 +1128,15 @@ int Engine::read_checkpoint_metadata() {
                 (long long)meta_.n_vocab);
         return RAD_E_FORMAT;
     }
+    if (meta_.n_expert > 0 && !cfg_.expert_split.empty()) {
+        const std::string why = rad_expert_split_kernel_refusal(
+            meta_.n_expert, cfg_.tp, meta_.n_expert_used, 2, cfg_.expert_split.c_str(),
+            kRadExpertLimitsGroupedGemm);
+        if (!why.empty()) {
+            RAD_ERR("%s: %s", cfg_.model.c_str(), why.c_str());
+            return RAD_E_INVAL;
+        }
+    }
     meta_kv_k_ = mo.keys;
     meta_kv_v_ = mo.vals;
     RAD_TRY(apply_rope_scaling());
@@ -1230,6 +1270,22 @@ int Engine::load_plugins() {
         void* f = pl.handle ? dlsym(pl.handle, "r4d_ar_traffic_rank") : nullptr;
         if (f) { Ctx::set_traffic_source(reinterpret_cast<Ctx::TrafficFn>(f)); break; }
     }
+    /* Parked all-reduce scratch reclamation hooks (optional; all three required). */
+    ar_park_fn_ = nullptr;
+    ar_parked_bytes_fn_ = nullptr;
+    ar_restore_fn_ = nullptr;
+    for (const Plugin& pl : reg_->plugins()) {
+        if (!pl.handle) continue;
+        void* fp = dlsym(pl.handle, "r4d_ar_park");
+        void* fb = dlsym(pl.handle, "r4d_ar_parked_bytes");
+        void* fr = dlsym(pl.handle, "r4d_ar_restore");
+        if (fp && fb && fr) {
+            ar_park_fn_         = reinterpret_cast<long long (*)(long long)>(fp);
+            ar_parked_bytes_fn_ = reinterpret_cast<long long (*)(long long, int)>(fb);
+            ar_restore_fn_      = reinterpret_cast<int (*)(long long)>(fr);
+            break;
+        }
+    }
     const Plugin* ap = reg_->plugin(plugins_.arch_plugin);
     arch_step_ = ap ? ap->arch_step : nullptr;
     arch_pass_key_ = ap ? ap->arch_pass_key : nullptr;
@@ -1265,6 +1321,8 @@ RadBuildCtx Engine::build_ctx(int rank, int64_t max_tok) const {
     bc.calib_layer_hi = cfg_.calib_layer_hi;
     bc.calib_tokens   = calib_ ? calib_->n_tokens() : calib_tokens_;
     bc.gen_max_pixels = cfg_.image_gen_max_pixels;
+    bc.gen_max_frames = cfg_.video_gen_max_frames;
+    bc.gen_max_steps  = cfg_.video_gen_max_steps;
     bc.gen_max_refs   = cfg_.image_gen_max_refs;
     bc.state_dtype = cfg_.state_cache_dtype == "f16" ? RAD_F16 : 0;
     bc.draft_coupling = cfg_.draft_coupling ? 1 : 0;
@@ -1516,7 +1574,12 @@ int Engine::declare() {
      * no prefix cache (a conditioning is read only by its own request). */
     {
         RadArchProbe pb{};
-        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        const int prc = rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels,
+                                        cfg_.image_gen_max_refs, cfg_.video_gen_max_frames,
+                                        cfg_.video_gen_max_steps);
+        if (prc < 0 && (cfg_.image_gen_max_pixels > 0 || cfg_.image_gen_max_refs > 0 ||
+                        cfg_.video_gen_max_frames > 0 || cfg_.video_gen_max_steps > 0))
+            return prc;
         /* A single-pass model's longest request is one step (RadArchProbe::step_rows). */
         if (pb.step_rows > cfg_.max_tok && !cfg_.given.count("--max-num-batched-tokens")) {
             cfg_.max_tok = pb.step_rows;
@@ -1584,8 +1647,12 @@ int Engine::declare() {
             if (!cfg_.given.count("--max-num-batched-tokens")) {
                 cfg_.max_tok = pb.gen_rows;
                 decide("--max-num-batched-tokens", std::to_string(cfg_.max_tok),
-                       "a video generator: a denoising step carries the prompt, the soundtrack "
-                       "and every patch of the largest, longest video");
+                       cfg_.video_gen_max_frames > 0
+                           ? "a video generator: a denoising step carries the prompt, the "
+                             "soundtrack and every patch of the largest video the "
+                             "--video-gen-max-frames bound allows"
+                           : "a video generator: a denoising step carries the prompt, the "
+                             "soundtrack and every patch of the largest, longest video");
             }
             if (!cfg_.given.count("--max-num-seqs")) {
                 cfg_.max_seqs = 1;
@@ -1853,21 +1920,11 @@ int Engine::declare() {
                  (double)cfg_.draft_suffix_min_score, cfg_.n_spec_head, window);
         decide("draft suffix", "on", "--draft-suffix on");
     }
-    /* The audio encoder's pass: the plugin's longest clip, when the model file carries an audio
-     * encoder (`radiance.encoder` names one) and the deployment is not text-only. */
-    if (cfg_.mm_audio_frames < 0) {
-        const char* enc = rad_meta_gets(&meta_, "radiance.encoder", "");
-        const bool named = enc && std::strstr(enc, "audio") != nullptr;
-        RadArchProbe pb{};
-        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
-        const bool text_only = cfg_.mm_max_patches == 0;
-        cfg_.mm_audio_frames = !text_only && pb.audio_frames > 0 && (named || !file_)
-                                   ? pb.audio_frames : 0;
-    }
     /* The vision encoder's pass size. A container records its tower in `radiance.encoder` (written
      * when the tower's weights went in); a checkpoint served directly has one if it has a
      * vision_config. 16384 patches is a 2048 x 2048 image; the reference processor allows 16x that
      * area, which would need 16x the activation memory on every card. */
+    const bool explicit_text_only = cfg_.mm_max_patches == 0;
     if (cfg_.mm_max_patches < 0) {
         const char* enc = rad_meta_gets(&meta_, "radiance.encoder", "");
         /* A checkpoint's vision_config states a tower as a flat patch_size, or (Unlimited-OCR's
@@ -1904,6 +1961,19 @@ int Engine::declare() {
                : tower ? "the checkpoint has a vision tower but this container was converted "
                          "without its weights"
                        : "the model carries no vision tower");
+    }
+    /* The audio encoder's pass: the plugin's longest clip, when the model file carries an audio
+     * encoder (`radiance.encoder` names one) and the deployment is not text-only. Disabled when
+     * --mm-max-patches 0 was requested explicitly or no media decoder is compiled in, while
+     * keeping audio-only models (no vision tower) enabled when a decoder is available. */
+    if (cfg_.mm_audio_frames < 0) {
+        const char* enc = rad_meta_gets(&meta_, "radiance.encoder", "");
+        const bool named = enc && std::strstr(enc, "audio") != nullptr;
+        RadArchProbe pb{};
+        (void)rad_tools_probe(plugins_, meta_, &pb, cfg_.image_gen_max_pixels, cfg_.image_gen_max_refs);
+        const bool text_only = explicit_text_only || !mm::decoder_available();
+        cfg_.mm_audio_frames = !text_only && pb.audio_frames > 0 && (named || !file_)
+                                   ? pb.audio_frames : 0;
     }
 
     /* --prefill-interleave not given: auto:0.25, decode-only steps for a quarter of a chunk
@@ -2680,11 +2750,13 @@ int Engine::plan() {
             auto pin_for = [&](bool emb) {
                 const TablePlacement at = emb ? TablePlacement::Ram : TablePlacement::Vram;
                 int64_t pin = late;
+                int64_t tower_pin = 0;
                 for (size_t i = 0; i < wfs.size(); ++i) {
                     if (emb) pin += emb_bytes[i];
-                    if (cfg_.tower_placement == TablePlacement::Ram) pin += tower_pin_bytes(wfs[i], at);
+                    if (cfg_.tower_placement == TablePlacement::Ram)
+                        tower_pin = std::max(tower_pin, tower_pin_bytes(wfs[i], at));
                 }
-                return pin;
+                return pin + tower_pin;
             };
             const bool emb_wanted = emb_first == TablePlacement::Ram;
             if (!broker_->host_room(pin_for(emb_wanted))) {
@@ -2708,16 +2780,123 @@ int Engine::plan() {
             const TablePlacement emb_at = emb_ram ? TablePlacement::Ram : TablePlacement::Vram;
             for (size_t i = 0; i < on_card.size(); ++i) {
                 if (emb_ram) on_card[i].statics -= emb_bytes[i];
-                if (cfg_.tower_placement == TablePlacement::Ram)
+                /* A disk tower is held nowhere at load, so it is no part of the card's claim
+                 * either; the fleet's host-room check leaves its read out, as transient. */
+                if (cfg_.tower_placement == TablePlacement::Ram ||
+                    cfg_.tower_placement == TablePlacement::Disk)
                     on_card[i].statics -= tower_pin_bytes(wfs[i], emb_at);
             }
+            /* Placement-floor ask: for dense models under auto/layer_offload the grant must not
+             * charge static weights that placement moves to the host pool after the grant. Probe
+             * each rank with the resolved table placements and host pool totals the resolver will
+             * give it; the floor is the least whole-MiB weights budget whose plan fits (resident
+             * layer bytes plus staging ring and slab overhead within the host room). Routed models
+             * keep their existing expert floor/kv-one terms, and n-gram tables are left to the
+             * resolver before the real plan. */
+            bool floor_eligible = cfg_.placement == "auto" || cfg_.placement == "layer_offload";
+            if (floor_eligible && ngram_bytes == 0) {
+                for (const WeightFootprint& wf : wfs)
+                    if (wf.routed) floor_eligible = false;
+            } else {
+                floor_eligible = false;
+            }
+            std::vector<int64_t> floor_bytes;
+            bool floor_ok = false;
+            std::string floor_why;
+            if (floor_eligible) {
+                constexpr int64_t MiB = (int64_t)1 << 20;
+                Config floor_cfg = cfg_;
+                const TablePlacement tw_at = cfg_.tower_placement == TablePlacement::Ram
+                                               ? TablePlacement::Ram
+                                               : cfg_.tower_placement == TablePlacement::Disk
+                                                     ? TablePlacement::Disk
+                                                     : TablePlacement::Vram;
+                int64_t emb_max = 0, tower_max = 0;
+                int64_t tower_shared = wfs.empty() ? 0 : wfs[0].tower_shared;
+                for (size_t i = 0; i < wfs.size(); ++i) {
+                    emb_max      = std::max(emb_max, emb_bytes[i]);
+                    tower_max    = std::max(tower_max, tower_pin_bytes(wfs[i], emb_at));
+                    tower_shared = std::min(tower_shared, wfs[i].tower_shared);
+                }
+                floor_cfg.embedding_resolved = emb_at;
+                floor_cfg.tower_resolved     = tw_at;
+                floor_cfg.embedding_host_mib =
+                    emb_at == TablePlacement::Ram ? align_up(emb_max, MiB) / MiB : 0;
+                floor_cfg.tower_host_mib =
+                    tw_at == TablePlacement::Ram ? align_up(tower_max, MiB) / MiB : 0;
+                floor_cfg.tower_disk_mib =
+                    tw_at == TablePlacement::Disk ? align_up(tower_max, MiB) / MiB : 0;
+                floor_cfg.tower_shared_mib =
+                    std::min(tower_shared / MiB, floor_cfg.tower_host_mib);
+                floor_cfg.ngram_resolved = cfg_.ngram_resolved;
+                floor_bytes.reserve(ranks_.size());
+                floor_ok = true;
+                for (size_t i = 0; i < ranks_.size(); ++i) {
+                    PlannerInput pin{};
+                    pin.program    = &ranks_[i]->program;
+                    pin.config     = &floor_cfg;
+                    pin.rank       = ranks_[i]->index;
+                    pin.world_size = cfg_.tp;
+                    pin.container  = file_ != nullptr;
+                    pin.file_relayout = file_ != nullptr;
+                    pin.host_backend = device_is_host();
+                    pin.quiet      = true;
+                    Planner fp(pin);
+                    int64_t fl = 0;
+                    std::string fw;
+                    if (fp.placement_vram_floor(floor_cfg, &fl, &fw) < 0) {
+                        floor_ok = false;
+                        floor_why = fw;
+                        break;
+                    }
+                    floor_bytes.push_back(fl);
+                }
+            }
             vram_budget_need(on_card, &ask.need, &ask.want);
+            if (floor_ok && !floor_bytes.empty()) {
+                int64_t statics_max = 0, floor_max = 0;
+                for (const VramFacts& f : on_card) statics_max = std::max(statics_max, f.statics);
+                for (int64_t fl : floor_bytes) floor_max = std::max(floor_max, fl);
+                /* A floor at or above the static bytes (all_vram fits) leaves the ask unchanged;
+                 * the clamp keeps whole-MiB ceilings from nudging models that did not spill. */
+                floor_max = std::min(floor_max, statics_max);
+                if (floor_max < statics_max) {
+                    ask.need = ask.need - statics_max + floor_max;
+                    RAD_INFO("model %s: fleet ask uses placement floor %s per card in place of "
+                             "static weights %s (placement offloads the difference)",
+                             cfg_.served_model_name.c_str(), humanb(floor_max).c_str(),
+                             humanb(statics_max).c_str());
+                }
+            } else if (floor_eligible && !floor_ok) {
+                RAD_WARN("model %s: placement floor probe failed (%s); fleet asks full static "
+                         "weights", cfg_.served_model_name.c_str(),
+                         floor_why.empty() ? "unknown" : floor_why.c_str());
+            }
             for (const VramFacts& f : facts) {
                 ask.kv_fixed = std::max(ask.kv_fixed, f.kv_fixed);
                 ask.kv_ceiling = std::max(ask.kv_ceiling, f.kv_ceiling);
                 ask.kv_one = std::max(ask.kv_one, f.kv_one);
                 ask.experts = std::max(ask.experts, f.experts);
                 ask.expert_floor = std::max(ask.expert_floor, f.expert_floor);
+            }
+            /* Any KV-less program -- a video or image generator in the joint layout, which is what
+             * sets it today -- under an explicit --placement layer_offload has no weights that must
+             * be resident: the planner streams the tail of the layers the grant does not hold
+             * (assign_layer_offload). Its ask is not a hard floor -- spill_floor is the on-card
+             * minimum that still has to fit (model-level weights + staging ring), and the fleet may
+             * cap the claim to the card's usable VRAM (fleet.cpp). An LLM (kv_one > 0) or a model
+             * with experts never sets it. */
+            if (cfg_.placement == "layer_offload") {
+                for (size_t i = 0; i < facts.size() && i < wfs.size() && i < on_card.size(); ++i) {
+                    if (facts[i].kv_one > 0 || facts[i].kv_ceiling > 0 || facts[i].experts > 0)
+                        continue;
+                    int64_t rneed = 0, rwant = 0;
+                    const std::vector<VramFacts> one = { on_card[i] };
+                    vram_budget_need(one, &rneed, &rwant);
+                    const int64_t wf_floor = std::min(wfs[i].spill_floor, on_card[i].statics);
+                    const int64_t rspill = rneed - on_card[i].statics + wf_floor;
+                    ask.spill_floor = std::max(ask.spill_floor, rspill);
+                }
             }
             ask.max_tokens = (int64_t)cfg_.max_seqs * ctx;
             ask.extra_expert_room = cfg_.placement == "expert_tiered" &&
@@ -2813,7 +2992,8 @@ int Engine::plan() {
             for (VramFacts& f : facts) f.statics += ngram_bytes;
         if (cfg_.embedding_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i) facts[i].statics -= emb_bytes[i];
-        if (cfg_.tower_resolved == TablePlacement::Ram)
+        if (cfg_.tower_resolved == TablePlacement::Ram ||
+            cfg_.tower_resolved == TablePlacement::Disk)
             for (size_t i = 0; i < facts.size(); ++i)
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
         VramBudget vb;
@@ -3182,12 +3362,15 @@ int Engine::plan() {
         if (r->index == 0) {
             decide("--placement", strategy_name(r->plan.strategy),
                    r->plan.strategy_why.empty() ? std::string("as asked") : r->plan.strategy_why);
+            /* A disk tower is in the container until an encode reads it: counted there, not as
+             * host pool, though the plan files it under HostPinned for the site it is read at. */
             const int64_t host = r->plan.totals.bytes[(int)Tier::HostPinned] +
-                                 r->plan.totals.bytes[(int)Tier::HostPageable];
+                                 r->plan.totals.bytes[(int)Tier::HostPageable] -
+                                 r->plan.tower_disk_bytes;
             decide("weights by tier",
                    fmt("VRAM %s, host pool %s, container on disk %s, mapped %s (rank 0)",
                        humanb(r->plan.totals.bytes[(int)Tier::VRAM]).c_str(), humanb(host).c_str(),
-                       humanb(r->plan.totals.bytes[(int)Tier::SSD]).c_str(),
+                       humanb(r->plan.totals.bytes[(int)Tier::SSD] + r->plan.tower_disk_bytes).c_str(),
                        humanb(r->plan.totals.bytes[(int)Tier::Mapped]).c_str()),
                    r->plan.forced_host_used > 0
                        ? fmt("the host pool holds the %s the placement flags put there (the token "
@@ -3333,11 +3516,10 @@ int Engine::size_checkpoint_store(int64_t slot, const char* what, const std::str
 static std::mutex g_bringup_mu;
 
 void Engine::seal_base_weights() {
-    /* Base weights remain reconstructible from their container. Runtime adapter factors
-     * and slot tables occupy the separate persistent arena; that mutable arena keeps its
-     * normal parking copies. The mover refills weights at their current residency on return.
-     * A future in-place weight merge must opt its modified weights out of owner refill: dirty
-     * invalidation alone cannot preserve a value that differs from the container. */
+    /* Base weights remain reconstructible from their container when not merged in place.
+     * In-place --lora-merge mutates weights directly and must not be sealed or container-refilled,
+     * since live unpark promotion and sealed host copies assume immutable base weight bytes. */
+    if (cfg_.lora.merge != LoraConfig::kMergeOff) return;
     for (auto& r : ranks_)
         if (char* base = static_cast<char*>(r->pools.weights().base())) {
             dev_page_seal(base);
@@ -3663,7 +3845,8 @@ int Engine::start() {
 
         /* The prefill stager, where the budget made room. Only a step larger than every smaller
          * arena level finds the region unlent, so that is the smallest pass it arms for. */
-        if (r->program.arena_stage_bytes > 0 && r->plan.dynamic && !r->arena_levels.empty()) {
+        if (cfg_.prefill_staging && r->program.arena_stage_bytes > 0 && r->plan.dynamic &&
+            !r->arena_levels.empty()) {
             /* The smallest pass is one past every level that lends the ring. The span's shared
              * level does not: it keeps its own place for it, right above its buffers and the
              * guard, wherever that is below the region at the top (stager.h). */
@@ -3904,36 +4087,48 @@ int Engine::start() {
         if (cap > 0) cap = std::max<int64_t>(cap - xflex_claimed_, 0);
         const int64_t g = VMem::granularity();
         if (cap != 0 && g > 0) {
-            /* Every rank grows by the same step, so the least of the ranks' ceilings bounds it. */
-            int64_t ceil = INT64_MAX;
+            /* Reserve address space on every rank before registering any kLendFleet strip so a
+             * failure on rank > 0 cannot leave a dangling strip on earlier ranks. */
+            bool reserved_all = true;
             for (auto& r : ranks_) {
                 RAD_TRY(rad_dev_set(r->device));
                 const int64_t b = r->mover.lendable_bytes();
-                if (b <= 0) { ceil = 0; break; }
+                if (b <= 0) { reserved_all = false; break; }
                 if (const int st = r->xflex.reserve(align_up(b, g)); st < 0) {
                     RAD_WARN("expert flex: rank %d could not reserve %s of address space: %s (%s); "
                              "the slab keeps its claim", r->index, humanb(b).c_str(),
                              rad_strerror(st), rad_dev_last_error());
-                    ceil = 0;
+                    reserved_all = false;
                     break;
                 }
-                LoanStrip st;
-                st.top = (char*)r->xflex.base() + r->xflex.size();
-                st.bytes = r->xflex.size();
-                st.unit_bytes = 1;
-                st.unit_tokens = 1;
-                RAD_TRY(r->mover.lend_from(Mover::kLendFleet, { st }));
-                ceil = std::min(ceil, std::min(align_up(r->mover.loan_ceiling(Mover::kLendFleet), g),
-                                               r->xflex.size()));
+            }
+            int64_t ceil = reserved_all ? INT64_MAX : 0;
+            if (reserved_all) {
+                for (auto& r : ranks_) {
+                    RAD_TRY(rad_dev_set(r->device));
+                    LoanStrip st;
+                    st.top = (char*)r->xflex.base() + r->xflex.size();
+                    st.bytes = r->xflex.size();
+                    st.unit_bytes = 1;
+                    st.unit_tokens = 1;
+                    RAD_TRY(r->mover.lend_from(Mover::kLendFleet, { st }));
+                    ceil = std::min(ceil, std::min(align_up(r->mover.loan_ceiling(Mover::kLendFleet), g),
+                                                   r->xflex.size()));
+                }
             }
             if (ceil == INT64_MAX) ceil = 0;
             if (cap > 0) ceil = std::min(ceil, cap / g * g);
             xflex_cap_ = ceil;
-            if (ceil > 0)
+            if (ceil > 0) {
                 RAD_INFO("expert flex: the slab may grow by up to %s a card into memory no model of "
                          "the fleet holds, while the model is busy", humanb(ceil).c_str());
-            else
-                for (auto& r : ranks_) r->xflex.release();
+            } else {
+                for (auto& r : ranks_) {
+                    (void)rad_dev_set(r->device);
+                    r->xflex.release();
+                }
+            }
+            (void)rad_dev_set(ranks_[0]->device);
         }
         (void)rad_dev_set(ranks_[0]->device);
     }
@@ -4232,6 +4427,7 @@ int Engine::build_vocab_view() {
     auto view = std::make_unique<TokenView>();
     RAD_TRY(view->init(vocab_));
     vocab_view_ = std::move(view);
+    gbnf_limits_configure(vocab_view_.get(), (size_t)cfg_.grammar_mask_mib << 20);
 
     /* Build the grammar engine's vocabulary index now rather than on the first grammar request
      * (nearly every tool-calling request has one), so admission pays only for its own grammar. */

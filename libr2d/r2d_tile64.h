@@ -317,7 +317,11 @@ template <int TMR>
 __device__ __forceinline__ void tile_mac_dot2(const uint32_t (&sA)[TMR][kTilePad],
                                               const uint32_t (&sB)[kTileTN][kTilePad],
                                               int qm, int qn, int lr, int lc, float (&acc)[4][8]) {
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h
+    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+#else
     typedef __fp16 h2 __attribute__((ext_vector_type(2)));
+#endif
 #pragma unroll
     for (int s = 0; s < kTileKC / 8; ++s) {
         const int kc = s * 4;

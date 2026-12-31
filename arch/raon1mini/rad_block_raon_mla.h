@@ -218,7 +218,7 @@ inline int RaonMlaBF16::declare(RadBuilder* b, Names& nm, const Geom& geom, int 
     w_q_nope = q_nope.w; w_q_pe = q_pe.w;
     if (!w_norm || !w_q_a_norm || !w_kv_a_norm || !w_kv_b) return RAD_E_INVAL;
 
-    /* The input norm is the shared bf16 fold (its `add_out`/`ar_in` mirror AttnGatedBF16); it
+    /* The input norm is the shared bf16 fold (its `add_out`/`ar_in` mirror AttnGatedQ); it
      * writes the normed plane w.h.x, which the int8 latent / gate projections self-quantise. */
     RAD_ARCH_TRY(nq.declare(b, g, w_norm, w.x, w.h.x, fold, ar_in));
 

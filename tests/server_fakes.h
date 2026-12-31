@@ -147,10 +147,12 @@ struct FakeChatTemplate : IChatTemplate {
         }
         std::string s;
         if (!tools.empty()) s += "[tools:" + std::to_string(tools.size()) + "]";
-        if (reads_enable_thinking && !opt.enable_thinking) s += "[nothink]";
+        if (reads_enable_thinking && !opt.enable_thinking && nothink_effort.empty())
+            s += "[nothink]";
         for (const auto& kv : opt.template_kwargs) s += "[" + kv.first + "=" + kv.second + "]";
         if (!default_effort.empty() && !opt.template_kwargs.count("reasoning_effort"))
-            s += "[reasoning_effort=" + default_effort + "]";
+            s += "[reasoning_effort=" + (opt.enable_thinking || nothink_effort.empty()
+                                             ? default_effort : nothink_effort) + "]";
         size_t n_msg = 0;
         int tool_msgs = 0;
         for (const auto& m : messages) {
@@ -220,6 +222,9 @@ struct FakeChatTemplate : IChatTemplate {
     /* False for a template whose text never names enable_thinking, as Inkling 2's: thinking is
      * a level on its effort ladder, "none" included, and the switch changes nothing. */
     bool        reads_enable_thinking = true;
+    /* The level the switch is written as, for a template with no off state, as NemoChonk's
+     * writes low; "" for one that turns thinking off. */
+    std::string nothink_effort;
     /* The reasoning block a render reports. FakeTokenizer makes a one-byte marker one token. */
     std::string think_open, think_close;
     bool        think_starts_open = false;
@@ -468,14 +473,16 @@ struct FakeMultimodal : IMultimodal {
     int32_t enc_frames = 5, enc_side = 16;
     int64_t enc_n = 850;
     int n_ienc = 0, n_venc = 0, n_aenc = 0, n_cenc = 0;
+    int32_t ienc_max_side = 0, venc_max_side = 0;
     /* The canvas a keyframe was resized to and the centre-crop flags: cenc_cover is the last
      * call's, cenc_covers every call's in order (first frame, then last). */
     int32_t cenc_w = 0, cenc_h = 0;
     bool cenc_cover = false;
     std::vector<bool> cenc_covers;
-    int encoder_image(const uint8_t*, size_t, int32_t, int32_t, mm::Frame* out,
+    int encoder_image(const uint8_t*, size_t, int32_t, int32_t max_side, mm::Frame* out,
                       std::string*) override {
         ++n_ienc;
+        ienc_max_side = max_side;
         out->w = out->h = enc_side;
         out->rgb.assign((size_t)enc_side * enc_side * 3, 128);
         return RAD_OK;
@@ -489,9 +496,10 @@ struct FakeMultimodal : IMultimodal {
         out->rgb.assign((size_t)w * h * 3, 100);
         return RAD_OK;
     }
-    int encoder_video(const uint8_t*, size_t, int32_t, int32_t, int32_t, std::vector<mm::Frame>* out,
-                      std::string*) override {
+    int encoder_video(const uint8_t*, size_t, int32_t, int32_t max_side, int32_t,
+                      std::vector<mm::Frame>* out, std::string*) override {
         ++n_venc;
+        venc_max_side = max_side;
         out->assign((size_t)enc_frames, mm::Frame{});
         for (mm::Frame& f : *out) {
             f.w = f.h = enc_side;

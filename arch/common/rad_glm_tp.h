@@ -119,22 +119,12 @@ struct SplitF32Proj {
         k = width;
         first_col = g.rank * cols;
         part = decl_b(b, nm.f("%s.part", name), RAD_F32, { rows, cols });
-        if (w_bf16) {
-            op_part = rw(b,
-                         RAD_OP(b, "gemm_nt_f32",
-                                RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", cols),
-                                           RAD_INT("K", k), RAD_STR("dtype", "bf16"),
-                                           RAD_STR("w_dtype", "bf16")),
-                                RAD_WEIGHTS(weight)),
-                         { input }, { part });
-        } else {
-            op_part = rw(b,
-                         RAD_OP(b, "gemm_nt_f32",
-                                RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", cols),
-                                           RAD_INT("K", k), RAD_STR("dtype", "bf16")),
-                                RAD_WEIGHTS(weight)),
-                         { input }, { part });
-        }
+        op_part = rw(b,
+                     RAD_OP(b, "gemm_nt_f32",
+                            RAD_PARAMS(RAD_RANGE("M", 1, rows), RAD_INT("N", cols),
+                                       RAD_INT("K", k), RAD_STR("dtype", "bf16")),
+                            RAD_WEIGHTS(weight)),
+                     { input }, { part });
         op_gather = rw(
             b,
             RAD_OP(b, "all_gather",

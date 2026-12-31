@@ -5,72 +5,25 @@
  * whose slot is outside [0, S) is a base row, its `t` row is never written and its `y` row is
  * neither read nor stored, so it stays bit for bit what the GEMM wrote.
  *
- * x(m, k) is gemm_nt_q's activation value: the code times its group's scale, read through the same
- * scale-stream rule as avx_gemm.cpp (copied below for the reason avx_moe.cpp gives for its copy).
+ * x(m, k) is gemm_nt_q's activation value: the code times its group's scale, read through the
+ * shared Mat / Scales helpers in avx_gemm.h.
  *
  * Threading: a row's dots never split, so its bytes do not depend on the team or on M. A prefill
  * goes wide over rows; a decode step has one row and R columns, so the row is decoded once on the
  * calling thread and the team goes wide over the columns. Either way each output element is one
  * dotf() over the same two f32 rows.
  */
-#include "avx_common.h"
-#include "avx_vec.h"
+#include "avx_gemm.h"
 
 using namespace avx;
 
 namespace {
 
-struct Mat { const RadTensor* t; int64_t rs, cs; };
-
-static inline Mat as_mat(const RadTensor* t, int64_t cols) {
-    Mat m{ t, cols, 1 };
-    if (t->rank < 2) return m;
-    m.cs = t->stride[t->rank - 1];
-    m.rs = row_stride(t, cols);
-    return m;
-}
-
-/* gemm_nt_q's activation scale stream, read as libref/ref_gemm.h's make_scales reads it. */
-struct Scales {
-    const void* p;
-    uint32_t dt;
-    int64_t rs, cs, group, rblk;
-    inline float at(int64_t row, int64_t k) const {
-        const int64_t g = group > 0 ? k / group : 0;
-        return rad_load_f32(p, dt, (rblk > 1 ? row / rblk : row) * rs + g * cs);
-    }
-};
-
-static Scales make_scales(const RadTensor* s, int64_t rows, int64_t K) {
-    Scales q{};
-    q.rblk = 1;
-    if (!s || !s->data || rows <= 0 || numel(s) <= 0) {
-        q.p = nullptr; q.group = K; q.dt = RAD_F32; return q;
-    }
-    q.p = s->data;
-    q.dt = s->dtype;
-    int64_t groups = 0;
-    if (s->rank >= 2) {
-        const int64_t srows = s->shape[s->rank - 2];
-        q.rblk = srows >= rows ? 1 : grid_block(rows, srows);
-        groups = s->shape[s->rank - 1];
-        q.rs = s->stride[s->rank - 2];
-        q.cs = s->stride[s->rank - 1];
-    } else {
-        const int64_t nel = numel(s);
-        if (nel >= rows) { groups = nel / rows; q.rs = groups; }
-        else             { groups = 1; q.rblk = grid_block(rows, nel); q.rs = 1; }
-        q.cs = 1;
-    }
-    q.group = grid_block(K, groups);
-    return q;
-}
-
 /* A pool operand [S, rows, cols]; see libref/ref_lora.cpp. */
-struct Pool3 { int64_t s0, s1, s2; };
+struct Pool3 { int64_t s0, s1; };
 static inline Pool3 pool3(const RadTensor* t, int64_t rows, int64_t cols) {
-    if (t->rank == 3) return Pool3{ t->stride[0], t->stride[1], t->stride[2] };
-    return Pool3{ rows * cols, cols, 1 };
+    if (t->rank == 3) return Pool3{ t->stride[0], t->stride[1] };
+    return Pool3{ rows * cols, cols };
 }
 
 static inline int64_t row_slot(const RadTensor* slot, int64_t m, int64_t S) {
@@ -90,7 +43,8 @@ static inline const float* x_row(const RadTensor* X, const Mat& mx, const Scales
                                  int64_t K, float* xb) {
     const float* xv = in_row(X, m * mx.rs, K, xb);
     if (!SA.p) return xv;
-    for (int64_t k = 0; k < K; ++k) xb[k] = xv[k] * SA.at(m, k);
+    for (int64_t k = 0; k < K; ++k)
+        xb[k] = xv[k] * SA.grp(m, SA.group > 0 ? k / SA.group : 0);
     return xb;
 }
 
@@ -118,7 +72,7 @@ AVX_KERNEL(lora_shrink) {
         if (RS->dtype != RAD_F32) return RAD_E_DTYPE;
         if (numel(RS) < S * R) return RAD_E_SHAPE;
     }
-    const Scales SA = make_scales(XS, M, K);
+    const Scales SA = make_scales(XS, M, K, false);
     const int64_t gp = p_int(a, "group", 0);
     if (gp > 0 && SA.p && (K + gp - 1) / gp != (K + SA.group - 1) / SA.group) return RAD_E_SHAPE;
 
@@ -183,22 +137,42 @@ static int expand_impl(const RadArgs* a, bool bf16_t) {
     const int64_t sc_c = SC->rank >= 2 ? laststride(SC) : 1;
     const float* const scd = (const float*)SC->data;
 
-    AVX_PARALLEL_FOR_IF(M * N * R >= AVX_PAR_MIN)
-    for (int64_t e = 0; e < M * N; ++e) {
-        const int64_t m = e / N, n = e - m * N;
+    auto load_t = [&](int64_t m, float* tb) -> const float* {
+        const float* tv = in_row(T, m * mt.rs, R, tb);
+        if (!bf16_t) return tv;
+        if (tv != tb) std::memcpy(tb, tv, (size_t)R * sizeof(float));
+        for (int64_t j = 0; j < R; ++j) tb[j] = rad_bf16_to_f32(rad_f32_to_bf16(tb[j]));
+        return tb;
+    };
+
+    if (M >= 8) {
+        AVX_PARALLEL_FOR_IF(M * N * R >= AVX_PAR_MIN)
+        for (int64_t m = 0; m < M; ++m) {
+            const int64_t s = row_slot(SL, m, S);
+            if (s < 0) continue;                         /* a base row: not read, not written */
+            const float* tv = load_t(m, scratch_f32((size_t)R));
+            float* bb = scratch_f32_b((size_t)R);
+            for (int64_t n = 0; n < N; ++n) {
+                const float* bv = in_row(LB, s * pb.s0 + n * pb.s1, R, bb);
+                const float d = scd[s * sc_r + n * sc_c] * dotf(tv, bv, R);
+                const int64_t o = m * ys_r + n * ys_c;
+                stt(Y, o, ldt(Y, o) + d);
+            }
+        }
+        return RAD_OK;
+    }
+    for (int64_t m = 0; m < M; ++m) {
         const int64_t s = row_slot(SL, m, S);
         if (s < 0) continue;                             /* a base row: not read, not written */
-        const float* tv = in_row(T, m * mt.rs, R, scratch_f32((size_t)R));
-        if (bf16_t) {
-            float* tr = scratch_f32((size_t)R);
-            if (tr != tv) for (int64_t j = 0; j < R; ++j) tr[j] = tv[j];
-            for (int64_t j = 0; j < R; ++j) tr[j] = rad_bf16_to_f32(rad_f32_to_bf16(tr[j]));
-            tv = tr;
+        /* Calling thread's first buffer holds row m; workers write only to their second buffer. */
+        const float* tv = load_t(m, scratch_f32((size_t)R));
+        AVX_PARALLEL_FOR_IF(N * R >= AVX_PAR_MIN)
+        for (int64_t n = 0; n < N; ++n) {
+            const float* bv = in_row(LB, s * pb.s0 + n * pb.s1, R, scratch_f32_b((size_t)R));
+            const float d = scd[s * sc_r + n * sc_c] * dotf(tv, bv, R);
+            const int64_t o = m * ys_r + n * ys_c;
+            stt(Y, o, ldt(Y, o) + d);
         }
-        const float* bv = in_row(LB, s * pb.s0 + n * pb.s1, R, scratch_f32_b((size_t)R));
-        const float d = scd[s * sc_r + n * sc_c] * dotf(tv, bv, R);
-        const int64_t o = m * ys_r + n * ys_c;
-        stt(Y, o, ldt(Y, o) + d);
     }
     return RAD_OK;
 }

@@ -16,6 +16,7 @@
 
 namespace {
 
+template <bool ROT>
 __global__ void __launch_bounds__(128) fp8a16_mv_kernel(const uint16_t* __restrict__ x,
                                                         const uint8_t* __restrict__ w,
                                                         const uint16_t* __restrict__ ws,
@@ -25,18 +26,35 @@ __global__ void __launch_bounds__(128) fp8a16_mv_kernel(const uint16_t* __restri
                                                         long c_ld) {
     const int lane = (int)threadIdx.x & 31;
     const int wave = (int)threadIdx.x >> 5;
-    const int n0 = ((int)blockIdx.x * 4 + wave) * rb;
+    const int wid = (int)blockIdx.x * 4 + wave;
+    const int n0 = wid * rb;
     const long nchunks = K >> 4;                    /* 16 codes a chunk */
+    /* When ROT is true (w_ld % 1024 == 0 && K % 1024 == 0, so nchunks % 32 == 0 with no tail),
+     * XOR the 512-B (2-channel) wave step within a power-of-two window up to 4 KiB (16 channels)
+     * so concurrent waves spread across all DRAM channels while keeping X L2-local. When
+     * w_ld % 4096 != 0 (e.g. K = 1024, 2048, 5120), also permute the wave's rb rows so rows
+     * land across distinct 4- or 8-channel quadrants simultaneously. Non-conflict shapes
+     * instantiate ROT == false with identical codegen to baseline. */
+    const long niters = nchunks >> 5;
+    const long itmask = ROT ? (((niters & -niters) - 1L) & 7L) : 0L;
+    const int rswz = (ROT && (w_ld & 4095) != 0 && rb > 1 && (rb & (rb - 1)) == 0)
+                         ? (wid & (rb - 1))
+                         : 0;
     for (int r = 0; r < rb; ++r) {
-        const int n = n0 + r;
-        if (n >= N) return;
+        const int n = ROT ? (n0 + (r ^ rswz)) : (n0 + r);
+        if (n >= N) {
+            if constexpr (ROT) continue;
+            else return;
+        }
         const uint8_t* wr = w + (long)n * w_ld;
         const uint16_t* sr = ws + (long)(n >> 7) * sw_ld;
+        const long itswz = ROT ? ((long)(wid ^ r) & itmask) : 0L;
         float acc[8];
 #pragma unroll
         for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
-        for (long c = lane; c < nchunks; c += 32) {
-            const long k0 = c << 4;
+        const long loop_end = ROT ? niters : nchunks;
+        for (long idx = ROT ? 0L : (long)lane; idx < loop_end; idx += (ROT ? 1L : 32L)) {
+            const long k0 = ROT ? ((((idx ^ itswz) << 5) + lane) << 4) : (idx << 4);
             const float wsc = bf16_to_f32(sr[k0 >> 7]);
             const uint4 wb = *(const uint4*)(wr + k0);
             const uint32_t qw[4] = { wb.x, wb.y, wb.z, wb.w };
@@ -101,9 +119,16 @@ extern "C" int halo_rad_gemm_fp8a16_m1(const RadArgs* a, RadStream stream) {
     halo_cfg_mv(a, &mv);
     const int rb = mv.rb > 0 ? mv.rb : 4;
     const int waves = (int)((N + rb - 1) / rb);
-    fp8a16_mv_kernel<<<dim3((waves + 3) / 4), 128, 0, (hipStream_t)stream>>>(
-        (const uint16_t*)halo_p(X), (const uint8_t*)halo_p(W), (const uint16_t*)halo_p(S),
-        (uint16_t*)halo_p(Y), (int)M, (int)N, K, (int)sk, rb, K, K, sk, N);
+    const bool rot = ((K & 1023) == 0);
+    if (rot) {
+        fp8a16_mv_kernel<true><<<dim3((waves + 3) / 4), 128, 0, (hipStream_t)stream>>>(
+            (const uint16_t*)halo_p(X), (const uint8_t*)halo_p(W), (const uint16_t*)halo_p(S),
+            (uint16_t*)halo_p(Y), (int)M, (int)N, K, (int)sk, rb, K, K, sk, N);
+    } else {
+        fp8a16_mv_kernel<false><<<dim3((waves + 3) / 4), 128, 0, (hipStream_t)stream>>>(
+            (const uint16_t*)halo_p(X), (const uint8_t*)halo_p(W), (const uint16_t*)halo_p(S),
+            (uint16_t*)halo_p(Y), (int)M, (int)N, K, (int)sk, rb, K, K, sk, N);
+    }
     return hipGetLastError() == hipSuccess ? RAD_OK : RAD_E_DEVICE;
 }
 
@@ -127,10 +152,18 @@ static int fp8a16_mv_launch(long a, long wq, long ws, long c, int M, int K, int 
     if (!sw_ld) sw_ld = K / 128;
     if (!rb) rb = 4;
     const int waves = (N + rb - 1) / rb;
-    fp8a16_mv_kernel<<<dim3((waves + 3) / 4), 128, 0, (hipStream_t)stream>>>(
-        (const uint16_t*)(uintptr_t)a, (const uint8_t*)(uintptr_t)wq,
-        (const uint16_t*)(uintptr_t)ws, (uint16_t*)(uintptr_t)c, M, N, K, K / 128, rb,
-        a_ld, w_ld, sw_ld, c_ld);
+    const bool rot = ((w_ld & 1023) == 0 && (K & 1023) == 0);
+    if (rot) {
+        fp8a16_mv_kernel<true><<<dim3((waves + 3) / 4), 128, 0, (hipStream_t)stream>>>(
+            (const uint16_t*)(uintptr_t)a, (const uint8_t*)(uintptr_t)wq,
+            (const uint16_t*)(uintptr_t)ws, (uint16_t*)(uintptr_t)c, M, N, K, K / 128, rb,
+            a_ld, w_ld, sw_ld, c_ld);
+    } else {
+        fp8a16_mv_kernel<false><<<dim3((waves + 3) / 4), 128, 0, (hipStream_t)stream>>>(
+            (const uint16_t*)(uintptr_t)a, (const uint8_t*)(uintptr_t)wq,
+            (const uint16_t*)(uintptr_t)ws, (uint16_t*)(uintptr_t)c, M, N, K, K / 128, rb,
+            a_ld, w_ld, sw_ld, c_ld);
+    }
     return hipGetLastError() == hipSuccess ? 0 : -6;
 }
 

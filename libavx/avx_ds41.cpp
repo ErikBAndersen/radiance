@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 using namespace avx;
 
@@ -21,16 +22,21 @@ AVX_KERNEL(ds41_vit_rope2d) {
     const float theta = p_f32(a, "theta", 0);
     if (M <= 0 || M > p_int(a, "M", 0) || D <= 0 || D % 4 || H <= 0 || !(theta > 0) ||
         !std::isfinite(theta) || x->rank != 2 || x->shape[0] < M || x->shape[1] != 3 * H * D ||
-        rc->rank != 2 || rc->shape[0] < 2 || rc->shape[1] < M)
+        rc->rank != 2 || rc->shape[0] != 2 || rc->shape[1] != M)
         return RAD_E_SHAPE;
     if (rc->dtype != RAD_I32 || (x->dtype != RAD_BF16 && x->dtype != RAD_F32)) return RAD_E_DTYPE;
+    for (int64_t r = 0; r < 2; ++r)
+        for (int64_t p = 0; p < M; ++p)
+            if (ldi(rc, r * rc->stride[0] + p * rc->stride[1]) < 0) return RAD_E_INVAL;
     const int64_t rot = D / 2, quad = D / 4;
+    std::vector<float> inv((size_t)quad);
+    for (int64_t j = 0; j < quad; ++j) inv[(size_t)j] = 1.0f / sc_pow(theta, (float)(2 * j) / (float)rot);
+    AVX_PARALLEL_FOR_IF(M * H * D >= AVX_PAR_MIN)
     for (int64_t p = 0; p < M; ++p)
         for (int64_t i = 0; i < rot; ++i) {
             const int64_t axis = i / quad, j = i % quad;
             const float pos = (float)ldi(rc, axis * rc->stride[0] + p * rc->stride[1]);
-            const float inv = 1.0f / sc_pow(theta, (float)(2 * j) / (float)rot);
-            const float ang = pos * inv;
+            const float ang = pos * inv[(size_t)j];
             const float c = sc_cos(ang), s = sc_sin(ang);
             for (int64_t h = 0; h < 2 * H; ++h) {
                 const int64_t u = rowoff(x, p, 3 * H * D) + (h * D + i) * laststride(x);
@@ -55,32 +61,37 @@ AVX_KERNEL(ds41_pack3x3) {
     if (rc->dtype != RAD_I32 || x->dtype != y->dtype ||
         (x->dtype != RAD_BF16 && x->dtype != RAD_F32))
         return RAD_E_DTYPE;
+    struct Seg { int64_t p, r0, h, w, oh, ow; };
+    std::vector<Seg> segs;
     int64_t r0 = 0;
     for (int64_t p = 0; p < M;) {
         const int64_t h = ldi(rc, 2 * rc->stride[0] + p * rc->stride[1]);
         const int64_t w = ldi(rc, 3 * rc->stride[0] + p * rc->stride[1]);
-        if (h <= 0 || w <= 0 || h * w > M - p) return RAD_E_INVAL;
+        if (h <= 0 || w <= 0 || h > (M - p) / w) return RAD_E_INVAL;
         const int64_t oh = (h + K - 1) / K, ow = (w + K - 1) / K;
-        if (r0 + oh * ow > y->shape[0]) return RAD_E_SHAPE;
-        for (int64_t oy = 0; oy < oh; ++oy)
-            for (int64_t ox = 0; ox < ow; ++ox) {
-                const int64_t r = r0 + oy * ow + ox;
+        if (oh > (y->shape[0] - r0) / ow) return RAD_E_SHAPE;
+        segs.push_back({ p, r0, h, w, oh, ow });
+        r0 += oh * ow;
+        p += h * w;
+    }
+    if (r0 != y->shape[0]) return RAD_E_SHAPE;
+    for (const Seg& sg : segs) {
+        for (int64_t oy = 0; oy < sg.oh; ++oy)
+            for (int64_t ox = 0; ox < sg.ow; ++ox) {
+                const int64_t r = sg.r0 + oy * sg.ow + ox;
                 for (int64_t j = 0; j < N; ++j)
                     for (int64_t dy = 0; dy < K; ++dy)
                         for (int64_t dx = 0; dx < K; ++dx) {
                             const int64_t yy = oy * K + dy, xx = ox * K + dx;
                             const int64_t dst =
                                 rowoff(y, r, N * K * K) + (j * K * K + dy * K + dx) * laststride(y);
-                            if (yy < h && xx < w)
-                                stt(y, dst, ldt(x, rowoff(x, p + yy * w + xx, N) + j * laststride(x)));
+                            if (yy < sg.h && xx < sg.w)
+                                stt(y, dst, ldt(x, rowoff(x, sg.p + yy * sg.w + xx, N) + j * laststride(x)));
                             else
                                 stt(y, dst, 0.0f);
                         }
             }
-        r0 += oh * ow;
-        p += h * w;
     }
-    if (r0 != y->shape[0]) return RAD_E_SHAPE;
     return RAD_OK;
 }
 
@@ -98,7 +109,7 @@ AVX_KERNEL(ds41_span_rows) {
     const int64_t row[3] = { 0, 2, 3 };
     for (int k = 0; k < 3; ++k)
         for (int64_t i = 0; i < n; ++i)
-            stt(y, rowoff(y, row[k], n) + i * laststride(y), ldt(src[k], i * src[k]->stride[0]));
+            stt(y, rowoff(y, row[k], n) + i * laststride(y), ldt(src[k], offlin(src[k], i)));
     return RAD_OK;
 }
 
@@ -122,12 +133,14 @@ AVX_KERNEL(router_scored_topk_vl) {
         vl.dtype != RAD_F32 || mask.rank != 1 || mask.shape[0] < lg.shape[0] ||
         mask.dtype != RAD_I32 || ids.dtype != RAD_I32 || ids.rank != 2 || w.rank != 2 ||
         ids.shape[0] != lg.shape[0] || w.shape[0] != lg.shape[0] || ids.shape[1] != k ||
-        w.shape[1] != k || !lg.data || !bias.data || !vl.data || !mask.data)
+        w.shape[1] != k)
         return RAD_E_SHAPE;
+    AVX_PARALLEL_FOR_IF(lg.shape[0] * ne >= AVX_PAR_MIN)
     for (int64_t r = 0; r < lg.shape[0]; ++r) {
         const RadTensor* bsel = ldi(&mask, r * laststride(&mask)) != 0 ? &vl : &bias;
         float raw[512], scores[512], ranked[512], chosen[512];
         int index[512];
+        bool used[512] = {};
         float mx = -INFINITY, den = 0;
         for (int64_t e = 0; e < ne; ++e) {
             raw[e] = scores[e] = ldt(&lg, rowoff(&lg, r, ne) + e * laststride(&lg));
@@ -137,24 +150,35 @@ AVX_KERNEL(router_scored_topk_vl) {
             if (score == Score::Sigmoid || score == Score::SigmoidLogit)
                 scores[e] = 1.0f / (1.0f + sc_exp(-scores[e]));
             else if (score == Score::SqrtSoftplus) scores[e] = std::sqrt(softplus20(scores[e]));
-            else { scores[e] = std::exp(scores[e] - mx); den += scores[e]; }
+            else if (mx == -INFINITY) scores[e] = 0.0f;
+            else if (mx == INFINITY) {
+                scores[e] = raw[e] == INFINITY ? 1.0f : 0.0f;
+                den += scores[e];
+            } else {
+                scores[e] = std::exp(scores[e] - mx);
+                den += scores[e];
+            }
         }
         for (int64_t e = 0; e < ne; ++e) {
-            if (score == Score::Softmax) scores[e] /= den;
+            if (score == Score::Softmax) scores[e] = den > 0.0f ? scores[e] / den : 0.0f;
             ranked[e] = (score == Score::SigmoidLogit ? raw[e] : scores[e]) +
                         ldt(bsel, e * laststride(bsel));
         }
         float total = 0;
         for (int64_t j = 0; j < k; ++j) {
             int winner = -1;
-            for (int64_t e = 0; e < ne; ++e)
-                if (ranked[e] > -INFINITY && (winner < 0 || ranked[e] > ranked[winner]))
-                    winner = (int)e;
-            if (winner < 0) return RAD_E_SHAPE;
+            for (int64_t e = 0; e < ne; ++e) {
+                if (used[e] || ranked[e] != ranked[e]) continue;
+                if (winner < 0 || ranked[e] > ranked[winner]) winner = (int)e;
+            }
+            if (winner < 0) {
+                for (int64_t e = 0; e < ne; ++e)
+                    if (!used[e]) { winner = (int)e; break; }
+            }
+            used[winner] = true;
             index[j] = winner;
             chosen[j] = scores[winner];
             total += chosen[j];
-            ranked[winner] = -INFINITY;
         }
         const float mult = norm ? factor / (total + 1e-20f) : factor;
         for (int64_t j = 0; j < k; ++j) {

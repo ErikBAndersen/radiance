@@ -5,10 +5,11 @@
 
 namespace rad {
 
-void LookupGate::configure(int max_depth) {
+void LookupGate::configure(int max_depth, int row_cost_pct) {
     max_depth_ = max_depth < 0 ? 0 : (max_depth > RAD_SCHED_MAX_SPEC ? RAD_SCHED_MAX_SPEC : max_depth);
     alpha_ = 1.0 - std::exp2(-1.0 / kHalfLife);
-    cost_.reset(kRowCost);
+    cost_.reset(row_cost_pct > 0 ? row_cost_pct / 100.0 : kRowCost);
+    timed_ = row_cost_pct <= 0;
     proposed_ = held_ = held_drafts_ = held_hits_ = 0;
 }
 
@@ -100,7 +101,9 @@ bool LookupGate::pays(double gain, int k, int64_t rows, double tokens) const {
     return gain * t0 > tokens * (t1 - t0);
 }
 
-void LookupGate::step_time(int64_t rows, double ms) { cost_.sample(rows, ms); }
+void LookupGate::step_time(int64_t rows, double ms) {
+    if (timed_) cost_.sample(rows, ms);
+}
 
 int64_t LookupGate::cost_samples(int64_t rows) const { return cost_.samples(rows); }
 

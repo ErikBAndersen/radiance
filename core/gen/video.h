@@ -14,10 +14,7 @@
 
 #include <atomic>
 #include <cmath>
-#include <condition_variable>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -93,6 +90,20 @@ struct VideoRefMedia {
     int32_t            small_h = 0, small_w = 0;
 };
 
+/* The schedules a request may name: the model's own, then ComfyUI's `simple`, `beta` (0.6, 0.6)
+ * and RES4LYF's `beta_57` (0.5, 0.7) over a 1000-step flow table at each stream's shift. */
+enum { VIDEO_SCHED_NORMAL = 0, VIDEO_SCHED_SIMPLE = 1, VIDEO_SCHED_BETA = 2, VIDEO_SCHED_BETA_57 = 3,
+       VIDEO_SCHED_COUNT = 4 };
+/* The names requests give RAD_SAMPLER_* and VIDEO_SCHED_*; "" and -1 for one there is not. */
+const char* video_sampler_name(int32_t id);
+int32_t     video_sampler_id(const std::string& name);
+const char* video_scheduler_name(int32_t id);
+int32_t     video_scheduler_id(const std::string& name);
+/* What a model serves: RAD_SAMPLER_* as 1 << id (`stated` is Program::video_samplers), and whether
+ * a request may name a schedule other than the model's own. */
+uint32_t video_samplers(const RadVideoGenDecl& d, uint32_t stated);
+bool     video_schedulers(const RadVideoGenDecl& d, uint32_t stated);
+
 struct VideoRequest {
     std::vector<int32_t> tokens;   /* the prompt, rendered and tokenised */
     int32_t  width = 0, height = 0;   /* pixels, within the declaration's limits */
@@ -100,6 +111,7 @@ struct VideoRequest {
     int32_t  steps = 0;            /* sigma grid points; 0: the model's default */
     /* RAD_SAMPLER_* (abi/rad_runtime.h), or -1 for the model's default. */
     int32_t  sampler = -1;
+    int32_t  scheduler = 0;        /* VIDEO_SCHED_* */
     /* Each stream's schedule shift; 0: the declaration's. */
     double   shift_video = 0.0;
     double   shift_audio = 0.0;
@@ -154,7 +166,8 @@ void video_small_size(const RadVideoGenDecl& d, int32_t width, int32_t height, d
  * count outside its declaration. `video_tokens` are the video's latent tokens, which form 1's dynamic shift
  * reads. With `refine` (form 1 and refinement rungs) the rungs are followed by the refinement
  * rungs instead of a 0, the evaluations their sum. `shift_video` and `shift_audio` replace the
- * declaration's shifts of form 0 or UniPC when above 0. */
+ * declaration's shifts of form 0 or UniPC when above 0. `scheduler` other than the model's own
+ * (form 0 without rungs) reads `steps` - 1 evaluations off ComfyUI's table. */
 struct VideoSchedule {
     std::vector<float> sig_v, sig_a;
     std::vector<wan::UniPCStep> unipc;
@@ -162,7 +175,7 @@ struct VideoSchedule {
 };
 VideoSchedule video_schedule(const RadVideoGenDecl& d, int32_t steps, int64_t video_tokens = 0,
                              bool refine = false, double shift_video = 0.0,
-                             double shift_audio = 0.0);
+                             double shift_audio = 0.0, int32_t scheduler = VIDEO_SCHED_NORMAL);
 
 }  /* namespace gen */
 }  /* namespace rad */

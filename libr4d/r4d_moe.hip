@@ -3003,7 +3003,11 @@ __global__ __launch_bounds__(4 * kWave) void moe_w4_rows_kernel(
 constexpr uint32_t kBK16 = 64;            // bf16 K elements staged per pass
 constexpr uint32_t kP16  = kBK16 + 8;     // the LDS row pitch, in elements
 
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h
+typedef short   mb_v8bf __attribute__((ext_vector_type(8)));
+#else
 typedef __bf16 mb_v8bf __attribute__((ext_vector_type(8)));
+#endif
 typedef float  mb_v8f  __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ mb_v8f mb_mma(mb_v8bf a, mb_v8bf b, mb_v8f c) {
@@ -4951,7 +4955,11 @@ namespace {
 
 constexpr int kRgKU = 8;                  /* r4d_gemm_bf16_nt_m64's KU: the unroll, not the order */
 
+#if defined(RAD_HIP_STRICT_BUILTINS)   // r4d_dt16.h
+typedef short   rg_v8bf __attribute__((ext_vector_type(8)));
+#else
 typedef __bf16 rg_v8bf __attribute__((ext_vector_type(8)));
+#endif
 typedef float  rg_v8f  __attribute__((ext_vector_type(8)));
 /* Global-address-space pointer for the fragment loads, as r4d_gemm_bf16_nt_m64.hip holds it. */
 typedef __attribute__((address_space(1))) const unsigned long long* rg_gu2;

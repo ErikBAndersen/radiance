@@ -11,15 +11,19 @@
 #include "format/table_share.h"
 #include "format/tunecache.h"
 #include "format/imatrix.h"
+#include "format/onnx_file.h"
+#include "format/recipe.h"
 #include "format/safetensors.h"
 #include "format/checkpoint.h"
 
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <signal.h>
 #include <string>
 #include <sys/file.h>
@@ -2403,7 +2407,7 @@ std::vector<uint8_t> gguf_bytes(const std::vector<GgufTensor>& ts,
 
 /* One float of an entry's payload, read by memcpy since a GGUF payload may be unaligned in the
  * mapping. */
-float f32_at(const float* p, size_t i) {
+float f32_at(const void* p, size_t i) {
     float v = 0.0f;
     std::memcpy(&v, (const char*)p + i * sizeof(float), sizeof v);
     return v;
@@ -2960,6 +2964,318 @@ TEST(header_bit63_and_shape_plane_overflows_are_refused) {
           } },
     };
     expect_refusals(p, cases);
+}
+
+TEST(radfile_validate_rejects_unterminated_role_and_writer_rejects_split_expert_layers) {
+    /* Unterminated plane role in an encoding record must be refused before rad_enc_valid reads
+     * past RAD_ENC_STR bytes. */
+    const std::string p = write_model("unterm_role").path;
+    const std::vector<Refusal> cases = {
+        { "unterminated plane role", "unterminated role",
+          [](std::vector<uint8_t>& all, const RadFileHeader& h) {
+              RadEncoding enc = get<RadEncoding>(all, h.enc_off);
+              std::memset(enc.plane[0].role, 'R', RAD_ENC_STR);
+              put(all, h.enc_off, enc);
+          } },
+    };
+    expect_refusals(p, cases);
+
+    /* RadWriter must refuse revisiting an expert layer after closing it, and must leave its
+     * internal state intact when a bad call is rejected. */
+    const std::string wp = radtest::tmp_path("split_exp.rad");
+    RadWriter w;
+    REQUIRE_EQ(w.begin(wp.c_str()), (int)RAD_OK);
+    w.set_arch("test");
+    const RadEncoding enc = plain_bf16();
+    auto add_exp = [&](const char* name, int32_t layer, int32_t expert, int32_t slot) {
+        RadWriter::Weight wt = mkw(name, enc, 4, 4, layer, expert, slot);
+        Planes pl = planes_of(wt, (uint8_t)(layer * 16 + expert * 4 + slot));
+        return w.add_weight(wt, pl.ptr.data());
+    };
+    CHECK(add_exp("l0.e0.s0", 0, 0, 0) >= 0);
+    CHECK(add_exp("l0.e0.s1", 0, 0, 1) >= 0);
+    /* Bad slot jump (slot 5) must be rejected without corrupting layer 0's run state. */
+    CHECK_EQ(add_exp("l0.e0.bad", 0, 0, 5), (int64_t)RAD_E_INVAL);
+    /* Adding expert 1 on layer 0 must still succeed cleanly after the rejected call. */
+    CHECK(add_exp("l0.e1.s0", 0, 1, 0) >= 0);
+    CHECK(add_exp("l0.e1.s1", 0, 1, 1) >= 0);
+    /* Start layer 1 (closing layer 0). */
+    CHECK(add_exp("l1.e0.s0", 1, 0, 0) >= 0);
+    CHECK(add_exp("l1.e0.s1", 1, 0, 1) >= 0);
+    /* Revisiting layer 0 after layer 1 must be refused. */
+    CHECK_EQ(add_exp("l0.e2.s0", 0, 2, 0), (int64_t)RAD_E_INVAL);
+    CHECK_OK(w.finish());
+}
+
+TEST(safetensors_rank0_numel_missing_fields_and_erange_validation) {
+    /* Default-constructed StTensor has numel() == 0; an opened rank-0 scalar has numel() == 1. */
+    StTensor empty_t{};
+    CHECK_EQ(empty_t.numel(), (int64_t)0);
+
+    const std::string scalar_path = st_write(
+        "{\"s\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]}}");
+    REQUIRE(!scalar_path.empty());
+    SafeTensorsFile st;
+    REQUIRE_EQ(st.open(scalar_path), (int)RAD_OK);
+    const StTensor* s = st.find("s");
+    REQUIRE(s != nullptr);
+    CHECK_EQ(s->numel(), (int64_t)1);
+    st.close();
+
+    /* Missing required fields, leading '+', and overflowing integer fields must be refused. */
+    const char* bad[] = {
+        "{\"t\":{\"shape\":[1],\"data_offsets\":[0,4]}}",
+        "{\"t\":{\"dtype\":\"F32\",\"data_offsets\":[0,4]}}",
+        "{\"t\":{\"dtype\":\"F32\",\"shape\":[1]}}",
+        "{\"t\":{\"dtype\":\"F32\",\"shape\":[+1],\"data_offsets\":[0,4]}}",
+        "{\"t\":{\"dtype\":\"F32\",\"shape\":[99999999999999999999],\"data_offsets\":[0,4]}}",
+        "{\"t\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,99999999999999999999]}}",
+    };
+    for (const char* h : bad) {
+        const std::string bp = st_write(h);
+        REQUIRE(!bp.empty());
+        SafeTensorsFile b;
+        CHECK_EQ(b.open(bp), (int)RAD_E_FORMAT);
+    }
+}
+
+TEST(onnx_file_enforces_field_dtype_matching_and_reads_unpacked_repeated) {
+    auto put_varint = [](std::string& dst, uint64_t v) {
+        do {
+            uint8_t b = (uint8_t)(v & 0x7fu);
+            v >>= 7;
+            if (v) b |= 0x80u;
+            dst.push_back((char)b);
+        } while (v);
+    };
+    auto put_len = [&](std::string& dst, uint32_t field, const std::string& payload) {
+        put_varint(dst, ((uint64_t)field << 3) | 2u);
+        put_varint(dst, payload.size());
+        dst += payload;
+    };
+    auto wrap_model = [&](const std::string& tensor_proto) {
+        std::string graph, model;
+        put_len(graph, 5, tensor_proto);  /* GraphProto.initializer */
+        put_len(model, 7, graph);         /* ModelProto.graph */
+        return model;
+    };
+
+    /* Unpacked repeated float_data (field 4, wire 5) for FLOAT (1) -> exact 2 floats. */
+    {
+        std::string tp;
+        put_varint(tp, (1u << 3) | 0u); put_varint(tp, 2);      /* dims = [2] */
+        put_varint(tp, (2u << 3) | 0u); put_varint(tp, 1);      /* data_type = FLOAT */
+        const float vals[2] = { 1.5f, -2.25f };
+        for (float fv : vals) {
+            put_varint(tp, (4u << 3) | 5u);
+            char raw[4];
+            std::memcpy(raw, &fv, 4);
+            tp.append(raw, 4);
+        }
+        put_len(tp, 8, "w_f32");
+        const std::string path = write_tmp("onnx_unpacked_f32.onnx", wrap_model(tp));
+        OnnxFile ox;
+        std::string why;
+        REQUIRE_EQ(ox.open(path, &why), (int)RAD_OK);
+        REQUIRE_EQ(ox.tensors().size(), (size_t)1);
+        CHECK_EQ(ox.tensors()[0].dtype, (uint32_t)RAD_F32);
+        CHECK_EQ(ox.tensors()[0].bytes, (uint64_t)8);
+        float out[2] = {};
+        std::memcpy(out, ox.tensors()[0].data, 8);
+        CHECK_EQ(out[0], 1.5f);
+        CHECK_EQ(out[1], -2.25f);
+    }
+
+    /* Unpacked repeated int32_data (field 5, wire 0) for INT32 (6) -> exact 2 ints. */
+    {
+        std::string tp;
+        put_varint(tp, (1u << 3) | 0u); put_varint(tp, 2);      /* dims = [2] */
+        put_varint(tp, (2u << 3) | 0u); put_varint(tp, 6);      /* data_type = INT32 */
+        put_varint(tp, (5u << 3) | 0u); put_varint(tp, 42);
+        put_varint(tp, (5u << 3) | 0u); put_varint(tp, (uint64_t)(uint32_t)(int32_t)-7);
+        put_len(tp, 8, "w_i32");
+        const std::string path = write_tmp("onnx_unpacked_i32.onnx", wrap_model(tp));
+        OnnxFile ox;
+        std::string why;
+        REQUIRE_EQ(ox.open(path, &why), (int)RAD_OK);
+        REQUIRE_EQ(ox.tensors().size(), (size_t)1);
+        CHECK_EQ(ox.tensors()[0].dtype, (uint32_t)RAD_I32);
+        int32_t out[2] = {};
+        std::memcpy(out, ox.tensors()[0].data, 8);
+        CHECK_EQ(out[0], 42);
+        CHECK_EQ(out[1], -7);
+    }
+
+    /* Mismatched float_data field for INT32 dtype must be refused. */
+    {
+        std::string tp;
+        put_varint(tp, (1u << 3) | 0u); put_varint(tp, 1);      /* dims = [1] */
+        put_varint(tp, (2u << 3) | 0u); put_varint(tp, 6);      /* data_type = INT32 */
+        put_varint(tp, (4u << 3) | 5u);
+        const float fv = 1.0f;
+        char raw[4];
+        std::memcpy(raw, &fv, 4);
+        tp.append(raw, 4);
+        put_len(tp, 8, "bad_field");
+        const std::string path = write_tmp("onnx_mismatch.onnx", wrap_model(tp));
+        OnnxFile ox;
+        std::string why;
+        CHECK(ox.open(path, &why) < 0);
+    }
+}
+
+TEST(tunecache_rejects_bad_machine_trailing_garbage_and_control_chars_on_save) {
+    const std::string home = radtest::tmp_path("home_strict");
+    ::mkdir(home.c_str(), 0755);
+    ::mkdir((home + "/tune").c_str(), 0755);
+    const std::string path = TuneCache::path_for(home, "box-a");
+
+    /* Bare "machine" line must fail and clear any previously parsed rows. */
+    {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::fputs("radtune 2\n"
+                   "gemm_x libr4d mb=2 3.5 2026-01-01T00:00:00Z K=1\n"
+                   "machine\n", f);
+        std::fclose(f);
+        TuneCache c;
+        CHECK_EQ(c.load(home, "box-a"), (int)RAD_E_FORMAT);
+        CHECK(c.empty());
+    }
+
+    /* Mismatched "machine" line after a row must fail and clear rows. */
+    {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::fputs("radtune 2\n"
+                   "gemm_x libr4d mb=2 3.5 2026-01-01T00:00:00Z K=1\n"
+                   "machine box-b\n", f);
+        std::fclose(f);
+        TuneCache c;
+        CHECK_EQ(c.load(home, "box-a"), (int)RAD_E_FORMAT);
+        CHECK(c.empty());
+    }
+
+    /* Trailing garbage on timing ("12.3xyz") must be rejected as malformed. */
+    {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        REQUIRE(f != nullptr);
+        std::fputs("radtune 2\n"
+                   "machine box-a\n"
+                   "gemm_bad libr4d mb=2 12.3xyz 2026-01-01T00:00:00Z K=1\n"
+                   "gemm_ok libr4d mb=2 12.5 2026-01-01T00:00:00Z K=2\n", f);
+        std::fclose(f);
+        TuneCache c;
+        CHECK_OK(c.load(home, "box-a"));
+        CHECK(c.find("gemm_bad", "libr4d", "K=1") == nullptr);
+        CHECK(c.find("gemm_ok", "libr4d", "K=2") != nullptr);
+    }
+
+    /* parse_choice rejects overflowing integers instead of clamping to LLONG_MAX. */
+    CHECK(TuneCache::parse_choice("sk=99999999999999999999").empty());
+    CHECK(TuneCache::parse_choice("sk= 8").empty());
+
+    /* save() skips rows with whitespace/control chars in single-token fields or newlines in geom
+     * without corrupting valid rows on reload. */
+    {
+        TuneCache c;
+        c.set_machine("box-a");
+        TuneRow bad_ws;
+        bad_ws.kernel = "gemm bad";
+        bad_ws.plugin = "libr4d";
+        bad_ws.choice = "mb=2";
+        bad_ws.us = 1.0;
+        bad_ws.geom = "K=1";
+        c.put(bad_ws);
+
+        TuneRow bad_nl;
+        bad_nl.kernel = "gemm_nl";
+        bad_nl.plugin = "libr4d";
+        bad_nl.choice = "mb=2";
+        bad_nl.us = 1.0;
+        bad_nl.geom = "K=1\nfake libr4d mb=1 0.1 - K=9";
+        c.put(bad_nl);
+
+        TuneRow good;
+        good.kernel = "gemm_good";
+        good.plugin = "libr4d";
+        good.choice = "mb=2";
+        good.us = 2.5;
+        good.geom = "K=2";
+        c.put(good);
+
+        CHECK_OK(c.save(home));
+        TuneCache back;
+        CHECK_OK(back.load(home, "box-a"));
+        CHECK_EQ(back.rows().size(), (size_t)1);
+        CHECK(back.find("gemm_good", "libr4d", "K=2") != nullptr);
+        CHECK(back.find("fake", "libr4d", "K=9") == nullptr);
+    }
+}
+
+TEST(imatrix_and_recipe_handle_non_finite_values_safely) {
+    /* +Inf / NaN values in imatrix must fall back to uniform 1.0f importance. */
+    const float pinf = std::numeric_limits<float>::infinity();
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const std::string path = write_tmp("nonfinite.imatrix", gguf_bytes(
+        { { "inf_t.in_sum2", { 3 }, { 1.0f, pinf, 2.0f } },
+          { "nan_t.in_sum2", { 3 }, { 1.0f, qnan, 2.0f } } }, {}));
+    ImatrixFile im;
+    REQUIRE_EQ(im.open(path), (int)RAD_OK);
+    for (const char* name : { "inf_t", "nan_t" }) {
+        std::vector<float> imp;
+        REQUIRE(im.importance(name, 0, &imp));
+        REQUIRE_EQ(imp.size(), (size_t)3);
+        for (float v : imp) CHECK_EQ(v, 1.0f);
+    }
+
+    /* Recipe::set_ranks_from_traffic skips NaN and negative shares cleanly without comparator UB. */
+    Recipe rec;
+    std::vector<RadFileProfile> prof = {
+        RadFileProfile{ 0, 0, qnan },
+        RadFileProfile{ 0, 1, 0.25f },
+        RadFileProfile{ 0, 2, -1.0f },
+        RadFileProfile{ 0, 3, 0.75f },
+    };
+    int32_t best = -1;
+    CHECK_EQ(rec.set_ranks_from_traffic(prof, 1, 4, &best), (int64_t)4);
+    CHECK_EQ(best, 3);
+}
+
+TEST(table_file_open_allocates_backing_blocks_for_roundtrip) {
+    const std::string p = radtest::tmp_path("table_alloc.rad");
+    RadWriter w;
+    REQUIRE_EQ(w.begin(p.c_str()), (int)RAD_OK);
+    w.set_arch("radtest");
+    const RadWriter::Weight wt = mkw("talloc.weight", plain_bf16(), 64, 128, -1, -1, 0);
+    const Planes want = planes_of(wt, 13);
+    REQUIRE(w.add_weight(wt, want.ptr.data()) >= 0);
+    REQUIRE_EQ(w.finish(), (int)RAD_OK);
+
+    RadFile f;
+    REQUIRE_EQ(f.open(p.c_str()), (int)RAD_OK);
+    const RadFileEntry* e = f.find("talloc.weight");
+    REQUIRE(e != nullptr);
+    const RadFilePlane& pl = f.plane(*e, 0);
+    const uint8_t* src = f.data(pl);
+    const int64_t n = (int64_t)pl.bytes;
+    const std::string tab = radtest::tmp_path("table_alloc.bin");
+    ::unlink(tab.c_str());
+
+    TableCopy tc{};
+    bool filled = false;
+    std::string why;
+    REQUIRE_EQ(table_file_open(f, src, n, (int64_t)pl.offset, tab, &tc, &filled, &why), (int)RAD_OK);
+    CHECK(filled);
+    CHECK(tc.base != nullptr);
+    CHECK_EQ(tc.bytes, (size_t)n);
+    CHECK_EQ(std::memcmp(tc.base, src, (size_t)n), 0);
+    struct stat st{};
+    REQUIRE_EQ(::stat(tab.c_str(), &st), 0);
+    CHECK(st.st_blocks > 0);
+    ::munmap(tc.base, tc.bytes);
+    ::unlink(tab.c_str());
+    f.close();
 }
 
 RAD_TEST_MAIN()

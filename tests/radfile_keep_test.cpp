@@ -20,6 +20,8 @@
 #include "format/radfile.h"
 
 #include <cstdint>
+#include <filesystem>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -180,6 +182,109 @@ TEST(the_recorded_range_is_what_the_drop_is_asked_to_keep) {
     for (const auto& r : freed) {
         CHECK(!(r.first < off + len && off < r.first + r.second));   /* no overlap with the keep */
     }
+}
+
+TEST(radfile_close_clears_keep_and_appended_blob_drop_keeps_tail_tables) {
+    const std::string dir = radtest::make_tmp_dir("rf_keep");
+    const std::string path = dir + "/test.rad";
+    std::vector<uint8_t> w0(8192, 0x11), w1(8192, 0x22);
+    {
+        RadWriter w;
+        REQUIRE_EQ(w.begin(path.c_str()), (int)RAD_OK);
+        w.set_arch("test");
+        w.meta_s("arch", "test");
+        RadWriter::Weight wt{};
+        wt.name = "w0";
+        wt.enc = rad_enc_plain(RAD_BF16);
+        wt.rank = 2;
+        wt.shape[0] = 64;
+        wt.shape[1] = 64;
+        const void* p0[1] = { w0.data() };
+        CHECK(w.add_weight(wt, p0) >= 0);
+        REQUIRE_EQ(w.finish(), (int)RAD_OK);
+    }
+    /* Append a second tensor so the new metadata/directory tables live at the file's tail,
+     * past data_off + data_bytes. */
+    {
+        RadFile old;
+        REQUIRE_EQ(old.open(path.c_str()), (int)RAD_OK);
+        const RadFileEntry* e0 = old.find("w0");
+        REQUIRE(e0 != nullptr);
+        RadWriter w;
+        REQUIRE_EQ(w.begin_append(path.c_str(), old), (int)RAD_OK);
+        w.set_arch("test");
+        w.meta_s("arch", "test");
+        RadWriter::Weight wt0{};
+        wt0.name = "w0";
+        wt0.enc = old.encoding(*e0);
+        wt0.rank = e0->rank;
+        for (uint32_t d = 0; d < e0->rank; ++d) wt0.shape[d] = e0->shape[d];
+        CHECK(w.add_existing(wt0, old, *e0) >= 0);
+        RadWriter::Weight wt1{};
+        wt1.name = "w1";
+        wt1.enc = rad_enc_plain(RAD_BF16);
+        wt1.rank = 2;
+        wt1.shape[0] = 64;
+        wt1.shape[1] = 64;
+        const void* p1[1] = { w1.data() };
+        CHECK(w.add_weight(wt1, p1) >= 0);
+        old.close();
+        REQUIRE_EQ(w.finish(), (int)RAD_OK);
+    }
+
+    RadFile f;
+    REQUIRE_EQ(f.open(path.c_str()), (int)RAD_OK);
+    const RadFileEntry* e0 = f.find("w0");
+    const RadFileEntry* e1 = f.find("w1");
+    REQUIRE(e0 != nullptr && e1 != nullptr);
+    CHECK_EQ(f.keep_cached(f.data(*e0), (int64_t)e0->bytes), (int64_t)e0->bytes);
+    f.drop_blob_cache();
+    /* Tail tables remain readable after drop_blob_cache(). */
+    CHECK_EQ(std::string(f.get_s("arch", "")), std::string("test"));
+    CHECK(f.find("w1") != nullptr);
+    /* close() clears keep_ and re-open works cleanly. */
+    f.close();
+    REQUIRE_EQ(f.open(path.c_str()), (int)RAD_OK);
+    f.drop_blob_cache();
+    CHECK(f.find("w0") != nullptr && f.find("w1") != nullptr);
+    f.close();
+    std::filesystem::remove_all(dir);
+}
+
+TEST(radfile_append_double_abort_preserves_existing_container) {
+    const std::string dir = radtest::make_tmp_dir("rf_abort2");
+    const std::string path = dir + "/keep.rad";
+    std::vector<uint8_t> w0(8192, 0x33);
+    {
+        RadWriter w;
+        REQUIRE_EQ(w.begin(path.c_str()), (int)RAD_OK);
+        w.set_arch("test");
+        RadWriter::Weight wt{};
+        wt.name = "w0";
+        wt.enc = rad_enc_plain(RAD_BF16);
+        wt.rank = 2;
+        wt.shape[0] = 64;
+        wt.shape[1] = 64;
+        const void* p0[1] = { w0.data() };
+        CHECK(w.add_weight(wt, p0) >= 0);
+        REQUIRE_EQ(w.finish(), (int)RAD_OK);
+    }
+    {
+        RadFile old;
+        REQUIRE_EQ(old.open(path.c_str()), (int)RAD_OK);
+        RadWriter w;
+        REQUIRE_EQ(w.begin_append(path.c_str(), old), (int)RAD_OK);
+        old.close();
+        /* Simulate finish_append() calling abort() internally, then caller calling abort() again. */
+        w.abort();
+        w.abort();
+    }
+    CHECK(std::filesystem::exists(path));
+    RadFile f;
+    REQUIRE_EQ(f.open(path.c_str()), (int)RAD_OK);
+    CHECK(f.find("w0") != nullptr);
+    f.close();
+    std::filesystem::remove_all(dir);
 }
 
 RAD_TEST_MAIN()

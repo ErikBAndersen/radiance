@@ -37,6 +37,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace rad {
@@ -50,6 +51,7 @@ struct SpeechPlan;
 struct SpeechRef {
     std::vector<float> samples;
     std::string        text;
+    bool               from_library = false;
 };
 
 struct Deps {
@@ -87,7 +89,7 @@ struct Deps {
      * whose every request would fail. Absent, the device never counts as stuck. */
     std::function<int64_t()> stuck_ms;
 
-    /* On-demand prefix-cache dump (`POST /admin/prefix-cache/save`, #655). Always saves to the
+    /* On-demand prefix-cache dump (`POST /admin/prefix-cache/save`). Always saves to the
      * operator-configured `--prefix-cache-save` path (`path` must be empty; client-supplied paths
      * are refused). Returns RAD_OK on success (filling `out`), RAD_E_UNSUPPORTED without a host
      * prefix tier or `.rad` container, RAD_E_INVAL when `--prefix-cache-save` is not set or a
@@ -375,6 +377,8 @@ public:
     const std::vector<std::string>& template_off_efforts() const {
         return lim_.template_off_efforts;
     }
+    /* And what enable_thinking = false does on it (OaiLimits::off_switch). */
+    const OffSwitch& off_switch() const { return lim_.off_switch; }
     /* Renders each --reasoning-effort-map target as a request's effort. Empty when the template
      * takes all of them; otherwise the first refusal, naming the target. */
     std::string check_reasoning_effort_map() const;
@@ -453,7 +457,7 @@ private:
         int32_t trunk, const std::shared_ptr<mm::PromptMedia>& media, int64_t input_tokens,
         std::vector<std::vector<float>>* logits);
     HttpResponse handle_apply_template(const HttpRequest& req);
-    using ToChat = int (*)(const std::string& body, const OaiLimits& lim, std::string* chat,
+    using ToChat = int (*)(const json& body, const OaiLimits& lim, json* chat,
                            std::string* extra, ApiError* err);
     HttpResponse count_tokens(const HttpRequest& req, ToChat to_chat, ApiShape shape,
                               const char* object);
@@ -476,8 +480,10 @@ private:
     HttpResponse handle_metrics(const HttpRequest& req);
     std::optional<HttpResponse> refuse_text(const std::string& peer,
                                             ApiShape shape = ApiShape::OpenAI);
-    /* A parsed generation request, in any API's shape: admitted, run, answered in `r.shape`. */
-    HttpResponse serve(const HttpRequest& req, OaiRequest& r);
+    /* A parsed generation request, in any API's shape: admitted, run, answered in `r.shape`.
+     * `parsed_body`, when non-null, is the already-parsed original request JSON object so
+     * optional vision-cache scoping does not re-parse `req.body`. */
+    HttpResponse serve(const HttpRequest& req, OaiRequest& r, const json* parsed_body = nullptr);
     json native_result(const OaiRequest& r, const Generation& g, const std::string& content);
 
     /* ------------------------------------------------------------------ images.cpp */
@@ -496,10 +502,12 @@ private:
     std::string library_voice(const json& body) const;
     /* The audio a speech request describes, `text` its input, as the generator's request; -1 with
      * `err` naming the field. Shared by the route and the realtime session. `held`, for a request
-     * without references of its own: the clip it takes as its one reference. */
+     * without references of its own: up to `n_held` pre-decoded clips to use as its references. */
     int speech_request(const json& body, const std::string& text,
                        std::unique_ptr<gen::AudioRequest>* out, ApiError* err,
-                       const SpeechRef* held = nullptr);
+                       const SpeechRef* held = nullptr, size_t n_held = 1);
+    /* Decode the request's references (or library voice) once for reuse across pieces/sentences. */
+    int speech_load_refs(const json& body, std::vector<SpeechRef>* out, ApiError* err) const;
     /* The plan's next piece submitted, its ticket at *t: 1, 0 when none is left, or the
      * generator's refusal (< 0, with *why). */
     int speech_next(SpeechPlan& p, std::shared_ptr<gen::AudioTicket>* t, std::string* why);
@@ -523,8 +531,9 @@ private:
     HttpResponse handle_restoration_video(const HttpRequest& req);
     void restoration_video_work(std::shared_ptr<VideoJob> j, int fps_num, int fps_den,
                                 std::shared_ptr<mm::AacTrack> audio);
-    /* Drops expired and surplus finished jobs; under videos_m_. */
-    void sweep_videos_locked(int64_t now);
+    /* Drops expired and surplus finished jobs; under videos_m_. Returns retired threads to join
+     * after releasing videos_m_. */
+    std::vector<std::thread> sweep_videos_locked(int64_t now);
     /* Cancels every job and joins its thread; at stop(). */
     void stop_videos();
     static json video_json(const VideoJob& j);
@@ -563,7 +572,7 @@ private:
     HttpResponse handle_shape_send(const HttpRequest& req);
     HttpResponse handle_shape_status(const HttpRequest& req);
     void shape_work(std::shared_ptr<ShapeJob> j);
-    void sweep_shapes_locked(int64_t now);
+    std::vector<std::thread> sweep_shapes_locked(int64_t now);
     static json shape_status(const ShapeJob& j);
     void stop_shapes();
     static void shape_caps(json& caps, const IShapeGen* gen);
@@ -600,10 +609,6 @@ private:
      * how long, how it ended). The debug level adds the opening of the last user message. */
     void log_admitted(const OaiRequest& r) const;
 
-    /* Admission: reserves `n` places in the queue, or returns the 429 to answer when it is full.
-     * More places than the queue has can never be admitted, so that is a 400 under `field` (the
-     * request field that multiplied them) naming the bound, not a 429 retried forever. Sweeps the
-     * graveyard first. */
     /* Disaggregated prefill, the decode end (docs/DISAGG.md): prompt `p` of `r` up to its handoff
      * point is computed by the prefill model while this thread waits, and comes back as a parcel
      * for Request::parcel_in. Null when the prompt is not handed over (too short, media, no room
@@ -617,6 +622,11 @@ private:
     std::atomic<uint64_t> handoff_rr_{0};
     std::atomic<int64_t>  handoff_inflight_{0};
     std::mutex            handoff_pick_mu_;
+
+    /* Admission: reserves `n` places in the queue, or returns the 429 to answer when it is full.
+     * More places than the queue has can never be admitted, so that is a 400 under `field` (the
+     * request field that multiplied them) naming the bound, not a 429 retried forever. Sweeps the
+     * graveyard first. */
     std::optional<HttpResponse> admit(int64_t n, const std::string& peer,
                                       ApiShape shape = ApiShape::OpenAI, const char* field = "n");
     void  release(int64_t n);
@@ -637,7 +647,7 @@ private:
 
     /* Turn a parsed request into `n_choices` submitted engine requests. */
     int   submit_all(const OaiRequest& r, std::vector<Generation>* gens, ApiError* err,
-                     const HttpRequest* http = nullptr);
+                     const HttpRequest* http = nullptr, const json* parsed_body = nullptr);
     void  cancel_all(std::vector<Generation>& gens, bool count_disconnect);
     /* While `gens` run: once the client has left (499) or the server is stopping, every
      * generation is cancelled and retired, `n` queue places are released, and the answer is
@@ -652,8 +662,10 @@ private:
     bool  pump(std::vector<Generation>& gens, const OaiRequest& r);
     bool  all_done(const std::vector<Generation>& gens) const;
 
-    HttpResponse blocking_completion(const HttpRequest& req, OaiRequest& r);
-    HttpResponse streaming_completion(const HttpRequest& req, OaiRequest& r);
+    HttpResponse blocking_completion(const HttpRequest& req, OaiRequest& r,
+                                     const json* parsed_body = nullptr);
+    HttpResponse streaming_completion(const HttpRequest& req, OaiRequest& r,
+                                      const json* parsed_body = nullptr);
 
     /* `quiet` says the request's line at the debug level: one of the many small passes a
      * realtime session makes, which its own lines account for. */

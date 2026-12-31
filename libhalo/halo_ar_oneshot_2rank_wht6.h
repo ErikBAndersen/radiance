@@ -56,7 +56,7 @@ __device__ __forceinline__ unsigned int load_sys_acq(const unsigned int* p) {
 }
 __device__ __forceinline__ void do_drain(int drain) {
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+  else if (drain == 3) asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");  // gfx10/11 store wait
 }
 
 __device__ __forceinline__ float rd_to_f(const __half& x) { return __half2float(x); }
@@ -369,9 +369,13 @@ static void halo_ar_wht6_launch(int64_t peer_scratch, int64_t my_scratch, int64_
                             int64_t nblocks, int64_t nthreads, int64_t drain, int64_t acq) {
   hipStream_t st = (hipStream_t)stream_i;
   if (dtype != 0 && dtype != 1) throw std::runtime_error("pack ar: only bf16/fp16 payloads");
-  if (n_elem % GROUP != 0) throw std::runtime_error("pack ar: n_elem not a multiple of GROUP");
+  if (n_elem <= 0 || n_elem % GROUP != 0) throw std::runtime_error("pack ar: n_elem not a multiple of GROUP");
   const int n_groups = (int)(n_elem / GROUP);
   const int n_chunks = (n_groups + CHUNK_GROUPS - 1) / CHUNK_GROUPS;
+  const long chunk_bytes = (long)Wht6Chunk<CHUNK_GROUPS>::NW * WAVE * 4L;
+  if ((long)n_chunks * chunk_bytes > scale_off_bytes ||
+      scale_off_bytes + (long)n_groups * 4L > slot_stride_bytes)
+    throw std::runtime_error("pack ar: slot stride too small for padded WHT6 chunks/scales");
   const int nb = clamp_blocks((int)nblocks, n_chunks);
   const int nt = clamp_threads((int)nthreads);
 #define LF(T) halo_ar_oneshot_2rank_wht6_kernel<T><<<nb, nt, 0, st>>>( \
@@ -382,4 +386,7 @@ static void halo_ar_wht6_launch(int64_t peer_scratch, int64_t my_scratch, int64_
   if (dtype == 0) LF(__hip_bfloat16);
   else LF(__half);
 #undef LF
+  const hipError_t e = hipGetLastError();
+  if (e != hipSuccess)
+    throw std::runtime_error(std::string("pack ar launch: ") + hipGetErrorString(e));
 }

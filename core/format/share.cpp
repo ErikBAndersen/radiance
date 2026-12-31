@@ -13,6 +13,17 @@ int weight_share(const WeightInfo& w, const RadEncoding& enc, uint32_t rank, con
         return RAD_E_SHAPE;
     };
     if (w.n_sel < 1 || w.n_sel > RAD_ENC_MAX_PLANES) return refuse("no planes selected");
+    /* A vector may be stored with unit dimensions above its own (a GGUF may state four, and a [1, n]
+     * entry holds the bytes of an [n]). Declared rank 1 and sharded by ROW, it is cut as the vector:
+     * read as a matrix, its one row would divide by no rank count. */
+    if (w.decl.rank == 1 && w.decl.shard == RAD_SHARD_ROW && rank > 1) {
+        bool vector = true;
+        for (uint32_t i = 0; i + 1 < rank; ++i) vector = vector && shape[i] == 1;
+        if (vector) {
+            shape += rank - 1;
+            rank = 1;
+        }
+    }
     int64_t R = 0, C = 0;
     rad_enc_view(rank, shape, &R, &C);
 
@@ -28,7 +39,8 @@ int weight_share(const WeightInfo& w, const RadEncoding& enc, uint32_t rank, con
     if (single && whole) {
         const RadEncPlane& p0 = enc.plane[w.sel[0]];
         if (p0.kind == RAD_PLANE_TILED && p0.block[0] == 1 && p0.block[1] == 1 &&
-            rad_dtype_bits(p0.dtype) >= 8 && R * C == w.sel_rows[0] * w.sel_cols[0]) {
+            rad_dtype_bits(p0.dtype) >= 8 && (rad_dtype_bits(p0.dtype) % 8) == 0 &&
+            R * C == w.sel_rows[0] * w.sel_cols[0]) {
             R = w.sel_rows[0];
             C = w.sel_cols[0];
         }

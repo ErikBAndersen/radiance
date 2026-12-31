@@ -114,8 +114,12 @@ void stream_run(HostStream* s);
 
 /* Push one task, blocking while the ring is full. Fails only behind a closed gate: the ring cannot
  * drain until the host opens it, and the host is the caller. Destroy queues its stop behind
- * submitted work, so there is no closing state. */
-int stream_push(HostStream* s, const Task& t) {
+ * submitted work, so there is no closing state.
+ *
+ * For Task::Record, e->recorded is incremented under s->m after ring space is secured so a
+ * rejected push cannot leave the event permanently pending. For gates, s->gates is incremented
+ * under the same s->m lock so a concurrent h_stream_sync cannot capture a gated task with gates==0. */
+int stream_push(HostStream* s, Task t, bool is_gate = false) {
     std::unique_lock<std::mutex> lk(s->m);
     if (s->count >= s->ring.size() && s->gates > 0) {
         device_set_error("a submission onto a full stream behind a closed gate: open the gate "
@@ -125,6 +129,10 @@ int stream_push(HostStream* s, const Task& t) {
     ++s->room_waiters;
     s->cv_room.wait(lk, [s] { return s->count < s->ring.size(); });
     --s->room_waiters;
+    if (t.kind == Task::Record) {
+        std::lock_guard<std::mutex> elk(t.ev->m);
+        t.seq = ++t.ev->recorded;
+    }
     /* The worker can only be asleep on cv_work when the ring was empty, so only that push pays
      * the futex wake; its wait re-tests the predicate under the lock, so a wake it did not need
      * (it was already running) is the only kind this can lose. */
@@ -133,6 +141,7 @@ int stream_push(HostStream* s, const Task& t) {
     s->tail = (s->tail + 1) % s->ring.size();
     ++s->count;
     ++s->submitted;
+    if (is_gate) ++s->gates;
     lk.unlock();
     if (was_empty) s->cv_work.notify_one();
     return RAD_OK;
@@ -142,7 +151,7 @@ int stream_push(HostStream* s, const Task& t) {
  * cv_room is only worth a wake while a producer is asleep on it (room_waiters). Every pop
  * wakes one while any is: a pop that only wakes on leaving a full ring loses the second of two
  * producers behind it, when the next pop comes before the first one has pushed. */
-static Task stream_pop_locked(HostStream* s, bool* wake_room) {
+Task stream_pop_locked(HostStream* s, bool* wake_room) {
     *wake_room = s->room_waiters > 0;
     Task t = s->ring[s->head];
     s->head = (s->head + 1) % s->ring.size();
@@ -553,15 +562,9 @@ int h_event_record(RadEvent ev, RadStream st) {
         return RAD_E_INVAL;
     }
     auto* e = (HostEvent*)ev;
-    uint64_t seq;
-    {
-        std::lock_guard<std::mutex> lk(e->m);
-        seq = ++e->recorded;      /* pending from this instant, on the host, before the push */
-    }
     Task t;
     t.kind = Task::Record;
     t.ev   = e;
-    t.seq  = seq;
     event_retain(e);
     const int rc = stream_push((HostStream*)st, t);
     if (rc < 0) event_release(e);
@@ -690,10 +693,15 @@ int h_memcpy_2d_cvt_async(void* dst, int64_t dpitch, int dst_dtype, const void* 
     if (n == 0 || height == 0) return RAD_OK;
     const int64_t dw = rad_dtype_bytes((uint32_t)dst_dtype, n);
     const int64_t sw = rad_dtype_bytes((uint32_t)src_dtype, n);
-    if (!dst || !src || n < 0 || height < 0 || dpitch < dw || spitch < sw) {
-        device_set_error("rad_memcpy_2d_cvt_async: n=%lld h=%lld dpitch=%lld spitch=%lld -- a "
-                         "pitch shorter than the row is a caller bug", (long long)n,
-                         (long long)height, (long long)dpitch, (long long)spitch);
+    const int64_t de = rad_dtype_bytes((uint32_t)dst_dtype, 1);
+    const int64_t se = rad_dtype_bytes((uint32_t)src_dtype, 1);
+    if (!dst || !src || n < 0 || height < 0 || dpitch < dw || spitch < sw ||
+        ((uint64_t)(uintptr_t)dst | (uint64_t)dpitch) % (uint64_t)de ||
+        ((uint64_t)(uintptr_t)src | (uint64_t)spitch) % (uint64_t)se) {
+        device_set_error("rad_memcpy_2d_cvt_async(%p <- %p): n=%lld h=%lld dpitch=%lld "
+                         "spitch=%lld -- each side's base and pitch on its element, and no pitch "
+                         "shorter than its row", dst, src, (long long)n, (long long)height,
+                         (long long)dpitch, (long long)spitch);
         return RAD_E_INVAL;
     }
     Task t;
@@ -788,16 +796,12 @@ int h_stream_gate(RadStream st, void** out) {
     t.ev   = e;
     t.seq  = 1;
     event_retain(e);
-    const int rc = stream_push(s, t);
+    const int rc = stream_push(s, t, /*is_gate=*/true);
     if (rc < 0) {
         event_release(e);
         event_release(e);
         delete g;
         return rc;
-    }
-    {
-        std::lock_guard<std::mutex> lk(s->m);
-        ++s->gates;
     }
     g->e = e;
     g->s = s;
@@ -1018,21 +1022,47 @@ int h_vmem_swap(void* a, void* b, int64_t bytes) {
     const size_t n = (size_t)bytes;
     void* t = ::mmap(nullptr, n, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (t == MAP_FAILED) return RAD_E_NOMEM;
-    if (::mremap(a, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, t) != t ||
-        ::mremap(b, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, a) != a ||
-        ::mremap(t, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, b) != b) {
+    if (::mremap(a, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, t) != t) {
         ::munmap(t, n);
         device_set_error("vmem_swap(%p, %p, %lld): mremap failed", a, b, (long long)bytes);
         return RAD_E_INVAL;
     }
-    std::lock_guard<std::mutex> lk(g_hostkind_mu);
-    std::vector<std::pair<uintptr_t, uintptr_t>> ra, rb;
-    hostkind_collect_locked(ua, ua + un, ra);
-    hostkind_collect_locked(ub, ub + un, rb);
-    (void)hostkind_remove_locked(ua, ua + un);
-    (void)hostkind_remove_locked(ub, ub + un);
-    for (const auto& r : ra) hostkind_insert_locked(ub + r.first, ub + r.second);
-    for (const auto& r : rb) hostkind_insert_locked(ua + r.first, ua + r.second);
+    if (::mremap(b, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, a) != a) {
+        if (::mremap(t, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, a) != a)
+            fatal("vmem_swap: failed to restore %p after partial mremap", a);
+        device_set_error("vmem_swap(%p, %p, %lld): mremap failed", a, b, (long long)bytes);
+        return RAD_E_INVAL;
+    }
+    if (::mremap(t, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, b) != b) {
+        if (::mremap(a, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, b) != b ||
+            ::mremap(t, n, n, MREMAP_MAYMOVE | MREMAP_FIXED, a) != a)
+            fatal("vmem_swap: failed to restore %p and %p after partial mremap", a, b);
+        device_set_error("vmem_swap(%p, %p, %lld): mremap failed", a, b, (long long)bytes);
+        return RAD_E_INVAL;
+    }
+    int64_t host_a = 0, host_b = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_hostkind_mu);
+        std::vector<std::pair<uintptr_t, uintptr_t>> ra, rb;
+        hostkind_collect_locked(ua, ua + un, ra);
+        hostkind_collect_locked(ub, ub + un, rb);
+        (void)hostkind_remove_locked(ua, ua + un);
+        (void)hostkind_remove_locked(ub, ub + un);
+        for (const auto& r : ra) {
+            host_a += (int64_t)(r.second - r.first);
+            hostkind_insert_locked(ub + r.first, ub + r.second);
+        }
+        for (const auto& r : rb) {
+            host_b += (int64_t)(r.second - r.first);
+            hostkind_insert_locked(ua + r.first, ua + r.second);
+        }
+    }
+    const int dev_a = vmem_device_of(a), dev_b = vmem_device_of(b);
+    if (dev_a != dev_b && host_a != host_b) {
+        const int64_t diff = host_a - host_b;
+        g_used[dev_a].fetch_add(diff, std::memory_order_relaxed);
+        g_used[dev_b].fetch_sub(diff, std::memory_order_relaxed);
+    }
     return RAD_OK;
 }
 

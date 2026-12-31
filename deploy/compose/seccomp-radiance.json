@@ -1,5 +1,5 @@
 {
-  "comment": "radiance profile: Docker's default seccomp profile (moby/profiles default.json, October 2026) plus io_uring_setup/io_uring_enter/io_uring_register for the n-gram table's reads from the model file, and the NUMA binding calls (mbind, set_mempolicy, get_mempolicy) the ROCm runtime makes for host memory. Nothing else is widened; see the comment in common.yaml for how to adopt it.",
+  "comment": "radiance profile: Docker's default seccomp profile (moby/profiles default.json, October 2026) plus io_uring_setup/io_uring_enter/io_uring_register for the n-gram table's reads from the model file, and the NUMA binding calls (mbind, set_mempolicy, get_mempolicy) the ROCm runtime makes for host memory. Nothing else is widened; configure via RADIANCE_SECCOMP in the compose files.",
   "defaultAction": "SCMP_ACT_ERRNO",
   "defaultErrnoRet": 1,
   "archMap": [

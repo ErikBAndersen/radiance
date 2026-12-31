@@ -110,6 +110,7 @@ __device__ __forceinline__ void mx_codes8(uint32_t w, uint32_t* d)
 __device__ __forceinline__ uint32_t mx_e4m3_h(uint32_t b)
 {
     const uint32_t mag = b & 0x7fu;
+    if (mag == 0x7fu) return ((b & 0x80u) << 8) | 0x7e00u;
     float v = mag >= 8u ? __uint_as_float((((mag >> 3) + 120u) << 23) | ((mag & 7u) << 20))
                         : (float)mag * 0.001953125f;
     return (uint32_t)f32_to_f16((b & 0x80u) ? -v : v);
@@ -571,6 +572,7 @@ extern "C" int cdna_rad_moe_gemm_mxfp4(const RadArgs* a, RadStream stream)
         return CDNA_NO(RAD_E_INVAL);
     const char* dt = cdna_gets(a, "dtype");
     if (!dt || std::strcmp(dt, "mxfp4a8")) return CDNA_NO(RAD_E_DTYPE);
+    if (cdna_geti_or(a, "no_zero_tail", 0) != 0) return CDNA_NO(RAD_E_UNSUPPORTED);
     const long long n0 = cdna_geti_or(a, "N", 0), k0 = cdna_geti_or(a, "K", 0);
     const long long nn[2] = { n0, cdna_geti_or(a, "N_odd", n0) };
     const long long kk[2] = { k0, cdna_geti_or(a, "K_odd", k0) };
@@ -649,22 +651,28 @@ extern "C" int cdna_rad_moe_gemm_mxfp4(const RadArgs* a, RadStream stream)
     const int gemv_max = env_int("CDNA_MX_GEMV_MAX", 640);
     if (m.T <= gemv_max) {
         const long long tok = (m.T + top - 1) / top;
-        const int mr = tok <= 1 ? 1 : tok <= 2 ? 2 : 4;
-        /* Four lanes a weight row (64 bytes of codes a load): the in-order fold costs a lane
-         * LPR shuffles a chunk, and four measured fastest on both NemoChonk projections. K is a
-         * multiple of 128, so every class has a multiple of four groups. */
-        constexpr int lpr = 4;
-        const int rpb = 4 * (64 / lpr);   /* rows a block's four waves take at once */
-        /* Column tile: about 960 blocks over the live runs (at most min(T, experts) of them). */
-        const long long live = m.T < ne ? m.T : ne;
-        long long bx = (960 + live - 1) / live;
-        if (const int fb = env_int("CDNA_MX_BX", 0)) bx = fb;
-        long long nt = (m.N + bx - 1) / bx;
-        nt = (nt + rpb - 1) / rpb * rpb;
-        m.nt = (int)nt;
-        const dim3 grid((unsigned)((m.N + nt - 1) / nt), (unsigned)m.T);
-        const size_t shm = (size_t)mr * (size_t)m.K * 2 + (size_t)mr * (size_t)(m.K / 32) * 4;
-        return launch_gemv<lpr>(m, mr, grid, shm, st);
+        int mr = tok <= 1 ? 1 : tok <= 2 ? 2 : 4;
+        auto gemv_shm = [&](int r) -> size_t {
+            return (size_t)r * (size_t)m.K * 2 + (size_t)r * (size_t)(m.K / 32) * 4;
+        };
+        while (mr > 1 && gemv_shm(mr) > 65536) mr >>= 1;
+        const size_t shm = gemv_shm(mr);
+        if (shm <= 65536) {
+            /* Four lanes a weight row (64 bytes of codes a load): the in-order fold costs a lane
+             * LPR shuffles a chunk, and four measured fastest on both NemoChonk projections. K is a
+             * multiple of 128, so every class has a multiple of four groups. */
+            constexpr int lpr = 4;
+            const int rpb = 4 * (64 / lpr);   /* rows a block's four waves take at once */
+            /* Column tile: about 960 blocks over the live runs (at most min(T, experts) of them). */
+            const long long live = m.T < ne ? m.T : ne;
+            long long bx = (960 + live - 1) / live;
+            if (const int fb = env_int("CDNA_MX_BX", 0)) bx = fb;
+            long long nt = (m.N + bx - 1) / bx;
+            nt = (nt + rpb - 1) / rpb * rpb;
+            m.nt = (int)nt;
+            const dim3 grid((unsigned)((m.N + nt - 1) / nt), (unsigned)m.T);
+            return launch_gemv<lpr>(m, mr, grid, shm, st);
+        }
     }
     m.nt = PBN;
     const long long jobs = (m.T + PBM - 1) / PBM + ne + 1;

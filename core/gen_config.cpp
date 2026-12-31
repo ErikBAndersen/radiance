@@ -7,12 +7,10 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 
 namespace rad {
 namespace {
@@ -52,6 +50,19 @@ void note_unread(const std::vector<std::string>& fields, const char* const* read
     if (!other.empty()) RAD_INFO("%s: not sampler fields: %s", src, other.c_str());
 }
 
+void parse_token_id_array(const Json& arr, const char* src, const char* field,
+                          std::vector<int32_t>* dst) {
+    for (const auto& v : arr) {
+        const int64_t id = v.is_number_integer() ? v.get<int64_t>() : -1;
+        if (id < 0 || id > INT32_MAX) {
+            RAD_WARN("%s states a %s entry outside [0, %d]; ignoring it",
+                     src, field, INT32_MAX);
+            continue;
+        }
+        dst->push_back((int)id);
+    }
+}
+
 }  /* namespace */
 
 SamplingParams GenSampling::onto(SamplingParams base) const {
@@ -66,10 +77,8 @@ SamplingParams GenSampling::onto(SamplingParams base) const {
     return base;
 }
 
-/* The one-line statement of a served sampling configuration. The wording is pinned by
- * gen_config_test.cpp (gen_config_reads_the_ngram_ban) -- change it there in the same change.
- * It spells the values out for a log reader; `onto` fills the fields from defaults. The two
- * share values, not logic, and the duplication of the ban clause is a string, not a rule. */
+/* Format a one-line summary of the active sampling configuration for startup logging.
+ * Output format is pinned by tests/gen_config_test.cpp (gen_config_reads_the_ngram_ban). */
 std::string GenSampling::describe(const SamplingParams& sp) {
     char buf[320];
     std::snprintf(buf, sizeof buf, "temperature %.2f, top_k %d%s, top_p %.2f, min_p %.2f",
@@ -167,40 +176,46 @@ bool gen_sampling_parse(const std::string& json_text, const char* src, GenSampli
      * whole sequence, which this sampler spells 0. */
     it = j.find("no_repeat_ngram_size");
     if (it == j.end() || !it->is_number_integer()) it = j.find("ngram_ban_n");
-    if (it != j.end() && it->is_number_integer())
-        take_i("no_repeat_ngram_size", src, it->get<int64_t>(), 0, 256, &out->ngram_ban_n);
+    if (it != j.end() && it->is_number_integer()) {
+        if (it->is_number_unsigned() && it->get<uint64_t>() > (uint64_t)INT64_MAX) {
+            RAD_WARN("%s states no_repeat_ngram_size %llu, which exceeds the supported range; ignoring it",
+                     src, (unsigned long long)it->get<uint64_t>());
+        } else {
+            take_i("no_repeat_ngram_size", src, it->get<int64_t>(), 0, 256, &out->ngram_ban_n);
+        }
+    }
 
     it = j.find("no_repeat_ngram_window_size");
     if (it == j.end() || !it->is_number_integer()) it = j.find("ngram_window");
     if (it != j.end() && it->is_number_integer()) {
-        const int64_t v = it->get<int64_t>();
-        take_i("no_repeat_ngram_window_size", src, v < 0 ? 0 : v, 0, 131072, &out->ngram_window);
+        if (it->is_number_unsigned() && it->get<uint64_t>() > (uint64_t)INT64_MAX) {
+            RAD_WARN("%s states no_repeat_ngram_window_size %llu, which exceeds the supported range; ignoring it",
+                     src, (unsigned long long)it->get<uint64_t>());
+        } else {
+            const int64_t v = it->get<int64_t>();
+            take_i("no_repeat_ngram_window_size", src, v < 0 ? 0 : v, 0, 131072, &out->ngram_window);
+        }
     }
 
     /* The ban's whitelist, a JSON array of token ids (the reference's whitelist_token_ids).
      * Values are warned about and dropped, like every other field here: an id is a vocabulary
      * coordinate, so a negative one is not a value at all. */
     it = j.find("no_repeat_ngram_whitelist");
-    if (it != j.end() && !it->is_array()) {
-        /* The legacy key is only a problem when nothing rescues it: a config that states a bad
-         * reference name beside a good sampler-spelled one reads the good one, silently. */
+    if (it == j.end() || !it->is_array()) {
         const auto own = j.find("ngram_whitelist");
-        if (own == j.end() || !own->is_array())
+        if (own != j.end() && own->is_array()) {
+            it = own;
+        } else if (it != j.end()) {
             RAD_WARN("%s states a no_repeat_ngram_whitelist that is not an array; ignoring it",
                      src);
-        it = own;
-    }
-    if (it != j.end() && it->is_array()) {
-        for (const auto& v : *it) {
-            const int64_t id = v.is_number_integer() ? v.get<int64_t>() : -1;
-            if (id < 0 || id > INT32_MAX) {
-                RAD_WARN("%s states a no_repeat_ngram_whitelist entry outside [0, %d]; ignoring it",
-                         src, INT32_MAX);
-                continue;
-            }
-            out->ngram_whitelist.push_back((int)id);
+            it = j.end();
+        } else if (own != j.end()) {
+            RAD_WARN("%s states an ngram_whitelist that is not an array; ignoring it", src);
+            it = j.end();
         }
     }
+    if (it != j.end() && it->is_array())
+        parse_token_id_array(*it, src, "no_repeat_ngram_whitelist", &out->ngram_whitelist);
 
     /* transformers' suppress_tokens, a JSON array of ids. Dropped entry by entry like the
      * whitelist above. */
@@ -208,15 +223,7 @@ bool gen_sampling_parse(const std::string& json_text, const char* src, GenSampli
     if (it != j.end() && !it->is_array()) {
         RAD_WARN("%s states suppress_tokens that is not an array; ignoring it", src);
     } else if (it != j.end()) {
-        for (const auto& v : *it) {
-            const int64_t id = v.is_number_integer() ? v.get<int64_t>() : -1;
-            if (id < 0 || id > INT32_MAX) {
-                RAD_WARN("%s states a suppress_tokens entry outside [0, %d]; ignoring it",
-                         src, INT32_MAX);
-                continue;
-            }
-            out->suppress.push_back((int)id);
-        }
+        parse_token_id_array(*it, src, "suppress_tokens", &out->suppress);
     }
     return out->any();
 }
@@ -249,8 +256,17 @@ bool gen_sampling_from_kv(const std::function<const char*(const char*)>& get, Ge
         const char* v = get(k);
         if (!v || !*v) continue;
         if (std::strcmp(k, "do_sample") == 0) {
-            /* rad-convert writes a JSON boolean as "1" or "0". */
-            j[k] = (std::strcmp(v, "0") != 0);
+            /* rad-convert writes a JSON boolean as "1" or "0"; accept string booleans too. */
+            if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 ||
+                std::strcmp(v, "False") == 0 || std::strcmp(v, "FALSE") == 0) {
+                j[k] = false;
+            } else if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                       std::strcmp(v, "True") == 0 || std::strcmp(v, "TRUE") == 0) {
+                j[k] = true;
+            } else {
+                RAD_WARN("the container states generation.%s as \"%s\", which is not a boolean; "
+                         "ignoring it", k, log_sanitize(v).c_str());
+            }
             continue;
         }
         if (std::strcmp(k, "no_repeat_ngram_whitelist") == 0) {
@@ -271,11 +287,28 @@ bool gen_sampling_from_kv(const std::function<const char*(const char*)>& get, Ge
         if (std::strcmp(k, "suppress_tokens") == 0) {
             /* An array of scalars is flattened to a space-separated string (flatten_json). */
             Json ids = Json::array();
-            char* p = const_cast<char*>(v);
-            for (char* e = nullptr;; p = e) {
+            const char* p = v;
+            while (*p) {
+                while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+                if (!*p) break;
+                errno = 0;
+                char* e = nullptr;
                 const long long id = std::strtoll(p, &e, 10);
-                if (e == p) break;
-                ids.push_back(id);
+                const bool at_sep = (e != p) && (*e == '\0' || *e == ' ' || *e == '\t' ||
+                                                 *e == '\r' || *e == '\n');
+                if (!at_sep || errno == ERANGE) {
+                    const char* tok_end = p;
+                    while (*tok_end && *tok_end != ' ' && *tok_end != '\t' &&
+                           *tok_end != '\r' && *tok_end != '\n')
+                        ++tok_end;
+                    RAD_WARN("the container states generation.%s entry \"%s\", which is not a valid "
+                             "integer; ignoring it",
+                             k, log_sanitize(std::string(p, tok_end)).c_str());
+                    p = tok_end;
+                    continue;
+                }
+                ids.push_back((int64_t)id);
+                p = e;
             }
             j[k] = std::move(ids);
             continue;

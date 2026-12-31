@@ -30,7 +30,6 @@
 #include "text/chat.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
-#include "text/tokenizer.h"
 #include "mm/processor.h"
 
 #include "util/json.h"
@@ -185,6 +184,7 @@ public:
     int64_t reset_prefix_cache() override { return s_->reset_prefix_cache(); }
     int64_t max_in_flight() const override { return s_->max_in_flight(); }
     int     set_max_in_flight(int64_t n) override { return s_->set_max_in_flight(n); }
+    int64_t n_vocab() const override { return sampler_ ? sampler_->n_vocab() : 0; }
 
     /* The engine's LoRA slot names, indexed the same as ReqStat::lora_slot and the metrics'
      * loras array. Wired by the engine beside the other callbacks. */
@@ -349,6 +349,16 @@ class TokenizerBridge final : public ITokenizer {
 public:
     explicit TokenizerBridge(std::shared_ptr<const Vocab> v) : vocab_(std::move(v)) {
         tok_.init(vocab_);
+        if (vocab_ && vocab_->ready()) {
+            bool fused = false;
+            for (const VocabStep& st : vocab_->steps()) {
+                if (st.kind == RAD_DEC_FUSE) fused = true;
+                if (st.kind != RAD_DEC_STRIP || !fused) continue;
+                strip_content_ = st.arg0.empty() ? std::string(" ") : st.arg0;
+                strip_left_ = (int)(st.iarg & 0xFFFFFFFF);
+                break;
+            }
+        }
     }
 
     std::vector<int32_t> encode(const std::string& text, bool add_special,
@@ -408,12 +418,10 @@ public:
     }
     int32_t find(std::string_view text) const override { return vocab_->find(text); }
     std::string token_bytes(int32_t id) const override {
-        if (id < 0 || id >= vocab_->n_tokens()) return std::string();
-        return tok_.decode({ id }, /*render_special=*/true);
+        return decode_single(id, /*render_special=*/true);
     }
     std::string reply_bytes(int32_t id) const override {
-        if (id < 0 || id >= vocab_->n_tokens()) return std::string();
-        return tok_.decode({ id }, /*render_special=*/false);
+        return decode_single(id, /*render_special=*/false);
     }
 
     std::unique_ptr<IDetokenizer> detokenizer(
@@ -423,8 +431,28 @@ public:
     }
 
 private:
+    /* Equivalent to tok_.decode({ id }, render_special) without allocating a single-element vector
+     * or rescanning the vocab decoder steps for post-Fuse Strip on every logprob token. */
+    std::string decode_single(int32_t id, bool render_special) const {
+        if (!vocab_ || id < 0 || id >= vocab_->n_tokens()) return std::string();
+        std::string out = tok_.piece_at(id, render_special, Tokenizer::At{ true, true });
+        if (strip_left_ > 0 && !out.empty()) {
+            int left = strip_left_;
+            size_t at = 0;
+            while (left > 0 && out.size() - at >= strip_content_.size() &&
+                   out.compare(at, strip_content_.size(), strip_content_) == 0) {
+                at += strip_content_.size();
+                --left;
+            }
+            out.erase(0, at);
+        }
+        return out;
+    }
+
     std::shared_ptr<const Vocab> vocab_;
     Tokenizer                    tok_;
+    std::string                  strip_content_;
+    int                          strip_left_ = 0;
 };
 
 /* ================================================================== chat
@@ -758,7 +786,15 @@ public:
         if (calls || doc) {
             /* The grammar, and the words that trigger it, come from the reply format: the same
              * description the parser reads the reply back with. */
-            const Json schema = doc ? Json::parse(opt.json_schema, nullptr, false) : Json();
+            Json schema;
+            if (doc) {
+                bool over = false, deep = false;
+                schema = Json::parse_bounded(opt.json_schema, 1LL << 20, 512, &over, &deep);
+                if (over || deep || schema.is_discarded()) {
+                    if (why) *why = "the response schema is invalid or exceeds parse limits";
+                    return RAD_E_INVAL;
+                }
+            }
             ChatGrammarRequest gq;
             gq.tools               = calls ? &tools : nullptr;
             gq.json_schema         = doc && schema.is_object() ? &schema : nullptr;

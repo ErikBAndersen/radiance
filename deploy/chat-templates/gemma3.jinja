@@ -1,4 +1,14 @@
+{%- macro gemma_content(c) -%}
+{%- if c is string -%}{{- c -}}
+{%- elif c is iterable and c is not mapping -%}
+{%- for part in c -%}
+{%- if part is mapping and part.type == 'text' and part.text is defined -%}{{- part.text -}}
+{%- elif part is string -%}{{- part -}}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endmacro -%}
 {{ bos_token }}{% for message in messages %}{% set role = "model" if message["role"] == "assistant" else "user" %}<start_of_turn>{{ role }}
-{{ message["content"] | trim }}<end_of_turn>
+{{ gemma_content(message["content"]) | trim }}<end_of_turn>
 {% endfor %}{% if add_generation_prompt %}<start_of_turn>model
 {% endif %}

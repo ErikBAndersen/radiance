@@ -1065,7 +1065,8 @@ int halo_rad_lora_shrink_wmma(const RadArgs* a, RadStream stream) {
     int64_t M = 0;
     const int rc = shrink_operands(a, &P, &adt, &M);
     if (rc != RAD_OK || M <= 0) return rc;
-    if (adt == kF16 || adt == kF32) return shrink_scalar(P, adt, M, stream);
+    if (adt == kF16 || adt == kF32 || (adt == kBF16 && P.as != nullptr))
+        return shrink_scalar(P, adt, M, stream);
     if (adt != kBF16 && P.group % kShStep != 0 && P.group < P.K)
         return shrink_scalar(P, adt, M, stream);
 

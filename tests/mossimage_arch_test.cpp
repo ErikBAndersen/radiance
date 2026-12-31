@@ -103,6 +103,35 @@ TEST(mossimage_declares_reference_pictures_only_with_the_option) {
     CHECK_EQ(p.gen_rows, 2 * ((int64_t)mossimage::kMaxCond + 2 * mossimage::ref_tokens_max() + 256));
 }
 
+/* The step is flow_sampler's, serving euler, euler_ancestral and er_sde, with an f32 history two
+ * rows a latent row; one branch a rank steps on every rank's gathered velocity rows. */
+TEST(mossimage_steps_with_the_unified_flow_sampler) {
+    for (int world : { 1, 2 }) {
+        MetaKV mk = moss_meta();
+        RadBuilder b;
+        RadBuildCtx ctx = moss_ctx(mk.meta(), 0, world);
+        REQUIRE_EQ(mossimage::declare(&b, mk.meta(), &ctx), RAD_OK);
+        CHECK_EQ(b.generator.samplers, (1u << RAD_GEN_SAMPLER_EULER) |
+                                           (1u << RAD_GEN_SAMPLER_EULER_ANCESTRAL) |
+                                           (1u << RAD_GEN_SAMPLER_ER_SDE));
+        const RecBuf* st = buf(b, "lat_state");
+        const RecBuf* hs = buf(b, "sampler_hist");
+        REQUIRE(st != nullptr);
+        REQUIRE(hs != nullptr);
+        CHECK_EQ(st->d.dtype, (uint32_t)RAD_F32);
+        CHECK_EQ(hs->d.dtype, (uint32_t)RAD_F32);
+        CHECK_EQ(hs->d.shape[0], 2 * st->d.shape[0]);
+        const RecOp* op = nullptr;
+        for (const RecOp& o : b.ops) {
+            CHECK(o.op != "flow_euler");
+            if (o.op == "flow_sampler") op = &o;
+        }
+        REQUIRE(op != nullptr);
+        REQUIRE(!op->reads.empty());
+        CHECK_EQ(b.bufs[op->reads[0] - 1].name, std::string(world == 2 ? "dit.vall" : "dit.out"));
+    }
+}
+
 /* Each entry runs [prompt | image] from the store and the image rows, the core's picture rows
  * left out, and its keys are its own rows followed by the pictures' cache rows. */
 TEST(mossimage_plans_a_pass_without_the_picture_rows) {
@@ -183,6 +212,26 @@ TEST(mossimage_declares_fused_qkv_lora_aliases) {
             }
         }
     }
+}
+
+/* Timestep modulation and final head ops must be declared inside the DiT phase (after op_rows
+ * and before op_ti) so b_tpr..b_head live ranges overlap b_h/b_ao/b_lat rather than aliasing
+ * with venc.* buffers. */
+TEST(mossimage_dit_declares_timestep_and_head_after_rows_before_ti) {
+    MetaKV mk = moss_meta();
+    RadBuilder b;
+    RadBuildCtx ctx = moss_ctx(mk.meta());
+    REQUIRE_EQ(mossimage::declare(&b, mk.meta(), &ctx), RAD_OK);
+    const auto& m = mossimage::g_model[0];
+    REQUIRE(m.op_rows != 0 && m.op_temb != 0 && m.op_t1 != 0 && m.op_ts != 0 &&
+            m.op_t2 != 0 && m.op_mod != 0 && m.op_head != 0 && m.op_ti != 0);
+    CHECK(m.op_rows < m.op_temb);
+    CHECK(m.op_temb < m.op_t1);
+    CHECK(m.op_t1 < m.op_ts);
+    CHECK(m.op_ts < m.op_t2);
+    CHECK(m.op_t2 < m.op_mod);
+    CHECK(m.op_mod < m.op_head);
+    CHECK(m.op_head < m.op_ti);
 }
 
 RAD_TEST_MAIN()

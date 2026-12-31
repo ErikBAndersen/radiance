@@ -169,7 +169,7 @@ struct Model {
     rad_buf b_blk = 0;                       /* [kBlocks, max_tok, H]: the block planes */
     rad_buf b_bank0 = 0;                     /* [1, max_tok, H]: the previous pass's block */
     rad_buf b_y[3] = { 0, 0, 0 }, b_h[3] = { 0, 0, 0 }, b_cy[3] = { 0, 0, 0 }, b_msg[4] = { 0, 0, 0, 0 };
-    rad_buf b_gxm = 0, b_g1 = 0, b_g2 = 0, b_g = 0, b_gp = 0, b_gt = 0;
+    rad_buf b_gxm = 0, b_g1 = 0, b_gp = 0, b_gt = 0;
     rad_buf b_fp = 0, b_ft = 0, b_nft = 0, b_t1 = 0, b_t2 = 0, b_t3 = 0;
     rad_buf b_q = 0, b_k = 0, b_v = 0, b_r = 0, b_gate = 0, b_sink = 0;
     rad_buf b_rf = 0;   /* every head's r, under tensor parallelism (Layer::r_full) */
@@ -691,7 +691,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
             cd.n_head_kv = 1;
             cd.head_dim = widths[s];
             cd.conv_width = kWidth;
-            *gs[s] = rad_decl_kv_group(b, nm.f(names[s]), &cd);
+            *gs[s] = rad_decl_kv_group(b, nm.f("%s", names[s]), &cd);
             if (!*gs[s]) return RAD_E_INVAL;
         }
         for (int a = 0; a < kApps; ++a) {
@@ -723,8 +723,6 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
     for (int j = 0; j < 4; ++j) m.b_msg[j] = decl_b(b, nm.f("msg%d", j), RAD_BF16, {T, m.H});
     m.b_gxm = decl_b(b, nm.f("gxm"), RAD_BF16, {T, 2 * m.H});
     m.b_g1  = decl_b(b, nm.f("g1"), RAD_BF16, {T, m.RANK});
-    m.b_g2  = decl_b(b, nm.f("g2"), RAD_BF16, {T, m.RANK});
-    m.b_g   = decl_b(b, nm.f("g"),  RAD_BF16, {T, m.RANK});
     m.b_gp  = decl_b(b, nm.f("gp"), RAD_BF16, {T, m.H});
     m.b_gt  = decl_b(b, nm.f("gt"), RAD_BF16, {T, m.H});
     m.b_fp  = decl_b(b, nm.f("fp"), RAD_BF16, {T, m.H});
@@ -1209,10 +1207,11 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
                                                          RAD_INT("n_vocab", g.n_vocab), RAD_INT("n_embd", m.H),
                                                          RAD_STR("dtype", "bf16")),
                               RAD_WEIGHTS(m.w_head)), {m.b_hout}, {m.b_logits});
-        m.op_softcap = rw(b, RAD_OP(b, "logit_softcap", RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
-                                                              RAD_INT("n", g.n_vocab), RAD_F64("cap", m.fcap),
-                                                              RAD_STR("dtype", "bf16")), RAD_NOWEIGHTS),
-                         {m.b_logits}, {m.b_logits});
+        if (m.fcap > 0.0)
+            m.op_softcap = rw(b, RAD_OP(b, "logit_softcap", RAD_PARAMS(RAD_RANGE("M", 1, g.max_logit_rows),
+                                                                  RAD_INT("n", g.n_vocab), RAD_F64("cap", m.fcap),
+                                                                  RAD_STR("dtype", "f32")), RAD_NOWEIGHTS),
+                             {m.b_logits}, {m.b_logits});
         /* The head's rows past unpadded_vocab_size are padding the checkpoint never trained, and
          * the reference drops them. Scored, they take real mass after a control token
          * (<|message_model|> puts ~40% on them) and sample as tokens that decode to nothing. */
@@ -1679,7 +1678,7 @@ static int declare(RadBuilder* b, const RadModelMeta* meta, const RadBuildCtx* c
 
     /* The drafter last: its passes run after the whole trunk, and the planner lays lifetimes out in
      * declaration order (its tap buffer is live for the whole step, as the trunk's own). */
-    if (dflash2_present(meta) && ctx->max_spec > 0) {
+    if (dflash2_present(meta) && rad_ctx_draft_head(ctx)) {
         RAD_ARCH_TRY(m.df2.declare(b, nm, meta, ctx, g, kApps, kApps, m.b_s, m.b_yn, m.w_embed,
                                    m.w_embed_norm, m.w_head, m.VR));
     }
@@ -2209,7 +2208,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
     }
     const int64_t T = batch->n_tok;
     const int64_t MT = m.g.max_tok;
-    if (!m.use_plane_copy) RAD_ISSUE_N(c, m.op_ones, T, brows(m.b_ones, T));
+    if (!m.use_plane_copy) RAD_ISSUE_N(c, m.op_ones, MT, brows(m.b_ones, MT));
     if (!((T <= 16 && m.all_ctl_fused) || (T > 16 && m.all_ctl_blend)))
         RAD_ISSUE_N(c, m.op_minus, T, brows(m.b_minus1, T));
     RAD_ISSUE(c, m.op_embed, praw(batch->token_ids, RAD_I32, T), RAD_W(m.w_embed), brows(m.b_s, T));
@@ -2275,7 +2274,8 @@ static void step(RadCtx* c, const RadBatch* batch) {
         RAD_ISSUE_N(c, m.op_rows, N, brows(m.b_yn, T), praw(batch->out_ids, RAD_I32, N), brows(m.b_hout, N));
         if (!batch->score_only) {
             RAD_ISSUE_N(c, m.op_head, N, brows(m.b_hout, N), RAD_W(m.w_head), brows(m.b_logits, N));
-            RAD_ISSUE_N(c, m.op_softcap, N, brows(m.b_logits, N), brows(m.b_logits, N));
+            if (m.op_softcap)
+                RAD_ISSUE_N(c, m.op_softcap, N, brows(m.b_logits, N), brows(m.b_logits, N));
             if (m.op_pad)
                 RAD_ISSUE_N(c, m.op_pad, N, bcol(m.b_logits, m.pad_lo, m.pad_n, N));
         }
@@ -2285,7 +2285,7 @@ static void step(RadCtx* c, const RadBatch* batch) {
 
 /* ============================================================== the reply format
  * The model's, as its template writes it: reasoning, the answer and tool calls, each a message
- * opening with <|message_model|> (arch/common/rad_inkling2_chat.h). */
+ * opening with <|message_model|> (arch/inkling2/rad_inkling2_chat.h). */
 static const RadChatFormat* chat_format(const RadModelMeta*) { return inkling2_chat_format(); }
 
 /* rad_arch_pass_key. attn_paged_rel's rows declare RAD_KERNEL_CAP_DYNAMIC_PREFILL_SPLIT: off its

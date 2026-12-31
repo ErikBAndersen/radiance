@@ -4,6 +4,26 @@
 #include <cmath>
 using namespace avx;
 
+static void fwht_vec(float* v, int64_t n) {
+    for (int64_t h = 1; h < n; h *= 2) {
+        if (h >= VF_N) {
+            for (int64_t i = 0; i < n; i += 2 * h)
+                for (int64_t j = 0; j < h; j += VF_N) {
+                    const vf lo = vf_loadu(v + i + j), hi = vf_loadu(v + i + j + h);
+                    vf_storeu(v + i + j, vf_add(lo, hi));
+                    vf_storeu(v + i + j + h, vf_sub(lo, hi));
+                }
+        } else {
+            for (int64_t i = 0; i < n; i += 2 * h)
+                for (int64_t j = 0; j < h; ++j) {
+                    const float lo = v[i + j], hi = v[i + j + h];
+                    v[i + j] = lo + hi;
+                    v[i + j + h] = lo - hi;
+                }
+        }
+    }
+}
+
 static int query_impl(const RadArgs* a, bool i8) {
     if (!rad_args_have(a, 3)) return RAD_E_INVAL;
     const auto &x = a->t[0], &q = a->t[1], &s = a->t[2];
@@ -14,24 +34,21 @@ static int query_impl(const RadArgs* a, bool i8) {
         return RAD_E_SHAPE;
     if (x.dtype != RAD_BF16 || q.dtype != (i8 ? RAD_I8 : RAD_F8E4M3) || s.dtype != RAD_F32)
         return RAD_E_DTYPE;
-    if (!x.data || !q.data || !s.data) return RAD_E_INVAL;
     AVX_PARALLEL_FOR_IF(x.shape[0] * n >= AVX_PAR_MIN)
     for (int64_t r = 0; r < x.shape[0]; ++r) {
         float v[256];
-        for (int64_t d = 0; d < n; ++d) v[d] = ldt(&x, r * x.stride[0] + d * x.stride[1]);
-        for (int64_t h = 1; h < n; h *= 2)
-            for (int64_t i = 0; i < n; i += 2 * h)
-                for (int64_t j = 0; j < h; ++j) {
-                    const float lo = v[i + j], hi = v[i + j + h];
-                    v[i + j] = lo + hi;
-                    v[i + j + h] = lo - hi;
-                }
+        if (x.stride[1] == 1)
+            row_to_f32(RAD_BF16, byte_at(x.data, RAD_BF16, r * x.stride[0]), v, n);
+        else
+            for (int64_t d = 0; d < n; ++d) v[d] = ldt(&x, r * x.stride[0] + d * x.stride[1]);
+        fwht_vec(v, n);
         float am = 1e-4f;
         const float norm = 1.0f / std::sqrt((float)n);
         for (int64_t d = 0; d < n; ++d) {
             v[d] = i8 ? v[d] * norm : rad_bf16_to_f32(rad_f32_to_bf16(v[d] * norm));
             am = std::max(am, std::fabs(v[d]));
         }
+        if (!std::isfinite(am)) am = 3.402823466e38f;
         if (i8) {
             const float sc = am * (1.0f / 127.0f), inv = 1.0f / sc;
             stt(&s, r * s.stride[0], sc);
@@ -119,7 +136,8 @@ AVX_KERNEL(dsa_score) {
         for (int64_t s = 0; s < cu.shape[0]; ++s)
             st_int_dt(RAD_I32, cu_part->data, s * cu_part->stride[0],
                 ld_int_dt(cu.dtype, cu.data, s * cu.stride[0]) - row0);
-    AVX_PARALLEL_FOR_IF(q.shape[0] * out.shape[1] * h * n >= AVX_PAR_MIN)
+    const bool q_dense = q.stride[2] == 1, k_dense = k.stride[1] == 1;
+    AVX_PARALLEL_FOR_IF(out.shape[0] * out.shape[1] * h * n >= AVX_PAR_MIN)
     for (int64_t o = 0; o < out.shape[0]; ++o) {
         const int64_t r = row0 + o;
         int64_t seq = -1;
@@ -130,6 +148,21 @@ AVX_KERNEL(dsa_score) {
                 break;
             }
         const int64_t live = seq >= 0 ? ld_int_dt(nc.dtype, nc.data, seq * nc.stride[0]) : 0;
+        float* const ws = scratch_f32((size_t)(h * n + h + n + 16));
+        float* const qf = ws;
+        float* const qsg = qf + h * n;
+        float* const kf = qsg + h;
+        if (seq >= 0 && live > 0) {
+            for (int64_t head = 0; head < h; ++head) {
+                const int64_t qb = r * q.stride[0] + head * q.stride[1];
+                if (q_dense)
+                    cvt_fp8e4m3_to_f32((const uint8_t*)q.data + qb, qf + head * n, n);
+                else
+                    for (int64_t d = 0; d < n; ++d) qf[head * n + d] = ldt(&q, qb + d * q.stride[2]);
+                qsg[head] = ldt(&qs, r * qs.stride[0] + head * qs.stride[1]) *
+                            ldt(&g, r * g.stride[0] + head * g.stride[1]);
+            }
+        }
         for (int64_t b = 0; b < out.shape[1]; ++b) {
             const int64_t page =
                 seq >= 0 && b < live
@@ -137,15 +170,13 @@ AVX_KERNEL(dsa_score) {
                     : -1;
             float result = -INFINITY;
             if (page >= 0 && page < k.shape[0]) {
+                const int64_t kb = page * k.stride[0];
+                if (k_dense) cvt_fp8e4m3_to_f32((const uint8_t*)k.data + kb, kf, n);
+                else for (int64_t d = 0; d < n; ++d) kf[d] = ldt(&k, kb + d * k.stride[1]);
                 result = 0;
                 for (int64_t head = 0; head < h; ++head) {
-                    float dot = 0;
-                    for (int64_t d = 0; d < n; ++d)
-                        dot += ldt(&q, r * q.stride[0] + head * q.stride[1] + d * q.stride[2]) *
-                               ldt(&k, page * k.stride[0] + d * k.stride[1]);
-                    result += std::max(dot, 0.0f) *
-                              ldt(&qs, r * qs.stride[0] + head * qs.stride[1]) *
-                              ldt(&g, r * g.stride[0] + head * g.stride[1]);
+                    const float dot = dotf(qf + head * n, kf, n);
+                    result += std::max(dot, 0.0f) * qsg[head];
                 }
                 result *= ldt(&ks, page * ks.stride[0]) * norm;
             }
@@ -170,8 +201,8 @@ AVX_KERNEL(dsa_pool) {
          cache->stride[0] < 136 || cache->stride[0] % 4 || ((uintptr_t)cache->data & 3)))
         return RAD_E_SHAPE;
     if (n < 1 || n > 256 || (n & (n - 1)) || ratio < 2 || ratio > 16 || kg.rank != 2 ||
-        ape.rank != 2 || q.rank != 2 || s.rank != 2 || q.shape[0] < 1 || !kg.data || !ape.data ||
-        !q.data || !s.data || kg.dtype != RAD_BF16 || ape.dtype != RAD_F32 ||
+        ape.rank != 2 || q.rank != 2 || s.rank != 2 || q.shape[0] < 1 ||
+        kg.dtype != RAD_BF16 || ape.dtype != RAD_F32 ||
         q.dtype != RAD_F8E4M3 || s.dtype != RAD_F32 || kg.shape[0] != q.shape[0] * ratio ||
         kg.shape[1] != 2 * n || ape.shape[0] != ratio || ape.shape[1] != n || q.shape[1] != n ||
         s.shape[0] != q.shape[0] || s.shape[1] != 1)
@@ -187,38 +218,39 @@ AVX_KERNEL(dsa_pool) {
                 mx = std::max(mx, g[j]);
             }
             float z = 0, den = 0;
-            for (int64_t j = 0; j < ratio; ++j) {
-                const float p = std::exp(g[j] - mx);
-                z += p * ldt(&kg, (r * ratio + j) * kg.stride[0] + d * kg.stride[1]);
-                den += p;
-            }
-            x[d] = rad_bf16_to_f32(rad_f32_to_bf16(z / den));
-        }
-        for (int64_t step = 1; step < n; step *= 2)
-            for (int64_t base = 0; base < n; base += 2 * step)
-                for (int64_t j = 0; j < step; ++j) {
-                    const float lo = x[base + j], hi = x[base + j + step];
-                    x[base + j] = lo + hi;
-                    x[base + j + step] = lo - hi;
+            if (mx > -INFINITY) {
+                for (int64_t j = 0; j < ratio; ++j) {
+                    const float p = std::exp(g[j] - mx);
+                    z += p * ldt(&kg, (r * ratio + j) * kg.stride[0] + d * kg.stride[1]);
+                    den += p;
                 }
+            }
+            x[d] = den > 0.0f ? rad_bf16_to_f32(rad_f32_to_bf16(z / den)) : 0.0f;
+        }
+        fwht_vec(x, n);
         float am = 1e-4f;
         const float norm = 1.0f / std::sqrt((float)n);
         for (int64_t d = 0; d < n; ++d) {
             x[d] = rad_bf16_to_f32(rad_f32_to_bf16(x[d] * norm));
             am = std::max(am, std::fabs(x[d]));
         }
+        if (!std::isfinite(am)) am = 3.402823466e38f;
         int exponent = 0;
         const float fraction = std::frexp(am * (1.0f / 448.0f), &exponent);
         const float sc = std::ldexp(1.0f, exponent - (fraction == 0.5f));
         stt(&s, r * s.stride[0], sc);
         for (int64_t d = 0; d < n; ++d)
             stt(&q, r * q.stride[0] + d * q.stride[1], std::clamp(x[d] / sc, -448.0f, 448.0f));
-        if (cache) {
+    }
+    /* Serial cache write so duplicate page ids are deterministic without a data race. */
+    if (cache) {
+        for (int64_t r = 0; r < q.shape[0]; ++r) {
             const int64_t p = ldi(page, r * page->stride[0]);
             if (p >= 0 && p < cache->shape[0]) {
                 auto* dst = (uint8_t*)cache->data + p * cache->stride[0];
                 for (int d = 0; d < 128; ++d)
                     dst[d] = ((uint8_t*)q.data)[r * q.stride[0] + d * q.stride[1]];
+                const float sc = ldt(&s, r * s.stride[0]);
                 std::memcpy(dst + 128, &sc, sizeof(sc));
             }
         }

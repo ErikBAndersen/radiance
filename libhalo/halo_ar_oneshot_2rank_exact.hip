@@ -109,7 +109,7 @@ __global__ void halo_ar_oneshot_2rank_exact_kernel(
   //      lands after the data. Correct only for fine-grained memory (coarse leaves data in L2).
   halo_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s, drain == 4);
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+  else if (drain == 3) asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");  // gfx10/11 store wait
   __syncthreads();
   if (tid == 0) {
     if (drain == 2) __threadfence_system();
@@ -178,7 +178,7 @@ __global__ void halo_ar_hc_write_kernel(
   }
   halo_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s);
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+  else if (drain == 3) asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");  // gfx10/11 store wait
   __syncthreads();
   if (tid == 0) {
     if (drain == 2) __threadfence_system();
@@ -293,7 +293,7 @@ __global__ void halo_ar_gather_hc_write_kernel(
   }
   halo_archk_put(hck, peer_flags, nbw, (unsigned)slot, (unsigned)b, s);
   if (drain == 1) __threadfence_system();
-  else if (drain == 3) asm volatile("s_waitcnt vmcnt(0)" ::: "memory");  // pre-gfx12 store wait
+  else if (drain == 3) asm volatile("s_waitcnt_vscnt null, 0x0" ::: "memory");  // gfx10/11 store wait
   __syncthreads();
   if (tid == 0) {
     if (drain == 2) __threadfence_system();

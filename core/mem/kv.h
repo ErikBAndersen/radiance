@@ -824,7 +824,7 @@ private:
     int64_t   checkpoint_live_bytes_ = 0;   /* checkpoint_live_bytes */
     uint32_t  ck_narrow_ = 0;               /* checkpoint_dtype */
     int64_t   window_ck_bytes_ = 0;   /* the window section of checkpoint_bytes_ */
-    std::vector<RadCopySeg> ck_segs_; /* C-05: reusable copy list for checkpoint_copy() */
+    std::vector<RadCopySeg> ck_segs_; /* reusable copy list for checkpoint_copy_at() */
     int64_t   stage_bytes_ = 0;       /* ckpt_stage_bytes */
     void*     stage_ = nullptr;
     int64_t   stage_off_ = 0;         /* in the pool */

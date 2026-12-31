@@ -35,15 +35,19 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <ctime>
+#include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
-#include <unistd.h>
+#include <thread>
 
 using namespace rad;
 using kb::Err;
@@ -56,9 +60,7 @@ namespace {
 
 /* ================================================================== the run */
 struct Row {
-    std::string op, kernel, plugin, geom, dtype, choice, verdict;
-    /* The band this point came from, e.g. "M in (64, 512]". */
-    std::string band;
+    std::string op, kernel, plugin, geom, choice, verdict;
     const char* domain = "";
     double      rel_l2 = -1;
     double      tol = 0;
@@ -106,7 +108,7 @@ struct BenchInfo {
  * (which only covers what this container declares), measured against every op any loaded plugin
  * declares a schema for (§2.3). Correctness and speed are folded in from the run. */
 struct LibRow {
-    std::string name, version, file, build_target;
+    std::string name, version;
     int  order = 0;
     bool oracle = false;
     /* op -> the domains this library has a row for it in; the report names the domain, since a
@@ -212,8 +214,7 @@ std::vector<LibRow> census(const Registry& reg, const std::string& ref_name) {
     for (const Plugin& p : reg.plugins()) {
         if (p.kind != RAD_PLUGIN_KERNEL) continue;
         LibRow l;
-        l.name = p.name; l.version = p.version; l.file = p.file;
-        l.build_target = p.build_target;
+        l.name = p.name; l.version = p.version;
         l.order = p.order;
         l.oracle = p.name == ref_name;
         by_name[p.name] = std::move(l);
@@ -735,6 +736,7 @@ struct DevBuf {
     void*   base = nullptr;
     void*   p = nullptr;
     int64_t bytes = 0;
+    int64_t cap = 0;         /* allocated byte size of `base` (for transient buffer pooling) */
     bool    on = false;      /* guarded, so its margins are worth reading back */
     bool    owned = true;    /* false: the cache frees it, not the case that used it */
     /* The description the relayout produced, cached with the bytes. */
@@ -761,9 +763,11 @@ constexpr uint64_t kTimingSalt = 0x74696d696e67ull;   /* "timing" */
 
 /* `bytes` between two poisoned margins; the kernel is handed d.p. */
 bool guarded_alloc(DevBuf& d, int64_t bytes, RadStream stream) {
+    const int64_t need = bytes + 2 * RED_BYTES;
     d.bytes = bytes;
-    d.base  = rad_dev_alloc(bytes + 2 * RED_BYTES, RAD_MEM_DEVICE);
-    if (!d.base) return false;
+    d.cap   = need;
+    d.base  = rad_dev_alloc(need, RAD_MEM_DEVICE);
+    if (!d.base) { d.cap = 0; return false; }
     d.p = (uint8_t*)d.base + RED_BYTES;
     d.on = true;
     return rad_memset_async(d.base, RED_FILL, RED_BYTES, stream) >= 0 &&
@@ -772,32 +776,51 @@ bool guarded_alloc(DevBuf& d, int64_t bytes, RadStream stream) {
 
 /* Reads back the margins of every guarded operand and of the scratch after the checked launch,
  * and records each overrun as "<op>  (<who> wrote N byte(s) before the start ... of <what>)".
- * Distances are from the buffer, not counts of changed bytes. */
+ * Distances are from the buffer, not counts of changed bytes. All margin readbacks are batched
+ * into one stream sync instead of syncing per operand. */
 void check_margins(const std::vector<DevBuf>& dev, const DevBuf& scratch,
                    const RadOpSchema* schema, const std::string& op, const std::string& who,
                    const Geometry& g, RadStream stream, std::map<std::string, int>* overruns,
                    Stats* st) {
-    auto check = [&](const DevBuf& d, const std::string& what) {
-        if (!d.on) return;
-        uint8_t lo[RED_BYTES], hi[RED_BYTES];
-        if (rad_memcpy_async(lo, d.base, RED_BYTES, stream) < 0) return;
-        if (rad_memcpy_async(hi, (const uint8_t*)d.p + d.bytes, RED_BYTES, stream) < 0) return;
-        if (rad_stream_sync(stream) < 0) return;
-        const kb::Overrun o = kb::scan_margins(lo, hi, RED_BYTES, (uint8_t)RED_FILL);
-        if (!o.before && !o.after) return;
-        std::string m = op + "  (" + who + " wrote ";
-        if (o.before) m += fmt("%lld byte(s) before the start", (long long)o.before);
-        if (o.before && o.after) m += " and ";
-        if (o.after)  m += fmt("%lld byte(s) past the end", (long long)o.after);
-        m += " of " + what + ")";
-        (*overruns)[m]++;
-        ++st->overrun;
-        std::printf("  %-22s %-44s out of bounds: %s\n", op.c_str(), g.str().c_str(), m.c_str());
-    };
-    for (size_t k = 0; k < dev.size(); ++k)
-        check(dev[k], std::string("operand '") +
-                      (schema->operands[k].name ? schema->operands[k].name : "?") + "'");
-    check(scratch, "its own scratch");
+    struct Item { const DevBuf* d; std::string what; };
+    std::vector<Item> items;
+    items.reserve(dev.size() + 1);
+    for (size_t k = 0; k < dev.size(); ++k) {
+        if (!dev[k].on) continue;
+        items.push_back({ &dev[k], std::string("operand '") +
+                                       (schema->operands[k].name ? schema->operands[k].name : "?") +
+                                       "'" });
+    }
+    if (scratch.on) items.push_back({ &scratch, "its own scratch" });
+    if (!items.empty()) {
+        std::vector<uint8_t> buf(items.size() * 2 * (size_t)RED_BYTES);
+        bool ok = true;
+        for (size_t i = 0; i < items.size() && ok; ++i) {
+            uint8_t* lo = buf.data() + i * 2 * (size_t)RED_BYTES;
+            uint8_t* hi = lo + (size_t)RED_BYTES;
+            if (rad_memcpy_async(lo, items[i].d->base, RED_BYTES, stream) < 0 ||
+                rad_memcpy_async(hi, (const uint8_t*)items[i].d->p + items[i].d->bytes, RED_BYTES,
+                                 stream) < 0)
+                ok = false;
+        }
+        if (ok && rad_stream_sync(stream) >= 0) {
+            for (size_t i = 0; i < items.size(); ++i) {
+                const uint8_t* lo = buf.data() + i * 2 * (size_t)RED_BYTES;
+                const uint8_t* hi = lo + (size_t)RED_BYTES;
+                const kb::Overrun o = kb::scan_margins(lo, hi, RED_BYTES, (uint8_t)RED_FILL);
+                if (!o.before && !o.after) continue;
+                std::string m = op + "  (" + who + " wrote ";
+                if (o.before) m += fmt("%lld byte(s) before the start", (long long)o.before);
+                if (o.before && o.after) m += " and ";
+                if (o.after)  m += fmt("%lld byte(s) past the end", (long long)o.after);
+                m += " of " + items[i].what + ")";
+                (*overruns)[m]++;
+                ++st->overrun;
+                std::printf("  %-22s %-44s out of bounds: %s\n", op.c_str(), g.str().c_str(),
+                            m.c_str());
+            }
+        }
+    }
     ++st->guarded;
 }
 
@@ -808,6 +831,23 @@ RadArgs case_args(std::vector<RadTensor>& t, const Geometry& g) {
     a.p = g.params(); a.n_p = g.n_params();
     a.rank = 0; a.world_size = 1;
     return a;
+}
+
+/* Copies an OpdShape's shape and fill metadata into a recorded KfOperand. */
+void copy_shape_to_operand(const OpdShape& s, int role, KfOperand* d) {
+    d->role        = role;
+    d->dtype       = s.dtype;
+    d->shape       = s.shape;
+    d->absent      = s.absent;
+    d->fill        = s.fill;
+    d->is_index    = s.is_index;
+    d->idx_unique  = s.idx_unique;
+    d->idx_cu      = s.idx_cu;
+    d->idx_prefix  = s.idx_prefix;
+    d->idx_history = s.idx_history;
+    d->idx_max     = s.idx_max;
+    d->idx_const   = s.idx_const;
+    d->fill_chunk  = s.fill_chunk;
 }
 
 /* A host tensor description of operand `d` over `data`. */
@@ -1067,11 +1107,21 @@ struct ReplayOpts {
 class Replay {
 public:
     explicit Replay(const ReplayOpts& o) : o_(o) {}
+    ~Replay() { stop_host_worker(); }
     int run();
 
 private:
     struct Coverage {
         std::set<std::string> reached, unknown;
+    };
+    struct RunSink {
+        Stats* st = nullptr;
+        Named* nm = nullptr;
+        Phases* ph = nullptr;
+        std::vector<Row>* rows = nullptr;
+        std::map<std::string, Coverage>* cov = nullptr;
+        std::set<std::string>* ran_keys = nullptr;
+        std::string* log = nullptr;
     };
 
     int  load();
@@ -1079,17 +1129,71 @@ private:
     void replay_case(size_t fi, const KfCase& c);
     bool draw_case(const KfCase& c, std::vector<Drawn>* in, std::string* why);
     void run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
-                 const std::vector<Drawn>& in, uint64_t input_hash, const Run& run);
+                 const std::vector<Drawn>& in, uint64_t input_hash, const Run& run,
+                 const RunSink& sink, const std::vector<DevBuf>* shared_in = nullptr);
     bool lay_out(const KfCase& c, size_t k, const RadOpSchema* schema, const Run& run,
-                 const Drawn& d, Bytes* laid, RadTensor* desc);
+                 const Drawn& d, Bytes* laid, RadTensor* desc, Phases* ph, Named* nm);
     bool lay_out_table(const KfCase& c, size_t k, const RadOpSchema* schema, const Run& run,
-                       Bytes* laid, RadTensor* desc);
+                       Bytes* laid, RadTensor* desc, Phases* ph, Named* nm);
     int  record_case(const KfCase& base, KfCase* out, std::string* why,
                      bool* refused = nullptr);
     bool reference_refuses(const KfCase& c, std::string* why);
     int  rerecord();
     int  record_rows();
     int  finish();
+
+    /* Persistent worker thread so host kernel checks (libavx) overlap with device kernel checks
+     * (libr4d / libgeneric) on the same case when not benchmarking. */
+    std::mutex hw_mu_;
+    std::condition_variable hw_cv_, hw_done_cv_;
+    std::thread hw_thread_;
+    std::function<void()> hw_task_;
+    bool hw_busy_ = false;
+    bool hw_stop_ = false;
+    std::mutex ref_mu_;
+
+    void start_host_worker(std::function<void()> fn) {
+        if (!hw_thread_.joinable()) {
+            hw_thread_ = std::thread([this]() {
+                for (;;) {
+                    std::function<void()> task;
+                    {
+                        std::unique_lock<std::mutex> lk(hw_mu_);
+                        hw_cv_.wait(lk, [this] { return hw_stop_ || hw_busy_; });
+                        if (hw_stop_ && !hw_busy_) return;
+                        task = std::move(hw_task_);
+                    }
+                    task();
+                    {
+                        std::lock_guard<std::mutex> lk(hw_mu_);
+                        hw_busy_ = false;
+                    }
+                    hw_done_cv_.notify_one();
+                }
+            });
+        }
+        {
+            std::lock_guard<std::mutex> lk(hw_mu_);
+            hw_task_ = std::move(fn);
+            hw_busy_ = true;
+        }
+        hw_cv_.notify_one();
+    }
+
+    void wait_host_worker() {
+        std::unique_lock<std::mutex> lk(hw_mu_);
+        hw_done_cv_.wait(lk, [this] { return !hw_busy_; });
+    }
+
+    void stop_host_worker() {
+        if (!hw_thread_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lk(hw_mu_);
+            hw_stop_ = true;
+        }
+        hw_cv_.notify_one();
+        hw_thread_.join();
+    }
 
     const ReplayOpts& o_;
     LoadedPlugins plugins_;
@@ -1112,16 +1216,69 @@ private:
     kb::RefCache cache_;
     std::chrono::steady_clock::time_point t0_ = std::chrono::steady_clock::now();
 
-    /* Drawn weights by kb::host_weight_key, bounded by half the case budget, and the one most
-     * recent weight past that budget (an M sweep of a vocabulary-sized table), kept only while
-     * consecutive cases read it. */
-    std::map<uint64_t, Drawn> wcache_;
+    /* Drawn weights and weight tables by kb::host_weight_key, LRU-bounded by half the case
+     * budget, plus a single oversized entry kept only while consecutive cases read it. */
+    struct WCacheEntry {
+        Drawn   drawn;
+        int64_t bytes = 0;
+        std::list<uint64_t>::iterator lru;
+    };
+    std::map<uint64_t, WCacheEntry> wcache_;
+    std::list<uint64_t>             wlru_;
     int64_t wcache_bytes_ = 0;
     Drawn    recent_;
     uint64_t recent_key_ = 0;
-    /* Laid-out device weights by kb::device_weight_key, bounded by the case budget. */
-    std::map<std::string, DevBuf> dcache_;
+    /* Laid-out device weights and weight tables by kb::device_weight_key, bounded by the case
+     * budget (LRU-evicted when not timing, since --bench defers timing on borrowed entries). */
+    struct DCacheEntry {
+        DevBuf buf;
+        std::list<std::string>::iterator lru;
+    };
+    std::map<std::string, DCacheEntry> dcache_;
+    std::list<std::string>             dlru_;
     int64_t dcache_bytes_ = 0;
+    /* Reusable pool of transient device allocations (non-weight operands and scratch when not
+     * timing) to avoid tens of thousands of per-case device alloc/free ioctls. Margins are still
+     * poisoned with RED_FILL on every reuse. */
+    std::multimap<int64_t, void*> dev_pool_;
+    int64_t dev_pool_bytes_ = 0;
+    bool pooled_alloc(DevBuf& d, int64_t bytes, RadStream stream) {
+        if (o_.bench) return guarded_alloc(d, bytes, stream);
+        const int64_t need = bytes + 2 * RED_BYTES;
+        auto it = dev_pool_.lower_bound(need);
+        if (it != dev_pool_.end() && it->first <= need + std::max<int64_t>(need, 65536)) {
+            d.base = it->second;
+            d.cap  = it->first;
+            dev_pool_bytes_ -= it->first;
+            dev_pool_.erase(it);
+            d.bytes = bytes;
+            d.p = (uint8_t*)d.base + RED_BYTES;
+            d.on = true;
+            d.owned = true;
+            return rad_memset_async(d.base, RED_FILL, RED_BYTES, stream) >= 0 &&
+                   rad_memset_async((uint8_t*)d.p + bytes, RED_FILL, RED_BYTES, stream) >= 0;
+        }
+        return guarded_alloc(d, bytes, stream);
+    }
+    void pooled_release(RadStream stream, std::vector<DevBuf>& dev, DevBuf& scratch) {
+        if (o_.bench) { release_dev_bufs(stream, dev, scratch); return; }
+        if (stream) (void)rad_stream_sync(stream);
+        constexpr int64_t kPoolCap = (int64_t)256 << 20;
+        auto recycle = [&](DevBuf& d) {
+            if (!d.base || !d.owned) return;
+            if (d.cap > 0 && dev_pool_bytes_ + d.cap <= kPoolCap) {
+                dev_pool_.emplace(d.cap, d.base);
+                dev_pool_bytes_ += d.cap;
+            } else {
+                rad_dev_free(d.base, RAD_MEM_DEVICE);
+            }
+            d.base = nullptr;
+            d.p = nullptr;
+            d.cap = 0;
+        };
+        for (auto& d : dev) recycle(d);
+        recycle(scratch);
+    }
     /* --bench: the device cases waiting for the timing pass (made at the first one), and the
      * rotation footprint host rows are timed with. */
     std::unique_ptr<kb::DeviceTimer> timer_;
@@ -1258,6 +1415,15 @@ Geometry case_geometry(const KfCase& c) {
             if (rows > msl) g.set_i("max_seqlen", rows);
             break;
         }
+    }
+    /* Older fixture recordings of gdn_kkt_solve omit optional head_ratio; derive it from the
+     * recorded k ([T, Hk, K]) and beta ([T, Hv]) operand shapes so head-ratio-constrained rows
+     * remain reachable on replay. */
+    if (c.op == "gdn_kkt_solve" && !g.has("head_ratio") && c.opd.size() >= 2 &&
+        !c.opd[0].absent && !c.opd[1].absent &&
+        c.opd[0].shape.size() >= 2 && c.opd[1].shape.size() >= 2) {
+        const int64_t hk = c.opd[0].shape[1], hv = c.opd[1].shape[1];
+        if (hk > 0 && hv >= hk && hv % hk == 0) g.set_i("head_ratio", hv / hk);
     }
     return g;
 }
@@ -1427,9 +1593,10 @@ void Replay::replay_case(size_t fi, const KfCase& recorded) {
             if (d.bytes && !d.fp) {
                 d.fp = kb::fingerprint(d.bytes->data(), d.bytes->size());
                 /* A cached weight keeps its fingerprint for the rest of the sweep. */
-                if (c.opd[k].role == RAD_OPD_WEIGHT) {
+                if (c.opd[k].role == RAD_OPD_WEIGHT || c.opd[k].role == RAD_OPD_WTAB) {
                     auto it = wcache_.find(kb::host_weight_key(c.opd[k], k));
-                    if (it != wcache_.end() && it->second.bytes == d.bytes) it->second.fp = d.fp;
+                    if (it != wcache_.end() && it->second.drawn.bytes == d.bytes)
+                        it->second.drawn.fp = d.fp;
                     if (recent_.bytes == d.bytes) recent_.fp = d.fp;
                 }
             }
@@ -1437,7 +1604,119 @@ void Replay::replay_case(size_t fi, const KfCase& recorded) {
         }
     }
     ref_refusal_ = 0;
-    for (const Run& r : runs) run_one(fi, c, schema, in, input_hash, r);
+    RunSink main_sink{ &st_, &nm_, &ph_, &rows_, &cov_[fi], &ran_keys_, nullptr };
+    if (o_.bench || o_.timing_only) {
+        for (const Run& r : runs) run_one(fi, c, schema, in, input_hash, r, main_sink);
+        return;
+    }
+
+    std::vector<const Run*> dev_runs, host_runs;
+    dev_runs.reserve(runs.size());
+    host_runs.reserve(runs.size());
+    for (const Run& r : runs) {
+        if (r.dom == RAD_DOMAIN_DEVICE) dev_runs.push_back(&r);
+        else host_runs.push_back(&r);
+    }
+
+    /* Overlap host kernel runs (CPU) with device kernel runs (GPU) on the same read-only drawn
+     * inputs, merging results deterministically after both complete. */
+    const bool overlap = !dev_runs.empty() && !host_runs.empty();
+    Stats hst;
+    Named hnm;
+    Phases hph;
+    std::vector<Row> hrows;
+    std::map<std::string, Coverage> hcov;
+    std::set<std::string> hran;
+    std::string hlog;
+    if (overlap) {
+        RunSink host_sink{ &hst, &hnm, &hph, &hrows, &hcov, &hran, &hlog };
+        start_host_worker([&, host_sink]() {
+            for (const Run* r : host_runs)
+                run_one(fi, c, schema, in, input_hash, *r, host_sink);
+        });
+    }
+
+    /* Share uploaded read-only RAD_OPD_IN device buffers across sibling device runs of the same
+     * case (e.g. libr4d + libgeneric); red-zone margins are still verified after every launch. */
+    std::vector<DevBuf> shared_in;
+    RadStream shared_stream = nullptr;
+    if (dev_runs.size() > 1) {
+        PhaseTimer pt(&ph_, kb::PH_UPLOAD);
+        shared_stream = run_stream();
+        if (shared_stream) {
+            shared_in.resize(c.opd.size());
+            bool ok = true;
+            bool any = false;
+            for (size_t k = 0; k < c.opd.size() && ok; ++k) {
+                if (c.opd[k].absent || !in[k].bytes || in[k].bytes->empty()) continue;
+                if (schema->operands[k].role != RAD_OPD_IN) continue;
+                const Bytes& src = *in[k].bytes;
+                if (!pooled_alloc(shared_in[k], (int64_t)src.size(), shared_stream) ||
+                    rad_memcpy_async(shared_in[k].p, src.data(), shared_in[k].bytes, shared_stream) < 0) {
+                    ok = false;
+                    break;
+                }
+                any = true;
+            }
+            if (!ok || (any && rad_stream_sync(shared_stream) < 0)) {
+                DevBuf no_scr;
+                pooled_release(shared_stream, shared_in, no_scr);
+                shared_in.clear();
+            } else if (!any) {
+                shared_in.clear();
+            }
+        }
+    }
+
+    for (const Run* r : dev_runs)
+        run_one(fi, c, schema, in, input_hash, *r, main_sink,
+                shared_in.empty() ? nullptr : &shared_in);
+
+    if (!shared_in.empty()) {
+        DevBuf no_scr;
+        pooled_release(shared_stream, shared_in, no_scr);
+    }
+
+    if (overlap) {
+        wait_host_worker();
+        st_.checked += hst.checked;
+        st_.passed += hst.passed;
+        st_.failed += hst.failed;
+        st_.skipped += hst.skipped;
+        st_.capped += hst.capped;
+        st_.diverged += hst.diverged;
+        st_.vacuous += hst.vacuous;
+        st_.stale += hst.stale;
+        st_.unserved += hst.unserved;
+        st_.guarded += hst.guarded;
+        st_.overrun += hst.overrun;
+        st_.input_written += hst.input_written;
+        st_.cached += hst.cached;
+        st_.timed += hst.timed;
+        st_.worst = kb::worst_of(st_.worst, hst.worst);
+        auto merge_map = [](std::map<std::string, int>& dst, const std::map<std::string, int>& src) {
+            for (const auto& [k, v] : src) dst[k] += v;
+        };
+        merge_map(nm_.skipped, hnm.skipped);
+        merge_map(nm_.diverged, hnm.diverged);
+        merge_map(nm_.vacuous, hnm.vacuous);
+        merge_map(nm_.stale, hnm.stale);
+        merge_map(nm_.unserved, hnm.unserved);
+        merge_map(nm_.overruns, hnm.overruns);
+        merge_map(nm_.written, hnm.written);
+        for (int p = 0; p < kb::PH_N; ++p) ph_.s[p] += hph.s[p];
+        for (const auto& [k, v] : hph.launch_by_lib) ph_.launch_by_lib[k] += v;
+        for (Row& rw : hrows) rows_.push_back(std::move(rw));
+        for (const auto& [lib, cv] : hcov) {
+            cov_[fi][lib].reached.insert(cv.reached.begin(), cv.reached.end());
+            cov_[fi][lib].unknown.insert(cv.unknown.begin(), cv.unknown.end());
+        }
+        ran_keys_.insert(hran.begin(), hran.end());
+        if (!hlog.empty()) std::fwrite(hlog.data(), 1, hlog.size(), stdout);
+    } else {
+        for (const Run* r : host_runs)
+            run_one(fi, c, schema, in, input_hash, *r, main_sink);
+    }
 }
 
 bool Replay::draw_case(const KfCase& c, std::vector<Drawn>* in, std::string* why) {
@@ -1449,59 +1728,81 @@ bool Replay::draw_case(const KfCase& c, std::vector<Drawn>* in, std::string* why
     if (recent_.bytes) {
         bool used = false;
         for (size_t k = 0; k < c.opd.size() && !used; ++k)
-            used = c.opd[k].role == RAD_OPD_WEIGHT && !c.opd[k].absent &&
-                   kb::host_weight_key(c.opd[k], k) == recent_key_;
+            used = (c.opd[k].role == RAD_OPD_WEIGHT || c.opd[k].role == RAD_OPD_WTAB) &&
+                   !c.opd[k].absent && kb::host_weight_key(c.opd[k], k) == recent_key_;
         if (!used) recent_ = Drawn{};
     }
+    const int64_t wcap = o_.max_case_bytes / 2;
+    auto wcache_put = [&](uint64_t ck, const Drawn& entry, int64_t held) {
+        if (held <= wcap) {
+            while (!wlru_.empty() && wcache_bytes_ + held > wcap) {
+                const uint64_t ev = wlru_.back();
+                wlru_.pop_back();
+                auto eit = wcache_.find(ev);
+                if (eit != wcache_.end()) {
+                    wcache_bytes_ -= eit->second.bytes;
+                    wcache_.erase(eit);
+                }
+            }
+            wlru_.push_front(ck);
+            wcache_bytes_ += held;
+            wcache_.emplace(ck, WCacheEntry{ entry, held, wlru_.begin() });
+        } else {
+            recent_ = entry;
+            recent_key_ = ck;
+        }
+    };
     for (size_t k = 0; k < c.opd.size(); ++k) {
         const KfOperand& d = c.opd[k];
         Drawn& out = (*in)[k];
         if (d.absent) continue;
-        if (d.role == RAD_OPD_WEIGHT) {
-            /* Cached: an M sweep requests the same weight at every point, and kf_weight_seed makes
-             * those requests identical. */
+        if (d.role == RAD_OPD_WEIGHT || d.role == RAD_OPD_WTAB) {
+            /* Cached: an M sweep requests the same weight or expert table at every point, and
+             * host_weight_key makes those requests identical without aliasing across fixtures. */
             const uint64_t ck = kb::host_weight_key(d, k);
             auto it = wcache_.find(ck);
-            if (it != wcache_.end()) { out = it->second; continue; }
+            if (it != wcache_.end()) {
+                wlru_.splice(wlru_.begin(), wlru_, it->second.lru);
+                out = it->second.drawn;
+                continue;
+            }
             if (recent_.bytes && recent_key_ == ck) { out = recent_; continue; }
             auto bytes = std::make_shared<Bytes>();
-            auto planes = std::make_shared<std::vector<Bytes>>();
-            if (d.has_enc) {
-                kf_draw_planes(d, kf_weight_seed(d, k), planes.get());
-                if (kf_planes_logical(d, *planes, bytes.get(), why) != RAD_OK) {
+            if (d.role == RAD_OPD_WEIGHT) {
+                auto planes = std::make_shared<std::vector<Bytes>>();
+                if (d.has_enc) {
+                    kf_draw_planes(d, kf_weight_seed(d, k), planes.get());
+                    if (kf_planes_logical(d, *planes, bytes.get(), why) != RAD_OK) {
+                        *why = enc_name(d.enc) + ": " + *why;
+                        return false;
+                    }
+                } else {
+                    kf_draw(c.opd, k, c.m, vocab_rows, 0, bytes.get());
+                }
+                out.planes = planes;
+                int64_t held = 0;
+                for (const Bytes& pl : *planes) held += (int64_t)pl.size();
+                /* A single plane read as stored decodes to itself (a plain bf16 vocabulary table):
+                 * one buffer, not two. */
+                if (planes->size() == 1 && (*planes)[0] == *bytes) {
+                    out.bytes = std::shared_ptr<const Bytes>(planes, &(*planes)[0]);
+                } else {
+                    out.bytes = bytes;
+                    held += (int64_t)bytes->size();
+                }
+                wcache_put(ck, out, held);
+                continue;
+            }
+            if (d.has_enc && !d.undrawn) {
+                if (kf_draw_table(d, k, bytes.get(), why) != RAD_OK) {
                     *why = enc_name(d.enc) + ": " + *why;
                     return false;
                 }
             } else {
-                kf_draw(c.opd, k, c.m, vocab_rows, 0, bytes.get());
-            }
-            out.planes = planes;
-            int64_t held = 0;
-            for (const Bytes& pl : *planes) held += (int64_t)pl.size();
-            /* A single plane read as stored decodes to itself (a plain bf16 vocabulary table):
-             * one buffer, not two. */
-            if (planes->size() == 1 && (*planes)[0] == *bytes) {
-                out.bytes = std::shared_ptr<const Bytes>(planes, &(*planes)[0]);
-            } else {
-                out.bytes = bytes;
-                held += (int64_t)bytes->size();
-            }
-            if (wcache_bytes_ + held <= o_.max_case_bytes / 2) {
-                wcache_bytes_ += held;
-                wcache_.emplace(ck, out);
-            } else {
-                recent_ = out;
-                recent_key_ = ck;
-            }
-            continue;
-        }
-        if (d.role == RAD_OPD_WTAB && d.has_enc && !d.undrawn) {
-            auto bytes = std::make_shared<Bytes>();
-            if (kf_draw_table(d, k, bytes.get(), why) != RAD_OK) {
-                *why = enc_name(d.enc) + ": " + *why;
-                return false;
+                kf_draw(c.opd, k, c.m, vocab_rows, kf_operand_seed(c.seed, (int)k), bytes.get());
             }
             out.bytes = bytes;
+            wcache_put(ck, out, (int64_t)bytes->size());
             continue;
         }
         auto bytes = std::make_shared<Bytes>();
@@ -1556,8 +1857,8 @@ static bool lays_out_weight(const KernelRow* row, const Geometry& g, const KfCas
  * arrange, which is why the fixture never stores a laid-out plane. False with a named skip when the
  * row cannot take them; `laid` empty means the row reads the operand as stored. */
 bool Replay::lay_out(const KfCase& c, size_t k, const RadOpSchema* schema, const Run& run,
-                     const Drawn& d, Bytes* laid, RadTensor* desc) {
-    PhaseTimer pt(&ph_, kb::PH_LAYOUT);
+                     const Drawn& d, Bytes* laid, RadTensor* desc, Phases* ph, Named* nm) {
+    PhaseTimer pt(ph, kb::PH_LAYOUT);
     static const std::vector<Bytes> none;
     RadLayout lay{};
     const int lrc = kf_lay_weight(run.row->info, run.g.params(), run.g.n_params(), (int)k,
@@ -1565,7 +1866,7 @@ bool Replay::lay_out(const KfCase& c, size_t k, const RadOpSchema* schema, const
     if (lrc == RAD_E_UNSUPPORTED) { laid->clear(); return true; }
     if (lrc < 0) {
         const char* opd_name = schema->operands[k].name ? schema->operands[k].name : "?";
-        nm_.skipped[c.op + "  (" + run.lib + "/" + run.row->info->name + " cannot lay out '" +
+        nm->skipped[c.op + "  (" + run.lib + "/" + run.row->info->name + " cannot lay out '" +
                     opd_name + "' from " + enc_name(c.opd[k].enc) + ": " + rad_strerror(lrc) +
                     ")"]++;
         return false;
@@ -1578,8 +1879,8 @@ bool Replay::lay_out(const KfCase& c, size_t k, const RadOpSchema* schema, const
  * made them (kf_draw_entry_planes), each laid out, stacked. `laid` empty: the row reads the table
  * as decoded. */
 bool Replay::lay_out_table(const KfCase& c, size_t k, const RadOpSchema* schema, const Run& run,
-                           Bytes* laid, RadTensor* desc) {
-    PhaseTimer pt(&ph_, kb::PH_LAYOUT);
+                           Bytes* laid, RadTensor* desc, Phases* ph, Named* nm) {
+    PhaseTimer pt(ph, kb::PH_LAYOUT);
     laid->clear();
     const KfOperand& d = c.opd[k];
     if (!d.has_enc || d.undrawn) return true;
@@ -1593,7 +1894,7 @@ bool Replay::lay_out_table(const KfCase& c, size_t k, const RadOpSchema* schema,
     if (lrc == RAD_E_UNSUPPORTED) { laid->clear(); return true; }
     if (lrc < 0) {
         const char* opd_name = schema->operands[k].name ? schema->operands[k].name : "?";
-        nm_.skipped[c.op + "  (" + run.lib + "/" + run.row->info->name + " cannot lay out the " +
+        nm->skipped[c.op + "  (" + run.lib + "/" + run.row->info->name + " cannot lay out the " +
                     "table '" + opd_name + "' from " + enc_name(d.enc) + ": " +
                     rad_strerror(lrc) + ")"]++;
         return false;
@@ -1603,7 +1904,18 @@ bool Replay::lay_out_table(const KfCase& c, size_t k, const RadOpSchema* schema,
 }
 
 void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
-                     const std::vector<Drawn>& in, uint64_t input_hash, const Run& run) {
+                     const std::vector<Drawn>& in, uint64_t input_hash, const Run& run,
+                     const RunSink& sink, const std::vector<DevBuf>* shared_in) {
+    Stats& st = *sink.st;
+    Named& nm = *sink.nm;
+    Phases& ph = *sink.ph;
+    std::vector<Row>& rows = *sink.rows;
+    std::map<std::string, Coverage>& cov = *sink.cov;
+    std::set<std::string>& ran_keys = *sink.ran_keys;
+    auto emit_line = [&](const std::string& line) {
+        if (sink.log) *sink.log += line;
+        else std::fwrite(line.data(), 1, line.size(), stdout);
+    };
     const size_t n_opd = c.opd.size();
     const KernelRow* row = run.row;
     const std::string& lib = run.lib;
@@ -1631,7 +1943,7 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
     for (size_t k = 0; k < n_opd; ++k)
         if (!c.opd[k].absent && c.opd[k].have_ref && written(k)) ++n_ref;
     if (cacheable) {
-        PhaseTimer pt(&ph_, kb::PH_CACHE);
+        PhaseTimer pt(&ph, kb::PH_CACHE);
         ckey = kb::ref_cache_key(cache_.identity(), row->info->name, c, g, input_hash);
         from_cache = cache_.get(ckey, &cached) && cached.size() == n_ref;
     }
@@ -1646,7 +1958,7 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
     bool wrote_input = false;        /* a host kernel changed an input: its timing would too */
     double checked_s = 0;            /* the checked launch's wall time */
 
-    auto release = [&]() { release_dev_bufs(stream, dev, scr); };
+    auto release = [&]() { pooled_release(stream, dev, scr); };
 
     if (!from_cache) {
         for (size_t k = 0; k < n_opd; ++k) {
@@ -1655,64 +1967,97 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
         }
 
         if (dom == RAD_DOMAIN_DEVICE) {
-            PhaseTimer pt(&ph_, kb::PH_UPLOAD);
-            if (!(stream = run_stream())) { ++st_.skipped; return; }
+            PhaseTimer pt(&ph, kb::PH_UPLOAD);
+            if (!(stream = run_stream())) { ++st.skipped; return; }
+            std::vector<Bytes> upload_keep;
+            bool need_sync = false;
             for (size_t k = 0; k < n_opd; ++k) {
                 if (c.opd[k].absent || !in[k].bytes || in[k].bytes->empty()) continue;
                 const Bytes& src = *in[k].bytes;
-                /* A weight is laid out, uploaded and described once per (library, kernel, weight
-                 * identity, encoding, size). Shared weights keep their red zones: they are
-                 * read-only, and the margins are still checked after every launch. */
-                if (c.opd[k].role == RAD_OPD_WEIGHT) {
+                /* Weights and weight tables are laid out, uploaded and described once per
+                 * (library, kernel, weight identity, encoding, size). Shared buffers keep their
+                 * red zones: they are read-only, and margins are still checked after every launch. */
+                if (c.opd[k].role == RAD_OPD_WEIGHT || c.opd[k].role == RAD_OPD_WTAB) {
                     const std::string dk = kb::device_weight_key(lib, row->info->name, c.opd[k],
                                                                  k, src.size());
                     auto it = dcache_.find(dk);
                     if (it != dcache_.end()) {
-                        dev[k] = it->second;
+                        dlru_.splice(dlru_.begin(), dlru_, it->second.lru);
+                        dev[k] = it->second.buf;
                         dev[k].owned = false;            /* the cache frees it, not this case */
-                        t[k] = it->second.desc;
+                        t[k] = it->second.buf.desc;
                         t[k].data = dev[k].p;
                         continue;
                     }
                     Bytes laid;
-                    if (!lay_out(c, k, schema, run, in[k], &laid, &t[k])) {
-                        ++st_.skipped; release(); return;
+                    const bool ok = c.opd[k].role == RAD_OPD_WEIGHT
+                                        ? lay_out(c, k, schema, run, in[k], &laid, &t[k], &ph, &nm)
+                                        : lay_out_table(c, k, schema, run, &laid, &t[k], &ph, &nm);
+                    if (!ok) { ++st.skipped; release(); return; }
+                    const Bytes* up_ptr = &src;
+                    if (!laid.empty()) {
+                        upload_keep.push_back(std::move(laid));
+                        up_ptr = &upload_keep.back();
                     }
-                    const Bytes& up = laid.empty() ? src : laid;
+                    const Bytes& up = *up_ptr;
+                    if (!o_.bench && (int64_t)up.size() <= o_.max_case_bytes &&
+                        dcache_bytes_ + (int64_t)up.size() > o_.max_case_bytes) {
+                        /* Evict LRU entries not bound by this case before allocating. */
+                        auto rit = dlru_.end();
+                        while (rit != dlru_.begin() &&
+                               dcache_bytes_ + (int64_t)up.size() > o_.max_case_bytes) {
+                            --rit;
+                            auto eit = dcache_.find(*rit);
+                            bool pinned = false;
+                            if (eit != dcache_.end()) {
+                                for (size_t j = 0; j < k && !pinned; ++j)
+                                    pinned = dev[j].p == eit->second.buf.p;
+                            }
+                            if (pinned) continue;
+                            if (eit != dcache_.end()) {
+                                if (eit->second.buf.base)
+                                    rad_dev_free(eit->second.buf.base, RAD_MEM_DEVICE);
+                                dcache_bytes_ -= eit->second.buf.bytes;
+                                dcache_.erase(eit);
+                            }
+                            rit = dlru_.erase(rit);
+                        }
+                    }
                     if (!guarded_alloc(dev[k], (int64_t)up.size(), stream)) {
-                        nm_.skipped[c.op + "  (no device memory for this case)"]++;
-                        ++st_.skipped; release(); return;
+                        nm.skipped[c.op + "  (no device memory for this case)"]++;
+                        ++st.skipped; release(); return;
                     }
-                    if (rad_memcpy_async(dev[k].p, up.data(), dev[k].bytes, stream) < 0 ||
-                        rad_stream_sync(stream) < 0) {
-                        ++st_.skipped; release(); return;
+                    if (rad_memcpy_async(dev[k].p, up.data(), dev[k].bytes, stream) < 0) {
+                        ++st.skipped; release(); return;
                     }
+                    need_sync = true;
                     t[k].data = dev[k].p;
                     if (dcache_bytes_ + dev[k].bytes <= o_.max_case_bytes) {
                         dcache_bytes_ += dev[k].bytes;
                         dev[k].owned = false;
                         dev[k].desc  = t[k];
-                        dcache_.emplace(dk, dev[k]);
+                        dlru_.push_front(dk);
+                        dcache_.emplace(dk, DCacheEntry{ dev[k], dlru_.begin() });
                     }
                     continue;
                 }
-                Bytes laid;
-                if (c.opd[k].role == RAD_OPD_WTAB &&
-                    !lay_out_table(c, k, schema, run, &laid, &t[k])) {
-                    ++st_.skipped; release(); return;
+                if (shared_in && k < shared_in->size() && (*shared_in)[k].on) {
+                    dev[k] = (*shared_in)[k];
+                    dev[k].owned = false;
+                    t[k].data = dev[k].p;
+                    continue;
                 }
-                const Bytes& up = laid.empty() ? src : laid;
-                if (!guarded_alloc(dev[k], (int64_t)up.size(), stream)) {
-                    nm_.skipped[c.op + "  (no device memory for this case)"]++;
-                    ++st_.skipped; release(); return;
+                if (!pooled_alloc(dev[k], (int64_t)src.size(), stream)) {
+                    nm.skipped[c.op + "  (no device memory for this case)"]++;
+                    ++st.skipped; release(); return;
                 }
-                if (rad_memcpy_async(dev[k].p, up.data(), dev[k].bytes, stream) < 0 ||
-                    (!laid.empty() && rad_stream_sync(stream) < 0)) {
-                    ++st_.skipped; release(); return;
+                if (rad_memcpy_async(dev[k].p, src.data(), dev[k].bytes, stream) < 0) {
+                    ++st.skipped; release(); return;
                 }
+                need_sync = true;
                 t[k].data = dev[k].p;
             }
-            if (rad_stream_sync(stream) < 0) { ++st_.skipped; release(); return; }
+            if (need_sync && rad_stream_sync(stream) < 0) { ++st.skipped; release(); return; }
         } else {
             /* Host: weights laid out in place, written operands copied, inputs shared. */
             for (size_t k = 0; k < n_opd; ++k) {
@@ -1720,9 +2065,9 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
                 if (c.opd[k].role == RAD_OPD_WEIGHT || c.opd[k].role == RAD_OPD_WTAB) {
                     Bytes laid;
                     const bool ok = c.opd[k].role == RAD_OPD_WEIGHT
-                                        ? lay_out(c, k, schema, run, in[k], &laid, &t[k])
-                                        : lay_out_table(c, k, schema, run, &laid, &t[k]);
-                    if (!ok) { ++st_.skipped; return; }
+                                        ? lay_out(c, k, schema, run, in[k], &laid, &t[k], &ph, &nm)
+                                        : lay_out_table(c, k, schema, run, &laid, &t[k], &ph, &nm);
+                    if (!ok) { ++st.skipped; return; }
                     if (!laid.empty()) { own[k].swap(laid); t[k].data = own[k].data(); }
                     continue;
                 }
@@ -1736,10 +2081,10 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
         double sec = -1.0;
         bool scratch_oom = false;
         const int s = run_kernel(row, g, t, dom, stream, &scr, &host_scratch, &sec, &scratch_oom);
-        if (scratch_oom) { ++st_.skipped; release(); return; }
+        if (scratch_oom) { ++st.skipped; release(); return; }
         if (sec >= 0.0) {
-            ph_.add(kb::PH_LAUNCH, sec);
-            ph_.launch_by_lib[lib] += sec;
+            ph.add(kb::PH_LAUNCH, sec);
+            ph.launch_by_lib[lib] += sec;
             checked_s = sec;
         }
         std::string ref_why;
@@ -1749,22 +2094,22 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
             /* The reference refuses the recorded operands too, so they are not what the op
              * takes now (an int8 cache recorded without its scales' bytes, say): the fixture is
              * stale, and this row is unknown to the ratchet rather than failed. */
-            nm_.stale[c.op + "  (" + ref_name_ + " refuses the recorded operands too -- " +
-                      ref_why + " -- re-record this fixture)"]++;
-            ++st_.stale;
-            cov_[fi][lib].unknown.insert(row->info->name);
+            nm.stale[c.op + "  (" + ref_name_ + " refuses the recorded operands too -- " +
+                     ref_why + " -- re-record this fixture)"]++;
+            ++st.stale;
+            cov[lib].unknown.insert(row->info->name);
             release();
             return;
         }
         if (s < 0) {
             /* A kernel refusing a geometry its own constraints accepted is a bug in the row
              * (spec §17). */
-            std::printf("  %-22s %-44s FAIL  %s/%s refused a geometry its constraints accept: %s\n",
-                        c.op.c_str(), g.str().c_str(), lib.c_str(), row->info->name,
-                        rad_strerror(s));
-            ++st_.failed;
-            cov_[fi][lib].reached.insert(row->info->name);
-            ran_keys_.insert(run.cap);
+            emit_line(fmt("  %-22s %-44s FAIL  %s/%s refused a geometry its constraints accept: %s\n",
+                          c.op.c_str(), g.str().c_str(), lib.c_str(), row->info->name,
+                          rad_strerror(s)));
+            ++st.failed;
+            cov[lib].reached.insert(row->info->name);
+            ran_keys.insert(run.cap);
             release();
             return;
         }
@@ -1773,37 +2118,47 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
         /* Outputs are read back here; the timing pass runs later on the operands it is handed
          * and restores in-place ones itself. A timing-only run reads nothing back. */
         if (dom == RAD_DOMAIN_DEVICE && !o_.timing_only) {
-            PhaseTimer pt(&ph_, kb::PH_READBACK);
-            for (size_t k = 0; k < n_opd; ++k) {
+            PhaseTimer pt(&ph, kb::PH_READBACK);
+            bool rb_ok = true;
+            for (size_t k = 0; k < n_opd && rb_ok; ++k) {
                 if (!dev[k].on || !written(k)) continue;
                 own[k].assign((size_t)dev[k].bytes, 0);
-                rad_memcpy_async(own[k].data(), dev[k].p, dev[k].bytes, stream);
+                if (rad_memcpy_async(own[k].data(), dev[k].p, dev[k].bytes, stream) < 0)
+                    rb_ok = false;
             }
-            rad_stream_sync(stream);
+            if (!rb_ok || rad_stream_sync(stream) < 0) {
+                emit_line(fmt("  %-22s %-44s FAIL  %s/%s output readback failed\n",
+                              c.op.c_str(), g.str().c_str(), lib.c_str(), row->info->name));
+                ++st.failed;
+                release();
+                return;
+            }
             check_margins(dev, scr, schema, c.op, lib + "/" + row->info->name, g, stream,
-                          &nm_.overruns, &st_);
+                          &nm.overruns, &st);
         }
         /* A host kernel was handed the shared inputs; one that changed any of them is wrong, and
          * would hand every later library a different case. */
         if (dom == RAD_DOMAIN_HOST && !o_.timing_only) {
-            PhaseTimer pt(&ph_, kb::PH_HASH);
+            PhaseTimer pt(&ph, kb::PH_HASH);
             for (size_t k = 0; k < n_opd; ++k) {
                 if (c.opd[k].absent || !in[k].bytes || written(k) || !in[k].fp) continue;
-                if (c.opd[k].role == RAD_OPD_WEIGHT && !own[k].empty()) continue;   /* laid copy */
+                if ((c.opd[k].role == RAD_OPD_WEIGHT || c.opd[k].role == RAD_OPD_WTAB) &&
+                    !own[k].empty())
+                    continue;   /* laid copy */
                 if (kb::fingerprint(in[k].bytes->data(), in[k].bytes->size()) == in[k].fp)
                     continue;
-                nm_.written[c.op + "  (" + lib + "/" + row->info->name + " wrote into '" +
-                            name_of(k) + "')"]++;
-                ++st_.input_written;
+                nm.written[c.op + "  (" + lib + "/" + row->info->name + " wrote into '" +
+                           name_of(k) + "')"]++;
+                ++st.input_written;
                 wrote_input = true;
-                std::printf("  %-22s %-44s FAIL  %s/%s wrote into its input '%s'\n",
-                            c.op.c_str(), g.str().c_str(), lib.c_str(), row->info->name,
-                            name_of(k));
+                emit_line(fmt("  %-22s %-44s FAIL  %s/%s wrote into its input '%s'\n",
+                              c.op.c_str(), g.str().c_str(), lib.c_str(), row->info->name,
+                              name_of(k)));
             }
         }
     }
-    cov_[fi][lib].reached.insert(row->info->name);
-    ran_keys_.insert(run.cap);
+    cov[lib].reached.insert(row->info->name);
+    ran_keys.insert(run.cap);
 
     /* ---------------------------------------------------------------- against the recording */
     double worst_rel = -1, worst_abs = 0, worst_max_rel = 0, worst_tol = 0;
@@ -1821,7 +2176,7 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
         if (from_cache) {
             mine = cached[ci++];
         } else {
-            PhaseTimer pt(&ph_, kb::PH_COMPARE);
+            PhaseTimer pt(&ph, kb::PH_COMPARE);
             /* group_norm's `stats` holds groups * (2 + 3 * 1024) f32 where only stats[0 .. 2*groups)
              * (mean, rstd) are outputs and the tail is per-part device scratch left untouched by
              * libref. Restore the scratch tail from the drawn input so comparison covers outputs only. */
@@ -1834,20 +2189,19 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
                         std::memcpy(own[k].data() + head, src.data() + head, own[k].size() - head);
                 }
             }
-            std::vector<float> got;
-            rad_widen(own[k].data(), d.dtype, d.ref_n, &got);
-            if ((int64_t)got.size() < d.ref_n) continue;
-            kb::digest_of(got.data(), d.ref_n, pos_seed, !d.sketch.empty() || cacheable, &mine);
+            if (d.ref_n < 0) continue;
+            kb::digest_of_raw(own[k].data(), d.dtype, d.ref_n, pos_seed,
+                              !d.sketch.empty() || cacheable, &mine);
         }
         if (cacheable && !from_cache) digests.push_back(mine);
 
-        PhaseTimer pt(&ph_, kb::PH_COMPARE);
-        const char* nm = name_of(k);
+        PhaseTimer pt(&ph, kb::PH_COMPARE);
+        const char* nm_opd = name_of(k);
         const double tk = o_.tol_override >= 0 ? o_.tol_override
-                                               : kb::tolerance_for(c.op, g, nm).rel_l2;
+                                               : kb::tolerance_for(c.op, g, nm_opd).rel_l2;
         kb::TieView tv;
         const kb::TieView* tie = build_tie_view(
-            c.op, nm, g, schema, n_opd, d.shape.empty() ? 0 : d.shape[0], rad_numel(d.shape),
+            c.op, nm_opd, g, schema, n_opd, d.shape.empty() ? 0 : d.shape[0], rad_numel(d.shape),
             [&](size_t j, const void** ptr, uint32_t* dt, int64_t* rows, int64_t* width) {
                 const KfOperand& id = c.opd[j];
                 if (!in[j].bytes || id.shape.size() < 2) return false;
@@ -1861,11 +2215,11 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
         kb::Digest cmp = mine;
         if (d.sketch.empty()) cmp.sketch.clear();
         const kb::OpdVerdict v =
-            kb::judge_operand(d, cmp, pos_seed, tk, exact, tie, kb::defined_extent(c.op, g, nm));
-        per_opd += fmt("%s%s=%.3e", per_opd.empty() ? "" : " ", nm, v.rel);
+            kb::judge_operand(d, cmp, pos_seed, tk, exact, tie, kb::defined_extent(c.op, g, nm_opd));
+        per_opd += fmt("%s%s=%.3e", per_opd.empty() ? "" : " ", nm_opd, v.rel);
         if (v.partial)
             per_opd += fmt("(first %lld defined, %lld sample(s) there)",
-                           (long long)kb::defined_extent(c.op, g, nm), (long long)v.judged);
+                           (long long)kb::defined_extent(c.op, g, nm_opd), (long long)v.judged);
         if (v.index && (v.index_mismatch || v.ties))
             per_opd += fmt("(%lld id(s) wrong, %lld tie(s))", (long long)v.index_mismatch,
                            (long long)v.ties);
@@ -1882,29 +2236,29 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
         ++n_out;
     }
     if (cacheable && !from_cache && launched && digests.size() == n_ref) {
-        PhaseTimer pt(&ph_, kb::PH_CACHE);
+        PhaseTimer pt(&ph, kb::PH_CACHE);
         cache_.put(ckey, digests);
     }
-    if (from_cache) ++st_.cached;
-    if (n_out == 0 && !o_.timing_only) { ++st_.skipped; release(); return; }
+    if (from_cache) ++st.cached;
+    if (n_out == 0 && !o_.timing_only) { ++st.skipped; release(); return; }
 
     const double tol = worst_tol;
     const bool ok = all_ok;
     const bool vacuous = !o_.timing_only && ok && all_vacuous;
     if (o_.timing_only) {
-        ++st_.timed;
+        ++st.timed;
     } else if (vacuous) {
-        ++st_.vacuous;
+        ++st.vacuous;
         bool undrawn = false;
         for (const KfOperand& d : c.opd) undrawn = undrawn || d.undrawn;
-        nm_.vacuous[c.op + "  (" + lib + "/" + row->info->name +
-                    (undrawn ? ": recorded before weight tables were drawn -- record the fixture "
-                               "again)"
-                             : ")")]++;
+        nm.vacuous[c.op + "  (" + lib + "/" + row->info->name +
+                   (undrawn ? ": recorded before weight tables were drawn -- record the fixture "
+                              "again)"
+                            : ")")]++;
     } else {
-        ++st_.checked;
-        st_.worst = kb::worst_of(st_.worst, worst_rel);
-        if (ok) ++st_.passed; else ++st_.failed;
+        ++st.checked;
+        st.worst = kb::worst_of(st.worst, worst_rel);
+        if (ok) ++st.passed; else ++st.failed;
     }
 
     /* ---------------------------------------------------------------- and the clock
@@ -1936,7 +2290,7 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
             tc.opd.push_back(std::move(d));
         }
         timing_id = handover_to_timer(std::move(tc), dom, stream, dev, scr, host_scratch,
-                                      o_.timer, &ph_, timer_, &host_case, &host_timed);
+                                      o_.timer, &ph, timer_, &host_case, &host_timed);
     }
     release();
 
@@ -1950,28 +2304,27 @@ void Replay::run_one(size_t fi, const KfCase& c, const RadOpSchema* schema,
     rw.rel_l2  = worst_rel;
     rw.tol     = tol;
     rw.timing_id = timing_id;
-    rw.band    = c.band;
     for (const KfOperand& d : c.opd)
         if (!d.absent) rw.bytes += rad_dtype_bytes(d.dtype, rad_numel(d.shape));
-    rows_.push_back(std::move(rw));
+    rows.push_back(std::move(rw));
 
     if (!o_.timing_only && (!ok || o_.verbose))
-        std::printf("  %-22s %-44s %-8s %-28s rel=%.3e max_abs=%.3e max_rel=%.3e tol=%.1e %s%s%s\n",
-                    c.op.c_str(), g.str().c_str(), domain_name(dom), row->info->name,
-                    worst_rel, worst_abs, worst_max_rel, tol,
-                    ok ? (vacuous ? "vacuous" : "ok") : "FAIL", exact ? " (exact)" : "",
-                    from_cache ? " (cached)" : "");
+        emit_line(fmt("  %-22s %-44s %-8s %-28s rel=%.3e max_abs=%.3e max_rel=%.3e tol=%.1e %s%s%s\n",
+                      c.op.c_str(), g.str().c_str(), domain_name(dom), row->info->name,
+                      worst_rel, worst_abs, worst_max_rel, tol,
+                      ok ? (vacuous ? "vacuous" : "ok") : "FAIL", exact ? " (exact)" : "",
+                      from_cache ? " (cached)" : ""));
     if (!o_.timing_only && !ok && n_out > 1)
-        std::printf("      per operand: %s\n", per_opd.c_str());
+        emit_line(fmt("      per operand: %s\n", per_opd.c_str()));
     if (!o_.timing_only && !ok && nonfinite_gap)
-        std::printf("      %lld element(s) are finite on one side and not the other (a failure "
-                    "at any tolerance)\n", (long long)nonfinite_gap);
+        emit_line(fmt("      %lld element(s) are finite on one side and not the other (a failure "
+                      "at any tolerance)\n", (long long)nonfinite_gap));
     if (!o_.timing_only && !ok && id_wrong)
-        std::printf("      %lld id(s) differ from the reference's%s\n", (long long)id_wrong,
-                    ties ? fmt(" (%lld more are ties)", (long long)ties).c_str() : "");
+        emit_line(fmt("      %lld id(s) differ from the reference's%s\n", (long long)id_wrong,
+                      ties ? fmt(" (%lld more are ties)", (long long)ties).c_str() : ""));
     if (host_timed) {
-        PhaseTimer pt(&ph_, kb::PH_TIMING);
-        apply_timing(rows_.back(), kb::time_host(host_case, o_.timer, host_footprint_, checked_s));
+        PhaseTimer pt(&ph, kb::PH_TIMING);
+        apply_timing(rows.back(), kb::time_host(host_case, o_.timer, host_footprint_, checked_s));
     }
 }
 
@@ -2012,8 +2365,8 @@ int Replay::record_case(const KfCase& base, KfCase* out, std::string* why, bool*
         if (role == RAD_OPD_WEIGHT || role == RAD_OPD_WTAB) {
             Bytes laid;
             const bool ok = role == RAD_OPD_WEIGHT
-                                ? lay_out(base, k, schema, run, in[k], &laid, &t[k])
-                                : lay_out_table(base, k, schema, run, &laid, &t[k]);
+                                ? lay_out(base, k, schema, run, in[k], &laid, &t[k], &ph_, &nm_)
+                                : lay_out_table(base, k, schema, run, &laid, &t[k], &ph_, &nm_);
             if (!ok) {
                 *why = std::string(run.row->info->name) + " refused operand layout";
                 return RAD_E_STATE;
@@ -2076,6 +2429,7 @@ std::string today() {
  * find: asked when a row under test refuses a geometry its constraints accept, once a case. A
  * reference that cannot be asked (no host row, over budget) does not refuse. */
 bool Replay::reference_refuses(const KfCase& c, std::string* why) {
+    std::lock_guard<std::mutex> lk(ref_mu_);
     if (!ref_refusal_) {
         KfCase scratch;
         std::string w;
@@ -2191,19 +2545,7 @@ int Replay::record_rows() {
                 for (size_t k = 0; k < sh.size(); ++k) {
                     KfOperand& d = c.opd[k];
                     const KfOperand& b = base.opd[k];
-                    d.role = schema->operands[k].role;
-                    d.dtype = sh[k].dtype;
-                    d.shape = sh[k].shape;
-                    d.absent = sh[k].absent;
-                    d.fill = sh[k].fill;
-                    d.is_index = sh[k].is_index;
-                    d.idx_unique = sh[k].idx_unique;
-                    d.idx_cu = sh[k].idx_cu;
-                    d.idx_prefix = sh[k].idx_prefix;
-                    d.idx_history = sh[k].idx_history;
-                    d.idx_max = sh[k].idx_max;
-                    d.idx_const = sh[k].idx_const;
-                    d.fill_chunk = sh[k].fill_chunk;
+                    copy_shape_to_operand(sh[k], schema->operands[k].role, &d);
                     if (d.role == RAD_OPD_WEIGHT || d.role == RAD_OPD_WTAB) {
                         if (d.absent != b.absent || d.dtype != b.dtype || d.shape != b.shape) {
                             weights_kept = false;
@@ -2266,8 +2608,12 @@ int Replay::finish() {
     if (o_.bench)
         bench = finish_timing(timer_.get(), rows_, host_footprint_, o_.timer.footprint >= 0);
     timer_.reset();
-    for (auto& [k2, d] : dcache_) if (d.base) rad_dev_free(d.base, RAD_MEM_DEVICE);
+    for (auto& [k2, d] : dcache_) if (d.buf.base) rad_dev_free(d.buf.base, RAD_MEM_DEVICE);
     dcache_.clear();
+    dlru_.clear();
+    for (auto& [sz, p] : dev_pool_) if (p) rad_dev_free(p, RAD_MEM_DEVICE);
+    dev_pool_.clear();
+    dev_pool_bytes_ = 0;
 
     print_summary(st_, o_.timing_only, nm_);
     print_row_coverage(census(*reg_, ref_name_), rows_);
@@ -2615,7 +2961,18 @@ int main(int argc, char** argv) {
         if (a == "--kernels") hierarchy = rad_split_list(next("--kernels"));
         else if (a == "--op") op_filters.push_back(next("--op"));
         else if (a == "--fixture") fixture_paths.push_back(next("--fixture"));
-        else if (a == "--seed") seed = (uint64_t)std::strtoull(next("--seed"), nullptr, 10);
+        else if (a == "--seed") {
+            const char* v = next("--seed");
+            char* end = nullptr;
+            errno = 0;
+            const unsigned long long sv = std::strtoull(v, &end, 10);
+            if (!v || !*v || v[0] == '-' || errno == ERANGE || !end || *end) {
+                std::fprintf(stderr, "rad-kbench: --seed takes a non-negative integer, not '%s'\n",
+                             v ? v : "");
+                return 2;
+            }
+            seed = (uint64_t)sv;
+        }
         else if (a == "--tol") {
             const char* v = next("--tol");
             char* end = nullptr;
@@ -2631,8 +2988,23 @@ int main(int argc, char** argv) {
         else if (a == "--rank") tp_rank = (int)rint("--rank", 0);
         else if (a == "--graph") graph_path = next("--graph");
         else if (a == "--mm-max-patches") mm_max_patches = rint("--mm-max-patches", 0);
-        else if (a == "--max-bytes") max_case_bytes = rint("--max-bytes", 1) << 20;
-        else if (a == "--bench-flush") { topts.footprint = rint("--bench-flush", 0) << 20; bench = true; }
+        else if (a == "--max-bytes") {
+            const int64_t mib = rint("--max-bytes", 1);
+            if (mib > (INT64_MAX >> 20)) {
+                std::fprintf(stderr, "rad-kbench: --max-bytes %lld overflows\n", (long long)mib);
+                return 2;
+            }
+            max_case_bytes = mib << 20;
+        }
+        else if (a == "--bench-flush") {
+            const int64_t mib = rint("--bench-flush", 0);
+            if (mib > (INT64_MAX >> 20)) {
+                std::fprintf(stderr, "rad-kbench: --bench-flush %lld overflows\n", (long long)mib);
+                return 2;
+            }
+            topts.footprint = mib << 20;
+            bench = true;
+        }
         else if (a == "--kv-cache-dtype") {
             const std::string v = next("--kv-cache-dtype");
             if (v == "i8")        kv_dtype = RAD_I8;
@@ -2756,7 +3128,7 @@ int main(int argc, char** argv) {
         if (!s || !*s) return d;
         char* end = nullptr;
         const long long p = std::strtoll(s, &end, 10);
-        return (end && end != s) ? (int64_t)p : d;
+        return (end && end != s && *end == '\0') ? (int64_t)p : d;
     };
     ShapeCtx sctx;
     sctx.n_head_k = ms("linear_num_key_heads",   ms("qwen35.ssm.group_count", 0));
@@ -2839,8 +3211,12 @@ int main(int argc, char** argv) {
         FILE* gf = std::fopen(graph_path.c_str(), "w");
         if (!gf) { std::fprintf(stderr, "rad-kbench: cannot write %s\n", graph_path.c_str()); return 1; }
         const std::string g = dump_graph_str(prog);
-        std::fwrite(g.data(), 1, g.size(), gf);
-        std::fclose(gf);
+        const bool wrote = std::fwrite(g.data(), 1, g.size(), gf) == g.size();
+        const bool closed = std::fclose(gf) == 0;
+        if (!wrote || !closed) {
+            std::fprintf(stderr, "rad-kbench: failed writing %s\n", graph_path.c_str());
+            return 1;
+        }
         std::printf("rad-kbench: rank %d/%d, %zu ops declared, graph written to %s\n", tp_rank,
                     tp_world, prog.ops.size() - 1, graph_path.c_str());
         return 0;
@@ -3102,22 +3478,8 @@ int main(int argc, char** argv) {
                     rad_case_seed(seed, o.op, (int)b, dom, 0) ^ ((uint64_t)M << 32) ^
                     (uint64_t)pt.ctx;
                 std::vector<KfOperand> kop((size_t)o.schema->n_operands);
-                for (size_t k = 0; k < sh.size() && k < kop.size(); ++k) {
-                    KfOperand& d = kop[k];
-                    d.role       = o.schema->operands[k].role;
-                    d.dtype      = sh[k].dtype;
-                    d.shape      = sh[k].shape;
-                    d.absent     = sh[k].absent;
-                    d.fill       = sh[k].fill;
-                    d.is_index   = sh[k].is_index;
-                    d.idx_unique = sh[k].idx_unique;
-                    d.idx_cu     = sh[k].idx_cu;
-                    d.idx_prefix = sh[k].idx_prefix;
-                    d.idx_history = sh[k].idx_history;
-                    d.idx_max    = sh[k].idx_max;
-                    d.idx_const  = sh[k].idx_const;
-                    d.fill_chunk = sh[k].fill_chunk;
-                }
+                for (size_t k = 0; k < sh.size() && k < kop.size(); ++k)
+                    copy_shape_to_operand(sh[k], o.schema->operands[k].role, &kop[k]);
                 /* A weight table records its first expert's encoding and selection: every expert
                  * of a run shares one (the container's fixed-stride addressing requires it), and
                  * the replay draws each expert's planes from it (kf_draw_table). */
@@ -3464,9 +3826,9 @@ int main(int argc, char** argv) {
                 }
                 double test_s = 0;
                 const auto ttest0 = std::chrono::steady_clock::now();
-                const int s_test = record_only ? s_ref
-                                   : dom == RAD_DOMAIN_DEVICE ? launch_dev(r.row, t_test)
-                                                              : launch(r.row, t_test, scratch_a);
+                int s_test = record_only ? s_ref
+                             : dom == RAD_DOMAIN_DEVICE ? launch_dev(r.row, t_test)
+                                                        : launch(r.row, t_test, scratch_a);
                 if (!record_only) {
                     const double sec = std::chrono::duration<double>(
                                            std::chrono::steady_clock::now() - ttest0).count();
@@ -3481,13 +3843,15 @@ int main(int argc, char** argv) {
                  * `gdn_conv_update`) would otherwise be applied once per timed launch and fail
                  * with --bench. A timing-only run reads nothing back. */
                 if (dom == RAD_DOMAIN_DEVICE && s_test >= 0 && !timing_only && !record_only) {
-                    for (size_t k = 0; k < sh.size(); ++k) {
+                    bool rb_ok = true;
+                    for (size_t k = 0; k < sh.size() && rb_ok; ++k) {
                         if (!dev[k].p) continue;
                         const int role = o.schema->operands[k].role;
                         if (role == RAD_OPD_OUT || role == RAD_OPD_INOUT)
-                            rad_memcpy_async(bufs[k].data(), dev[k].p, dev[k].bytes, stream);
+                            if (rad_memcpy_async(bufs[k].data(), dev[k].p, dev[k].bytes, stream) < 0)
+                                rb_ok = false;
                     }
-                    rad_stream_sync(stream);
+                    if (!rb_ok || rad_stream_sync(stream) < 0) s_test = RAD_E_DEVICE;
                 }
 
                 /* Check the margins before the timed loop, so an overrun is attributed to the

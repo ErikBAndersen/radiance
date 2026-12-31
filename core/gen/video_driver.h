@@ -91,7 +91,7 @@ struct VideoJob {
     int32_t  total_frames = 0;
     int32_t  steps_done_total = 0;
     int32_t  req_steps = 0;          /* request's resolved step parameter */
-    int32_t  prev_lat_frames = 0, prev_n_audio = 0;
+    int32_t  prev_n_audio = 0;
     int32_t  prev_step_chunks = 0;
     int32_t  prev_ov_lat = 0, prev_ov_aud = 0;
     bool     need_cont_copy = false;
@@ -160,7 +160,7 @@ private:
     bool small_now(const Job& j) const { return j.split > 0 && !j.upscaled; }
     int  shape_job(Job& j, const VideoRequest& r, int32_t chunks, int32_t steps, std::string* why);
     int  shape_window(Job& j, const VideoRequest& r, int32_t win_idx, int32_t steps,
-                      bool update_ticket, std::string* why);
+                      bool update_ticket, std::string* why, bool* row_overflow = nullptr);
     int  plan_windows(Job& j, const VideoRequest& r, int32_t total_chunks, int32_t steps,
                       std::string* why);
     int  plan_refs(Job& j, const VideoRequest& r, int32_t frames, int32_t win_idx,
@@ -168,13 +168,14 @@ private:
     int  advance_window_locked(Job& j);
     int  plan_small_keys(Job& j, const VideoRequest& r, std::string* why) const;
     int  lay_out(const RadVideoGeom& g, const std::vector<int32_t>& tab, Pack* out,
-                 std::string* why) const;
+                 std::string* why, bool* row_overflow = nullptr) const;
     int32_t predicted_chunks(double log_seconds, std::string* note) const;
     void base_batches(const Job& j, const RadVideoGeom& g, int64_t n_tok, int step);
     void stage_geom(const Job& j, const RadVideoGeom& g, int64_t rows, int32_t chunk,
                     const Pack* pack = nullptr);
     void stage_sched(const Job& j, int32_t i, bool to_clean);
     void stage_seed(const Job& j);
+    void stage_step_noise(const Job& j);
 
     const RadBatch* build_cond(Job& j, int step);
     const RadBatch* build_step(Job& j, int step);
@@ -202,8 +203,11 @@ private:
     float*              audio_host_ = nullptr;
     int64_t             audio_bytes_ = 0;
     float*              duration_host_ = nullptr;   /* duration_out's readback, f32 [1] */
+    std::vector<int32_t> host_enc_seg_h_, host_enc_seg_w_;
     std::vector<VideoGenPass> vout_;
     Program::VideoLong        long_{};
+    uint32_t                  samplers_ = 0;       /* video_samplers */
+    bool                      schedulers_ = false; /* video_schedulers */
 };
 
 }  /* namespace gen */

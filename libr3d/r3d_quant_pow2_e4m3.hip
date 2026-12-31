@@ -7,8 +7,11 @@
  *                            lightning indexer's q per (token, head) and k per token)
  *   r3d_rad_kv_store_fp8ds   kv_store_fp8ds: one K/V head into the 528-byte FP8 row
  *                            [K e4m3 | V e4m3 | f32 scale per 128-wide group]
+ *   r3d_rad_kv_store_streamed_fp8ds
+ *                            kv_store_streamed_fp8ds: same row bytes into both the host mirror
+ *                            and resident ring slot (block_size == 1 only)
  *
- * Both are libref's bytes: the scale is ceil_pow2(max(amax, floor) / 448) from the f32 bits
+ * All three are libref's bytes: the scale is ceil_pow2(max(amax, floor) / 448) from the f32 bits
  * ((u + 0x7FFFFF) & 0x7F800000), the quotient correctly rounded (__fdiv_rn: amax * (1/448) differs
  * when amax/448 is a power of two), and since the scale is a power of two x * (1/scale) is exact, so
  * the only rounding is the encoder's nearest-even on the clamped value. The clamp is also what
@@ -69,9 +72,17 @@ struct Rows {
     __host__ __device__ long off(long i) const { return (i / per) * rs + (i % per) * piece; }
 };
 
-/* Rows of n from a rank-2 tensor, as libref's rows_of_n; rows 0 when the shape fits neither. */
+/* Rows of n from a rank-2 or singleton-head rank-3 [M, 1, n] tensor, as libref's rows_of_n. */
 long rows_of_n(const RadTensor* t, long n, Rows* r) {
-    if (!t || t->rank != 2 || t->shape[0] < 1 || t->shape[1] < n || t->shape[1] % n ||
+    if (!t) return 0;
+    if (t->rank == 3 && t->shape[0] >= 1 && t->shape[1] == 1 && t->shape[2] == n &&
+        t->stride[2] == 1 && t->stride[0] >= n) {
+        r->per = 1;
+        r->rs = (long)t->stride[0];
+        r->piece = n;
+        return (long)t->shape[0];
+    }
+    if (t->rank != 2 || t->shape[0] < 1 || t->shape[1] < n || t->shape[1] % n ||
         t->stride[1] != 1 || t->stride[0] < t->shape[1])
         return 0;
     r->per = (long)(t->shape[1] / n);
@@ -170,6 +181,62 @@ __global__ __launch_bounds__(128) void kv_store_fp8ds_kernel(
     }
 }
 
+/* The same row bytes written to both streamed planes. The host mirror is addressed by the token's
+ * block identity and is always written; the ring is written only when the residency map names a
+ * slot. Quantization happens once, so both rows are byte-identical to kv_store_fp8ds. */
+template <class T, bool AL>
+__global__ __launch_bounds__(128) void kv_store_streamed_fp8ds_kernel(
+    const T* __restrict__ k, const T* __restrict__ v, const int32_t* __restrict__ sm,
+    uint8_t* __restrict__ kv, int32_t* __restrict__ res, uint8_t* __restrict__ host,
+    int32_t* __restrict__ sb, Rows kr, Rows vr, int M, int D, int bs, long blocks,
+    long slots, long kv_p, long kv_t, long h_p) {
+    const int lane = (int)threadIdx.x & 31, wave = (int)threadIdx.x >> 5;
+    const long t = (long)blockIdx.x;
+    if (t >= (long)M) return;
+    const int32_t sl = sm[t];
+    if (sl < 0) return;
+    const long blk = (long)((uint32_t)sl / (uint32_t)bs), off = (long)((uint32_t)sl % (uint32_t)bs);
+    if (blk >= blocks) return;
+
+    uint8_t* const m = host + blk * h_p + off * (long)(2 * D + 4 * (2 * D / kGroup));
+    __shared__ int32_t s_rs;
+    if (threadIdx.x == 0) {
+        int32_t rs = res[blk];
+        if (sb)
+            rs = r3d_kv_stream_claim(res, sb, (uint32_t)blk, (uint32_t)slots,
+                                     rs, r3d_kv_stream_first(sm, (uint32_t)t, sl, (uint32_t)off));
+        s_rs = rs;
+    }
+    __syncthreads();
+    const int32_t rs = s_rs;
+    uint8_t* const c = (rs >= 0 && (uint32_t)rs < (uint32_t)slots)
+                           ? kv + (long)rs * kv_p + off * kv_t : nullptr;
+
+    const int groups = 2 * D / kGroup, half = groups / 2;
+    for (int g = wave; g < groups; g += 4) {
+        const bool is_v = g >= half;
+        const T* src = (is_v ? v + vr.off(t) : k + kr.off(t)) + (long)(g % half) * kGroup + lane * 4;
+        const float a = ld_val(src, 0), b = ld_val(src, 1), cv = ld_val(src, 2), d = ld_val(src, 3);
+        const float amax = r3dh_wave_max(fmaxf(fmaxf(fabsf(a), fabsf(b)), fmaxf(fabsf(cv), fabsf(d))));
+        float inv = 0.0f;
+        const float sc = pow2_scale(amax, 0.0f, &inv);
+        const uint32_t w = code4(a, b, cv, d, inv);
+        auto put = [&](uint8_t* dst) {
+            uint8_t* cp = dst + g * kGroup + lane * 4;
+            uint8_t* sp = dst + 2 * D + 4 * g;
+            if constexpr (AL) {
+                *(uint32_t*)cp = w;
+                if (!lane) *(float*)sp = sc;
+            } else {
+                __builtin_memcpy(cp, &w, 4);
+                if (!lane) __builtin_memcpy(sp, &sc, 4);
+            }
+        };
+        put(m);
+        if (c) put(c);
+    }
+}
+
 } /* namespace */
 
 extern "C" int r3d_rad_dsa_quant_pow2(const RadArgs* a, RadStream s) {
@@ -240,6 +307,77 @@ extern "C" int r3d_rad_kv_store_fp8ds(const RadArgs* a, RadStream s) {
                         (const T*)k->data, (const T*)v->data, (const void*)sm->data, sm64,
                         (uint8_t*)kv->data, kr, vr, sm_s, (int)D, (int)bs, slots,
                         (long)kv->stride[0], (long)kv->stride[2]);
+    };
+    using AT = std::true_type;
+    using AF = std::false_type;
+    if (k->dtype == RAD_BF16) return al ? go(uint16_t{}, AT{}) : go(uint16_t{}, AF{});
+    if (k->dtype == RAD_F16) return al ? go(_Float16{}, AT{}) : go(_Float16{}, AF{});
+    return al ? go(float{}, AT{}) : go(float{}, AF{});
+}
+
+extern "C" int r3d_rad_kv_store_streamed_fp8ds(const RadArgs* a, RadStream s) {
+    const RadTensor* k  = r3dh_opt(a, 0);
+    const RadTensor* v  = r3dh_opt(a, 1);
+    const RadTensor* sm = r3dh_opt(a, 2);
+    const RadTensor* kv = r3dh_opt(a, 3);
+    const RadTensor* res = r3dh_opt(a, 4);
+    const RadTensor* host = r3dh_opt(a, 5);
+    const RadTensor* sb = r3dh_opt(a, 6);
+    if (!k || !v || !sm || !kv || !res || !host) return R3DH_NO(RAD_E_INVAL);
+
+    const long D = (long)r3dh_geti_or(a, "head_dim", 0);
+    const long nkv = (long)r3dh_geti_or(a, "n_head_kv", 1);
+    const long bs = (long)r3dh_geti_or(a, "block_size", 0);
+    const long rope_dim = (long)r3dh_geti_or(a, "rope_dim", 0);
+    if (rope_dim != 0) return R3DH_NO(RAD_E_UNSUPPORTED);
+    // Single-token pages match core/kvstream/plan.cpp and avoid cross-workgroup
+    // multi-token residency claim races.
+    if (D < kGroup || D % kGroup || D > 32 * kGroup || nkv != 1 || bs != 1)
+        return R3DH_NO(RAD_E_SHAPE);
+    if ((k->dtype != RAD_BF16 && k->dtype != RAD_F16 && k->dtype != RAD_F32) ||
+        v->dtype != k->dtype || sm->dtype != RAD_I32 || kv->dtype != RAD_U8 ||
+        res->dtype != RAD_I32 || host->dtype != RAD_U8 || (sb && sb->dtype != RAD_I32))
+        return R3DH_NO(RAD_E_DTYPE);
+
+    const unsigned kv_align = k->dtype == RAD_F32 ? 4u : 2u;
+    if (!r3dh_aligned(k->data, kv_align) || !r3dh_aligned(v->data, kv_align) ||
+        !r3dh_aligned(sm->data, 4u) || !r3dh_aligned(res->data, 4u) ||
+        (sb && !r3dh_aligned(sb->data, 4u)))
+        return R3DH_NO(RAD_E_STRIDE);
+
+    const long groups = 2 * D / kGroup, row = 2 * D + 4 * groups;
+    const long h_row = row * bs;
+    if (kv->rank != 4 || kv->shape[0] < 1 || kv->shape[1] != 1 || kv->shape[2] != bs ||
+        kv->shape[3] != row || kv->stride[3] != 1 || kv->stride[2] != row ||
+        kv->stride[0] != bs * row)
+        return R3DH_NO(RAD_E_SHAPE);
+    if (res->rank != 1 || !r3dh_contig(res) || host->rank != 2 || !r3dh_contig(host) ||
+        host->shape[0] < 1 || host->shape[1] != h_row || host->stride[0] != h_row)
+        return R3DH_NO(RAD_E_SHAPE);
+    if (sm->rank != 1 || !r3dh_contig(sm)) return R3DH_NO(RAD_E_SHAPE);
+
+    const long M = std::min<long>(r3dh_numel(sm), (long)r3dh_geti_or(a, "M", r3dh_numel(sm)));
+    if (M < 1 || M > (long)(UINT32_MAX / 128u)) return R3DH_NO(RAD_E_SHAPE);
+    Rows kr{}, vr{};
+    if (rows_of_n(k, (int)D, &kr) < M || rows_of_n(v, (int)D, &vr) < M)
+        return R3DH_NO(RAD_E_SHAPE);
+
+    const long blocks = (long)host->shape[0], slots = (long)kv->shape[0];
+    if (slots > INT_MAX || r3dh_numel(res) < blocks ||
+        (sb && (sb->rank != 1 || !r3dh_contig(sb) || r3dh_numel(sb) < slots)))
+        return R3DH_NO(RAD_E_SHAPE);
+
+    const bool al = ((uintptr_t)kv->data & 3) == 0 && ((uintptr_t)host->data & 3) == 0 &&
+                    kv->stride[0] % 4 == 0 && kv->stride[2] % 4 == 0;
+    const dim3 grid((unsigned)M);
+    auto go = [&](auto tag, auto alt) -> int {
+        using T = decltype(tag);
+        constexpr bool AL = decltype(alt)::value;
+        return R3DH_EMIT(s, (kv_store_streamed_fp8ds_kernel<T, AL>), grid, dim3(128), 0,
+                        (const T*)k->data, (const T*)v->data, (const int32_t*)sm->data,
+                        (uint8_t*)kv->data, (int32_t*)res->data, (uint8_t*)host->data,
+                        (int32_t*)(sb ? sb->data : nullptr), kr, vr, (int)M, (int)D, (int)bs,
+                        blocks, slots, (long)kv->stride[0], (long)kv->stride[2], h_row);
     };
     using AT = std::true_type;
     using AF = std::false_type;

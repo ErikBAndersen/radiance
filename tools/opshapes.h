@@ -94,8 +94,9 @@ inline int64_t rad_numel(const std::vector<int64_t>& s) {
 
 /* Values are materialised in f32 for filling and comparison; narrow outputs are widened first, so
  * a last-bit bf16 difference falls within tolerance. */
-void rad_widen (const void* src, uint32_t dtype, int64_t n, std::vector<float>* out);
-void rad_narrow(const float* src, uint32_t dtype, int64_t n, void* dst);
+void rad_widen     (const void* src, uint32_t dtype, int64_t n, std::vector<float>* out);
+void rad_widen_into(const void* src, uint32_t dtype, int64_t n, float* dst);
+void rad_narrow    (const float* src, uint32_t dtype, int64_t n, void* dst);
 
 /* splitmix64, keyed per case so one case's inputs do not depend on how many ran before it. */
 inline uint64_t rad_splitmix(uint64_t& x) {

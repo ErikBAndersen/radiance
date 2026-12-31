@@ -1,0 +1,15 @@
+# hy41-flash-int4.recipe -- tencent/Hy4.1-flash-INT4 as it ships: no weight changes value.
+#
+#   rad-convert <Hy4.1-flash-INT4> --recipe data/recipes/hy41-flash-int4.recipe \
+#       --add hy4-engram-consts.safetensors -o Hy4.1-Flash-INT4.rad
+#
+# Unmatched weights keep their encoding: the routed experts are the release's int4 codes and bf16
+# scales per 128 of K (w4a8), the gates, output projections, q_b, the draft MLPs and the draft's
+# own head its fp8_e4m3*bf16[128x128], the rest its bf16 (the Engram tables included).
+#
+# The drafter's four logit-correction linears ship int4 too. A dense linear reads int8, so their
+# codes are widened to a byte each under the scales they have, which changes no value.
+dfly.logit_correct_gate.weight       import  codes=i8
+dfly.logit_correct_up.weight         import  codes=i8
+dfly.logit_correct_down.weight       import  codes=i8
+dfly.logit_correct_out.weight        import  codes=i8

@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <set>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
@@ -51,7 +50,7 @@ std::vector<std::string> lines(const std::string& s) {
 const std::vector<std::string> kAll = {
     "fails_a_check", "throws_an_exception", "passes_one", "passes_two", "skips",
     "needs_an_artifact", "writes_a_temp_file", "burns_cpu", "reports_the_level",
-    "perf_a_timed_case"};
+    "mid_perf_case", "perf_a_timed_case"};
 
 }  /* namespace */
 
@@ -73,17 +72,21 @@ TEST(a_pattern_keeps_matching_cases_and_a_dash_pattern_drops_them) {
     CHECK(lines(fixture("--list", "RAD_TEST_FILTER=passes,-one").out) == (V{"passes_two"}));
     CHECK(lines(fixture("--list -two", "'RAD_TEST_FILTER=passes skips'").out) ==
           (V{"passes_one", "skips"}));
-    V no_perf = kAll;
-    no_perf.pop_back();
-    CHECK(lines(fixture("--list -perf_").out) == no_perf);
-    CHECK(lines(fixture("--list perf_").out) == (V{"perf_a_timed_case"}));
+    V no_leading_perf = kAll;
+    no_leading_perf.pop_back();
+    CHECK(lines(fixture("--list -^perf_").out) == no_leading_perf);
+    CHECK(lines(fixture("--list ^perf_").out) == (V{"perf_a_timed_case"}));
+    V no_any_perf = no_leading_perf;
+    no_any_perf.pop_back();
+    CHECK(lines(fixture("--list -perf_").out) == no_any_perf);
+    CHECK(lines(fixture("--list perf_").out) == (V{"mid_perf_case", "perf_a_timed_case"}));
 }
 
 /* For every shard count, including one above the number of cases, the shards' union is the
  * selection with each case exactly once, and no shard is more than one case larger than another. A
  * case lost between shards would never run. */
 TEST(the_shards_cover_every_selected_case_exactly_once) {
-    for (const char* filter : {"", "-perf_"}) {
+    for (const char* filter : {"", "-perf_", "-^perf_"}) {
         const std::vector<std::string> want = lines(fixture(std::string("--list ") + filter).out);
         for (int n : {2, 3, 4, 11}) {
             std::vector<std::string> seen;
@@ -230,6 +233,50 @@ TEST(checks_on_worker_threads_are_all_counted) {
     for (std::thread& t : pool) t.join();
     const int counted = radtest::checks() - before;
     CHECK_EQ(counted, 8 * 20000);
+}
+
+/* Harness utility contracts: null-safe show(), exception-safe stderr_of(), RAII ScopedEnv, and
+ * capped_omp_env() preserving stricter inherited thread limits. */
+TEST(harness_helpers_handle_null_exceptions_and_env_scopes) {
+    const char* nil = nullptr;
+    CHECK_EQ(radtest::show(nil, "x"), std::string("(null) vs \"x\""));
+    CHECK_EQ(radtest::show(nullptr, nil), std::string("nullptr vs (null)"));
+
+    bool threw = false;
+    try {
+        (void)stderr_of([] {
+            std::fputs("before-throw", stderr);
+            throw std::runtime_error("capture-boom");
+        });
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    CHECK(threw);
+    /* After the throwing capture unwound, stderr must be restored and usable again. */
+    const std::string after = stderr_of([] { std::fputs("after-restore", stderr); });
+    CHECK_EQ(after, std::string("after-restore"));
+
+    const char* key = "RAD_HARNESS_SCOPED_ENV_TEST";
+    ::unsetenv(key);
+    {
+        radtest::ScopedEnv g(key, "outer");
+        CHECK(std::getenv(key) != nullptr && std::string(std::getenv(key)) == "outer");
+        {
+            radtest::ScopedEnv inner(key, "inner");
+            CHECK(std::getenv(key) != nullptr && std::string(std::getenv(key)) == "inner");
+        }
+        CHECK(std::getenv(key) != nullptr && std::string(std::getenv(key)) == "outer");
+    }
+    CHECK(std::getenv(key) == nullptr);
+
+    {
+        radtest::ScopedEnv omp1("OMP_NUM_THREADS", "1");
+        CHECK_EQ(radtest::capped_omp_env(2), std::string("OMP_NUM_THREADS=1"));
+    }
+    {
+        radtest::ScopedEnv omp4("OMP_NUM_THREADS", "4");
+        CHECK_EQ(radtest::capped_omp_env(2), std::string("OMP_NUM_THREADS=2"));
+    }
 }
 
 RAD_TEST_MAIN()

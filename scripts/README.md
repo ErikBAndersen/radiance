@@ -25,6 +25,8 @@ harnesses live under `scripts/experiments/`.
 | `hfget.sh` | Fetches a Hugging Face repo with `curl` and `jq`. Resumable, and skips the duplicate weight formats a repo often carries beside its safetensors. A server whose `model` is a repo id runs it. |
 | `serve-common.sh` | Shared shell helpers (`rad_stop_server`, readiness wait, logging) sourced by serving harnesses. |
 | `calib_st2gram.py` | Converts engine calibration safetensors (`hessian_upper` packed f32 upper triangles) into the quantiser's `RADGRAM2` symmetric Gram files (`gram.r0.<linear>.bin`, hard-linked per reading linear). |
+| `convert_bfl_flux2_klein.py` | Converts BFL single-file Flux.2 Klein weights into diffusers component layout for `rad-convert`. |
+| `draft_vocab_rank.py` | Ranks Tekken token IDs by corpus frequency to build a `draft-vocab` file for `mistrallarge5`. |
 | `engram_tables.py` | Builds Engram hash tables from a DeepSeek-V4.1 / Hy4-Flash release's `tokenizer.json` and `config.json` for `rad-convert --add`. |
 | `imatrix_merge.py` | Merges split `ffn_gate_exps`/`ffn_up_exps` imatrix entries into fused `gate_up` entries for HF/GGUF conversion. |
 | `experiments/mcserve.sh` | MiniCPM5-2B IQ8R with its DSpark drafter (`minicpm5-2b-iq8r.rad`, int8 KV cache), left running on :8100. |
@@ -33,6 +35,7 @@ harnesses live under `scripts/experiments/`.
 | `experiments/convdspark.sh` | Rebuilds the container `mcserve.sh` serves, with the drafter merged and every linear rotated int8 (`data/recipes/minicpm5-2b-iq8r.recipe`). |
 | `experiments/convfn.sh` | Rebuilds the container `fnserve.sh` serves from `data/recipes/qwen4exp-w4nl64-i8-hc8m.recipe`. Needs `CALIB=<dir>`. |
 | `experiments/ernie55_iq8r_hybrid.py` | Builds a hybrid ERNIE-5.5-Flash checkpoint directory pairing BF16 trunk weights with symlinked MXFP4 routed expert shards. |
+| `experiments/fit_w6nl.py` | Fits nonlinear 6-bit (`w6nl`) quantization grid levels (`docs/MOE-W4.md`). |
 | `experiments/qwen4_35b_calibrate.py` | Calibration helper for Qwen4-35B-A3B conversion (`docs/QWEN4-35B.md`). |
 | `experiments/krea2_native.py` | Rewrites a Krea 2 DiT single file in Krea's own key names (`turbo.safetensors`) as diffusers' transformer file, bytes unchanged (`docs/GUIDE.md`). |
 | `experiments/krea2_outfill.py` | Outfills an image through a live Radiance server's `/v1/images/edits` endpoint, optionally captioning it first via an OpenAI-compatible VLM. |

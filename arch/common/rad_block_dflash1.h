@@ -567,7 +567,7 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
         w.ffn.x   = decl_b(b, nm.f("df_ffn"), g.act_dtype, {qrows, g.n_ff});
         decl_pair(b, nm, "df_ffq", "df_ffs", qrows, g.n_ff, &w.ffn.q, &w.ffn.s);
         w.sel_h = decl_b(b, nm.f("df_selh"), g.act_dtype, {srows, E});
-        w.dlog  = decl_b(b, nm.f("df_dlog"), is_f32 ? RAD_F32 : g.act_dtype, {srows, g.n_vocab});
+        w.dlog  = decl_b(b, nm.f("df_dlog"), is_f32 ? (uint32_t)RAD_F32 : g.act_dtype, {srows, g.n_vocab});
         if (is_f32) {
             /* The f32 head's bf16 copy for the argmax, and the gathered copy at TP > 1. */
             w.dlog_bf = decl_b(b, nm.f("df_dlog_bf"), RAD_BF16, {srows, g.n_vocab});
@@ -827,21 +827,34 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
         (cfg.fused_norm_only ||
          rad_op_declared(b, i8 ? "rmsnorm_quant_i8" : "rmsnorm_quant_fp8") != 0);
     const int64_t nq_grp = cfg.act_i8 ? cfg.act_g8 : (int64_t)RAD_SCALE_GROUP;
-    auto decl_nq = [&](rad_weight gain, bool fold) -> rad_op {
+    auto decl_nq = [&](rad_weight gain, bool fold, bool write_bf16 = false) -> rad_op {
         if (!has_nq) return (rad_op)0;
+        const bool opt = !cfg.fused_norm_only;
         const rad_op h = i8
-            ? RAD_OP(b, "rmsnorm_quant_i8",
-                     RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", E),
-                                RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
-                                RAD_F64("wadd", wadd_m)),
-                     RAD_WEIGHTS(gain))
-            : RAD_OP(b, cfg.act_i8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8",
-                     RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", E),
-                                RAD_F64("eps", g.eps), RAD_INT("group", nq_grp),
-                                RAD_STR("dtype", g.dtype), RAD_F64("wadd", wadd_m)),
-                     RAD_WEIGHTS(gain));
+            ? (opt
+                ? RAD_OP_OPT(b, "rmsnorm_quant_i8",
+                             RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", E),
+                                        RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+                                        RAD_F64("wadd", wadd_m)),
+                             RAD_WEIGHTS(gain))
+                : RAD_OP(b, "rmsnorm_quant_i8",
+                         RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", E),
+                                    RAD_F64("eps", g.eps), RAD_STR("dtype", g.dtype),
+                                    RAD_F64("wadd", wadd_m)),
+                         RAD_WEIGHTS(gain)))
+            : (opt
+                ? RAD_OP_OPT(b, cfg.act_i8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8",
+                             RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", E),
+                                        RAD_F64("eps", g.eps), RAD_INT("group", nq_grp),
+                                        RAD_STR("dtype", g.dtype), RAD_F64("wadd", wadd_m)),
+                             RAD_WEIGHTS(gain))
+                : RAD_OP(b, cfg.act_i8 ? "rmsnorm_had_quant_i8g" : "rmsnorm_quant_fp8",
+                         RAD_PARAMS(RAD_RANGE("M", 1, qrows), RAD_INT("n", E),
+                                    RAD_F64("eps", g.eps), RAD_INT("group", nq_grp),
+                                    RAD_STR("dtype", g.dtype), RAD_F64("wadd", wadd_m)),
+                         RAD_WEIGHTS(gain)));
         if (!h) return (rad_op)0;
-        if (cfg.fused_norm_only) {
+        if (cfg.fused_norm_only || write_bf16) {
             rad_buf rd[2] = { fold ? w.h.x : w.x, w.x };
             rad_buf wr[4] = { w.h.q, w.h.s, w.h.x, w.x };
             rad_op_reads (b, h, rd, fold ? 2 : 1);
@@ -856,7 +869,7 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
         const int j = (int)l;
         if (!cfg.fused_norm_only)
             op_anorm[j] = dflash_decl_rmsnorm(b, g, qrows, E, wadd_m, adt, w_anorm[j], w.x, w.h.x);
-        op_anq[j] = decl_nq(w_anorm[j], l > 0);
+        op_anq[j] = decl_nq(w_anorm[j], l > 0, cfg.gate);
         if (cfg.fused_norm_only && !op_anq[j]) return RAD_E_INVAL;
 
         op_qp[j] = quant ? w_q[j].gemm(b, qrows, qd,  E, adt, {w.h.q, w.h.s}, {w.q})
@@ -989,6 +1002,10 @@ inline int Dflash1::declare_core(RadBuilder* b, Names& nm, const Geom& geom, con
         const bool known = weight_enc(b, dhn, &he);
         const bool head_fp8 = known && block_fp8_128(he);
         const bool head_i8  = known && linear_w8a8(he);
+        if (known && !head_fp8 && !head_i8 && linear_retired(he)) {
+            fprintf(stderr, "radiance: %s: draft head '%s' uses a retired encoding\n", pfx, dhn);
+            return RAD_E_UNSUPPORTED;
+        }
         q_head = head_fp8 || head_i8;
         if (q_head) {
             if (g.n_vocab % RAD_SCALE_GROUP || E % RAD_SCALE_GROUP) {
@@ -1159,7 +1176,8 @@ inline void Dflash1::step(RadCtx* c, const RadBatch* batch) const {
 
         if (op_anq[j]) {
             norm_quant_issue(c, op_anq[j], T, l > 0 ? brows(w.h.x, T) : brows(w.x, T),
-                             l > 0 ? brows(w.x, T) : RAD_NONE, w_anorm[j], cfg.fused_norm_only);
+                             l > 0 ? brows(w.x, T) : RAD_NONE, w_anorm[j],
+                             cfg.fused_norm_only || cfg.gate);
         } else {
             RAD_ISSUE_N(c, op_anorm[j], T, brows(w.x, T), RAD_W(w_anorm[j]), brows(w.h.x, T));
             if (quant) quant_issue(c, op_qh, T, w.h.x, w.h.q, w.h.s);

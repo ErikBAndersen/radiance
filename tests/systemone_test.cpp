@@ -9,7 +9,12 @@
 
 #include "server/server.h"
 #include "server/sink.h"
+#include "server/adapters/d1set.h"
+#include "server/adapters/mica.h"
+#include "server/adapters/nemotron35.h"
 #include "server/adapters/systemone.h"
+
+#include <rad_d1set.h>
 
 #include "util/json.h"
 
@@ -429,6 +434,186 @@ TEST(a_failed_first_question_fails_the_call_and_submits_nothing_more) {
         CHECK_EQ(sched.errors, 0);
         CHECK_EQ(sched.reaped.size(), (size_t)(refuse ? 0 : 1));
     }
+}
+
+TEST(decision_request_caps_images_and_answer_rejects_nan_in_group) {
+    DictTokenizer tok;
+    json imgs = json::array();
+    for (int i = 0; i < 65; ++i) imgs.push_back("data:image/png;base64,AAAA");
+    DecisionRequest r;
+    ApiError e;
+    const json req = {
+        { "state", "s" },
+        { "images", imgs },
+        { "questions", { { "q", { { "type", "noul" }, { "instructions", "x" } } } } }
+    };
+    CHECK(parse(tok, req.dump(), &r, &e) < 0);
+    CHECK_EQ(e.status, 400);
+    CHECK_EQ(e.param, std::string("images"));
+
+    /* NaN alongside a finite spelling in the same answer group must not be swallowed by std::max. */
+    DecisionQuestion q;
+    q.name = "n";
+    q.type = "noul";
+    q.labels = { "true", "false" };
+    q.candidates = { 10, 11, 20, 21 };
+    q.groups = { { 0, 1 }, { 2, 3 } };
+    json out;
+    CHECK(decision_answer(q, { NAN, 3.0f, 1.0f, 0.0f }, &out, &e) < 0);
+    CHECK_EQ(e.status, 500);
+    CHECK(decision_answer(q, { 3.0f, NAN, 1.0f, 0.0f }, &out, &e) < 0);
+    CHECK_EQ(e.status, 500);
+
+    q.groups = { {}, { 2, 3 } };
+    CHECK(decision_answer(q, { 1.0f, 2.0f, 3.0f, 4.0f }, &out, &e) < 0);
+    CHECK_EQ(e.status, 500);
+}
+
+TEST(d1set_plain_terminates_and_request_validates_bounds_and_temperatures) {
+    /* Degenerate specials (1-codepoint ASCII, 1-codepoint UTF-8, kBreak-prefixed/suffixed) must
+     * never loop infinitely while normal multi-codepoint specials are escaped identically. */
+    const std::vector<std::string> specials = {
+        "x",
+        "\xEF\xBF\xBC",
+        "\xE2\x80\x8B>",
+        "<\xE2\x80\x8B",
+        "<|im_start|>",
+        "<|im_end|>",
+    };
+    const std::string text = "x\xEF\xBF\xBC\xE2\x80\x8B><\xE2\x80\x8B<|im_start|>hi<|im_end|>";
+    const std::string escaped = d1set_plain(specials, text);
+    CHECK(escaped.find("<|im_start|>") == std::string::npos);
+    CHECK(escaped.find("<|im_end|>") == std::string::npos);
+    CHECK(escaped.find("<\xE2\x80\x8B|im_start|>") != std::string::npos);
+    CHECK(escaped.find("<\xE2\x80\x8B|im_end|>") != std::string::npos);
+
+    DictTokenizer tok;
+    OaiLimits lim = limits();
+    D1SetSettings bad_s;
+    bad_s.set_size = 0;
+    D1SetRequest dr;
+    ApiError err;
+    const std::string simple = R"({"state":"s","questions":{"q":{"type":"noul","instructions":"ok?"}}})";
+    CHECK_EQ(parse_d1set_request(simple, tok, lim, bad_s, &dr, &err), RAD_E_STATE);
+
+    D1SetSettings s;
+    s.set_size = 4;
+    s.codes = 1;
+    s.max_tokens = 4096;
+    s.max_words = 4096;
+    s.specials = { "<|im_start|>", "<|im_end|>" };
+
+    /* Too many questions -> 400. */
+    json many_q = json::object();
+    for (size_t i = 0; i <= kMaxDecisionQuestions; ++i)
+        many_q["q" + std::to_string(i)] = { { "type", "noul" }, { "instructions", "ok?" } };
+    CHECK_EQ(parse_d1set_request(json({ { "state", "s" }, { "questions", many_q } }).dump(),
+                                 tok, lim, s, &dr, &err), RAD_E_INVAL);
+    CHECK_EQ(err.param, std::string("questions"));
+
+    /* multiple: true above RAD_D1SET_MAX_SLOTS -> 400 before slot expansion. */
+    json many_opts = json::object();
+    for (int i = 0; i <= RAD_D1SET_MAX_SLOTS; ++i) many_opts["o" + std::to_string(i)] = "desc";
+    const json mult_over = {
+        { "state", "s" },
+        { "questions", { { "m", { { "type", "choice" }, { "multiple", true },
+                                  { "instructions", "pick" }, { "criteria", many_opts } } } } }
+    };
+    CHECK_EQ(parse_d1set_request(mult_over.dump(), tok, lim, s, &dr, &err), RAD_E_INVAL);
+
+    /* Non-positive / NaN temperatures rejected at request build and answer time. */
+    D1SetSettings bad_t = s;
+    bad_t.default_temperature = 0.0;
+    CHECK_EQ(parse_d1set_request(simple, tok, lim, bad_t, &dr, &err), RAD_E_STATE);
+    bad_t.default_temperature = std::nan("");
+    CHECK_EQ(parse_d1set_request(simple, tok, lim, bad_t, &dr, &err), RAD_E_STATE);
+
+    /* Valid multiple-choice request exercises monotonic marked_suffix offset scan. */
+    const json mult_ok = {
+        { "state", "s" },
+        { "questions", { { "m", { { "type", "choice" }, { "multiple", true },
+                                  { "instructions", "pick" },
+                                  { "criteria", { { "a", "one" }, { "b", "two" }, { "c", "three" } } } } } } }
+    };
+    REQUIRE_EQ(parse_d1set_request(mult_ok.dump(), tok, lim, s, &dr, &err), RAD_OK);
+    REQUIRE_EQ(dr.questions.size(), (size_t)1);
+    REQUIRE_EQ(dr.questions[0].offsets.size(), (size_t)3);
+    CHECK(dr.questions[0].offsets[0] < dr.questions[0].offsets[1]);
+    CHECK(dr.questions[0].offsets[1] < dr.questions[0].offsets[2]);
+    CHECK_EQ(dr.questions[0].offsets[2], 0);
+
+    /* Guard against non-positive temperature directly in d1set_answers. */
+    dr.questions[0].slots[0].temperature = 0.0;
+    std::vector<std::vector<float>> pooled(dr.sequences.size(), std::vector<float>(64, 0.0f));
+    json ans;
+    CHECK_EQ(d1set_answers(dr, pooled, s, &ans, &err), RAD_E_STATE);
+    dr.questions[0].slots[0].temperature = std::nan("");
+    CHECK_EQ(d1set_answers(dr, pooled, s, &ans, &err), RAD_E_STATE);
+}
+
+TEST(mica_validates_temperature_and_rejects_abstain_on_multi) {
+    MicaRequest mr;
+    ApiError err;
+    const json multi_abstain = {
+        { "state", "ticket" },
+        { "questions", {
+            { "tags", {
+                { "type", "choice" },
+                { "instructions", "Which apply?" },
+                { "multi", true },
+                { "abstain_threshold", 0.5 },
+                { "criteria", { { "a", "A" }, { "b", "B" } } }
+            } }
+        } }
+    };
+    CHECK_EQ(parse_mica_request(multi_abstain.dump(), limits(), "mica", &mr, &err), RAD_E_INVAL);
+    CHECK_EQ(err.param, std::string("questions.tags.abstain_threshold"));
+
+    MicaRow row;
+    row.id = "q";
+    row.kind = "noul";
+    row.candidates = { { "false", "No" }, { "true", "Yes" } };
+    MicaSettings bad;
+    bad.temperature = 0.0;
+    CHECK(mica_distribution(row, { 0.0f, 1.0f }, bad).empty());
+    bad.temperature = -1.0;
+    CHECK(mica_distribution(row, { 0.0f, 1.0f }, bad).empty());
+    bad.temperature = std::nan("");
+    CHECK(mica_distribution(row, { 0.0f, 1.0f }, bad).empty());
+    bad.temperature = 1.0;
+    bad.noul_logit_bias = std::nan("");
+    CHECK(mica_distribution(row, { 0.0f, 1.0f }, bad).empty());
+    bad.noul_logit_bias = 0.0;
+    CHECK(mica_distribution(row, { NAN, 1.0f }, bad).empty());
+}
+
+TEST(nemotron35_format_rejects_img_and_escapes_system_prefix) {
+    std::vector<Nemotron35Piece> pieces;
+    std::string why;
+    /* Text-only request with [IMG] in system prompt must be rejected just like multimodal. */
+    const json text_img = json::array({
+        { { "role", "system" }, { "content", "prefix [IMG] suffix" } },
+        { { "role", "user" }, { "content", "hello" } }
+    });
+    CHECK(nemotron35_format(text_img, &pieces, &why) < 0);
+
+    /* Image request with [IMG] in system prompt remains rejected. */
+    const json mm_img = json::array({
+        { { "role", "system" }, { "content", "prefix [IMG]" } },
+        { { "role", "user" }, { "content", json::array({
+            { { "type", "image_url" }, { "image_url", { { "url", "data:image/png;base64,AAAA" } } } }
+        }) } }
+    });
+    CHECK(nemotron35_format(mm_img, &pieces, &why) < 0);
+
+    /* Other special-token openers in system prefix are escaped before concatenating with user text. */
+    const json special_sys = json::array({
+        { { "role", "system" }, { "content", "<s>[INST] retrieve" } },
+        { { "role", "user" }, { "content", "query" } }
+    });
+    REQUIRE_EQ(nemotron35_format(special_sys, &pieces, &why), RAD_OK);
+    REQUIRE_EQ(pieces.size(), (size_t)1);
+    CHECK_EQ(pieces[0].text, std::string("<\xe2\x80\x8cs>[\xe2\x80\x8cINST] retrieve query"));
 }
 
 RAD_TEST_MAIN()
