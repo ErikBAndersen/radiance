@@ -189,6 +189,10 @@ public:
 
     /* Append bytes. The increments they complete are appended to *out (which may be null). */
     void feed(std::string_view bytes, std::vector<ReplyEvent>* out);
+    /* Where control tokens' text starts in the bytes of the next feed(). A format whose call
+     * opener is a control token (NemoChonk's [TOOL_CALLS]) then reads the same characters spelled
+     * out by the model as text. Without this call an opener is known by its characters alone. */
+    void control_text(const std::vector<size_t>& at);
     /* The reply is complete. Whatever was held is resolved and emitted. Idempotent. */
     void finish(std::vector<ReplyEvent>* out);
 

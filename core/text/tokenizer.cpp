@@ -2182,10 +2182,12 @@ Detokenizer::Detokenizer(std::shared_ptr<const Vocab> v, std::vector<std::string
         Tokenizer t;
         if (t.init(v_) >= 0) {
             std::vector<int32_t> ids;
+            tells_control_ = true;
             for (const std::string& s : preserved) {
                 if (s.empty()) continue;
                 ids.clear();
-                if (t.encode(s, ids, /*add_special=*/false, /*parse_special=*/true) < 0) continue;
+                if (t.encode(s, ids, /*add_special=*/false, /*parse_special=*/true) < 0) ids.clear();
+                if (ids.empty() || v_->type(ids[0]) != RAD_TT_CONTROL) tells_control_ = false;
                 for (int32_t id : ids) {
                     /* The turn terminator is preserved too: a derived format can fold it into its
                      * last marker (MiniCPM5's `</param></function><|im_end|>`), and without it the
@@ -2335,7 +2337,20 @@ size_t utf8_valid_prefix(std::string_view s) {
     return i;
 }
 
+void Detokenizer::release_control(size_t cut) {
+    size_t kept = 0;
+    for (const size_t at : control_) {
+        /* Sanitising can lengthen what stands before it. */
+        if (at < cut)
+            control_out_.push_back(utf8_sanitize(std::string_view(pending_).substr(0, at)).size());
+        else
+            control_[kept++] = at - cut;
+    }
+    control_.resize(kept);
+}
+
 std::string Detokenizer::push(int32_t token) {
+    control_out_.clear();
     if (!v_ || !v_->ready() || stopped_) return {};
 
     /* One Tokenizer per stream, set up on the first push, to avoid a shared_ptr refcount round
@@ -2344,7 +2359,8 @@ std::string Detokenizer::push(int32_t token) {
         if (tok_.init(v_) < 0) return {};
         tok_ready_ = true;
     }
-    const bool render = render_special_ || (!preserved_.empty() && preserved_.count(token) != 0);
+    const bool preserved = !preserved_.empty() && preserved_.count(token) != 0;
+    const bool render = render_special_ || preserved;
     /* The stream is decoded as HuggingFace decodes the whole list (Tokenizer::piece_at): the
      * first token that is not left out reads as the first. A Strip after Fuse strips the stream's
      * start. */
@@ -2353,6 +2369,7 @@ std::string Detokenizer::push(int32_t token) {
     if (counts) first_ = false;
     if (strip_left_ > 0 && !p.empty()) strip_leading(p, strip_, &strip_left_);
 
+    if (preserved && !p.empty()) control_.push_back(pending_.size());
     pending_ += p;
 
     /* Inside the reasoning block no stop string applies (defer_stops_until). Keep only a bounded
@@ -2398,6 +2415,8 @@ std::string Detokenizer::push(int32_t token) {
         }
         if (which) {
             std::string out = pending_.substr(0, best);
+            release_control(best);
+            control_.clear();
             pending_.clear();
             stop_floor_ = 0;
             stopped_ = true;
@@ -2410,6 +2429,7 @@ std::string Detokenizer::push(int32_t token) {
     if (cut == 0) return {};
     /* Sanitised straight out of pending_, which keeps its storage for the next token. */
     std::string out = utf8_sanitize(std::string_view(pending_).substr(0, cut));
+    release_control(cut);
     pending_.erase(0, cut);
     stop_floor_ = stop_floor_ > cut ? stop_floor_ - cut : 0;
     return out;
@@ -2419,6 +2439,8 @@ std::string Detokenizer::flush() {
     /* End of stream: release everything held back. An incomplete UTF-8 tail (a length limit can
      * stop mid-codepoint) leaves as U+FFFD, since raw invalid bytes cannot go into a JSON
      * string. */
+    control_out_.clear();
+    release_control(pending_.size());
     std::string out;
     out.swap(pending_);
     stop_floor_ = 0;

@@ -876,6 +876,25 @@ TEST(the_chat_bridge_keeps_the_tokens_it_is_told_to) {
     Detokenizer d(v, {}, false, after.preserved_tokens);
     std::string text = d.push(3) + d.push(7) + d.push(3) + d.flush();
     CHECK_EQ(text, std::string("a<tool_response|>a"));
+
+    /* It says where the kept token's text starts in each piece, also in one a stop string held
+     * back ("a" may begin "ab"). */
+    Detokenizer s(v, { "ab" }, false, after.preserved_tokens);
+    CHECK_EQ(s.push(3), std::string());
+    CHECK(s.control_text().empty());
+    CHECK_EQ(s.push(7), "a" + K);
+    CHECK(s.control_text() == std::vector<size_t>({ 1 }));
+    CHECK_EQ(s.push(7), K);
+    CHECK(s.control_text() == std::vector<size_t>({ 0 }));
+    CHECK_EQ(s.push(3), std::string());
+    CHECK(s.control_text().empty());
+    CHECK_EQ(s.flush(), std::string("a"));
+    CHECK(s.control_text().empty());
+
+    /* It vouches for the list only if every marker starts with a control token. */
+    CHECK(Detokenizer(v, {}, false, { K }).tells_control_text());
+    CHECK(!Detokenizer(v, {}, false, { K, "call:" }).tells_control_text());
+    CHECK(!Detokenizer(v, {}, false, {}).tells_control_text());
 }
 
 TEST(the_chat_bridge_serves_gemma_from_its_declaration) {

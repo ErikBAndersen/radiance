@@ -43,6 +43,16 @@ struct Server::Generation {
     size_t      stop_cut = std::string::npos;
     std::string stop_word;           /* the stop string at stop_cut, "" when the decoder cut it */
     size_t      emitted = 0;         /* streaming: text already handed to the delta stream */
+    /* IDetokenizer::control_text, as places in `text`, and how many of them went to `delta`. */
+    std::vector<size_t> control_text;
+    size_t      control_sent = 0;
+    bool        tells_control = false;
+    /* After each push() and flush() of `detok`, before its piece joins `text`. */
+    void note_control_text() {
+        const size_t n = control_text.size();
+        tells_control = detok->control_text(&control_text);
+        for (size_t i = n; i < control_text.size(); ++i) control_text[i] += text.size();
+    }
     std::vector<int32_t> tokens;     /* llama-server's native shape: the ids generated */
     size_t      tokens_sent = 0;     /* ...and how many of them a stream chunk carried */
     int32_t     progress_sent = -1;  /* streaming: the prompt_progress last sent, -1 for none */

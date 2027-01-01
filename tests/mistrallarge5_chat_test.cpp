@@ -143,6 +143,73 @@ TEST(mistrallarge5_quoted_call_inside_a_code_fence_stays_content) {
     rad_chattest::check_one_byte_stream(*p, thought, d);
 }
 
+/* The server tells where a control token's text starts. `#` stands for a [TOOL_CALLS] the model wrote
+ * as the control token; one spelled out in the reply is a quotation, wherever it stands. */
+static ReplyMessage told(const ReplyParser& p, const std::string& marked, size_t chunk) {
+    std::string s;
+    std::vector<size_t> at;
+    for (const char c : marked) {
+        if (c == '#') { at.push_back(s.size()); s += "[TOOL_CALLS]"; }
+        else s += c;
+    }
+    std::unique_ptr<ReplyStream> r = p.open();
+    size_t next = 0;
+    for (size_t i = 0; i < s.size(); i += chunk) {
+        std::vector<size_t> here;
+        for (; next < at.size() && at[next] < i + chunk; ++next) here.push_back(at[next] - i);
+        r->control_text(here);
+        r->feed(std::string_view(s).substr(i, chunk), nullptr);
+    }
+    r->finish(nullptr);
+    return r->message();
+}
+
+static std::string rtrim(std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == ' ')) s.pop_back();
+    return s;
+}
+
+TEST(mistrallarge5_a_spelled_out_opener_is_a_quotation) {
+    auto p = parser();
+    REQUIRE(p != nullptr);
+    const std::string quoted = "[TOOL_CALLS]ping[ARGS]{}";
+    for (const size_t chunk : { (size_t)1, (size_t)7, (size_t)4096 }) {
+        /* In backticks, in plain text and in a block, each with a real call after it. */
+        const std::vector<std::string> texts = { "A call is `" + quoted + "`, on one line.",
+                                                 "It starts with `[TOOL_CALLS]function_name[ARGS]`.",
+                                                 "I would write " + quoted + " here.",
+                                                 "```\n" + quoted + "\n```\n" };
+        for (const std::string& text : texts) {
+            const ReplyMessage a = told(*p, text, chunk);
+            CHECK(a.calls.empty());
+            CHECK_EQ(a.content, rtrim(text));
+            const ReplyMessage b = told(*p, text + "#get_weather[ARGS]{\"city\": \"Oslo\"}", chunk);
+            REQUIRE_EQ(b.calls.size(), (size_t)1);
+            CHECK_EQ(b.calls[0].name, std::string("get_weather"));
+            CHECK_EQ(b.content, rtrim(text));
+        }
+        /* A real call in a block that was never closed. */
+        const ReplyMessage c = told(*p, "```\nls\n#ping[ARGS]{}", chunk);
+        REQUIRE_EQ(c.calls.size(), (size_t)1);
+        CHECK_EQ(c.content, std::string("```\nls"));
+        /* Quoted in the reasoning, which goes on; the real one ends an open block as before. */
+        const ReplyMessage d = told(*p, "[THINK]They want " + quoted + " shown.[/THINK]Done.", chunk);
+        CHECK(d.calls.empty());
+        CHECK_EQ(d.reasoning, "They want " + quoted + " shown.");
+        CHECK_EQ(d.content, std::string("Done."));
+        const ReplyMessage e = told(*p, "[THINK]Not " + quoted + " but#ping[ARGS]{}", chunk);
+        REQUIRE_EQ(e.calls.size(), (size_t)1);
+        CHECK_EQ(e.reasoning, "Not " + quoted + " but");
+        /* Parallel calls, and the marker inside an argument. */
+        const ReplyMessage f =
+            told(*p, "#get_weather[ARGS]{\"city\": \"[TOOL_CALLS]\"}#ping[ARGS]{}", chunk);
+        REQUIRE_EQ(f.calls.size(), (size_t)2);
+        CHECK_EQ(json::parse(f.calls[0].arguments)["city"].get<std::string>(),
+                 std::string("[TOOL_CALLS]"));
+        CHECK_EQ(f.calls[1].name, std::string("ping"));
+    }
+}
+
 TEST(mistrallarge5_grammar_starts_on_tool_calls) {
     const ChatFormat f = format();
     ChatGrammarRequest req;

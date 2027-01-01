@@ -273,6 +273,13 @@ public:
 
     std::string push(int32_t token);
     std::string flush();
+    /* Where the text of a `preserved` control token starts in what the last push() or flush()
+     * returned. The same characters spelled out by ordinary tokens are not listed: a reply that
+     * quotes a marker reads the same but is not one. */
+    const std::vector<size_t>& control_text() const { return control_out_; }
+    /* Every `preserved` marker starts with a control token, so control_text() lists each one the
+     * model meant. False when a vocabulary spells one with ordinary tokens. */
+    bool tells_control_text() const { return tells_control_; }
 
     /* True once a stop string has been seen. The text before it has already been returned; the
      * stop string itself and anything after it never is. */
@@ -315,10 +322,14 @@ private:
     std::string arm_after_;        /* see defer_stops_until */
     bool        armed_ = true;
     size_t      stop_floor_ = 0;   /* earliest byte in pending_ eligible to begin a stop string */
+    std::vector<size_t> control_;      /* control_text() of what is still in pending_ */
+    std::vector<size_t> control_out_;
+    bool        tells_control_ = false;
     Tokenizer   tok_;              /* over v_, set up by the first push */
     bool        tok_ready_ = false;
 
     size_t safe_prefix() const;   /* how much of pending_ can be released */
+    void   release_control(size_t cut);   /* control_ for the first `cut` bytes of pending_ */
 };
 
 /* ================================================================== sources and sinks */

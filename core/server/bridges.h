@@ -341,6 +341,10 @@ public:
     bool stopped() const override { return d_.stopped(); }
     std::string stop_hit() const override { return d_.stop_hit(); }
     void defer_stops_until(const std::string& m) override { d_.defer_stops_until(m); }
+    bool control_text(std::vector<size_t>* at) const override {
+        at->insert(at->end(), d_.control_text().begin(), d_.control_text().end());
+        return d_.tells_control_text();
+    }
 private:
     Detokenizer d_;
 };
@@ -487,6 +491,8 @@ public:
         s_->feed(text, out ? &ev_ : nullptr);
         move_out(out);
     }
+
+    void control_text(const std::vector<size_t>& at) override { s_->control_text(at); }
 
     void finish(std::vector<ReplyDelta>* out) override {
         s_->finish(out ? &ev_ : nullptr);

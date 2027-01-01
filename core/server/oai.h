@@ -617,6 +617,8 @@ public:
     /* Feed the text generated since the last push; returns the bytes for what it completed.
      * `is_final` says the generation is over, which resolves whatever the reader was holding. */
     std::string push(std::string_view appended, bool is_final);
+    /* IReplyReader::control_text, for the next push(). */
+    void control_text(const std::vector<size_t>& at) { if (reader_) reader_->control_text(at); }
 
     /* What closes the choice: the finish reason, and this choice's `timings` when valid
      * (llama.cpp sends them on the final chunk). `u` is the request's usage, for the shapes that

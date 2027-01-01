@@ -260,6 +260,10 @@ public:
     /* Match the stop strings only after `marker` has been generated (core/text Detokenizer::
      * defer_stops_until): the reply starts inside its reasoning block. */
     virtual void defer_stops_until(const std::string& /*marker*/) {}
+    /* Appends where the text of a preserved control token starts in what the last push() or
+     * flush() returned. False for a decoder that cannot tell it from the same characters spelled
+     * by ordinary tokens. */
+    virtual bool control_text(std::vector<size_t>* /*at*/) const { return false; }
 };
 
 class ITokenizer {
@@ -457,6 +461,9 @@ class IReplyReader {
 public:
     virtual ~IReplyReader() = default;
     virtual void feed(std::string_view text, std::vector<ReplyDelta>* out) = 0;
+    /* Where control tokens' text starts in the bytes the next feed() brings (IDetokenizer::
+     * control_text). Said before every feed(), or never, when the decoder cannot tell. */
+    virtual void control_text(const std::vector<size_t>& /*at*/) {}
     virtual void finish(std::vector<ReplyDelta>* out) = 0;
     /* The whole reply, once finish() has run. */
     virtual ParsedMessage message() const = 0;

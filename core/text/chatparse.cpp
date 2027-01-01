@@ -779,6 +779,9 @@ struct ReplyFormat::Impl {
                 section_close_core;
     /* A call written inside an open ``` fence of the answer is quoted text (St::Text). */
     bool        track_fences = false;
+    /* The call opener is a control token, which a model that quotes a call does not write: it
+     * spells the characters out (ReplyStream::control_text). */
+    bool        control_opener = false;
     /* What begins a call in content. First the format's own opener: call_open's core, or
      * name_prefix when calls are not wrapped. A wrapped format also takes name_prefix alone,
      * second, since models often write a call without its wrapper; a wrapper written without
@@ -876,7 +879,8 @@ int ReplyFormat::compile(const ChatFormat& f, std::shared_ptr<const ReplyFormat>
         std::string cc_trail;
         split_ws(f.call_close, &m.call_close_core, &cc_trail);
     }
-    m.track_fences = f.name == "plugin:museglimmer" || f.name == "plugin:mistrallarge5";
+    m.control_opener = f.name == "plugin:mistrallarge5";
+    m.track_fences = f.name == "plugin:museglimmer" || m.control_opener;
     if (f.call_open.empty()) m.openers = { f.name_prefix };
     else m.openers = { m.co_core, f.name_prefix };
     m.text_markers = m.openers;
@@ -1635,6 +1639,14 @@ struct ReplyStream::Impl {
     const char*             seg_p = nullptr;   /* the segment being read */
     size_t                  seg_at = 0;        /* and where its first byte is in the stream */
     size_t                  fed = 0;           /* the bytes the stream has been given */
+    /* ReplyStream::control_text: whether the caller tells, and the places in the stream. */
+    bool                    control_known = false;
+    std::vector<size_t>     control_at;
+    /* The opener just read, `n` bytes ending at p, was spelled out by ordinary tokens. */
+    bool spelled(const char* p, size_t n) const {
+        return F.control_opener && control_known &&
+               !std::binary_search(control_at.begin(), control_at.end(), here(p) - n);
+    }
     size_t                  att_at = 0;        /* where the opener being tried begins */
     size_t here(const char* p) const { return seg_at + (size_t)(p - seg_p); }
     std::deque<std::string> owned;
@@ -2691,6 +2703,8 @@ struct ReplyStream::Impl {
             const Dfa& d = P.breaks ? F.think_breaks : F.think;
             p = scan(d, p, e, &hit, [this](const char* q, size_t n) { think_out(q, n); });
             if (hit == 0) { trail = 0; st = St::ThinkCloseWs; }
+            else if (hit > 0 && spelled(p, d.pattern(hit).size()))
+                think_out(d.pattern(hit).data(), d.pattern(hit).size());
             else if (hit > 0 && P.defer && !held_off &&
                      (F.section_open_core.empty() || section_active ||
                       d.pattern(hit) == F.section_open_core)) {
@@ -2821,9 +2835,12 @@ struct ReplyStream::Impl {
             /* Muse Glimmer and NemoChonk only. Muse's real calls open their own `to=NAME` turn, so
              * an ATEM block inside a ``` fence in plain/user content is always a quotation.
              * NemoChonk's real calls follow the reasoning or closed text, so a [TOOL_CALLS] inside a
-             * fence is one too. Other formats keep their grammar's reading. */
-            if (in_fence && F.track_fences &&
-                ((size_t)hit < n_open || (size_t)hit == F.section_open_hit)) {
+             * fence is one too, when nothing else tells. Other formats keep their grammar's
+             * reading. */
+            if (F.control_opener && control_known
+                    ? (size_t)hit < n_open && spelled(p, F.openers[(size_t)hit].size())
+                    : in_fence && F.track_fences &&
+                          ((size_t)hit < n_open || (size_t)hit == F.section_open_hit)) {
                 const std::string& marker = F.text_markers[(size_t)hit];
                 text_out(marker.data(), marker.size());
                 return p;
@@ -5065,6 +5082,13 @@ std::unique_ptr<ReplyStream> ReplyParser::open() const {
     std::unique_ptr<ReplyStream> s(new ReplyStream());
     s->impl_ = std::make_unique<ReplyStream::Impl>(*impl_);
     return s;
+}
+
+void ReplyStream::control_text(const std::vector<size_t>& at) {
+    Impl& m = *impl_;
+    const size_t base = std::max(m.fed, m.P.tail.size());
+    m.control_known = true;
+    for (const size_t a : at) m.control_at.push_back(base + a);
 }
 
 void ReplyStream::feed(std::string_view bytes, std::vector<ReplyEvent>* out) {

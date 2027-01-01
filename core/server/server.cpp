@@ -1111,6 +1111,7 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
                 if (r.shape == ApiShape::LlamaNative || r.return_tokens)
                     g.tokens.push_back(buf[i].token);
                 std::string piece = g.detok->push(buf[i].token);
+                g.note_control_text();
                 if (!piece.empty()) g.text += piece;
                 if (r.want_logprobs) {
                     LogprobEntry e;
@@ -1165,6 +1166,7 @@ bool Server::pump(std::vector<Generation>& gens, const OaiRequest& r) {
 
         if (finished) {
             std::string tail = g.detok->flush();
+            g.note_control_text();
             if (!tail.empty()) {
                 g.text += tail;
                 progress = true;
@@ -1373,6 +1375,7 @@ HttpResponse Server::blocking_completion(const HttpRequest& req, OaiRequest& r,
              * calls. */
             if (r.reply_parser) {
                 std::unique_ptr<IReplyReader> rd = r.reply_parser->open();
+                if (g.tells_control) rd->control_text(g.control_text);
                 rd->feed(g.text, nullptr);
                 rd->finish(nullptr);
                 c.msg = rd->message();
@@ -1727,6 +1730,13 @@ HttpResponse Server::streaming_completion(const HttpRequest& req, OaiRequest& r,
                 if (!ids.empty()) {
                     g.delta->add_token_ids(ids.data(), ids.size());
                     g.tokens_sent = g.tokens.size();
+                }
+                if (g.tells_control) {
+                    std::vector<size_t> at;
+                    for (; g.control_sent < g.control_text.size() &&
+                           g.control_text[g.control_sent] < safe; ++g.control_sent)
+                        at.push_back(g.control_text[g.control_sent] - g.emitted);
+                    g.delta->control_text(at);
                 }
                 out += g.delta->push(std::string_view(g.text).substr(g.emitted, safe - g.emitted),
                                      g.closed);
