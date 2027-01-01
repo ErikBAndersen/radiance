@@ -950,6 +950,19 @@ TEST(no_shipped_template_takes_none_as_a_level) {
     }
 }
 
+/* Flint is converted with the template in deploy/, so that one has to pass the capability probe:
+ * where it fails, every request with tools is refused. */
+TEST(the_flint_template_takes_tools_and_an_empty_content) {
+    const std::string src = read_file(std::string(RAD_CHAT_FIXTURES) +
+                                      "/../../../deploy/chat-templates/flint-chat-template.jinja");
+    if (src.empty()) SKIP("deploy/chat-templates/flint-chat-template.jinja not found");
+    ChatTemplate t;
+    REQUIRE_EQ(t.load(src, "", ""), RAD_OK);
+    CHECK_EQ(t.caps().probe_error, std::string());
+    CHECK(t.caps().tools);
+    CHECK(t.caps().tool_calls);
+}
+
 /* ================================================================== MiniCPM5: the tagged format
  *
  * A second template on a different path. Qwen's calls are `<tool_call><function=f><parameter=p>`;

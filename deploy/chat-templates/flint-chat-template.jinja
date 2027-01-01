@@ -46,7 +46,7 @@ For each function call, output the function name and arguments within the follow
 {%- elif m.role == 'assistant' -%}
 <|assistant|>
 {%- if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif -%}
-{%- if m.content is string and m.content %}{{ m.content }}
+{%- if m.content is string -%}{{ m.content }}
 {%- elif m.content is iterable and m.content is not mapping -%}
 {%- for part in m.content -%}
 {%- if part is mapping and part.type == 'text' and part.text is defined -%}{{ part.text }}{%- elif part is string -%}{{ part }}{%- endif -%}
