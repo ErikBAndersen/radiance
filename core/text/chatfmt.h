@@ -102,13 +102,16 @@ enum class ChatArgs : uint32_t {
 
 struct ChatFormat {
     std::string name;                 /* for logs: "plugin:<arch>" or "template" */
-    /* The markers below that the served vocabulary has as one token (control or user-defined). A
+    /* The markers below that the served vocabulary has as one token (control or user-defined), or
+     * that hold exactly one (DeepSeek V4.1's `<｜DSML｜ calls>`, MiniCPM5's `<function name="`). A
      * model writes that token to call, and ordinary tokens to quote the marker: the parser tells
-     * them apart by it, and the grammar takes a call's opener only as that token. Filled in by the
-     * server; empty reads markers by their characters alone. */
+     * them apart by it, and the grammar takes a call's opener only with that token. Filled in by
+     * the server; empty reads markers by their characters alone. */
     struct TokenMarker {
         std::string text;
-        int32_t     id = -1;
+        int32_t     id  = -1;
+        size_t      at  = 0;      /* where in `text` the token stands, and its length there */
+        size_t      len = 0;
     };
     std::vector<TokenMarker> token_markers;
     const TokenMarker* token_marker(const std::string& text) const {
@@ -203,6 +206,11 @@ struct ChatFormat {
     std::vector<std::string> triggers;
 
     bool has_reasoning() const { return !reasoning_close.empty() || harmony(); }
+    /* The reasoning block closes with what ends a call too (Inkling 2's <|end_message|>), so a call
+     * shown while thinking writes it, and only its token closes the block. */
+    bool call_end_closes_reasoning() const {
+        return !reasoning_close.empty() && reasoning_close == call_end;
+    }
     bool typed_tags() const { return !arg_json_value_prefix.empty(); }
     bool has_tools() const { return !name_prefix.empty() || harmony(); }
     bool object_args() const { return args_form == ChatArgs::Object; }

@@ -280,6 +280,13 @@ TEST(harmony_grammar_rf_and_required_tool) {
     CHECK_OK(chat_format_grammar(f, rf_req, &g, &why));
     CHECK(!g.text.empty());
     CHECK(g.text.find("<|channel|>final") != std::string::npos);
+
+    /* The sampler feeds the generation prompt first, so the grammar starts with it. */
+    for (ChatGrammarRequest* r : { &req, &rf_req }) {
+        r->generation_prompt = "<|start|>assistant";
+        CHECK_OK(chat_format_grammar(f, *r, &g, &why));
+        CHECK(g.text.find("root ::= \"<|start|>assistant\"") != std::string::npos);
+    }
 }
 
 /* The sampler replays the generation prompt through a grammar that is the whole reply, and refuses

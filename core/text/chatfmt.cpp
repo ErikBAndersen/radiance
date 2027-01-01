@@ -1086,20 +1086,61 @@ G optspace(const std::string& tag) {
     return seq(std::move(parts));
 }
 
-/* A call's opening tag: the token itself where the vocabulary has it as one. */
+/* A call's opening tag, with the token the vocabulary has for it. White space before it is
+ * optional, since a lazy grammar starts at the marker (trigger_words below). */
 G open_tag(const ChatFormat& f, const std::string& s) {
-    const ChatFormat::TokenMarker* m = f.token_marker(s);
-    return m ? leaf("<[" + std::to_string(m->id) + "]>") : lit(s);
+    const ChatFormat::TokenMarker* m = f.token_marker(trim_ws(s));
+    if (!m) return lit(s);
+    const size_t at = s.find(m->text);
+    const std::string space = s.substr(0, at), before = m->text.substr(0, m->at),
+                      after = s.substr(at + m->at + m->len);
+    return seq({ space.empty() ? eps() : opt(lit(space)), before.empty() ? eps() : lit(before),
+                 leaf("<[" + std::to_string(m->id) + "]>"), after.empty() ? eps() : lit(after) });
+}
+
+/* Text with framing tokens in it, each taken as its token where the vocabulary has one. */
+G framed(const ChatFormat& f, const std::string& s) {
+    std::vector<G> parts;
+    size_t at = 0;
+    while (at < s.size()) {
+        const ChatFormat::TokenMarker* next = nullptr;
+        size_t pos = s.size();
+        for (const ChatFormat::TokenMarker& m : f.token_markers) {
+            const size_t i = s.find(m.text, at);
+            if (i < pos) { pos = i; next = &m; }
+        }
+        if (pos > at) parts.push_back(lit(s.substr(at, pos - at)));
+        if (!next) break;
+        parts.push_back(open_tag(f, next->text));
+        at = pos + next->text.size();
+    }
+    return seq(std::move(parts));
+}
+
+/* A message's text, up to the `boundary` that ends it: to its first token where the vocabulary has
+ * that, so a text that quotes the boundary goes on, and else to its characters. `last`: no message
+ * follows, and the text may end with that token. */
+G message_text(const ChatFormat& f, const std::string& boundary, bool last = false) {
+    for (const ChatFormat::TokenMarker& m : f.token_markers) {
+        if (m.len != m.text.size() || !boundary.starts_with(m.text)) continue;
+        const std::string id = "<[" + std::to_string(m.id) + "]>";
+        return leaf("(!" + id + ")*" + (last ? " (" + id + ")?" : ""));
+    }
+    return leaf(until_pattern({ boundary }));
 }
 
 /* The reasoning block as the vendored generator builds it. */
 G reasoning_expr(const ChatFormat& f, const std::vector<std::string>& breaks) {
     const std::string end = trim_ws(f.reasoning_close);
+    const auto close = [&] {
+        return f.call_end_closes_reasoning() ? open_tag(f, f.reasoning_close)
+                                             : optspace(f.reasoning_close);
+    };
     if (!breaks.empty()) {
         std::vector<std::string> stops{ end };
         stops.insert(stops.end(), breaks.begin(), breaks.end());
         G unclosed = seq({ wrap(leaf(until_pattern(stops))), eps() });
-        G closed = seq({ wrap(leaf(until_pattern({ end }))), optspace(f.reasoning_close) });
+        G closed = seq({ wrap(leaf(until_pattern({ end }))), close() });
         if (!f.reasoning_open.empty())
             return opt(alt({ seq({ optspace(f.reasoning_open), unclosed }),
                              seq({ optspace(f.reasoning_open), closed }) }));
@@ -1107,8 +1148,8 @@ G reasoning_expr(const ChatFormat& f, const std::vector<std::string>& breaks) {
     }
     if (!f.reasoning_open.empty())
         return opt(seq({ optspace(f.reasoning_open), wrap(leaf(until_pattern({ end }))),
-                         optspace(f.reasoning_close) }));
-    return opt(seq({ wrap(leaf(until_pattern({ end }))), optspace(f.reasoning_close) }));
+                         close() }));
+    return opt(seq({ wrap(leaf(until_pattern({ end }))), close() }));
 }
 
 }  /* namespace */
@@ -1180,25 +1221,25 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 resolve_all_refs(b);
                 add_json_rules(b);
                 G until_end = leaf(until_pattern({ "<|end|>" }));
-                G analysis = seq({ lit("<|channel|>analysis<|message|>"), until_end, lit("<|end|>"),
-                                   lit("<|start|>assistant") });
-                /* The sampler feeds an eager grammar the generation prompt first. One that already
-                 * opened a channel is not described here. */
+                G analysis = seq({ framed(f, "<|channel|>analysis<|message|>"), until_end, framed(f, "<|end|>"),
+                                   framed(f, "<|start|>assistant") });
+                /* A grammar that is the whole reply starts where the generation prompt does. One
+                 * that already opened a channel is not described here. */
                 const std::string& gp = req.generation_prompt;
                 const bool turn = !gp.empty() && gp.find("<|channel|>") == std::string::npos;
                 G prefix = seq({ turn ? lit(gp) : eps(), rep(analysis, 0, -1) });
-                G constraint = opt(alt({ seq({ opt(lit(" ")), lit("<|constrain|>json") }),
+                G constraint = opt(alt({ seq({ opt(lit(" ")), framed(f, "<|constrain|>json") }),
                                          lit(" json") }));
                 if (has_rf) {
                     b.add_rule("response-format",
                                b.add_schema("response-format-schema", *req.json_schema));
-                    G final_rf = seq({ lit("<|channel|>final"), constraint, lit("<|message|>"),
+                    G final_rf = seq({ framed(f, "<|channel|>final"), constraint, framed(f, "<|message|>"),
                                        rule_ref("response-format") });
                     b.add_rule("root", render(seq({ prefix, final_rf })));
                     return;
                 }
                 std::vector<G> choices;
-                G chan = seq({ lit("<|channel|>"), alt({ lit("commentary"), lit("analysis") }) });
+                G chan = seq({ framed(f, "<|channel|>"), alt({ lit("commentary"), lit("analysis") }) });
                 for (const auto& tool : tools) {
                     if (!chat_function_tool(tool)) continue;
                     const auto& fn = tool.at("function");
@@ -1207,8 +1248,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                     auto params = fn.contains("parameters") ? fn.at("parameters") : ojson::object();
                     const std::string sch = b.add_schema("tool-" + name + "-schema", params);
                     G fn_to = lit(" to=functions." + name);
-                    G hdr_role = seq({ fn_to, chan, constraint, lit("<|message|>") });
-                    G hdr_chan = seq({ chan, fn_to, constraint, lit("<|message|>") });
+                    G hdr_role = seq({ fn_to, chan, constraint, framed(f, "<|message|>") });
+                    G hdr_chan = seq({ chan, fn_to, constraint, framed(f, "<|message|>") });
                     G call = seq({ alt({ hdr_role, hdr_chan }), leaf(sch) });
                     choices.push_back(rule_ref(b.add_rule("tool-" + name, render(call))));
                 }
@@ -1416,7 +1457,7 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 else if (!opt_arms.empty()) args = seq({ eps(), rep(seq({ space(), any_arg }), 0, -1) });
 
                 /* Without a suffix the name ends where its arguments or close begin. */
-                G open = wrap(seq({ lit(f.name_prefix), wrap(lit(name)),
+                G open = wrap(seq({ open_tag(f, f.name_prefix), wrap(lit(name)),
                                     f.name_suffix.empty() ? eps() : lit(f.name_suffix) }));
                 G func = seq({ open, eps(), space(), args, space(), wrap(lit(f.call_end)) });
                 choices.push_back(rule_ref(b.add_rule("tool-" + name, render(func))));
@@ -1457,7 +1498,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
             G choice = alt(choices);
             G calls;
             if (!f.call_open.empty()) {
-                G wrapped = seq({ lit(f.call_open), space(), choice, space(), lit(f.call_close) });
+                G wrapped = seq({ open_tag(f, f.call_open), space(), choice, space(),
+                                  lit(f.call_close) });
                 calls = parallel
                             ? seq({ wrapped, rep(seq({ space(), wrapped }), 0, -1), space() })
                             : seq({ wrapped, space() });
@@ -1472,7 +1514,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                             : seq({ choice, space() });
             }
             if (!f.section_open.empty())
-                calls = seq({ lit(f.section_open), space(), calls, space(), lit(f.section_close) });
+                calls = seq({ open_tag(f, f.section_open), space(), calls, space(),
+                              lit(f.section_close) });
             /* Calls that are messages of their own, in a reply that must call or on a call-channel
              * format under tool_choice "auto": each tool call runs on a declared tool's channel
              * header followed by its call section, and for parallel calls more of the same, one
@@ -1489,17 +1532,19 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 for (size_t i = 0; i < names.size(); ++i) {
                     G body = choices[i];
                     if (!f.call_open.empty())
-                        body = seq({ lit(f.call_open), space(), body, space(), lit(f.call_close) });
+                        body = seq({ open_tag(f, f.call_open), space(), body, space(),
+                                     lit(f.call_close) });
                     if (!f.section_open.empty())
-                        body = seq({ lit(f.section_open), space(), body, space(),
+                        body = seq({ open_tag(f, f.section_open), space(), body, space(),
                                      lit(f.section_close) });
-                    paired.push_back(seq({ lit(f.call_channel_open + names[i] + f.call_channel_close),
+                    paired.push_back(seq({ framed(f, f.call_channel_open + names[i] +
+                                                         f.call_channel_close),
                                            space(), body }));
                 }
                 const G one_msg = alt(paired);
                 calls = parallel
                             ? seq({ one_msg,
-                                    rep(seq({ space(), lit(boundary), one_msg }), 0, -1) })
+                                    rep(seq({ space(), framed(f, boundary), one_msg }), 0, -1) })
                             : one_msg;
             }
             b.add_rule("tool-call", render(calls));
@@ -1511,9 +1556,9 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                     const std::string gp = prompt_prefix();
                     root = { gp.empty() ? eps() : lit(gp), space() };
                     if (f.has_reasoning() && req.extract_reasoning && !f.reasoning_open.empty())
-                        root.push_back(opt(seq({ optspace(f.reasoning_open),
-                                                 wrap(leaf(until_pattern({ boundary }))),
-                                                 lit(boundary) })));
+                        root.push_back(opt(seq({ framed(f, f.reasoning_open),
+                                                 wrap(message_text(f, boundary)),
+                                                 framed(f, boundary) })));
                 } else {
                     root = whole_reply();
                 }
@@ -1526,19 +1571,18 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 const std::string gp = prompt_prefix();
                 std::vector<G> root{ gp.empty() ? eps() : lit(gp), space() };
                 std::vector<G> pre_heads;
-                if (!f.reasoning_open.empty()) pre_heads.push_back(optspace(f.reasoning_open));
+                if (!f.reasoning_open.empty()) pre_heads.push_back(framed(f, f.reasoning_open));
                 const std::string commentary =
                     f.call_channel_open + "commentary" + f.call_channel_close;
                 if (commentary != f.reasoning_open && commentary != f.content_open)
-                    pre_heads.push_back(optspace(commentary));
+                    pre_heads.push_back(framed(f, commentary));
                 if (!pre_heads.empty()) {
                     G pre_msg = seq({ alt(std::move(pre_heads)),
-                                      wrap(leaf(until_pattern({ boundary }))),
-                                      lit(boundary), space() });
+                                      wrap(message_text(f, boundary)),
+                                      framed(f, boundary), space() });
                     root.push_back(rep(pre_msg, 0, -1));
                 }
-                G user_reply = seq({ optspace(f.content_open),
-                                     wrap(leaf(until_pattern({ boundary }))) });
+                G user_reply = seq({ framed(f, f.content_open), wrap(message_text(f, boundary, /*last=*/true)) });
                 root.push_back(alt({ user_reply, rule_ref("tool-call") }));
                 b.add_rule("root", render(seq(std::move(root))));
             } else {
@@ -1550,7 +1594,14 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
         return RAD_E_INVAL;
     }
     out->lazy = !has_rf && !req.require_call && !auto_channels;
-    if (out->lazy) out->trigger_words = f.triggers;
+    /* A trigger the vocabulary has as one token is that token alone: written with the white space
+     * after it ("<tool_call>\n") it would be matched by its characters. One that only holds its
+     * token is matched so, and starts the grammar only with that token (GbnfGrammar). */
+    if (out->lazy)
+        for (const std::string& t : f.triggers) {
+            const ChatFormat::TokenMarker* m = f.token_marker(trim_ws(t));
+            out->trigger_words.push_back(m && m->len == m->text.size() ? m->text : t);
+        }
     return RAD_OK;
 }
 

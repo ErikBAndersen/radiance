@@ -174,7 +174,7 @@ TEST(mistrallarge5_a_spelled_out_opener_is_a_quotation) {
     std::shared_ptr<const ReplyParser> p;
     {
         ChatFormat f = format();
-        f.token_markers = { { "[TOOL_CALLS]", 9 } };
+        f.token_markers = { { "[TOOL_CALLS]", 9, 0, 12 } };
         std::shared_ptr<const ReplyFormat> rf;
         std::string why;
         ReplyOptions ro;
@@ -240,7 +240,7 @@ TEST(mistrallarge5_grammar_starts_on_tool_calls) {
  * characters, so a forced call cannot be spelled out. */
 TEST(mistrallarge5_grammar_takes_the_opener_as_its_token) {
     ChatFormat f = format();
-    f.token_markers = { { "[TOOL_CALLS]", 9 } };
+    f.token_markers = { { "[TOOL_CALLS]", 9, 0, 12 } };
     for (const bool forced : { false, true }) {
         ChatGrammarRequest req;
         req.tools = &tools();

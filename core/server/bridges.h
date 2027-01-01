@@ -603,6 +603,27 @@ public:
         return keep_.size();
     }
 
+    /* Adds the added token `marker` is, or the one it holds. A marker that holds several (Muse
+     * Glimmer's message boundary) adds each of them as a marker of its own. */
+    static void add_tokens_of(const Vocab& v, const std::string& marker,
+                              std::vector<ChatFormat::TokenMarker>* out) {
+        std::vector<ChatFormat::TokenMarker> held;
+        for (const int32_t id : v.special_ids()) {      /* longest first */
+            const std::string& t = v.text(id);
+            const size_t at = t.empty() ? std::string::npos : marker.find(t);
+            if (at == std::string::npos) continue;
+            const bool inside = std::any_of(held.begin(), held.end(), [&](const auto& h) {
+                return at < h.at + h.len && at + t.size() > h.at;
+            });
+            if (!inside) held.push_back({ t, id, at, t.size() });
+        }
+        if (held.size() == 1) held[0].text = marker;
+        else for (ChatFormat::TokenMarker& h : held) h.at = 0;
+        for (const ChatFormat::TokenMarker& h : held)
+            if (std::none_of(out->begin(), out->end(), [&](const auto& o) { return o.text == h.text; }))
+                out->push_back(h);
+    }
+
     int init(const Vocab& v, const RadChatFormat* declared = nullptr,
              const std::string& plugin = std::string()) {
         const int st = t_.load_from_vocab(v);
@@ -635,13 +656,7 @@ public:
                 tool_refusal_ = "the template analysis found no tool-call format in it";
             }
         }
-        /* NemoChonk Nano only, so far. */
-        if (f.name == "plugin:mistrallarge5")
-            for (const std::string& m : chat_format_markers(f)) {
-                const int32_t id = v.find(m);
-                if (id >= 0 && (v.type(id) == RAD_TT_CONTROL || v.type(id) == RAD_TT_USER_DEFINED))
-                    f.token_markers.push_back({ m, id });
-            }
+        for (const std::string& m : chat_format_markers(f)) add_tokens_of(v, m, &f.token_markers);
         if (ReplyFormat::compile(f, &fmt_, &why) < 0) {
             RAD_ERR("chat: the reply format '%s' cannot be run: %s", f.name.c_str(), why.c_str());
             return RAD_E_INVAL;
@@ -751,10 +766,12 @@ public:
         out->additional_stops  = std::move(p.additional_stops);
         out->generation_prompt = p.generation_prompt;
         out->preserved_tokens  = declared_ ? chat_format_markers(f) : p.preserved_tokens;
-        for (const std::string& k : keep_)
-            if (std::find(out->preserved_tokens.begin(), out->preserved_tokens.end(), k) ==
-                out->preserved_tokens.end())
-                out->preserved_tokens.push_back(k);
+        auto keep = [out](const std::string& k) {
+            std::vector<std::string>& v = out->preserved_tokens;
+            if (std::find(v.begin(), v.end(), k) == v.end()) v.push_back(k);
+        };
+        for (const ChatFormat::TokenMarker& m : f.token_markers) keep(m.text);
+        for (const std::string& k : keep_) keep(k);
         out->grammar_triggers.clear();
 
         /* The grammar and the parser below are pure functions of the tools, the schema, the

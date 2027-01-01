@@ -5431,6 +5431,82 @@ TEST(non_muse_reasoning_preserves_eom_to_and_fenced_calls_parse) {
     CHECK_EQ(stream_all(*p, reply), std::string());
 }
 
+/* A vocabulary with the call marker as one token (Qwen's <tool_call>): only that token opens a call,
+ * and the marker spelled out is a quotation, in a fence, in backticks or in plain text. `#` stands
+ * for the token. */
+TEST(a_marker_that_is_a_token_opens_a_call_only_as_that_token) {
+    RadChatFormat c = qwen_abi();
+    ChatFormat f = abi_format(&c);
+    f.token_markers = { { "<tool_call>", 7, 0, 11 }, { "</tool_call>", 8, 0, 12 } };
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"read",
+      "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}])");
+    ReplyOptions ro;
+    ro.tools = &tools;
+    const auto p = parser_of(f, ro);
+    REQUIRE(p != nullptr);
+    const auto read = [](const ReplyParser& rp, const std::string& marked, size_t chunk) {
+        std::string s;
+        std::vector<size_t> at;
+        for (const char ch : marked) {
+            if (ch == '#') { at.push_back(s.size()); s += "<tool_call>"; }
+            else s += ch;
+        }
+        std::unique_ptr<ReplyStream> r = rp.open();
+        size_t next = 0;
+        for (size_t i = 0; i < s.size(); i += chunk) {
+            std::vector<size_t> here;
+            for (; next < at.size() && at[next] < i + chunk; ++next) here.push_back(at[next] - i);
+            r->control_text(here);
+            r->feed(std::string_view(s).substr(i, chunk), nullptr);
+        }
+        r->finish(nullptr);
+        return r->message();
+    };
+    const std::string body = "\n<function=read>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>";
+    const std::string quoted = "<tool_call>" + body;
+    for (const size_t chunk : { (size_t)1, (size_t)7, (size_t)4096 }) {
+        for (const std::string& text : { "```\n" + quoted + "\n```", "It is `" + quoted + "`.",
+                                         "I would write " + quoted + " here.",
+                                         std::string("A call opens with <tool_call> and a name."),
+                                         std::string("It opens with <tool_call>"),
+                                         std::string("It opens with <tool_call>\n<fun to read>") }) {
+            const ReplyMessage a = read(*p, "<think>\nShow " + quoted + "</think>\n\n" + text, chunk);
+            CHECK(a.calls.empty());
+            CHECK_EQ(a.content, text);
+            CHECK_EQ(a.reasoning, "Show " + quoted);
+            const ReplyMessage b = read(*p, "<think>\n</think>\n\n" + text + "\n#" + body, chunk);
+            REQUIRE_EQ(b.calls.size(), (size_t)1);
+            CHECK_EQ(b.calls[0].arguments, std::string("{\"path\":\"a.txt\"}"));
+            CHECK_EQ(b.content, text);
+        }
+        CHECK_EQ(read(*p, "#" + body + "\n#" + body, chunk).calls.size(), (size_t)2);
+    }
+}
+
+/* Written with the newline after it, as the template has it ("<tool_call>\n"), the opener is no single
+ * token: as a trigger its characters would start the call grammar on a quotation, which the model
+ * would then have to finish as a call. The marker's token alone starts it. */
+TEST(a_marker_that_is_a_token_starts_the_call_grammar_only_as_that_token) {
+    RadChatFormat c = qwen_abi();
+    ChatFormat f = abi_format(&c);
+    const json tools = json::parse(R"([{"type":"function","function":{"name":"read",
+      "parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}])");
+    f.triggers = { f.call_open };
+    REQUIRE(f.call_open.find("<tool_call>") != std::string::npos);
+    for (const bool token : { false, true }) {
+        if (token) f.token_markers = { { "<tool_call>", 7, 0, 11 } };
+        ChatGrammarRequest req;
+        req.tools = &tools;
+        ChatGrammar g;
+        std::string why;
+        CHECK_OK(chat_format_grammar(f, req, &g, &why));
+        CHECK(g.lazy);
+        CHECK(g.trigger_words == (token ? std::vector<std::string>{ "<tool_call>" } : f.triggers));
+        CHECK((g.text.find("<[7]>") != std::string::npos) == token);
+        CHECK((g.text.find("\"<tool_call>") != std::string::npos) == !token);
+    }
+}
+
 /* Overlapping turn terminators must trim cleanly under streaming, and ContentOut's fast-skip
  * path on clean prose chunks must match byte-by-byte streaming identically. */
 TEST(overlapping_terminators_and_content_fast_skip_equivalence) {
