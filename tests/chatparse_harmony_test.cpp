@@ -3,6 +3,7 @@
 
 #include "rad_builder.h"
 #include "sample/gbnf.h"
+#include "sample/vocab_view.h"
 #include "text/chat.h"
 #include "text/chatfmt.h"
 #include "text/chatparse.h"
@@ -279,6 +280,46 @@ TEST(harmony_grammar_rf_and_required_tool) {
     CHECK_OK(chat_format_grammar(f, rf_req, &g, &why));
     CHECK(!g.text.empty());
     CHECK(g.text.find("<|channel|>final") != std::string::npos);
+}
+
+/* The sampler replays the generation prompt through a grammar that is the whole reply, and refuses
+ * the request when the grammar does not take it. */
+TEST(harmony_grammar_takes_the_generation_prompt_and_the_reply) {
+    const ChatFormat f = harmony_format();
+    const json tools = sample_tools();
+    const json schema = { { "type", "object" },
+                          { "properties", { { "ok", { { "type", "boolean" } } } } },
+                          { "required", json::array({ "ok" }) } };
+    SimpleVocab v;
+    for (int c = 1; c < 256; ++c) v.add(std::string(1, (char)c));
+    const int32_t eog = v.add("<|return|>", true);
+
+    const std::string think = "<|channel|>analysis<|message|>Hm.<|end|><|start|>assistant";
+    const std::string call = "<|channel|>commentary to=functions.get_weather <|constrain|>json"
+                             "<|message|>{\"city\": \"Oslo\"}";
+    const std::string answer = "<|channel|>final <|constrain|>json<|message|>{\"ok\": true}";
+    for (const bool format : { false, true }) {
+        ChatGrammarRequest req;
+        req.generation_prompt = "<|start|>assistant";
+        if (format) {
+            req.json_schema = &schema;
+        } else {
+            req.tools = &tools;
+            req.require_call = true;
+        }
+        ChatGrammar g;
+        std::string why, err;
+        REQUIRE_EQ(chat_format_grammar(f, req, &g, &why), RAD_OK);
+        for (const std::string& before : { std::string(), think }) {
+            std::unique_ptr<GbnfGrammar> run;
+            REQUIRE_EQ(GbnfGrammar::create(g.text, "root", &v, g.lazy, g.trigger_words, {}, &run, &err),
+                       RAD_OK);
+            CHECK_OK(run->accept_str(req.generation_prompt));
+            CHECK_OK(run->accept_str(before.empty() ? (format ? answer : call)
+                                                    : before + (format ? answer : call)));
+            CHECK_OK(run->accept_token(eog));
+        }
+    }
 }
 
 TEST(harmony_whitespace_only_tool_call_streams_cleanly) {
