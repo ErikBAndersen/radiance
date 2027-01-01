@@ -343,7 +343,7 @@ public:
     void defer_stops_until(const std::string& m) override { d_.defer_stops_until(m); }
     bool control_text(std::vector<size_t>* at) const override {
         at->insert(at->end(), d_.control_text().begin(), d_.control_text().end());
-        return d_.tells_control_text();
+        return true;
     }
 private:
     Detokenizer d_;
@@ -635,6 +635,13 @@ public:
                 tool_refusal_ = "the template analysis found no tool-call format in it";
             }
         }
+        /* NemoChonk Nano only, so far. */
+        if (f.name == "plugin:mistrallarge5")
+            for (const std::string& m : chat_format_markers(f)) {
+                const int32_t id = v.find(m);
+                if (id >= 0 && (v.type(id) == RAD_TT_CONTROL || v.type(id) == RAD_TT_USER_DEFINED))
+                    f.token_markers.push_back({ m, id });
+            }
         if (ReplyFormat::compile(f, &fmt_, &why) < 0) {
             RAD_ERR("chat: the reply format '%s' cannot be run: %s", f.name.c_str(), why.c_str());
             return RAD_E_INVAL;

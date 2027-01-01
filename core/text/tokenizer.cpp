@@ -2182,18 +2182,19 @@ Detokenizer::Detokenizer(std::shared_ptr<const Vocab> v, std::vector<std::string
         Tokenizer t;
         if (t.init(v_) >= 0) {
             std::vector<int32_t> ids;
-            tells_control_ = true;
             for (const std::string& s : preserved) {
                 if (s.empty()) continue;
                 ids.clear();
-                if (t.encode(s, ids, /*add_special=*/false, /*parse_special=*/true) < 0) ids.clear();
-                if (ids.empty() || v_->type(ids[0]) != RAD_TT_CONTROL) tells_control_ = false;
+                if (t.encode(s, ids, /*add_special=*/false, /*parse_special=*/true) < 0) continue;
                 for (int32_t id : ids) {
                     /* The turn terminator is preserved too: a derived format can fold it into its
                      * last marker (MiniCPM5's `</param></function><|im_end|>`), and without it the
                      * parser's grammar never completes. The parser consumes it on a match;
                      * core/server strips it on a miss. */
                     if (v_->type(id) == RAD_TT_CONTROL) preserved_.insert(id);
+                    /* A user-defined token is rendered anyway, and tells as much. */
+                    if (v_->type(id) == RAD_TT_CONTROL || v_->type(id) == RAD_TT_USER_DEFINED)
+                        markers_.insert(id);
                 }
             }
         }
@@ -2359,8 +2360,7 @@ std::string Detokenizer::push(int32_t token) {
         if (tok_.init(v_) < 0) return {};
         tok_ready_ = true;
     }
-    const bool preserved = !preserved_.empty() && preserved_.count(token) != 0;
-    const bool render = render_special_ || preserved;
+    const bool render = render_special_ || (!preserved_.empty() && preserved_.count(token) != 0);
     /* The stream is decoded as HuggingFace decodes the whole list (Tokenizer::piece_at): the
      * first token that is not left out reads as the first. A Strip after Fuse strips the stream's
      * start. */
@@ -2369,7 +2369,8 @@ std::string Detokenizer::push(int32_t token) {
     if (counts) first_ = false;
     if (strip_left_ > 0 && !p.empty()) strip_leading(p, strip_, &strip_left_);
 
-    if (preserved && !p.empty()) control_.push_back(pending_.size());
+    if (!p.empty() && !markers_.empty() && markers_.count(token) != 0)
+        control_.push_back(pending_.size());
     pending_ += p;
 
     /* Inside the reasoning block no stop string applies (defer_stops_until). Keep only a bounded

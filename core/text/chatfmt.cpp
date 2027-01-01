@@ -1086,6 +1086,12 @@ G optspace(const std::string& tag) {
     return seq(std::move(parts));
 }
 
+/* A call's opening tag: the token itself where the vocabulary has it as one. */
+G open_tag(const ChatFormat& f, const std::string& s) {
+    const ChatFormat::TokenMarker* m = f.token_marker(s);
+    return m ? leaf("<[" + std::to_string(m->id) + "]>") : lit(s);
+}
+
 /* The reasoning block as the vendored generator builds it. */
 G reasoning_expr(const ChatFormat& f, const std::vector<std::string>& breaks) {
     const std::string end = trim_ws(f.reasoning_close);
@@ -1304,7 +1310,8 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 if (f.object_args()) {
                     /* The name, then the object; the object's own closing brace may be all
                      * that ends the call. */
-                    G open = wrap(seq({ lit(f.name_prefix), wrap(lit(name)), lit(f.name_suffix) }));
+                    G open = wrap(seq({ open_tag(f, f.name_prefix), wrap(lit(name)),
+                                        lit(f.name_suffix) }));
                     /* An envelope names the call again and holds the object under its key,
                      * written compactly as the template writes it. */
                     G args = rule_ref("obj-object");

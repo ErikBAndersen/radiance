@@ -102,6 +102,20 @@ enum class ChatArgs : uint32_t {
 
 struct ChatFormat {
     std::string name;                 /* for logs: "plugin:<arch>" or "template" */
+    /* The markers below that the served vocabulary has as one token (control or user-defined). A
+     * model writes that token to call, and ordinary tokens to quote the marker: the parser tells
+     * them apart by it, and the grammar takes a call's opener only as that token. Filled in by the
+     * server; empty reads markers by their characters alone. */
+    struct TokenMarker {
+        std::string text;
+        int32_t     id = -1;
+    };
+    std::vector<TokenMarker> token_markers;
+    const TokenMarker* token_marker(const std::string& text) const {
+        for (const TokenMarker& m : token_markers)
+            if (m.text == text) return &m;
+        return nullptr;
+    }
 
     /* ------------------------------------------------------------------ reasoning
      * A block runs from `reasoning_open` to `reasoning_close`. Whitespace at either end of either

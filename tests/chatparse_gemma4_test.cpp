@@ -890,11 +890,6 @@ TEST(the_chat_bridge_keeps_the_tokens_it_is_told_to) {
     CHECK(s.control_text().empty());
     CHECK_EQ(s.flush(), std::string("a"));
     CHECK(s.control_text().empty());
-
-    /* It vouches for the list only if every marker starts with a control token. */
-    CHECK(Detokenizer(v, {}, false, { K }).tells_control_text());
-    CHECK(!Detokenizer(v, {}, false, { K, "call:" }).tells_control_text());
-    CHECK(!Detokenizer(v, {}, false, {}).tells_control_text());
 }
 
 TEST(the_chat_bridge_serves_gemma_from_its_declaration) {

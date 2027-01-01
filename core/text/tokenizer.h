@@ -273,13 +273,10 @@ public:
 
     std::string push(int32_t token);
     std::string flush();
-    /* Where the text of a `preserved` control token starts in what the last push() or flush()
-     * returned. The same characters spelled out by ordinary tokens are not listed: a reply that
-     * quotes a marker reads the same but is not one. */
+    /* Where the text of a control or user-defined token named in `preserved` starts in what the
+     * last push() or flush() returned. The same characters spelled out by ordinary tokens are not
+     * listed: a reply that quotes a marker reads the same but is not one. */
     const std::vector<size_t>& control_text() const { return control_out_; }
-    /* Every `preserved` marker starts with a control token, so control_text() lists each one the
-     * model meant. False when a vocabulary spells one with ordinary tokens. */
-    bool tells_control_text() const { return tells_control_; }
 
     /* True once a stop string has been seen. The text before it has already been returned; the
      * stop string itself and anything after it never is. */
@@ -306,6 +303,7 @@ private:
     std::vector<std::vector<size_t>> stop_lps_; /* KMP prefix tables matching stops_ */
     bool        render_special_ = false;
     std::unordered_set<int32_t>  preserved_;   /* control ids this stream renders anyway */
+    std::unordered_set<int32_t>  markers_;     /* the ids control_text() lists */
     std::string pending_;      /* decoded but not yet safe to emit */
     std::string all_;          /* rolling tail for defer_stops_until while !armed_ */
     bool        stopped_ = false;
@@ -324,7 +322,6 @@ private:
     size_t      stop_floor_ = 0;   /* earliest byte in pending_ eligible to begin a stop string */
     std::vector<size_t> control_;      /* control_text() of what is still in pending_ */
     std::vector<size_t> control_out_;
-    bool        tells_control_ = false;
     Tokenizer   tok_;              /* over v_, set up by the first push */
     bool        tok_ready_ = false;
 

@@ -170,7 +170,20 @@ static std::string rtrim(std::string s) {
 }
 
 TEST(mistrallarge5_a_spelled_out_opener_is_a_quotation) {
-    auto p = parser();
+    /* As the server reads a vocabulary that has the opener as one token. */
+    std::shared_ptr<const ReplyParser> p;
+    {
+        ChatFormat f = format();
+        f.token_markers = { { "[TOOL_CALLS]", 9 } };
+        std::shared_ptr<const ReplyFormat> rf;
+        std::string why;
+        ReplyOptions ro;
+        ro.tools = &tools();
+        ro.terminators = { "</s>" };
+        CHECK_OK(ReplyFormat::compile(f, &rf, &why));
+        REQUIRE(rf != nullptr);
+        CHECK_OK(ReplyParser::create(rf, ro, &p, &why));
+    }
     REQUIRE(p != nullptr);
     const std::string quoted = "[TOOL_CALLS]ping[ARGS]{}";
     for (const size_t chunk : { (size_t)1, (size_t)7, (size_t)4096 }) {
@@ -221,6 +234,23 @@ TEST(mistrallarge5_grammar_starts_on_tool_calls) {
     CHECK(!g.text.empty());
     REQUIRE_EQ(g.trigger_words.size(), (size_t)1);
     CHECK_EQ(g.trigger_words[0], std::string("[TOOL_CALLS]"));
+}
+
+/* Where the vocabulary has the opener as one token, the grammar takes that token and not its
+ * characters, so a forced call cannot be spelled out. */
+TEST(mistrallarge5_grammar_takes_the_opener_as_its_token) {
+    ChatFormat f = format();
+    f.token_markers = { { "[TOOL_CALLS]", 9 } };
+    for (const bool forced : { false, true }) {
+        ChatGrammarRequest req;
+        req.tools = &tools();
+        req.require_call = forced;
+        ChatGrammar g;
+        std::string why;
+        CHECK_OK(chat_format_grammar(f, req, &g, &why));
+        CHECK(g.text.find("<[9]> \"ping\"") != std::string::npos);
+        CHECK(g.text.find("\"[TOOL_CALLS]") == std::string::npos);
+    }
 }
 
 static ChatTemplate& tmpl() {
