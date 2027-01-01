@@ -1176,7 +1176,11 @@ int chat_format_grammar(const ChatFormat& f, const ChatGrammarRequest& req, Chat
                 G until_end = leaf(until_pattern({ "<|end|>" }));
                 G analysis = seq({ lit("<|channel|>analysis<|message|>"), until_end, lit("<|end|>"),
                                    lit("<|start|>assistant") });
-                G prefix = rep(analysis, 0, -1);
+                /* The sampler feeds an eager grammar the generation prompt first. One that already
+                 * opened a channel is not described here. */
+                const std::string& gp = req.generation_prompt;
+                const bool turn = !gp.empty() && gp.find("<|channel|>") == std::string::npos;
+                G prefix = seq({ turn ? lit(gp) : eps(), rep(analysis, 0, -1) });
                 G constraint = opt(alt({ seq({ opt(lit(" ")), lit("<|constrain|>json") }),
                                          lit(" json") }));
                 if (has_rf) {
