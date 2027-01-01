@@ -1779,7 +1779,8 @@ int GbnfGrammar::accept_token(int32_t token) {
 
         try {
             recent_.push_back(Recent{ token, scan_.off });
-            const uint64_t start = scanner_->feed(scan_, piece.data(), piece.size());
+            uint64_t word_end = 0;
+            const uint64_t start = scanner_->feed(scan_, piece.data(), piece.size(), &word_end);
             if (start == WordScanner::npos) {
                 /* Keep only tokens a later word could begin in: one ending at or before
                  * (fed - longest + 1) cannot hold the first byte of a word still to come. */
@@ -1798,18 +1799,48 @@ int GbnfGrammar::accept_token(int32_t token) {
             awaiting_trigger_ = false;
             std::deque<Recent> replay;
             replay.swap(recent_);
+            const GbnfStacks  waiting = stacks_;
+            const PartialUtf8 partial = partial_utf8_;
+            bool spelled = false;
+            int st = RAD_OK;
             for (size_t i = 0; i < replay.size(); ++i) {
                 const uint64_t ts = replay[i].start;
                 const uint64_t te = i + 1 < replay.size() ? replay[i + 1].start : scan_.off;
                 if (te <= start) continue;
                 const std::string& pc = vocab_->token_piece(replay[i].token);
-                if (ts >= start) {
-                    RAD_TRY(accept_token_piece(replay[i].token, pc));
-                } else {
-                    RAD_TRY(accept_token_piece(replay[i].token, pc.substr((size_t)(start - ts))));
+                const std::string rest = ts >= start ? pc : pc.substr((size_t)(start - ts));
+                const GbnfStacks  before = stacks_;
+                const PartialUtf8 cut    = partial_utf8_;
+                st = accept_token_piece(replay[i].token, rest);
+                if (st >= 0) continue;
+                if (st == RAD_E_STATE) {
+                    /* Is it the word itself the grammar refuses, or only what follows it? */
+                    spelled = te <= word_end;
+                    if (!spelled) {
+                        stacks_       = before;
+                        partial_utf8_ = cut;
+                        spelled = accept_token_piece(replay[i].token, rest.substr(
+                                      0, (size_t)(word_end - std::max(ts, start)))) == RAD_E_STATE;
+                        stacks_.clear();
+                        at_ = At{};
+                    }
                 }
+                break;
             }
-            return RAD_OK;
+            if (spelled) {
+                /* The word's characters in other tokens than the grammar takes: a call's opener
+                 * that holds a special token, spelled out by ordinary ones. That is a quotation,
+                 * not the trigger. */
+                RAD_DEBUG("gbnf: the trigger's text came in tokens the grammar does not take; "
+                          "still waiting");
+                awaiting_trigger_ = true;
+                stacks_ = waiting;
+                partial_utf8_ = partial;
+                at_ = At{};
+                recent_.swap(replay);
+                return RAD_OK;
+            }
+            return st;
         } catch (const std::bad_alloc&) {
             RAD_ERR("gbnf: out of memory handling trigger for token %d", token);
             awaiting_trigger_ = false;

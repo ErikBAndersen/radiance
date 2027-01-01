@@ -1965,6 +1965,49 @@ TEST(json_schema_walks_write_only_valid_instances) {
     CHECK(finished > 60);
 }
 
+/* A trigger word that holds a token the grammar takes only as itself (a call's opener): the same
+ * characters in other tokens are not the trigger, and the real one still is. */
+TEST(gbnf_lazy_trigger_word_spelled_by_other_tokens_keeps_waiting) {
+    auto bv = bpe_like(61, 800);
+    REQUIRE(bv != nullptr);
+    std::string pair;
+    for (const auto& [piece, id] : bv->by_piece)
+        if (piece.size() == 2 && piece[0] != 'z' && std::isalpha((unsigned char)piece[0]) &&
+            std::isalpha((unsigned char)piece[1]) && bv->by_piece.count(piece.substr(0, 1)) &&
+            bv->by_piece.count(piece.substr(1)))
+            pair = piece;
+    REQUIRE(!pair.empty());
+    const int32_t z = bv->by_piece.at("z"), whole = bv->by_piece.at(pair);
+    const std::string gbnf = "root ::= \"z\" <[" + std::to_string(whole) + "]> \"k\"\n";
+    std::unique_ptr<GbnfGrammar> g;
+    std::string err;
+    REQUIRE_EQ(GbnfGrammar::create(gbnf, "root", &bv->v, true, { "z" + pair }, {}, &g, &err), RAD_OK);
+
+    for (int round = 0; round < 2; ++round) {
+        CHECK_OK(g->accept_token(z));
+        CHECK_OK(g->accept_token(bv->by_piece.at(pair.substr(0, 1))));
+        CHECK_OK(g->accept_token(bv->by_piece.at(pair.substr(1))));
+        CHECK(g->awaiting_trigger());
+        std::vector<uint32_t> m((size_t)((bv->v.n_tokens() + 31) / 32), 0);
+        g->fill_mask(m.data(), (int64_t)m.size());
+        CHECK(has(m, z));
+        CHECK(has(m, whole));
+    }
+    CHECK_OK(g->accept_token(z));
+    CHECK_OK(g->accept_token(whole));
+    CHECK(!g->awaiting_trigger());
+    CHECK_OK(g->accept_token(bv->by_piece.at("k")));
+    CHECK(g->complete());
+
+    /* Bytes past the word that the grammar refuses are an error, not a quotation. */
+    const std::string word = "z" + pair.substr(0, 1);
+    REQUIRE_EQ(GbnfGrammar::create("root ::= \"" + word + "\" \"#\"\n", "root", &bv->v, true, { word },
+                                   {}, &g, &err), RAD_OK);
+    CHECK_OK(g->accept_token(z));
+    CHECK_EQ(g->accept_token(whole), RAD_E_STATE);
+    CHECK(!g->awaiting_trigger());
+}
+
 TEST(gbnf_lazy_trigger_word_and_token_activation_and_rollback) {
     auto bv = bpe_like(61, 800);
     REQUIRE(bv != nullptr);

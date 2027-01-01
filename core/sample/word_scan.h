@@ -45,8 +45,8 @@ public:
     uint32_t max_len() const { return max_len_; }
 
     /* Advance over `n` bytes. Returns the stream offset at which the leftmost occurrence that
-     * completes within these bytes begins, or npos when none completes. */
-    uint64_t feed(State& st, const char* p, size_t n) const {
+     * completes within these bytes begins, or npos when none completes; `end` is where it ends. */
+    uint64_t feed(State& st, const char* p, size_t n, uint64_t* end = nullptr) const {
         uint64_t best = npos;
         uint32_t s    = st.s;
         uint64_t off  = st.off;
@@ -54,7 +54,10 @@ public:
             s = next_[(size_t)s * ncls_ + cls_[(uint8_t)p[i]]];
             ++off;
             const uint32_t len = out_len_[s];
-            if (len && off - len < best) best = off - len;
+            if (len && off - len < best) {
+                best = off - len;
+                if (end) *end = off;
+            }
         }
         st.s   = s;
         st.off = off;
